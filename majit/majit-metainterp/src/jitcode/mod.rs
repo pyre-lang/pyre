@@ -1337,52 +1337,31 @@ impl JitCode {
         Err(InlineResumeSiteError::NoInlineCallSite)
     }
 
-    /// Caller frame suspended in `BC_RECURSIVE_CALL_*` at `end_pc`.
+    /// `pyjitpl.py MIFrame.make_result_of_lastop`: the dest register is
+    /// `ord(self.bytecode[self.pc-1])` and the bank is
+    /// `self.jitcode._resulttypes[self.pc]`.
     ///
-    /// `jtransform.py handle_recursive_call` encodes
-    /// `recursive_call_{kind}(jd_index, G_I, G_R, G_F, R_I, R_R, R_F)`
-    /// then the dest byte. Resume `pc` is the far side, the same
-    /// post-call `-live-` `make_result_of_lastop` keys. `sub_idx` is
-    /// the jitdriver index resolved from the const-pool `i` operand
-    /// (`blackhole.py bhimpl_recursive_call_*` `@arguments("i")`).
-    pub fn recursive_call_ending_at(&self, end_pc: usize) -> Option<InlineCallSite> {
+    /// A caller suspended in a residual `CALL` (not `BC_INLINE_CALL`) still
+    /// records that pair. Resume uses it to wire the callee's return when
+    /// `inline_call_ending_at` cannot see an inline-call encoding.
+    pub fn result_slot_at_pc(&self, pc: usize) -> Option<(JitArgKind, usize)> {
         let body = self.try_body()?;
-        let code = &body.code;
-        if end_pc > code.len() {
+        let kind = body
+            .resulttypes
+            .as_ref()
+            .and_then(|types| types.get(&pc).copied())?;
+        let dest = *body.code.get(pc.checked_sub(1)?)?;
+        if dest == NO_RETURN_REG {
             return None;
         }
-        let starts = self.startpoints.as_ref()?;
-        for &start in starts {
-            if start >= end_pc {
-                continue;
-            }
-            let Some((mut site, end, jd_reg)) = decode_recursive_call(code, start) else {
-                continue;
-            };
-            if end != end_pc {
-                continue;
-            }
-            let n = self.num_regs_i();
-            if jd_reg < n {
-                continue;
-            }
-            let jd_index = usize::try_from(*body.constants_i.get(jd_reg - n)?).ok()?;
-            site.sub_idx = jd_index;
-            return Some(site);
-        }
-        None
+        let kind = match kind {
+            'i' => JitArgKind::Int,
+            'r' => JitArgKind::Ref,
+            'f' => JitArgKind::Float,
+            _ => return None,
+        };
+        Some((kind, dest as usize))
     }
-}
-
-fn check_callee_return_slot(
-    site: InlineCallSite,
-    callee: &JitCode,
-) -> Result<InlineCallSite, InlineResumeSiteError> {
-    let returns = callee.trailing_return_info().map(|(kind, _)| kind);
-    if returns.is_some() && site.result_slot().map(|(kind, _)| kind) != returns {
-        return Err(InlineResumeSiteError::CalleeReturnSlotMismatch);
-    }
-    Ok(site)
 }
 
 /// Why [`JitCode::inline_resume_site_for`] declined a caller/callee pair.

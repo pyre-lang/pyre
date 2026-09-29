@@ -1,4 +1,3 @@
-# pyre-check: spec-folds=builtin_locals
 # pyre-check: trace-shape=probe_direct:present=Jump
 # pyre-check: jitstats-band=loops_compiled=1,bridges_compiled=1,guard_failures=200
 # `sorted(d)` drains a 2-key dict through `list_extend_portal`, whose

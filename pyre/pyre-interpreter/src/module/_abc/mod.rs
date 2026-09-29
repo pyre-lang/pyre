@@ -10,6 +10,7 @@
 //! `__subclasses__` walk, all recursively, on every single call.
 
 use pyre_object::*;
+use rustpython_wtf8::Wtf8;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // `abc_invalidation_counter` (`app_abc.py`): bumped by every successful
@@ -29,6 +30,165 @@ fn simple_weak_set_type() -> PyObjectRef {
     SIMPLE_WEAK_SET_TYPE
         .get()
         .expect("_abc.SimpleWeakSet must be installed at module init")
+}
+
+/// The `__contains__` `app_abc.py` defines, stashed beside its type as the four
+/// words a caller can move independently: the method itself, the code object it
+/// holds, and the two globals its body resolves at run time.  The class is an
+/// ordinary heap type, so the method is rebindable and the function it holds is
+/// mutable in place; answering natively is only sound while the body a
+/// membership test would reach is still the one written in `app_abc.py`.
+///
+/// The globals are `ref` and `TypeError` — the constructor the probe calls and
+/// the class its handler catches.  That pair is the body's complete global
+/// surface, read off the compiled code object rather than off the source: its
+/// `LOAD_GLOBAL` operands are exactly those two names, and it declares no free
+/// variables, no cell variables and no defaults.
+///
+/// `ref` is imported by the module, so it is a real entry.  `TypeError` is not:
+/// it resolves through the builtins fallback and the module dict holds no such
+/// key, so what is stashed for it is the module entry that would *shadow*
+/// builtins — `0` while there is none.  A caller who assigns
+/// `__globals__["TypeError"]` moves it off `0` and the comparison declines,
+/// which is the mutation this guards.  The builtins binding the name falls
+/// through to is checked where it is consulted, on the handler's own arm in
+/// [`simple_weak_set_contains`].
+///
+/// What is stored is not those four addresses but a weak reference to each,
+/// [`weak_lifeline`], read back through [`installed_contains_identity`].  A
+/// strong stash would answer the address question by making the object
+/// immortal: rebinding `__contains__` and dropping the last reference to the
+/// old function would still leave it, its code and the module dict its
+/// `__globals__` names alive for the life of the process.  Weakly, a dead
+/// referent reads as "the body is gone", which is the same answer the
+/// comparison wanted, and a live one cannot have had its address reused.
+///
+/// This buys hygiene rather than a behaviour, and the difference is worth
+/// stating: a `__contains__` that is replaced and dropped stays reachable here
+/// and on the reference build alike — measured, still alive after seven full
+/// collections — because a method-cache slot goes on naming it.  What the weak
+/// stash avoids is the one retention no eviction can undo, a root that is
+/// permanent by construction.
+static SIMPLE_WEAK_SET_CONTAINS: std::sync::OnceLock<[usize; 4]> = std::sync::OnceLock::new();
+
+/// A weak reference to `obj`, kept by a root of its own.
+///
+/// Rooting the reference does not root its referent — that is the whole point —
+/// so the address stays readable while the object lives without the stash being
+/// the reason it lives.
+fn weak_lifeline(obj: PyObjectRef) -> Option<usize> {
+    let lifeline = pyre_interpreter::module::_weakref::interp__weakref::descr__new__weakref(
+        pyre_interpreter::module::_weakref::interp__weakref::weakref_type(),
+        &[obj],
+    )
+    .ok()?;
+    root_forever(lifeline);
+    Some(lifeline as usize)
+}
+
+/// The identity [`SIMPLE_WEAK_SET_CONTAINS`] recorded, as addresses again.
+///
+/// `None` once any referent has died, because an object the class no longer
+/// holds cannot be the body a membership test would reach.  A `0` entry is a
+/// word that was absent at install time — the `TypeError` shadow — and stays
+/// absent here rather than becoming a dead reference.
+fn installed_contains_identity() -> Option<(usize, usize, usize, usize)> {
+    let lifelines = SIMPLE_WEAK_SET_CONTAINS.get()?;
+    let mut words = [0usize; 4];
+    for (word, &lifeline) in words.iter_mut().zip(lifelines.iter()) {
+        if lifeline == 0 {
+            continue;
+        }
+        let referent = pyre_interpreter::module::_weakref::interp__weakref::dereference(
+            lifeline as PyObjectRef,
+        );
+        if referent.is_null() {
+            return None;
+        }
+        *word = referent as usize;
+    }
+    Some((words[0], words[1], words[2], words[3]))
+}
+
+/// The weak reference naming the class `TypeError` resolved to at module init,
+/// as [`weak_lifeline`] records it.
+static BUILTIN_TYPE_ERROR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// What `TypeError` names in the builtins the body falls through to.
+///
+/// `None` while there is no reachable builtins module or it holds no such key.
+/// The lookup is the fallback leg of `LOAD_GLOBAL` itself — `space.builtin`
+/// under the default `honor__builtins__=False`, not the `__builtins__` entry of
+/// the module dict.
+fn builtin_type_error() -> Option<PyObjectRef> {
+    let w_dict = pyre_interpreter::baseobjspace::space_builtin_dict();
+    if w_dict.is_null() {
+        return None;
+    }
+    unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(w_dict, "TypeError") }
+}
+
+fn record_builtin_type_error() {
+    if let Some(installed) = builtin_type_error()
+        && let Some(lifeline) = weak_lifeline(installed)
+    {
+        let _ = BUILTIN_TYPE_ERROR.set(lifeline);
+    }
+}
+
+/// Whether `TypeError` still names the class it named when this module loaded.
+///
+/// `false` also when nothing was recorded, which costs a decline rather than an
+/// answer taken on a binding never established.
+fn type_error_names_the_installed_class() -> bool {
+    let Some(&lifeline) = BUILTIN_TYPE_ERROR.get() else {
+        return false;
+    };
+    let mut installed =
+        pyre_interpreter::module::_weakref::interp__weakref::dereference(lifeline as PyObjectRef);
+    if installed.is_null() {
+        return false;
+    }
+    pyre_object::with_roots!(installed => builtin_type_error())
+        .is_some_and(|now| std::ptr::eq(now, installed))
+}
+
+/// The installed `__contains__`, the code object it currently holds and its two
+/// globals, as the tuple [`SIMPLE_WEAK_SET_CONTAINS`] stores.  Anything that is
+/// not a function, or a body missing either global, reads as `(0, 0, 0, 0)`,
+/// which no stash can equal: [`pyre_interpreter::function_get_code`] reads the `code` field
+/// without checking the type, so a `__contains__` rebound to a non-function must
+/// be rejected before the read rather than by comparing what the read returned.
+fn simple_weak_set_contains_identity() -> (usize, usize, usize, usize) {
+    const NONE: (usize, usize, usize, usize) = (0, 0, 0, 0);
+    let Some(method) = (unsafe {
+        pyre_interpreter::baseobjspace::lookup_in_type(
+            simple_weak_set_type(),
+            "__contains__",
+        )
+    }) else {
+        return NONE;
+    };
+    if !unsafe { pyre_interpreter::is_function(method) } {
+        return NONE;
+    }
+    let globals = unsafe { pyre_interpreter::function_get_globals_obj(method) };
+    if globals.is_null() {
+        return NONE;
+    }
+    let global = |name| unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(globals, name) };
+    // `ref` must be there; `TypeError` normally is not, and its absence reads
+    // as `0` rather than as a failure to identify the body.
+    let Some(ref_global) = global("ref") else {
+        return NONE;
+    };
+    let type_error_shadow = global("TypeError").map_or(0, |obj| obj as usize);
+    (
+        method as usize,
+        unsafe { pyre_interpreter::function_get_code(method) as usize },
+        ref_global as usize,
+        type_error_shadow,
+    )
 }
 
 /// `SimpleWeakSet()` — the empty collection `_abc_init` installs and the
