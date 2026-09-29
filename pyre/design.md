@@ -478,10 +478,13 @@ generation debt, but its stated repair is now the right one.
 **Retirement status & uncensused gaps.** The `math`, `str` prefix/search,
 `builtin_fold1`/`builtin_fold2`, `type`/`isinstance`/`issubclass`/`hasattr`,
 `load_type_name_attr`, and unary-op folds have retired as gateway/objspace
-descent reached them (`try_walker_orthodox_*` grew from 18 → 41). Only 43 of
-654 synth fixtures carry a `spec-folds=` header (naming 29 distinct rows; 12
-of 41 rows have zero fixture coupling), so retirement is blocked by descent
-reach, not test headers. One uncensused recognition site remains outside
+descent reached them (`try_walker_orthodox_*` grew from 18 → 41). Fixture
+coverage of a fold is `# pyre-check: trace-shape=`: a code-object name and
+the operations the optimized loop must contain or omit. No fixture carries
+`spec-folds=`; three folds have no trace-shape row because no loop compiles
+both with and without them and differs by an operation (`store_attr_direct`,
+`load_type_attr`, `frame_lasti`), so retirement is blocked by descent reach,
+not test headers. One uncensused recognition site remains outside
 `SPEC_FOLD_ROWS`: `observed_replay_safe_isinstance` in
 `try_execute_residual_call_via_executor_inner`.
 

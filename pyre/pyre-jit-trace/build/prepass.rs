@@ -880,16 +880,19 @@ fn real_main() {
                     "eval",
                     "_get_adapted_tick_counter",
                 ]),
-                // BUILD_MAP 0 residualises `build_map_from_empty_array` /
-                // NewEmptyDict. The portal never calls `newdict_empty` in
-                // source (`pyopcode.py BUILD_MAP` is `space.newdict()`;
-                // pyre's codewriter lowers the opcode to the residual), so
-                // the walker looks the body up by this graph key
-                // (`specialize.rs NEWDICT_DESCENT`).
+                // `space.newbool` (`baseobjspace.py` `newbool`): `if b:
+                // return w_True; else: return w_False`. The residual
+                // wrapper is `dont_look_inside`; these bodies are the
+                // look-inside graphs portal interpret descends.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "opcode_ops",
+                    "bool_value_from_truth",
+                ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
-                    "dictmultiobject",
-                    "newdict_empty",
+                    "boolobject",
+                    "w_bool_from",
                 ]),
                 // The handler landing's `inline_call` target
                 // (`codewriter.rs emit_exc_cell_w_value_inline_call`): the
