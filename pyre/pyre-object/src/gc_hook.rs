@@ -347,7 +347,10 @@ pub fn clear_gc_alloc_young_nonmoving_hook() {
 /// block has to be a root across the call and read back afterwards; a
 /// caller that builds the payload first takes
 /// [`try_gc_alloc_young_nonmoving_no_collect_raw`].
+/// Frames themselves do not move, which is why a live `&mut PyFrame`
+/// across this allocation stays valid.
 ///
+
 /// With no young hook installed this answers exactly as the stable twin.
 ///
 /// Declared llop is `malloc` (`lloperation.py malloc`, flavor `'gc'`).

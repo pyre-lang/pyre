@@ -287,8 +287,7 @@ pub use pyjitpl::{
     resolve_exception_context_hook_address, resolve_symbolic_fnaddr_path,
     setup_frame_from_merge_point, take_standalone_frame, trace_jitcode,
     trace_jitcode_at_resume_framestack, trace_jitcode_at_resume_framestack_allowing_residuals,
-    trace_jitcode_from_merge_point, trace_jitcode_with_args,
-    trace_jitcode_with_args_and_runtime,
+    trace_jitcode_from_merge_point, trace_jitcode_with_args, trace_jitcode_with_args_and_runtime,
 };
 pub use resume_box_reader::{
     BridgeVirtualCache, PendingRefArrayWrite, decode_fieldnum, default_bridge_array_descr,
@@ -1679,7 +1678,8 @@ pub use majit_backend::deadframe::{jitframe_pool_counts, set_jitframe_pool};
 
 static ALLOW_SMALL_REF_RESIDUAL_FN: std::sync::OnceLock<fn(usize) -> bool> =
     std::sync::OnceLock::new();
-static SYMBOLIC_RESIDUAL_FNADDR_FN: std::sync::OnceLock<fn(i64) -> i64> = std::sync::OnceLock::new();
+static SYMBOLIC_RESIDUAL_FNADDR_FN: std::sync::OnceLock<fn(i64) -> i64> =
+    std::sync::OnceLock::new();
 static BH_PORTAL_FRAME_FN: std::sync::OnceLock<fn() -> i64> = std::sync::OnceLock::new();
 
 /// Residuals whose `Ref` argument is a small integer word (a shadow-stack

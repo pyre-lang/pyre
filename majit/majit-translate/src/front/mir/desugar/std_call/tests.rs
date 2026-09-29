@@ -207,16 +207,16 @@ fn emit_item_interior_stamps_annotation_when_parent_array_is_known() {
 #[test]
 fn user_vec_deref_is_not_container_identity() {
     let slice_ty = TyRef::Other(
-        serde_json::json!({
+        (serde_json::json!({
             "Ref": [null, {"Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]}, "Shared"]
         })
-        .into(),
+        .into()),
     );
     let i64_ty = TyRef::Other(
-        serde_json::json!({
+        (serde_json::json!({
             "Ref": [null, {"Scalar": {"Integer": {"Signed": "I64"}}}, "Shared"]
         })
-        .into(),
+        .into()),
     );
 
     let (llbc, call) = deref_impl_fixture(&["foo", "Vec"]);

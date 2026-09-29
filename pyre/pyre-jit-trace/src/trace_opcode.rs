@@ -56,6 +56,7 @@ pub(crate) extern "C" fn normalize_raise_varargs_jit(
         pyre_interpreter::call::set_last_exec_ctx(frame_ctx);
     }
 
+    let mut exc = exc;
     let mut cause = if raw_cause.is_null() {
         None
     } else {
@@ -90,16 +91,25 @@ pub(crate) extern "C" fn normalize_raise_varargs_jit(
                 return err;
             }
             let roots = pyre_object::gc_roots::push_roots();
-            let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = roots.pin_root(exc);
-            let cause_pins = cause.as_mut().map(|c| c.pin(&roots));
+            let base = roots.publish(&[
+                exc,
+                cause.map_or(std::ptr::null_mut(), |c| c.as_pyobject_ref()),
+            ]);
+            roots.normalize(base, 2);
             let result = {
                 let _plain_guard = pyre_interpreter::call::force_plain_eval();
                 pyre_interpreter::call::call_function_impl_result(roots.get(exc_slot), &[])
             };
-            let exc = roots.get(exc_slot);
-            if let (Some(c), Some(pins)) = (cause.as_mut(), cause_pins) {
-                c.reload(&roots, pins);
+            exc = roots.get(base);
+            if cause.is_some() {
+                let forwarded = roots.get(base + 1);
+                cause = if forwarded.is_null() {
+                    None
+                } else {
+                    Some(pyre_interpreter::eval::RaiseCauseRef::from_pyobject_ref(
+                        forwarded,
+                    ))
+                };
             }
             match result {
                 Ok(obj) if pyre_object::is_exception(obj) => obj,
@@ -3299,7 +3309,7 @@ mod tests {
     fn normalize_raise_varargs_jit_null_frame_still_publishes_pending_exception() {
         pyre_interpreter::test_hooks::install_hash_hook();
         clear_pending_jit_exception();
-        let execution_context = pyre_interpreter::PyExecutionContext::default();
+        let execution_context = pyre_interpreter::alloc_execution_context();
         let exc_class = unsafe {
             pyre_object::w_dict_getitem_str(execution_context.get_builtin_dict(), "ValueError")
         }

@@ -512,12 +512,15 @@ pub struct TraceCtx {
     /// from.  Set by both close paths; `None` when the trace did not close on
     /// a merge point.
     pub(crate) close_greens: Option<(Vec<i64>, Vec<i64>, Vec<i64>, Vec<GreenType>)>,
-    /// Current portal green banks, re-read from the merge-point registers
-    /// at Finish so a Halt after a green write still has the live values.
+    /// `pyjitpl.py MIFrame.opimpl_jit_merge_point` `greenboxes` at the last
+    /// depth-0 merge point, in `(ints, refs, floats)` banks.
+    /// `bhimpl_jit_merge_point` / `reached_loop_header` /
+    /// `current_merge_points` keep those boxes; a later `-live-` may drop
+    /// the registers. Finish still prefers a live write into the same slot.
     pub(crate) live_portal_greens: Option<(Vec<i64>, Vec<i64>, Vec<i64>, Vec<GreenType>)>,
     /// Merge-point green register bytes, declaration order per bank.
-    /// Abort / SegmentedLoop re-read those slots off the live frame the
-    /// way `snapshot_live_portal_greens` does at Finish.
+    /// Late snapshots index `live_portal_greens` with these; a still-live
+    /// slot (a write after the merge point) replaces that word.
     pub(crate) portal_green_regs_i: Vec<u8>,
     pub(crate) portal_green_regs_r: Vec<u8>,
     pub(crate) portal_green_regs_f: Vec<u8>,
@@ -999,6 +1002,10 @@ pub struct TraceCtx {
     pub(crate) bridge_exception_resume_pc: Option<usize>,
     /// `JitCode` index of the frame that holds `bridge_exception_resume_pc`.
     pub(crate) bridge_exception_resume_jitcode: Option<i32>,
+    /// `SAVE_EXC_CLASS` op from `_prepare_exception_resumption`.
+    /// `prepare_resume_from_failure` restores both this and
+    /// `bridge_saved_exc_op` as `RESTORE_EXCEPTION`.
+    pub(crate) bridge_saved_exc_class_op: Option<OpRef>,
     /// `SAVE_EXCEPTION` op from `_prepare_exception_resumption`. The
     /// walker reads it as the handler's exception box when the guard
     /// was already recorded. `reached_loop_header` consumes it with
@@ -2672,6 +2679,7 @@ impl TraceCtx {
             bridge_exception_source_jitcode: None,
             bridge_exception_resume_pc: None,
             bridge_exception_resume_jitcode: None,
+            bridge_saved_exc_class_op: None,
             bridge_saved_exc_op: None,
             replace_frames: None,
             virtualref_boxes: Vec::new(),
@@ -2781,6 +2789,7 @@ impl TraceCtx {
             bridge_exception_source_jitcode: None,
             bridge_exception_resume_pc: None,
             bridge_exception_resume_jitcode: None,
+            bridge_saved_exc_class_op: None,
             bridge_saved_exc_op: None,
             replace_frames: None,
             virtualref_boxes: Vec::new(),
@@ -3096,6 +3105,7 @@ impl TraceCtx {
     /// `SAVE_EXCEPTION` producer.
     pub fn consume_bridge_exception_resume(&mut self) {
         self.bridge_exception_resume_prepared = false;
+        self.bridge_saved_exc_class_op = None;
         self.bridge_saved_exc_op = None;
         self.bridge_exception_resume_pc = None;
         self.bridge_exception_resume_jitcode = None;
@@ -3700,10 +3710,11 @@ impl TraceCtx {
 
     /// Green banks `warmspot.py handle_jitexception` assigns after a
     /// close. Prefer the merge-point snapshot (`close_greens`), then the
-    /// live registers re-read after a later green write, then the
-    /// trace-start header. A missing bank is a missing snapshot:
-    /// `warmspot.py` `getattr(e, attrname)[count]` fails on a short list
-    /// rather than inventing a pc-only `ContinueRunningNormally`.
+    /// last depth-0 `greenboxes` (`live_portal_greens` /
+    /// `opimpl_jit_merge_point`), then the trace-start header. A missing
+    /// bank is a missing snapshot: `warmspot.py`
+    /// `getattr(e, attrname)[count]` fails on a short list rather than
+    /// inventing a pc-only `ContinueRunningNormally`.
     pub fn portal_resume_args(&self) -> crate::jitexc::ContinueRunningNormallyArgs {
         if let Some((ints, refs, floats, _)) = self.close_greens.clone() {
             return crate::jitexc::ContinueRunningNormallyArgs::from_green_banks(
@@ -3727,12 +3738,16 @@ impl TraceCtx {
         )
     }
 
-    /// Re-read declaration-order greens off a live frame's registers.
+    /// Snapshot declaration-order greens for `ContinueRunningNormally`.
     ///
-    /// `warmspot.py handle_jitexception` takes those values from
-    /// `jitexc.py ContinueRunningNormally`. A green write after the last
-    /// merge point lives in the merge-point's register (the `join_merge`
-    /// header slot for a loop-carried green).
+    /// `opimpl_jit_merge_point` already stored `greenboxes` in
+    /// `live_portal_greens`. A still-live register (a write after that
+    /// opcode, `kind` / `is_being_profiled`) replaces the matching word.
+    /// A later `-live-` (catch-handler liveness or a residual CALL's
+    /// trailing marker) may have dropped the slot: keep the stored
+    /// merge-point word. Panic only when both the register and that
+    /// snapshot are missing — `bhimpl_jit_merge_point` reads the greens
+    /// at the opcode itself.
     pub fn snapshot_portal_greens_from_frame(
         &mut self,
         ints: &[Option<OpRef>],
@@ -3745,13 +3760,22 @@ impl TraceCtx {
         {
             return;
         }
-        fn read(ctx: &TraceCtx, bank: &[Option<OpRef>], regs: &[u8], what: &str) -> Vec<i64> {
+        let stored = self.live_portal_greens.clone();
+        fn read(
+            ctx: &TraceCtx,
+            bank: &[Option<OpRef>],
+            regs: &[u8],
+            stored: Option<&[i64]>,
+            what: &str,
+        ) -> Vec<i64> {
             regs.iter()
-                .map(|&reg| {
+                .enumerate()
+                .map(|(i, &reg)| {
                     bank.get(reg as usize)
                         .copied()
                         .flatten()
                         .and_then(|op| ctx.box_bits(op))
+                        .or_else(|| stored.and_then(|s| s.get(i).copied()))
                         .unwrap_or_else(|| {
                             panic!(
                                 "merge-point green {what} register {reg} must be live \
@@ -3763,15 +3787,32 @@ impl TraceCtx {
         }
         // The merge point that set `portal_green_regs_*` wrote
         // `live_portal_greens` with its driver's spec in the same step.
-        let spec = self
-            .live_portal_greens
+        let spec = stored
             .as_ref()
             .map(|(_, _, _, spec)| spec.clone())
             .unwrap_or_default();
         self.live_portal_greens = Some((
-            read(self, ints, &self.portal_green_regs_i, "int"),
-            read(self, refs, &self.portal_green_regs_r, "ref"),
-            read(self, floats, &self.portal_green_regs_f, "float"),
+            read(
+                self,
+                ints,
+                &self.portal_green_regs_i,
+                stored.as_ref().map(|(i, _, _, _)| i.as_slice()),
+                "int",
+            ),
+            read(
+                self,
+                refs,
+                &self.portal_green_regs_r,
+                stored.as_ref().map(|(_, r, _, _)| r.as_slice()),
+                "ref",
+            ),
+            read(
+                self,
+                floats,
+                &self.portal_green_regs_f,
+                stored.as_ref().map(|(_, _, f, _)| f.as_slice()),
+                "float",
+            ),
             spec,
         ));
     }
@@ -3803,12 +3844,32 @@ impl TraceCtx {
     }
 
     /// Re-read merge-point red registers off a live frame (`prepare_list_of_boxes`).
+    ///
+    /// A later `-live-` may have dropped a listed slot. Drop the
+    /// previous snapshot rather than panicking or feeding stale boxes
+    /// to `reached_loop_header`. Panic only when a listed register is
+    /// empty at the merge point itself.
     pub fn snapshot_portal_reds_from_frame(
         &mut self,
         ints: &[Option<OpRef>],
         refs: &[Option<OpRef>],
         floats: &[Option<OpRef>],
     ) {
+        fn slot_live(bank: &[Option<OpRef>], regs: &[u8]) -> bool {
+            regs.iter()
+                .all(|&reg| bank.get(reg as usize).copied().flatten().is_some())
+        }
+        if !slot_live(ints, &self.portal_red_regs_i)
+            || !slot_live(refs, &self.portal_red_regs_r)
+            || !slot_live(floats, &self.portal_red_regs_f)
+        {
+            // A later `-live-` dropped a listed red. Drop the previous
+            // snapshot rather than feeding stale boxes to
+            // `reached_loop_header` (`prepare_list_of_boxes` copies
+            // only at the merge point itself).
+            self.live_portal_reds = None;
+            return;
+        }
         fn read(bank: &[Option<OpRef>], regs: &[u8], what: &str, ty: Type) -> Vec<(OpRef, Type)> {
             regs.iter()
                 .map(|&reg| {
@@ -3835,9 +3896,10 @@ impl TraceCtx {
     /// Header-revisit close: copy the live portal greens into
     /// `close_greens` when the merge point did not write its own.
     ///
-    /// Callers re-read `last_mp_green_*` first (`snapshot_live_portal_greens`
+    /// Callers refresh `live_portal_greens` first (`snapshot_live_portal_greens`
     /// on Finish / Abort / SegmentedLoop / too-long / last-portal-pop, or
-    /// `MetaInterp::close_header_revisit` on the generated fast path).
+    /// `MetaInterp::close_header_revisit` on the generated fast path). A
+    /// dead register keeps the merge-point `greenboxes`.
     pub fn adopt_live_greens_as_close(&mut self) {
         if self.close_greens.is_none() {
             self.close_greens = self.live_portal_greens.clone();
@@ -7698,10 +7760,11 @@ impl TraceCtx {
             // return self.opimpl_getarrayitem_gc_i(arraybox, indexbox, adescr)
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            return (
-                self.vable_getarrayitem_int_descr(array_opref, index, adescr),
-                None,
-            );
+            let op = self.vable_getarrayitem_int_descr(array_opref, index, adescr.clone());
+            let value = self.concrete_of_opref(op).or_else(|| {
+                self.array_live_value(array_opref, index_runtime_value, &adescr, Type::Int)
+            });
+            return (op, value);
         }
         // pyjitpl.py:1170,1177,1184,1228 — the reader asserts the shadow is
         // coherent; it never repairs it.
@@ -7946,12 +8009,18 @@ impl TraceCtx {
             );
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr);
+            let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr.clone());
             if let Some(v) = fwd {
                 self.set_opref_concrete(item, v);
                 return (item, Some(v));
             }
-            return (item, None);
+            let loaded = self.concrete_of_opref(item).or_else(|| {
+                self.array_live_value(array_opref, index_runtime_value, &adescr, Type::Ref)
+            });
+            if let Some(v) = loaded {
+                self.set_opref_concrete(item, v);
+            }
+            return (item, loaded);
         }
         let flat_idx = self.get_arrayitem_vable_index(pc, index, index_runtime_value, &fdescr);
         let entry = flat_idx.and_then(|flat_idx| self.vable_box_result_at(flat_idx));
@@ -8032,10 +8101,11 @@ impl TraceCtx {
         if nonstandard {
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            return (
-                self.vable_getarrayitem_float_descr(array_opref, index, adescr),
-                None,
-            );
+            let op = self.vable_getarrayitem_float_descr(array_opref, index, adescr.clone());
+            let value = self.concrete_of_opref(op).or_else(|| {
+                self.array_live_value(array_opref, index_runtime_value, &adescr, Type::Float)
+            });
+            return (op, value);
         }
         if let Some(flat_idx) =
             self.get_arrayitem_vable_index(pc, index, index_runtime_value, &fdescr)
@@ -8975,6 +9045,68 @@ mod tests {
             _fielddescr: &majit_jitcode::jitcode::BhDescr,
         ) -> f64 {
             self.float_value
+        }
+    }
+
+    /// Test cpu that uses the default `bh_getfield_gc_*` / `bh_setarrayitem_gc_*`
+    /// memory accessors (`llmodel.py`), so a nonstandard vable store/load
+    /// through `field_sanity_load` / `array_store` hits the live array.
+    struct LiveMemTestCpu;
+    impl majit_backend::Backend for LiveMemTestCpu {
+        fn compile_loop(
+            &mut self,
+            _inputargs: &[majit_ir::InputArgRc],
+            _ops: &[majit_ir::OpRc],
+            _token: &majit_backend::JitCellToken,
+        ) -> Result<majit_backend::AsmInfo, majit_backend::BackendError> {
+            unimplemented!("LiveMemTestCpu::compile_loop")
+        }
+        fn compile_bridge(
+            &mut self,
+            _fail_descr: &dyn majit_ir::FailDescr,
+            _inputargs: &[majit_ir::InputArgRc],
+            _ops: &[majit_ir::OpRc],
+            _original_token: &majit_backend::JitCellToken,
+        ) -> Result<majit_backend::AsmInfo, majit_backend::BackendError> {
+            unimplemented!("LiveMemTestCpu::compile_bridge")
+        }
+        fn execute_token(
+            &self,
+            _token: &majit_backend::JitCellToken,
+            _args: &[majit_ir::Value],
+        ) -> majit_backend::DeadFrame {
+            unimplemented!("LiveMemTestCpu::execute_token")
+        }
+        fn get_latest_descr<'a>(
+            &self,
+            _frame: &'a majit_backend::DeadFrame,
+        ) -> &'a dyn majit_ir::FailDescr {
+            unimplemented!("LiveMemTestCpu::get_latest_descr")
+        }
+        fn get_latest_descr_arc(
+            &self,
+            _frame: &majit_backend::DeadFrame,
+        ) -> std::sync::Arc<dyn majit_ir::descr::Descr> {
+            unimplemented!("LiveMemTestCpu::get_latest_descr_arc")
+        }
+        fn get_int_value(&self, _frame: &majit_backend::DeadFrame, _index: usize) -> i64 {
+            unimplemented!("LiveMemTestCpu::get_int_value")
+        }
+        fn get_value_direct(&self, frame: &majit_backend::DeadFrame, slot: usize) -> i64 {
+            self.get_int_value(frame, slot)
+        }
+        fn get_float_value(&self, _frame: &majit_backend::DeadFrame, _index: usize) -> f64 {
+            unimplemented!("LiveMemTestCpu::get_float_value")
+        }
+        fn get_ref_value(
+            &self,
+            _frame: &majit_backend::DeadFrame,
+            _index: usize,
+        ) -> majit_ir::GcRef {
+            unimplemented!("LiveMemTestCpu::get_ref_value")
+        }
+        fn invalidate_loop(&self, _token: &majit_backend::JitCellToken) {
+            unimplemented!("LiveMemTestCpu::invalidate_loop")
         }
     }
 
@@ -11366,6 +11498,55 @@ mod tests {
             false,
         );
         assert_eq!(heap.slots(), [1, 2, 10, 888, 30]);
+    }
+
+    #[test]
+    fn nonstandard_setarrayitem_vable_writes_concrete_array() {
+        // `_opimpl_setarrayitem_vable` nonstandard leg records
+        // `SETARRAYITEM_GC` (`execute_setarrayitem_gc`) then writes the
+        // live vable array (`write_nonstandard_vable_array_item` /
+        // `bhimpl_setarrayitem_vable_*`). The length word is part of
+        // that layout; a headerless C buffer is not.
+        let heap = TwoArrayVable::new(false);
+        let cpu = LiveMemTestCpu;
+        let (mut ctx, vable) = ctx_with_shadow(
+            &heap,
+            &[
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(10),
+                Value::Int(20),
+                Value::Int(30),
+            ],
+        );
+        ctx.set_cpu(Some(&cpu));
+        ctx.set_opref_concrete(vable, Value::Ref(GcRef(heap.ptr() as usize)));
+        let a_descr = heap.info.array_pointer_field_descr(0);
+        let a_item = heap.info.array_item_descr(0);
+        let index = ctx.const_int(0);
+        let stored = ctx.const_int(42);
+        ctx.vable_setarrayitem_checked(
+            true,
+            0,
+            vable,
+            index,
+            0,
+            a_descr,
+            a_item,
+            stored,
+            Value::Int(42),
+            false,
+        );
+        assert_eq!(
+            heap.slots(),
+            [1, 2, 42, 20, 30],
+            "nonstandard setarrayitem_vable must store"
+        );
+        let a_descr = heap.info.array_pointer_field_descr(0);
+        let a_item = heap.info.array_item_descr(0);
+        let (_got, value) =
+            ctx.vable_getarrayitem_int_checked(true, 0, vable, index, 0, a_descr, a_item);
+        assert_eq!(value, Some(Value::Int(42)));
     }
 
     #[test]

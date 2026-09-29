@@ -91,11 +91,13 @@
 //!     array storage (`lltype.py` `_ptr.__setattr__` / `_ptr.__setitem__`;
 //!     `framestate.py` `FrameState.union`) keeps the Array ctor.
 //!   - `ShallowInitBox` — synthetic `Call(SyntheticTransparentCtor)`.
-//!   - `Repeat` / `Len` / `NullaryOp` — synthetic `Call(__array_repeat
-//!     / __len / __nullary_*)`. `new_array_clear` is produced later by
-//!     `do_fixed_newlist_clear`, after the rtyper, so a `[i64; N]`
-//!     repeat stays the `__array_repeat(fill, count)` call here. The
-//!     result type is the dest's `Array<T;N>` so
+//!   - `Repeat` / `Len` / `NullaryOp` — a small literal scalar `[T; N]` Repeat
+//!     is `rffi.CFixedArray` initialisation (`CConfig.in6_addr.s6_addr`):
+//!     the same Array ctor plus per-slot `__pos_i` writes as `Aggregate`
+//!     of N copies of the fill. A large, non-literal, object, or resizable
+//!     repeat stays `__array_repeat` (`rlist.py` `ll_alloc_and_set`).
+//!     `new_array_clear` is produced later by `do_fixed_newlist_clear`.
+//!     The call's result type is the dest's `Array<T;N>` so
 //!     `fixed_repeat_identity` can redirect without a later
 //!     `ArrayRead` / `ArrayWrite` of the same SSA.
 //!
@@ -652,6 +654,7 @@ pub(crate) fn absorb_semantic_program(
             }
             acc.atomic_load_decls.extend(prog.atomic_load_decls);
             // Every crate already shares one table; keep the accumulator's handle.
+            acc.residual_fn_catalog.extend(prog.residual_fn_catalog);
         }
     }
 }
@@ -877,6 +880,12 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             Some(&acc.struct_ids),
         );
         acc.fnptr_field_families = fnptr_field_families;
+        if acc.residual_fn_catalog.is_empty() {
+            for llbc in llbcs {
+                acc.residual_fn_catalog
+                    .extend(crate::residual_shim::catalog_from_llbc(llbc));
+            }
+        }
         acc.struct_fields
             .promote_cross_crate_object_headed_layouts();
         acc.inherited_trait_defaults = inherited_trait_defaults;
@@ -904,6 +913,7 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             fnptr_field_families: Vec::new(),
             inherited_trait_defaults: Vec::new(),
             struct_layouts: Default::default(),
+            residual_fn_catalog: Vec::new(),
         }),
     )
 }
@@ -4303,6 +4313,7 @@ impl CrateLoweringState {
             llbc,
             program_exception_class_hints,
         );
+        llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
         // ── Pass 1: walk type_decls + trait_decls ─────────────────────
         let (
             mut known_struct_names,
@@ -5015,11 +5026,18 @@ impl<'l> CrateLowering<'l> {
             &self.state.raw_alloc_flavor_structs,
             &block_u8,
             self.static_addrs.error_carrier,
+            residual,
             Some(&self.state.struct_fields),
         );
+        // Same STR-view marks `pygraph_initial_block` applies to its own
+        // length shadows, so both read one slot layout.
+        let mut str_views = vec![false; locals.locals.len()];
+        views::mark_param_str_views(&graph.name, &locals, self.llbc, residual, &mut str_views);
         let len_shadow = pair_len_shadows_of(
+            &graph.name,
             locals,
             self.llbc,
+            &[],
             &[],
             &[],
             &[],
@@ -5171,6 +5189,7 @@ impl<'l> CrateLowering<'l> {
             bindings,
             Some(&self.state.binding_graphs),
             cache_leaf,
+            None,
         ) {
             Ok(g) => Ok(finish_lowered_fun_decl_graph(g, fd, llbc)),
             Err(error) => Err(DeclBuildError::Lower {
@@ -5446,7 +5465,8 @@ impl<'l> CrateLowering<'l> {
                 segments,
                 body,
                 fn_id: fd.def_id,
-                bindings: req.bindings,
+                types: req.types,
+                const_generics: req.const_generics,
             }),
             header,
             dont_look_inside: crate::front::llbc_hints::fun_decl_has_harvested_hint(
@@ -5509,6 +5529,7 @@ impl<'l> CrateLowering<'l> {
             &self.state.raw_alloc_flavor_structs,
             &block_u8,
             self.static_addrs.error_carrier,
+            residual,
             Some(&self.state.struct_fields),
         );
         // Local 0 is the return place. A clause-spec body is the FunDecl
@@ -5619,6 +5640,7 @@ impl<'l> CrateLowering<'l> {
             spec.bindings.clone(),
             Some(&self.state.binding_graphs),
             spec.spec.leaf.clone(),
+            Some((spec.spec.types.as_slice(), spec.spec.const_generics.as_slice())),
         ) {
             Ok(g) => finish_lowered_fun_decl_graph(g, fd, llbc),
             Err(e) => {
@@ -5771,6 +5793,7 @@ impl CrateLoweringState {
             fnptr_field_families: Vec::new(),
             inherited_trait_defaults: Vec::new(),
             struct_layouts: self.struct_layouts.clone(),
+            residual_fn_catalog: Vec::new(),
         }
     }
 }
@@ -6220,12 +6243,15 @@ impl SemanticFunctionHeader {
         // `dont_look_inside_return_token` spells a raw address word as
         // `i64` (`history.py` `getkind` of `Ptr`): a primitive scalar
         // pointer, or a declared-Raw ADT pointer
-        // (`raw_ptr_node_is_declared_raw` / `declared_raw_adt_node`).
-        // `scalar_result_token` matches that spelling, including `"()"` so
-        // a `fn(...) -> ()` graph declares `FUNC.RESULT = Void`. `llmemory.py`
-        // `GCREF` is `Ptr(GcOpaqueType)` so `getkind` is `'ref'`; stamp
-        // that token on look-inside graphs too (`call.py` `FUNC.RESULT`).
-        // Ordinary looked-inside aggregate graphs keep FUNC.RESULT unstamped so
+        // (`raw_ptr_node_is_declared_raw` / `declared_raw_adt_node`), and
+        // a pair-slice as `u64`. `scalar_result_token` matches those
+        // spellings, including `"()"` so a `fn(...) -> ()` graph declares
+        // `FUNC.RESULT = Void`. A looked-inside `IntArray::as_slice` /
+        // `fsencode_bytes_w` lowers to a GcArray (`rlist.py` `ll_items`,
+        // `rstr.py` `Array(Char)`); CFG kind is `ref`. `llmemory.py` `GCREF` is
+        // `Ptr(GcOpaqueType)` so `getkind` is `'ref'`; stamp that token on
+        // look-inside graphs too (`call.py` `FUNC.RESULT`). Ordinary
+        // looked-inside aggregate graphs keep FUNC.RESULT unstamped so
         // `func_result_kind` follows the CFG (`flatten.py` `make_return`).
         // Residual and trait-method callees take `stamp_return_token` and
         // keep the token, so a stub matches the call result.
@@ -6245,6 +6271,15 @@ impl SemanticFunctionHeader {
                     gc_struct_ids,
                     raw_alloc_flavor_structs,
                 )
+                && !output_is_pair_slice(&signature.output, llbc, error_carrier)
+                && dont_look_inside_return_container_root(
+                    &signature.output,
+                    llbc,
+                    error_carrier,
+                    gc_struct_ids,
+                    struct_fields,
+                )
+                .is_none()
             {
                 signature_token
             } else if signature_token.as_deref()
@@ -6965,12 +7000,11 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
 
 pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     let type_name = type_name.trim();
-    // A one-word-item Vec is `Ptr(Struct(raw) "RustVec")`
-    // (`rrustvec.rs rust_vec_lltype`); `getkind` of a raw pointer is
-    // `'int'`. Same recognizer as `Bookkeeper::project_rust_vec`.
-    if majit_ir::rvec::rust_vec_item_kind_for_spelling(type_name, crate::layout::target_word_size())
-        .is_some()
-    {
+    // A `Vec<T>` is `Ptr(Struct(raw) "RustVec")` (`rrustvec.rs
+    // rust_vec_lltype`); `getkind` of a raw pointer is `'int'`. Same
+    // header recognizer as `Bookkeeper::project_rust_vec`; item kind
+    // only selects `ll_vec_*`.
+    if majit_ir::rvec::vec_item_spelling(type_name).is_some() {
         return ValueType::Int;
     }
     // `history.py` `getkind` of a raw `Ptr` whose pointee is a non-byte
@@ -7209,13 +7243,41 @@ fn published_struct_field_layout(
     }
 }
 
+/// Canonical `*mut Vec<…>` spelling of a one-word-item Vec header pointer.
+///
+/// `Some` when `ty` is a `Vec` / `VecDeque` / `[T]` (`tyref_rust_vec_layout`)
+/// whose item kind is Int, Ref, or Float. `None` otherwise, including an
+/// item kind the projector does not name — callers then take
+/// [`annotation_struct_field_type`] / [`tyref_to_field_layout_string`].
+pub(in crate::front::mir) fn rust_vec_header_ptr_spelling(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<String> {
+    tyref_rust_vec_layout(ty, llbc)?;
+    match tyref_rust_vec_item_kind(ty, llbc) {
+        Some(majit_ir::rvec::VecItemKind::Int) => {
+            let item =
+                tyref_rust_vec_item_spelling(ty, llbc).unwrap_or_else(|| "usize".to_string());
+            Some(format!("*mut Vec<{item}>"))
+        }
+        // `llmemory.GCREF` / `lltype.Ptr(GcOpaqueType)`. `*mut u8` is
+        // `rffi.CCHARP` (`vec_item_kind_for_spelling` Int); intern of
+        // that spelling is `SomeRustVec` of Integer items and cannot
+        // setbind `for_kind(Ref)` (`rlist.py` `ll_alloc_and_set` of a
+        // pointer item).
+        Some(majit_ir::rvec::VecItemKind::Ref) => Some("*mut Vec<GCREF>".to_string()),
+        Some(majit_ir::rvec::VecItemKind::Float) => Some("*mut Vec<f64>".to_string()),
+        None => None,
+    }
+}
+
 /// Type string `Bookkeeper::project_struct_field_type` consumes for a
-/// declared field. A `Vec` of one-word items is a canonical header-pointer
-/// spelling `project_rust_vec` accepts. An integer item keeps its own
-/// spelling (`usize` / `u64` versus `isize` / `i64`) so that projector can
-/// set `SomeInteger.unsigned`. [`tyref_to_field_layout_string`] writes
-/// `isize`, which annotates as `SomeInteger` and then `len` of the field
-/// raises `'int' has no length`.
+/// declared field. A stored `*mut Vec<T>` / `&Vec<T>` of one-word items is a
+/// canonical header-pointer spelling `project_rust_vec` accepts. An integer
+/// item keeps its own spelling (`usize` / `u64` versus `isize` / `i64`) so
+/// that projector can set `SomeInteger.unsigned`. [`tyref_to_field_layout_string`]
+/// writes `isize`, which annotates as `SomeInteger` and then `len` of the
+/// field raises `'int' has no length`.
 pub(in crate::front::mir) fn annotation_struct_field_type(
     ty: &TyRef,
     llbc: &Llbc,
@@ -7230,7 +7292,9 @@ pub(in crate::front::mir) fn annotation_struct_field_type(
                 tyref_rust_vec_item_spelling(ty, llbc).unwrap_or_else(|| "usize".to_string());
             format!("*mut Vec<{item}>")
         }
-        Some(majit_ir::rvec::VecItemKind::Ref) => "*mut Vec<*mut u8>".to_string(),
+        // Same GCREF header as `rust_vec_header_ptr_spelling`. `*mut u8`
+        // is CCHARP / Address (`vec_item_kind_for_spelling` Int).
+        Some(majit_ir::rvec::VecItemKind::Ref) => "*mut Vec<GCREF>".to_string(),
         Some(majit_ir::rvec::VecItemKind::Float) => "*mut Vec<f64>".to_string(),
         None => {
             // `bookkeeper.py` `getuniqueclassdef` is one ClassDef per class,
@@ -10065,11 +10129,12 @@ impl DeclaredGcFacts {
         &self.field0_parents
     }
 
-    /// `StructId`s whose declared kind is `Gc`.
+    /// `StructId`s on the `GcType` field-0 chain.
     ///
     /// (a) a majit-gc `GcType` impl, (b) field 0 of a `Gc` type, (c) a
     /// type whose field 0 is `Gc`. (b) and (c) run to a fixpoint over
-    /// the field-0 edges. Every other analysed struct or enum is `Raw`.
+    /// the field-0 edges. A type absent from this set is `Raw`
+    /// ([`declared_gckind`]).
     pub(crate) fn gc_struct_ids(&self) -> std::collections::HashSet<majit_ir::descr::StructId> {
         let mut children: std::collections::HashMap<
             majit_ir::descr::StructId,
@@ -10229,6 +10294,22 @@ pub(crate) fn harvest_repr_transparent_struct_ids(
     out
 }
 
+/// Declared `Struct._gckind`: a `GcType` seed (or its field-0 parent) is
+/// `Gc`, every other identity is `Raw`. `history.py getkind` of `Ptr(TO)`
+/// reads `TO._gckind`; the rtyper stamps that from `layout.gckind`.
+pub(crate) fn declared_gckind(
+    sid: majit_ir::descr::StructId,
+    name: &str,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> crate::translator::rtyper::lltypesystem::lltype::GcKind {
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+    if struct_id_is_declared_gc(gc_struct_ids, sid, name) {
+        GcKind::Gc
+    } else {
+        GcKind::Raw
+    }
+}
+
 pub(in crate::front::mir) fn struct_id_for_type_decl(td: &TypeDecl) -> majit_ir::descr::StructId {
     majit_ir::descr::StructId::from_canonical(td.item_meta.name_path_stripped())
 }
@@ -10276,12 +10357,16 @@ fn trait_path_is_majit_gc_gctype(path: &str) -> bool {
     crate_name == Some("majit_gc") && name == Some("GcType")
 }
 
-/// By-value field 0 of a struct, when that field is itself a struct.
+/// By-value field 0 of a struct, when that field is a container that is
+/// itself a struct.
 ///
 /// `lltype.py` `Struct._first_struct` returns the first field only when
 /// `isinstance(FIRSTTYPE, Struct)` and `self._gckind == FIRSTTYPE._gckind`.
 /// That is the only parent relation (`castable`, `_upcast`). An Enum is
-/// never a parent. A reference or raw pointer is not the inlined parent
+/// never a parent. A `repr(transparent)` newtype whose sole non-ZST field
+/// is a scalar is not a container (`tyref_is_container_type`): the value
+/// paint peels it to its inner word, so it is not a Struct in lltype terms.
+/// A reference or raw pointer is not the inlined parent either
 /// (`Struct.__init__` inlines a container only as the first field). `Ref`
 /// and `RawPtr` stay in place here; only an `Adt` node yields an id.
 fn struct_field0_type_decl<'a>(
@@ -10296,6 +10381,9 @@ fn struct_field0_type_decl<'a>(
         return None;
     };
     let field = fields.first()?;
+    if !tyref_is_container_type(&field.ty, llbc) {
+        return None;
+    }
     let node = strip_ty_indirections(tyref_node(&field.ty, llbc)?, llbc)?;
     if node.get("Ref").is_some() || node.get("RawPtr").is_some() {
         return None;
@@ -10361,6 +10449,14 @@ pub(crate) fn harvest_declared_gc_facts(llbc: &Llbc) -> DeclaredGcFacts {
         };
         facts.seeds.push(struct_id_for_type_decl(td));
     }
+    // A closure env is a compiler-synthesized aggregate (`src: Closure`).
+    // The source cannot declare `GcType` on it. RPython has no closure;
+    // the nearest shape is `rtuple.py TupleRepr` = `Ptr(GcStruct)`.
+    for td in llbc.iter_type_decls() {
+        if type_decl_is_closure_env(td) {
+            facts.seeds.push(struct_id_for_type_decl(td));
+        }
+    }
     for td in llbc.iter_type_decls() {
         if type_decl_is_builtin_adt(td) {
             continue;
@@ -10375,12 +10471,12 @@ pub(crate) fn harvest_declared_gc_facts(llbc: &Llbc) -> DeclaredGcFacts {
 
 /// Declared `GcKind` of every struct and enum in `llbcs`, keyed by the
 /// crate-stripped type path. `Gc` follows [`DeclaredGcFacts::gc_struct_ids`]
-/// (the field-0 fixpoint); every other analysed struct or enum is `Raw`.
+/// (the field-0 fixpoint). Every other analysed struct or enum is `Raw`.
 #[cfg(test)]
+
 pub(crate) fn declared_gckind_by_name(
     llbcs: &[Llbc],
 ) -> std::collections::HashMap<String, crate::translator::rtyper::lltypesystem::lltype::GcKind> {
-    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
     let mut facts = DeclaredGcFacts::default();
     for llbc in llbcs {
         facts.absorb(harvest_declared_gc_facts(llbc));
@@ -10399,11 +10495,7 @@ pub(crate) fn declared_gckind_by_name(
                 continue;
             }
             let canon = td.item_meta.name_path_stripped().to_string();
-            let kind = if struct_id_is_declared_gc(&gc, struct_id_for_type_decl(td), &canon) {
-                GcKind::Gc
-            } else {
-                GcKind::Raw
-            };
+            let kind = declared_gckind(struct_id_for_type_decl(td), &canon, &gc);
             out.insert(canon, kind);
         }
     }
@@ -11136,8 +11228,9 @@ pub struct LowerContext<'a> {
     /// Single-function entry points paint with this set, the same one the
     /// whole-program loop computes from `struct_origins`.
     tombstoned_leaves: std::collections::HashSet<String>,
-    /// Structs and enums declared Gc across this one artefact.
-    /// Absence is Raw (`DeclaredGcFacts::gc_struct_ids`).
+    /// Structs and enums on the `GcType` field-0 chain for this artefact.
+    /// A type absent from this set is still `Gc` when it is not raw
+    /// storage (`adt_def_is_raw_storage`).
     gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId>,
     /// `record_struct_id` class objects. `StructFieldRegistry` keeps
     /// `RefCell` query caches, so it is not `Sync`; the field rows live
@@ -11174,6 +11267,18 @@ impl<'a> LowerContext<'a> {
         Self::new_with_dependency_raw_flavors(llbc, &std::collections::HashSet::new())
     }
 
+    /// `new` plus a dependency artefact's flavor-raw classes and
+    /// transparent-scalar kinds (the pair [`link_transparent_scalar_types`]
+    /// publishes). Interpreter/module tests that lower one artefact still
+    /// peel a defining-crate `RootScope`.
+    pub fn new_with_dependency_llbc(llbc: &'a Llbc, dependency: &Llbc) -> Self {
+        llbc.register_transparent_scalar_kinds(discover_transparent_scalar_kinds(dependency));
+        let flavors = crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(
+            std::slice::from_ref(dependency),
+        );
+        Self::new_with_dependency_raw_flavors(llbc, &flavors)
+    }
+
     /// `new` plus the flavor-raw classes of the crates `llbc` links against (`lib.rs` passes the program-wide set to whole-crate lowering).
     pub fn new_with_dependency_raw_flavors(
         llbc: &'a Llbc,
@@ -11194,6 +11299,13 @@ impl<'a> LowerContext<'a> {
         let mut raw_alloc_flavor_structs = inputs.raw_alloc_flavor_structs.clone();
         // Flavor is a program-wide class property; a dependency's raw classes count here too.
         raw_alloc_flavor_structs.extend(dependency_raw_alloc_flavor_structs.iter().cloned());
+        llbc.register_raw_struct_paths(discover_raw_struct_paths(
+            llbc,
+            &gc_struct_ids,
+            &immutable_fields,
+            &raw_alloc_flavor_structs,
+        ));
+        llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
         let (_, _, mut struct_fields, enum_variant_by_discriminant, _, struct_field_attrs, _, _) =
             derive_program_metadata(
                 llbc,
@@ -11708,6 +11820,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         input_bindings.clone(),
         binding_graphs,
         cache_leaf,
+        None,
     )?;
     let graph = finish_lowered_fun_decl_graph(graph, fd, llbc);
     let Some(cache) = binding_graphs else {
@@ -11843,6 +11956,7 @@ use self::framestate::*;
 #[cfg(test)]
 pub(crate) use self::gcroot::identity_type_value;
 use self::gcroot::*;
+pub(crate) use self::lltype::tyref_nullable_str_enum;
 pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;
 pub(crate) use self::operation::signedness_retype_op;
@@ -11855,10 +11969,12 @@ pub(crate) use self::views::inherited_dyn_impl_methods_across;
 pub(crate) use self::views::rust_vec_header_lltype;
 use self::views::*;
 
+pub use self::consteval::link_transparent_scalar_types;
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::consteval::register_ambiguous_impl_foldable_const_lits;
 pub(crate) use self::consteval::{
-    attach_foldable_const_lits, discover_foldable_const_lits, discover_transparent_scalar_kinds,
+    attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_struct_paths,
+    discover_transparent_scalar_kinds, harvest_immutable_fields_from_immutable_statics,
     harvest_named_const_folds, push_named_const_folds, register_foldable_const_lits,
     transparent_scalar_inner_value_for_path, type_flag_for_external_transparent_scalar,
 };
@@ -11867,8 +11983,9 @@ pub(crate) use self::desugar::callee::{
     FnPtrFamilyInputs, collect_fnptr_family_inputs, discover_eval_hook_graphs,
     discover_eval_override_graphs, discover_profilefunc_graphs, discover_profilefunc_spellings,
     fnptr_field_family_member_fn_ids, fnptr_field_under_use, fnptr_struct_field_target,
-    publish_fnptr_field_families_across, release_declared_vable_array_address,
-    resolve_fnptr_field_families, seed_fnptr_field_families, vtable_slot_under_fn_ptr_cast,
+    inherent_callable_rust_path, publish_fnptr_field_families_across,
+    release_declared_vable_array_address, resolve_fnptr_field_families, seed_fnptr_field_families,
+    vtable_slot_under_fn_ptr_cast,
 };
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
@@ -11885,30 +12002,35 @@ pub(crate) use self::gcroot::{
 };
 pub use self::gcroot::{
     PublishedStructBody, PublishedStructField, RootStackState, apply_published_structs,
-    erased_root_bracket_guards, fn_returns_owned_scope, harvest_published_structs,
-    harvest_root_stack_touching_paths, harvest_scope_owning_identities, mark_foreign_scope_owners,
-    scope_owner_identity,
+    erased_root_bracket_guards, fn_returns_owned_scope, function_touches_root_stack,
+    harvest_published_structs, harvest_root_stack_touching_paths, harvest_scope_owning_identities,
+    mark_foreign_scope_owners, pin_roots_published_locals, scope_owner_identity,
+    shadow_stack_erase_status,
 };
 #[cfg(test)]
 pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
+#[cfg(test)]
+pub(crate) use self::lltype::type_decl_nullable_str_enum;
 pub(crate) use self::lltype::{
-    RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS, ThreadLocalRefLlop,
-    adt_head_instantiation_suffix, cached_global_marker_str, charon_array_len_to_string,
-    charon_literal_to_ast_string, charon_type_value_to_ast_string,
+    NullableStrEnum, RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS,
+    ThreadLocalRefLlop, adt_head_instantiation_suffix, cached_global_marker_str,
+    charon_array_len_to_string, charon_literal_to_ast_string, charon_type_value_to_ast_string,
     collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
-    fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
-    gcarray_item_struct_ptr_lltype, harvest_freeze_classes_from_llbcs_with_known,
-    host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
-    int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
-    is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
-    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
+    fixed_array_index_identity, fixed_array_lowers_to_gcarray, fixed_list_reader,
+    fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation, gcarray_item_struct_ptr_lltype,
+    harvest_freeze_classes_from_llbcs_with_known, host_rthread_threadlocalref_llop,
+    impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind,
+    is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name,
+    is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,
+    is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
     is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
     is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
-    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
-    seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_ref_adt_id,
-    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
+    resolve_trait_assoc_type, same_nominal_adt, seed_program_exception_class_hints,
+    stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
+    type_arg_is_concrete, type_decl_adt_tyref, type_decl_ref_adt_id, type_decl_ref_builtin,
+    type_decl_ref_generics, tyref_is_fat_dyn, tyref_to_value_type, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -12135,6 +12257,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     input_bindings: crate::front::repr_binding::BindingKey,
     binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
     cache_leaf: String,
+    spec_instantiation: Option<(&[serde_json::Value], &[serde_json::Value])>,
 ) -> Result<FunctionGraph, LowerError> {
     // A clause specialization's readable name (`RDict::new__spec_…`) is
     // known to the caller. The body is still the template `FunDecl`, so
@@ -12402,12 +12525,10 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             // matcher sees the switch, leaving the plain 0/1 pair.
             // Untouched graphs skip this and keep their single
             // end-of-lowering simplify, byte-identical.
-            let guard_words = lo.guard_word_vars.clone();
             simplify_lowered_graph_expanding(
                 &mut lo.graph,
                 struct_field_attrs,
                 false,
-                &guard_words,
                 &expand_inline_struct,
                 func_hints,
             )?;
@@ -12980,12 +13101,10 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         {
             crate::model::clear_unreachable_blocks(&mut lo.graph);
         }
-        let guard_words = lo.guard_word_vars.clone();
         simplify_lowered_graph_expanding(
             &mut lo.graph,
             struct_field_attrs,
             true,
-            &guard_words,
             &expand_inline_struct,
             func_hints,
         )?;
@@ -13052,12 +13171,10 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         // so untouched graphs keep their single end-of-lowering simplify.
         if abort_messages_melted > 0 || collapse_panic_message_chains(&mut lo.graph) > 0 {
             crate::model::clear_unreachable_blocks(&mut lo.graph);
-            let guard_words = lo.guard_word_vars.clone();
             simplify_lowered_graph_expanding(
                 &mut lo.graph,
                 struct_field_attrs,
                 true,
-                &guard_words,
                 &expand_inline_struct,
                 func_hints,
             )?;
@@ -13138,6 +13255,9 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             if let Some(cache) = gc_root_effects {
                 lo.set_gc_root_effects(cache);
             }
+            if let Some((types, consts)) = spec_instantiation {
+                lo.set_spec_instantiation(types, consts);
+            }
             // Back-edge targets (loop headers); empty for an acyclic body, in
             // which case `lower_framestate` reduces exactly to the two-pass
             // RPO walk.  Treat the threaded lowering and its shared
@@ -13212,6 +13332,9 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     if let Some(cache) = gc_root_effects {
         lo.set_gc_root_effects(cache);
     }
+    if let Some((types, consts)) = spec_instantiation {
+        lo.set_spec_instantiation(types, consts);
+    }
     match lo.lower(BlockOrder::Linear) {
         Ok(()) => {
             finish(&mut lo)?;
@@ -13272,6 +13395,9 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             }
             lo.fn_id = fd.def_id;
             lo.cache_leaf = cache_leaf;
+            if let Some((types, consts)) = spec_instantiation {
+                lo.set_spec_instantiation(types, consts);
+            }
             lo.lower(BlockOrder::ReversePostorder)?;
             finish(&mut lo)?;
             Ok(lo.graph)
@@ -13828,12 +13954,10 @@ pub(crate) fn emit_rust_vec_drop_if_allocated(
     graph.block_mut(bb_id).operations.push(SpaceOperation {
         result: None,
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: rust_vec_helper_segments(majit_ir::rvec::VecOp::Free, kind),
-                resolved_path: None,
-                fun_decl_id: None,
-                specialization: crate::parse::GraphSpecialization::Regular,
-            },
+            target: CallTarget::function_path(rust_vec_helper_segments(
+                majit_ir::rvec::VecOp::Free,
+                kind,
+            )),
             args: crate::model::call_args(vec![header.clone()]),
             result_ty: ValueType::Void,
         },
