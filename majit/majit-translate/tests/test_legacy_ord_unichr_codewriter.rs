@@ -204,6 +204,7 @@ fn skip_arm_unichr_call_codewrites_without_int_unichr() {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: GraphSpecialization::Regular,
+                    generic_rust_args: Vec::new(),
                 },
                 args: call_args(vec![input]),
                 result_ty: ValueType::Int,

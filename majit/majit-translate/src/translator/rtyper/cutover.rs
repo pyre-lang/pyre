@@ -51,7 +51,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::annotator::model::SomeObjectTrait;
-use crate::codewriter::type_state::{ConcreteType, valuetype_to_concrete};
+use crate::codewriter::type_state::{ConcreteType, valuetype_to_concrete, valuetype_to_concrete_for_legacy};
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{
     AlwaysInline, Block, BlockKey, BlockRef, BlockRefExt, ConstValue, Constant, GraphFunc,
@@ -6367,6 +6367,28 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
         &[],
         LowLevelType::Address,
     ),
+    // Compiled-loop CRN park helpers (`pyjitpl.py` `_establish_nullity`).
+    // They live in `pyre-jit-trace`, outside the interpreter minting
+    // closure, so `eval_loop_jit` residualizes them
+    // (`extfunc.py` `register_external` / `rlib/jit.py` `dont_look_inside`).
+    (
+        &[
+            "pyre_jit_trace",
+            "jitcode_dispatch",
+            "rewind_foriter_cache_park",
+        ],
+        &["frame"],
+        LowLevelType::Bool,
+    ),
+    (
+        &[
+            "pyre_jit_trace",
+            "jitcode_dispatch",
+            "push_resume_send_none_if_parked",
+        ],
+        &["frame"],
+        LowLevelType::Bool,
+    ),
 ];
 
 /// True when `segments` is a [`NO_EFFECT_EXTERNALS`] path.
@@ -6479,6 +6501,34 @@ fn register_residual_signature_external(
 /// Register one opaque external through the annotator-only stub carrier.
 /// The caller retains ownership of which table or synthetic path declares
 /// the external; this helper keeps their registration semantics identical.
+fn register_opaque_external_ref_result(
+    registry: &CallRegistry,
+    segments: &[&str],
+    argnames: &[&str],
+) {
+    let signature = Signature::new(
+        argnames.iter().map(|n| (*n).to_string()).collect(),
+        None,
+        None,
+    );
+    let s_result = crate::codewriter::annotation_state::valuetype_to_someshell(
+        &crate::model::ValueType::Ref(None),
+    )
+    .expect("Ref(None) shells to a definite SomeInstance");
+    let stub_pygraph = build_stub_pygraph_with_result_shell(
+        segments.last().copied().unwrap_or_default().to_string(),
+        signature.clone(),
+        s_result.clone(),
+    );
+    let key = FunctionPathKey::from_segments(segments.iter().map(|s| s.to_string()));
+    if alias_existing_lookup(registry, &key) {
+        return;
+    }
+    registry
+        .get_or_register(key, signature)
+        .install_external_stub(stub_pygraph, s_result);
+}
+
 fn register_opaque_external(
     registry: &CallRegistry,
     segments: &[&str],
@@ -6723,6 +6773,18 @@ pub(crate) fn register_foreign_stdlib_externals(registry: &CallRegistry) {
     for (segments, argnames, argtype_index) in ATOMIC_PTR_ARGTYPE_EXTERNALS {
         register_opaque_external_argtype(registry, segments, argnames, *argtype_index);
     }
+    // `AtomicPtr::compare_exchange` returns `Result<*mut T, *mut T>`,
+    // a real ADT the caller matches on (`dont_look_inside_return_token`
+    // of a non-carrier Result). The residual shell is classdef-less
+    // `SomeInstance` (`residual_return_shell` `"ref"`), which unions
+    // with the dest Result via the classdef-less widen arm
+    // (`binaryop.py`). `specialize:argtype` of `new` would annotate
+    // `*mut T` and fail the Result dest.
+    register_opaque_external_ref_result(
+        registry,
+        &["sync", "atomic", "AtomicPtr", "compare_exchange"],
+        &["self", "current", "new", "success", "failure"],
+    );
     register_saturating_arith_externals(registry);
     // `<[T]>::to_vec` leftover the pair-slice rewrite did not retarget
     // (`front::mir` `is_slice_to_vec` only fires on an enabled pair
@@ -7354,12 +7416,14 @@ fn drive_lifted_subject(
 
     if do_rtype {
         select_rtyped_representatives(&mut value_to_var, &value_to_var_candidates, Some(&rtyper))?;
+        let harvest = call_registry.bookkeeper().raw_alloc_flavor_structs();
         reconcile_projection_aliases(
             legacy,
             &mut value_to_var,
             &mut constant_hlvalues,
             &mut constant_concretetypes,
             Some(&rtyper),
+            &harvest,
         );
         map_block_inputargs_from_flowspace(legacy, &block_map, &mut value_to_var);
         stamp_startblock_input_twins(legacy, &value_to_var, Some(&rtyper));
@@ -7689,6 +7753,213 @@ fn seed_regular_lift(
     Ok(RegularSeed::Cached(lifted))
 }
 
+/// Adapter side tables of a regular lift whose `GraphRef` already lives
+/// on `FunctionDesc` (`description.py FunctionDesc.cachedgraph` /
+/// `source_template`). Stashing the full `FlowspaceAdapterOutput` would
+/// keep a second owner of that graph.
+struct RegularLiftTables {
+    value_to_var: LegacyToTyped,
+    value_to_var_candidates: LegacyToTypedCandidates,
+    constant_concretetypes: HashMap<Variable, LowLevelType>,
+    constant_hlvalues: HashMap<Variable, Hlvalue>,
+    block_map: HashMap<crate::model::BlockId, crate::flowspace::model::BlockRef>,
+}
+
+/// On-demand regular lifts for the two-phase prepass.
+///
+/// Upstream `annrpython.py` `RPythonAnnotator.build_types` /
+/// `addpendingblock` / `complete` drive graphs from
+/// `description.py FunctionDesc.cachedgraph` on demand; nothing
+/// pre-builds every graph. The `registry` pointer is only dereferenced
+/// while a Pending intercept is live; `RestoreRegularSources` replaces
+/// unused Pendings after Phase A (and on unwind).
+struct LazyRegularCtx {
+    registry: *const CallRegistry,
+    function_graphs: crate::codewriter::call::GraphStore,
+    tables: RefCell<HashMap<crate::parse::CallPath, RegularLiftTables>>,
+    lifted: RefCell<HashSet<crate::parse::CallPath>>,
+    phase_a_reasons: RefCell<Vec<String>>,
+}
+
+impl LazyRegularCtx {
+    fn registry(&self) -> &CallRegistry {
+        // SAFETY: unused Pending intercepts are replaced after Phase A
+        // (`drop(restore_regular)`) and on unwind. A consumed Pending
+        // is `SourceGraph::Built` and no longer holds this pointer.
+        unsafe { &*self.registry }
+    }
+}
+
+struct RestoreRegularSources {
+    saved: Vec<(
+        Rc<RefCell<crate::annotator::description::FunctionDesc>>,
+        Option<crate::annotator::description::SourceGraph>,
+    )>,
+}
+
+impl Drop for RestoreRegularSources {
+    fn drop(&mut self) {
+        // Eager `seed_regular_lift` binds the unsimplified lift as the
+        // None-key and leaves the harvest `source_template` in the
+        // code-object slot. A consumed Pending would otherwise leave
+        // `SourceGraph::Built(lift)` there. Always put the saved slot
+        // back after Phase A (unused Pending *and* consumed Built).
+        for (desc_rc, old) in self.saved.drain(..) {
+            *desc_rc.borrow().source_graph.borrow_mut() = old;
+        }
+    }
+}
+
+fn regular_desc_pygraph(
+    call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    path: &crate::parse::CallPath,
+) -> Option<Rc<PyGraph>> {
+    let entry = origin_function_entry(call_registry, function_graphs, path)?;
+    let desc = entry.function_desc.borrow();
+    desc.cached_none_key()
+        .or_else(|| desc.built_source_template())
+}
+
+fn take_or_lift_regular(
+    path: &crate::parse::CallPath,
+    legacy: &LegacyGraph,
+    call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    ctx: &LazyRegularCtx,
+) -> Result<RegularSeed, TyperError> {
+    let tables = ctx.tables.borrow_mut().remove(path);
+    if let Some(tables) = tables {
+        let Some(pygraph) = regular_desc_pygraph(call_registry, function_graphs, path) else {
+            return seed_regular_lift(legacy, call_registry, function_graphs, path);
+        };
+        let Some(entry) = origin_function_entry(call_registry, function_graphs, path) else {
+            return seed_regular_lift(legacy, call_registry, function_graphs, path);
+        };
+        let desc = entry.function_desc.borrow();
+        if let Some(cached) = desc.cached_none_key() {
+            if !Rc::ptr_eq(&cached.graph, &pygraph.graph) {
+                drop(desc);
+                return seed_regular_lift(legacy, call_registry, function_graphs, path);
+            }
+        } else {
+            let provided = wrap_regular_pygraph(legacy, &pygraph.graph, &desc);
+            desc.record_none_key_graph_from(provided)
+                .map_err(|err| TyperError::message(err.to_string()))?;
+        }
+        let Some(cached) = desc.cached_none_key() else {
+            drop(desc);
+            return seed_regular_lift(legacy, call_registry, function_graphs, path);
+        };
+        if !Rc::ptr_eq(&cached.graph, &pygraph.graph) {
+            drop(desc);
+            return seed_regular_lift(legacy, call_registry, function_graphs, path);
+        }
+        return Ok(RegularSeed::Cached(FlowspaceAdapterOutput {
+            graph: pygraph.graph.clone(),
+            value_to_var: tables.value_to_var,
+            value_to_var_candidates: tables.value_to_var_candidates,
+            constant_concretetypes: tables.constant_concretetypes,
+            constant_hlvalues: tables.constant_hlvalues,
+            block_map: tables.block_map,
+        }));
+    }
+    seed_regular_lift(legacy, call_registry, function_graphs, path)
+}
+
+fn install_lazy_regular_pending(
+    paths: &[&crate::parse::CallPath],
+    call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    ctx: &Rc<LazyRegularCtx>,
+    restore: &mut RestoreRegularSources,
+) {
+    let mut installed: HashSet<*const RefCell<crate::annotator::description::FunctionDesc>> =
+        HashSet::new();
+    for path in paths.iter() {
+        if crate::codewriter::call::is_access_directly_path(path) {
+            continue;
+        }
+        let Some(legacy) = function_graphs.get(path) else {
+            continue;
+        };
+        let Some(entry) = origin_function_entry(call_registry, function_graphs, path) else {
+            continue;
+        };
+        let desc_ptr = Rc::as_ptr(&entry.function_desc);
+        if !installed.insert(desc_ptr) {
+            continue;
+        }
+        {
+            let desc = entry.function_desc.borrow();
+            if matches!(
+                &*desc.source_graph.borrow(),
+                Some(crate::annotator::description::SourceGraph::External { .. })
+            ) {
+                continue;
+            }
+        }
+        let old = entry
+            .function_desc
+            .borrow()
+            .source_graph
+            .borrow_mut()
+            .take();
+        restore.saved.push((entry.function_desc.clone(), old));
+        let desc_rc = entry.function_desc.clone();
+        let desc_for_pending = Rc::clone(&desc_rc);
+        let path = (*path).clone();
+        let ctx = Rc::clone(ctx);
+        let pending = crate::annotator::description::SourceGraph::new(move || {
+            let registry = ctx.registry();
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace(
+                    &legacy, registry,
+                )
+            }));
+            match attempt {
+                Ok(Ok(lifted)) => {
+                    let provided =
+                        wrap_regular_pygraph(&legacy, &lifted.graph, &desc_for_pending.borrow());
+                    let FlowspaceAdapterOutput {
+                        graph: _,
+                        value_to_var,
+                        value_to_var_candidates,
+                        constant_concretetypes,
+                        constant_hlvalues,
+                        block_map,
+                    } = lifted;
+                    ctx.tables.borrow_mut().insert(
+                        path.clone(),
+                        RegularLiftTables {
+                            value_to_var,
+                            value_to_var_candidates,
+                            constant_concretetypes,
+                            constant_hlvalues,
+                            block_map,
+                        },
+                    );
+                    ctx.lifted.borrow_mut().insert(path.clone());
+                    Ok(provided)
+                }
+                other => {
+                    let reason = phase_a_failure_reason(&other)
+                        .unwrap_or_else(|| "annotate Err: lazy regular lift failed".to_string());
+                    record_phase_a_skip(
+                        registry,
+                        &ctx.function_graphs,
+                        &path,
+                        reason.clone(),
+                        &mut ctx.phase_a_reasons.borrow_mut(),
+                    );
+                    Err(reason)
+                }
+            }
+        });
+        desc_rc.borrow().set_source_graph(pending);
+    }
+}
+
 /// Annotate the origin FunctionDesc's `None` PyGraph, or reuse the
 /// annotation `recursivecall` already wrote on that same graph.
 fn drive_regular_subject(
@@ -7774,8 +8045,9 @@ fn phase_a_subject_recorded(call_registry: &CallRegistry, path: &crate::parse::C
 fn path_startblock_is_annotated(
     path: &crate::parse::CallPath,
     call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
     seeded_access_direct: &HashMap<crate::parse::CallPath, FlowspaceAdapterOutput>,
-    seeded_regular: &HashMap<crate::parse::CallPath, FlowspaceAdapterOutput>,
+    lazy_regular: &LazyRegularCtx,
     fresh_regular: &HashSet<crate::parse::CallPath>,
 ) -> bool {
     if fresh_regular.contains(path) {
@@ -7784,10 +8056,16 @@ fn path_startblock_is_annotated(
     if let Some(lifted) = seeded_access_direct.get(path) {
         return flowspace_startblock_is_annotated(call_registry, &lifted.graph);
     }
-    if let Some(lifted) = seeded_regular.get(path) {
-        return flowspace_startblock_is_annotated(call_registry, &lifted.graph);
+    if crate::codewriter::call::is_access_directly_path(path) {
+        return false;
     }
-    false
+    if !lazy_regular.lifted.borrow().contains(path) {
+        return false;
+    }
+    let Some(pygraph) = regular_desc_pygraph(call_registry, function_graphs, path) else {
+        return false;
+    };
+    flowspace_startblock_is_annotated(call_registry, &pygraph.graph)
 }
 
 fn phase_a_try_drive(
@@ -7795,9 +8073,8 @@ fn phase_a_try_drive(
     call_registry: &CallRegistry,
     function_graphs: &crate::codewriter::call::GraphStore,
     seeded_access_direct: &mut HashMap<crate::parse::CallPath, FlowspaceAdapterOutput>,
-    seeded_regular: &mut HashMap<crate::parse::CallPath, FlowspaceAdapterOutput>,
-    fresh_regular: &HashSet<crate::parse::CallPath>,
-    phase_a_reasons: &mut Vec<String>,
+    lazy_regular: &LazyRegularCtx,
+    fresh_regular: &mut HashSet<crate::parse::CallPath>,
     determinism_trace: bool,
     index: usize,
     drive_class: &str,
@@ -7827,19 +8104,19 @@ fn phase_a_try_drive(
             };
             drive_access_direct_subject(&legacy, call_registry, function_graphs, path, lifted)
                 .map(|(driven, pygraph)| subject_with_pygraph(driven, Some(pygraph)))
-        } else if fresh_regular.contains(path) {
-            let Some(lifted) = seeded_regular.remove(path) else {
-                return drive_subject(&legacy, call_registry, /* do_rtype = */ false)
-                    .map(|driven| subject_with_pygraph(driven, None));
-            };
-            drive_lifted_subject(&legacy, call_registry, false, lifted)
-                .map(|driven| subject_with_pygraph(driven, None))
-        } else if let Some(lifted) = seeded_regular.remove(path) {
-            drive_regular_subject(&legacy, call_registry, function_graphs, path, lifted)
-                .map(|(driven, pygraph)| subject_with_pygraph(driven, Some(pygraph)))
         } else {
-            drive_subject(&legacy, call_registry, /* do_rtype = */ false)
-                .map(|driven| subject_with_pygraph(driven, None))
+            match take_or_lift_regular(path, &legacy, call_registry, function_graphs, lazy_regular)?
+            {
+                RegularSeed::Fresh(lifted) => {
+                    fresh_regular.insert((*path).clone());
+                    drive_lifted_subject(&legacy, call_registry, false, lifted)
+                        .map(|driven| subject_with_pygraph(driven, None))
+                }
+                RegularSeed::Cached(lifted) => {
+                    drive_regular_subject(&legacy, call_registry, function_graphs, path, lifted)
+                        .map(|(driven, pygraph)| subject_with_pygraph(driven, Some(pygraph)))
+                }
+            }
         }
     }));
     match attempt {
@@ -7878,7 +8155,7 @@ fn phase_a_try_drive(
                     function_graphs,
                     path,
                     reason,
-                    phase_a_reasons,
+                    &mut lazy_regular.phase_a_reasons.borrow_mut(),
                 );
             }
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -8857,7 +9134,13 @@ fn run_two_phase_prepass_inner(
     // (`description.py FunctionDesc.cachedgraph`: first asker builds,
     // later askers reuse). `recursivecall` then annotates that graph
     // in place.
-    let mut phase_a_reasons: Vec<String> = Vec::new();
+    let lazy_regular = Rc::new(LazyRegularCtx {
+        registry: call_registry as *const CallRegistry,
+        function_graphs: function_graphs.clone(),
+        tables: RefCell::new(HashMap::new()),
+        lifted: RefCell::new(HashSet::new()),
+        phase_a_reasons: RefCell::new(Vec::new()),
+    });
     let mut seeded_access_direct: HashMap<crate::parse::CallPath, FlowspaceAdapterOutput> =
         HashMap::new();
     for path in paths.iter() {
@@ -8881,49 +9164,27 @@ fn run_two_phase_prepass_inner(
                         function_graphs,
                         path,
                         reason,
-                        &mut phase_a_reasons,
+                        &mut lazy_regular.phase_a_reasons.borrow_mut(),
                     );
                 }
             }
         }
     }
 
-    // Seed each regular subject's lift as `cachedgraph(None)` when vacant.
-    let mut seeded_regular: HashMap<crate::parse::CallPath, FlowspaceAdapterOutput> =
-        HashMap::new();
+    // Regular subjects are lifted when first needed: when Phase A drives
+    // the subject, or when a caller's `cachedgraph(None)` misses
+    // (`annrpython.py` `build_types` / `addpendingblock` / `complete`
+    // via `description.py FunctionDesc.cachedgraph`). AccessDirect
+    // stays eager so that copy exists before any Phase A caller.
+    let mut restore_regular = RestoreRegularSources { saved: Vec::new() };
+    install_lazy_regular_pending(
+        &paths,
+        call_registry,
+        function_graphs,
+        &lazy_regular,
+        &mut restore_regular,
+    );
     let mut fresh_regular: HashSet<crate::parse::CallPath> = HashSet::new();
-    for path in paths.iter() {
-        if crate::codewriter::call::is_access_directly_path(path) {
-            continue;
-        }
-        let Some(legacy) = function_graphs.get(path) else {
-            continue;
-        };
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            seed_regular_lift(&legacy, call_registry, function_graphs, path)
-        }));
-        match attempt {
-            Ok(Ok(RegularSeed::Cached(lifted))) => {
-                seeded_regular.insert((*path).clone(), lifted);
-            }
-            Ok(Ok(RegularSeed::Fresh(lifted))) => {
-                fresh_regular.insert((*path).clone());
-                seeded_regular.insert((*path).clone(), lifted);
-            }
-            other => {
-                if let Some(reason) = phase_a_failure_reason(&other) {
-                    record_phase_a_skip(
-                        call_registry,
-                        function_graphs,
-                        path,
-                        reason,
-                        &mut phase_a_reasons,
-                    );
-                }
-            }
-        }
-    }
-    let occupied_key_fallbacks = fresh_regular.len();
 
     let path_set: HashSet<crate::parse::CallPath> = paths.iter().copied().cloned().collect();
     let mut root_set: HashSet<crate::parse::CallPath> = HashSet::new();
@@ -8949,8 +9210,9 @@ fn run_two_phase_prepass_inner(
         let annotated = path_startblock_is_annotated(
             path,
             call_registry,
+            function_graphs,
             &seeded_access_direct,
-            &seeded_regular,
+            &lazy_regular,
             &fresh_regular,
         );
         let drive_class = if annotated {
@@ -8965,9 +9227,8 @@ fn run_two_phase_prepass_inner(
             call_registry,
             function_graphs,
             &mut seeded_access_direct,
-            &mut seeded_regular,
-            &fresh_regular,
-            &mut phase_a_reasons,
+            &lazy_regular,
+            &mut fresh_regular,
             determinism_trace,
             drive_index,
             drive_class,
@@ -8992,8 +9253,9 @@ fn run_two_phase_prepass_inner(
         let annotated = path_startblock_is_annotated(
             path,
             call_registry,
+            function_graphs,
             &seeded_access_direct,
-            &seeded_regular,
+            &lazy_regular,
             &fresh_regular,
         );
         if annotated {
@@ -9003,9 +9265,8 @@ fn run_two_phase_prepass_inner(
                 call_registry,
                 function_graphs,
                 &mut seeded_access_direct,
-                &mut seeded_regular,
-                &fresh_regular,
-                &mut phase_a_reasons,
+                &lazy_regular,
+                &mut fresh_regular,
                 determinism_trace,
                 drive_index,
                 "callee",
@@ -9069,8 +9330,9 @@ fn run_two_phase_prepass_inner(
             let annotated = path_startblock_is_annotated(
                 path,
                 call_registry,
+                function_graphs,
                 &seeded_access_direct,
-                &seeded_regular,
+                &lazy_regular,
                 &fresh_regular,
             );
             if annotated {
@@ -9094,9 +9356,8 @@ fn run_two_phase_prepass_inner(
                 call_registry,
                 function_graphs,
                 &mut seeded_access_direct,
-                &mut seeded_regular,
-                &fresh_regular,
-                &mut phase_a_reasons,
+                &lazy_regular,
+                &mut fresh_regular,
                 determinism_trace,
                 drive_index,
                 "callee",
@@ -9128,9 +9389,8 @@ fn run_two_phase_prepass_inner(
                 call_registry,
                 function_graphs,
                 &mut seeded_access_direct,
-                &mut seeded_regular,
-                &fresh_regular,
-                &mut phase_a_reasons,
+                &lazy_regular,
+                &mut fresh_regular,
                 determinism_trace,
                 drive_index,
                 "leftover",
@@ -9143,6 +9403,7 @@ fn run_two_phase_prepass_inner(
         }));
     }
 
+    let occupied_key_fallbacks = fresh_regular.len();
     eprintln!(
         "[PREPASS drive] roots={n_roots} callees={n_callees} leftovers={n_leftovers} occupied-key-fallbacks={occupied_key_fallbacks}"
     );
@@ -9153,9 +9414,16 @@ fn run_two_phase_prepass_inner(
     check_access_directly_sanity(call_registry, candidate_graphs, function_graphs, portals);
 
     if rtyper_verbose_enabled() {
-        emit_disposition_histogram("phaseA", &phase_a_reasons);
+        emit_disposition_histogram("phaseA", &lazy_regular.phase_a_reasons.borrow());
         crate::codewriter::annotation_state::dump_classdef_less_ref_census();
     }
+
+    // Put unused `SourceGraph::Pending` intercepts back so Phase B sees
+    // the same code-object slot `seed_regular_lift` left (None-key bound,
+    // harvest template unchanged). Aux tables have been `remove`d into
+    // `TwoPhaseSubject` for every driven regular; drop any leftover.
+    drop(restore_regular);
+    lazy_regular.tables.borrow_mut().clear();
 
     // ── compute_at_fixpoint runs per-subject inside drive_subject's
     // annotate-half (cutover compute_at_fixpoint call); it is monotonic so
@@ -9201,6 +9469,29 @@ fn run_two_phase_prepass_inner(
         function_graphs,
         builtin_wrapper_graphs,
     );
+
+    // rtype-skipped subjects are never published; their adapter tables
+    // have no later reader. Drop them here so they do not sit under
+    // freeze. Match subjects keep tables until
+    // `dual_gate_publish_concretetypes` `take`s them (last reader).
+    {
+        let mut tp = call_registry.two_phase();
+        let skipped: Vec<crate::parse::CallPath> = tp
+            .subjects
+            .iter()
+            .filter(|(_, s)| tp.rtype_skipped.contains(&s.graph_key))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in skipped {
+            if let Some(subj) = tp.subjects.get_mut(&path) {
+                subj.value_to_var = HashMap::new();
+                subj.value_to_var_candidates = HashMap::new();
+                subj.constant_concretetypes = HashMap::new();
+                subj.constant_hlvalues = HashMap::new();
+                subj.block_map = HashMap::new();
+            }
+        }
+    }
 }
 
 /// Phase B: rtype every annotated block in one whole-program pass, tolerant of
@@ -10757,16 +11048,19 @@ fn lltype_for_named_ref(
 /// `real=Unknown` against the legacy walker's `GcRef` — the legacy
 /// walker types the same slot from this identical `result_ty` at
 /// `legacy_resolve::infer_concrete_from_op` (`OpKind::Call { result_ty }
-/// => valuetype_to_concrete(result_ty)`).
+/// => valuetype_to_concrete_for_legacy(result_ty)`), plus its final
+/// kind backfill.
 ///
 /// A twin with an annotator binding is typed through
 /// `RPythonTyper.setconcretetype` (`bindingrepr` → `getrepr` →
 /// `SomeInstance.rtyper_makerepr` → `getinstancerepr`). Only a
 /// variable with **no** binding may use the front-end `result_ty`:
 /// - `Ref(Some(name))`: `project_struct_field_type(name)` then
-///   `getinstancerepr` when that is `SomeInstance(classdef)`. An alias
-///   (`PyObjectRef`) resolves to the same classdef as the pointee.
-///   No classdef → `llmemory.GCREF`, never `OBJECTPTR`.
+///   `getinstancerepr` when that is `SomeInstance(classdef)`.
+///   `rclass.py getgcflavor` reads `_alloc_flavor_` off that classdesc,
+///   so a harvested raw owner is `Ptr(raw)` (`history.getkind` Signed).
+///   An alias (`PyObjectRef`) resolves to the same classdef as the
+///   pointee. No classdef → `llmemory.GCREF`, never `OBJECTPTR`.
 /// - `Ref(None)` is `llmemory.GCREF` (`Ptr(Opaque)`).
 ///
 /// One equally erased scalar shape is admitted, but only at the producer
@@ -10801,7 +11095,9 @@ fn backfill_untyped_call_results(
     legacy: &LegacyGraph,
     value_to_var: &LegacyToTyped,
     rtyper: Option<&Rc<crate::translator::rtyper::rtyper::RPythonTyper>>,
+    raw_alloc_flavor_structs: &HashSet<String>,
 ) {
+    use crate::translator::rtyper::lltypesystem::lltype::GCREF;
     for block in &legacy.blocks {
         for op in &block.operations {
             let crate::model::OpKind::Call {
@@ -10865,7 +11161,8 @@ fn backfill_untyped_call_results(
                     continue;
                 }
             }
-            let declared_kind = valuetype_to_concrete(result_ty);
+            let declared_kind =
+                valuetype_to_concrete_for_legacy(result_ty, raw_alloc_flavor_structs);
             let closure_scalar_call = matches!(
                 target,
                 crate::model::CallTarget::Method {
@@ -10881,9 +11178,7 @@ fn backfill_untyped_call_results(
                 crate::model::ValueType::Ref(Some(name)) if !name.is_empty() => {
                     Some(lltype_for_named_ref(rtyper, name))
                 }
-                crate::model::ValueType::Ref(None) => {
-                    Some(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone())
-                }
+                crate::model::ValueType::Ref(None) => Some(GCREF.clone()),
                 crate::model::ValueType::Str | crate::model::ValueType::StringBuilder => {
                     valuetype_to_lltype(result_ty)
                 }
@@ -10891,6 +11186,7 @@ fn backfill_untyped_call_results(
                     ConcreteType::Signed | ConcreteType::Float if closure_scalar_call => {
                         crate::model::concrete_to_canonical_lltype(declared_kind)
                     }
+                    ConcreteType::GcRef => Some(GCREF.clone()),
                     _ => None,
                 },
             };
@@ -11182,8 +11478,9 @@ fn reconcile_projection_aliases(
     constants: &mut HashMap<Variable, Hlvalue>,
     constant_types: &mut HashMap<Variable, LowLevelType>,
     rtyper: Option<&Rc<crate::translator::rtyper::rtyper::RPythonTyper>>,
+    raw_alloc_flavor_structs: &HashSet<String>,
 ) {
-    backfill_untyped_call_results(legacy, value_to_var, rtyper);
+    backfill_untyped_call_results(legacy, value_to_var, rtyper, raw_alloc_flavor_structs);
     loop {
         let hint_changed = reconcile_elided_hint_results(legacy, value_to_var);
         let phi_changed =
@@ -11305,48 +11602,55 @@ pub(crate) fn dual_gate_outcome_from_cache(
     // funcobj key. An unregistered path is its own representative, so a
     // wrong `diag_key` stays never-a-subject.
     let path = function_graphs.canonical_path(path);
+    let is_ad = crate::codewriter::call::is_access_directly_path(&path);
     let cached = {
-        let is_ad = crate::codewriter::call::is_access_directly_path(&path);
-        let tp = call_registry.two_phase();
-        match tp.subjects.get(&path) {
-            Some(subj) if !tp.rtype_skipped.contains(&subj.graph_key) => {
-                // An AccessDirect candidate must publish the annotator's
-                // `(AccessDirect, key)` PyGraph of the same FunctionDesc.
-                // Falling back to the regular graph's subject would type
-                // the copy as if it were the unflagged specialization.
-                if is_ad
-                    && !function_desc_access_direct_pygraph_is_subject(
-                        call_registry,
-                        function_graphs,
-                        &path,
-                        subj.pygraph.as_ref(),
-                    )
-                {
-                    Err(
-                        "two-phase: AccessDirect PyGraph missing from FunctionDesc cache"
-                            .to_string(),
-                    )
-                } else {
-                    Ok((
-                        subj.graph.clone(),
-                        subj.value_to_var.clone(),
-                        subj.value_to_var_candidates.clone(),
-                        subj.constant_concretetypes.clone(),
-                        subj.constant_hlvalues.clone(),
-                        subj.block_map.clone(),
-                    ))
-                }
-            }
-            Some(_) => Err("two-phase: subject rtype-skipped in prepass".to_string()),
-            None => {
-                if let Some(reason) = tp.annotate_skipped.get(&path) {
-                    Err(format!(
-                        "two-phase: subject annotate-skipped in prepass: {reason}"
-                    ))
-                } else if is_ad {
-                    Err("two-phase: AccessDirect graph was never a prepass subject".to_string())
-                } else {
-                    Err("two-phase: graph was never a prepass subject".to_string())
+        // Last reader of the adapter aux tables is this publish
+        // (`annrpython.py` annotate / `rtyper.py` specialize already
+        // ran). `take` so freeze/make_jitcodes do not keep a second
+        // owner of `value_to_var` / `block_map` / constant tables.
+        let pygraph = call_registry
+            .two_phase()
+            .subjects
+            .get(&path)
+            .and_then(|s| s.pygraph.clone());
+        let rtype_skipped = {
+            let tp = call_registry.two_phase();
+            tp.subjects
+                .get(&path)
+                .is_some_and(|s| tp.rtype_skipped.contains(&s.graph_key))
+        };
+        if rtype_skipped {
+            Err("two-phase: subject rtype-skipped in prepass".to_string())
+        } else if is_ad
+            && !function_desc_access_direct_pygraph_is_subject(
+                call_registry,
+                function_graphs,
+                &path,
+                pygraph.as_ref(),
+            )
+        {
+            Err("two-phase: AccessDirect PyGraph missing from FunctionDesc cache".to_string())
+        } else {
+            let mut tp = call_registry.two_phase();
+            match tp.subjects.get_mut(&path) {
+                Some(subj) => Ok((
+                    subj.graph.clone(),
+                    std::mem::take(&mut subj.value_to_var),
+                    std::mem::take(&mut subj.value_to_var_candidates),
+                    std::mem::take(&mut subj.constant_concretetypes),
+                    std::mem::take(&mut subj.constant_hlvalues),
+                    std::mem::take(&mut subj.block_map),
+                )),
+                None => {
+                    if let Some(reason) = tp.annotate_skipped.get(&path) {
+                        Err(format!(
+                            "two-phase: subject annotate-skipped in prepass: {reason}"
+                        ))
+                    } else if is_ad {
+                        Err("two-phase: AccessDirect graph was never a prepass subject".to_string())
+                    } else {
+                        Err("two-phase: graph was never a prepass subject".to_string())
+                    }
                 }
             }
         }
@@ -11371,6 +11675,7 @@ pub(crate) fn dual_gate_outcome_from_cache(
         &mut constant_values,
         &mut constants,
         rtyper.as_ref(),
+        &call_registry.bookkeeper().raw_alloc_flavor_structs(),
     );
     map_block_inputargs_from_flowspace(legacy, &block_map, &mut value_to_var);
     // Phi reconcile may alias an unfollowed Ok-arm Void producer onto a
@@ -12845,15 +13150,12 @@ mod tests {
                 crate::model::SpaceOperation {
                     result: Some(v_fn.clone()),
                     kind: crate::model::OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath {
-                            segments: vec![
-                                crate::model::FN_CONST_HEAD.into(),
-                                "dummy_compute".into(),
-                            ],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                        },
+                        // Dummy fn-const: no FunDecl, so
+                        // `call_site_generic_rust_args` has no types to stamp.
+                        target: crate::model::CallTarget::function_path([
+                            crate::model::FN_CONST_HEAD,
+                            "dummy_compute",
+                        ]),
                         args: vec![],
                         result_ty: ValueType::Int,
                     },
@@ -12861,16 +13163,13 @@ mod tests {
                 crate::model::SpaceOperation {
                     result: Some(v_out.clone()),
                     kind: crate::model::OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath {
-                            segments: vec![
-                                "majit_rlib".into(),
-                                "jit".into(),
-                                "conditional_call_elidable1".into(),
-                            ],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                        },
+                        // HOST_ENV builtin: not a generic Rust item.
+                        // `attach_call_generic_instance` needs a FunDecl.
+                        target: crate::model::CallTarget::function_path([
+                            "majit_rlib",
+                            "jit",
+                            "conditional_call_elidable1",
+                        ]),
                         args: crate::model::call_args(vec![
                             v_value.clone(),
                             v_fn.clone(),
@@ -13274,12 +13573,7 @@ mod tests {
             crate::model::SpaceOperation {
                 result: None,
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["no_such".into(), "callee".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                    },
+                    target: crate::model::CallTarget::function_path(["no_such", "callee"]),
                     args: Vec::new(),
                     result_ty: ValueType::Void,
                 },
@@ -13930,6 +14224,7 @@ mod tests {
                         segments: vec![OPTION_FN_PBC_CALLEE.into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![]),
@@ -14014,6 +14309,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![]),
@@ -18869,6 +19165,7 @@ mod tests {
             &mut HashMap::new(),
             &mut HashMap::new(),
             None,
+            &HashSet::new(),
         );
         for alias in aliases {
             assert_eq!(variables.get(&alias), Some(&typed_source));
@@ -19098,7 +19395,7 @@ mod tests {
                     ),
                     result_ty.clone(),
                 );
-                backfill_untyped_call_results(&graph, &value_to_var, None);
+                backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
                 assert_eq!(
                     kind_of_in(&value_to_var, &result),
                     expected,
@@ -19115,11 +19412,12 @@ mod tests {
                 segments: vec!["ordinary_scalar_call".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             ValueType::Int,
         );
-        backfill_untyped_call_results(&graph, &value_to_var, None);
+        backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
         assert_eq!(
             kind_of_in(&value_to_var, &result),
             ConcreteType::Void,
@@ -19136,6 +19434,7 @@ mod tests {
                     segments: vec!["erased_gcref_call".to_string()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 ValueType::Ref(None),
@@ -19146,7 +19445,7 @@ mod tests {
                     .expect("twin")
                     .set_concretetype(None);
             }
-            backfill_untyped_call_results(&graph, &value_to_var, None);
+            backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
             assert_eq!(
                 value_to_var.get(&result).expect("twin").concretetype(),
                 Some(GCREF.clone()),
@@ -19169,13 +19468,14 @@ mod tests {
                 ],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             ValueType::Ref(None),
         );
         let twin = value_to_var.get(&result).expect("twin");
         *twin.annotation.borrow_mut() = Some(Rc::new(s_impossible_value()));
-        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper));
+        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper), &HashSet::new());
         assert_eq!(
             twin.concretetype(),
             Some(GCREF.clone()),
@@ -19193,13 +19493,14 @@ mod tests {
                 segments: vec!["erased_gcref_call".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             ValueType::Ref(None),
         );
         let twin = value_to_var.get(&result).expect("twin");
         *twin.annotation.borrow_mut() = Some(Rc::new(s_impossible_value()));
-        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper));
+        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper), &HashSet::new());
         assert_eq!(
             kind_of_in(&value_to_var, &result),
             ConcreteType::Void,
@@ -19216,6 +19517,7 @@ mod tests {
                 segments: vec!["erased_named_ref_call".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             ValueType::Ref(Some("NotARegisteredClass".to_string())),
@@ -19224,7 +19526,7 @@ mod tests {
             .get(&result)
             .expect("twin")
             .set_concretetype(None);
-        backfill_untyped_call_results(&graph, &value_to_var, None);
+        backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
         assert_eq!(
             value_to_var.get(&result).expect("twin").concretetype(),
             Some(GCREF.clone()),
@@ -19257,6 +19559,7 @@ mod tests {
                 segments: vec!["erased_function_ref".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             ValueType::Ref(Some("Function".to_string())),
@@ -19265,7 +19568,7 @@ mod tests {
             .get(&result)
             .expect("twin")
             .set_concretetype(None);
-        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper));
+        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper), &HashSet::new());
         let expected =
             getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
         Repr::setup(expected.as_ref()).expect("setup");
@@ -19314,6 +19617,7 @@ mod tests {
                 segments: vec!["erased_object_ref".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             ValueType::Ref(Some("PyObjectRef".to_string())),
@@ -19322,7 +19626,7 @@ mod tests {
             .get(&result)
             .expect("twin")
             .set_concretetype(None);
-        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper));
+        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper), &HashSet::new());
         let expected =
             getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("getinstancerepr");
         Repr::setup(expected.as_ref()).expect("setup");
@@ -19402,6 +19706,82 @@ mod tests {
             layout_result.concretetype(),
             Some(expected.lowleveltype().clone()),
             "CAST dest intern uses the ByteStr leaf when result_ty is the layout owner"
+        );
+    }
+
+    #[test]
+    fn backfill_untyped_call_results_stamps_flavor_raw_ref_as_signed() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "bytecode::CodeObject".to_string(),
+            vec![("co_name".to_string(), "PyObjectRef".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let classdef = bk
+            .getuniqueclassdef_for_struct_root("bytecode::CodeObject")
+            .expect("CodeObject classdef");
+        classdef
+            .borrow()
+            .classdesc
+            .borrow()
+            .pyobj
+            .class_set("_alloc_flavor_", ConstValue::byte_str("raw"));
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let (graph, result, value_to_var) = backfill_call_result_fixture(
+            crate::model::CallTarget::FunctionPath {
+                segments: vec!["w_code_get_ptr".to_string()],
+                resolved_path: None,
+                fun_decl_id: None,
+                generic_rust_args: Vec::new(),
+                specialization: crate::parse::GraphSpecialization::Regular,
+            },
+            ValueType::Ref(Some("bytecode::CodeObject".to_string())),
+        );
+        value_to_var
+            .get(&result)
+            .expect("twin")
+            .set_concretetype(None);
+        backfill_untyped_call_results(&graph, &value_to_var, Some(&rtyper), &HashSet::new());
+        let expected =
+            getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            kind_of_in(&value_to_var, &result),
+            ConcreteType::Signed,
+            "rclass.py getgcflavor of a raw *const T is int"
+        );
+        assert_eq!(
+            value_to_var.get(&result).expect("twin").concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "registered raw named Ref is getinstancerepr, history.getkind Signed"
+        );
+    }
+
+    #[test]
+    fn backfill_untyped_call_results_gc_ref_without_harvest_stays_gcref() {
+        let (graph, result, value_to_var) = backfill_call_result_fixture(
+            crate::model::CallTarget::FunctionPath {
+                segments: vec!["w_code_get_ptr".to_string()],
+                resolved_path: None,
+                fun_decl_id: None,
+                generic_rust_args: Vec::new(),
+                specialization: crate::parse::GraphSpecialization::Regular,
+            },
+            ValueType::Ref(Some("bytecode::CodeObject".to_string())),
+        );
+        backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
+        assert_eq!(
+            kind_of_in(&value_to_var, &result),
+            ConcreteType::GcRef,
+            "a Ref with no harvest key stays the GCREF backfill"
         );
     }
 
@@ -20747,6 +21127,7 @@ mod tests {
                     nolength: false,
                     gckind: crate::model::ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
             }],
             exitswitch: None,
@@ -20819,6 +21200,7 @@ mod tests {
                         segments: vec!["side_effect".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![base.clone(), index.clone()]),
@@ -21122,6 +21504,7 @@ mod tests {
                         segments: vec!["consume".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![pay.clone()]),
@@ -21202,6 +21585,7 @@ mod tests {
                     segments: vec!["consume_carrier".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![consumed_carrier.clone()]),
@@ -21838,6 +22222,7 @@ mod tests {
                     nolength: false,
                     gckind: crate::model::ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
             };
             let (exitswitch, exits) = if raises {
@@ -21914,6 +22299,7 @@ mod tests {
                             segments: vec!["consume".into()],
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                         },
                         args: crate::model::call_args(vec![threaded.clone()]),
@@ -22376,6 +22762,7 @@ mod tests {
                             segments: hint_path.split("::").map(str::to_string).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                         },
                         args: crate::model::call_args(vec![length.clone()]),
@@ -22411,6 +22798,7 @@ mod tests {
                         segments: free_path.split("::").map(str::to_string).collect(),
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![header.clone()]),
@@ -23257,6 +23645,7 @@ mod tests {
                         segments: vec!["__array_repeat".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![fill.clone(), count.clone()]),
@@ -23492,6 +23881,7 @@ mod tests {
                         segments: callee_segments.iter().map(|s| s.to_string()).collect(),
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![arg]),
@@ -23671,6 +24061,7 @@ mod tests {
                         segments: vec!["foo".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![v1_var.clone(), v2_var.clone()]),
@@ -23721,6 +24112,7 @@ mod tests {
                         segments: vec!["__array_repeat".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![foo_v10_var.clone(), foo_v11_var.clone()]),
@@ -25629,6 +26021,105 @@ mod tests {
             matches!(&s_valid, SomeValue::Bool(_)),
             "getattr f_valid stays Bool, got {s_valid:?}"
         );
+
+        // `ll2ctypes.py` `ForceCastEntry`: Raw `DICTENTRY` dest after
+        // `direct_ptradd` is `rffi.cast`, not `cast_int_to_ptr` of the
+        // CArrayPtr blob (`lltype.py` `ann_cast_int_to_ptr` expects Integer).
+        let recast_int_to_entry = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                return false;
+            };
+            if segments.last().map(String::as_str) != Some("cast_int_to_ptr") {
+                return false;
+            }
+            match args.first() {
+                Some(crate::model::LinkArg::Const(c)) => match &c.value {
+                    ConstValue::LowLevelType(ty) => matches!(
+                        ty.as_ref(),
+                        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(p)
+                            if matches!(&p.TO, PtrTarget::Struct(st) if st._name.contains("Entry"))
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            }
+        });
+        assert!(
+            !recast_int_to_entry,
+            "Raw DICTENTRY dest is rffi.cast, ops {:?}",
+            graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .map(|op| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// `rordereddict.py` `DICTENTRY` inlines `ObjectKey` at offset 0
+    /// (`lltype.py` `_first_struct`). `mark_deleted` stores
+    /// `e.key = K::dummy()` as leaf FieldWrites. ObjectKey is the
+    /// pointer-only wrapper (`repr(transparent)` over `PyObjectRef`);
+    /// the interned digest is `Entry.f_hash` (`rclass.py`
+    /// `mangled_name`), not nested `key.hash` (`lltype.py` `_nofield`).
+    #[test]
+    fn objectkey_mark_deleted_fieldwrite_hash_not_key_hash() {
+        use crate::model::OpKind;
+
+        let Some(object) = crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::OBJECT_ULLBC,
+        ) else {
+            return;
+        };
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &[object],
+            crate::HostStaticAddrs::default(),
+            &["dictmultiobject", "rordereddict", "rordereddict_entries"],
+            &[
+                "w_module_dict_delitem_str_no_proxy",
+                "w_dict_delitem_wtf8_no_proxy",
+                "nth_item",
+            ],
+        )
+        .expect("lower ObjectKey dict delete");
+
+        let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
+        let mark_deleted = program
+            .functions
+            .iter()
+            .find(|f| f.name.contains("mark_deleted") && f.name.contains("ObjectKey"))
+            .unwrap_or_else(|| panic!("expected ObjectKey mark_deleted spec, got {names:?}"));
+        let writes: Vec<&str> = mark_deleted
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            writes.iter().any(|name| *name == "f_hash"),
+            "ObjectKey mark_deleted FieldWrite f_hash, got {writes:?}"
+        );
+        assert!(
+            writes.iter().any(|name| *name == "key"),
+            "ObjectKey mark_deleted FieldWrite key, got {writes:?}"
+        );
+        assert!(
+            writes.iter().all(|name| *name != "key.hash"),
+            "ObjectKey mark_deleted must not FieldWrite key.hash, got {writes:?}"
+        );
+        assert!(
+            writes.iter().all(|name| *name != "obj"),
+            "pointer-only ObjectKey has no obj field, got {writes:?}"
+        );
     }
 
     #[test]
@@ -25967,8 +26458,8 @@ mod tests {
         };
         assert_eq!(
             vec.item_kind(),
-            Some(majit_ir::rvec::VecItemKind::Ref),
-            "Vec<*mut u8> items are managed references"
+            Some(majit_ir::rvec::VecItemKind::Int),
+            "Vec<*mut u8> items are CCHARP / Address words (`history.py` getkind of a primitive pointer is int)"
         );
     }
 
@@ -26687,6 +27178,18 @@ mod tests {
             ["majit_gc", "shadow_stack", "slot_from_cached"].as_slice(),
             ["majit_gc", "shadow_stack", "cache_root_stack_slot"].as_slice(),
             ["majit_gc", "shadow_stack", "shadow_stack_slot"].as_slice(),
+            [
+                "pyre_jit_trace",
+                "jitcode_dispatch",
+                "rewind_foriter_cache_park",
+            ]
+            .as_slice(),
+            [
+                "pyre_jit_trace",
+                "jitcode_dispatch",
+                "push_resume_send_none_if_parked",
+            ]
+            .as_slice(),
         ] {
             assert!(
                 registry
@@ -27302,6 +27805,7 @@ mod tests {
                         ],
                         resolved_path: identity,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![vars[1].clone(), vars[2].clone()]),
@@ -27488,6 +27992,7 @@ mod tests {
                         ],
                         resolved_path: identity,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                     },
                     args: crate::model::call_args(vec![vars[1].clone()]),
@@ -27741,7 +28246,7 @@ mod tests {
             ("Vec<isize>", LowLevelType::Signed),
             ("Vec<usize>", LowLevelType::Unsigned),
             ("Vec<f64>", LowLevelType::Float),
-            ("Vec<*mut u8>", (*GCREF).clone()),
+            ("Vec<GCREF>", (*GCREF).clone()),
         ] {
             let header = rust_vec_lltype(&item);
             let key = to_vec_registry_key(&bare_segs, Some(&header)).expect("item key");
@@ -27845,7 +28350,7 @@ mod tests {
         );
 
         let (graph, result) =
-            slice_to_vec_call_graph(Some(rust_vec_lltype(&*GCREF)), Some("Vec<*mut u8>"));
+            slice_to_vec_call_graph(Some(rust_vec_lltype(&*GCREF)), Some("Vec<GCREF>"));
         let (map, _) =
             specialize_legacy_graph_with_registry_returning_value_to_var(&graph, &registry)
                 .expect("one-word to_vec annotates");

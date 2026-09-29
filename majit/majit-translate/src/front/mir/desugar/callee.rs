@@ -283,7 +283,7 @@ fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
             info.skip_binder.get_or_insert_with(|| skip.clone());
         }
         let alias_ty = TyRef::Other(
-            serde_json::json!({
+            (serde_json::json!({
                 "Adt": {
                     "id": td.def_id,
                     "generics": {
@@ -294,7 +294,7 @@ fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
                     }
                 }
             })
-            .into(),
+            .into()),
         );
         let rendered = tyref_to_ast_string(&alias_ty, llbc);
         push_unique_spelling(&mut info.spellings, rendered.clone());
@@ -3153,7 +3153,7 @@ pub(in crate::front::mir) fn is_string_identity_call(llbc: &Llbc, call: &CallPay
         Some("as_bytes") => true,
         Some("bytes") if np.contains("str") => true,
         Some(leaf @ ("as_ref" | "as_str" | "as_str_unchecked" | "borrow")) => {
-            tyref_strips_to_str(&call.dest.ty, llbc)
+            (tyref_strips_to_str(&call.dest.ty, llbc) && !tyref_is_rust_heap_string(first_ty, llbc))
                 || is_as_ref_byte_view(Some(leaf), &call.dest.ty, llbc)
         }
         Some("deref" | "deref_mut") => tyref_is_string_family(&call.dest.ty, llbc),
@@ -4037,6 +4037,34 @@ pub(in crate::front::mir) fn is_vec_rangefull_index_regular(
     reg: &RegularCall,
     llbc: &Llbc,
 ) -> bool {
+    is_vec_range_index_regular(reg, llbc, "RangeFull")
+}
+
+/// `Vec<T>::index(_mut)(RangeFrom)` — `&vec[k..]`.
+pub(in crate::front::mir) fn is_vec_rangefrom_index_regular(
+    reg: &RegularCall,
+    llbc: &Llbc,
+) -> bool {
+    is_vec_range_index_regular(reg, llbc, "RangeFrom")
+}
+
+/// `__getslice_rangefrom` plus the object-array suffix jtransform reads.
+pub(in crate::front::mir) fn object_vec_rangefrom_marker_segments() -> Vec<String> {
+    let mut segments = vec!["__getslice_rangefrom".to_string()];
+    if let Some(suffix) = crate::codewriter::getslice::listslice_marker_suffix(
+        &ValueType::Ref(None),
+        Some(OBJECT_REF_GCARRAY_TYPE_ID),
+    ) {
+        segments.push(suffix);
+    }
+    segments
+}
+
+pub(in crate::front::mir) fn is_vec_range_index_regular(
+    reg: &RegularCall,
+    llbc: &Llbc,
+    range_leaf: &str,
+) -> bool {
     if vec_index_regular_unchecked_leaf(reg, llbc).is_none() {
         return false;
     }
@@ -4045,7 +4073,11 @@ pub(in crate::front::mir) fn is_vec_rangefull_index_regular(
         .and_then(serde_json::Value::as_array)
         .and_then(|tys| tys.get(1))
         .and_then(|t| serde_json::from_value::<TyRef>(t.clone()).ok())
-        .is_some_and(|t| tyref_to_ast_string(&t, llbc) == "RangeFull")
+        .is_some_and(|t| {
+            let spelling = tyref_to_ast_string(&t, llbc);
+            let leaf = spelling.rsplit("::").next().unwrap_or(spelling.as_str());
+            leaf == range_leaf || leaf.starts_with(&format!("{range_leaf}<"))
+        })
 }
 
 /// Shared vs mutable whole-list view of a `Vec<PyObjectRef>`.
@@ -4709,7 +4741,6 @@ pub(in crate::front::mir) fn regular_call_is_panicking_abort(
     let mut segs = path.split("::");
     matches!(segs.next(), Some("core") | Some("std")) && segs.next() == Some("panicking")
 }
-
 /// Charon `PathElem::Builtin(PromotedConst, N)` on a FunDecl.
 pub(in crate::front::mir) fn fundecl_is_promoted_const(fd: &FunDecl) -> bool {
     fd.item_meta
@@ -5578,6 +5609,39 @@ pub(in crate::front::mir) fn registered_leaf(llbc: &Llbc, fd: &FunDecl) -> Strin
     }
 }
 
+/// Inherent-impl UFCS `Owner::method` using the owner TypeDecl's full
+/// `name_path`. Trait-impl methods use `<Self as Trait>::method` instead.
+/// `None` when the FunDecl is not an inherent impl or the owner ADT is
+/// unresolved — the catalog then keeps `name_path`, which still contains
+/// the `Impl` path element and is not a Rust path.
+pub(crate) fn inherent_callable_rust_path(llbc: &Llbc, fd: &FunDecl) -> Option<String> {
+    if fd.item_meta.trait_impl_id().is_some() {
+        return None;
+    }
+    let segs = &fd.item_meta.name;
+    let last_idx = segs
+        .iter()
+        .rposition(|s| matches!(s, NameSeg::Ident { .. }))?;
+    let leaf = match &segs[last_idx] {
+        NameSeg::Ident { ident: (s, _) } => s.clone(),
+        _ => return None,
+    };
+    if last_idx == 0 {
+        return None;
+    }
+    let impl_seg = &segs[last_idx - 1];
+    if !impl_seg.is_impl() || impl_seg.impl_trait_id().is_some() {
+        return None;
+    }
+    let adt_def_id = resolve_impl_owner_adt_def_id_free(llbc, impl_seg)?;
+    let td = llbc.type_by_id(adt_def_id)?;
+    let owner = td.item_meta.name_path();
+    if owner.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}::{leaf}"))
+}
+
 /// Identity `CallPath` for this FunDecl under `leaf` and
 /// `specialization` (`description.py FunctionDesc.cachedgraph(key)`).
 /// `attach_leaf_arg` keeps a `__spec_*` suffix on the leaf segment so
@@ -5643,7 +5707,7 @@ pub fn stamp_call_target_fun_decl(
 /// The `()` type expected by drop glue.
 pub(in crate::front::mir) fn unit_tyref() -> TyRef {
     TyRef::Other(
-        serde_json::json!({
+        (serde_json::json!({
             "Adt": {
                 "id": 0, "builtin": "Tuple",
                 "generics": {
@@ -5654,7 +5718,7 @@ pub(in crate::front::mir) fn unit_tyref() -> TyRef {
                 }
             }
         })
-        .into(),
+        .into()),
     )
 }
 /// The scalar `TypedItemsBlock` accessor, kept separate from the object-array

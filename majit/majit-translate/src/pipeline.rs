@@ -81,6 +81,11 @@ pub struct JitDriverSpec {
     /// reds (`support.py autodetect_jit_markers_redvars`).
     #[serde(default)]
     pub extends: Option<CallPath>,
+    /// Graph callers of the portal actually name (`eval_current_frame_raw`
+    /// inlining to `recursive_portal_enter`). Distinct from
+    /// [`Self::portal_runner`]. Empty unless the host publishes one.
+    #[serde(default)]
+    pub portal_enter: Option<CallPath>,
 }
 
 /// Configuration for the full analysis pipeline.
@@ -338,6 +343,10 @@ pub struct ProgramPipelineResult {
     /// not carry it, and a consumer reads the generated source.
     #[serde(skip)]
     pub minted_exception_classes: Vec<crate::front::llbc_hints::MintedExceptionClassEmit>,
+    /// Residual callees with an LLBC declaration and no bound fnaddr, for
+    /// generated shims (`FunctionCodeGenerator`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residual_shim_targets: Vec<crate::residual_shim::ResidualShimTarget>,
 }
 
 #[cfg(test)]
@@ -416,6 +425,7 @@ mod tests {
             jit_drivers: vec![JitDriverSpec {
                 portal: CallPath::from_segments(["engine", "mainloop"]),
                 portal_runner: None,
+                portal_enter: None,
                 greens: Vec::new(),
                 reds: Vec::new(),
                 green_kinds: Vec::new(),
