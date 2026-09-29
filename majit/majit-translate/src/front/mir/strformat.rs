@@ -920,6 +920,7 @@ pub(in crate::front::mir) fn emit_str_const(
                 segments: vec!["__str_const".to_string(), text.to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             args: crate::model::call_args(vec![]),
@@ -1251,6 +1252,7 @@ pub(in crate::front::mir) fn emit_fmt_expansion_ops(
                     segments: vec!["__str_const".to_string(), text.to_string()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![]),
@@ -1325,6 +1327,7 @@ pub(in crate::front::mir) fn emit_fmt_expansion_ops(
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                     },
                     args: crate::model::call_args(vec![rendered.clone()]),
                     result_ty: ValueType::Int,
@@ -1359,6 +1362,7 @@ pub(in crate::front::mir) fn emit_fmt_expansion_ops(
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                     },
                     args: crate::model::call_args(vec![zero, raw_pad]),
                     result_ty: ValueType::Int,
@@ -1375,6 +1379,7 @@ pub(in crate::front::mir) fn emit_fmt_expansion_ops(
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                     },
                     args: crate::model::call_args(vec![zeros, pad_len]),
                     result_ty: ValueType::Str,
@@ -1475,6 +1480,7 @@ pub(in crate::front::mir) fn emit_lower_hex_byte_02_ops(
                 segments: vec!["__str_const".to_string(), "0123456789abcdef".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
             },
             args: crate::model::call_args(vec![]),
@@ -1523,6 +1529,7 @@ pub(in crate::front::mir) fn emit_lower_hex_byte_02_ops(
             nolength: false,
             gckind: crate::model::ArrayGcKind::Gc,
             pure: true,
+            taken_by_address: false,
         },
     });
     let lo_char = alloc(graph);
@@ -1537,6 +1544,7 @@ pub(in crate::front::mir) fn emit_lower_hex_byte_02_ops(
             nolength: false,
             gckind: crate::model::ArrayGcKind::Gc,
             pure: true,
+            taken_by_address: false,
         },
     });
     let hi = alloc(graph);
@@ -1573,6 +1581,7 @@ pub(in crate::front::mir) fn emit_lower_hex_byte_02_ops(
                     segments: vec!["__str_const".to_string(), pieces[0].clone()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![]),
@@ -1593,6 +1602,7 @@ pub(in crate::front::mir) fn emit_lower_hex_byte_02_ops(
                     segments: vec!["__str_const".to_string(), pieces[1].clone()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![]),
@@ -2383,13 +2393,7 @@ pub(in crate::front::mir) fn collapse_const_fmt(graph: &mut FunctionGraph) -> us
                 .map(|o| &o.kind)
             {
                 Some(OpKind::Call {
-                    target:
-                        CallTarget::FunctionPath {
-                            segments: pseg,
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                        },
+                    target: CallTarget::FunctionPath { segments: pseg, .. },
                     args: pargs,
                     ..
                 }) if pargs.is_empty() && pseg.len() == 2 && pseg[0] == "__str_const" => {
@@ -2409,6 +2413,7 @@ pub(in crate::front::mir) fn collapse_const_fmt(graph: &mut FunctionGraph) -> us
                     segments: vec!["__str_const".to_string(), text],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![]),
