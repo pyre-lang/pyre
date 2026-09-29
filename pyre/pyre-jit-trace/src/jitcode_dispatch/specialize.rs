@@ -3093,8 +3093,15 @@ pub(crate) fn try_walker_specialize_load_method_attr<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr as pyre_object::PyObjectRef,
+            name_idx,
+            &name,
+        )
+    };
     let Some((w_type, _version_tag, w_descr)) =
-        (unsafe { pyre_interpreter::load_method_fast_path(concrete_obj, &name) })
+        (unsafe { pyre_interpreter::load_method_fast_path(concrete_obj, w_name) })
     else {
         let cell = unsafe { pyre_interpreter::load_method_cell_fast_path(concrete_obj, &name) };
         return walker_fold_load_method_cell(ctx, op_pc, obj, concrete_obj, cell, dst, dst_bank);
@@ -3541,7 +3548,12 @@ fn walker_fold_slot_wrapper_on_type<Sym: WalkSym>(
     if unsafe { pyre_interpreter::baseobjspace::type_lookup_is_data_descr(metatype, name) } {
         return Ok(None);
     }
-    let Some(value) = (unsafe { pyre_interpreter::lookup_in_type(concrete_obj, name) }) else {
+    let Some(value) = (unsafe {
+        pyre_interpreter::lookup_in_type(
+            concrete_obj,
+            name,
+        )
+    }) else {
         return Ok(None);
     };
     // `SLOT_WRAPPER_TYPE` is not subclassable. Pointer equality on `ob_type`
@@ -3941,10 +3953,17 @@ pub(crate) fn try_walker_fold_load_method_self<Sym: WalkSym>(
     let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
         return Ok(None);
     };
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr as pyre_object::PyObjectRef,
+            name_idx,
+            &name,
+        )
+    };
     // Same oracle the attribute fold asked: when it still answers the
     // descriptor this residual was paired with, bind the receiver.
     if let Some((_, _, w_descr)) =
-        unsafe { pyre_interpreter::baseobjspace::load_method_fast_path(concrete_obj, &name) }
+        unsafe { pyre_interpreter::baseobjspace::load_method_fast_path(concrete_obj, w_name) }
     {
         if std::ptr::eq(w_descr, concrete_attr) {
             write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, obj)?;
@@ -3961,7 +3980,7 @@ pub(crate) fn try_walker_fold_load_method_self<Sym: WalkSym>(
         }
     }
     let bound =
-        pyre_interpreter::eval::compute_load_method_bound(concrete_obj, concrete_attr, &name);
+        pyre_interpreter::eval::compute_load_method_bound(concrete_obj, concrete_attr, w_name);
     let bound_op = if std::ptr::eq(bound, concrete_obj) {
         obj
     } else if bound == pyre_object::PY_NULL {
@@ -9747,7 +9766,13 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
     if float_type.is_null() {
         return Ok(None);
     }
-    if unsafe { pyre_interpreter::lookup_in_type(float_type, &name) } != Some(callable) {
+    if unsafe {
+        pyre_interpreter::lookup_in_type(
+            float_type,
+            name.as_str(),
+        )
+    } != Some(callable)
+    {
         return Ok(None);
     }
     let decline = |why: &str| {
@@ -10225,7 +10250,13 @@ pub(crate) fn try_walker_inline_int_slot<Sym: WalkSym>(
     if int_type.is_null() {
         return Ok(None);
     }
-    if unsafe { pyre_interpreter::lookup_in_type(int_type, name) } != Some(callable) {
+    if unsafe {
+        pyre_interpreter::lookup_in_type(
+            int_type,
+            name,
+        )
+    } != Some(callable)
+    {
         return Ok(None);
     }
     let decline = |why: &str| {
@@ -15794,7 +15825,11 @@ fn complex_arg_has_complex_dunder(obj: pyre_object::PyObjectRef) -> bool {
         return false;
     };
     unsafe {
-        pyre_interpreter::baseobjspace::lookup_in_type(w_type.as_ptr(), "__complex__").is_some()
+        pyre_interpreter::baseobjspace::lookup_in_type(
+            w_type.as_ptr(),
+            "__complex__",
+        )
+        .is_some()
     }
 }
 
@@ -16728,7 +16763,11 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
             return Ok(None);
         }
         let list_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
-        if pyre_interpreter::lookup_in_type(list_type, "append") != Some(inner_func) {
+        if pyre_interpreter::lookup_in_type(
+            list_type,
+            "append",
+        ) != Some(inner_func)
+        {
             return Ok(None);
         }
         let Some(len_before) = orthodox_list_append_recognize(inner_self, value) else {
@@ -16975,7 +17014,11 @@ pub(crate) fn try_walker_specialize_set_add_method<Sym: WalkSym>(
             return Ok(None);
         }
         let set_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
-        if pyre_interpreter::lookup_in_type(set_type, "add") != Some(inner_func) {
+        if pyre_interpreter::lookup_in_type(
+            set_type,
+            "add",
+        ) != Some(inner_func)
+        {
             return Ok(None);
         }
         (inner_func, inner_self)
@@ -18010,6 +18053,174 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     Ok(())
 }
 
+/// Descend the Integer- or Object-strategy `w_list_pop_end_inner` body for a
+/// bound `list.pop()` call, recording its length/item array operations instead
+/// of an opaque residual call.
+///
+/// "Guard-free" elsewhere about this body (`listobject.rs` `w_list_pop_end`,
+/// `jitcode_runtime.rs` `list_pop_end_jitcode`) names the *lock* guard: a
+/// `w_list_lock` pair inside the body would decline the sub-walk. It is not a
+/// claim about trace guards, and the two must not be conflated here, because
+/// what the fold's soundness rests on is a trace-guard ordering property:
+///
+/// The sub-walk gets no callee frame — `outer_*` and `snapshot_sym` below stay
+/// the caller's — so a guard recorded inside it resumes at this CALL boundary
+/// and re-executes the whole `pop()`. That is only sound while every guard
+/// lands *before* the body's first committed store. It does today: the Integer
+/// arm's `ll_list_int_set_len` is a native `setfield_gc_i`, and the sole op
+/// after it is the `w_int_new` call, which `dispatch_inline_call_dir_kind`
+/// short-circuits into `walker_box_int` (`NewWithVtable` + `SetfieldGc`,
+/// recording no guard) and returns before `run_sub_jitcode_walk`. Take that
+/// short-circuit away and the walk records the boxing body's own null and
+/// exception guards after the length is already shrunk, and a failure there
+/// pops twice. The Object arm returns the element itself, so no boxing call
+/// follows its stores and the hazard cannot arise.  A Float element reaches
+/// neither arm: `PoppedValue` carries the Integer and Object shapes only.
+/// The pre-fold `GuardClass` / `GuardValue` and the strategy
+/// switch's guard are ahead of the store by construction; the body's own ops
+/// are checked instead of assumed —
+/// [`subwalk_guard_follows_store`] reads the window the sub-walk recorded and
+/// declines the fold if a guard landed past the first store.
+pub(crate) fn try_walker_orthodox_list_pop<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    code: &[u8],
+    op: &DecodedOp,
+    r_args: &[OpRef],
+    dst: usize,
+) -> Result<Option<()>, DispatchError> {
+    let Some((callable, _)) = plain_builtin_call_concretes(ctx, code, op, r_args, 0) else {
+        return Ok(None);
+    };
+
+    let (inner_func, inner_self, len_before, popped) = unsafe {
+        if !pyre_object::function::is_method(callable) {
+            return Ok(None);
+        }
+        let inner_func = pyre_object::function::w_method_get_func(callable);
+        let inner_self = pyre_object::function::w_method_get_self(callable);
+        if inner_func.is_null() || inner_self.is_null() {
+            return Ok(None);
+        }
+        let list_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
+        if pyre_interpreter::lookup_in_type(
+            list_type,
+            "pop",
+        ) != Some(inner_func)
+        {
+            return Ok(None);
+        }
+        let Some((len_before, popped)) = orthodox_list_pop_recognize(inner_self) else {
+            return Ok(None);
+        };
+        (inner_func, inner_self, len_before, popped)
+    };
+
+    // Resolve every possible decline before recording a guard.
+    let Some((sub_body, sym_ptr)) = orthodox_list_pop_body_and_sym(ctx) else {
+        return Ok(None);
+    };
+    let sym = unsafe { &*sym_ptr };
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    // `walker_guard_bound_method` appends to `opencoder.py Trace._ops` and
+    // can minor-collect; re-read the receiver and the popped item.
+    let self_pin = residual_call::owner_root_if_gc(inner_self as usize);
+    let item_pin = match popped {
+        PoppedTail::Object(item) => residual_call::owner_root_if_gc(item as usize),
+        PoppedTail::Int(_) => None,
+    };
+    let self_ref = walker_guard_bound_method(ctx, op.pc, r_args[0], inner_func)?;
+    let inner_self = pinned_obj(&self_pin, inner_self);
+    let popped = match popped {
+        PoppedTail::Object(item) => PoppedTail::Object(pinned_obj(&item_pin, item)),
+        int @ PoppedTail::Int(_) => int,
+    };
+
+    match orthodox_list_pop_commit(
+        ctx, op, sym, &sub_body, self_ref, inner_self, len_before, popped, dst,
+    ) {
+        Ok(()) => Ok(Some(())),
+        Err(
+            error @ (DispatchError::OrthodoxSubWalkTraceUnsupported { .. }
+            | DispatchError::GuardResumeCoordinateUnavailable { .. }),
+        ) => {
+            if abort_blackhole_latched() {
+                return Err(error);
+            }
+            if fbw_debug_abort_enabled() {
+                eprintln!(
+                    "[decline-why] LIST-POP-SUBWALK pc={} error={}",
+                    error.stop_pc(),
+                    error.variant_name()
+                );
+            }
+            ctx.trace_ctx.cut_trace(pre_fold_pos);
+            ctx.trace_ctx.heap_cache_mut().reset();
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The popped element, sampled before the descended executor can mutate the
+/// live list. The Integer scalar is GC-immune and boxed after the sub-walk;
+/// the Object element is the value itself, so the commit pins it instead.
+#[derive(Clone, Copy)]
+pub(crate) enum PoppedTail {
+    Int(i64),
+    Object(pyre_object::PyObjectRef),
+}
+
+/// Recognize a non-empty Integer- or Object-strategy list and sample its final
+/// item before the descended executor can mutate the live list.
+///
+/// These two are the strategies whose `w_list_pop_end_inner` arm is decomposed
+/// into `ll_list_{int,obj}_*` leaves; the rest still pop through a fused helper
+/// the sub-walk cannot lower.
+unsafe fn orthodox_list_pop_recognize(
+    inner_self: pyre_object::PyObjectRef,
+) -> Option<(usize, PoppedTail)> {
+    if !pyre_object::pyobject::is_list(inner_self) {
+        return None;
+    }
+    let int_storage = pyre_object::w_list_uses_int_storage(inner_self);
+    if !int_storage && !pyre_object::w_list_uses_object_storage(inner_self) {
+        return None;
+    }
+    let len_before = pyre_object::w_list_len(inner_self);
+    if len_before == 0 {
+        return None;
+    }
+    let list = &*(inner_self as *const pyre_object::listobject::W_ListObject);
+    let tail = if int_storage {
+        PoppedTail::Int(pyre_object::listobject::ll_list_int_getitem_fast(
+            list,
+            len_before - 1,
+        ))
+    } else {
+        PoppedTail::Object(pyre_object::listobject::ll_list_obj_getitem_fast(
+            list,
+            len_before - 1,
+        ))
+    };
+    Some((len_before, tail))
+}
+
+/// Resolve the pop body and enclosing full-body snapshot before IR emission.
+pub(crate) fn orthodox_list_pop_body_and_sym<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<(SubJitCodeBody, *const Sym)> {
+    let jc_arc = crate::jitcode_runtime::list_pop_end_jitcode()?;
+    let sub_body = sub_jitcode_body_by_index(jc_arc.index())?;
+    let sym_ptr = ctx.fbw_mode.snapshot_sym;
+    if sym_ptr.is_null() || unsafe { (&*sym_ptr).jitcode().is_null() } {
+        return None;
+    }
+    Some((sub_body, sym_ptr))
+}
+
 /// Whether the ops recorded since `start` put a guard after a store.
 ///
 /// A sub-walk that gets no callee frame resumes its guards at the caller's CALL
@@ -18374,12 +18585,18 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
             return Ok(None);
         }
         let Some(class_new) = (unsafe {
-            pyre_interpreter::baseobjspace::lookup_in_type(concrete_callable, "__new__")
+            pyre_interpreter::baseobjspace::lookup_in_type(
+                concrete_callable,
+                "__new__",
+            )
         }) else {
             return Ok(None);
         };
         let Some(class_init) = (unsafe {
-            pyre_interpreter::baseobjspace::lookup_in_type(concrete_callable, "__init__")
+            pyre_interpreter::baseobjspace::lookup_in_type(
+                concrete_callable,
+                "__init__",
+            )
         }) else {
             return Ok(None);
         };
@@ -18394,10 +18611,14 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
                 return false;
             }
             unsafe {
-                pyre_interpreter::baseobjspace::lookup_in_type(candidate, "__new__")
-                    == Some(class_new)
-                    && pyre_interpreter::baseobjspace::lookup_in_type(candidate, "__init__")
-                        == Some(class_init)
+                pyre_interpreter::baseobjspace::lookup_in_type(
+                    candidate,
+                    "__new__",
+                ) == Some(class_new)
+                    && pyre_interpreter::baseobjspace::lookup_in_type(
+                        candidate,
+                        "__init__",
+                    ) == Some(class_init)
             }
         });
         if !matches_canonical {
@@ -18435,10 +18656,14 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         };
         if canonical_class.is_null()
             || unsafe {
-                pyre_interpreter::baseobjspace::lookup_in_type(canonical_class, "__new__")
-                    != Some(class_new)
-                    || pyre_interpreter::baseobjspace::lookup_in_type(canonical_class, "__init__")
-                        != Some(class_init)
+                pyre_interpreter::baseobjspace::lookup_in_type(
+                    canonical_class,
+                    "__new__",
+                ) != Some(class_new)
+                    || pyre_interpreter::baseobjspace::lookup_in_type(
+                        canonical_class,
+                        "__init__",
+                    ) != Some(class_init)
             }
         {
             return Ok(None);
