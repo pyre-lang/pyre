@@ -183,8 +183,12 @@ fn emit_llbc_extraction_placeholders() {
     )
     .unwrap();
     std::fs::write(
-        format!("{out_dir}/generated_fnaddr_adapters.rs"),
-        "pub fn generated_fnaddr_adapters() -> Vec<(&'static str, i64)> {\n    Vec::new()\n}\n",
+        format!("{out_dir}/generated_residual_shims.rs"),
+        "#[derive(Clone, Copy)]\n\
+         pub struct ResidualShimAddr(pub *const ());\n\
+         unsafe impl Sync for ResidualShimAddr {}\n\
+         unsafe impl Send for ResidualShimAddr {}\n\
+         pub static GENERATED_RESIDUAL_SHIMS: &[(&str, ResidualShimAddr)] = &[];\n",
     )
     .unwrap();
 }

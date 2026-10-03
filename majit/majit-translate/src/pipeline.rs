@@ -32,6 +32,11 @@ pub struct JitDriverSpec {
     /// to the runner classify as recursive in `CallControl.guess_call_kind`.
     #[serde(default)]
     pub portal_runner: Option<CallPath>,
+    /// Interpreter-side portal entry (`eval_current_frame_raw` inlines to
+    /// this). Same recursive identity as `portal_runner_ptr` after the
+    /// crate split; `rewrite_jit_merge_point` still calls `portal_runner`.
+    #[serde(default)]
+    pub portal_enter: Option<CallPath>,
     pub greens: Vec<String>,
     pub reds: Vec<String>,
     /// Optional operand-kind declarations parallel to `greens`.
@@ -81,11 +86,6 @@ pub struct JitDriverSpec {
     /// reds (`support.py autodetect_jit_markers_redvars`).
     #[serde(default)]
     pub extends: Option<CallPath>,
-    /// Graph callers of the portal actually name (`eval_current_frame_raw`
-    /// inlining to `recursive_portal_enter`). Distinct from
-    /// [`Self::portal_runner`]. Empty unless the host publishes one.
-    #[serde(default)]
-    pub portal_enter: Option<CallPath>,
 }
 
 /// Configuration for the full analysis pipeline.
@@ -331,6 +331,10 @@ pub struct ProgramPipelineResult {
     /// because there is one gccache in one process.
     #[serde(default)]
     pub ei_descr_mints: Vec<majit_ir::effectinfo::DescrMintEntry>,
+    /// Policy-declined residual callees that still need a callable address.
+    /// Consumed by `pyre-jit-trace/build.rs` to emit generated residual shims.
+    #[serde(default)]
+    pub residual_shim_targets: Vec<crate::residual_shim::ResidualShimTarget>,
     pub total_blocks: usize,
     pub total_ops: usize,
     pub total_vable_rewrites: usize,
@@ -343,10 +347,6 @@ pub struct ProgramPipelineResult {
     /// not carry it, and a consumer reads the generated source.
     #[serde(skip)]
     pub minted_exception_classes: Vec<crate::front::llbc_hints::MintedExceptionClassEmit>,
-    /// Residual callees with an LLBC declaration and no bound fnaddr, for
-    /// generated shims (`FunctionCodeGenerator`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub residual_shim_targets: Vec<crate::residual_shim::ResidualShimTarget>,
 }
 
 #[cfg(test)]
@@ -399,6 +399,7 @@ mod tests {
             all_liveness: Vec::new(),
             callinfo_rows: Vec::new(),
             ei_descr_mints: Vec::new(),
+            residual_shim_targets: Vec::new(),
             total_blocks: 1,
             total_ops: 1,
             total_vable_rewrites: 0,
