@@ -1918,6 +1918,117 @@ impl<'a> Lowering<'a> {
         Some(self.retype_word(mir_bb, value, &from, &ValueType::Unsigned))
     }
 
+    /// `cast_ptr_to_adr` of a `copy_nonoverlapping` pointer
+    /// (`rtype_copy_nonoverlapping`). An items-block header is still
+    /// `itemoffsetof` to `items[0]`.
+    pub(in crate::front::mir) fn copy_nonoverlapping_raw_addr(
+        &mut self,
+        mir_bb: usize,
+        value: Variable,
+        local: Option<usize>,
+        ty: Option<&TyRef>,
+    ) -> Option<Variable> {
+        if let Some(addr) = self.copy_nonoverlapping_items_block_addr(mir_bb, value.clone(), local)
+        {
+            return Some(addr);
+        }
+        let from = ty.map(|ty| self.value_type_of(ty));
+        if matches!(from, Some(ValueType::Int | ValueType::Unsigned)) {
+            let from = from?;
+            return Some(self.retype_word(mir_bb, value, &from, &ValueType::Int));
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        Some(push_cast_ptr_to_int(&mut self.graph, bb_id, value))
+    }
+
+    fn copy_nonoverlapping_items_block_addr(
+        &mut self,
+        mir_bb: usize,
+        value: Variable,
+        local: Option<usize>,
+    ) -> Option<Variable> {
+        if local.is_some_and(|base| {
+            base_traces_to_typed_items_block_accessor(self.body, base, self.llbc)
+        }) {
+            return Some(self.items_block_item_address(
+                mir_bb,
+                value,
+                &[
+                    "majit_rlib",
+                    "lltypesystem",
+                    "rlist",
+                    "TYPED_ITEMS_BLOCK_ITEMS_OFFSET",
+                ],
+            ));
+        }
+        if local.is_some_and(|base| base_traces_to_items_block_accessor(self.body, base, self.llbc))
+        {
+            return Some(self.items_block_item_address(
+                mir_bb,
+                value,
+                &["pyre_object", "object_array", "ITEMS_BLOCK_ITEMS_OFFSET"],
+            ));
+        }
+        None
+    }
+
+    /// `rgc.ll_arraycopy`: `raw_memcopy(..., sizeof(TP.OF) * length)`.
+    /// `count` is an element count; the llop takes a byte count.
+    pub(in crate::front::mir) fn scale_copy_count_to_nbytes(
+        &mut self,
+        mir_bb: usize,
+        count: Variable,
+        count_ty: Option<&TyRef>,
+        itemsize: u64,
+    ) -> Variable {
+        let count_from = count_ty
+            .map(|ty| self.value_type_of(ty))
+            .unwrap_or(ValueType::Unsigned);
+        let count = self.retype_word(mir_bb, count, &count_from, &ValueType::Int);
+        if itemsize == 1 {
+            return count;
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let size = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(size.clone()),
+            kind: OpKind::ConstInt(itemsize as i64),
+        });
+        let nbytes = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(nbytes.clone()),
+            kind: OpKind::BinOp {
+                op: "mul".to_string(),
+                lhs: count,
+                rhs: size,
+                result_ty: ValueType::Int,
+            },
+        });
+        nbytes
+    }
+
+    /// Residual of `llmemory.raw_memcopy`. That llop is not a jitcode
+    /// op (`misc.py _raw_memcopy_opaque`); the helper is
+    /// `dont_look_inside_cannot_raise`.
+    pub(in crate::front::mir) fn emit_raw_memcopy(
+        &mut self,
+        mir_bb: usize,
+        src: Variable,
+        dst: Variable,
+        nbytes: Variable,
+    ) {
+        let _ = self.emit_path_call(
+            mir_bb,
+            "pyre_object::lowlevel_string::jit_raw_memcopy",
+            vec![src, dst, nbytes],
+            ValueType::Void,
+        );
+    }
+
     /// Expand a length-prefixed object GcArray to the `(items, length)`
     /// pair a residual `(ptr, len)` helper takes (`rlist.py ll_extend` /
     /// `build_list_from_refs_jit_abi`).
@@ -6534,6 +6645,16 @@ pub(in crate::front::mir) fn raw_ptr_one_word_item_kind(
 ) -> Option<majit_ir::rvec::VecItemKind> {
     let pointee = type_node_raw_ptr_pointee(tyref_node(ty, llbc)?, llbc)?;
     pair_item_kind_of_node(pointee, llbc)
+}
+
+/// `sizeof` of a `*const T` / `*mut T` pointee for `raw_memcopy` scaling.
+pub(in crate::front::mir) fn raw_ptr_pointee_byte_size(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let pointee = type_node_raw_ptr_pointee(tyref_node(ty, llbc)?, llbc)?;
+    let size = json_ty_byte_size(pointee, llbc).or_else(|| json_ty_literal_byte_size(pointee))?;
+    if size <= 0 {
+        return None;
+    }
+    u64::try_from(size).ok()
 }
 
 /// The item kind of a `core::slice::iter::Iter<T>` / `IterMut<T>` over one-word
