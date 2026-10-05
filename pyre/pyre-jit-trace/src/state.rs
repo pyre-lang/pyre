@@ -13298,6 +13298,12 @@ impl JitState for PyreJitState {
                     // (non-empty `pcdep_color_slots`) falls to the else branch (per-slot
                     // inversion) instead of reading the color-indexed bank as if it were
                     // slot-indexed.
+                    //
+                    // virtualizable.py `read_boxes`: with no pcdep the jitcode
+                    // Ref colors are not Python local slots (a portal guard's
+                    // `-live-` list starts with the portal reds). Locals come
+                    // from the vable array; stack slots keep the color bank
+                    // and only take the vable image for NONE/null.
                     let prefix_len = semantic_prefix_len.min(bridge_registers_r.len());
                     refill_bridge_mirror_const_ref_slots(
                         ctx,
@@ -13313,7 +13319,11 @@ impl JitState for PyreJitState {
                         .take(semantic_prefix_len)
                     {
                         let slot_is_null_const = matches!(*slot, OpRef::ConstPtr(v) if v == 0);
-                        let want_vable = slot.is_none() || slot_is_null_const;
+                        let got_portal_red = idx < nlocals
+                            && !slot.is_none()
+                            && (*slot == bridge_execution_context
+                                || *slot == OpRef::input_arg_ref(0));
+                        let want_vable = got_portal_red || slot.is_none() || slot_is_null_const;
                         if want_vable {
                             if let Some(v) = vable_array_items.get(idx).copied() {
                                 if !v.is_none() {
@@ -13992,11 +14002,16 @@ impl JitState for PyreJitState {
         {
             return Some(portal);
         }
-        crate::jitcode_runtime::get_jitcode_by_index(index).map(|canonical| {
-            std::sync::Arc::new(majit_metainterp::jitcode::JitCode::from_canonical(
-                (*canonical).clone(),
-            ))
-        })
+        if let Some(canonical) = crate::jitcode_runtime::get_jitcode_by_index(index) {
+            return Some(std::sync::Arc::new(
+                majit_metainterp::jitcode::JitCode::from_canonical((*canonical).clone()),
+            ));
+        }
+        // `resume.py jitcodes[jitcode_pos]`: function-entry traces number
+        // the per-CodeObject body (`run_perfn_walk`). Those live in
+        // `METAINTERP_SD.jitcodes` above the build-time table, which is
+        // also how `blackhole_from_resumedata` resolves the same index.
+        pyjitcode_for_jitcode_index(index as i32).map(|pjc| std::sync::Arc::clone(&pjc.jitcode))
     }
 
     /// pyjitpl.py `handle_guard_failure` → `_prepare_resume_from_failure` →
@@ -14045,15 +14060,13 @@ impl JitState for PyreJitState {
             header_pc: outer_program_pc,
             redboxes: Vec::new(),
         };
-        Some(
-            majit_metainterp::trace_jitcode_at_resume_framestack_allowing_residuals(
-                ctx,
-                &mut portal_sym,
-                frames,
-                outer_program_pc,
-                runtime,
-            ),
-        )
+        Some(majit_metainterp::trace_jitcode_at_resume_framestack(
+            ctx,
+            &mut portal_sym,
+            frames,
+            outer_program_pc,
+            runtime,
+        ))
     }
 
     /// pyjitpl.py get_procedure_token: compute green key for a PC.
@@ -15792,7 +15805,7 @@ mod tests {
         use pyre_interpreter::pyframe::PyFrame;
 
         let code = compile_exec("x = 1").expect("test code should compile");
-        let mut frame = PyFrame::new(code);
+        let mut frame = PyFrame::new(code).expect("frame allocation");
         frame.fix_array_ptrs();
         let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
         let marker = w_int_new(99);
