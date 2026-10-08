@@ -765,6 +765,19 @@ fn option_payload_slot<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_js
         .and_then(|t| t.get(0))
 }
 
+/// Reify a Charon type JSON node as [`TyRef`].
+///
+/// Externally-tagged `Deduplicated` / `Value` nodes deserialize as
+/// [`TyRef::Dedup`] / [`TyRef::Inline`]. A raw constructor (`Adt`,
+/// `Ref`, `RawPtr`, `Scalar`) does not; wrapping it as [`TyRef::Other`]
+/// keeps the node for `tyref_node` / `tyref_peel_ref_to_pointee`.
+/// `from_value::<TyRef>(…).ok()` dropped those constructors, so
+/// `Option<&OwnedFd>` lost `T` and a later Discriminant could not read
+/// `getkind(var.concretetype)` (`rnone.py` `rtype_is_None`).
+pub(crate) fn tyref_from_json(v: serde_json::Value) -> TyRef {
+    serde_json::from_value(v.clone()).unwrap_or(TyRef::Other((v).into()))
+}
+
 /// The `T` of an `Option<T>` as its own [`TyRef`] — for an
 /// `Iterator::next()` return, the element the iterator yields.  Sibling of
 /// [`tyref_result_ok`].
@@ -772,7 +785,7 @@ fn option_payload_slot<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_js
 /// A slice iterator yields `Option<&T>`, so the answer still carries the
 /// `&`; callers that want the item's own shape peel it (`strip_ty_wrappers`).
 pub(crate) fn tyref_option_payload(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
-    option_payload_slot(ty, llbc).and_then(|slot| serde_json::from_value(slot.clone()).ok())
+    option_payload_slot(ty, llbc).map(|slot| tyref_from_json(slot.clone()))
 }
 
 /// Collapse a scoped callee's returnblock to a genuine void return.
@@ -4835,9 +4848,9 @@ fn result_ok_payload_value_type(result_base: &str) -> ValueType {
 }
 
 /// `Result<i64, …>` / `Result<bool, …>` / `Result<f64, …>`: the `Ok`
-/// payload is a machine scalar. A `Vec` of one-word items is the same
-/// bank (`RustVecRepr`, kind `int`): the header address, not a GC
-/// aggregate. Other spellings stay shells.
+/// payload is a machine scalar. A `Vec<T>` is the same bank
+/// (`RustVecRepr`, kind `int`): the header address, not a GC aggregate,
+/// for every item type T. Other spellings stay shells.
 fn result_spelling_ok_is_scalar(spelling: &str) -> bool {
     result_spelling_ok_scalar_value_type(spelling).is_some()
 }
@@ -4848,9 +4861,7 @@ fn result_spelling_ok_is_scalar(spelling: &str) -> bool {
 fn result_spelling_ok_scalar_value_type(spelling: &str) -> Option<ValueType> {
     let args = generic_args_body(spelling)?;
     let ok = split_top_level_args(args).into_iter().next()?;
-    if majit_ir::rvec::rust_vec_item_kind_for_spelling(ok, crate::layout::target_word_size())
-        .is_some()
-    {
+    if majit_ir::rvec::vec_item_spelling(ok).is_some() {
         return Some(ValueType::Int);
     }
     Some(match type_leaf(ok) {
@@ -7850,7 +7861,13 @@ fn emit_fn_item_call(
     graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(call_result.clone()),
         kind: OpKind::Call {
-            target,
+            target: CallTarget::FunctionPath {
+                segments: segments.to_vec(),
+                resolved_path: None,
+                fun_decl_id: None,
+                generic_rust_args: Vec::new(),
+                specialization: crate::parse::GraphSpecialization::Regular,
+            },
             args,
             result_ty,
         },
@@ -9185,6 +9202,7 @@ pub(crate) fn apply_foreign_from_residuals(
                         segments: conv.segments.clone(),
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18912,7 +18930,7 @@ pub(crate) fn retarget_gc_erasure_identity_args(graph: &mut FunctionGraph) {
 fn is_root_bracket_close(kind: &OpKind) -> bool {
     matches!(kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
     if segments.last().is_some_and(|s| {
-        crate::front::clause_spec::template_callable_leaf(s) == super::mir::ROOT_SCOPE_CLOSE
+        s == super::mir::ROOT_SCOPE_CLOSE || s == super::mir::ROOT_SCOPE_CLOSE_JIT_ABI
     }))
 }
 
@@ -19255,6 +19273,8 @@ fn is_forwarding_restore_op(kind: &OpKind) -> bool {
             let leaf = segments.last().map(String::as_str);
             leaf == Some("__cast_instance_intrinsic")
                 || (leaf == Some("get") && segments.iter().any(|s| s == "RootScope"))
+                || leaf == Some("root_scope_get_jit_abi")
+                || leaf == Some("shadow_stack_get")
                 || leaf == Some("pin_roots")
                 || leaf == Some("push_roots")
                 || leaf == Some("ll_slice_setitem_fast_r")
@@ -22585,6 +22605,7 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
                     .to_vec(),
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             };
@@ -22755,6 +22776,7 @@ fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
                     .to_vec(),
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             };
@@ -22858,6 +22880,8 @@ mod static_result_shell_tests {
         assert!(result_spelling_ok_is_scalar(
             "Result<alloc::vec::Vec<*mut u8>, E>"
         ));
+        assert!(result_spelling_ok_is_scalar("Result<Vec<GCREF>, E>"));
+        assert!(result_spelling_ok_is_scalar("Result<Vec<u8>, PyError>"));
         assert!(!result_spelling_ok_is_scalar(
             "Result<PyObjectRef, PyError>"
         ));
@@ -26273,6 +26297,29 @@ mod carrier_tests {
             !tyref_is_result_of_carrier(&result, &llbc, d),
             "an undeclared carrier lowers nothing",
         );
+    }
+}
+
+#[cfg(test)]
+mod tyref_from_json_tests {
+    use super::tyref_from_json;
+    use majit_charon_reader::ullbc::TyRef;
+
+    #[test]
+    fn raw_adt_constructor_stays_other() {
+        let v = serde_json::json!({"Adt": {"id": 7}});
+        match tyref_from_json(v.clone()) {
+            TyRef::Other(got) => assert_eq!(got, v),
+            other => panic!("expected Other, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deduplicated_node_stays_dedup() {
+        match tyref_from_json(serde_json::json!({"Deduplicated": 3u64})) {
+            TyRef::Dedup { id } => assert_eq!(id, 3),
+            other => panic!("expected Dedup, got {other:?}"),
+        }
     }
 }
 

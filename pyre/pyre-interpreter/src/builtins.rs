@@ -2277,11 +2277,8 @@ unsafe fn memoryview_is_native_release_descr(descr: PyObjectRef) -> bool {
             crate::typedef::gettypeobject(&pyre_object::memoryview::MEMORYVIEW_TYPE),
             crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE),
         ] {
-            if crate::baseobjspace::lookup_in_type(
-                base,
-                "__release_buffer__",
-            )
-            .is_some_and(|native| std::ptr::eq(native, descr))
+            if crate::baseobjspace::lookup_in_type(base, "__release_buffer__")
+                .is_some_and(|native| std::ptr::eq(native, descr))
             {
                 return true;
             }
@@ -6300,12 +6297,9 @@ pub(crate) unsafe fn abs_uses_builtin(obj: PyObjectRef) -> bool {
             return true;
         }
     }
-    let Some((src, _)) = (unsafe {
-        crate::baseobjspace::lookup_where_with_method_cache(
-            w_class,
-            "__abs__",
-        )
-    }) else {
+    let Some((src, _)) =
+        (unsafe { crate::baseobjspace::lookup_where_with_method_cache(w_class, "__abs__") })
+    else {
         return true;
     };
     [
@@ -6338,10 +6332,7 @@ fn builtin_abs_obj(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
             return Err(abs_bad_operand(obj));
         };
         // typeobject.py `lookup` = `lookup_where_with_method_cache`.
-        match crate::baseobjspace::lookup_where_with_method_cache(
-            tp.as_ptr(),
-            "__abs__",
-        ) {
+        match crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__abs__") {
             Some((src, method))
                 if [
                     &pyre_object::INT_TYPE,
@@ -6996,10 +6987,8 @@ pub fn space_index_w(mut obj: PyObjectRef) -> Result<i64, crate::PyError> {
             return v;
         }
         if let Some(w_type) = crate::typedef::r#type(obj)
-            && let Some(index_fn) = crate::baseobjspace::lookup_in_type(
-                w_type.as_ptr(),
-                "__index__",
-            )
+            && let Some(index_fn) =
+                crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__index__")
         {
             let result = pyre_object::with_roots!(obj =>
                 crate::call::call_function_impl_result(index_fn, &[obj])
@@ -9794,18 +9783,8 @@ fn os_error_type_use_init(w_type: PyObjectRef) -> bool {
     if std::ptr::eq(w_type, w_os_error) {
         return false;
     }
-    let self_init = unsafe {
-        crate::baseobjspace::lookup_in_type(
-            w_type,
-            "__init__",
-        )
-    };
-    let base_init = unsafe {
-        crate::baseobjspace::lookup_in_type(
-            w_os_error,
-            "__init__",
-        )
-    };
+    let self_init = unsafe { crate::baseobjspace::lookup_in_type(w_type, "__init__") };
+    let base_init = unsafe { crate::baseobjspace::lookup_in_type(w_os_error, "__init__") };
     let overrides_init = match (self_init, base_init) {
         (Some(a), Some(b)) => !std::ptr::eq(a, b),
         (Some(_), None) => true,
@@ -9822,12 +9801,7 @@ fn os_error_type_use_init(w_type: PyObjectRef) -> bool {
     // unreliable; instead detect a *Python-level* override — a user
     // `def __new__` resolves to a Function backed by a code object, while the
     // inherited family `__new__` is a builtin function backed by a `BuiltinCode`.
-    let Some(self_new) = (unsafe {
-        crate::baseobjspace::lookup_in_type(
-            w_type,
-            "__new__",
-        )
-    }) else {
+    let Some(self_new) = (unsafe { crate::baseobjspace::lookup_in_type(w_type, "__new__") }) else {
         return false;
     };
     unsafe {
@@ -14476,12 +14450,8 @@ pub(crate) fn py_ascii_obj(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyErr
     let Some(tp) = (unsafe { crate::typedef::r#type(r) }) else {
         return Ok(w_str_new_managed(&out));
     };
-    let Some(new_fn) = (unsafe {
-        crate::baseobjspace::lookup_in_type(
-            tp.as_ptr(),
-            "__new__",
-        )
-    }) else {
+    let Some(new_fn) = (unsafe { crate::baseobjspace::lookup_in_type(tp.as_ptr(), "__new__") })
+    else {
         return Ok(w_str_new_managed(&out));
     };
     crate::builtins::call_and_check(new_fn, &[tp.as_ptr(), w_str_new_managed(&out)])
@@ -15229,12 +15199,9 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     }
     // descroperation.py float — type-MRO __float__ then __index__
     if let Some(tp) = crate::typedef::r#type(obj) {
-        if let Some((_, method)) = unsafe {
-            crate::baseobjspace::lookup_where_with_method_cache(
-                tp.as_ptr(),
-                "__float__",
-            )
-        } {
+        if let Some((_, method)) =
+            unsafe { crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__float__") }
+        {
             let mut result = unsafe {
                 pyre_object::with_roots!(obj => {
                     crate::baseobjspace::get_and_call_function(method, obj, tp.as_ptr(), &[])
@@ -15268,12 +15235,9 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
                 "{value_type}.__float__ returned non-float (type {result_type})",
             )));
         }
-        if let Some((_, method)) = unsafe {
-            crate::baseobjspace::lookup_where_with_method_cache(
-                tp.as_ptr(),
-                "__index__",
-            )
-        } {
+        if let Some((_, method)) =
+            unsafe { crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__index__") }
+        {
             let r = unsafe {
                 crate::baseobjspace::get_and_call_function(method, obj, tp.as_ptr(), &[])?
             };
@@ -15710,6 +15674,9 @@ pub(crate) fn builtin_set_add_items_intersection(
     builtin_set_add_items_impl(Some(set), items, false).map(|_| ())
 }
 
+/// The per-item `add` loop of `pyopcode.py BUILD_SET`, which is
+/// `@jit.unroll_safe`: the item count is the opcode's constant argument.
+#[majit_macros::unroll_safe]
 fn builtin_set_add_items_impl(
     set: Option<PyObjectRef>,
     items: &[PyObjectRef],
@@ -16187,12 +16154,7 @@ fn builtin_callable(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
             || pyre_object::is_method(obj)
             || pyre_object::function::is_staticmethod(obj)
             || crate::typedef::r#type(obj)
-                .and_then(|t| {
-                    crate::baseobjspace::lookup_in_type(
-                        t.as_ptr(),
-                        "__call__",
-                    )
-                })
+                .and_then(|t| crate::baseobjspace::lookup_in_type(t.as_ptr(), "__call__"))
                 .is_some()
     };
     Ok(w_bool_from(is_callable))
@@ -22224,12 +22186,8 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     // `__dir__`; a `__dir__` found on the type here is a user override (or a
     // builtin such as traceback) and drives dir() directly.
     if let Some(w_type) = crate::typedef::r#type(obj)
-        && let Some((owner, dir_meth)) = unsafe {
-            crate::baseobjspace::lookup_where_pair(
-                w_type.as_ptr(),
-                "__dir__",
-            )
-        }
+        && let Some((owner, dir_meth)) =
+            unsafe { crate::baseobjspace::lookup_where_pair(w_type.as_ptr(), "__dir__") }
     {
         // The default object.__dir__ is implemented by the manual generic
         // paths below.  Keep descending when it is merely inherited so
@@ -22630,10 +22588,8 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
             // value (`descroperation.py:556-565`), so only reject the object
             // after giving a non-None override the call.
             if let Some(w_type) = crate::typedef::r#type(obj)
-                && let Some(method) = crate::baseobjspace::lookup_in_type(
-                    w_type.as_ptr(),
-                    "__hash__",
-                )
+                && let Some(method) =
+                    crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__")
                 && !pyre_object::is_none(method)
             {
                 return hash_call_normalize(method, obj, w_type.as_ptr());
@@ -22662,10 +22618,7 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
         if ((is_tuple_recv && !is_exact_type(obj, &TUPLE_TYPE))
             || (is_frozenset_recv && !is_exact_type(obj, &pyre_object::setobject::FROZENSET_TYPE)))
             && let Some(w_type) = crate::typedef::r#type(obj)
-            && let Some(method) = crate::baseobjspace::lookup_in_type(
-                w_type.as_ptr(),
-                "__hash__",
-            )
+            && let Some(method) = crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__")
         {
             if pyre_object::is_none(method) {
                 return Err(unhashable_type_error(obj));
@@ -22675,12 +22628,8 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
             } else {
                 crate::typedef::gettypefor(&pyre_object::setobject::FROZENSET_TYPE)
             };
-            let base_hash = base.and_then(|b| {
-                crate::baseobjspace::lookup_in_type(
-                    b.as_ptr(),
-                    "__hash__",
-                )
-            });
+            let base_hash =
+                base.and_then(|b| crate::baseobjspace::lookup_in_type(b.as_ptr(), "__hash__"));
             if Some(method) != base_hash {
                 return hash_call_normalize(method, obj, w_type.as_ptr());
             }
@@ -22715,10 +22664,7 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
         }
         if pyre_object::is_instance(obj) {
             let w_type = crate::objspace::std::mapdict::instance_getclass(obj);
-            if let Some(method) = crate::baseobjspace::lookup_in_type(
-                w_type,
-                "__hash__",
-            ) {
+            if let Some(method) = crate::baseobjspace::lookup_in_type(w_type, "__hash__") {
                 if pyre_object::is_none(method) {
                     return Err(unhashable_type_error(obj));
                 }
@@ -22731,10 +22677,7 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
         // covers the builtin/typed-payload layouts before the identity-hash
         // fallback.
         if let Some(w_type) = crate::typedef::r#type(obj)
-            && let Some(method) = crate::baseobjspace::lookup_in_type(
-                w_type.as_ptr(),
-                "__hash__",
-            )
+            && let Some(method) = crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__")
         {
             if pyre_object::is_none(method) {
                 return Err(unhashable_type_error(obj));
@@ -22744,10 +22687,8 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
             // (identity) is left to the `hash_value` fallback below, which
             // computes the correct per-type builtin hash for the base
             // payload rather than a pointer identity.
-            let default_hash = crate::baseobjspace::lookup_in_type(
-                crate::typedef::w_object(),
-                "__hash__",
-            );
+            let default_hash =
+                crate::baseobjspace::lookup_in_type(crate::typedef::w_object(), "__hash__");
             if default_hash != Some(method) {
                 return hash_call_normalize(method, obj, w_type.as_ptr());
             }
@@ -23698,10 +23639,7 @@ pub fn hash_value(mut obj: PyObjectRef) -> i64 {
         }
         if pyre_object::is_instance(obj) {
             let w_type = crate::objspace::std::mapdict::instance_getclass(obj);
-            if let Some(method) = crate::baseobjspace::lookup_in_type(
-                w_type,
-                "__hash__",
-            ) {
+            if let Some(method) = crate::baseobjspace::lookup_in_type(w_type, "__hash__") {
                 // `hash_value` is the infallible callback arm, so a failed or
                 // non-int `__hash__` falls through and reads `obj` again for
                 // the identity hash.  `framework.py get_livevars_for_roots`
@@ -24198,12 +24136,8 @@ pub(crate) fn builtin_reversed(
     // and any user object defining `__reversed__`.
     let obj = unsafe { pyre_object::gc_roots::shadow_stack_get(obj_slot) };
     if let Some(tp) = crate::typedef::r#type(obj)
-        && let Some(method) = unsafe {
-            crate::baseobjspace::lookup_in_type(
-                tp.as_ptr(),
-                "__reversed__",
-            )
-        }
+        && let Some(method) =
+            unsafe { crate::baseobjspace::lookup_in_type(tp.as_ptr(), "__reversed__") }
     {
         // Python 3.14 `slot1` semantics: explicitly assigning None disables
         // the protocol and does not fall back to `__len__`/`__getitem__`.
@@ -24231,13 +24165,8 @@ pub(crate) fn builtin_reversed(
     // non-sequence is "not reversible", while a sequence missing `__len__`
     // raises the regular "has no len()" from `len`.
     if let Some(tp) = crate::typedef::r#type(obj) {
-        let has_getitem = unsafe {
-            crate::baseobjspace::lookup_in_type(
-                tp.as_ptr(),
-                "__getitem__",
-            )
-        }
-        .is_some();
+        let has_getitem =
+            unsafe { crate::baseobjspace::lookup_in_type(tp.as_ptr(), "__getitem__") }.is_some();
         if has_getitem {
             // `functional.py` — reverse lazily through `W_ReversedIterator`.
             let n = crate::baseobjspace::len_w(obj)?;
@@ -29808,12 +29737,9 @@ unsafe fn round_uses_builtin(obj: PyObjectRef) -> bool {
             return true;
         }
     }
-    let Some((src, _)) = (unsafe {
-        crate::baseobjspace::lookup_where_with_method_cache(
-            w_class,
-            "__round__",
-        )
-    }) else {
+    let Some((src, _)) =
+        (unsafe { crate::baseobjspace::lookup_where_with_method_cache(w_class, "__round__") })
+    else {
         return true;
     };
     [&pyre_object::INT_TYPE, &pyre_object::FLOAT_TYPE]
@@ -29966,12 +29892,8 @@ fn round_receiver(args: &[PyObjectRef], slot: bool) -> Result<PyObjectRef, crate
     // argument.  The slot skips this: it is the lookup's own target.
     if let Some(tp) = crate::typedef::r#type(obj)
         && !slot
-        && let Some((_, method)) = unsafe {
-            crate::baseobjspace::lookup_where_with_method_cache(
-                tp.as_ptr(),
-                "__round__",
-            )
-        }
+        && let Some((_, method)) =
+            unsafe { crate::baseobjspace::lookup_where_with_method_cache(tp.as_ptr(), "__round__") }
     {
         let result = unsafe {
             match ndigits {

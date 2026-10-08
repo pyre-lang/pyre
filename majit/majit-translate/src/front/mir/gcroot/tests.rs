@@ -817,6 +817,7 @@ fn root_scope_drop_is_classified_and_live() {
             ],
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         },
@@ -838,6 +839,7 @@ fn root_scope_drop_is_classified_and_live() {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            generic_rust_args: Vec::new(),
             is_closure_body: false,
         },
         args: Vec::new(),
@@ -991,7 +993,6 @@ fn root_scope_drop_is_classified_and_live() {
     });
     let body: Unstructured =
         serde_json::from_value(body_json).expect("fixture Unstructured parses");
-
     let no_cells = BitSet::new();
     let erased =
         super::compute_mir_liveness(&fixture_llbc(), &body, &[], &BitSet::new(), &no_cells);
@@ -999,7 +1000,6 @@ fn root_scope_drop_is_classified_and_live() {
         !erased[1].contains(1),
         "an erased drop reads nothing, so the guard is not live-in at bb1"
     );
-
     let mut as_call = BitSet::new();
     as_call.insert(1);
     let lowered = super::compute_mir_liveness(&fixture_llbc(), &body, &[], &as_call, &no_cells);
@@ -2297,7 +2297,7 @@ fn root_bracket_erasure_answers_a_pin_roots_run() {
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
+    let copy = |i: u64| serde_json::json!({"Copy": place(i)});
     let mv = |i: u64| serde_json::json!({"Move": place(i)});
     let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
     let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
@@ -2316,7 +2316,9 @@ fn root_bracket_erasure_answers_a_pin_roots_run() {
         serde_json::json!({"Call": {
             "call": {
                 "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args}, "dest": place(dest),
+                "args": args,
+                "dest": place(dest)
+            },
             "target": target,
             "on_unwind": 99
         }})
@@ -2494,72 +2496,38 @@ fn root_bracket_erasure_answers_a_pin_roots_run() {
         assert_eq!(plan.free_sites.get(&bb), Some(&3), "free call in bb{bb}");
     }
 
-    // `_5 = try_gc_write_barrier(arr); _5 = pin_roots(&[..])`: the dest is
-    // not a unique Call def, so the pin stays. Erasing it would leave
-    // `shadow_stack_get` reading the barrier Int (`rewrite.py`
-    // `gen_write_barrier` / `llop.gc_writebarrier` VOID).
-    let mut shared_dest = body_of(vec![mv(19), mv(20)]);
-    shared_dest.body_mut()[1].statements.pop();
-    shared_dest.body_mut()[1].set_terminator_kind(call(6, vec![mv(9)], 5, 2));
-    shared_dest.body_mut()[3].statements.remove(0);
-    shared_dest.body_mut()[3].set_terminator_kind(call(7, vec![copy(12)], 13, 4));
-    shared_dest.body_mut()[4].statements.remove(0);
-    shared_dest.body_mut()[5].set_terminator_kind(call(7, vec![mv(16)], 17, 6));
-    shared_dest.body_mut()[2].set_terminator_kind(call(5, vec![copy(6)], 5, 3));
+    // Charon records `&[T; N] as &[T]` as `Rvalue::Cast` (`pin_src`), and
+    // rustc may copy that temporary. The walk must still name the array.
+    let stmt_of = |value: serde_json::Value| -> majit_charon_reader::ullbc::Statement {
+        serde_json::from_value(value).expect("statement JSON")
+    };
+    let mut cast_unsize = body_of(vec![mv(19), mv(20)]);
+    cast_unsize.body[1].statements[5] = stmt_of(assign(
+        9,
+        serde_json::json!({"Cast": [
+            {"Unsize": [ty(), ty(), {"Length": usize_lit(2)}]},
+            mv(8),
+            ty()
+        ]}),
+    ));
+    cast_unsize.body[1].statements.push(stmt_of(assign(
+        18,
+        serde_json::json!({"Use": [copy(9), "No"]}),
+    )));
+    cast_unsize.body[1].set_terminator_kind(call(3, vec![copy(4), mv(18)], 5, 2));
     let plan = super::analyze_root_brackets_with(
         &fixture_llbc(),
-        &shared_dest,
-        &super::MovedOutLocals::with_set(&shared_dest, bit_set::BitSet::new()),
+        &cast_unsize,
+        &super::MovedOutLocals::with_set(&cast_unsize, bit_set::BitSet::new()),
         name_of,
         touches,
     );
     assert!(
-        !plan.scopes.contains(3),
-        "a pin_roots dest another Call writes keeps the bracket"
+        plan.scopes.contains(3),
+        "a Cast Unsize of the array, copied, must still be erased"
     );
-
-    // `pin_roots` whose `get` this pass cannot name stays: erasing the pin
-    // leaves `shadow_stack_get` of that dest (`dunder_import_inner`
-    // `reload_import`).
-    let mut unread = body_of(vec![mv(19), mv(20)]);
-    unread.body_mut()[1].statements.pop();
-    unread.body_mut()[1].set_terminator_kind(call(6, vec![mv(9)], 5, 2));
-    unread.body_mut()[3].statements.remove(0);
-    unread.body_mut()[3].set_terminator_kind(call(5, vec![copy(1)], 13, 4));
-    unread.body_mut()[4].statements.remove(0);
-    unread.body_mut()[5].set_terminator_kind(call(5, vec![copy(1)], 17, 6));
-    let plan = super::analyze_root_brackets_with(
-        &fixture_llbc(),
-        &unread,
-        &super::MovedOutLocals::with_set(&unread, bit_set::BitSet::new()),
-        name_of,
-        touches,
-    );
-    assert!(
-        !plan.scopes.contains(3),
-        "a pin_roots run with no named get keeps the bracket"
-    );
-
-    // A classified `get` of a different dest (`shadow_stack_len` /
-    // `w_mod`) is not a read of the `pin_roots` dest.
-    let mut run_dests = std::collections::HashMap::new();
-    run_dests.insert(5usize, (3usize, 1usize));
-    let mut bases = std::collections::HashMap::new();
-    bases.insert(5usize, 3usize);
-    let offsets: std::collections::HashMap<usize, super::RootSlotSum> =
-        std::collections::HashMap::new();
-    assert!(
-        !super::scope_gets_read_pin_run(3, &[(4, 8, 0)], &run_dests, &bases, &offsets),
-        "a get of a len dest is not a read of the pin_roots dest"
-    );
-    assert!(
-        super::scope_gets_read_pin_run(3, &[(4, 5, 0)], &run_dests, &bases, &offsets),
-        "a get of the pin_roots dest is a read"
-    );
-    assert!(
-        super::scope_gets_read_pin_run(3, &[], &std::collections::HashMap::new(), &bases, &offsets),
-        "a pin_root-only bracket has no pin_roots dest to require"
-    );
+    assert_eq!(plan.pins.get(&3), Some(&vec![19, 20]));
+    assert_eq!(plan.get_sites, vec![(3usize, 19usize), (5usize, 20usize)]);
 
     // A read of a slot some other guard's pin filled is not this one's.
     let mut stray = body_of(vec![mv(19), mv(20)]);
@@ -3051,7 +3019,7 @@ fn root_bracket_erasure_numbers_pins_in_order_and_reads_base_plus_k() {
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
+    let copy = |i: u64| serde_json::json!({"Copy": place(i)});
     let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
     let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
     let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
@@ -3068,7 +3036,9 @@ fn root_bracket_erasure_numbers_pins_in_order_and_reads_base_plus_k() {
         serde_json::json!({"Call": {
             "call": {
                 "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args}, "dest": place(dest),
+                "args": args,
+                "dest": place(dest)
+            },
             "target": target,
             "on_unwind": 99
         }})
@@ -3211,8 +3181,10 @@ fn root_bracket_erasure_numbers_pins_in_order_and_reads_base_plus_k() {
     );
 
     // A call inside the bracket unwinds to that same `UnwindResume`
-    // once cleanup blocks are stripped. Visiting it must not refuse
-    // a bracket whose normal path is still balanced.
+    // once cleanup blocks are stripped. `on_unwind` is the panic-cleanup
+    // chain the lowering drops (`lower_call`); Python exceptions ride
+    // the success edge as `Result`. Visiting the terminator itself is
+    // also a known stack no-op, so a balanced normal path stays erased.
     let mut inner_unwinding = body_of(blocks(second_pin(), vec![]));
     let resume = inner_unwinding.body().len();
     inner_unwinding

@@ -473,11 +473,6 @@ impl RootScope {
     }
 
     /// First slot owned by this root bracket.
-    ///
-    /// Residual like every other `RootScope` method: a jitcode holds the
-    /// guard as its `save_point` word (see `root_scope_base_jit_abi`), so an
-    /// inlined body reading `self.save_point` would dereference that word.
-    #[majit_macros::dont_look_inside_cannot_raise]
     #[inline]
     pub fn base(&self) -> usize {
         self.save_point
@@ -597,11 +592,17 @@ pub fn root_scope_close_word(save_point: usize) {
 
 /// [`push_roots`]: the opened guard's `save_point`, handed out without a
 /// `Drop` — the jitcode's close is what rewinds it.
+///
+/// The body is the `save_point` [`RootScope::new`] captures. Constructing a
+/// `RootScope` here would `Drop` (or `ManuallyDrop::new`) in a looked-inside
+/// graph.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub extern "C" fn push_roots_jit_abi() -> usize {
-    std::mem::ManuallyDrop::new(push_roots()).save_point
+    shadow_stack_len()
 }
 
 /// [`root_scope_close`] over the guard word.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub extern "C" fn root_scope_close_jit_abi(save_point: usize) {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
@@ -610,6 +611,7 @@ pub extern "C" fn root_scope_close_jit_abi(save_point: usize) {
 
 /// Charon's `RootScope::drop_in_place` glue over the guard word; the same
 /// rewind as [`root_scope_close_jit_abi`].
+#[majit_macros::dont_look_inside_cannot_raise]
 pub extern "C" fn root_scope_drop_in_place_jit_abi(save_point: usize) {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
@@ -617,82 +619,83 @@ pub extern "C" fn root_scope_drop_in_place_jit_abi(save_point: usize) {
 }
 
 /// [`RootScope::base`] over the guard word.
+#[majit_macros::dont_look_inside_cannot_raise]
 pub extern "C" fn root_scope_base_jit_abi(save_point: usize) -> usize {
     save_point
 }
 
-/// Rebuild the guard a `&self` bridge forwards to.  `ManuallyDrop` keeps the
-/// borrowed word from rewinding the stack when the bridge returns.
-fn root_scope_from_word(save_point: usize) -> std::mem::ManuallyDrop<RootScope> {
-    std::mem::ManuallyDrop::new(RootScope {
-        save_point,
-        _not_send: PhantomData,
-    })
-}
-
-/// [`RootScope::pin_root`] over the guard word.
-pub extern "C" fn root_scope_pin_root_jit_abi(save_point: usize, root: PyObjectRef) -> PyObjectRef {
-    root_scope_from_word(save_point).pin_root(root)
+/// [`RootScope::pin_root`] over the guard word. The method uses the thread
+/// cell, not the save_point; forwarding to the free helper keeps a
+/// reconstructed `RootScope` (and its `ManuallyDrop`) out of the graph.
+pub extern "C" fn root_scope_pin_root_jit_abi(
+    _save_point: usize,
+    root: PyObjectRef,
+) -> PyObjectRef {
+    pin_root(root)
 }
 
 /// [`RootScope::get`] over the guard word.
-pub extern "C" fn root_scope_get_jit_abi(save_point: usize, index: usize) -> PyObjectRef {
-    root_scope_from_word(save_point).get(index)
+pub extern "C" fn root_scope_get_jit_abi(_save_point: usize, index: usize) -> PyObjectRef {
+    shadow_stack_get(index)
 }
 
 /// [`RootScope::set`] over the guard word.
-pub extern "C" fn root_scope_set_jit_abi(save_point: usize, index: usize, root: PyObjectRef) {
-    root_scope_from_word(save_point).set(index, root)
+pub extern "C" fn root_scope_set_jit_abi(_save_point: usize, index: usize, root: PyObjectRef) {
+    shadow_stack_set(index, root)
 }
 
 /// [`RootScope::normalize`] over the guard word.
-pub extern "C" fn root_scope_normalize_jit_abi(save_point: usize, base: usize, len: usize) {
-    root_scope_from_word(save_point).normalize(base, len)
+pub extern "C" fn root_scope_normalize_jit_abi(_save_point: usize, base: usize, len: usize) {
+    normalize_roots(base, len)
 }
 
-/// [`RootScope::normalize_moved`] over the guard word.
-pub extern "C" fn root_scope_normalize_moved_jit_abi(
-    save_point: usize,
-    base: usize,
-    len: usize,
-) -> usize {
-    usize::from(root_scope_from_word(save_point).normalize_moved(base, len))
+/// [`RootScope::normalize_moved`] over the published run. The method
+/// uses the thread cell, not the save_point; the desugar drops the
+/// receiver and names this bridge with the remaining `(base, len)`.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub extern "C" fn root_scope_normalize_moved_jit_abi(base: usize, len: usize) -> usize {
+    #[cfg(debug_assertions)]
+    assert_shadow_stack_not_walking();
+    usize::from(with_shadow_stack(|stack| {
+        normalize_published_run(stack, base, len)
+    }))
 }
 
-// A `&[PyObjectRef]` argument reaches a jitcode as the GC array its
-// `Rvalue::Aggregate` built (`majit::object_ref_gcarray`: the length word at
-// offset 0, the ref items from the next word).  The residual passes that one
-// Ref; these bridges read the slice back out of it.
+// A `&[PyObjectRef]` argument reaches a residual call as its `(ptr, len)`
+// pair: the item pointer, then the length word right after it.  These
+// bridges rebuild the slice from the two words.
 
-/// View the items of a `majit::object_ref_gcarray` as a slice.
+/// View a `(ptr, len)` pair argument as a slice.
 ///
 /// # Safety
-/// `array` must be a live `object_ref_gcarray`, and no collection may run
-/// while the returned slice is in use.
-unsafe fn object_ref_gcarray_items<'a>(array: *const usize) -> &'a [PyObjectRef] {
-    unsafe {
-        let len = *array;
-        std::slice::from_raw_parts(array.add(1) as *const PyObjectRef, len)
+/// `items` must point at `len` live refs, and no collection may run while
+/// the returned slice is in use.
+unsafe fn pair_items<'a>(items: *const PyObjectRef, len: usize) -> &'a [PyObjectRef] {
+    if len == 0 {
+        return &[];
     }
+    unsafe { std::slice::from_raw_parts(items, len) }
 }
 
-/// [`RootScope::publish`] over the guard word and the lowered slice array.
-pub extern "C" fn root_scope_publish_jit_abi(save_point: usize, roots: *const usize) -> usize {
-    root_scope_from_word(save_point).publish(unsafe { object_ref_gcarray_items(roots) })
+/// [`RootScope::publish`] over the guard word and the slice pair.
+pub extern "C" fn root_scope_publish_jit_abi(
+    _save_point: usize,
+    items: *const PyObjectRef,
+    len: usize,
+) -> usize {
+    publish_roots(unsafe { pair_items(items, len) })
 }
 
-/// [`RootScope::pin_roots`] over the guard word and the lowered slice array.
-pub extern "C" fn root_scope_pin_roots_jit_abi(save_point: usize, roots: *const usize) -> usize {
-    let scope = root_scope_from_word(save_point);
-    let items = unsafe { object_ref_gcarray_items(roots) };
-    let len = items.len();
-    let base = scope.publish(items);
-    scope.normalize(base, len);
-    base
+/// [`RootScope::pin_roots`] over the guard word and the slice pair.
+pub extern "C" fn root_scope_pin_roots_jit_abi(
+    _save_point: usize,
+    items: *const PyObjectRef,
+    len: usize,
+) -> usize {
+    pin_roots(unsafe { pair_items(items, len) })
 }
 
 /// Push one root on the cell `stack_slot` names; returns its index.
-#[majit_macros::dont_look_inside_cannot_raise]
 pub fn publish_one_at(stack_slot: *const RootStack, root: PyObjectRef) -> usize {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
@@ -706,14 +709,12 @@ pub fn publish_one_at(stack_slot: *const RootStack, root: PyObjectRef) -> usize 
 }
 
 /// Word-ABI residual for [`RootScope::get`].
-#[majit_macros::dont_look_inside_cannot_raise]
 pub fn get_at(stack_slot: *const RootStack, index: usize) -> PyObjectRef {
     // SAFETY: same cell; `slot` bounds-checks `index`.
     unsafe { *(*stack_slot).slot(index) }
 }
 
 /// Word-ABI residual for [`RootScope::normalize`].
-#[majit_macros::dont_look_inside_cannot_raise]
 pub fn normalize_at(stack_slot: *const RootStack, base: usize, len: usize) {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
@@ -994,9 +995,8 @@ pub fn pin_root(root: PyObjectRef) -> PyObjectRef {
 /// ignores that copy and answers the slot, which a collection forwards in
 /// place.
 ///
-/// The call stays a real residual, bound in `jit_trace_fnaddrs()`: aliasing it
-/// to its argument would leave a trace carrying the pre-move word, and nothing
-/// else forwards a value the trace holds.
+/// The translator erases this call the way gctransform drops `push_roots` /
+/// `pop_roots`: a jitcode already roots the live word on the jitframe gcmap.
 #[inline]
 #[must_use = "a top root may have moved; use the reloaded live word"]
 #[majit_macros::dont_look_inside_cannot_raise]
@@ -1093,11 +1093,7 @@ pub fn publish_roots(roots: &[PyObjectRef]) -> usize {
     })
 }
 
-/// One-word residual ABI for [`publish_roots`].
-///
-/// `&[PyObjectRef]` is `Ptr(GcArray(Ptr(PyObject)))`: one word, length at
-/// offset 0 (`bh_newtuple_from_array`). The executor passes that word, not a
-/// fat `(ptr, len)` pair.
+/// Residual ABI for [`publish_roots`] over the slice pair.
 #[majit_macros::dont_look_inside_cannot_raise]
 pub extern "C" fn publish_roots_jit_abi(array: *const crate::object_array::GcTypedArray) -> i64 {
     let items = gcarray_ref_items(array);
@@ -1863,19 +1859,20 @@ mod tests {
         assert_eq!(shadow_stack_len(), before);
     }
 
-    /// A `&[PyObjectRef]` residual argument arrives as an
-    /// `object_ref_gcarray`: the length word, then the items.
+    /// Free `publish_roots` takes one length-prefixed `GcTypedArray`;
+    /// `RootScope::publish` still takes the `(ptr, len)` pair.
     #[test]
-    fn slice_bridges_read_the_lowered_gcarray() {
+    fn slice_bridges_read_the_pair() {
+        let items = vec![dummy(0x10), dummy(0x20)];
+        let array =
+            gcarray_from_pyobject_vec_jit_abi(&items as *const Vec<PyObjectRef> as *const u8);
         let before = shadow_stack_len();
-        let array: [usize; 3] = [2, dummy(0x10) as usize, dummy(0x20) as usize];
         let word = push_roots_jit_abi();
-        let base = publish_roots_jit_abi(array.as_ptr() as *const crate::object_array::GcTypedArray)
-            as usize;
+        let base = publish_roots_jit_abi(array) as usize;
         assert_eq!(base, before);
         assert_eq!(root_scope_get_jit_abi(word, base), dummy(0x10));
         assert_eq!(root_scope_get_jit_abi(word, base + 1), dummy(0x20));
-        let base = root_scope_publish_jit_abi(word, array.as_ptr());
+        let base = root_scope_publish_jit_abi(word, items.as_ptr(), items.len());
         assert_eq!(base, before + 2);
         assert_eq!(shadow_stack_len(), before + 4);
         root_scope_close_jit_abi(word);

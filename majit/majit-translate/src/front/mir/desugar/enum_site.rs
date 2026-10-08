@@ -329,7 +329,7 @@ impl<'a> Lowering<'a> {
                 v = arr.first()?;
                 continue;
             }
-            return serde_json::from_value(v.clone()).ok();
+            return Some(crate::front::result_exc::tyref_from_json(v.clone()));
         }
     }
 
@@ -344,6 +344,38 @@ impl<'a> Lowering<'a> {
             .get("types")?
             .get(0)?;
         Some(TyRef::Other(inner.clone().into()))
+    }
+
+    /// FunDecl output still names a binder: a `TypeVar` anywhere in the
+    /// type (`spill_argument_carries_typevar`), a root `TraitType`, a
+    /// `*mut T` / `&T` whose pointee is one, or an `Option` whose payload
+    /// peels to one. `FUNC.RESULT` then comes from the destination place
+    /// (`rtyper.py` `setconcretetype`).
+    /// `Index::index` declares `&I::Output`; the dest place of
+    /// `s[..k]` is `&str` (`unaryop.py` `SomeString.getslice`).
+    /// `Vec::<T, A>::clone` declares `Vec<T, A>`; the dest place of
+    /// `strides.clone()` is `Vec<i64>` (`rrustvec.rs` `RustVecRepr`).
+    pub(in crate::front::mir) fn tyref_output_is_unsubstituted(&self, ty: &TyRef) -> bool {
+        if let Some(node) = tyref_node(ty, self.llbc)
+            && spill_argument_carries_typevar(node, self.llbc, &mut Vec::new(), 0)
+        {
+            return true;
+        }
+        let binder =
+            |ty: &TyRef| tyref_is_type_var(ty, self.llbc) || tyref_is_trait_type(ty, self.llbc);
+        if binder(ty) {
+            return true;
+        }
+        if self
+            .tyref_peel_ref_to_pointee(ty)
+            .is_some_and(|p| binder(&p))
+        {
+            return true;
+        }
+        crate::front::result_exc::tyref_option_payload(ty, self.llbc).is_some_and(|p| {
+            let p = self.tyref_peel_ref_to_pointee(&p).unwrap_or(p);
+            binder(&p)
+        })
     }
 
     /// The `Option`'s payload type `T` (its first `generics.types` entry)
@@ -414,6 +446,13 @@ impl<'a> Lowering<'a> {
         // before `raw_ptr_pointee_class_root_with` so a later wrapper
         // peel cannot intern the pointee.
         if option_payload_remaining_pointer(payload, self.llbc) {
+            return None;
+        }
+        // A one-word Vec header is the Int address (`RustVecRepr`),
+        // including `Option<&Vec<T>>`. The Option<&T> peel below would
+        // otherwise name the Vec ADT as a GC instance class. `Vec<u8>`
+        // is the list model and keeps the later payload walk.
+        if tyref_rust_vec_item_kind(&TyRef::Other((payload.clone()).into()), self.llbc).is_some() {
             return None;
         }
         if let Some(root) =
@@ -596,6 +635,11 @@ impl<'a> Lowering<'a> {
         let payload = type_decl_ref_generics(adt, self.llbc)?
             .get("types")?
             .get(0)?;
+        // One-word Vec header Int niche: `None` is `option_niche_int_null`,
+        // not a GC `Vec<…>` instance. `Vec<u8>` is the list model.
+        if tyref_rust_vec_item_kind(&TyRef::Other((payload.clone()).into()), self.llbc).is_some() {
+            return None;
+        }
         let stripped = strip_ty_wrappers(payload, self.llbc)?;
         let rendered = charon_type_value_to_ast_string(stripped, self.llbc, 0);
         let payload_ty = tyref_enum_payload_value_type(
@@ -838,6 +882,7 @@ impl<'a> Lowering<'a> {
             payload_ty,
             niche,
             niche_null_cast: self.option_niche_null_cast(dest_ty),
+            int_null: self.option_niche_int_null(dest_ty),
             payload_narrow_root,
             array_type_id: None,
             object_array_type_id: None,
@@ -969,6 +1014,7 @@ impl<'a> Lowering<'a> {
             object_array_type_id: None,
             niche,
             niche_null_cast: self.option_niche_null_cast(dest_ty),
+            int_null: self.option_niche_int_null(dest_ty),
             payload_narrow_root,
             payload_is_element_addr: false,
             element_byte_size: 0,
@@ -1316,7 +1362,7 @@ impl<'a> Lowering<'a> {
         let def_id = self.tyref_adt_def_id(dest_ty)?;
         let payload_node = tyref_node(payload, self.llbc)?.clone();
         Some(TyRef::Other(
-            serde_json::json!({
+            (serde_json::json!({
                 "Adt": {
                     "id": def_id,
                     "generics": {
@@ -1327,7 +1373,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
             })
-            .into(),
+            .into()),
         ))
     }
 
@@ -2429,15 +2475,13 @@ impl<'a> Lowering<'a> {
     /// an Address. [`tyref_to_value_type_with`] already puts `Option<fn>`,
     /// a raw-address niche ([`ty_is_raw_address`], e.g. `Option<&RawEnum>`),
     /// and a pointer-niche `Option<&RawStruct>` ([`tyref_niche_option_payload_paint`])
-    /// in `Int`; a GC pointer / `SomeString` niche stays `Ref`.
+    /// in `Int`; a GC pointer / `SomeString` niche stays `Ref`. The remaining
+    /// word is int-banked by the pointee declaration
+    /// ([`Self::option_payload_is_int_banked`]). A tagged `Option<usize>`
+    /// is not a pointer niche, so [`Self::tyref_is_niche_option_ptr`] keeps
+    /// it a discriminant test.
     pub(in crate::front::mir) fn option_niche_is_int_bank(&self, option_ty: &TyRef) -> bool {
-        if !self.tyref_is_niche_option_ptr(option_ty) {
-            return false;
-        }
-        matches!(
-            self.value_type_of(option_ty),
-            ValueType::Int | ValueType::Unsigned
-        )
+        self.tyref_is_niche_option_ptr(option_ty) && self.option_payload_is_int_banked(option_ty)
     }
 
     /// Int-bank null of a niche `Option`: `null_fn` with the `fn(..)`
@@ -2931,96 +2975,28 @@ impl<'a> Lowering<'a> {
         self.graph.set_goto(egg, target_bb, args);
     }
 
-    /// Cell-local `is_some`. `BlockRecorder.guessbool` (inside
-    /// `FlowContext.not_` / `cmp_is_not`) forks on `v_is`; each exit
-    /// continues with a constant. The constant is stored with
-    /// [`Self::emit_cell_store`]. The cell pointer stays in `local_var`
-    /// and is an egg inputarg, so the store's base is defined in the
-    /// egg. Each egg then gotos `target`. The eggs are recorded on
-    /// `exception_cascade_blocks` so `framestate_mir_successors` reaches
-    /// `target` (`close_fn_niche_is_some_eggs`).
-    fn close_fn_niche_is_some_cell_eggs(
-        &mut self,
-        mir_bb: usize,
-        bb_id: crate::model::BlockId,
-        dest_local: usize,
-        target: usize,
-        v_is: Variable,
-    ) -> Result<(), LowerError> {
-        let ptr = self.defined_local(mir_bb, dest_local)?;
-        let link_vars = self.edge_args(mir_bb, target)?;
-        let target_bb = self.block_id[target];
-        let carried = diamond_arm_sources(&link_vars, std::slice::from_ref(&ptr));
-        let (false_egg, false_inputs) = self.graph.create_block_with_arg_vars(carried.len());
-        let (true_egg, true_inputs) = self.graph.create_block_with_arg_vars(carried.len());
-        let eggs = [
-            (false_egg, false_inputs, true),
-            (true_egg, true_inputs, false),
-        ];
-        for (egg, inputs, is_some_value) in eggs {
-            let ptr_in_egg = crate::front::option_variant::map_source(&carried, &inputs, &ptr)
-                .expect("is_some cell pointer carried into the egg");
-            self.emit_fn_niche_is_some_cell_store(
-                mir_bb,
-                dest_local,
-                egg,
-                ptr_in_egg,
-                is_some_value,
-            )?;
-            let args = link_vars
-                .iter()
-                .map(|var| {
-                    crate::front::option_variant::map_source(&carried, &inputs, var)
-                        .expect("is_some cell edge arg carried")
-                })
-                .collect();
-            self.graph.set_goto(egg, target_bb, args);
-        }
-        let false_link = crate::model::Link::from_variables(
-            &self.graph,
-            carried.clone(),
-            false_egg,
-            Some(crate::model::ExitCase::Bool(false)),
+    /// Payload (or the Option word itself) lives in the int bank: a raw
+    /// `Ptr` / borrow of a raw struct / `Vec` header (`history.py` `getkind`
+    /// `'int'`). The niche `None` is Address `NULL`, not `null_mut()`.
+    /// Intern-as-classdef does not veto: `&OwnedFd` is Address even when
+    /// `OwnedFd` was interned (`rrustvec.rs` `rust_vec_lltype` pointee
+    /// declaration).
+    pub(in crate::front::mir) fn option_payload_is_int_banked(&self, option_ty: &TyRef) -> bool {
+        let ty = self
+            .tyref_peel_ref_to_pointee(option_ty)
+            .unwrap_or_else(|| clone_tyref(option_ty));
+        let payload = crate::front::result_exc::tyref_option_payload(&ty, self.llbc).unwrap_or(ty);
+        matches!(
+            tyref_to_value_type_with(
+                &payload,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            ),
+            ValueType::Int | ValueType::Unsigned
         )
-        .with_llexitcase_from_exitcase();
-        let true_link = crate::model::Link::from_variables(
-            &self.graph,
-            carried,
-            true_egg,
-            Some(crate::model::ExitCase::Bool(true)),
-        )
-        .with_llexitcase_from_exitcase();
-        self.graph.set_control_flow_metadata(
-            bb_id,
-            Some(crate::model::ExitSwitch::Value(v_is)),
-            vec![false_link, true_link],
-        );
-        self.exception_cascade_blocks.push(false_egg);
-        self.exception_cascade_blocks.push(true_egg);
-        Ok(())
-    }
-
-    /// Point [`Self::emit_cell_store`] at `egg`. `emit_cell_store` writes
-    /// `emit_bb(mir_bb)` and reads the cell pointer from `local_var`, so
-    /// both are swapped to the egg's input copy for the store and then
-    /// restored. Same cursor move as `store_enum_variant`.
-    fn emit_fn_niche_is_some_cell_store(
-        &mut self,
-        mir_bb: usize,
-        dest_local: usize,
-        egg: crate::model::BlockId,
-        ptr_in_egg: Variable,
-        is_some_value: bool,
-    ) -> Result<(), LowerError> {
-        let saved_block = self.emit_bb(mir_bb);
-        let saved_local = self.local_var[dest_local].clone();
-        self.emit_block.set(mir_bb, egg);
-        self.local_var[dest_local] = Some(LocalValue::One(ptr_in_egg));
-        let produced = push_block_op(&mut self.graph, egg, OpKind::ConstBool(is_some_value));
-        let stored = self.emit_cell_store(mir_bb, dest_local, produced);
-        self.emit_block.set(mir_bb, saved_block);
-        self.local_var[dest_local] = saved_local;
-        stored
     }
 
     /// `true` when `ty` is represented as a one-word nullable `Option` in
@@ -3029,8 +3005,8 @@ impl<'a> Lowering<'a> {
     /// `Option<&T>` with a thin (Sized) ADT pointee, or a raw pointer to a
     /// thin nominal ADT. It also includes the exact Rust container spellings
     /// that translate to one RPython GC pointer: `Option<Vec<T>>` of a
-    /// multi-word item becomes a nullable `SomeList`, a shared
-    /// `Option<&[PyObjectRef]>` is the same nullable GcArray list
+    /// multi-word item is the Vec header's Int word (`RustVecRepr`), a
+    /// shared `Option<&[PyObjectRef]>` is the nullable GcArray list
     /// (`rlist.py` `FixedSizeListRepr` / `ll_fixed_items`), and
     /// `Option<&str>` / `Option<Cow<str-family>>` (and the other
     /// string-family payloads [`node_is_string_value`] /
@@ -3104,7 +3080,10 @@ impl<'a> Lowering<'a> {
     /// iter_next the null-test shape (its matcher must accept the
     /// `niche_disc_vars` bool switch) BEFORE relying on the fold there.
     pub(in crate::front::mir) fn tyref_is_niche_option_ptr(&self, ty: &TyRef) -> bool {
-        tyref_is_niche_option(ty, self.llbc)
+        // A two-variant enum of one fieldless arm plus one string-family
+        // payload is the same nullable STR word as `Option<Wtf8Buf>`,
+        // without sharing `Some.__pos_0` across Option instantiations.
+        tyref_is_nullable_str_enum(ty, self.llbc) || tyref_is_niche_option(ty, self.llbc)
     }
 
     /// `true` when `option_ty` is a niche nullable `Option<P>` and `P`
@@ -4565,6 +4544,21 @@ impl<'a> Lowering<'a> {
                 .is_some_and(|payload| tyref_is_raw_c_void_ptr(&payload, self.llbc))
         {
             return Ok(emit_voidp_nullptr(&mut self.graph, bb_id));
+        }
+        // `Option<GCREF>` / `GCREF` is `llmemory.GCREF` (`llmemory.py`
+        // `GCREF`). None is `cast_int_to_ptr(GCREF, 0)` (`rgc.py`
+        // `NULL_GCREF` = `lltype.nullptr(llmemory.GCREF.TO)` /
+        // `ann_cast_int_to_ptr` → `SomePtr(GCREF)`). The Some arm is
+        // 1-arg `cast_int_to_ptr` (`SomePtr(GCREF)`).
+        if tyref_is_gcref_spelling(option_ty, self.llbc)
+            || crate::front::result_exc::tyref_option_payload(option_ty, self.llbc)
+                .is_some_and(|payload| tyref_is_gcref_spelling(&payload, self.llbc))
+        {
+            return emit_typed_nullptr(
+                &mut self.graph,
+                bb_id,
+                (*crate::translator::rtyper::lltypesystem::lltype::GCREF).clone(),
+            );
         }
         // Int-banked niche (`Option<fn>` / raw Address): `rnone.py`
         // `rtype_is_None` compares against a null of the operand's own

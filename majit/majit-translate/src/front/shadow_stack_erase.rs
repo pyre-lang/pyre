@@ -124,28 +124,6 @@ enum Leaf {
     GuardNew,
     /// `DictOperationGuard::root(k)`: Get of the k-th slot this guard published.
     GuardRoot,
-    /// Free `majit_gc::shadow_stack::push`. A dest that flows into a
-    /// returned ADT field whose Drop does `get` then `pop_to` of that
-    /// field is value-replaced (the field holds the GC word). Unpaired
-    /// calls stay residual: they are not this body's slots.
-    RawPush,
-    /// Free `majit_gc::shadow_stack::get` of a paired owned-root-guard
-    /// field. Dest is the GC word the field holds.
-    RawGet,
-    /// Free `majit_gc::shadow_stack::pop_to` / `try_pop_to`. Value-cell
-    /// of a paired Drop is a nop; unpaired calls stay residual.
-    RawPopTo,
-    /// `slot_top_ref`: the argument is a slot handle; answer the held frame.
-    SlotTop,
-    /// `cache_root_stack_slot`: write the TLS slot into a Cell. Dead in jitcode.
-    CacheSlot,
-    /// `slot_from_cached` / `shadow_stack_slot`: the slot handle. Dead once
-    /// a reload answers the frame the body already holds.
-    ResolveSlot,
-    /// `gc_current_object_address`: dest is a copy of the argument. A jitcode
-    /// already roots the live word on the jitframe gcmap, so the query is
-    /// `gc_restore_root` identity (`history.py` `getkind` of the GCREF).
-    Identity,
     /// Touches the stack in a way this pass does not model.
     Unmodeled,
 }
@@ -189,53 +167,9 @@ fn classify_call(
     let path = fd.item_meta.name_path_str();
     let segments: Vec<&str> = path.split("::").collect();
     let leaf = *segments.last()?;
-    // Cached-slot family of `gc_enter_roots_frame`. Other `shadow_stack`
-    // callees (walkers, jitframe stack) stay unclassified: this module
-    // is not the RootScope bracket, and treating an unknown leaf as
-    // Unmodeled would refuse a body that also reloads the frame.
-    // A use of a slot handle in an unclassified call is reported with that
-    // call's path, or looked through when the callee body erases.
-    if segments.contains(&"shadow_stack") {
-        let method = segments
-            .iter()
-            .any(|s| s.starts_with('<') || s.starts_with('{'));
-        // Methods on a slot handle (`ShadowStackSlot::push`) and `push_jf`
-        // stay unclassified: those are a different stack. Free-fn
-        // `push` / `get` / `pop_to` fall through to
-        // `classify_raw_shadow_stack_leaf`.
-        if method {
-            let kind = match leaf {
-                "cache_root_stack_slot" => Leaf::CacheSlot,
-                "slot_from_cached" | "shadow_stack_slot" => Leaf::ResolveSlot,
-                "slot_top_ref" => Leaf::SlotTop,
-                "top_ref" => Leaf::ReloadTop,
-                _ => return None,
-            };
-            return Some((kind, true));
-        }
-        match leaf {
-            "cache_root_stack_slot" => return Some((Leaf::CacheSlot, false)),
-            "slot_from_cached" | "shadow_stack_slot" => {
-                return Some((Leaf::ResolveSlot, false));
-            }
-            "slot_top_ref" => return Some((Leaf::SlotTop, false)),
-            "top_ref" => return Some((Leaf::ReloadTop, false)),
-            _ => {}
-        }
-    }
-    // `majit_gc::gc_current_object_address`: the jitframe gcmap already
-    // holds the live word, so a jitcode copies the argument. The
-    // in-window twin keeps the range compare; only this identity query
-    // is a restore.
-    if leaf == "gc_current_object_address" && segments.contains(&"majit_gc") {
-        return Some((Leaf::Identity, false));
-    }
-    // Last TypeDecl segment, not `tyref_class_root`: the class-root walk
-    // builds the foreign generic-instantiation table and then scans it
-    // (`unique_foreign_generic_struct_instantiation_suffix`). These
-    // leaves only need the ADT's own name (`DictOperationGuard`,
-    // `RootScope`, `RootedOnceRef`).
-    let names_type = |ty: &TyRef, name: &str| tyref_adt_last_segment(ty, llbc) == Some(name);
+    let names_type = |ty: &majit_charon_reader::ullbc::TyRef, name: &str| {
+        super::tyref_class_root(ty, llbc).is_some_and(|root| root.rsplit("::").next() == Some(name))
+    };
     let receiver_ty = match call.args.first() {
         Some(Operand::Copy(p) | Operand::Move(p)) => Some(&p.ty),
         _ => None,
@@ -304,30 +238,36 @@ fn classify_call(
             return Some((Leaf::Unmodeled, false));
         }
         let kind = match leaf {
-            "base" => Leaf::Base,
-            "pin_root" => Leaf::Pin,
-            "get" => Leaf::Get,
-            "publish" | "pin_roots" => Leaf::Publish,
-            "normalize" => Leaf::Normalize,
-            "normalize_moved" => Leaf::NormalizeMoved,
-            "set" => Leaf::Set,
-            "drop" | "drop_in_place" => Leaf::Close,
+            "base" | "root_scope_base_jit_abi" => Leaf::Base,
+            "pin_root" | "root_scope_pin_root_jit_abi" => Leaf::Pin,
+            "get" | "root_scope_get_jit_abi" => Leaf::Get,
+            "publish"
+            | "pin_roots"
+            | "root_scope_publish_jit_abi"
+            | "root_scope_pin_roots_jit_abi" => Leaf::Publish,
+            "normalize" | "root_scope_normalize_jit_abi" => Leaf::Normalize,
+            "normalize_moved" | "root_scope_normalize_moved_jit_abi" => Leaf::NormalizeMoved,
+            "set" | "root_scope_set_jit_abi" => Leaf::Set,
+            "drop" | "drop_in_place" | "root_scope_drop_in_place_jit_abi" => Leaf::Close,
             _ => Leaf::Unmodeled,
         };
         return Some((kind, true));
     }
     let kind = match leaf {
-        "push_roots" => Leaf::Open,
-        "root_scope_close" | "root_scope_close_word" => {
+        "push_roots" | "push_roots_jit_abi" => Leaf::Open,
+        "root_scope_close" | "root_scope_close_word" | "root_scope_close_jit_abi" => {
             return Some((Leaf::Close, true));
         }
-        "pin_root" => Leaf::Pin,
-        "pin_roots" | "publish_roots" => Leaf::Publish,
-        "normalize_roots" => Leaf::Normalize,
+        "pin_root" | "root_scope_pin_root_jit_abi" => Leaf::Pin,
+        "pin_roots"
+        | "publish_roots"
+        | "root_scope_pin_roots_jit_abi"
+        | "root_scope_publish_jit_abi" => Leaf::Publish,
+        "normalize_roots" | "root_scope_normalize_jit_abi" => Leaf::Normalize,
         "normalize_roots_moved" => Leaf::NormalizeMoved,
         "shadow_stack_len" => Leaf::Len,
-        "shadow_stack_get" => Leaf::Get,
-        "shadow_stack_set" => Leaf::Set,
+        "shadow_stack_get" | "root_scope_get_jit_abi" => Leaf::Get,
+        "shadow_stack_set" | "root_scope_set_jit_abi" => Leaf::Set,
         "reload_top_root" | "reload_top_root_at" => Leaf::ReloadTop,
         "shadow_stack_copy_range" | "shadow_stack_copy_range_into_vec" => Leaf::CopyRange,
         "mark_prebuilt_roots_dirty"
@@ -1500,8 +1440,6 @@ enum Special {
     SliceRuntimeIndexPair { slice_local: usize, index: usize },
     /// A cached-slot handle (`slot_from_cached` / `shadow_stack_slot`).
     SlotHandle,
-    /// The root a depth-0 reload answers: the frame the body already holds.
-    ReloadedRoot,
 }
 
 /// `drop(roots)` is `core::mem::drop` of the guard. rustc emits a Call that
@@ -7264,9 +7202,7 @@ pub(super) fn erase_shadow_stack(
     }
     // The root-stack runtime itself implements the leaves this pass removes;
     // its bodies stay as written for the callers that keep their brackets.
-    let name = fd.item_meta.name_path_str();
-    if runtime_shadow_stack_body(name)
-        || classify_raw_shadow_stack_leaf(fd).is_some()
+    if fd.item_meta.name_path_str().contains("::gc_roots::")
         || super::frame_anchor::is_helper(fd, llbc)
     {
         return Ok(None);
@@ -9046,16 +8982,8 @@ fn stack_walk(
                             | Leaf::NormalizeMoved
                             | Leaf::ItemsNop
                             | Leaf::ItemsLen
-                            | Leaf::ItemsIsEmpty
-                            | Leaf::CacheSlot
-                            | Leaf::ResolveSlot
-                            | Leaf::SlotTop
-                            | Leaf::Identity => {}
-                            Leaf::RawGet if raw_value.is_operand(call.args.first()) => {
-                                // Value-cell: the word is the GC ref, not a
-                                // stack index (`shadowstack.py` `push_roots`).
-                            }
-                            Leaf::RawGet | Leaf::Get | Leaf::Set | Leaf::CopyRange => {
+                            | Leaf::ItemsIsEmpty => {}
+                            Leaf::Get | Leaf::Set | Leaf::CopyRange => {
                                 if !call
                                     .args
                                     .get(arg0)
@@ -15377,11 +15305,7 @@ mod tests {
         }
     }
 
-    /// `expand_one_pop_roots` restores only writes that ran after
-    /// `push_roots` published the slice. An earlier store already belongs to
-    /// both the live slice and the later shadow-stack snapshot.
-    #[test]
-    fn erase_copy_range_ignores_stores_before_slice_publish() {
+    fn cached_slot_llbc(subject_body: Value) -> Llbc {
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -15389,62 +15313,108 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [
                     null,
-                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
-                    opaque_fun(2, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
-                    null,
-                    null,
-                    opaque_fun(5, &["pyre_object", "gc_roots", "shadow_stack_copy_range"], json!("Opaque"))
+                    opaque_fun(
+                        1,
+                        &["majit_gc", "shadow_stack", "slot_from_cached"],
+                        json!("Opaque")
+                    ),
+                    opaque_fun(
+                        2,
+                        &["pyre_jit", "eval", "reload_entered"],
+                        json!("Opaque")
+                    ),
+                    opaque_fun(
+                        3,
+                        &["majit_gc", "shadow_stack", "cache_root_stack_slot"],
+                        json!("Opaque")
+                    ),
+                    opaque_fun(
+                        4,
+                        &["pyre_jit", "eval", "reload_frame"],
+                        json!({ "Unstructured": subject_body })
+                    ),
+                    opaque_fun(
+                        5,
+                        &["majit_gc", "shadow_stack", "slot_from_cached_body"],
+                        json!({ "Unstructured": subject_body })
+                    )
                 ]
             }
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
         llbc.mark_stack_sensitive_fns_complete();
-        let copy = copy_local;
-        let before_publish = body_of_args(
-            1,
-            8,
-            vec![
-                bb(call_fun(1, vec![], 2, 1)),
-                bb_stmts(
-                    vec![assign_place(
-                        index_place(1, usize_lit(0)),
-                        json!({"Use": [copy(5), "Yes"]}),
-                    )],
-                    call_fun(2, vec![copy(1)], 3, 2),
-                ),
-                bb(call_fun(5, vec![copy(3), copy(1)], 7, 3)),
-                bb(drop_local(2, 4)),
-                bb(json!("Return")),
-            ],
-        );
-        match analyze(&before_publish, &llbc) {
-            Ok(Some(_)) => {}
-            Ok(None) => panic!("expected accepted erase, got no bracket"),
-            Err(reason) => panic!("expected pre-publish store to be accepted, got {reason}"),
-        }
+        llbc
+    }
 
-        let after_publish = body_of_args(
-            1,
-            8,
-            vec![
-                bb(call_fun(1, vec![], 2, 1)),
-                bb(call_fun(2, vec![copy(1)], 3, 2)),
+    fn cached_slot_reload_body() -> Value {
+        let copy = |i| json!({"Read": place(i)});
+        json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 2,
+                "locals": (0..5).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(1, vec![copy(2)], 3, 1)),
+                // if-else merge of the handle onto a later local, the way
+                // `eval_loop_jit` binds `root_slot` from `shadow_stack_slot`
+                // / `slot_from_cached`.
                 bb_stmts(
-                    vec![assign_place(
-                        index_place(1, usize_lit(0)),
-                        json!({"Use": [copy(5), "Yes"]}),
-                    )],
-                    call_fun(5, vec![copy(3), copy(1)], 7, 3),
+                    vec![assign_local(4, json!({"Use": [copy(3), "Yes"]}))],
+                    call_fun(2, vec![copy(4), copy(1)], 0, 2),
                 ),
-                bb(drop_local(2, 4)),
-                bb(json!("Return")),
-            ],
-        );
-        match analyze(&after_publish, &llbc) {
-            Err(reason) if reason == "copy-range-after-unmirrored-store" => {}
-            Ok(Some(_)) => panic!("expected post-publish store refusal, got accepted"),
-            Ok(None) => panic!("expected post-publish store refusal, got no bracket"),
-            Err(reason) => panic!("expected post-publish store refusal, got {reason}"),
+                bb(json!("Return"))
+            ]
+        })
+    }
+
+    /// `slot_from_cached` + `reload_entered` is `gc_enter_roots_frame`:
+    /// the reload answers the frame argument, the cached handle is dead.
+    #[test]
+    fn erase_cached_slot_reload_answers_the_held_frame() {
+        let body_json = cached_slot_reload_body();
+        let llbc = cached_slot_llbc(body_json);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
+            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
+        };
+        for block in &erased.body {
+            if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
+                let path = callee_path(call, &llbc).unwrap_or_default();
+                assert!(
+                    !path.ends_with("slot_from_cached") && !path.ends_with("reload_entered"),
+                    "cached-slot resolve/reload must leave the jitcode: {path}"
+                );
+            }
+        }
+        let copies_frame = erased.body.iter().any(|block| {
+            block.statements.iter().any(|stmt| {
+                matches!(
+                    stmt.stmt_kind_ref(),
+                    Ok(StmtKind::Assign(place, Rvalue::Use(op, _)))
+                        if place_local(place) == Some(0)
+                            && operand_local(op) == Some(1)
+                )
+            })
+        });
+        assert!(copies_frame, "reload dest is the held frame argument");
+    }
+
+    /// The shadow-stack runtime keeps executing the source; only callers
+    /// lose the cached-slot family from their jitcode.
+    #[test]
+    fn erase_skips_the_shadow_stack_runtime_body() {
+        let body_json = cached_slot_reload_body();
+        let llbc = cached_slot_llbc(body_json);
+        let fd = llbc.fn_by_id(5).expect("runtime");
+        let body = fd.unstructured().expect("stripped body");
+        match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("shadow_stack runtime body must stay as written"),
+            Err(reason) => panic!("shadow_stack runtime skip is Ok(None), got {reason}"),
         }
     }
 
