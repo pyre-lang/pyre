@@ -1716,6 +1716,7 @@ fn emit_conditional_call_oopspec_named(
             resolved_path,
             fun_decl_id,
             specialization,
+            generic_rust_args,
             is_closure_body,
         } => {
             segments.insert(0, FN_CONST_HEAD.to_string());
@@ -1724,6 +1725,7 @@ fn emit_conditional_call_oopspec_named(
                 resolved_path,
                 fun_decl_id,
                 specialization,
+                generic_rust_args,
                 is_closure_body,
             }
         }
@@ -1942,6 +1944,7 @@ fn emit_getarrayitem(
                 nolength: array_nolength(&array),
                 gckind: crate::model::ArrayGcKind::Gc,
                 pure: array._immutable_field(),
+                taken_by_address: false,
             },
             result,
         );
@@ -1971,6 +1974,7 @@ fn emit_getarrayitem(
                 nolength: array_nolength(&array),
                 gckind: crate::model::ArrayGcKind::Raw,
                 pure: false,
+                taken_by_address: false,
             },
             result,
         );
@@ -2733,6 +2737,7 @@ fn emit_getinteriorfield(
                 nolength: array_nolength(&array),
                 gckind: crate::model::ArrayGcKind::Gc,
                 pure: array._immutable_field(),
+                taken_by_address: false,
             },
             result,
         );
