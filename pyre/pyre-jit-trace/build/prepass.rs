@@ -1187,9 +1187,25 @@ fn real_main() {
                 // parent-descr rule applies so `varnames.len` does not take
                 // `protect_speculative_field`'s non-object typeid branch
                 // (`llmodel.py protect_speculative_field`).
+                //
+                // `SetStrategyRef` / `DictStrategyRef` are the same shape as
+                // `space.fromcache` strategy singletons: the dict/set slot is
+                // one pointer, and the holder lives in `.data` with no type-id
+                // word at `ref - 8`. `StructPtrInfo.make_guards` would emit
+                // `GUARD_GC_TYPE` for a GC SizeDescr (`info.py`), and that
+                // guard always fails on the static. Headerless rather than
+                // raw: `owner: GCREF` would make `getfield_raw_r` a refused
+                // rewrite (`jtransform.py rewrite_op_getfield`), so getfield
+                // stays GC while the layout guard is only `GUARD_NONNULL`.
                 struct_storage: vec![
                     majit_translate::StructStorageDescriptor::raw("pyobject::PyType"),
                     majit_translate::StructStorageDescriptor::raw("bytecode::CodeObject"),
+                    majit_translate::StructStorageDescriptor::headerless(
+                        "setobject::SetStrategyRef",
+                    ),
+                    majit_translate::StructStorageDescriptor::headerless(
+                        "dictmultiobject::DictStrategyRef",
+                    ),
                 ],
                 ..Default::default()
             },
@@ -1415,9 +1431,18 @@ fn real_main() {
                     "w_range_iter_step_one_next",
                 ]),
                 // BINARY_SUBSCR residualises `getitem`, so the portal may
-                // not reach `getitem_list`'s look-inside call of
-                // `w_list_getitem_inner`. The walker descends that body by
-                // name (`list_getitem_jitcode`).
+                // not reach `getitem_list`. The walker descends that body
+                // (`getitem_list_jitcode`) so a guard inside the inner
+                // helper still resumes through getitem_list's match
+                // (`resume.py rebuild_from_resumedata`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "getitem_list",
+                ]),
+                // `w_list_getitem_inner` is the look-inside callee of
+                // getitem_list while `gil_ready == 0`. Seed it because
+                // BINARY_SUBSCR residualises getitem.
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
                     "listobject",

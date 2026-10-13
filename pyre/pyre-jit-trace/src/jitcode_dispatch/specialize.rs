@@ -7059,8 +7059,8 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
         (sid, index)
     };
 
-    // Walk `getitem_list`. A missing body or an unfinished walk
-    // leaves the generic residual. A helper `SubRaise` is the CALL
+    // Walk `getitem_list`. A missing body or an unfinished walk leaves
+    // the generic residual. A helper `SubRaise` is the CALL
     // outcome (`pyjitpl.py` `MetaInterp.finishframe_exception`).
     match try_walker_orthodox_list_getitem(
         ctx, op_pc, list_op, key_op, list_obj, key_obj, sid, index,
@@ -8235,7 +8235,7 @@ fn orthodox_helper_sub_body<Sym: WalkSym>(
 fn orthodox_list_getitem_body_and_sym<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<(SubJitCodeBody, *const Sym)> {
-    let jc_arc = crate::jitcode_runtime::list_getitem_jitcode()?;
+    let jc_arc = crate::jitcode_runtime::getitem_list_jitcode()?;
     let sub_body = orthodox_helper_sub_body(ctx, jc_arc.index())?;
     let sym_ptr = ctx.fbw_mode.snapshot_sym;
     if sym_ptr.is_null() {
@@ -8247,7 +8247,17 @@ fn orthodox_list_getitem_body_and_sym<Sym: WalkSym>(
     Some((sub_body, sym_ptr))
 }
 
-/// Descend `getitem_list` the way `getitem_str` descends its descr_getitem.
+/// Descend `baseobjspace::getitem_list` (`descr_getitem` after index
+/// coercion) the way str-getitem descends `getitem_str`.
+///
+/// A BINARY_OP walk that skipped this frame and entered
+/// `w_list_getitem_inner` directly left the resume chain without the
+/// `match` that maps `None` to IndexError (`pyjitpl.py
+/// capture_resumedata`, `resume.py rebuild_from_resumedata`: every
+/// inlined call is a framestack frame). The inner is reached from this
+/// body's look-inside call, so a helper-innermost guard still rebuilds
+/// this section.
+///
 /// Returns `Ok(None)` when the body is missing or the walk does not finish.
 /// A helper `SubRaise` is the CALL outcome (`pyjitpl.py`
 /// `MetaInterp.finishframe_exception`); the recorded body is kept.
@@ -17573,6 +17583,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ctx.fbw_mode.inline_subwalk = true;
     ctx.fbw_mode.subwalk_floor = Some(walk_start);
     ctx.fbw_mode.helper_return = nested_entry.ret;
+    // `MIFrame.jitcode` (`pyjitpl.py setup_call`). Capture encodes the
+    // helper section from this index (`capture_resumedata`).
+    if ctx.fbw_mode.transparent_helper_jitcode_index.is_none() {
+        ctx.fbw_mode.transparent_helper_jitcode_index =
+            crate::jitcode_runtime::jitcode_index_for_loaded_code_ptr(sub_body.code.as_ptr());
+    }
     let helper_frame = enter_helper_level(ctx, nested_entry.level);
     let walk_result = run_sub_jitcode_walk(
         ctx,
@@ -17622,7 +17638,8 @@ pub(crate) fn orthodox_helper_subwalk_result(
     walk_result: Result<DispatchOutcome, DispatchError>,
 ) -> Result<DispatchOutcome, DispatchError> {
     match walk_result {
-        Err(DispatchError::AbortMarkerReached { pc }) => {
+        Err(DispatchError::AbortMarkerReached { pc })
+        | Err(DispatchError::GuardResumeCoordinateUnavailable { pc }) => {
             Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
         }
         other => other,
@@ -17653,6 +17670,7 @@ pub(crate) fn run_codewriter_helper_inline_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     sub_body: &SubJitCodeBody,
+    helper_jitcode_index: usize,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
     ref_args: &[OpRef],
@@ -17663,6 +17681,7 @@ pub(crate) fn run_codewriter_helper_inline_call<Sym: WalkSym>(
         ctx,
         op_pc,
         sub_body,
+        helper_jitcode_index,
         None,
         int_args,
         int_arg_concretes,
@@ -17685,6 +17704,7 @@ pub(crate) fn run_codewriter_helper_inline_call_under_parent<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     sub_body: &SubJitCodeBody,
+    helper_jitcode_index: usize,
     extra_parent: InlineParentFrame,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
@@ -17696,6 +17716,7 @@ pub(crate) fn run_codewriter_helper_inline_call_under_parent<Sym: WalkSym>(
         ctx,
         op_pc,
         sub_body,
+        helper_jitcode_index,
         Some(extra_parent),
         int_args,
         int_arg_concretes,
@@ -17710,6 +17731,7 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     sub_body: &SubJitCodeBody,
+    helper_jitcode_index: usize,
     extra_parent: Option<InlineParentFrame>,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
@@ -17736,10 +17758,8 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     // `helper_subwalk_level` therefore numbers the caller at the CALL;
     // install the callee index only after that pause, matching
     // `walk_translated_builtin_wrapper`.
-    let saved_th_index = ctx.fbw_mode.transparent_helper_jitcode_index;
-    if let Some(index) = residual_call::helper_index_for_sub_body(sub_body) {
-        ctx.fbw_mode.transparent_helper_jitcode_index = Some(index);
-    }
+    let saved_helper = ctx.fbw_mode.transparent_helper_jitcode_index;
+    ctx.fbw_mode.transparent_helper_jitcode_index = Some(helper_jitcode_index);
     let result = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -17751,10 +17771,9 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
         ref_args,
         ref_arg_concretes,
         float_args,
-    )
-    .map(|(outcome, _)| outcome);
-    ctx.fbw_mode.transparent_helper_jitcode_index = saved_th_index;
-    result
+    );
+    ctx.fbw_mode.transparent_helper_jitcode_index = saved_helper;
+    result.map(|(outcome, _)| outcome)
 }
 
 /// Re-read a ref the collector may have moved.
