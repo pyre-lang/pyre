@@ -855,7 +855,6 @@ fn token(llbc: &Llbc, name: &str) -> Option<String> {
         &HashSet::new(),
         &HashSet::new(),
         None,
-        None,
     )
 }
 

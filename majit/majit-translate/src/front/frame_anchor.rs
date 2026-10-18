@@ -859,7 +859,6 @@ mod tests {
                 &empty_gc,
                 &empty_raw,
                 None,
-                None,
             )
             .as_deref(),
             Some("ref"),

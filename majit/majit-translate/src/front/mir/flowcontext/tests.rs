@@ -740,7 +740,6 @@ fn dont_look_inside_return_token_shares_layout_present_refcell_with_ordinary_ret
         &gc,
         &raw,
         Some(&registry),
-        None,
     );
     assert!(
         matches!(&ordinary, ValueType::Ref(Some(root)) if root.contains("RefCell")),
@@ -813,7 +812,6 @@ fn harvested_refcell_stub_token_and_field_layout_agree_with_ordinary() {
         &gc,
         &raw,
         Some(&registry),
-        None,
     );
     let layout =
         super::tyref_to_field_layout_string(&refcell_ty, &llbc, &gc, &raw, Some(&registry));
@@ -3178,7 +3176,6 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
             &empty_gc,
             &std::collections::HashSet::<String>::new(),
             None,
-            None,
         )
         .as_deref(),
         Some("raw:Owner"),
@@ -3200,7 +3197,6 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
             spec,
             &empty_gc,
             &std::collections::HashSet::<String>::new(),
-            None,
             None,
         )
         .as_deref(),
