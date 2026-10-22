@@ -1175,6 +1175,7 @@ pub fn range_bigint_to_obj(value: BigInt) -> PyObjectRef {
 ///
 /// # Safety
 /// `obj` must be a valid int/long/bool object.
+#[inline(always)]
 pub unsafe fn range_obj_as_i64(obj: PyObjectRef) -> Option<i64> {
     unsafe {
         // `is_int` is true for a bool (`BOOL_TYPE`), so test `is_bool` first.

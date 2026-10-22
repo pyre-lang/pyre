@@ -1233,11 +1233,9 @@ pub unsafe fn jit_is_type_like_w(obj: PyObjectRef) -> bool {
 /// rather than the MRO; deliberately broken wrt. multiple inheritance,
 /// matching CPython.
 ///
-/// `dont_look_inside`: the cold walk bottoms out in `find_best_base`'s
-/// `w_tuple_items_copy_as_vec` `Vec` iteration, opaque to the annotator, and
-/// returns a single-word `bool`, so it residualises behind one boundary —
-/// keeping the hot cached-MRO branch of [`issubtype_w`] a pure typed-slice
-/// iteration instead of a `<slice> ∪ <opaque Vec>` phi merge.
+/// `dont_look_inside`: published residual for the null-MRO path
+/// (`jit_fnaddr` `issubtype_slow_and_wrong`). The look-inside scan is
+/// [`pyre_object::w_type_issubtype`] (`typeobject.py` `_issubtype`).
 #[majit_macros::dont_look_inside]
 pub(crate) unsafe fn issubtype_slow_and_wrong(w_type: PyObjectRef, cls: PyObjectRef) -> bool {
     let mut w_cls = w_type;
@@ -1706,12 +1704,9 @@ pub(crate) unsafe fn p_recursive_issubclass_w(
 /// leaving the call an opaque residual.
 #[majit_macros::unroll_safe]
 pub fn isinstance(obj: PyObjectRef, classinfo: PyObjectRef) -> Result<bool, PyError> {
-    // Nested tuple / union classinfo recurses in native Rust with no
-    // Python frame push, so guard the C stack here or a deep classinfo
-    // blows it before any frame-level check fires.
-    crate::stack_check::stack_check()?;
     unsafe {
-        // abstractinst.py:104-106 — quick exact-type test.
+        // abstractinst.py `abstract_isinstance_w` — no stack_check on the
+        // exact-type arm or the `__instancecheck__` arm.
         if let Some(t) = crate::typedef::r#type(obj)
             && std::ptr::eq(t.as_ptr(), classinfo)
         {
@@ -1719,11 +1714,15 @@ pub fn isinstance(obj: PyObjectRef, classinfo: PyObjectRef) -> Result<bool, PyEr
         }
         // abstractinst.py:108-114 — tuple recursion.
         if is_tuple(classinfo) {
+            // Nested tuple / union classinfo recurses in native Rust with no
+            // Python frame push, so guard the C stack here or a deep classinfo
+            // blows it before any frame-level check fires. `stack_check` can
+            // allocate RecursionError; pin `obj` and the classinfo tuple first.
             // The recursive `isinstance` re-enters Python (`__instancecheck__`)
-            // and may collect; `obj` and the classinfo tuple are raw locals, so
-            // pin them on the shadow stack across the walk.
+            // and may collect; the same slots cover the walk.
             let _roots = pyre_object::gc_roots::push_roots();
             let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, classinfo]);
+            crate::stack_check::stack_check()?;
             let info_slot = obj_slot + 1;
             let n = w_tuple_len(pyre_object::gc_roots::shadow_stack_get(info_slot));
             for i in 0..n {
@@ -1738,9 +1737,16 @@ pub fn isinstance(obj: PyObjectRef, classinfo: PyObjectRef) -> Result<bool, PyEr
         }
         // PEP 604 `X | Y` union recursion — lib_pypy/_pypy_generic_alias.py.
         if pyre_object::is_union(classinfo) {
-            let union_args = pyre_object::w_union_get_args(classinfo);
             let _roots = pyre_object::gc_roots::push_roots();
-            let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, union_args]);
+            let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, classinfo]);
+            crate::stack_check::stack_check()?;
+            let union_args = pyre_object::w_union_get_args(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot + 1),
+            );
+            let obj_slot = pyre_object::gc_roots::pin_roots(&[
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                union_args,
+            ]);
             let args_slot = obj_slot + 1;
             let n = w_tuple_len(pyre_object::gc_roots::shadow_stack_get(args_slot));
             for i in 0..n {
@@ -2937,6 +2943,22 @@ unsafe fn getitem_list(obj: PyObjectRef, index: PyObjectRef) -> PyResult {
     } else {
         return Err(index_type_error("list", index));
     };
+    // `rlist.py` `ll_getitem` (`func is dum_checkidx`): `r_uint(index) >=
+    // r_uint(length)`, then `index = r_uint(index) + r_uint(length)` and the
+    // same test again. Raise here so a walked `getitem_list` records the
+    // IndexError on the failing bounds guard (`descr_getitem` except). The
+    // inner body still range-checks; on the in-range path that test folds.
+    {
+        let length = w_list_len(obj) as i64;
+        let mut index_u = idx as u64;
+        let length_u = length as u64;
+        if index_u >= length_u {
+            index_u = index_u.wrapping_add(length_u);
+            if index_u >= length_u {
+                return Err(PyError::index_error("list index out of range"));
+            }
+        }
+    }
     // `listobject.py` `W_ListObject.descr_getitem` calls `self.getitem(index)`
     // with no list lock. `w_list_getitem` is opaque (`dont_look_inside` pairs
     // acquire/release), so the `gil_ready == 0` arm's look-inside call is
@@ -14878,11 +14900,10 @@ pub unsafe fn isinstance_w(w_obj: PyObjectRef, w_cls: PyObjectRef) -> bool {
     if w_obj_type.is_null() {
         return false;
     }
-    // `type(w_inst).issubtype(w_type)` (objspace.py:808 _type_isinstance).
-    // The MRO membership scan is the single home `w_type_issubtype`
-    // (self-identity is mro[0], so the `w_obj_type is w_cls` fast path is
-    // subsumed); the null-mro case walks find_best_base there.
-    w_type_issubtype(w_obj_type, w_cls)
+    // `type(w_inst).issubtype(w_type)` (`StdObjSpace._type_isinstance`).
+    // `W_TypeObject.issubtype` — not `space.issubtype_w`, whose
+    // `is_type_like_w` check reads this function.
+    type_issubtype(w_obj_type, w_cls)
 }
 
 /// pypy/interpreter/baseobjspace.py DescrMismatch.
