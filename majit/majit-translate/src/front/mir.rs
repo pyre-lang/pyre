@@ -3621,6 +3621,11 @@ pub(crate) struct CrateLowering<'l> {
     jitdriver_receiver_roots: &'l [String],
     state: &'l CrateLoweringState,
     root_stack: RootStackAnalyzer<'l>,
+    /// Lower a fat-`&dyn` return whose callee body lives in an earlier crate.
+    /// Whole-program graph visibility the per-crate extraction splits apart.
+    /// Filled by `ProvidedCrate::lowering`; `None` on every other
+    /// [`CrateLowering::new`] path.
+    prior_fat_dyn_callee: Option<&'l dyn Fn(&str) -> Option<FunctionGraph>>,
 }
 
 /// Union harvested intern rows from an earlier crate. `or_insert` keeps
@@ -4034,6 +4039,7 @@ impl<'l> CrateLowering<'l> {
         static_addrs: crate::HostStaticAddrs<'l>,
         jitdriver_receiver_roots: &'l [String],
         state: &'l CrateLoweringState,
+        prior_fat_dyn_callee: Option<&'l dyn Fn(&str) -> Option<FunctionGraph>>,
     ) -> Self {
         Self {
             llbc,
@@ -4041,7 +4047,35 @@ impl<'l> CrateLowering<'l> {
             jitdriver_receiver_roots,
             state,
             root_stack: RootStackAnalyzer::new(llbc, &state.root_stack),
+            prior_fat_dyn_callee,
         }
+    }
+
+    /// Lower a local fat-`&dyn` callee of this crate for a later splice.
+    pub(crate) fn lower_fat_dyn_callee_local(&self, def_id: u64) -> Option<FunctionGraph> {
+        let CrateLoweringState {
+            struct_field_attrs,
+            struct_fields,
+            tombstoned_leaves,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            dont_look_inside,
+            ..
+        } = self.state;
+        lower_fat_dyn_callee(
+            self.llbc,
+            def_id,
+            self.static_addrs,
+            self.jitdriver_receiver_roots,
+            struct_field_attrs,
+            struct_fields,
+            dont_look_inside,
+            tombstoned_leaves,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+        )
     }
 
     /// Lower every declaration the filters admit, then every clause
@@ -4394,6 +4428,7 @@ impl<'l> CrateLowering<'l> {
             llbc,
             static_addrs,
             jitdriver_receiver_roots,
+            prior_fat_dyn_callee,
             ref root_stack,
             ..
         } = *self;
@@ -4423,6 +4458,7 @@ impl<'l> CrateLowering<'l> {
             &body,
             static_addrs,
             jitdriver_receiver_roots,
+            prior_fat_dyn_callee,
             struct_field_attrs,
             struct_fields,
             self.state.struct_layouts.clone(),
@@ -4724,6 +4760,7 @@ impl<'l> CrateLowering<'l> {
             llbc,
             static_addrs,
             jitdriver_receiver_roots,
+            prior_fat_dyn_callee,
             ref root_stack,
             ..
         } = *self;
@@ -4742,6 +4779,7 @@ impl<'l> CrateLowering<'l> {
             body,
             static_addrs,
             jitdriver_receiver_roots,
+            prior_fat_dyn_callee,
             struct_field_attrs,
             struct_fields,
             self.state.struct_layouts.clone(),
@@ -4933,7 +4971,7 @@ fn build_semantic_program_from_llbc_with_static_addrs_filtered(
     for loaded in loaded_llbcs {
         state.note_loaded_crate_bodies(loaded);
     }
-    let functions = CrateLowering::new(llbc, static_addrs, jitdriver_receiver_roots, &state)
+    let functions = CrateLowering::new(llbc, static_addrs, jitdriver_receiver_roots, &state, None)
         .lower_all(module_filter, function_filter);
     let program = state.finish(functions);
     report_lowering_skips(&skips);
@@ -10226,6 +10264,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         &u,
         static_addrs,
         jitdriver_receiver_roots,
+        None,
         struct_field_attrs,
         struct_fields,
         struct_layouts,
@@ -10555,6 +10594,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     u: &Unstructured,
     static_addrs: crate::HostStaticAddrs<'_>,
     jitdriver_receiver_roots: &[String],
+    prior_fat_dyn_callee: Option<&dyn Fn(&str) -> Option<FunctionGraph>>,
     struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
     struct_fields: &crate::front::semantic::StructFieldRegistry,
     struct_layouts: crate::codewriter::call::StructLayoutTable,
