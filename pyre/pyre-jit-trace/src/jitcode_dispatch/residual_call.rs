@@ -2140,11 +2140,11 @@ fn blackhole_level_starts(
 }
 
 /// Remaining body from this level's resume pc may raise in
-/// `BlackholeInterpreter`. Conservative: a `switch`, an undecodable
-/// instruction, an uncaught in-flight callee, or any reachable op whose
-/// `bhimpl_*` is not on the cannot-raise allow-list. Call ops consult
-/// the descr EffectInfo (`call.py CallControl.getcalldescr`,
-/// `effectinfo.py EffectInfo.check_can_raise`).
+/// `BlackholeInterpreter`. Conservative: an undecodable instruction, an
+/// uncaught in-flight callee, or any reachable op whose `bhimpl_*` is not
+/// on the cannot-raise allow-list. Call ops consult the descr EffectInfo
+/// (`call.py CallControl.getcalldescr`, `effectinfo.py
+/// EffectInfo.check_can_raise`).
 fn level_may_raise(frame: &majit_metainterp::MIFrame, in_flight_callee_may_raise: bool) -> bool {
     if in_flight_callee_may_raise
         && crate::jitcode_runtime::landing_catch_pc(&frame.jitcode.code, frame.pc).is_none()
