@@ -701,7 +701,7 @@ fn expand_dead_raw_cell_aliases(
 /// around that FieldRead is peeled first ([`peel_call_scoped_fmt_arg_spill`]).
 /// Returns `var` unchanged when it is not produced by a `FieldRead` (value
 /// passed directly), and `None` when the tuple field has conflicting writers.
-pub(in crate::front::mir) fn unwrap_fmt_arg_tuple_ref(
+pub(crate) fn unwrap_fmt_arg_tuple_ref(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> Option<crate::flowspace::model::Variable> {
@@ -849,6 +849,42 @@ pub(in crate::front::mir) fn stamp_as_rstr_str(var: &Variable) {
     use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
     FunctionGraph::set_concretetype_of_inline(var, crate::model::ConcreteType::GcRef);
     var.set_concretetype(Some(STRPTR.clone()));
+}
+
+/// Whether `var`'s rtyper representation is already rstr `STR`.
+///
+/// `stamp_as_rstr_str` writes `STRPTR`; a marked exception-class
+/// `String` field is that word even while its LLBC producer still spells
+/// `alloc::string::String`. `AbstractStringRepr.ll_str` is identity on
+/// this lltype (`rstr.py`); `Repr.rtype_str` copies only a non-STR layout.
+pub(crate) fn variable_repr_is_rstr_str(var: &Variable) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    let Some(ct) = var.concretetype() else {
+        return false;
+    };
+    if ct == *STRPTR {
+        return true;
+    }
+    let LowLevelType::Ptr(ptr) = ct else {
+        return false;
+    };
+    let pointee = match ptr.TO {
+        PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
+            Some(resolved) => resolved,
+            None => return false,
+        },
+        other => LowLevelType::from(other),
+    };
+    match pointee {
+        LowLevelType::Struct(s)
+            if s._name == "rpy_string"
+                || crate::front::mir::is_str_oopspec_class_root(&s._name) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Mark `var` as an unresized list of str (`FixedSizeListRepr`,
@@ -1046,6 +1082,9 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
     var: &crate::flowspace::model::Variable,
 ) -> bool {
     use crate::model::OpKind;
+    if variable_repr_is_rstr_str(var) {
+        return false;
+    }
     let Some((bid, idx)) = resolve_to_producer_op(graph, var) else {
         return false;
     };
@@ -1055,6 +1094,9 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
     let Some(op) = block.operations.get(idx) else {
         return false;
     };
+    if op.result.as_ref().is_some_and(variable_repr_is_rstr_str) {
+        return false;
+    }
     match &op.kind {
         OpKind::Input { ty, class_root, .. } => {
             value_type_is_rust_heap_string(ty)
@@ -1063,18 +1105,34 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
         OpKind::UnaryOp { result_ty, .. }
         | OpKind::BinOp { result_ty, .. }
         | OpKind::Call { result_ty, .. } => value_type_is_rust_heap_string(result_ty),
-        OpKind::FieldRead { ty, .. } => value_type_is_rust_heap_string(ty),
+        OpKind::FieldRead { ty, .. } => {
+            if let Some(written) = unwrap_fmt_arg_tuple_ref(graph, var)
+                && written.id() != var.id()
+            {
+                return producer_is_rust_heap_string(graph, &written);
+            }
+            value_type_is_rust_heap_string(ty)
+        }
         _ => false,
     }
 }
 
 /// Whether `var` is a rust-heap `String` (`{cap, ptr, len}`), including a
 /// linear SSA chain and a phi whose incoming values are that header.
+///
+/// An already-`Ptr(STR)` word is not this header: `Repr.rtype_str` picks
+/// `ll_str` from the operand's representation, and `AbstractStringRepr.ll_str`
+/// is identity. The LLBC producer type is not that fact — a marked
+/// exception-class `String` field keeps spelling `alloc::string::String`
+/// while `stamp_as_rstr_str` has already typed the word `STRPTR`.
 pub(crate) fn interpolant_is_rust_heap_string(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
     use crate::model::LinkArg;
+    if variable_repr_is_rstr_str(var) {
+        return false;
+    }
     if producer_is_rust_heap_string(graph, var) {
         return true;
     }

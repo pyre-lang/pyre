@@ -17459,6 +17459,92 @@ pub(in crate::front::mir) fn fun_decl_to_string_is_string_str(
     to_string_instantiation_is_string_str(llbc, fd, &types, &const_generics)
 }
 
+/// `-> String` whose every write of the return place is
+/// `ToString::to_string` of an already-STR value (`&str` / rstr / `Cow<str>`).
+///
+/// `rstr.py AbstractStringRepr.ll_str` is identity: the body yields
+/// `Ptr(STR)` (`{hash, chars}`). The rust-heap `String` signature
+/// (`{cap, ptr, len}`) does not describe that layout, so a caller that
+/// paints the result `Ref("string::String")` residualizes
+/// `jit_ll_str_from_rust_string` over a value that is already `STR`.
+/// A rust-heap `String` `to_string` stays residual and yields a real
+/// `String`, so that input is not this identity.
+///
+/// This is the single FunDecl fact both the callee graph (`return_is_str`)
+/// and the Call dest (`ValueType::Str`) read.
+pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
+    llbc: &Llbc,
+    fd: &FunDecl,
+) -> bool {
+    if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
+        return false;
+    }
+    let Some(body) = fd.unstructured_transient() else {
+        return false;
+    };
+    let forward = super::forward_reachable_mask(llbc, &body);
+    let mut saw_to_string = false;
+    for (bb_idx, block) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) || block.is_cleanup {
+            continue;
+        }
+        for stmt in &block.statements {
+            let Ok(kind) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            if let StmtKind::Assign(place, _) = kind
+                && matches!(place.kind, PlaceKind::Local(0))
+            {
+                return false;
+            }
+        }
+        let Ok(term) = block.term_ref(llbc) else {
+            continue;
+        };
+        if let TermKind::Call { call, .. } = term
+            && matches!(call.dest.kind, PlaceKind::Local(0))
+        {
+            if !call_is_rstr_to_string(llbc, call) {
+                return false;
+            }
+            saw_to_string = true;
+        }
+    }
+    saw_to_string
+}
+
+/// `ToString::to_string` of an already-STR word: the call-site lowering
+/// emits `UnaryOp "str"` (`Repr.rtype_str` / `AbstractStringRepr.ll_str`).
+fn call_is_rstr_to_string(llbc: &Llbc, call: &CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let Some(id) = regular_call_fun_decl_id(&reg.kind) else {
+        return false;
+    };
+    let Some(callee) = llbc.fn_by_id(id) else {
+        return false;
+    };
+    if !fun_decl_is_to_string(llbc, callee) {
+        return false;
+    }
+    let input_ty = crate::front::clause_spec::concrete_type_args(&*reg.generics, llbc)
+        .and_then(|(types, const_generics)| {
+            callee.signature.inputs.first().map(|src| {
+                crate::front::clause_spec::subst_tyref(src, llbc, &types, &const_generics)
+            })
+        })
+        .or_else(|| callee.signature.inputs.first().cloned());
+    input_ty.is_some_and(|ty| to_string_input_is_rstr_ll_str(llbc, &ty))
+}
+
+/// Already-STR receiver of `to_string`. A rust-heap `String` is the
+/// copy residual, not `AbstractStringRepr.ll_str` identity.
+fn to_string_input_is_rstr_ll_str(llbc: &Llbc, ty: &TyRef) -> bool {
+    !tyref_is_rust_heap_string(ty, llbc)
+        && (tyref_is_string_value(ty, llbc) || tyref_is_cow_str(ty, llbc))
+}
+
 /// Outcome of devirtualizing a blanket `core::convert::<Impl>::into`
 /// callsite — see `Lowering::blanket_into_devirt`.
 pub(in crate::front::mir) enum IntoDevirt {
