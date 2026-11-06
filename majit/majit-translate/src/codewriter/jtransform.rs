@@ -15357,13 +15357,26 @@ impl<'a> Transformer<'a> {
                         item_ty,
                         array_type_id,
                         array,
-                    } => Some(vec![cc.arraydescrof_for_op(
-                        &item_ty,
-                        &array_type_id,
-                        &array,
-                        value_type_to_ir_type(&item_ty),
-                        Some(0),
-                    )]),
+                    } => {
+                        // A `&[PyObjectRef]` dest without a sibling array op
+                        // still names `OBJECT_REF_GCARRAY_TYPE_ID`
+                        // (`array_identity_of_base`); keep that ARRAY even
+                        // if a producer left `array_type_id` unset, so
+                        // `arraydescrof_concrete` does not mint `cache_key` 0.
+                        let array_type_id = match (&item_ty, array_type_id) {
+                            (ValueType::Ref(_), None) => {
+                                Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID.to_string())
+                            }
+                            (_, id) => id,
+                        };
+                        Some(vec![cc.arraydescrof_for_op(
+                            &item_ty,
+                            &array_type_id,
+                            &array,
+                            value_type_to_ir_type(&item_ty),
+                            Some(0),
+                        )])
+                    }
                     NewlistClearShape::Fallback | NewlistClearShape::Resized { .. } => None,
                 }
             });
@@ -21446,6 +21459,9 @@ fn operand_is_rstr_str(
     graph: &crate::model::FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
+    if crate::front::mir::variable_repr_is_rstr_str(var) {
+        return true;
+    }
     operand_is_rstr_str_visited(graph, var, &mut Vec::new())
 }
 
@@ -21472,9 +21488,19 @@ fn operand_is_rstr_str_visited(
     };
     match &op.kind {
         crate::model::OpKind::Input { ty, .. }
-        | crate::model::OpKind::FieldRead { ty, .. }
         | crate::model::OpKind::VableFieldRead { ty, .. } => {
             matches!(ty, crate::model::ValueType::Str)
+        }
+        crate::model::OpKind::FieldRead { ty, .. } => {
+            if matches!(ty, crate::model::ValueType::Str) {
+                return true;
+            }
+            if let Some(written) = crate::front::mir::unwrap_fmt_arg_tuple_ref(graph, var)
+                && written.id() != var.id()
+            {
+                return operand_is_rstr_str_visited(graph, &written, visited);
+            }
+            false
         }
         crate::model::OpKind::ArrayRead { item_ty: ty, .. }
         | crate::model::OpKind::InteriorFieldRead { item_ty: ty, .. }

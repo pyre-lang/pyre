@@ -5,7 +5,8 @@ use std::panic::AssertUnwindSafe;
 
 use crate::flowspace::model::Variable;
 use crate::model::{
-    BlockId, CallTarget, ExitCase, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType,
+    BlockId, CallTarget, ExitCase, FieldDescriptor, FunctionGraph, LinkArg, OpKind, SpaceOperation,
+    ValueType,
 };
 use majit_charon_reader::ullbc::TyRef;
 use serde_json::{Value, json};
@@ -1775,6 +1776,171 @@ fn exception_class_string_attr_read_as_str_is_rstr() {
     assert!(
         !names_rust_string_copy(&transformed),
         "jtransform must not copy a Ptr(STR) attr through the rust-heap helper; graph={}",
+        transformed.dump()
+    );
+    assert!(
+        !crate::front::mir::interpolant_is_rust_heap_string(&graph, produced),
+        "the getattr word is already Ptr(STR); graph={}",
+        graph.dump()
+    );
+}
+
+/// A marked exception-class `String` field whose LLBC producer still
+/// spells rust-heap `String` is already `Ptr(STR)`. `ll_str` is identity
+/// (`AbstractStringRepr.ll_str`); `jit_ll_str_from_rust_string` must not
+/// residualize.
+#[test]
+fn exception_class_string_attr_already_str_is_ll_str_identity() {
+    let mut graph = FunctionGraph::new("argument::ArgErr::getmsg");
+    graph.source_identity = Some("argument::ArgErr::getmsg".into());
+    let base = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::Input {
+                name: "self".into(),
+                ty: ValueType::Ref(Some("ArgErr".into())),
+                class_root: Some("ArgErr".into()),
+                param: None,
+            },
+            true,
+        )
+        .expect("self");
+    let field = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::FieldRead {
+                base,
+                field: FieldDescriptor::new("argname", Some("ArgErr".into())),
+                ty: ValueType::Ref(Some("String".into())),
+                pure: false,
+            },
+            true,
+        )
+        .expect("argname");
+    crate::front::mir::strformat::stamp_as_rstr_str(&field);
+    assert!(
+        crate::front::mir::variable_repr_is_rstr_str(&field),
+        "stamp_as_rstr_str is Ptr(STR)"
+    );
+    assert!(
+        !crate::front::mir::interpolant_is_rust_heap_string(&graph, &field),
+        "already-STR field is not a rust-heap interpolant; graph={}",
+        graph.dump()
+    );
+    let result = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::UnaryOp {
+                op: "str".into(),
+                operand: field.clone(),
+                result_ty: ValueType::Str,
+            },
+            true,
+        )
+        .expect("str");
+    graph.set_return(graph.startblock, Some(result));
+    assert!(!names_rust_string_copy(&graph), "{}", graph.dump());
+    let transformed = transform_graph(&graph);
+    assert!(
+        !names_rust_string_copy(&transformed),
+        "jtransform must not copy a Ptr(STR) attr through the rust-heap helper; graph={}",
+        transformed.dump()
+    );
+    let leftover_str = super::window_graph_ops(&transformed)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::UnaryOp { op: uop, .. } if uop == "str"));
+    assert!(
+        !leftover_str,
+        "str of Ptr(STR) is identity; graph={}",
+        transformed.dump()
+    );
+}
+
+/// Format-tuple `FieldRead` of a Call dest that is already `Ptr(STR)`.
+/// `binop_type_error` writes `object_functionstr_type_name` into
+/// `Tuple<str,String,String>.__pos_1`; leftover `str` of that FieldRead
+/// must be identity (`AbstractStringRepr.ll_str`), not
+/// `jit_ll_str_from_rust_string`.
+#[test]
+fn format_tuple_field_of_already_str_call_is_ll_str_identity() {
+    let mut graph = FunctionGraph::new("objspace::descroperation::binop_type_error");
+    graph.source_identity = Some("objspace::descroperation::binop_type_error".into());
+    let call_dest = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["object_functionstr_type_name"]),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Str,
+            },
+            true,
+        )
+        .expect("call");
+    crate::front::mir::strformat::stamp_as_rstr_str(&call_dest);
+    let owner = Some("Tuple<str,String,String>".to_string());
+    let tuple = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor("Tuple"),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Ref(owner.clone()),
+            },
+            true,
+        )
+        .expect("tuple");
+    graph
+        .block_mut(graph.startblock)
+        .operations
+        .push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: tuple.clone(),
+                field: FieldDescriptor::new("__pos_1", owner.clone()),
+                value: LinkArg::Value(call_dest.clone()),
+                ty: ValueType::Ref(Some("String".into())),
+            },
+        });
+    let field = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::FieldRead {
+                base: tuple,
+                field: FieldDescriptor::new("__pos_1", owner),
+                ty: ValueType::Ref(Some("String".into())),
+                pure: false,
+            },
+            true,
+        )
+        .expect("field");
+    let unwrapped =
+        crate::front::mir::unwrap_fmt_arg_tuple_ref(&graph, &field).expect("unique tuple writer");
+    assert_eq!(
+        unwrapped.id(),
+        call_dest.id(),
+        "FieldRead __pos_1 unwraps to the Call dest"
+    );
+    assert!(
+        !crate::front::mir::interpolant_is_rust_heap_string(&graph, &field),
+        "already-STR Call dest is not a rust-heap interpolant; graph={}",
+        graph.dump()
+    );
+    let result = graph
+        .push_op_var(
+            graph.startblock,
+            OpKind::UnaryOp {
+                op: "str".into(),
+                operand: field,
+                result_ty: ValueType::Str,
+            },
+            true,
+        )
+        .expect("str");
+    graph.set_return(graph.startblock, Some(result));
+    let transformed = transform_graph(&graph);
+    assert!(
+        !names_rust_string_copy(&transformed),
+        "jtransform leftover str of the tuple field is identity; graph={}",
         transformed.dump()
     );
 }

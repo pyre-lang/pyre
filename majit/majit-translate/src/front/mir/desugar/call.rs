@@ -348,12 +348,13 @@ impl<'a> Lowering<'a> {
         // concrete instantiation (`Option<usize>`, `Option<*mut PyObject>`),
         // which is the ClassDef the producer and the match must share
         // (`bookkeeper.py` `getuniqueclassdef(cls)`).
-        let fd_output = match &call.func {
-            CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
-                .and_then(|id| self.llbc.fn_by_id(id))
-                .map(|fd| clone_tyref(&fd.signature.output)),
+        let callee_fd = match &call.func {
+            CallFunc::Regular(reg) => {
+                regular_call_fun_decl_id(&reg.kind).and_then(|id| self.llbc.fn_by_id(id))
+            }
             _ => None,
         };
+        let fd_output = callee_fd.map(|fd| clone_tyref(&fd.signature.output));
         let dest_class_ty: &TyRef = match &fd_output {
             Some(out)
                 if tyref_enum_instantiation_suffix(
@@ -369,6 +370,10 @@ impl<'a> Lowering<'a> {
             }
             _ => &call.dest.ty,
         };
+        // `AbstractStringRepr.ll_str` identity: a `-> String` callee whose
+        // body is `to_string` of an already-STR value yields `Ptr(STR)`.
+        let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
+            && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
         let result_ty = if is_unit_type(&call.dest.ty, self.llbc) {
             ValueType::Void
         } else if callee_is_std_alloc_raw {
@@ -387,6 +392,8 @@ impl<'a> Lowering<'a> {
             && let Some(raw) = raw_scalar_address_value_type(&call.dest.ty, self.llbc)
         {
             raw
+        } else if string_return_is_ll_str {
+            ValueType::Str
         } else {
             self.value_type_of(dest_class_ty)
         };
@@ -10138,6 +10145,15 @@ impl<'a> Lowering<'a> {
             && crate::front::mir::type_spelling_is_typed_items_block(root)
         {
             *result_ty = ValueType::Ref(Some(root.clone()));
+        }
+        // Identity `-> String` dest typing already set `ValueType::Str`
+        // (`fun_decl_string_return_is_ll_str_identity`). Dual-gate may
+        // wipe the STRPTR cell; stamp it from that same FunDecl fact.
+        if let OpKind::Call { result_ty, .. } = &op_kind
+            && matches!(result_ty, ValueType::Str)
+            && tyref_is_rust_heap_string(dest_class_ty, self.llbc)
+        {
+            stamp_as_rstr_str(&result_var);
         }
         self.note_rust_heap_string_attr_call(
             &op_kind,

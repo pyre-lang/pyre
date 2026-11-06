@@ -5400,7 +5400,8 @@ impl SemanticFunctionHeader {
             struct_fields,
         );
         let residual_return_type = signature_token.clone();
-        let return_is_str = dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
+        let mut return_is_str =
+            dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
         let return_container_root = dont_look_inside_return_container_root(
             &signature.output,
             llbc,
@@ -5454,7 +5455,7 @@ impl SemanticFunctionHeader {
             } else {
                 None
             };
-        let return_class_root = dont_look_inside_return_class_root(
+        let mut return_class_root = dont_look_inside_return_class_root(
             &signature.output,
             llbc,
             error_carrier,
@@ -5470,6 +5471,13 @@ impl SemanticFunctionHeader {
             gc_struct_ids,
             raw_alloc_flavor_structs,
         );
+        // `GraphStamp::apply` overwrites `finish()`'s `return_is_str`.
+        // `AbstractStringRepr.ll_str` identity: a `-> String` body that
+        // is `to_string` of an already-STR value yields `Ptr(STR)`.
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            return_is_str = true;
+            return_class_root = None;
+        }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
         // to `look_inside_graph` and the BFS, so the first registration
         // already sees `unroll_safe`. A spec copy misses `fn_path` in the
@@ -10567,7 +10575,8 @@ pub(crate) use self::operation::{
 };
 pub(crate) use self::removeassert::bind_array_view_len_in_block;
 pub(crate) use self::strformat::{
-    interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string,
+    interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string, unwrap_fmt_arg_tuple_ref,
+    variable_repr_is_rstr_str,
 };
 pub(crate) use self::views::{fat_part_concretetype, fat_part_value_type, pair_len_field_name};
 
@@ -10843,6 +10852,12 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         );
         lo.graph.return_is_str =
             dont_look_inside_return_is_str(output, llbc, static_addrs.error_carrier);
+        // `-> String` whose body is `to_string` of an already-STR value
+        // yields `Ptr(STR)` (`rstr.py AbstractStringRepr.ll_str`).
+        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            lo.graph.return_is_str = true;
+            lo.graph.return_class_root = None;
+        }
         lo.graph.return_container_root = dont_look_inside_return_container_root(
             output,
             llbc,

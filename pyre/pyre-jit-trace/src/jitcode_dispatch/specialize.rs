@@ -17963,7 +17963,8 @@ pub(crate) fn orthodox_helper_subwalk_result(
 ) -> Result<DispatchOutcome, DispatchError> {
     match walk_result {
         Err(DispatchError::AbortMarkerReached { pc })
-        | Err(DispatchError::GuardResumeCoordinateUnavailable { pc }) => {
+        | Err(DispatchError::GuardResumeCoordinateUnavailable { pc })
+        | Err(DispatchError::RegisterReadUnbound { pc, .. }) => {
             Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
         }
         other => other,
