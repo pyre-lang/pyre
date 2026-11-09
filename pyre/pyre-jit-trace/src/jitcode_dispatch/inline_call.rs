@@ -32525,7 +32525,7 @@ fn unpack_get_and_call_extra_args<Sym: WalkSym>(
 /// `pyjitpl.py` `MIFrame.perform_call` for a Python `Function` reached
 /// from a helper (`function.py` `Function.funccall` / `funccall_flat_from_args`).
 ///
-/// Walking that body hits `FrameBox::new` / `try_gc_alloc_collecting_rooted`,
+/// Walking that body hits `FrameBox::new` / `try_gc_alloc_collecting`,
 /// whose collecting malloc is a symbolic `__dyn_call` the residual ABI
 /// cannot express. Skip it and emit the callee with
 /// `emit_new_pyframe_inline_with_params` (`new_with_vtable`), the recording
