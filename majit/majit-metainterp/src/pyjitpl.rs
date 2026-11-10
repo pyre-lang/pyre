@@ -18033,6 +18033,44 @@ impl<M: Clone> MetaInterp<M> {
         }
     }
 
+    /// Portal unique-path `_handle_guard_failure` after
+    /// `rebuild_portal_framestack_from_resumedata`.
+    ///
+    /// The merge-point `JitState::Sym` is a walk-sym, not a `JitCodeSym`.
+    /// This is the same red-box capture `trace_from_guard_resume_position`
+    /// uses for `reached_loop_header` JUMP args.
+    pub fn handle_guard_failure_interpret(&mut self, portal_pc: usize) -> crate::TraceAction {
+        struct PortalResumeSym {
+            header_pc: usize,
+            redboxes: Vec<(OpRef, Type)>,
+        }
+        impl crate::pyjitpl::JitCodeSym for PortalResumeSym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                self.header_pc
+            }
+            fn set_redboxes(&mut self, redboxes: &[(OpRef, Type)]) {
+                self.redboxes = redboxes.to_vec();
+            }
+            fn loop_carried_boxes(
+                &self,
+                vable_boxes: &[(OpRef, Type)],
+            ) -> Option<Vec<(OpRef, Type)>> {
+                let mut boxes = self.redboxes.clone();
+                let n = vable_boxes.len().saturating_sub(1);
+                boxes.extend_from_slice(&vable_boxes[..n]);
+                if boxes.is_empty() { None } else { Some(boxes) }
+            }
+        }
+        let mut portal_sym = PortalResumeSym {
+            header_pc: portal_pc,
+            redboxes: Vec::new(),
+        };
+        self._handle_guard_failure(&mut portal_sym, portal_pc)
+    }
+
     /// Start retracing from a guard failure point.
     ///
     /// When a guard fails too many times, the JIT can start a new trace

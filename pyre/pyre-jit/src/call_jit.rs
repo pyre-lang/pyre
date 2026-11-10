@@ -2506,6 +2506,9 @@ pub fn publish_pyre_host_hooks() {
         ),
         assertion_error_typeptr: Some(assertion_error_typeptr_adapter),
         make_quasi_immut_descr: Some(make_portal_quasi_immut_descr),
+        jitcode_pc_raise_keeps_existing_traceback: Some(
+            pyre_jit_trace::state::jitcode_pc_raise_keeps_existing_traceback,
+        ),
     });
 }
 
@@ -4410,8 +4413,26 @@ pub enum BridgeResolution {
     FinishedException(pyre_jit_trace::state::ConcreteValue),
 }
 
-/// Map the legacy bool bridge outcome (`true` = continue in compiled code,
-/// `false` = resume in the blackhole) onto [`BridgeResolution`].
+/// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` →
+/// `convert_and_run_from_pyjitpl` on the live framestack. `compile.py
+/// handle_fail`'s `must_compile` arm never falls through to
+/// `resume_in_blackhole` from the deadframe; this mapping is that raise.
+/// True when `pc` is an instruction that pops TOS. ContinueRunningNormally
+/// at that pc with extra=0 cannot re-enter `eval_loop_jit`.
+fn crn_pc_is_tos_pop(frame: &PyFrame, pc: usize) -> bool {
+    let code = unsafe { &*pyre_interpreter::pyframe::pyframe_get_pycode(frame) };
+    matches!(
+        code.instructions.get(pc).map(|unit| unit.op),
+        Some(
+            Instruction::PopJumpIfFalse { .. }
+                | Instruction::PopJumpIfTrue { .. }
+                | Instruction::PopJumpIfNone { .. }
+                | Instruction::PopJumpIfNotNone { .. }
+                | Instruction::PopTop
+        )
+    )
+}
+
 fn bridge_resolution_from_bool(compiled_continue: bool) -> BridgeResolution {
     if compiled_continue {
         BridgeResolution::CompiledContinue
@@ -4420,27 +4441,6 @@ fn bridge_resolution_from_bool(compiled_continue: bool) -> BridgeResolution {
     }
 }
 
-/// `jitexc.py ExitFrameWithExceptionRef` after `abort_trace`.
-///
-/// `abort_trace` / `compile_exit_frame_with_exception` allocate;
-/// `GUARD_EXC_VALUE` is the walked park (`GuardExcRoot` /
-/// `llmodel.py grab_exc_value`). The Copy inside the signal is
-/// from-space (`prepare_resume_from_failure` already re-reads the
-/// cell for the same reason). This is reached only from
-/// `prepare_resume_from_failure` (no except body runs), so the cell
-/// and the carried word name the same object.
-fn finished_exception_after_abort(copied: usize) -> BridgeResolution {
-    let live = majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|cell| cell.get());
-    let word = if live != 0 { live as usize } else { copied };
-    BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
-        word as PyObjectRef,
-    ))
-}
-
-/// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` →
-/// `convert_and_run_from_pyjitpl` on the live framestack. `compile.py
-/// handle_fail`'s `must_compile` arm never falls through to
-/// `resume_in_blackhole` from the deadframe; this mapping is that raise.
 fn bridge_resolution_from_abort_blackhole(
     resume: majit_metainterp::jitexc::PortalResume,
     driver: &mut majit_metainterp::JitDriver<pyre_jit_trace::state::PyreJitState>,
@@ -4462,7 +4462,15 @@ fn bridge_resolution_from_abort_blackhole(
             if let Some(&ni) = args.green_int.first()
                 && let Some(pc) = crate::eval::green_pc_position(ni)
             {
-                frame.set_last_instr_from_next_instr(pc);
+                // `eval_loop_jit` reads `last_instr`, so a portal next_instr
+                // green has to land there. A pop-jump with extra=0 is the
+                // compiled pop already consumed; rewriting last_instr onto
+                // that opcode underflows. Destination merges (RETURN extra=0)
+                // still rewrite.
+                let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
+                if extra > 0 || !crn_pc_is_tos_pop(frame, pc) {
+                    frame.set_last_instr_from_next_instr(pc);
+                }
             }
             BridgeResolution::CompiledContinue
         }
@@ -4596,7 +4604,7 @@ fn exc_table_offset(py_pc: usize) -> u32 {
 /// `coords` is outermost-first, so `Some(0)` means the raise unwinds clear
 /// out of every inlined callee into the live frame; `None` means it
 /// escapes them all.
-pub(crate) fn resumed_catch_level(coords: &[(usize, usize, i32, i32)]) -> Option<usize> {
+fn resumed_catch_level(coords: &[(usize, usize, i32, i32)]) -> Option<usize> {
     for (level, &(w_code, py_pc, jitcode_index, jitcode_pc)) in coords.iter().enumerate().rev() {
         if w_code == 0 {
             // Helper section: consult that jitcode's `catch_exception`
@@ -4879,67 +4887,6 @@ fn trace_and_compile_from_bridge_body(
 
     if bridge_bail_stage() == 3 {
         return BridgeResolution::ResumeBlackhole;
-    }
-    // pyjitpl.py handle_guard_failure: rebuild_from_resumedata + interpret()
-    // from the guard PC. The FBW walk below is the fallback when the resume
-    // cannot be seeded. A Finish from this walk is the compiled
-    // "return from main" shape — do not attach it.
-    {
-        let (driver, _) = crate::eval::driver_pair();
-        // A result left by an earlier walk is not this walk's.
-        let _ = driver.take_done_with_this_frame_ref();
-        if let Some(resume) = driver.bridge_from_guard_resume_position(
-            descr_arc,
-            &mut jit_state,
-            &env,
-            raw_values,
-            resume_pc,
-            false,
-        ) {
-            let pc = resume.resume_pc().unwrap_or(usize::MAX);
-            // `assembler.py patch_jump_for_descr` marks the guard once a
-            // bridge is attached (`Backend::bridge_attached`).
-            let compiled = {
-                use majit_backend::Backend;
-                descr_arc
-                    .as_fail_descr()
-                    .is_some_and(|fd| driver.meta_interp().backend().bridge_attached(fd))
-            };
-            if majit_metainterp::majit_log_enabled() {
-                eprintln!(
-                    "[jit][bridge-trace] interpret-from-resume key={} descr=0x{:x} \
-                     resume_pc={} walk_pc={} compiled={}",
-                    green_key, descr_id, resume_pc, pc, compiled
-                );
-            }
-            // `pyjitpl.py handle_guard_failure` never goes back to the
-            // guard's resume state once `interpret()` has run: a failed
-            // `compile_trace` keeps tracing, and the give-up is a
-            // `SwitchToBlackhole` from the current framestack. The walk above
-            // already executed the region from the guard to `pc` and handed
-            // its end state to `jit_state`, so resuming the guard state in the
-            // blackhole would run that region a second time. Continue from
-            // the walk's position whether or not a bridge was attached.
-            //
-            // `usize::MAX` is the walk that returned from the frame:
-            // `MetaInterp.finishframe` raised `DoneWithThisFrameRef(result)`
-            // after `compile_done_with_this_frame`, and `ll_portal_runner`
-            // (warmspot.py) returns `result` for the portal.
-            // `BridgeResolution::Finished` is that return here.
-            let done_with_this_frame = driver.take_done_with_this_frame_ref();
-            if pc == usize::MAX
-                && allow_finish_direct_return
-                && let Some(result) = done_with_this_frame
-            {
-                return BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Ref(
-                    result.as_usize() as pyre_object::PyObjectRef,
-                ));
-            }
-            if compiled || pc != usize::MAX {
-                return BridgeResolution::CompiledContinue;
-            }
-            return BridgeResolution::ResumeBlackhole;
-        }
     }
     // compile.py:714: start_retrace_from_guard + set bridge_info.
     // `build_meta` reads nlocals / valuestackdepth / slot types off this
@@ -9595,7 +9542,7 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
             roots.normalize(base, 2);
             let result = {
                 let _plain_guard = pyre_interpreter::call::force_plain_eval();
-                pyre_interpreter::call::call_function_impl_result(roots.get(exc_slot), &[])
+                pyre_interpreter::call::call_function_impl_result(roots.get(base), &[])
             };
             exc = roots.get(base);
             if cause.is_some() {

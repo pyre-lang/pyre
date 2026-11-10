@@ -2203,32 +2203,13 @@ impl<'a> Lowering<'a> {
         local: Option<usize>,
         ty: Option<&TyRef>,
     ) -> Option<Variable> {
-        if local.is_some_and(|base| {
-            base_traces_to_typed_items_block_accessor(self.body, base, self.llbc)
-        }) {
-            return Some(self.items_block_item_address(
-                mir_bb,
-                value,
-                &[
-                    "majit_rlib",
-                    "lltypesystem",
-                    "rlist",
-                    "TYPED_ITEMS_BLOCK_ITEMS_OFFSET",
-                ],
-            ));
-        }
-        if local.is_some_and(|base| base_traces_to_items_block_accessor(self.body, base, self.llbc))
-        {
-            return Some(self.items_block_item_address(
-                mir_bb,
-                value,
-                &["pyre_object", "object_array", "ITEMS_BLOCK_ITEMS_OFFSET"],
-            ));
-        }
-        let ty = ty?;
-        raw_ptr_one_word_item_kind(ty, self.llbc)?;
-        let from = self.value_type_of(ty);
-        Some(self.retype_word(mir_bb, value, &from, &ValueType::Unsigned))
+        self.copy_nonoverlapping_items_block_addr(mir_bb, value.clone(), local)
+            .or_else(|| {
+                let ty = ty?;
+                raw_ptr_one_word_item_kind(ty, self.llbc)?;
+                let from = self.value_type_of(ty);
+                Some(self.retype_word(mir_bb, value, &from, &ValueType::Unsigned))
+            })
     }
 
     /// `cast_ptr_to_adr` of a `copy_nonoverlapping` pointer
@@ -2359,9 +2340,9 @@ impl<'a> Lowering<'a> {
             kind: OpKind::ArrayLen {
                 base: gcarray.clone(),
                 array_type_id: Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
+                array: None,
                 nolength: false,
                 gckind: crate::model::ArrayGcKind::Gc,
-                array: None,
             },
         });
         let items = self.items_block_item_address(
@@ -3471,20 +3452,26 @@ impl<'a> Lowering<'a> {
         // An immutable `static`'s accessor is the static's address, not a
         // residual call to the static's symbolic path. Interior-mut
         // (`Cell` / `UnsafeCell` / atomic) statics are not prebuilt
-        // values; they still have an address to load through.
+        // values; they still have an address to load through. A class
+        // singleton still goes through `__cast_instance_intrinsic`.
         if let Some(gid) = gid
             && let Some(op) = self
                 .immutable_static_prebuilt_op(gid)
                 .or_else(|| self.immutable_static_addr_op(gid))
         {
-            let bb_id = self.block_id[mir_bb];
-            let res = self
-                .graph
-                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(res.clone()),
-                kind: op,
-            });
+            let res = if let Some(place_ty) = self.llbc.global_by_id(gid).and_then(global_tyref) {
+                self.emit_const_ref_addr_maybe_instance(mir_bb, gid, op, &place_ty)
+            } else {
+                let bb_id = self.emit_bb(mir_bb);
+                let res = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(res.clone()),
+                    kind: op,
+                });
+                res
+            };
             self.bind_initializer_result(mir_bb, dest_local, target, res)?;
             return Ok(true);
         }
