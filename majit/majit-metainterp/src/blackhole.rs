@@ -2976,54 +2976,6 @@ fn sync_raise_position(bh: &mut BlackholeInterpreter, err: &DispatchError) {
     }
 }
 
-/// KEEP-UNTIL-PRODUCT-FIX: `describe_root_slot` live_ctx dumper.
-/// `live_ctx` is the `BlackholeInterpreter` `acquire_interp_new` registered.
-pub fn describe_bh_interp_ctx(ctx: *const ()) -> String {
-    if ctx.is_null() {
-        return "bh=null".to_string();
-    }
-    // SAFETY: `register_bh_interp_with_live` stores `&mut BlackholeInterpreter`
-    // until `Drop` unregisters the same box.
-    let bh = unsafe { &*(ctx as *const BlackholeInterpreter) };
-    let idx = bh.jitcode.try_index();
-    let last_live = if bh.last_live_pc == usize::MAX {
-        "none".to_string()
-    } else {
-        bh.last_live_pc.to_string()
-    };
-    let (n_r, n_i) = if bh.jitcode.try_body().is_some() {
-        (bh.jitcode.num_regs_r(), bh.jitcode.num_regs_i())
-    } else {
-        (0, 0)
-    };
-    let nprev = bh.registers_r.len().min(8);
-    let mut rprev = String::new();
-    for (i, v) in bh.registers_r.iter().take(nprev).enumerate() {
-        if i > 0 {
-            rprev.push(',');
-        }
-        rprev.push_str(&format!("{v:#x}"));
-    }
-    if bh.registers_r.len() > nprev {
-        rprev.push_str(&format!(",+{}", bh.registers_r.len() - nprev));
-    }
-    format!(
-        "jitcode={} idx={idx:?} pos={} last_op={} entry={} last_live={last_live} \
-         n_r={n_r} n_i={n_i} vec_r={} vec_i={} rooted={} vable={:#x} tmpreg_r={:#x} \
-         exc={:#x} r=[{rprev}]",
-        bh.jitcode.name(),
-        bh.position,
-        bh.last_opcode_position,
-        bh.entry_position,
-        bh.registers_r.len(),
-        bh.registers_i.len(),
-        bh.rooted,
-        bh.virtualizable_ptr as u64,
-        bh.tmpreg_r as u64,
-        bh.exception_last_value as u64,
-    )
-}
-
 impl BlackholeInterpBuilder {
     pub fn new() -> Self {
         Self {

@@ -1076,7 +1076,7 @@ where
             let frame = self.frames.current_mut();
             frame.read_getfield_gc()
         };
-        let (offset, field_size, is_field_signed, fielddescr, field_name, field_owner) = {
+        let (offset, field_size, is_field_signed, fielddescr) = {
             let frame = self.frames.current_mut();
             let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
                 panic!("BC_GETFIELD_GC: descrs[{descr_idx}] is not a BhDescr entry")
@@ -1084,23 +1084,10 @@ where
             let field_size = field_size_from_bh(bh, "BC_GETFIELD_GC");
             let is_field_signed = is_field_signed_from_bh(bh, "BC_GETFIELD_GC");
             let offset = field_offset_from_bh(bh, "BC_GETFIELD_GC");
-            let (field_name, field_owner) = match bh {
-                crate::blackhole::BhDescr::Field { name, owner, .. } => {
-                    (name.clone(), owner.clone())
-                }
-                _ => ("?".to_string(), "?".to_string()),
-            };
             let fielddescr = frame
                 .runtime_optimizer_descr(descr_idx)
                 .unwrap_or_else(|| field_descr_ref_from_bh(bh).1);
-            (
-                offset,
-                field_size,
-                is_field_signed,
-                fielddescr,
-                field_name,
-                field_owner,
-            )
+            (offset, field_size, is_field_signed, fielddescr)
         };
         let (struct_opref, struct_ptr) = self.read_ref_reg(ctx, struct_reg);
         let kind = if is_ref {
