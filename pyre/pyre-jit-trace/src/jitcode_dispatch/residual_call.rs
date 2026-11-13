@@ -84,6 +84,16 @@ static BINARY_VALUE_FROM_TAG_FNADDRS: std::sync::LazyLock<std::collections::Hash
 static COMPARE_VALUE_FROM_TAG_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("compare_value_from_tag")));
 
+/// `descroperation.py get_and_call_function`. The published address is the
+/// `getfunctionptr` word-ABI trampoline, not the raw slice/Result item.
+static GET_AND_CALL_FUNCTION_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("get_and_call_function")));
+
+/// Whether `fnaddr` is `get_and_call_function`'s residual trampoline.
+pub(crate) fn is_get_and_call_function_residual(fnaddr: i64) -> bool {
+    GET_AND_CALL_FUNCTION_FNADDRS.contains(&fnaddr)
+}
+
 /// `space.newutf8` / `w_str_from_storage_and_length`, identified by path.
 static NEWUTF8_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("w_str_from_storage_and_length")));
@@ -1361,28 +1371,36 @@ pub(crate) fn helper_jitcode_arc(
     })
 }
 
-/// Whether `jitcode.fnaddr` at this helper index can be called.
+/// Whether this helper walk is an `MIFrame` convert can resume from bytecode.
 ///
-/// `handler_inline_call_*` (`blackhole.py`) takes `bhimpl_inline_call_*`
-/// only when `is_callable_fnaddr` holds. A Regular graph with
-/// `fnaddr=None` is interpreted (`interpret_unresolved_inline_call`).
-pub(crate) fn helper_jitcode_fnaddr_is_callable(index: Option<usize>) -> bool {
-    index
-        .and_then(helper_jitcode_arc)
-        .is_some_and(|jc| majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr))
-}
-
-/// Whether this helper walk is an `MIFrame` the blackhole can `bh_call_*`.
-///
-/// A Regular callee with a non-callable `jitcode.fnaddr` is not that
-/// frame: latching it as innermost skips the enclosing walk's
-/// declined-subwalk recovery (`cut_declined_subwalk`).
+/// `blackhole.py convert_and_run_from_pyjitpl` copies each active MIFrame
+/// (`_copy_data_from_miframe`) and resumes that frame's bytecode. It does
+/// not call the frame's own native address. A Regular graph with
+/// `fnaddr=None` is still resumable. Native addresses are required only
+/// for subsequent `inline_call_*` / residual *targets*
+/// (`handler_inline_call_*` / `is_callable_fnaddr`).
 pub(crate) fn helper_frame_is_convertible(
     transparent_helper_subwalk: bool,
-    transparent_helper_jitcode_index: Option<usize>,
+    _transparent_helper_jitcode_index: Option<usize>,
 ) -> bool {
     transparent_helper_subwalk
-        && helper_jitcode_fnaddr_is_callable(transparent_helper_jitcode_index)
+}
+
+/// `MIFrame.jitcode` of the helper `do_residual_call` is executing.
+///
+/// Innermost `helper_live` is that frame (`pyjitpl.py` `framestack[-1]`,
+/// pushed at `setup_call`). The walk stamp can still name the parent
+/// Regular graph that entered this body (`len_slot` around `w_dict_len`);
+/// convertibility follows the frame that holds the residual opcode.
+pub(crate) fn residual_call_helper_index<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<usize> {
+    ctx.session
+        .borrow()
+        .helper_live
+        .last()
+        .and_then(|live| live.jitcode_index)
+        .or(ctx.fbw_mode.transparent_helper_jitcode_index)
 }
 
 /// Jitcode index of the helper body about to be walked.
@@ -1751,27 +1769,16 @@ pub(crate) fn latch_abort_blackhole_innermost<Sym: WalkSym>(
         latchdbg!("origin={origin} call-entry-helper");
         return false;
     }
-    // Declined-subwalk: `handler_inline_call_*` (`blackhole.py`) takes
-    // `bhimpl_inline_call_*` only when the callee fnaddr is callable, so an
-    // uncallable Regular helper is not a `bh_call_*` target. Keep this gate
-    // so latching that helper as innermost does not skip the enclosing walk's
-    // `cut_declined_subwalk`.
+    // `convert_and_run_from_pyjitpl` (`blackhole.py`) copies every live
+    // MIFrame (`_copy_data_from_miframe`) and `setposition`+`run`s each
+    // one. It never `bh_call_*`s this frame's own `fnaddr`;
+    // `handler_inline_call_*` is only for nested callees. An uncallable
+    // Regular helper is therefore a convert frame the same way
+    // `blackhole_if_trace_too_long` already latches it.
     //
-    // Trace-too-long: `blackhole_if_trace_too_long` (`pyjitpl.py`) raises
-    // `SwitchToBlackhole(ABORT_TOO_LONG)` and `convert_and_run_from_pyjitpl`
-    // (`blackhole.py`) copies every live MIFrame, helper frames included.
-    // Converting a frame resumes it at its own pc and never calls that
-    // frame's own fnaddr, so this callable gate does not apply.
-    if !matches!(innermost_build, InnermostMiframeBuild::TraceTooLong)
-        && ctx.fbw_mode.transparent_helper_subwalk
-        && !helper_frame_is_convertible(
-            ctx.fbw_mode.transparent_helper_subwalk,
-            ctx.fbw_mode.transparent_helper_jitcode_index,
-        )
-    {
-        latchdbg!("origin={origin} helper-fnaddr-not-callable");
-        return false;
-    }
+    // Unexecuted residuals do not reach this latch:
+    // `residual_declined_cuttable` (`history.cut` + `do_residual_call`
+    // of a callable ancestor) runs first.
     let last_exc_value = match ctx.last_exc_value_concrete() {
         ConcreteValue::Ref(value) => value as i64,
         _ => 0,
@@ -3675,7 +3682,10 @@ pub(crate) fn innermost_walk_jitcode<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
     if ctx.fbw_mode.transparent_helper_subwalk {
-        helper_jitcode_arc(ctx.fbw_mode.transparent_helper_jitcode_index?)
+        // `framestack[-1]` is the MIFrame convert copies (`pyjitpl.py`
+        // `_copy_data_from_miframe`). The walk stamp can still name a
+        // parent Regular graph (`len_slot` around `w_dict_len`).
+        helper_jitcode_arc(residual_call_helper_index(ctx)?)
     } else if let Some(consts) = ctx.inline_callee_consts {
         crate::state::pyjitcode_for_jitcode_index(consts.jitcode_index)
             .map(|pjc| pjc.jitcode.clone())
@@ -5921,6 +5931,9 @@ pub(crate) enum AssemblerContinuationEscape {
 /// `(reason, funcptr, symbolic)` that makes
 /// [`try_execute_residual_call_via_executor_inner`] return
 /// `OrthodoxSubWalkTraceUnsupported` before executing the call.
+/// `may-force-in-transparent-helper` means the post-call guards cannot
+/// number the helper section (`helper_may_force_resumes_in_frame`); the
+/// executor residualizes that helper CALL (`do_residual_call`).
 /// `op_pc` is the residual's jitcode pc; `post_call_pc` is its next pc.
 /// `pending_result` is the destination `make_result_of_lastop`
 /// (`pyjitpl.py`) writes after `do_residual_call`; `None` when there is
@@ -5966,14 +5979,18 @@ pub(crate) fn residual_call_refused_up_front<Sym: WalkSym>(
     // `MIFrame`) and every section those later guards would number is
     // blocker-free (`numbered_helper_sections_blocker_free`). A later
     // plain guard runs `helper_resume_reaches_blocker`; refusing it after
-    // the callback has executed rewinds that Python code. Otherwise it is
-    // declined for the resume it would need.
+    // the callback has executed rewinds that Python code. Otherwise the
+    // residual has not run: residualize the helper CALL as
+    // `OrthodoxSubWalkTraceUnsupported` (`do_residual_call`). Convert of
+    // that unexecuted residual would `SwitchToBlackhole` a portal PyPy
+    // still compiles.
     // Those guards fail after the Python code it called back into has run: a
     // callback that raises forces the caller's frame vref on `leave`, and so
     // does one that escapes its frame. When the helper section is not
-    // numbered, the guards resume at the Python CALL that entered it, and
-    // the CALL runs the callback a second time -- or, with the exception
-    // still pending at that coordinate, lets it past the CALL's handler.
+    // numbered, executing the residual and resuming at the Python CALL that
+    // entered it would run the callback a second time -- or, with the
+    // exception still pending at that coordinate, let it past the CALL's
+    // handler.
     // `post_call_pc` is the residual's next jitcode pc, the `-live-` the later
     // `ctx.live_after_jit_pc = op.next_pc` assigns before those guards are
     // captured; `usize::MAX` when there is none.
@@ -6126,6 +6143,14 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             | OpCode::CallMayForceF
             | OpCode::CallMayForceN
     );
+    // `pyjitpl.py do_residual_call` executes CALL_MAY_FORCE inside any
+    // MIFrame; `capture_resumedata(after_residual_call=True)` numbers that
+    // frame (`resume.py` `rebuild_from_resumedata` / `newframe(jitcode)`).
+    // Nothing in that path depends on `jitcode.fnaddr`. When the post-call
+    // guards number (`helper_may_force_resumes_in_frame`), record even if
+    // this Regular graph has `fnaddr=None`. When they cannot number, the
+    // refused-up-front arm residualizes the helper CALL
+    // (`OrthodoxSubWalkTraceUnsupported`).
     // `execute_varargs` runs the helper before `record_result_of_call_pure`.
     // Cannot-raise and can-raise elidable calls both reach `execute_residual_call`
     // here, once. A cannot-raise decline stays `PureUnfolded`: that cause does
@@ -11124,7 +11149,13 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
                     symbolic: addr,
                 });
             }
-            // `do_residual_call` records after `execute_varargs`.
+            // `do_residual_call` records after `execute_varargs`. A may-force
+            // the executor then declined has no dest (`make_result_of_lastop`);
+            // cut the recorded op and residualize the helper CALL as for a
+            // symbolic funcbox. Convert of that unexecuted residual aborts
+            // traces PyPy records. Any other unexecuted decline still
+            // `stop_unexecuted_residual`s (the call op was recorded; nothing
+            // ran).
             if ctx.fbw_mode.inline_subwalk
                 && allboxes.first().is_some_and(|b| b.is_constant())
                 && let Some(majit_ir::Value::Int(addr)) = ctx.trace_ctx.box_value(allboxes[0])
@@ -11486,6 +11517,16 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if let Some(inlined) = try_walker_inline_int_slot(ctx, op, &r_args, dst_bank, dst)? {
             return Ok(inlined);
         }
+    }
+
+    // `space.index` (`descroperation.py _index`) residualizes
+    // `get_and_call_function` of `__index__`. Helper-innermost walks that
+    // call inside `binary_slice_values_inner`; inline the body with the
+    // same `try_walker_inline_index` `range` / `complex` already use.
+    if let Some(inlined) =
+        try_walker_inline_get_and_call_index(ctx, op, code, funcptr, &r_args, dst, dst_bank)?
+    {
+        return Ok(inlined);
     }
 
     // #62 slice (3c): attempt full-body-walk inline of a user-function call

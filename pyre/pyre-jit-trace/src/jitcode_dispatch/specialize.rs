@@ -7962,8 +7962,6 @@ const INT_INVERT_DESCENT: HelperDescent = HelperDescent {
 /// rewrapping arm.
 const POS_INNER_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::objspace::descroperation::pos_inner",
-    commit_label: "pos_inner_commit",
-    call_site_label: "pos_inner_call_site",
     decline_tag: "POS-INNER-SUBWALK",
 };
 
@@ -17940,7 +17938,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     // kills the enclosing portal/bridge walk; the fold contract
     // (`try_walker_orthodox_list_append` / `_opcode`) is to residualize
     // the helper instead, matching `inline_call.rs` rolling a declined
-    // descent back to the ordinary residual.
+    // descent back to the ordinary residual. `DeclinedResidualCall` is the
+    // same wall: an unexecuted residual (`do_residual_call` refused) that
+    // `history.cut` must roll back to the helper CALL.
+    // `JitMergePointGreenKeyUnresolved` is a nested jitdriver merge point
+    // (`generator.py` `generatorentry_driver` / `should_not_inline`):
+    // residualize this helper rather than abort the enclosing portal.
     //
     // `perform_call` does not refuse a null ref argument. A
     // `MayForceNullRefArgUnsupported` from an empty extra-args array interned
@@ -17964,7 +17967,9 @@ pub(crate) fn orthodox_helper_subwalk_result(
     match walk_result {
         Err(DispatchError::AbortMarkerReached { pc })
         | Err(DispatchError::GuardResumeCoordinateUnavailable { pc })
-        | Err(DispatchError::RegisterReadUnbound { pc, .. }) => {
+        | Err(DispatchError::RegisterReadUnbound { pc, .. })
+        | Err(DispatchError::DeclinedResidualCall { pc })
+        | Err(DispatchError::JitMergePointGreenKeyUnresolved { pc }) => {
             Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
         }
         other => other,
