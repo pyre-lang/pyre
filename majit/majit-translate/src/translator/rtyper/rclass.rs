@@ -9317,6 +9317,7 @@ pub(crate) mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &program.raw_alloc_flavor_structs,
+            &HashMap::new(),
         );
         fixture_layout.gckind = if flavor == Flavor::Gc {
             GcKind::Gc

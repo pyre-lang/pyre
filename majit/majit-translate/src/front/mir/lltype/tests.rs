@@ -20360,9 +20360,8 @@ fn lower_program(llbc: &Llbc) -> crate::front::semantic::SemanticProgram {
         None,
         table,
     );
-    let functions =
-        super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state, None)
-            .lower_all(None, None);
+    let functions = super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state)
+        .lower_all(None, None);
     state.finish(functions)
 }
 

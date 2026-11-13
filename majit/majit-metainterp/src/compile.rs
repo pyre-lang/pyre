@@ -1949,6 +1949,16 @@ impl FailDescr for ResumeAtPositionDescr {
     fn handle_fail_is_plain_resume_guard(&self) -> bool {
         true
     }
+    fn bridge_declined_terminally(&self) -> bool {
+        self.inner
+            .bridge_declined_terminally
+            .load(Ordering::Acquire)
+    }
+    fn set_bridge_declined_terminally(&self) {
+        self.inner
+            .bridge_declined_terminally
+            .store(true, Ordering::Release);
+    }
     fn fail_arg_types(&self) -> &[Type] {
         unsafe { &*self.inner.types.get() }
     }
@@ -2325,6 +2335,16 @@ impl FailDescr for ResumeGuardForcedDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::Forced
     }
+    fn bridge_declined_terminally(&self) -> bool {
+        self.inner
+            .bridge_declined_terminally
+            .load(Ordering::Acquire)
+    }
+    fn set_bridge_declined_terminally(&self) {
+        self.inner
+            .bridge_declined_terminally
+            .store(true, Ordering::Release);
+    }
     fn fail_arg_types(&self) -> &[Type] {
         unsafe { &*self.inner.types.get() }
     }
@@ -2543,6 +2563,16 @@ impl majit_ir::Descr for ResumeGuardExcDescr {
 impl FailDescr for ResumeGuardExcDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::Exc
+    }
+    fn bridge_declined_terminally(&self) -> bool {
+        self.inner
+            .bridge_declined_terminally
+            .load(Ordering::Acquire)
+    }
+    fn set_bridge_declined_terminally(&self) {
+        self.inner
+            .bridge_declined_terminally
+            .store(true, Ordering::Release);
     }
     fn fail_arg_types(&self) -> &[Type] {
         unsafe { &*self.inner.types.get() }
@@ -2764,6 +2794,12 @@ pub struct ResumeGuardCopiedDescr {
     /// each copied descr carries its own status (the copied receiver is
     /// retraced independently of the donor).
     status: AtomicU64,
+    /// Set when `compile_bridge` declined this guard for a deterministic
+    /// structural reason (`Backend::bridge_decline_is_terminal`).
+    /// `compile.py AbstractResumeGuardDescr` subclasses inherit every
+    /// per-guard attribute of the base; copied descrs own this stamp
+    /// the same way they own `status`.
+    bridge_declined_terminally: AtomicBool,
     /// `compile.py` `descr.rd_loop_token = clt`.  Copied descrs are
     /// stamped per-guard by the same `record_loop_or_bridge` walker
     /// (`compile.py isinstance(descr, ResumeDescr)` covers
@@ -2859,6 +2895,7 @@ impl majit_ir::Descr for ResumeGuardCopiedDescr {
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
             rd_loop_token_clt: UnsafeCell::new(None),
+            bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             bridge: std::sync::OnceLock::new(),
             external_jump_target: std::sync::OnceLock::new(),
@@ -2869,6 +2906,13 @@ impl majit_ir::Descr for ResumeGuardCopiedDescr {
 impl FailDescr for ResumeGuardCopiedDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::Copied
+    }
+    fn bridge_declined_terminally(&self) -> bool {
+        self.bridge_declined_terminally.load(Ordering::Acquire)
+    }
+    fn set_bridge_declined_terminally(&self) {
+        self.bridge_declined_terminally
+            .store(true, Ordering::Release);
     }
     /// compile.py `get_resumestorage(): return prev`: reads chase
     /// to the donor.  The `fail_arg_types` slot is shared too —
@@ -3162,6 +3206,7 @@ impl majit_ir::Descr for ResumeGuardCopiedExcDescr {
                 rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
                 status: AtomicU64::new(0),
                 rd_loop_token_clt: UnsafeCell::new(None),
+                bridge_declined_terminally: AtomicBool::new(false),
                 back_edge_poll: std::sync::atomic::AtomicBool::new(false),
                 bridge: std::sync::OnceLock::new(),
                 external_jump_target: std::sync::OnceLock::new(),
@@ -3173,6 +3218,16 @@ impl majit_ir::Descr for ResumeGuardCopiedExcDescr {
 impl FailDescr for ResumeGuardCopiedExcDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::Exc
+    }
+    fn bridge_declined_terminally(&self) -> bool {
+        self.inner
+            .bridge_declined_terminally
+            .load(Ordering::Acquire)
+    }
+    fn set_bridge_declined_terminally(&self) {
+        self.inner
+            .bridge_declined_terminally
+            .store(true, Ordering::Release);
     }
     fn fail_arg_types(&self) -> &[Type] {
         self.inner.fail_arg_types()
@@ -3343,6 +3398,7 @@ pub fn make_resume_guard_copied_descr(prev: DescrRef) -> DescrRef {
         rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
         status: AtomicU64::new(0),
         rd_loop_token_clt: UnsafeCell::new(None),
+        bridge_declined_terminally: AtomicBool::new(false),
         back_edge_poll: std::sync::atomic::AtomicBool::new(false),
         bridge: std::sync::OnceLock::new(),
         external_jump_target: std::sync::OnceLock::new(),
@@ -3375,6 +3431,7 @@ pub fn make_resume_guard_copied_exc_descr(prev: DescrRef) -> DescrRef {
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
             rd_loop_token_clt: UnsafeCell::new(None),
+            bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: std::sync::atomic::AtomicBool::new(false),
             bridge: std::sync::OnceLock::new(),
             external_jump_target: std::sync::OnceLock::new(),
@@ -3576,6 +3633,16 @@ impl majit_ir::Descr for CompileLoopVersionDescr {
 }
 
 impl FailDescr for CompileLoopVersionDescr {
+    fn bridge_declined_terminally(&self) -> bool {
+        self.inner
+            .bridge_declined_terminally
+            .load(Ordering::Acquire)
+    }
+    fn set_bridge_declined_terminally(&self) {
+        self.inner
+            .bridge_declined_terminally
+            .store(true, Ordering::Release);
+    }
     fn fail_arg_types(&self) -> &[Type] {
         unsafe { &*self.inner.types.get() }
     }
@@ -4642,5 +4709,32 @@ mod fail_descr_tests {
             donor.as_fail_descr().unwrap().fail_arg_types(),
             &[Type::Int, Type::Ref]
         );
+    }
+
+    /// `compile.py AbstractResumeGuardDescr` subclasses inherit every
+    /// per-guard attribute of the base. pyre writes the terminal-decline
+    /// stamp through `&dyn FailDescr` (`pyjitpl.rs` `compile_bridge`), so
+    /// each subclass `impl FailDescr` must override getter and setter.
+    #[test]
+    fn abstract_resume_guard_subclasses_flip_bridge_declined_terminally() {
+        fn assert_flips(descr: DescrRef) {
+            let fd: &dyn FailDescr = descr.as_fail_descr().expect("FailDescr");
+            assert!(!fd.bridge_declined_terminally(), "fresh descr starts unset");
+            fd.set_bridge_declined_terminally();
+            assert!(
+                fd.bridge_declined_terminally(),
+                "setter through &dyn FailDescr must flip the getter"
+            );
+        }
+
+        assert_flips(make_resume_guard_descr_typed(vec![Type::Int]));
+        assert_flips(make_resume_at_position_descr_typed(vec![Type::Int]));
+        assert_flips(make_resume_guard_forced_descr_typed(vec![Type::Int], 0));
+        assert_flips(make_resume_guard_exc_descr_typed(vec![Type::Int]));
+        assert_flips(make_compile_loop_version_descr_typed(vec![Type::Int]));
+        let donor = make_resume_guard_descr_typed(vec![Type::Int]);
+        assert_flips(make_resume_guard_copied_descr(donor));
+        let exc_donor = make_resume_guard_exc_descr_typed(vec![Type::Int]);
+        assert_flips(make_resume_guard_copied_exc_descr(exc_donor));
     }
 }

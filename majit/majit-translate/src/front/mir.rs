@@ -2587,6 +2587,7 @@ fn ensure_enum_variant_instance_layout(
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         raw_alloc_flavor_structs,
+        &std::collections::HashMap::new(),
     );
     if let Some(host) = enum_layout
         .as_ref()
@@ -3621,11 +3622,6 @@ pub(crate) struct CrateLowering<'l> {
     jitdriver_receiver_roots: &'l [String],
     state: &'l CrateLoweringState,
     root_stack: RootStackAnalyzer<'l>,
-    /// Lower a fat-`&dyn` return whose callee body lives in an earlier crate.
-    /// Whole-program graph visibility the per-crate extraction splits apart.
-    /// Filled by `ProvidedCrate::lowering`; `None` on every other
-    /// [`CrateLowering::new`] path.
-    prior_fat_dyn_callee: Option<&'l dyn Fn(&str) -> Option<FunctionGraph>>,
 }
 
 /// Union harvested intern rows from an earlier crate. `or_insert` keeps
@@ -4039,7 +4035,6 @@ impl<'l> CrateLowering<'l> {
         static_addrs: crate::HostStaticAddrs<'l>,
         jitdriver_receiver_roots: &'l [String],
         state: &'l CrateLoweringState,
-        prior_fat_dyn_callee: Option<&'l dyn Fn(&str) -> Option<FunctionGraph>>,
     ) -> Self {
         Self {
             llbc,
@@ -4047,35 +4042,7 @@ impl<'l> CrateLowering<'l> {
             jitdriver_receiver_roots,
             state,
             root_stack: RootStackAnalyzer::new(llbc, &state.root_stack),
-            prior_fat_dyn_callee,
         }
-    }
-
-    /// Lower a local fat-`&dyn` callee of this crate for a later splice.
-    pub(crate) fn lower_fat_dyn_callee_local(&self, def_id: u64) -> Option<FunctionGraph> {
-        let CrateLoweringState {
-            struct_field_attrs,
-            struct_fields,
-            tombstoned_leaves,
-            gc_struct_ids,
-            immutable_fields,
-            raw_alloc_flavor_structs,
-            dont_look_inside,
-            ..
-        } = self.state;
-        lower_fat_dyn_callee(
-            self.llbc,
-            def_id,
-            self.static_addrs,
-            self.jitdriver_receiver_roots,
-            struct_field_attrs,
-            struct_fields,
-            dont_look_inside,
-            tombstoned_leaves,
-            gc_struct_ids,
-            immutable_fields,
-            raw_alloc_flavor_structs,
-        )
     }
 
     /// Lower every declaration the filters admit, then every clause
@@ -4428,7 +4395,6 @@ impl<'l> CrateLowering<'l> {
             llbc,
             static_addrs,
             jitdriver_receiver_roots,
-            prior_fat_dyn_callee,
             ref root_stack,
             ..
         } = *self;
@@ -4458,7 +4424,6 @@ impl<'l> CrateLowering<'l> {
             &body,
             static_addrs,
             jitdriver_receiver_roots,
-            prior_fat_dyn_callee,
             struct_field_attrs,
             struct_fields,
             self.state.struct_layouts.clone(),
@@ -4760,7 +4725,6 @@ impl<'l> CrateLowering<'l> {
             llbc,
             static_addrs,
             jitdriver_receiver_roots,
-            prior_fat_dyn_callee,
             ref root_stack,
             ..
         } = *self;
@@ -4779,7 +4743,6 @@ impl<'l> CrateLowering<'l> {
             body,
             static_addrs,
             jitdriver_receiver_roots,
-            prior_fat_dyn_callee,
             struct_field_attrs,
             struct_fields,
             self.state.struct_layouts.clone(),
@@ -4971,7 +4934,7 @@ fn build_semantic_program_from_llbc_with_static_addrs_filtered(
     for loaded in loaded_llbcs {
         state.note_loaded_crate_bodies(loaded);
     }
-    let functions = CrateLowering::new(llbc, static_addrs, jitdriver_receiver_roots, &state, None)
+    let functions = CrateLowering::new(llbc, static_addrs, jitdriver_receiver_roots, &state)
         .lower_all(module_filter, function_filter);
     let program = state.finish(functions);
     report_lowering_skips(&skips);
@@ -6116,6 +6079,18 @@ fn published_struct_field_layout(
         // `*mut u8` stays on the Ref fallback for GCREF / STR producers
         // (`raw_thin_pointer_spelling`).
         "*const u8".to_string()
+    } else if owner_is_closure_env
+        && let Some(pointee) = tyref_shared_borrow_primitive_pointee(field_ty, llbc)
+        && let Some(spelling) = json_ty_scalar_element_spelling(&pointee, llbc)
+    {
+        // Shared `&P` capture aliases the local (`Rvalue::Ref`).
+        // `tyref_to_attr_value_type_for_struct_field` already peels to
+        // the primitive so the getfield is Int-banked; the layout row
+        // must match. `&usize` would intern FLAG_POINTER
+        // (`get_type_flag` `s.starts_with('&')`) and `do_setfield_gc`
+        // would refuse the Int store, leaving the New() field zero
+        // after RandomEffects `clean_caches`.
+        spelling
     } else {
         // `FloatArray.block` / `IntArray.block` stay `*mut TypedItemsBlock`.
         // That spelling projects as `SomePtr(GcArray(ITEM))` of the
@@ -10264,7 +10239,6 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         &u,
         static_addrs,
         jitdriver_receiver_roots,
-        None,
         struct_field_attrs,
         struct_fields,
         struct_layouts,
@@ -10389,8 +10363,7 @@ pub(crate) use self::lltype::{
     RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS, ThreadLocalRefLlop,
     adt_head_instantiation_suffix, cached_global_marker_str, charon_array_len_to_string,
     charon_literal_to_ast_string, charon_type_value_to_ast_string,
-    collect_foreign_opaque_method_externals, collect_fun_decl_identity_aliases,
-    collect_policy_opaque_fn_stubs_from_llbc, entry_family_is_entry_path, entry_family_name_path,
+    collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
     fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
     host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
@@ -10403,6 +10376,10 @@ pub(crate) use self::lltype::{
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
     struct_item_flexible_gcarray_block_annotation, type_decl_ref_adt_id, type_decl_ref_builtin,
     type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+};
+#[cfg(any(test, feature = "mir-frontend"))]
+pub(crate) use self::lltype::{
+    collect_foreign_opaque_method_externals, collect_policy_opaque_fn_stubs_from_llbc,
 };
 pub use self::lltype::{collect_unsafe_fn_stubs_from_llbc, slice_array_type_id};
 pub(crate) use self::malloc::forward_identity;
@@ -10595,7 +10572,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     u: &Unstructured,
     static_addrs: crate::HostStaticAddrs<'_>,
     jitdriver_receiver_roots: &[String],
-    prior_fat_dyn_callee: Option<&dyn Fn(&str) -> Option<FunctionGraph>>,
     struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
     struct_fields: &crate::front::semantic::StructFieldRegistry,
     struct_layouts: crate::codewriter::call::StructLayoutTable,

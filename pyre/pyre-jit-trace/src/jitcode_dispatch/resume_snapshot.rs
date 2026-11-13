@@ -18,7 +18,7 @@ use super::*;
 /// `can_decode_live_vars` rejects (`resume.py` `jitcodes[jitcode_pos]`).
 /// Inline callees already name their body through [`InlineCalleeConsts`]; a
 /// top-level per-function walk stamps [`WalkSession::recording_jitcode_index`].
-fn walked_snapshot_jitcode<Sym: WalkSym>(
+pub(crate) fn walked_snapshot_jitcode<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<crate::state::JitCode> {
     let index = if let Some(consts) = ctx.inline_callee_consts {
@@ -54,10 +54,58 @@ fn walked_snapshot_jitcode<Sym: WalkSym>(
 /// may have no first-insn pivot, so retain the bytecode-local identity as the
 /// authoritative fallback rather than rewinding to the call.
 fn trailing_live_marker(payload: &crate::PyJitCode, call_pc: usize) -> Option<usize> {
-    let call = crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), call_pc)?;
-    let marker =
-        crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), call.next_pc)?;
+    let call = op_at(payload, call_pc)?;
+    let marker = op_at(payload, call.next_pc)?;
     (marker.opname == "live").then_some(marker.pc)
+}
+
+/// Instruction at `pc`: the cached list when `pc` is an op start, else
+/// `decode_op_at`. `preceding_live_marker` subtracts `SIZE_LIVE_OP`, and
+/// that byte is an op start only when the previous instruction is a `-live-`.
+fn op_at(payload: &crate::PyJitCode, pc: usize) -> Option<crate::jitcode_runtime::DecodedOp> {
+    payload
+        .decoded_op_at(pc)
+        .cloned()
+        .or_else(|| crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), pc))
+}
+
+/// After-pops `-live-` of the residual whose trailing `-live-` is `jit_pc`
+/// (`jtransform.py handle_residual_call`).
+///
+/// `GUARD_NOT_FORCED` / `GUARD_NO_EXCEPTION` capture at that trailing
+/// marker (`get_list_of_active_boxes(after_residual_call=True)`). Leftover
+/// dest colors still name the CALL GET dests; fallthrough pcdep maps those
+/// colors onto locals. Encode must hide them the same way as after-pops.
+pub(crate) fn after_pops_of_trailing_live(
+    payload: &crate::PyJitCode,
+    jit_pc: usize,
+) -> Option<usize> {
+    if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
+        return *slot
+            .after_pops_of_trailing_live
+            .get_or_init(|| after_pops_of_trailing_live_uncached(payload, jit_pc));
+    }
+    after_pops_of_trailing_live_uncached(payload, jit_pc)
+}
+
+fn after_pops_of_trailing_live_uncached(
+    payload: &crate::PyJitCode,
+    jit_pc: usize,
+) -> Option<usize> {
+    if !payload
+        .jitcode
+        .can_decode_live_vars(jit_pc, crate::state::op_live())
+    {
+        return None;
+    }
+    payload
+        .decoded_ops()
+        .iter()
+        .find(|op| {
+            op.opname.starts_with("residual_call")
+                && trailing_live_marker(payload, op.pc) == Some(jit_pc)
+        })
+        .and_then(|op| preceding_live_marker(payload, op.pc))
 }
 
 /// The `-live-` directly before `op_pc`: the liveness a plain guard reads
@@ -66,7 +114,7 @@ fn trailing_live_marker(payload: &crate::PyJitCode, call_pc: usize) -> Option<us
 pub(crate) fn preceding_live_marker(payload: &crate::PyJitCode, op_pc: usize) -> Option<usize> {
     const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
     let pc = op_pc.checked_sub(SIZE_LIVE_OP)?;
-    let marker = crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), pc)?;
+    let marker = op_at(payload, pc)?;
     (marker.opname == "live"
         && marker.next_pc == op_pc
         && payload
@@ -75,9 +123,631 @@ pub(crate) fn preceding_live_marker(payload: &crate::PyJitCode, op_pc: usize) ->
     .then_some(pc)
 }
 
+fn residual_call_follows(
+    payload: &crate::PyJitCode,
+    op: &crate::jitcode_runtime::DecodedOp,
+) -> bool {
+    op_at(payload, op.next_pc).is_some_and(|next| next.opname.starts_with("residual_call"))
+}
+
+/// Ops `handle_regular_call` may emit between the after-pops `-live-` and
+/// the residual (`jtransform.py`). COMPARE wraps the call in
+/// `catch_exception`; LOAD_ATTR plants a `ref_guard_value` on the receiver.
+/// The after-pops `-live-` is re-keyed to fallthrough, so a containing-py
+/// change here is still this opcode's residual, not the next opcode's body.
+fn is_after_pops_to_residual_tail(opname: &str) -> bool {
+    opname == "live"
+        || opname == "catch_exception"
+        || opname.contains("guard")
+        || opname.starts_with("residual_call")
+}
+
+/// First `residual_call` still belonging to the opcode that owns `start`.
+///
+/// Walks past GET pops. An after-pops `-live-` re-keyed to the call's
+/// fallthrough (`py_exact_by_jit_pc`) would otherwise look like a
+/// containing-py change and stop the walk before the residual
+/// (`leftover_residual_call_list_r` / [`after_pops_live_marker_in_opcode`]).
+pub(crate) fn residual_call_in_opcode(
+    payload: &crate::PyJitCode,
+    start: usize,
+) -> Option<crate::jitcode_runtime::DecodedOp> {
+    let ops = payload.decoded_ops();
+    match ops.binary_search_by_key(&start, |op| op.pc) {
+        Ok(start_i) => residual_call_in_opcode_ops(payload, ops, start_i),
+        Err(_) => residual_call_in_opcode_decode(payload, start),
+    }
+}
+
+fn residual_call_in_opcode_ops(
+    payload: &crate::PyJitCode,
+    ops: &[crate::jitcode_runtime::DecodedOp],
+    start_i: usize,
+) -> Option<crate::jitcode_runtime::DecodedOp> {
+    let start_op = &ops[start_i];
+    if start_op.opname == "live" && residual_call_follows(payload, start_op) {
+        return op_at(payload, start_op.next_pc);
+    }
+    let start_py = crate::py_coord::opcode_owner_py_pc_for_payload(payload, start_op.pc);
+    for op in &ops[start_i..] {
+        if op.opname.starts_with("residual_call") {
+            return Some(op.clone());
+        }
+        if op.next_pc <= op.pc {
+            break;
+        }
+        let next_py = crate::py_coord::opcode_owner_py_pc_for_payload(payload, op.next_pc);
+        if next_py != start_py {
+            // After-pops `-live-` re-keyed to fallthrough: still this CALL.
+            if let Some(next_op) = op_at(payload, op.next_pc)
+                && is_after_pops_to_residual_tail(next_op.opname)
+            {
+                continue;
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn residual_call_in_opcode_decode(
+    payload: &crate::PyJitCode,
+    start: usize,
+) -> Option<crate::jitcode_runtime::DecodedOp> {
+    let code = payload.jitcode.code.as_slice();
+    if let Some(op) = crate::jitcode_runtime::decode_op_at(code, start)
+        && op.opname == "live"
+        && residual_call_follows(payload, &op)
+    {
+        return crate::jitcode_runtime::decode_op_at(code, op.next_pc);
+    }
+    let start_py = crate::py_coord::opcode_owner_py_pc_for_payload(payload, start);
+    let mut pc = start;
+    while pc < code.len() {
+        let op = crate::jitcode_runtime::decode_op_at(code, pc)?;
+        if op.opname.starts_with("residual_call") {
+            return Some(op);
+        }
+        if op.next_pc <= pc {
+            break;
+        }
+        let next_py = crate::py_coord::opcode_owner_py_pc_for_payload(payload, op.next_pc);
+        if next_py != start_py {
+            if let Some(next_op) = crate::jitcode_runtime::decode_op_at(code, op.next_pc)
+                && is_after_pops_to_residual_tail(next_op.opname)
+            {
+                pc = op.next_pc;
+                continue;
+            }
+            break;
+        }
+        pc = op.next_pc;
+    }
+    None
+}
+
+/// After-pops `-live-` of the Python opcode that owns `jit_pc`
+/// (`jtransform.py` `handle_regular_call`).
+///
+/// `preceding_live_marker(jit_pc)` hits when `jit_pc` is the residual
+/// itself. A collapsed helper is often entered at the opcode-start twin
+/// (`resume_marker_for_jitcode_pc`); that coordinate has no adjacent
+/// pre-call `-live-`, so scan this opcode for `residual_call` and take
+/// the `-live-` immediately before it.
+pub(crate) fn after_pops_live_marker_in_opcode(
+    payload: &crate::PyJitCode,
+    jit_pc: usize,
+) -> Option<usize> {
+    if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
+        return *slot
+            .after_pops_live_marker_in_opcode
+            .get_or_init(|| after_pops_live_marker_in_opcode_uncached(payload, jit_pc));
+    }
+    after_pops_live_marker_in_opcode_uncached(payload, jit_pc)
+}
+
+fn after_pops_live_marker_in_opcode_uncached(
+    payload: &crate::PyJitCode,
+    jit_pc: usize,
+) -> Option<usize> {
+    // Adjacent residual / inline / assembler: the after-pops `-live-` is
+    // the previous instruction. An opcode-entry `-live-` must not take
+    // the previous opcode's trailing marker (`SIZE_LIVE_OP` adjacency).
+    if let Some(op) = op_at(payload, jit_pc)
+        && (op.opname.starts_with("residual_call")
+            || op.opname.starts_with("inline_call")
+            || op.opname.starts_with("call_assembler"))
+        && let Some(marker) = preceding_live_marker(payload, jit_pc)
+    {
+        let start = payload
+            .resume_marker_for_jitcode_pc(jit_pc)
+            .unwrap_or(jit_pc);
+        // Opcode-start is the pre-pop twin. Treating it as after-pops
+        // hides dests at the wrong depth and blackhole re-GETs NULL
+        // slots (`UNPACK_SEQUENCE` / `IMPORT_NAME` / `STORE_FAST`).
+        // After-pops `-live-` can itself be a startpoint (`start ==
+        // marker`) when portal merge-green aliases it
+        // (`resume_marker_for_jitcode_pc`); GET pops immediately
+        // before it still make it after-pops (`handle_regular_call`).
+        if marker != start || pops_immediately_precede_live(payload, marker) {
+            return Some(marker);
+        }
+    }
+    // This pc is the after-pops `-live-` itself: GET/SET/`emit_vsd!`
+    // then this live then residual / inline (`flatten.py` live one
+    // before the op). Portal merge-green aliases it as the opcode-entry
+    // twin, so the residual walk below starts here and never sees the
+    // GET pops.
+    if let Some(op) = op_at(payload, jit_pc)
+        && op.opname == "live"
+        && pops_immediately_precede_live(payload, jit_pc)
+        && op_at(payload, op.next_pc).is_some_and(|next| after_pops_body_opname(next.opname))
+    {
+        return Some(jit_pc);
+    }
+    let start = payload
+        .resume_marker_for_jitcode_pc(jit_pc)
+        .unwrap_or(jit_pc);
+    // Opcode-entry start can miss a residual that sits after a re-keyed
+    // after-pops `-live-` plus `catch_exception` / a promote guard. The
+    // resume pc itself is already that marker; search from there too.
+    let residual = residual_call_in_opcode(payload, start).or_else(|| {
+        (start != jit_pc)
+            .then(|| residual_call_in_opcode(payload, jit_pc))
+            .flatten()
+    });
+    if let Some(residual) = residual {
+        // Opcode-start is the pre-pop twin (`residual_without_after_pops`).
+        // After-pops `-live-` is itself a startpoint, so `start` can equal
+        // that marker; GET pops immediately before it still make it
+        // after-pops (`jtransform.py` `handle_regular_call`).
+        let marker = preceding_live_marker(payload, residual.pc)
+            .or_else(|| last_live_before(payload, start.min(residual.pc), residual.pc));
+        if let Some(marker) = marker
+            && (marker != start || pops_immediately_precede_live(payload, marker))
+        {
+            return Some(marker);
+        }
+    }
+    // Inlined COMPARE / BINARY: `emit_popvalue_ref` still plants the
+    // after-pops `-live-` (`jtransform.py handle_regular_call`) but the
+    // body is not a residual. Opcode-start GET pops then this marker.
+    after_pops_live_following_get_pops(payload, start).or_else(|| {
+        (start != jit_pc)
+            .then(|| after_pops_live_following_get_pops(payload, jit_pc))
+            .flatten()
+    })
+}
+
+/// Last `-live-` strictly before `end` in `[start, end)`. COMPARE wraps
+/// the residual in `catch_exception`, so the after-pops marker is not
+/// `SIZE_LIVE_OP`-adjacent (`after_pops_live_survives_catch_exception_and_promote_guard`).
+fn last_live_before(payload: &crate::PyJitCode, start: usize, end: usize) -> Option<usize> {
+    let prefix = payload.decoded_ops_before(end);
+    if let Ok(i) = prefix.binary_search_by_key(&start, |op| op.pc) {
+        return prefix[i..]
+            .iter()
+            .filter(|op| op.opname == "live")
+            .last()
+            .map(|op| op.pc);
+    }
+    let code = payload.jitcode.code.as_slice();
+    let mut pc = start;
+    let mut last = None;
+    while pc < end {
+        let op = crate::jitcode_runtime::decode_op_at(code, pc)?;
+        if op.opname == "live" {
+            last = Some(op.pc);
+        }
+        if op.next_pc <= pc {
+            break;
+        }
+        pc = op.next_pc;
+    }
+    last
+}
+
+fn pop_dests_nonempty(payload: &crate::PyJitCode, py: usize) -> bool {
+    payload
+        .metadata
+        .pop_slot_color_by_py_pc
+        .get(py)
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// Whether `next` is the body that follows after-pops `-live-`
+/// (`jtransform.py` `handle_regular_call` residual / inline, COMPARE
+/// `catch_exception` wrap, `do_fixed_list_setitem` `setarrayitem_vable`).
+pub(crate) fn after_pops_body_opname(opname: &str) -> bool {
+    opname.starts_with("setarrayitem_vable")
+        || opname.starts_with("residual_call")
+        || opname.starts_with("inline_call")
+        || opname.starts_with("call_assembler")
+        || opname.starts_with("catch_exception")
+}
+
+/// `emit_popvalue_ref` is GET then SET-None then `emit_vsd!`
+/// (`setfield_vable` of valuestackdepth) immediately before after-pops
+/// `-live-`. A lone GET is `LOAD_FAST`; a SET without GET is
+/// `do_fixed_list_setitem` of the previous opcode.
+fn pops_immediately_precede_live(payload: &crate::PyJitCode, live_pc: usize) -> bool {
+    let ops = payload.decoded_ops_before(live_pc);
+    let mut seen_get = false;
+    let mut expect_get_after_set = false;
+    let mut get_py = None;
+    for op in ops.iter().rev() {
+        if op.opname.starts_with("setfield_vable") {
+            continue;
+        }
+        if op.opname.starts_with("setarrayitem_vable") {
+            expect_get_after_set = true;
+            continue;
+        }
+        if op.opname.starts_with("getarrayitem_vable") {
+            if !expect_get_after_set {
+                return false;
+            }
+            get_py = Some(crate::py_coord::opcode_owner_py_pc_for_payload(
+                payload, op.pc,
+            ));
+            seen_get = true;
+            expect_get_after_set = false;
+            continue;
+        }
+        break;
+    }
+    if !seen_get || expect_get_after_set {
+        return false;
+    }
+    let Some(get_py) = get_py else {
+        return false;
+    };
+    let Some(live_op) = op_at(payload, live_pc) else {
+        return false;
+    };
+    // After-pops live is re-keyed to fallthrough in `py_exact_by_jit_pc`;
+    // the GET owner is the popping opcode. The instruction after this
+    // live is still that opcode (`handle_regular_call`). Opcode-start of
+    // a peek residual (`IMPORT_FROM`) sits after the previous opcode's
+    // LOAD_FAST GET/SET/vsd; those GETs belong to a different py.
+    crate::py_coord::opcode_owner_py_pc_for_payload(payload, live_op.next_pc) == get_py
+}
+
+/// Python pc of the `emit_popvalue_ref` GET pops immediately before `jit_pc`.
+///
+/// After-pops `-live-` is re-keyed to fallthrough in `py_exact_by_jit_pc`,
+/// and that next opcode also has dests (`STORE_FAST` / `COMPARE_OP` after
+/// `IMPORT_NAME`). Exact-py dest_owner would then scan from the later
+/// opcode and miss the GET pops. Walk back through the after-pops body
+/// (`setarrayitem_vable` / residual / `catch_exception`) onto those GETs
+/// and stop at the opcode-start `-live-` (next is GET) so a later
+/// opcode-start does not steal the previous pop (`LOAD_FAST` entry).
+fn preceding_get_pop_dest_py(payload: &crate::PyJitCode, jit_pc: usize) -> Option<usize> {
+    if let Some(op) = op_at(payload, jit_pc)
+        && op.opname == "live"
+    {
+        let through =
+            op_at(payload, op.next_pc).is_some_and(|next| after_pops_body_opname(next.opname));
+        // Opcode-start whose body is a residual (`IMPORT_FROM` peeks TOS)
+        // looks like after-pops (next is `residual_call`) but has no GET
+        // pops of its own. Walking would steal the previous opcode's dests.
+        if !through || !pops_immediately_precede_live(payload, jit_pc) {
+            return None;
+        }
+    }
+    let ops = payload.decoded_ops_before(jit_pc);
+    let mut seen_get = false;
+    let mut get_py = None;
+    for op in ops.iter().rev() {
+        if op.opname.starts_with("getarrayitem_vable") {
+            seen_get = true;
+            get_py = Some(crate::py_coord::opcode_owner_py_pc_for_payload(
+                payload, op.pc,
+            ));
+            continue;
+        }
+        if op.opname.starts_with("setarrayitem_vable") {
+            continue;
+        }
+        if op.opname.starts_with("residual_call")
+            || op.opname.starts_with("inline_call")
+            || op.opname.starts_with("call_assembler")
+        {
+            if op.next_pc <= jit_pc {
+                break;
+            }
+            continue;
+        }
+        if op.opname.starts_with("catch_exception") {
+            continue;
+        }
+        if op.opname == "live" {
+            let through =
+                op_at(payload, op.next_pc).is_some_and(|next| after_pops_body_opname(next.opname));
+            if through {
+                continue;
+            }
+            break;
+        }
+        if seen_get {
+            continue;
+        }
+        break;
+    }
+    get_py.filter(|&py| seen_get && pop_dests_nonempty(payload, py))
+}
+
+/// Python pc whose `emit_popvalue_ref` dests belong to `jit_pc`.
+///
+/// After-pops `-live-` is often re-keyed to fallthrough in
+/// `py_exact_by_jit_pc` (`jtransform.py` `handle_regular_call`), so
+/// [`opcode_owner_py_pc_for_payload`] at that marker (and at a
+/// `setarrayitem_vable` interior with `py_pc=-1`) misses
+/// `pop_slot_color_by_py_pc[STORE_FAST]`. The GET pops immediately
+/// before `jit_pc` still name the popping opcode when fallthrough also
+/// has dests. Containing then floor still name it at opcode-start.
+/// Do not walk an earlier opcode: that would steal dests of a previous
+/// pop for `LOAD_FAST` entry.
+fn dest_owner_py_pc(payload: &crate::PyJitCode, jit_pc: usize) -> Option<usize> {
+    if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
+        return *slot
+            .dest_owner_py_pc
+            .get_or_init(|| dest_owner_py_pc_uncached(payload, jit_pc));
+    }
+    dest_owner_py_pc_uncached(payload, jit_pc)
+}
+
+fn dest_owner_py_pc_uncached(payload: &crate::PyJitCode, jit_pc: usize) -> Option<usize> {
+    if let Some(py) = preceding_get_pop_dest_py(payload, jit_pc) {
+        return Some(py);
+    }
+    let owner = crate::py_coord::opcode_owner_py_pc_for_payload(payload, jit_pc);
+    if pop_dests_nonempty(payload, owner) {
+        return Some(owner);
+    }
+    None
+}
+
+/// First decodable JitCode offset of `dest_py` (`py_exact_by_jit_pc`).
+///
+/// Opcode-start `-live-` opens that run. Scanning from an interior
+/// non-decode pc, or from the after-pops live itself, never sees the
+/// GET pops (`STORE_FAST` `setarrayitem_vable` body).
+fn first_decodable_pc_of_py(payload: &crate::PyJitCode, dest_py: usize) -> Option<usize> {
+    payload
+        .metadata
+        .py_exact_by_jit_pc
+        .iter()
+        .find_map(|&(off, py)| {
+            if py as usize != dest_py {
+                return None;
+            }
+            let off = off as usize;
+            let op = op_at(payload, off)?;
+            // After-pops `-live-` re-keyed to fallthrough is the first
+            // exact key of the *next* opcode. Opcode-start is the live
+            // whose next is not the after-pops body.
+            if op.opname == "live" {
+                let through = op_at(payload, op.next_pc)
+                    .is_some_and(|next| after_pops_body_opname(next.opname));
+                if through {
+                    return None;
+                }
+            }
+            Some(off)
+        })
+}
+
+/// GET dest colors of the opcode whose `emit_popvalue_ref` owns `jit_pc`.
+pub(crate) fn dest_slot_colors_at_jit_pc(
+    payload: &crate::PyJitCode,
+    jit_pc: usize,
+) -> &[(u16, u16)] {
+    dest_owner_py_pc(payload, jit_pc)
+        .and_then(|py| payload.metadata.pop_slot_color_by_py_pc.get(py))
+        .map(|v| v.as_slice())
+        .unwrap_or(&[])
+}
+
+/// After-pops `-live-` that follows `emit_popvalue_ref` GET/SET-None
+/// pairs when the opcode has no residual (`COMPARE_OP` / `BINARY_OP`
+/// specialized in the codewriter, `STORE_FAST` `do_fixed_list_setitem`).
+fn after_pops_live_following_get_pops(payload: &crate::PyJitCode, start: usize) -> Option<usize> {
+    // `emit_popvalue_ref` publishes dest colors (`pop_slot_color_by_py_pc`).
+    // LOAD_FAST is also GET then SET then the next opcode's `-live-`;
+    // treating that live as after-pops collapses the helper onto the next
+    // opcode (`locals_proxy_extra_key_hot` `probe_callee_extra`).
+    let dest_py = dest_owner_py_pc(payload, start)?;
+    if dest_slot_colors_at_jit_pc(payload, start).is_empty() {
+        return None;
+    }
+    let pc = first_decodable_pc_of_py(payload, dest_py).unwrap_or(start);
+    let ops = payload.decoded_ops();
+    match ops.binary_search_by_key(&pc, |op| op.pc) {
+        Ok(i) => after_pops_live_following_get_pops_ops(payload, ops, i, dest_py),
+        Err(_) => after_pops_live_following_get_pops_decode(payload, pc, dest_py),
+    }
+}
+
+fn after_pops_live_following_get_pops_ops(
+    payload: &crate::PyJitCode,
+    ops: &[crate::jitcode_runtime::DecodedOp],
+    start_i: usize,
+    dest_py: usize,
+) -> Option<usize> {
+    let mut seen_get = false;
+    for op in &ops[start_i..] {
+        if op.opname.starts_with("getarrayitem_vable") {
+            seen_get = true;
+        } else if op.opname == "live" && seen_get {
+            return Some(op.pc);
+        } else if op.opname.starts_with("residual_call")
+            || op.opname.starts_with("inline_call")
+            || op.opname.starts_with("call_assembler")
+        {
+            return None;
+        }
+        if op.next_pc <= op.pc {
+            break;
+        }
+        let next_py = crate::py_coord::opcode_owner_py_pc_for_payload(payload, op.next_pc);
+        if next_py != dest_py {
+            if let Some(next_op) = op_at(payload, op.next_pc)
+                && next_op.opname == "live"
+                && seen_get
+            {
+                return Some(next_op.pc);
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn after_pops_live_following_get_pops_decode(
+    payload: &crate::PyJitCode,
+    mut pc: usize,
+    dest_py: usize,
+) -> Option<usize> {
+    let code = payload.jitcode.code.as_slice();
+    if crate::jitcode_runtime::decode_op_at(code, pc).is_none() {
+        return None;
+    }
+    let mut seen_get = false;
+    while pc < code.len() {
+        let op = crate::jitcode_runtime::decode_op_at(code, pc)?;
+        if op.opname.starts_with("getarrayitem_vable") {
+            seen_get = true;
+        } else if op.opname == "live" && seen_get {
+            return Some(op.pc);
+        } else if op.opname.starts_with("residual_call")
+            || op.opname.starts_with("inline_call")
+            || op.opname.starts_with("call_assembler")
+        {
+            return None;
+        }
+        if op.next_pc <= pc {
+            break;
+        }
+        let next_py = crate::py_coord::opcode_owner_py_pc_for_payload(payload, op.next_pc);
+        if next_py != dest_py {
+            if let Some(next_op) = crate::jitcode_runtime::decode_op_at(code, op.next_pc)
+                && next_op.opname == "live"
+                && seen_get
+            {
+                return Some(next_op.pc);
+            }
+            break;
+        }
+        pc = op.next_pc;
+    }
+    None
+}
+
+/// When a guard is captured at or after the after-pops `-live-`, resume
+/// there rather than at the opcode-start twin.
+///
+/// `resume_marker_for_jitcode_pc` is the containing Python opcode's
+/// leading `-live-`. `emit_popvalue_ref` has already written NULL into
+/// the dest slots, so blackhole re-running those GETs from opcode-start
+/// is `call on null callable` / `comparison on null operand`.
+/// `get_list_of_active_boxes` at the after-pops `-live-` numbers the GET
+/// dests (`jtransform.py` `handle_regular_call`, `pc = self.pc - SIZE_LIVE_OP`).
+///
+/// `generate_guard(resumepc=orgpc)` (`pyjitpl.py`) stores the recording
+/// op itself. When that orgpc is a decode startpoint, keep it — the
+/// adjacent `-live-` is liveness, not the resume pc (`flatten.py`
+/// "`-live-` should be one before" `int_sub_jump_if_ovf`). An opcode-start
+/// chosen still moves to after-pops (`handle_regular_call`).
+pub(crate) fn resume_pc_past_call_pops(
+    payload: &crate::PyJitCode,
+    op_pc: usize,
+    chosen: i32,
+) -> i32 {
+    let Some(after_pops) = after_pops_live_marker_in_opcode(payload, op_pc).or_else(|| {
+        (chosen >= 0)
+            .then(|| after_pops_live_marker_in_opcode(payload, chosen as usize))
+            .flatten()
+    }) else {
+        return chosen;
+    };
+    let chosen_u = if chosen >= 0 { chosen as usize } else { op_pc };
+    if chosen_u == op_pc
+        && payload
+            .jitcode
+            .can_decode_live_vars(op_pc, crate::state::op_live())
+    {
+        return chosen;
+    }
+    if op_pc >= after_pops || chosen_u >= after_pops {
+        after_pops as i32
+    } else {
+        chosen
+    }
+}
+
+/// Byte after a catch-entry `-live-` plus `last_exception` / `last_exc_value`.
+///
+/// `flatten.py generate_last_exc` plants those reads at the catch-link
+/// target, immediately after the target's leading `-live-`.
+fn last_exception_prefix_end(payload: &crate::PyJitCode, live_pc: usize) -> Option<usize> {
+    let live = op_at(payload, live_pc)?;
+    if live.opname != "live" {
+        return None;
+    }
+    let mut pc = live.next_pc;
+    let mut saw = false;
+    loop {
+        let Some(op) = op_at(payload, pc) else {
+            break;
+        };
+        if op.opname == "last_exception" || op.opname == "last_exc_value" {
+            saw = true;
+            if op.next_pc <= pc {
+                break;
+            }
+            pc = op.next_pc;
+            continue;
+        }
+        break;
+    }
+    saw.then_some(pc)
+}
+
+/// When `chosen` is a catch-entry landing, resume at the recording op's
+/// own `-live-` (`pyjitpl.py generate_guard(resumepc=orgpc)`).
+///
+/// `resume_marker_for_jitcode_pc` is the handler's leading `-live-`.
+/// `blackhole.py handle_exception_in_frame` sets `exception_last_value`
+/// before jumping there. A guard captured after `flatten.py
+/// generate_last_exc` already sits past those reads; remapping back to
+/// the landing starts `bhimpl_last_exception` with a null slot.
+pub(crate) fn resume_pc_past_last_exception(
+    payload: &crate::PyJitCode,
+    op_pc: usize,
+    chosen: i32,
+) -> i32 {
+    if chosen < 0 {
+        return chosen;
+    }
+    let chosen_u = chosen as usize;
+    if last_exception_prefix_end(payload, chosen_u).is_none() {
+        return chosen;
+    }
+    let op_live = crate::state::op_live();
+    if let Some(m) = live_marker_at_or_before(payload, op_pc)
+        && payload.jitcode.can_decode_live_vars(m, op_live)
+    {
+        return m as i32;
+    }
+    chosen
+}
+
 /// The last `-live-` at or before `op_pc`.
 fn live_marker_at_or_before(payload: &crate::PyJitCode, op_pc: usize) -> Option<usize> {
-    crate::jitcode_runtime::decoded_ops(payload.jitcode.code.as_slice())
+    payload
+        .decoded_ops()
+        .iter()
         .take_while(|op| op.pc <= op_pc)
         .filter(|op| op.opname == "live")
         .last()
@@ -86,7 +756,9 @@ fn live_marker_at_or_before(payload: &crate::PyJitCode, op_pc: usize) -> Option<
 
 /// Whether a `jit_merge_point` sits in `[op_pc, marker)`.
 fn merge_point_between(payload: &crate::PyJitCode, op_pc: usize, marker: usize) -> bool {
-    crate::jitcode_runtime::decoded_ops(payload.jitcode.code.as_slice())
+    payload
+        .decoded_ops()
+        .iter()
         .skip_while(|op| op.pc < op_pc)
         .take_while(|op| op.pc < marker)
         .any(|op| op.opname == "jit_merge_point")
@@ -109,18 +781,30 @@ fn merge_point_between(payload: &crate::PyJitCode, op_pc: usize, marker: usize) 
 pub(crate) fn plain_guard_resume_jitcode_pc(payload: &crate::PyJitCode, op_pc: usize) -> i32 {
     let op_live = crate::state::op_live();
     if payload.jitcode.can_decode_live_vars(op_pc, op_live) {
-        op_pc as i32
-    } else {
-        preceding_live_marker(payload, op_pc)
-            .or_else(|| payload.resume_marker_for_jitcode_pc(op_pc))
-            .map(|m| {
-                jit_merge_point_pc_in_containing_floor(payload, op_pc)
-                    .filter(|&merge_pc| m < merge_pc && merge_pc < op_pc)
-                    .and_then(|merge_pc| resume_pc_past_merge_point(payload, merge_pc))
-                    .unwrap_or(m) as i32
-            })
-            .unwrap_or(op_pc as i32)
+        return op_pc as i32;
     }
+    let from_adjacent_or_twin = preceding_live_marker(payload, op_pc)
+        .or_else(|| payload.resume_marker_for_jitcode_pc(op_pc))
+        .map(|m| {
+            jit_merge_point_pc_in_containing_floor(payload, op_pc)
+                .filter(|&merge_pc| m < merge_pc && merge_pc < op_pc)
+                .and_then(|merge_pc| resume_pc_past_merge_point(payload, merge_pc))
+                .unwrap_or(m)
+        });
+    if let Some(marker) = from_adjacent_or_twin
+        && payload.jitcode.can_decode_live_vars(marker, op_live)
+    {
+        return marker as i32;
+    }
+    // Quasi-immut `getfield` / `catch_exception` sit between the last `-live-`
+    // and this instruction, so SIZE_LIVE_OP adjacency fails. A helper body
+    // has no opcode-start twin. `get_list_of_active_boxes` still reads
+    // `self.pc` of the paused frame (`pyjitpl.py generate_guard(resumepc=orgpc)`);
+    // `last_live_before` is that marker when the live is not adjacent.
+    last_live_before(payload, 0, op_pc)
+        .filter(|&marker| payload.jitcode.can_decode_live_vars(marker, op_live))
+        .map(|marker| marker as i32)
+        .unwrap_or(op_pc as i32)
 }
 
 /// Select the resume marker for an after-residual-call guard.  The bytecode's
@@ -461,10 +1145,8 @@ pub(super) fn resume_pc_past_merge_point(
     payload: &crate::PyJitCode,
     merge_pc: usize,
 ) -> Option<usize> {
-    trailing_live_marker(payload, merge_pc).or_else(|| {
-        crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), merge_pc)
-            .map(|op| op.next_pc)
-    })
+    trailing_live_marker(payload, merge_pc)
+        .or_else(|| op_at(payload, merge_pc).map(|op| op.next_pc))
 }
 
 /// Resume pc for a synthesized per-opcode cut: op2 `-live-` after a
@@ -551,15 +1233,30 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_scoped<Sym: WalkSym>(
     op_pc: usize,
     scope: GuardCaptureScope,
 ) -> Result<(), DispatchError> {
+    // `generate_guard` (`pyjitpl.py`) sets `after_residual_call` for
+    // GUARD_EXCEPTION / GUARD_NO_EXCEPTION / GUARD_NOT_FORCED /
+    // GUARD_ALWAYS_FAILS. GUARD_NOT_FORCED_2 is not on that list:
+    // `store_token_in_vable` records it at `compile_done_with_this_frame`
+    // after `_get_opimpl_method` has already advanced `MIFrame.pc` to the
+    // residual's op end, so `get_list_of_active_boxes(after_residual_call=False)`
+    // reads `self.pc - SIZE_LIVE_OP` = the trailing `-live-`
+    // (`jtransform.py handle_residual_call`). pyre still captures at the
+    // residual_call byte; without this arm `resume_pc_past_call_pops`
+    // pulls that snapshot to the after-pops dest colors the residual
+    // already consumed, and leftover inputargs are numbered as CALL dests.
+    let last_guard = ctx.trace_ctx.last_guard_opcode();
     let after_residual_call = matches!(
-        ctx.trace_ctx.last_guard_opcode(),
+        last_guard,
         Some(
             OpCode::GuardException
                 | OpCode::GuardNoException
                 | OpCode::GuardNotForced
                 | OpCode::GuardAlwaysFails
         )
-    };
+    ) || (matches!(last_guard, Some(OpCode::GuardNotForced2))
+        && walked_snapshot_jitcode(ctx)
+            .and_then(|jc| trailing_live_marker(&jc.payload, op_pc))
+            .is_some());
     let scope = GuardCaptureScope {
         residual_call_catch_resume: scope.residual_call_catch_resume || after_residual_call,
         ..scope
@@ -719,9 +1416,16 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
     // `walker_capture_transparent_helper_snapshot`, which encodes those
     // parents at CALL `next_pc` dest-cleared and appends one section per
     // live helper (`collect_live_helper_guard_sections`); parents that
-    // are images of those live helpers are dropped. A helper
-    // entered without a paused caller (Root GET_ITER) still collapses to
-    // the containing Python opcode.
+    // are images of those live helpers are dropped. `capture_resumedata`
+    // numbers every `MIFrame` already on `framestack`. A numbered helper
+    // whose seated pc can still reach `abort/` (`bhimpl_abort`) is
+    // refused there (`append_innermost_helper_guard_section` /
+    // `helper_resume_can_reach_abort`); that pc falls through to
+    // `numbered_helper_guard_resume`, which collapses to the CALL-entry
+    // snapshot when the helper has not yet written (`blackhole.py`
+    // re-executes the CALL). A numberable helper stays on the transparent
+    // snapshot. A helper entered without a paused caller (Root GET_ITER)
+    // still collapses to the containing Python opcode.
     //
     // `opencoder.py create_top_snapshot` writes vable_array +
     // vref_array on the top snapshot. Feed the trace-time vable/vref
@@ -774,6 +1478,20 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             HelperChain::NoHelper
         };
         if helper_chain == HelperChain::Unresumable {
+            // CalleePrologue / Converted on top of numbered helpers
+            // (`call_trace` / `gettrace` under a looked-inside `__import__`).
+            // The CallEntry parent is the enclosing numbered helper paused at
+            // this CALL; number that chain and re-execute the CALL. Refusing
+            // the guard aborted the portal (`get_list_of_active_boxes` still
+            // reads the paused frame at its CALL).
+            if unpublished_helper_resumes_at_call_entry(ctx) && !parent_frames.is_empty() {
+                return walker_capture_transparent_helper_snapshot(
+                    ctx,
+                    op_pc,
+                    parent_frames,
+                    scope.guard_stamp,
+                );
+            }
             return Err(DispatchError::callee_inline_unsupported(op_pc));
         }
         if guard_resume_pc_probe_enabled() {
@@ -1174,30 +1892,40 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 // ordinary marker would name a different resume point.
                 // Every guard-capture point is emitted after a `-live-` marker;
                 // its populated codewrite-time twin is therefore total here.
-                // All of these source the resume coordinate from the walk
-                // cursor's per-op `-live-` BEFORE (`ctx.live_before_jit_pc`).
-                // That is `generate_guard(resumepc=orgpc)` (`pyjitpl.py
-                // opimpl_goto_if_not` / `_establish_nullity`); blackhole
-                // `bhimpl_goto_if_not` / `bhimpl_goto_if_not_ptr_iszero`
-                // re-evaluates the restored condition. `op_pc` is already
-                // that `-live-` for a branch capture; the opcode-start twin
-                // is only the fallback when neither the capture pc nor the
-                // adjacent preceding `-live-` is a decode startpoint.
-                let live_before_decodable = ctx.live_before_jit_pc != usize::MAX
-                    && (&walked_owned)
-                        .payload
-                        .jitcode
-                        .can_decode_live_vars(ctx.live_before_jit_pc, crate::state::op_live());
-                if live_before_decodable {
-                    ctx.live_before_jit_pc as i32
+                // `generate_guard(resumepc=orgpc)` (`pyjitpl.py
+                // opimpl_goto_if_not` / `_establish_nullity`): the recording
+                // op is the resume pc when `get_live_vars_info` accepts it
+                // (the op itself, or `OFFSET_SIZE+1` back to its `-live-`).
+                // Branch capture already passes that `-live-` as `op_pc`.
+                // A mid-opcode GuardClass on `inline_call` / `int_sub_jump_if_ovf`
+                // must keep orgpc so leftover-fill does not treat the
+                // adjacent after-pops `-live-` as opcode-entry.
+                let op_live = crate::state::op_live();
+                if (&walked_owned)
+                    .payload
+                    .jitcode
+                    .can_decode_live_vars(op_pc, op_live)
+                {
+                    op_pc as i32
                 } else {
-                    plain_guard_resume_jitcode_pc(&walked_owned.payload, op_pc)
+                    let live_before_decodable = ctx.live_before_jit_pc != usize::MAX
+                        && (&walked_owned)
+                            .payload
+                            .jitcode
+                            .can_decode_live_vars(ctx.live_before_jit_pc, op_live);
+                    if live_before_decodable {
+                        ctx.live_before_jit_pc as i32
+                    } else {
+                        plain_guard_resume_jitcode_pc(&walked_owned.payload, op_pc)
+                    }
                 }
             } else if after_residual_call {
                 // #366: extend the direct-pc carry to the after-residual-call
                 // guard family (`GuardException`/`GuardNoException`/
-                // `GuardNotForced`/`GuardAlwaysFails` — exactly what the
-                // `after_residual_call` bool tracks, `walker_capture_snapshot_for_last_guard`).
+                // `GuardNotForced`/`GuardAlwaysFails`, and `GuardNotForced2`
+                // when a trailing `-live-` follows the residual — exactly
+                // what the `after_residual_call` bool tracks,
+                // `walker_capture_snapshot_for_last_guard`).
                 // These resume AFTER the residual call at the marker the
                 // decoder already resolves for this guard, so carrying it
                 // directly makes decode consult the carried word instead of a
@@ -1246,27 +1974,46 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 // the `-live-` before it, `generate_guard(resumepc=orgpc)`
                 // (`pyjitpl.py`).
                 let payload = &walked_owned.payload;
-                // A guard in the shared dispatch-loop head resumes at that
-                // head's own `-live-` (`generate_guard(resumepc=orgpc)`), so
-                // blackhole rebuilds `next_instr` there. The opcode-start twin
-                // floors head offsets to function-entry.
-                let head_marker = if payload.metadata.dispatch_head_contains(op_pc) {
-                    live_marker_at_or_before(payload, op_pc)
-                        .filter(|&marker| payload.metadata.dispatch_head_contains(marker))
+                let op_live = crate::state::op_live();
+                // `generate_guard(resumepc=orgpc)`: GuardNoOverflow on
+                // `int_sub_jump_if_ovf` / the inlined BINARY_SUBTRACT call
+                // resumes at that op. `get_list_of_active_boxes` reads the
+                // adjacent `-live-` (`flatten.py` / `rewrite_op_int_sub_ovf`).
+                // The opcode-entry twin is only for a guard whose own pc is
+                // not a decode startpoint.
+                if payload.jitcode.can_decode_live_vars(op_pc, op_live) {
+                    op_pc as i32
                 } else {
-                    None
-                };
-                if let Some(m) = head_marker {
-                    m as i32
-                } else {
-                    match payload.resume_marker_for_jitcode_pc(op_pc) {
-                        Some(jp) if merge_point_between(payload, op_pc, jp) => {
-                            live_marker_at_or_before(payload, op_pc).map_or(jp as i32, |m| m as i32)
+                    // A guard in the shared dispatch-loop head resumes at that
+                    // head's own `-live-` (`generate_guard(resumepc=orgpc)`), so
+                    // blackhole rebuilds `next_instr` there. The opcode-start twin
+                    // floors head offsets to function-entry.
+                    let head_marker = if payload.metadata.dispatch_head_contains(op_pc) {
+                        live_marker_at_or_before(payload, op_pc)
+                            .filter(|&marker| payload.metadata.dispatch_head_contains(marker))
+                    } else {
+                        None
+                    };
+                    if let Some(m) = head_marker {
+                        m as i32
+                    } else {
+                        match payload.resume_marker_for_jitcode_pc(op_pc) {
+                            Some(jp) if merge_point_between(payload, op_pc, jp) => {
+                                live_marker_at_or_before(payload, op_pc)
+                                    .map_or(jp as i32, |m| m as i32)
+                            }
+                            Some(jp) => jp as i32,
+                            None => majit_ir::resumedata::NO_JITCODE_PC,
                         }
-                        Some(jp) => jp as i32,
-                        None => majit_ir::resumedata::NO_JITCODE_PC,
                     }
                 }
+            };
+            let guard_jitcode_pc = if after_residual_call || scope.carried_resume_jit_pc.is_some() {
+                guard_jitcode_pc
+            } else {
+                let past_pops =
+                    resume_pc_past_call_pops(&walked_owned.payload, op_pc, guard_jitcode_pc);
+                resume_pc_past_last_exception(&walked_owned.payload, op_pc, past_pops)
             };
             let liveness_py_pc = py_pc;
             let payload = &walked_owned.payload;
@@ -1445,6 +2192,10 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
     // handle_jit_marker__jit_merge_point`). Active boxes were collected
     // at that same pc.
     fill_vable_vref_into(ctx.trace_ctx, &mut scratch.vable, &mut scratch.vref);
+    // Helper guards skip full-body capture (`inline_subwalk`); boxes
+    // were numbered at helper ENTRY against `outer_resume_marker_jit_pc`.
+    // Publishing a different pc here desyncs the resume stream
+    // (`blackhole_from_resumedata: invalid jitcode index`).
     let arm_word = ctx
         .outer_resume_marker_jit_pc
         .map(|m| m as i32)
@@ -1513,7 +2264,7 @@ fn publish_single_frame_snapshot<Sym: WalkSym>(
     origin: &str,
     op_pc: usize,
 ) {
-    if guard_resume_pc_probe_enabled() {
+    if guard_resume_pc_probe_enabled() || fbw_debug_abort_enabled() {
         let opcode = match guard_stamp {
             GuardStampTarget::LastOp => ctx.trace_ctx.last_op_opcode(),
         };
@@ -1644,24 +2395,32 @@ pub(crate) fn collect_call_stack_overrides<Sym: WalkSym>(
     if jc.payload.code_ptr.is_null() {
         return None;
     }
-    // The caller CALL key is a plain JitCode→Python inversion, so use the
-    // certified predecessor twins rather than the marker/trivia flavor
-    // reserved for the CALL fallthrough below.
+    // The CALL byte is interior to its opcode. `pc_first_insn_pos`
+    // (`GraphFlattener::serialize_op`) skips `-live-`, so the first_jit
+    // predecessor twin of that byte can still name the previous opcode's
+    // entry depth / pcdep. `caller_operand_slots` already uses
+    // `exact_py_pc_for_jitcode_pc`. The trivia twins are keyed on those
+    // emission runs (`py_exact_by_jit_pc`), so a lookup at the CALL names
+    // the emitting opcode — the operand stack `handle_regular_call`
+    // (`jtransform.py`) leaves in registers after the pops.
     let depth = jc
         .payload
-        .depth_for_jitcode_pc_pred(call_jitcode_pc)
+        .depth_trivia_for_jitcode_pc(call_jitcode_pc)
+        .or_else(|| jc.payload.depth_for_jitcode_pc_pred(call_jitcode_pc))
         .unwrap_or(0) as usize;
     let pcdep_entries = jc
         .payload
-        .pcdep_for_jitcode_pc(call_jitcode_pc)
+        .pcdep_trivia_for_jitcode_pc(call_jitcode_pc)
+        .or_else(|| jc.payload.pcdep_for_jitcode_pc(call_jitcode_pc))
         .unwrap_or(&[]);
-    // Same predecessor coordinate as `pcdep_for_jitcode_pc`.
+    // Same exact-run coordinate as the depth / pcdep twins.
     // `pcdep_slot_var_resume` records Variables only; `const_ref_slots_at_pc`
     // (via `resolve_const_ref_slot`) holds the Ref constants beside it.
     let const_ref_slots = jc
         .payload
-        .const_ref_slots_for_jitcode_pc(call_jitcode_pc)
-        .unwrap_or(&[]);
+        .const_ref_trivia_for_jitcode_pc(call_jitcode_pc)
+        .or_else(|| jc.payload.const_ref_slots_for_jitcode_pc(call_jitcode_pc))
+        .unwrap_or_default();
     let nlocals = caller_sym.nlocals();
     let assembled = assemble_call_stack_overrides(
         caller_sym,
@@ -1670,7 +2429,7 @@ pub(crate) fn collect_call_stack_overrides<Sym: WalkSym>(
         nlocals,
         depth,
         pcdep_entries,
-        const_ref_slots,
+        &const_ref_slots,
     );
     match assembled {
         Ok(overrides) => Some(overrides),
@@ -1748,6 +2507,68 @@ fn note_stack_override(
     overrides.push((slot, value));
 }
 
+/// Ref-bank colors `do_residual_call` (`pyjitpl.py`) reads from the MIFrame.
+///
+/// A shared `dispatch_bytecode` residual names those colors in its `R`
+/// varlist. They hold the executed boxes (`execute_and_record` /
+/// `ResumeDataBoxReader.decode_box`), including a bridge inputarg, even
+/// when the vstack image still has encoder `CONST_NULL`.
+fn residual_call_ref_reg_indices<Sym: WalkSym>(
+    caller_sym: &Sym,
+    call_jitcode_pc: usize,
+) -> Option<Vec<usize>> {
+    let jc = unsafe { caller_sym.jitcode().as_ref()? };
+    let code = jc.payload.jitcode.code.as_slice();
+    let op = crate::jitcode_runtime::decode_op_at(code, call_jitcode_pc)?;
+    if !op.opname.starts_with("residual_call") {
+        return None;
+    }
+    let mut offset = 0usize;
+    for c in op.argcodes.chars() {
+        match c {
+            'i' | 'c' | 'r' | 'f' => offset += 1,
+            'I' | 'F' => {
+                let len = *code.get(op.pc + 1 + offset)? as usize;
+                offset += 1 + len;
+            }
+            'R' => {
+                let len_pc = op.pc + 1 + offset;
+                let len = *code.get(len_pc)? as usize;
+                if len_pc + 1 + len > code.len() {
+                    return None;
+                }
+                return Some((0..len).map(|i| code[len_pc + 1 + i] as usize).collect());
+            }
+            'd' | 'j' => offset += 2,
+            'L' => offset += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
+            '>' => break,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn bind_ref_color_override<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    color: usize,
+    slot: usize,
+    overrides: &mut Vec<(usize, pyre_object::PyObjectRef)>,
+) {
+    if let Some(value) = concrete_ref_for_color(ctx, color) {
+        note_stack_override(overrides, slot, value, true);
+    } else if let Some(opref) = ctx.registers_r.get(color)
+        && crate::state::reconstructed_box_holds_live_ref(ctx.trace_ctx, opref)
+        && let Some(majit_ir::Value::Ref(r)) = ctx.trace_ctx.box_value(opref)
+    {
+        note_stack_override(
+            overrides,
+            slot,
+            r.as_usize() as pyre_object::PyObjectRef,
+            true,
+        );
+    }
+}
+
 fn assemble_call_stack_overrides<Sym: WalkSym>(
     caller_sym: &Sym,
     ctx: &WalkContext<'_, '_, Sym>,
@@ -1761,6 +2582,21 @@ fn assemble_call_stack_overrides<Sym: WalkSym>(
     if depth == 0 {
         return Ok(Vec::new());
     }
+    let operand_slots = caller_operand_slots(caller_sym, call_jitcode_pc, stack_end)
+        .ok_or(AssembleFail::NoShape)?;
+    let (sentinel_slots, proof_slot): ([Option<usize>; 2], Option<usize>) = match operand_slots {
+        CallerOperandSlots::Call {
+            null_or_self,
+            callable,
+        } => ([Some(null_or_self), None], Some(callable)),
+        CallerOperandSlots::CallFunctionEx {
+            self_or_null,
+            kwargs,
+            callable,
+        } => ([Some(self_or_null), Some(kwargs)], Some(callable)),
+        CallerOperandSlots::Operands { deepest } => ([None, None], Some(deepest)),
+        CallerOperandSlots::Empty => ([None, None], None),
+    };
     let mut overrides = Vec::new();
     if pcdep_entries.is_empty() {
         for slot in nlocals..stack_end {
@@ -1833,33 +2669,45 @@ fn assemble_call_stack_overrides<Sym: WalkSym>(
         }
         note_stack_override(&mut overrides, slot, raw as pyre_object::PyObjectRef, true);
     }
+    // GET dest colors `emit_popvalue_ref` recorded as `(slot, color)`.
+    // Opcode-entry pcdep still names the pre-pop Variables; after the pops
+    // those values live in the GET dests (`handle_regular_call`). The table
+    // is keyed by compact slot, not by R-varlist position, so extra helper
+    // Refs (frame, execution context, code/const) never bind to a stack slot.
+    if let Some(jc) = unsafe { caller_sym.jitcode().as_ref() } {
+        for &(slot, color) in dest_slot_colors_at_jit_pc(&jc.payload, call_jitcode_pc) {
+            let slot = slot as usize;
+            if slot < nlocals || slot >= stack_end {
+                continue;
+            }
+            bind_ref_color_override(ctx, color as usize, slot, &mut overrides);
+        }
+    }
+    // `do_residual_call` (`pyjitpl.py`) reads the MIFrame registers the
+    // residual names. A bridge inputarg in one of those colors is the
+    // executed callable (`execute_and_record` / `ResumeDataBoxReader.decode_box`)
+    // even when pcdep colors at the shared residual were never reconstructed.
+    if let Some(callable) = match operand_slots {
+        CallerOperandSlots::Call { callable, .. }
+        | CallerOperandSlots::CallFunctionEx { callable, .. } => Some(callable),
+        _ => None,
+    } {
+        if let Some(regs) = residual_call_ref_reg_indices(caller_sym, call_jitcode_pc) {
+            for (i, &reg) in regs.iter().enumerate() {
+                let slot = callable + i;
+                if slot < nlocals || slot >= stack_end {
+                    break;
+                }
+                bind_ref_color_override(ctx, reg, slot, &mut overrides);
+            }
+        }
+    }
     // A CALL's `[callable, null_or_self, arg0 .. arg_{argc-1}]` operands end at
     // `stack_end`.  The null_or_self slot is the one stack slot no source above
     // can speak for, so synthesize its known null and require the callable
     // immediately below it to prove that reconstruction reached the operand
     // region.  Every other resume shape synthesizes nothing and proves itself
     // with the deepest operand it consumes.
-    let Some(operand_slots) = caller_operand_slots(caller_sym, call_jitcode_pc, stack_end) else {
-        return Err(AssembleFail::NoShape);
-    };
-    let (sentinel_slots, proof_slot): ([Option<usize>; 2], Option<usize>) = match operand_slots {
-        CallerOperandSlots::Call {
-            null_or_self,
-            callable,
-        } => ([Some(null_or_self), None], Some(callable)),
-        // `self_or_null` and `kwargs_or_null` are the checked null sentinels.
-        // A resolved receiver or mapping already in `overrides` stays; only a
-        // slot no source named is filled with null.
-        CallerOperandSlots::CallFunctionEx {
-            self_or_null,
-            kwargs,
-            callable,
-        } => ([Some(self_or_null), Some(kwargs)], Some(callable)),
-        CallerOperandSlots::Operands { deepest } => ([None, None], Some(deepest)),
-        // `LOAD_GLOBAL` / `LOAD_NAME` consume nothing, so there is no
-        // operand slot to prove.
-        CallerOperandSlots::Empty => ([None, None], None),
-    };
     for sentinel_slot in sentinel_slots.into_iter().flatten() {
         if sentinel_slot >= nlocals
             && !overrides
@@ -2314,6 +3162,8 @@ fn caller_non_call_operand_count(
         // `[dict, key, value]`. `map_add` pops value then key, then
         // `peek_at(oparg - 1)` (`eval.rs`).
         pyre_interpreter::Instruction::MapAdd { i } => (i.get(op_arg) as usize) + 2,
+        // `[seq]`. `unpack_sequence` pops the sequence then pushes items.
+        pyre_interpreter::Instruction::UnpackSequence { .. } => 1,
         _ => return None,
     })
 }
@@ -2561,7 +3411,7 @@ fn report_caller_image_ref_box<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>, col
 /// frame while the looked-inside body runs). A numbered helper on top
 /// has `live == None`; `last_inline().paused_live()` would miss the
 /// Python banks `bind_paused_caller_regs` stored.
-fn paused_python_live<Sym: WalkSym>(
+pub(crate) fn paused_python_live<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<crate::jitcode_dispatch::LiveFrameRegs> {
     if !ctx.fbw_mode.transparent_helper_subwalk {
@@ -2569,10 +3419,7 @@ fn paused_python_live<Sym: WalkSym>(
     }
     ctx.session
         .borrow()
-        .framestack
-        .iter()
-        .rev()
-        .find(|frame| !frame.is_helper_level())
+        .last_non_helper()
         .and_then(|frame| frame.paused_live())
 }
 
@@ -2621,11 +3468,13 @@ pub(in crate::jitcode_dispatch) fn refresh_paused_parent_concretes<Sym: WalkSym>
     parent: &mut InlineParentFrame,
 ) {
     refresh_paused_parent_blackhole(parent);
-    // Nested callers leave `call_stack_overrides` empty: their operand
+    // Nested Python callers leave `call_stack_overrides` empty: their operand
     // stack is reconstructed from the sym-less banks, and filling it here
     // would publish slots the original capture deliberately omitted.
-    // A top-level caller has no inlined frame on the session yet.
-    if ctx.session.borrow().last_inline().is_some() {
+    // A helper level on `framestack` is not that caller; the portal CALL
+    // that entered the helper still needs its BinarySlice `[obj, start, stop]`
+    // image (`caller_operand_slots`).
+    if ctx.session.borrow().last_python_inline().is_some() {
         return;
     }
     let Some(call_pc) = parent.call_jitcode_pc else {
@@ -3088,7 +3937,17 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
     // the intermediate callee's banks here) via the sym-less
     // `collect_callee_active_boxes`.  The stack is empty for a top-level
     // caller, falling through to the `fbw_mode.snapshot_sym` path below.
-    let caller_code = ctx.session.borrow().last_inline().map(|frame| frame.w_code);
+    // Helper levels (`w_code == 0`) sit on `framestack` for capture
+    // (`enter_helper_level`). They are not Python `MIFrame`s:
+    // `ensure_jitcode_index` on that null code is `Unavail::Nested/NoJitcodeIndex`.
+    // Walk past them (`last_python_inline`) so a nested `__index__` inside
+    // `binary_slice_values_inner` pauses the BINARY_SLICE CALL
+    // (`descroperation.py get_and_call_function` / `pyjitpl.py capture_resumedata`).
+    let caller_code = ctx
+        .session
+        .borrow()
+        .last_python_inline()
+        .map(|frame| frame.w_code);
     if let Some(caller_code) = caller_code {
         return compute_nested_inline_caller_frame(ctx, call_jit_pc, caller_code);
     }
@@ -3557,6 +4416,68 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
     ))
 }
 
+/// Pause the enclosing numbered helper at the CALL entry of a nested
+/// CalleePrologue / Converted helper.
+///
+/// `call_trace` / `gettrace` return void; numbering them as a dest-write
+/// section would `_setup_return_value_*` that void into the CALL dest
+/// (`HelperReturn::CalleePrologue`). A guard inside the prologue resumes
+/// at this CALL and re-executes it (`HelperResume::CallEntry`). The marker
+/// is the last `-live-` before the CALL, never the trailing after-call live
+/// (`handle_residual_call` dest not yet written).
+fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_jit_pc: usize,
+    ret: HelperReturn,
+) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
+    let Some(jitcode_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
+        return Err(unavail("Unavail::PausedHelper/NoIndex"));
+    };
+    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
+        return Err(unavail("Unavail::PausedHelper/NoPjc"));
+    };
+    if pjc.jitcode.code.is_empty() {
+        return Err(unavail("Unavail::PausedHelper/Empty"));
+    }
+    let op_live = crate::state::op_live();
+    let resume_marker_jit_pc =
+        super::specialize::collapsed_resume_marker_for_helper(&pjc, call_jit_pc, ret)
+            .or_else(|| last_live_before(&pjc, 0, call_jit_pc))
+            .filter(|&marker| pjc.jitcode.can_decode_live_vars(marker, op_live))
+            .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))?;
+    let boxes = collect_callee_active_boxes(
+        ctx.registers_i,
+        ctx.registers_r,
+        ctx.registers_f,
+        jitcode_index as u32,
+        call_jit_pc,
+        resume_marker_jit_pc as i32,
+    )
+    .map_err(|_| unavail("Unavail::PausedHelper/BoxesErr"))?;
+    Ok(InlineParentFrame {
+        jitcode_index: jitcode_index as u32,
+        call_jitcode_pc: Some(call_jit_pc),
+        resume_pc: Some(resume_marker_jit_pc),
+        call_stack_overrides: Vec::new(),
+        blackhole: None,
+        resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
+        resume_marker_jit_pc: Some(resume_marker_jit_pc),
+        boxes,
+        registers_r: None,
+        registers_i: None,
+        registers_f: None,
+        frame_state: None,
+        caller_py_pc: None,
+        result_slot: CallResultSlot::Unknown,
+    }
+    .attach_live_caller(
+        ctx.registers_r,
+        ctx.registers_i,
+        ctx.registers_f,
+        &ctx.frame_state,
+    ))
+}
+
 /// Pause the enclosing helper at its CALL into a nested helper.
 pub(crate) fn compute_paused_helper_caller_frame<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -3582,6 +4503,24 @@ pub(crate) fn jitcode_index_names_python_code(jitcode_index: u32) -> bool {
     crate::state::jitcode_names_python_code(jitcode_index as i32)
 }
 
+/// After-call `-live-` of `call_jit_pc`, the parent coordinate a numbered
+/// helper chain returns into with `_setup_return_value_*`.
+///
+/// `Transformer.handle_residual_call` / `handle_regular_call` emit that
+/// marker immediately after the call. `MIFrame.get_list_of_active_boxes`
+/// (`in_a_call=True`) resumes every non-top frame there;
+/// `BlackholeInterpreter._setup_return_value_*` writes
+/// `code[position-1]`, the call's dest. Never the CALL pc: an adjacent
+/// pre-call `-live-` makes `can_decode_live_vars(call_pc)` true, and
+/// `code[call_pc-1]` is then a liveness-offset byte. Never the pre-call
+/// live (`handle_regular_indirect_call` fold-guard resume).
+pub(crate) fn helper_parent_call_live(
+    pjc: &crate::pyjitcode::PyJitCode,
+    call_jit_pc: usize,
+) -> Option<usize> {
+    inline_call_return_marker(pjc, call_jit_pc)
+}
+
 /// Capture the current inlined Python frame at a translated helper call's
 /// entry boundary, for a helper whose return is not the call's result
 /// ([`HelperReturn::Converted`] / [`HelperReturn::CalleePrologue`]). No
@@ -3594,6 +4533,7 @@ pub(crate) fn jitcode_index_names_python_code(jitcode_index: u32) -> bool {
 pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     call_jit_pc: usize,
+    ret: HelperReturn,
 ) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
     // `w_code == 0` is a helper already on the framestack. It has no PyCode.
     // `rebuild_from_resumedata` does not look one up either: it indexes the
@@ -3680,11 +4620,20 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
     if !pjc.is_populated() || pjc.code_ptr.is_null() {
         return Err(unavail("Unavail::Helper/NotPopulated"));
     }
-    // Same parent resume as `run_orthodox_helper_subwalk`: the op2 `-live-`
-    // after `jit_merge_point` on a loop-header opcode
-    // (`jtransform.py handle_jit_marker__jit_merge_point`).
-    let resume_marker_jit_pc = super::specialize::collapsed_parent_resume_marker(&pjc, call_jit_pc)
-        .ok_or_else(|| unavail("Unavail::Helper/NoResumeMarker"))?;
+    // CallResult collapse, and Converted / CalleePrologue of an opcode
+    // that already popped, re-execute from the after-pops `-live-`
+    // (`collapsed_resume_marker_for_helper` / `get_list_of_active_boxes`
+    // at `pc = self.pc - SIZE_LIVE_OP`). The opcode-start twin
+    // (`collapsed_parent_resume_marker`) re-runs those pops on the NULL
+    // slots `_opimpl_setarrayitem_vable` already wrote. Other Converted
+    // helpers keep opcode-start so they re-pop.
+    // `run_orthodox_helper_subwalk` picks the same marker for
+    // `outer_resume_marker_jit_pc`.
+    let resume_marker_jit_pc =
+        super::specialize::collapsed_resume_marker_for_helper(&pjc, call_jit_pc, ret)
+            .ok_or_else(|| unavail("Unavail::Helper/NoResumeMarker"))?;
+    let after_pops = ret == HelperReturn::CallResult
+        || super::specialize::helper_parent_call_already_popped(&pjc, call_jit_pc);
     let boxes = if caller_code.is_some() {
         collect_callee_active_boxes(
             ctx.registers_i,
@@ -3699,6 +4648,11 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
         let caller_sym_ptr = ctx.fbw_mode.snapshot_sym;
         // SAFETY: checked non-null above and valid for this full-body walk.
         let caller_sym = unsafe { &*caller_sym_ptr };
+        let entry_word = if after_pops {
+            resume_marker_jit_pc as i32
+        } else {
+            call_jit_pc as i32
+        };
         collect_outer_active_boxes(
             caller_sym,
             ctx.trace_ctx,
@@ -3707,10 +4661,9 @@ pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
             ctx.registers_f,
             jitcode_index,
             resume_marker_jit_pc as i32,
-            call_jit_pc as i32,
+            entry_word,
             OuterActiveBoxesEntryTwin::Plain,
         )
-        .map_err(|_| unavail("Unavail::Helper/BoxesErr"))?
     };
     Ok(InlineParentFrame {
         jitcode_index,
@@ -3787,6 +4740,16 @@ impl HelperLevel {
         Self::section(caller, HelperCallEntry::Unavailable)
     }
 
+    fn call_entry(caller: InlineParentFrame) -> Self {
+        HelperLevel {
+            parents: vec![caller],
+            resume: HelperResume::CallEntry,
+            call_entry: HelperCallEntry::Unavailable,
+            entry_array_len: None,
+            entry_trace_index: 0,
+        }
+    }
+
     fn unresumable() -> Self {
         HelperLevel {
             parents: Vec::new(),
@@ -3860,6 +4823,8 @@ pub(crate) fn publish_helper_outer_call_image<Sym: WalkSym>(
 /// they have not run. A helper under a numbered helper that cannot be numbered
 /// is pushed as [`HelperResume::Unresumable`] so its guards are refused rather
 /// than numbered at the enclosing helper's position.
+/// A Converted helper under a numbered chain is [`HelperResume::CallEntry`]
+/// at that CALL; a CalleePrologue helper there pushes no level.
 pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     call_jit_pc: usize,
@@ -3881,11 +4846,16 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
                 // `pyjitpl.py` `_opimpl_inline_call1`).
                 if ret == HelperReturn::CalleePrologue {
                     None
+                } else if ret.resumes_at_call_entry() {
+                    Some(
+                        compute_paused_helper_call_entry_frame(ctx, call_jit_pc, ret)
+                            .ok()
+                            .map_or_else(HelperLevel::unresumable, HelperLevel::call_entry),
+                    )
                 } else {
                     Some(
-                        (!ret.resumes_at_call_entry())
-                            .then(|| compute_paused_helper_caller_frame(ctx, call_jit_pc).ok())
-                            .flatten()
+                        compute_paused_helper_caller_frame(ctx, call_jit_pc)
+                            .ok()
                             .map_or_else(HelperLevel::unresumable, HelperLevel::nested_section),
                     )
                 }
@@ -3908,7 +4878,7 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
                     return Err(unavail("Unavail::CallResult/UnknownSlot"));
                 }
                 let call_entry = if ctx.fbw_mode.inline_subwalk {
-                    compute_inline_helper_call_entry_frame(ctx, call_jit_pc)
+                    compute_inline_helper_call_entry_frame(ctx, call_jit_pc, ret)
                         .map_or(HelperCallEntry::Unavailable, HelperCallEntry::Frame)
                 } else {
                     HelperCallEntry::CallerBoundary
@@ -3930,7 +4900,7 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
         // roots already returned a section or declined above.
         return Ok(None);
     }
-    compute_inline_helper_call_entry_frame(ctx, call_jit_pc).map(|caller| {
+    compute_inline_helper_call_entry_frame(ctx, call_jit_pc, ret).map(|caller| {
         Some(HelperLevel {
             parents: vec![caller],
             resume: HelperResume::CallEntry,
@@ -4091,7 +5061,8 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
         live_after_jit_pc,
         None,
     )?;
-    let ancestors = unpublished_ancestor_helper_resume_frames(ctx, op_pc)?;
+    let mut live_helpers = unpublished_ancestor_helper_resume_frames(ctx, op_pc)?;
+    live_helpers.push(innermost);
     let mut frames = if parent_frames.first().is_some_and(python_resume_frame) {
         parent_frames
     } else {
@@ -4106,7 +5077,9 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
         };
         let caller = compute_inline_caller_frame(ctx, call_jit_pc);
         let caller = if call_entry_parent {
-            caller.or_else(|_| compute_inline_helper_call_entry_frame(ctx, call_jit_pc))
+            caller.or_else(|_| {
+                compute_inline_helper_call_entry_frame(ctx, call_jit_pc, HelperReturn::CallResult)
+            })
         } else {
             caller
         };
@@ -4115,8 +5088,12 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
         frames.extend(parent_frames);
         frames
     };
-    frames.extend(ancestors);
-    frames.push(innermost);
+    // `capture_resumedata` numbers each `MIFrame` once
+    // (`_ensure_parent_resumedata`). Paused-caller helper images that
+    // duplicate the live helper sections are dropped before those
+    // sections are appended.
+    drop_duplicate_helper_images(&mut frames, &live_helpers);
+    frames.extend(live_helpers);
     Ok(frames)
 }
 
@@ -4140,14 +5117,16 @@ fn numbered_helper_runnable_frames<Sym: WalkSym>(
     ),
     DispatchError,
 > {
-    parent_frames.push(helper_innermost_resume_frame(
+    let innermost = helper_innermost_resume_frame(
         ctx,
         op_pc,
         after_residual_call,
         scope,
         live_after_jit_pc,
         pending_result,
-    )?);
+    )?;
+    drop_duplicate_helper_images(&mut parent_frames, std::slice::from_ref(&innermost));
+    parent_frames.push(innermost);
     // `capture_resumedata` numbers every frame on `framestack`. A Python
     // inline level below the helper levels that holds no paused-caller image
     // (a straight-line callee) has no section here, so numbering would skip
@@ -4708,13 +5687,7 @@ fn walker_capture_operator_tail_after_call_guard<Sym: WalkSym>(
     };
     parent_frames.push(caller);
     parent_frames.push(tail_frame);
-    walker_capture_transparent_helper_snapshot(
-        ctx,
-        op_pc,
-        false,
-        parent_frames,
-        GuardStampTarget::LastOp,
-    )
+    walker_capture_transparent_helper_snapshot(ctx, op_pc, parent_frames, GuardStampTarget::LastOp)
 }
 
 /// `generator.py GeneratorOrCoroutine._send_ex` after `_invoke_execute_frame`:
@@ -4892,6 +5865,16 @@ pub(crate) fn drop_parent_images_of_live_helper_sections(
     parents.truncate(parents.len() - drop_n);
 }
 
+fn drop_duplicate_helper_images(parents: &mut Vec<InlineParentFrame>, live: &[InlineParentFrame]) {
+    let sections: Vec<(u32, u32, u32, Vec<OpRef>)> = live
+        .iter()
+        .map(|frame| (frame.jitcode_index, 0, 0, Vec::new()))
+        .collect();
+    drop_parent_images_of_live_helper_sections(parents, &sections, |i| {
+        crate::state::jitcode_is_transparent_helper(i as i32)
+    });
+}
+
 fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -4924,7 +5907,6 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     // `_opimpl_setfield_vable` / `write_box_at` left them; the blackhole
     // re-executes from the guard and writes the arm's own vsd
     // (`bhimpl_setfield_vable_i`).
-    let (vable_boxes, vref_boxes) = ctx.trace_ctx.build_snapshot_vable_vref_boxes();
     // `capture_resumedata` numbers every `MetaInterp.framestack` level in one
     // `ResumeDataLoopMemo` pass (`resume.py` `number`). Each section's tagged
     // values are the live boxes at that frame's published pc, so the length
@@ -4949,6 +5931,7 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
         let boxes = boxes_matching_resume_liveness(frame, pc_word, op_pc)?;
         captured.push((frame.jitcode_index, pc_word, py_pc, boxes));
     }
+    let (vable_boxes, vref_boxes) = ctx.trace_ctx.build_snapshot_vable_vref_boxes();
     let frames: Vec<(u32, u32, u32, &[OpRef])> = captured
         .iter()
         .map(|(jitcode_index, pc_word, py_pc, boxes)| {

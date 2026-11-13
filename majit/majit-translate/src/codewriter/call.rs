@@ -6483,6 +6483,79 @@ impl StructLayout {
         if let Some(size) = exact_size {
             self.size = size as usize;
         }
+        restamp_unlowered_aggregate_fields(
+            &mut self.fields,
+            rows,
+            exact_offsets,
+            exact_size,
+            raw_alloc_flavor_structs,
+        );
+    }
+}
+
+/// Byte span of each named field in a Charon-exact STRUCT layout.
+///
+/// `symbolic.get_field_token` returns `(offset, size)`; Charon stores
+/// offsets and the STRUCT size, so the span to the next listed offset
+/// (or the STRUCT end) is `cfield.size` when the field TYPE itself has
+/// no TypeDecl size (an Opaque by-value aggregate).
+fn field_spans_from_exact(
+    exact_offsets: &std::collections::HashMap<String, u64>,
+    exact_size: Option<u64>,
+) -> std::collections::HashMap<String, usize> {
+    let Some(size) = exact_size else {
+        return std::collections::HashMap::new();
+    };
+    let mut ordered: Vec<(u64, &str)> = exact_offsets
+        .iter()
+        .map(|(name, offset)| (*offset, name.as_str()))
+        .collect();
+    ordered.sort_by_key(|(offset, _)| *offset);
+    let mut spans = std::collections::HashMap::new();
+    for (i, (offset, name)) in ordered.iter().enumerate() {
+        let next = ordered.get(i + 1).map(|(next, _)| *next).unwrap_or(size);
+        if next > *offset {
+            spans.insert((*name).to_string(), (next - *offset) as usize);
+        }
+    }
+    spans
+}
+
+/// Restamp a FLAG_POINTER unknown-type fallback that is actually a
+/// by-value aggregate (`descr.py get_type_flag` `FLAG_STRUCT`).
+///
+/// `get_type_flag_with_size` only consumes the span for an unknown
+/// non-pointer spelling, so a pointer field followed by alignment
+/// padding keeps `FLAG_POINTER` / word.
+fn restamp_unlowered_aggregate_fields(
+    fields: &mut [StructFieldLayout],
+    rows: &[(String, String)],
+    exact_offsets: &std::collections::HashMap<String, u64>,
+    exact_size: Option<u64>,
+    raw_alloc_flavor_structs: &HashSet<String>,
+) {
+    let spans = field_spans_from_exact(exact_offsets, exact_size);
+    let row_ty: std::collections::HashMap<&str, &str> = rows
+        .iter()
+        .map(|(name, ty)| (name.as_str(), ty.as_str()))
+        .collect();
+    for fl in fields {
+        if fl.flag != majit_ir::descr::ArrayFlag::Pointer {
+            continue;
+        }
+        let Some(ty) = row_ty.get(fl.name.as_str()).copied() else {
+            continue;
+        };
+        let Some(&span) = spans.get(fl.name.as_str()) else {
+            continue;
+        };
+        let (flag, field_type, field_size) =
+            get_type_flag_with_size(ty, raw_alloc_flavor_structs, Some(span));
+        fl.flag = flag;
+        fl.field_type = field_type;
+        if field_size > 0 {
+            fl.size = field_size;
+        }
     }
 }
 
@@ -8101,7 +8174,12 @@ impl CallControl {
         for row in fields {
             let fname = &row.name;
             let fty = &row.ty;
-            let (flag, ir_type, field_size) = get_type_flag(fty, &self.raw_alloc_flavor_structs);
+            let layout_size = self
+                .struct_layout_for(fty)
+                .map(|layout| layout.size)
+                .filter(|&s| s > 0);
+            let (flag, ir_type, field_size) =
+                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
             // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
             // open with `if FIELD is lltype.Void: continue`, so a zero-sized
             // field is in neither the descr list nor the positional census.
@@ -8257,6 +8335,20 @@ impl CallControl {
         self.field_footprint.borrow_mut().offset_source = Some(field_offset_source);
         majit_ir::descr::record_field_offset_source(field_offset_source);
         let field_offset = concrete_offset.or(template_offset).unwrap_or(offset);
+        let (flag, ir_type, field_size) = owner_id
+            .and_then(|sid| self.layout_of(sid, owner_root))
+            .or_else(|| self.struct_layout_for(owner_root))
+            .and_then(|layout| {
+                layout
+                    .fields
+                    .iter()
+                    .find(|fl| fl.name.as_str() == field_name)
+                    .map(|fl| {
+                        let size = if fl.size > 0 { fl.size } else { field_size };
+                        (fl.flag, fl.field_type, size)
+                    })
+            })
+            .unwrap_or((flag, ir_type, field_size));
         let rank = self.field_immutability(Some(owner_root), field_name);
         // descr.py get_field_descr is_pure = STRUCT._immutable_field(fieldname) != False
         let is_immutable = rank.is_some();
@@ -8508,7 +8600,12 @@ impl CallControl {
         for row in fields {
             let fname = &row.name;
             let fty = &row.ty;
-            let (flag, ir_type, field_size) = get_type_flag(fty, &self.raw_alloc_flavor_structs);
+            let layout_size = self
+                .struct_layout_for(fty)
+                .map(|layout| layout.size)
+                .filter(|&s| s > 0);
+            let (flag, ir_type, field_size) =
+                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
             if ir_type == majit_ir::value::Type::Void || fname == "typeptr" {
                 continue;
             }
@@ -8528,6 +8625,19 @@ impl CallControl {
                 continue;
             }
             if fname == path {
+                if let Some(fl) = sid
+                    .and_then(|id| self.layout_of(id, owner))
+                    .and_then(|layout| {
+                        layout
+                            .fields
+                            .iter()
+                            .find(|fl| fl.name.as_str() == fname)
+                            .cloned()
+                    })
+                {
+                    let size = if fl.size > 0 { fl.size } else { field_size };
+                    return Some((fl.flag, fl.field_type, size, at));
+                }
                 return Some((flag, ir_type, field_size, at));
             }
             offset = at.saturating_add(field_size);
@@ -10679,19 +10789,6 @@ impl CallControl {
                     target.resolved_path().cloned(),
                     None,
                 ),
-                OpKind::Call {
-                    target:
-                        CallTarget::Indirect {
-                            graphs: None,
-                            trait_root,
-                            method_name,
-                        },
-                    ..
-                } => (
-                    None,
-                    None,
-                    Some(ExpandFamily::Trait(trait_root.clone(), method_name.clone())),
-                ),
                 OpKind::IndirectCall {
                     graphs: None,
                     family_key:
@@ -10701,6 +10798,7 @@ impl CallControl {
                         }),
                     ..
                 } => (
+                    None,
                     None,
                     Some(ExpandFamily::Trait(trait_root.clone(), method_name.clone())),
                 ),
@@ -11044,9 +11142,12 @@ impl CallControl {
             } => match graphs {
                 Some(graphs) if graphs.is_empty() => builtin_wrappers.to_vec(),
                 Some(graphs) => graphs.clone(),
-                None => match family_key {
-                    Some((trait_root, method_name)) => resolve_indirect(trait_root, method_name),
-                    None => Vec::new(),
+                None => match family_key.as_ref() {
+                    Some(IndirectFamilyKey::DynTrait {
+                        trait_root,
+                        method_name,
+                    }) => resolve_indirect(trait_root, method_name),
+                    Some(IndirectFamilyKey::FnPtrField { .. }) | None => Vec::new(),
                 },
             },
             OpKind::Call { target, .. } => resolve_direct(target).into_iter().collect(),
@@ -18033,7 +18134,11 @@ fn field_metadata(
             nested_size,
         )
     } else {
-        get_type_flag(type_str, raw_alloc_flavor_structs)
+        get_type_flag_with_size(
+            type_str,
+            raw_alloc_flavor_structs,
+            known_struct_sizes.get(type_str).copied(),
+        )
     }
 }
 
@@ -18104,6 +18209,21 @@ fn raw_thin_pointer_spelling(s: &str) -> bool {
 pub(crate) fn get_type_flag(
     type_str: &str,
     raw_alloc_flavor_structs: &HashSet<String>,
+) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+    get_type_flag_with_size(type_str, raw_alloc_flavor_structs, None)
+}
+
+/// `descr.py get_type_flag`. `layout_size` is `cfield.size` /
+/// `symbolic.get_field_token` when the caller has the STRUCT layout.
+///
+/// The unknown-name arm cannot see `isinstance(TYPE, lltype.Struct)`.
+/// A recorded size wider than a word that is not a pointer spelling is
+/// a by-value aggregate (`FLAG_STRUCT`, non-Ref). A one-word unknown
+/// stays a GC pointer (`StrKey` / `IdentityKey`).
+pub(crate) fn get_type_flag_with_size(
+    type_str: &str,
+    raw_alloc_flavor_structs: &HashSet<String>,
+    layout_size: Option<usize>,
 ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
     use majit_ir::descr::ArrayFlag;
     match type_str {
@@ -18274,13 +18394,29 @@ pub(crate) fn get_type_flag(
         s if let Some(flag) = crate::front::mir::type_flag_for_external_transparent_scalar(s) => {
             flag
         }
-        // Unknown type — treat as GC pointer (conservative)
-        _ => (
-            ArrayFlag::Pointer,
-            majit_ir::value::Type::Ref,
-            crate::layout::target_word_size(),
-        ),
+        // Unknown type — treat as GC pointer (conservative), unless the
+        // caller threaded a by-value aggregate's recorded size.
+        _ => unknown_type_flag(type_str, layout_size),
     }
+}
+
+fn unknown_type_flag(
+    type_str: &str,
+    layout_size: Option<usize>,
+) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+    use majit_ir::descr::ArrayFlag;
+    let word = crate::layout::target_word_size();
+    // `descr.py get_type_flag`: `isinstance(TYPE, lltype.Struct)` →
+    // `FLAG_STRUCT`. Pointer wrappers (`pointer_pointee`) stay
+    // `FLAG_POINTER` even when the next field's alignment leaves a
+    // hole after this slot.
+    if let Some(size) = layout_size
+        && size > word
+        && crate::fat_ptr_layout::pointer_pointee(type_str).is_none()
+    {
+        return (ArrayFlag::Struct, majit_ir::value::Type::Int, size);
+    }
+    (ArrayFlag::Pointer, majit_ir::value::Type::Ref, word)
 }
 
 /// Byte alignment of a type string.
@@ -21254,6 +21390,69 @@ mod tests {
         assert_eq!(layout.fields[1].size, 0);
     }
 
+    /// An unknown by-value aggregate (Opaque Mutex) is FLAG_STRUCT of
+    /// the recorded span. A pointer field followed by padding stays
+    /// FLAG_POINTER / word (`descr.py get_type_flag`).
+    #[test]
+    fn apply_exact_layout_stamps_struct_flag_on_wide_unknown_field() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("head".into(), "*const PyObject".into()),
+                ("lock".into(), "Mutex<VecDeque<u8>>".into()),
+                ("wide".into(), "i64".into()),
+            ],
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let mut layout = layout;
+        layout.apply_exact_layout(
+            &[
+                ("head".into(), "*const PyObject".into()),
+                ("lock".into(), "Mutex<VecDeque<u8>>".into()),
+                ("wide".into(), "i64".into()),
+            ],
+            &std::collections::HashMap::from([
+                ("head".to_string(), 8u64),
+                ("lock".to_string(), 16u64),
+                ("wide".to_string(), 48u64),
+            ]),
+            Some(56),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        let head = layout
+            .fields
+            .iter()
+            .find(|fl| fl.name == "head")
+            .expect("head");
+        assert_eq!(head.flag, ArrayFlag::Pointer);
+        assert_eq!(head.size, word);
+        let lock = layout
+            .fields
+            .iter()
+            .find(|fl| fl.name == "lock")
+            .expect("lock");
+        assert_eq!(lock.flag, ArrayFlag::Struct);
+        assert_ne!(lock.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(lock.size, 32);
+        let wide = layout
+            .fields
+            .iter()
+            .find(|fl| fl.name == "wide")
+            .expect("wide");
+        assert_eq!(wide.flag, ArrayFlag::Signed);
+        assert_eq!(wide.size, 8);
+    }
+
     /// `char` is `lltype.UniChar`: unsigned, int-banked, 4 bytes.
     /// The unknown-name fallback would bank it as a word-sized Ref.
     #[test]
@@ -22054,6 +22253,7 @@ mod tests {
             &empty_aligns,
             &empty_ranks,
             &empty_raw,
+            &HashMap::new(),
         );
         ident_layout.repr_transparent = true;
         cc.set_struct_layout(ident_sid, ident_layout);
@@ -22066,6 +22266,7 @@ mod tests {
                 &empty_aligns,
                 &empty_ranks,
                 &empty_raw,
+                &HashMap::new(),
             ),
         );
         assert_eq!(cc.single_leaf_path("EntryTwo", "key"), None);
@@ -22289,6 +22490,17 @@ mod tests {
         let (flag, ty, _) = get_type_flag("NotALinkedScalar", &HashSet::new());
         assert_eq!(flag, ArrayFlag::Pointer);
         assert_eq!(ty, majit_ir::value::Type::Ref);
+        let word = crate::layout::target_word_size();
+        let (flag, ty, size) =
+            get_type_flag_with_size("NotALinkedScalar", &HashSet::new(), Some(word * 3));
+        assert_eq!(flag, ArrayFlag::Struct);
+        assert_eq!(ty, majit_ir::value::Type::Int);
+        assert_eq!(size, word * 3);
+        let (flag, ty, size) =
+            get_type_flag_with_size("*const PyObject", &HashSet::new(), Some(word * 2));
+        assert_eq!(flag, ArrayFlag::Pointer);
+        assert_eq!(ty, majit_ir::value::Type::Ref);
+        assert_eq!(size, word);
     }
 
     /// `BuildHasherDefault<H>` is `PhantomData` (`hash.rs`); RPython's
@@ -27198,7 +27410,6 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
-        
             &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
@@ -27210,7 +27421,6 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
-        
             &std::collections::HashMap::new(),
         );
         let template_valid = template_layout
@@ -27296,7 +27506,6 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
-        
             &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(wide_key.to_string(), 16usize)]);
@@ -27308,7 +27517,6 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
-        
             &std::collections::HashMap::new(),
         );
         let mut cc = CallControl::new();
@@ -27429,6 +27637,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
         let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
@@ -27439,6 +27648,7 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         assert_eq!(
             template_layout
@@ -27543,6 +27753,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
         let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
@@ -27553,6 +27764,7 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         assert_eq!(
             template_layout
@@ -27649,6 +27861,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let other_layout = StructLayout::from_type_strings(
             &other_rows,
@@ -27657,6 +27870,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let mut cc = CallControl::new();
         cc.set_known_struct_names(names);
@@ -27736,6 +27950,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), key_layout.size)]);
         let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), key_layout.align)]);
@@ -27746,6 +27961,7 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         assert_eq!(
             inst_layout
@@ -27818,6 +28034,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), key_layout.size)]);
         let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), key_layout.align)]);
@@ -27828,6 +28045,7 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let mut cc = CallControl::new();
         cc.set_known_struct_names(names);
@@ -27912,6 +28130,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `StrKey` is a `#[repr(transparent)]` wrapper of one `Ptr` word
+    /// (`rstr.STR`). `interiorfielddescrof` of `Entry.key` mints its
+    /// leaf (`heaptracker.py` `all_interiorfielddescrs`).
+    #[test]
+    fn interiorfielddescrof_strkey_entry_key_is_pointer_leaf() {
+        let template = "rordereddict_entries::Entry";
+        let key_ty = "celldict::StrKey";
+        let elem = format!("{template}<{key_ty},*mut PyObject>");
+        let atid = format!("GcArray<{elem}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let elem_sid = template_sid.instantiate(&format!("<{key_ty},*mut PyObject>"));
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem.clone(), Some(elem_sid)),
+                (key_ty.to_string(), Some(key_sid)),
+            ]));
+        let inst_rows = [
+            ("key".into(), key_ty.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            elem.clone(),
+            key_ty.to_string(),
+            "StrKey".to_string(),
+        ]);
+        let inst_layout = StructLayout::from_type_strings(
+            &inst_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(elem.clone(), inst_rows.to_vec());
+        fields.fields.insert(
+            key_ty.to_string(),
+            vec![("__pos_0".into(), "*mut Utf8Str".into())],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(elem_sid, inst_layout);
+        let mut key_layout = StructLayout::from_type_strings(
+            &[("__pos_0".into(), "*mut Utf8Str".into())],
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        key_layout.repr_transparent = true;
+        cc.set_struct_layout(key_sid, key_layout);
+
+        let (descr, _) = cc
+            .interiorfielddescrof_keyed(0, &Some(atid), &None, "key", None, None)
+            .expect("StrKey Entry.key is a pointer leaf");
+        assert!(descr.as_interior_field_descr().is_some());
     }
 
     /// `getkind(SingleFloat) == 'int'` (history.py): `f32` banks to the
@@ -28151,6 +28436,7 @@ mod tests {
                 size: word,
                 align: word,
                 gckind: GcKind::Raw,
+                repr_transparent: false,
                 fields: vec![StructFieldLayout {
                     name: "cell".to_string(),
                     offset: 0,

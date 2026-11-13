@@ -708,10 +708,16 @@ unsafe fn dict_entries_index_of_str_or_absent(
         let hash = crate::dict_eq_hook::hash_str_hooked_str(key);
         let key_str =
             unsafe { std::str::from_utf8_unchecked(crate::unicodeobject::utf8_payload_bytes(key)) };
-        entries.index_of_with_hash(hash as u64, &StrLookupKey { hash, key: key_str }).map(|slot| slot as isize).unwrap_or(-1)
+        entries
+            .index_of_with_hash(hash as u64, &StrLookupKey { hash, key: key_str })
+            .map(|slot| slot as isize)
+            .unwrap_or(-1)
     } else {
         let (object_key, hash) = object_key_for(crate::unicodeobject::w_str_from_storage(key));
-        entries.index_of_with_hash(hash as u64, &object_key).map(|slot| slot as isize).unwrap_or(-1)
+        entries
+            .index_of_with_hash(hash as u64, &object_key)
+            .map(|slot| slot as isize)
+            .unwrap_or(-1)
     }
 }
 

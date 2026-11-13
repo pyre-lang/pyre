@@ -7894,7 +7894,7 @@ impl PyPyJitDriver {
             // `execute_assembler` / blackhole CRN may have moved the frame
             // and rewritten `last_instr` / `valuestackdepth`. Reload before
             // the interpreter reads them on Fallthrough.
-            let _ = FrameView::reload(f);
+            let _ = frame_root.frame();
             return false;
         };
         set_pending_loop_exit(ec, loop_result);
@@ -22210,9 +22210,15 @@ mod tests {
             ResumeVableMode::GuardFailureSync,
             &mut virtuals_cache,
         );
-        assert_eq!(
-            frames.len(),
-            1,
+        // One entry per numbered section (`rebuild_from_resumedata`); the
+        // helper section stays codeless.
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].jitcode_index, portal_index as i32);
+        assert_eq!(frames[1].jitcode_index, helper_index as i32);
+        assert!(
+            frames[1].code.is_null()
+                && frames[1].frame_ptr.is_null()
+                && frames[1].py_pc == usize::MAX,
             "helper section must not become a Python ResumedFrame"
         );
 

@@ -7284,7 +7284,8 @@ impl<'a> Lowering<'a> {
                                     if let Some(id) = fun_decl_id {
                                         target = target.with_fun_decl_id(id);
                                         if let Some(fd) = self.llbc.fn_by_id(id) {
-                                            target = stamp_call_target_fun_decl(target, self.llbc, fd);
+                                            target =
+                                                stamp_call_target_fun_decl(target, self.llbc, fd);
                                         }
                                     }
                                     target
@@ -7341,11 +7342,13 @@ impl<'a> Lowering<'a> {
                                         resolved_path: None,
                                         specialization: crate::parse::GraphSpecialization::Regular,
                                     };
-                                    if same_callee && let Some(id) = self.call_target_fun_decl_id(&reg)
+                                    if same_callee
+                                        && let Some(id) = self.call_target_fun_decl_id(&reg)
                                     {
                                         target = target.with_fun_decl_id(id);
                                         if let Some(fd) = self.llbc.fn_by_id(id) {
-                                            target = stamp_call_target_fun_decl(target, self.llbc, fd);
+                                            target =
+                                                stamp_call_target_fun_decl(target, self.llbc, fd);
                                         }
                                     }
                                     target
@@ -7379,6 +7382,7 @@ impl<'a> Lowering<'a> {
                                 self.tombstoned_leaves,
                                 self.gc_struct_ids,
                                 &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
                             )
                         {
                             self.keep_dyn_call_receiver(mir_bb, &mut args);

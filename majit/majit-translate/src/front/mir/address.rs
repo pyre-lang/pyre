@@ -932,7 +932,9 @@ fn place_is_planned_cell(place: &Place, cell_locals: &bit_set::BitSet) -> bool {
 /// Blocks that keep a cell pointer live. A local with no `StorageLive`
 /// is live on every forward-reached block. Otherwise the scope is the
 /// DFS from each `StorageLive` that stops at `StorageDead` (that block
-/// is in scope; its successors are not).
+/// is in scope; its successors are not). A back-edge to a loop header
+/// that `StorageLive` does not dominate stays out: the pointer is
+/// malloc'd at `StorageLive`, so a preheader such as bb0 has none.
 pub(in crate::front::mir) fn cell_scope_extra_live(
     llbc: &Llbc,
     body: &Unstructured,
@@ -941,9 +943,17 @@ pub(in crate::front::mir) fn cell_scope_extra_live(
 ) -> Vec<Vec<usize>> {
     let n_blocks = body.body().len();
     let mut extra = vec![Vec::new(); n_blocks];
+    let need_dom = plan
+        .locals
+        .iter()
+        .any(|local| plan.has_storage_live.contains(local));
+    let dom = need_dom.then(|| block_dominators(llbc, body));
     for local in &plan.locals {
         if plan.has_storage_live.contains(local) {
-            for bb in cell_storage_scope_blocks(llbc, body, local, n_blocks).iter() {
+            let dom = dom
+                .as_deref()
+                .expect("StorageLive cells compute dominators");
+            for bb in cell_storage_scope_blocks(llbc, body, local, n_blocks, dom).iter() {
                 extra[bb].push(local);
             }
         } else {
@@ -962,6 +972,7 @@ fn cell_storage_scope_blocks(
     body: &Unstructured,
     local: usize,
     n_blocks: usize,
+    dom: &[bit_set::BitSet],
 ) -> bit_set::BitSet {
     let mut lives = Vec::new();
     let mut deads = bit_set::BitSet::with_capacity(n_blocks);
@@ -976,12 +987,20 @@ fn cell_storage_scope_blocks(
             }
         }
     }
+    let mut seen = bit_set::BitSet::with_capacity(n_blocks);
     let mut scope = bit_set::BitSet::with_capacity(n_blocks);
-    let mut stack = lives;
+    let mut stack = lives.clone();
     while let Some(bb) = stack.pop() {
-        if !scope.insert(bb) {
+        if !seen.insert(bb) {
             continue;
         }
+        if !lives
+            .iter()
+            .any(|&live| dom.get(bb).is_some_and(|d| d.contains(live)))
+        {
+            continue;
+        }
+        scope.insert(bb);
         if deads.contains(bb) {
             continue;
         }
@@ -3874,7 +3893,7 @@ impl<'a> Lowering<'a> {
             return false;
         }
         let mut saw = false;
-        for (bb_idx, block) in self.body.body.iter().enumerate() {
+        for (bb_idx, block) in self.body.body().iter().enumerate() {
             if !self.forward_reached[bb_idx] {
                 continue;
             }

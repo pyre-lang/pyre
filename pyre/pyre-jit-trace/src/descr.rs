@@ -16293,6 +16293,7 @@ mod tests {
                     owner: owner.to_string(),
                     is_gc_managed: size.is_gc_managed(),
                     headerless: size.headerless(),
+                    is_immutable: size.is_immutable(),
                     all_fielddescrs: bh_field_specs_from_size_descr(size),
                 })
             })

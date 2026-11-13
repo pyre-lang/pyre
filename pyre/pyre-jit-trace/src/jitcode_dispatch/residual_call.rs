@@ -59,6 +59,17 @@ static TAKE_LAST_EXEC_CTX_FNADDR: std::sync::LazyLock<i64> = std::sync::LazyLock
     )
 });
 
+/// `_pure_issubtype` / `w_type_issubtype` (`typeobject.py`). Pure MRO
+/// membership; a rewind repeats the same test.
+static W_TYPE_ISSUBTYPE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| {
+        fnaddr_set(|name| name.ends_with("::w_type_issubtype") || name.contains("pure_issubtype"))
+    });
+
+pub(crate) fn is_pure_mro_issubtype_residual(fnaddr: i64) -> bool {
+    W_TYPE_ISSUBTYPE_FNADDRS.contains(&fnaddr)
+}
+
 /// Residuals whose registered path names a `bigint` helper: their Ref slots
 /// carry `*mut BigInt` payloads, not `PyObject`s.
 static BIGINT_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
@@ -1258,10 +1269,10 @@ fn capture_root_vable_stack_image<Sym: WalkSym>(
                 .first(),
             "innermost frame has no parent"
         );
-        // `call_pc` is the CALL's jitcode pc. `resume_pc` is `MIFrame.pc`
-        // (`setup_resume_at_op`, the pc half of `read_jitcode_pos_pc`).
-        // `call_jitcode_pc` stays the Rewind arm: a bridge root leaves it unset.
-        // A live inline still resolves `CallFallthrough` through that arm.
+        // `resume_pc` is `MIFrame.pc` (`setup_resume_at_op`, the pc half of
+        // `read_jitcode_pos_pc`). `call_jitcode_pc` stays the Rewind arm: a
+        // bridge root leaves it unset. A live inline still resolves
+        // `CallFallthrough` through that arm.
         if parent.call_jitcode_pc.is_none()
             && let Some(resume_pc) = parent.resume_pc
         {
@@ -5116,6 +5127,43 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
     }
 }
 
+/// `dont_look_inside_cannot_raise` helpers whose descr stays
+/// `EF_RANDOM_EFFECTS`. Recording the call inside a transparent helper
+/// is sound: they do not call Python, so `GUARD_NOT_FORCED` does not fail.
+/// `module_spec_get_initializing` answers `-1` instead of running `__eq__`,
+/// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
+/// `default_importlib_import_word` are the same kind of lookup: a miss is
+/// null, and neither calls `_handle_fromlist`.
+fn records_inside_transparent_helper(addr: i64) -> bool {
+    if addr <= 0 {
+        return false;
+    }
+    pyre_interpreter::jit_trace_fnaddrs()
+        .iter()
+        .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
+}
+
+fn transparent_helper_recordable_leaf(path: &str) -> bool {
+    path.rsplit("::").next().is_some_and(|leaf| {
+        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+        matches!(
+            leaf,
+            "tuple_from_exact_list"
+                | "dict_get_plain"
+                | "exc_init_one_positional"
+                | "value_error_one_arg"
+                | "extend_from_frame_locals_proxy"
+                | "proxy_list_new"
+                | "proxy_list_append"
+                | "append_extra_locals"
+                | "append_extra_locals_items"
+                | "module_spec_get_initializing"
+                | "bootstrap_handle_fromlist"
+                | "default_importlib_import_word"
+        )
+    })
+}
+
 /// `jit_portal_call_3` is `space.call_method` (`baseobjspace.py`) as five
 /// words. The codewriter leaves `runtime_helper` empty; the inliner enters
 /// only for `CallFn`. Other helpers keep their own tag, so a `store_subscr`
@@ -5468,43 +5516,6 @@ fn may_force_call_value(
         majit_ir::Type::Float => Some(majit_ir::Value::Float(f64::from_bits(result_i64 as u64))),
         majit_ir::Type::Void => None,
     }
-}
-
-/// `dont_look_inside_cannot_raise` helpers whose descr stays
-/// `EF_RANDOM_EFFECTS`. Recording the call inside a transparent helper
-/// is sound: they do not call Python, so `GUARD_NOT_FORCED` does not fail.
-/// `module_spec_get_initializing` answers `-1` instead of running `__eq__`,
-/// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
-/// `default_importlib_import_word` are the same kind of lookup: a miss is
-/// null, and neither calls `_handle_fromlist`.
-fn records_inside_transparent_helper(addr: i64) -> bool {
-    if addr <= 0 {
-        return false;
-    }
-    pyre_interpreter::jit_trace_fnaddrs()
-        .iter()
-        .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
-}
-
-fn transparent_helper_recordable_leaf(path: &str) -> bool {
-    path.rsplit("::").next().is_some_and(|leaf| {
-        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-        matches!(
-            leaf,
-            "tuple_from_exact_list"
-                | "dict_get_plain"
-                | "exc_init_one_positional"
-                | "value_error_one_arg"
-                | "extend_from_frame_locals_proxy"
-                | "proxy_list_new"
-                | "proxy_list_append"
-                | "append_extra_locals"
-                | "append_extra_locals_items"
-                | "module_spec_get_initializing"
-                | "bootstrap_handle_fromlist"
-                | "default_importlib_import_word"
-        )
-    })
 }
 
 /// Conjuncts of the transparent-helper may-force gate other than
@@ -8470,6 +8481,7 @@ fn emit_shadow_slot_stores<Sym: WalkSym>(
                     adescr.clone(),
                     value,
                     concrete,
+                    false,
                 )
             } else {
                 ctx.trace_ctx.vable_setarrayitem_checked(
@@ -8482,6 +8494,7 @@ fn emit_shadow_slot_stores<Sym: WalkSym>(
                     adescr.clone(),
                     value,
                     concrete,
+                    false,
                 )
             };
             Ok(stored)
@@ -10722,15 +10735,14 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
 }
 
 /// Snapshot a residual-call guard.  The shared `dispatch_bytecode`
-/// residual sits out of line: `snapshot_pc` is the `goto L_shared` and
-/// `residual_pc` is the shared call.  `containing_py_pc` of the call is
-/// the last opcode, so a capture at `residual_pc` publishes RETURN's
-/// `last_instr`.  Capture at the goto with `after_residual_call=false`
-/// so `resume_marker(goto)` is a can_decode startpoint, and keep the
-/// `setfield_vable` last_instr (this opcode) instead of `py_pc - 1`.
+/// residual sits out of line: `snapshot_pc` is the `goto L_shared`.
+/// `containing_py_pc` of the shared call is the last opcode, so a
+/// capture at that call would publish RETURN's `last_instr`.  Capture at
+/// the goto with `after_residual_call=false` so `resume_marker(goto)` is
+/// a can_decode startpoint, and keep the `setfield_vable` last_instr
+/// (this opcode) instead of `py_pc - 1`.
 fn capture_residual_guard_at<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    residual_pc: usize,
     snapshot_pc: usize,
     residual_call_catch_resume: bool,
 ) -> Result<(), DispatchError> {
@@ -11040,7 +11052,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         residual_callee_is_walk_self_recursive(ctx, &[funcptr, callable], foldable_runtime_helper)
             && residual_callable_has_closure_or_cells(ctx, callable)
     });
-    if !skip_cell_self_rec {
+    if direct_subst.is_none() && !skip_cell_self_rec {
         if let Some(inlined) = try_walker_inline_user_call(
             ctx,
             op,
@@ -12068,7 +12080,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
                 // an uncovered residual keeps the generic fallthrough resume.
                 // See the scope field's doc.  Shared waj captures at the
                 // `goto`, whose py_pc is this opcode, not the residual.
-                capture_residual_guard_at(ctx, op.pc, snapshot_pc, true)?;
+                capture_residual_guard_at(ctx, snapshot_pc, true)?;
             }
         }
 

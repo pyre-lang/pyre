@@ -115,10 +115,6 @@ impl CrossCrateLookup for CrossCrateSpec {
 struct ProvidedCrate {
     llbc: Llbc,
     state: CrateLoweringState,
-    /// Crates already in the provider when this one was created:
-    /// whole-program graph visibility the per-crate extraction splits
-    /// apart.
-    prior: Vec<Rc<ProvidedCrate>>,
 }
 
 /// Owned mirror of [`crate::ScalarFieldStore`], held for the reason the
@@ -345,8 +341,7 @@ impl GraphBodyProvider {
 
     fn wrap_crate(&self, llbc: Llbc, mut state: CrateLoweringState) -> Rc<ProvidedCrate> {
         state.attach_cross_crate(self.tables.cross.clone());
-        let prior = self.crates.clone();
-        let krate = Rc::new(ProvidedCrate { llbc, state, prior });
+        let krate = Rc::new(ProvidedCrate { llbc, state });
         self.tables.cross.register(Rc::downgrade(&krate));
         krate
     }
@@ -543,44 +538,13 @@ impl ProvidedCrate {
     /// Run `f` over this crate's lowering context.
     fn lowering<R>(&self, tables: &ProviderTables, f: impl FnOnce(&CrateLowering<'_>) -> R) -> R {
         tables.with_static_addrs(|static_addrs| {
-            let prior_fat_dyn_callee =
-                |name_path: &str| self.lower_prior_fat_dyn_callee(tables, name_path);
             f(&CrateLowering::new(
                 &self.llbc,
                 static_addrs,
                 &tables.jitdriver_receiver_roots,
                 &self.state,
-                Some(&prior_fat_dyn_callee),
             ))
         })
-    }
-
-    /// Lower a fat-`&dyn` callee whose body lives in a crate already in
-    /// `prior` — whole-program graph visibility the per-crate extraction
-    /// splits apart. An ambiguous `name_path` in one crate answers
-    /// `None`, as [`GraphBodyProvider::source_for_name_path`] does.
-    fn lower_prior_fat_dyn_callee(
-        &self,
-        tables: &ProviderTables,
-        name_path: &str,
-    ) -> Option<FunctionGraph> {
-        for prior in self.prior.iter().rev() {
-            let mut found = None;
-            for fd in prior.llbc.iter_local_fns() {
-                if fd.item_meta.name_path() != name_path || !fd.has_unstructured_body() {
-                    continue;
-                }
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(fd.def_id);
-            }
-            let Some(def_id) = found else {
-                continue;
-            };
-            return prior.lowering(tables, |l| l.lower_fat_dyn_callee_local(def_id));
-        }
-        None
     }
 
     /// Build the body of the declaration `def_id` and stamp its header on
@@ -719,9 +683,7 @@ mod tests {
 
     use super::*;
     use crate::flowspace::model::Variable;
-    use crate::model::{
-        BlockId, CallTarget, ConcreteType, FunctionGraph, OpKind, SpaceOperation, VecFieldPart,
-    };
+    use crate::model::{BlockId, CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
 
@@ -1314,53 +1276,6 @@ mod tests {
         Some(Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
     }
 
-    fn call_names_get_strategy(target: &CallTarget) -> bool {
-        match target {
-            CallTarget::FunctionPath { segments, .. } => segments
-                .iter()
-                .any(|segment| segment == "w_dict_get_strategy"),
-            CallTarget::Method { name, .. } => name == "w_dict_get_strategy",
-            _ => false,
-        }
-    }
-
-    fn assert_strategy_getter_spliced(graph: &FunctionGraph) {
-        let still_calls_strategy = graph.blocks.iter().any(|block| {
-            block.operations.iter().any(|op| {
-                let OpKind::Call { target, .. } = &op.kind else {
-                    return false;
-                };
-                call_names_get_strategy(target)
-            })
-        });
-        assert!(
-            !still_calls_strategy,
-            "w_dict_get_strategy stayed a call\n{}",
-            graph.dump()
-        );
-        let has_imp_fat = graph.blocks.iter().any(|block| {
-            block.operations.iter().any(|op| match &op.kind {
-                OpKind::FieldRead { field, .. } => {
-                    field.name == "imp"
-                        && matches!(
-                            field.vec_part,
-                            Some(
-                                VecFieldPart::FatVtable
-                                    | VecFieldPart::FatLen
-                                    | VecFieldPart::FatData
-                            )
-                        )
-                }
-                _ => false,
-            })
-        });
-        assert!(
-            has_imp_fat,
-            "no FieldRead of imp tagged FatVtable/FatLen/FatData\n{}",
-            graph.dump()
-        );
-    }
-
     fn program_function<'a>(
         program: &'a SemanticProgram,
         module_path: &str,
@@ -1378,38 +1293,6 @@ mod tests {
                     .collect();
                 panic!("missing {module_path}::{name} in {names:?}")
             })
-    }
-
-    /// Interpreter callers of a pyre-object fat `&dyn` return splice the
-    /// earlier crate's body so `DictStrategyRef.imp` is two field reads.
-    #[test]
-    fn finditem_str_named_splices_the_cross_crate_strategy_getter() {
-        let Some(object_llbc) = load_llbc_if_present(OBJECT_LLBC) else {
-            return;
-        };
-        let Some(interp_llbc) = load_llbc_if_present(INTERP_LLBC) else {
-            return;
-        };
-        let mut provider = GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
-            &[],
-            HashMap::new(),
-            FuncObjDeclarations::default(),
-            Default::default(),
-        );
-        provider.lower_named_for_test(object_llbc, &["w_dict_get_strategy"]);
-        let program =
-            provider.lower_named_for_test(interp_llbc, &["finditem_str_named", "view_as_kwargs"]);
-        for name in ["finditem_str_named", "view_as_kwargs"] {
-            let function = program_function(&program, "baseobjspace", name);
-            let graph = function.lazy_graph().get().unwrap_or_else(|| {
-                panic!(
-                    "{}::{} body did not lower",
-                    function.module_path, function.name
-                )
-            });
-            assert_strategy_getter_spliced(graph);
-        }
     }
 
     fn producer(graph: &FunctionGraph, var_id: u64) -> Option<(BlockId, &SpaceOperation)> {
@@ -1447,41 +1330,85 @@ mod tests {
         }
     }
 
-    fn walk_imp_vec_part(
-        graph: &FunctionGraph,
+    fn call_leaf_name(target: &CallTarget) -> Option<&str> {
+        match target {
+            CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
+            CallTarget::Method { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn op_call_leaf(op: &SpaceOperation) -> Option<&str> {
+        match &op.kind {
+            OpKind::Call { target, .. } => call_leaf_name(target),
+            _ => None,
+        }
+    }
+
+    fn is_pair_slot_helper(leaf: &str) -> bool {
+        matches!(
+            leaf,
+            "ll_slice_len_slot_new"
+                | "ll_slice_len_slot_take"
+                | "ll_slice_len_slot_store"
+                | "ll_dyn_meta_slot_take"
+                | "ll_dyn_meta_slot_store"
+        )
+    }
+
+    fn unwrap_same_as<'a>(graph: &'a FunctionGraph, var: &'a Variable) -> &'a Variable {
+        if let Some((_, op)) = producer(graph, var.id()) {
+            match &op.kind {
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    return unwrap_same_as(graph, operand);
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("same_as") => {
+                    if let Some(src) = args.first().and_then(|arg| arg.as_variable()) {
+                        return unwrap_same_as(graph, src);
+                    }
+                }
+                _ => {}
+            }
+        }
+        var
+    }
+
+    /// Follow casts / `same_as` / block-argument links to the `Call` that
+    /// produced `var`. Phi predecessors must agree on the call leaf.
+    fn walk_to_producing_call<'a>(
+        graph: &'a FunctionGraph,
         block: BlockId,
         var: &Variable,
-        want: &[VecFieldPart],
         seen: &mut HashSet<(usize, u64)>,
-    ) -> bool {
+    ) -> Option<&'a SpaceOperation> {
         if !seen.insert((block.0, var.id())) {
-            return false;
+            return None;
         }
         if let Some((def_block, op)) = producer(graph, var.id()) {
             return match &op.kind {
-                OpKind::FieldRead { field, .. }
-                    if field.name == "imp"
-                        && field.vec_part.is_some_and(|part| want.contains(&part)) =>
-                {
-                    true
-                }
                 kind if is_cast_op(kind).is_some() => {
-                    walk_imp_vec_part(graph, def_block, is_cast_op(kind).unwrap(), want, seen)
+                    walk_to_producing_call(graph, def_block, is_cast_op(kind).unwrap(), seen)
                 }
-                _ => false,
+                OpKind::Call { .. } => Some(op),
+                _ => None,
             };
         }
         let Some(block_ref) = graph.blocks.get(block.0) else {
-            return false;
+            return None;
         };
         let preds = graph.predecessors(block);
         if preds.is_empty() {
-            return false;
+            return None;
         }
         let index = block_ref.inputargs.iter().position(|arg| arg == var);
-        preds.iter().all(|pred| {
+        let mut found: Option<&SpaceOperation> = None;
+        for pred in &preds {
             let Some(pred_block) = graph.blocks.get(pred.0) else {
-                return false;
+                return None;
             };
             let incoming: Vec<_> = pred_block
                 .exits
@@ -1489,17 +1416,68 @@ mod tests {
                 .filter(|link| link.target == block)
                 .collect();
             if incoming.is_empty() {
-                return false;
+                return None;
             }
-            incoming.iter().all(|link| {
+            for link in &incoming {
                 let src = if let Some(index) = index {
                     link.args.get(index).and_then(|arg| arg.as_variable())
                 } else {
                     Some(var)
                 };
-                src.is_some_and(|src| walk_imp_vec_part(graph, *pred, src, want, seen))
-            })
-        })
+                let Some(src) = src else {
+                    return None;
+                };
+                let Some(op) = walk_to_producing_call(graph, *pred, src, seen) else {
+                    return None;
+                };
+                match found {
+                    None => found = Some(op),
+                    Some(prev) if op_call_leaf(prev) == op_call_leaf(op) => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        found
+    }
+
+    /// The pair-ABI data call is the non-helper `Call` that received the
+    /// same slot `ll_dyn_meta_slot_take` later reads.
+    fn pair_abi_data_call_leaf(graph: &FunctionGraph, meta_op: &SpaceOperation) -> Option<String> {
+        let OpKind::Call { target, args, .. } = &meta_op.kind else {
+            return None;
+        };
+        if call_leaf_name(target) != Some("ll_dyn_meta_slot_take") {
+            return None;
+        }
+        let slot = args.first().and_then(|arg| arg.as_variable())?;
+        let slot_id = unwrap_same_as(graph, slot).id();
+        let mut found: Option<String> = None;
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let OpKind::Call { target, args, .. } = &op.kind else {
+                    continue;
+                };
+                let Some(leaf) = call_leaf_name(target) else {
+                    continue;
+                };
+                if is_pair_slot_helper(leaf) {
+                    continue;
+                }
+                let uses_slot = args.iter().any(|arg| {
+                    arg.as_variable()
+                        .is_some_and(|var| unwrap_same_as(graph, var).id() == slot_id)
+                });
+                if !uses_slot {
+                    continue;
+                }
+                match &found {
+                    None => found = Some(leaf.to_string()),
+                    Some(prev) if prev == leaf => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        found
     }
 
     fn assert_vtable_slot_indirect_call(
@@ -1508,7 +1486,10 @@ mod tests {
         method_name: &str,
     ) {
         let field_name = format!("method_{method_name}");
-        let expected_key = Some((trait_root.to_string(), method_name.to_string()));
+        let expected_key = Some(crate::model::IndirectFamilyKey::dyn_trait(
+            trait_root,
+            method_name,
+        ));
         let mut hits = 0usize;
         for block in &graph.blocks {
             for op in &block.operations {
@@ -1548,36 +1529,51 @@ mod tests {
                     "{trait_root}::{method_name} vtable owner_root"
                 );
                 let mut seen = HashSet::new();
-                assert!(
-                    walk_imp_vec_part(
-                        graph,
-                        block.id,
-                        base,
-                        &[VecFieldPart::FatLen, VecFieldPart::FatMeta],
-                        &mut seen
-                    ),
-                    "{field_name} base does not reach FatLen/FatMeta of imp\n{}",
+                let Some(meta_op) = walk_to_producing_call(graph, block.id, base, &mut seen) else {
+                    panic!("{field_name} base does not reach a Call\n{}", graph.dump());
+                };
+                assert_eq!(
+                    op_call_leaf(meta_op),
+                    Some("ll_dyn_meta_slot_take"),
+                    "{field_name} base does not reach ll_dyn_meta_slot_take\n{}",
                     graph.dump()
                 );
+                let data_leaf = pair_abi_data_call_leaf(graph, meta_op).unwrap_or_else(|| {
+                    panic!(
+                        "{trait_root}::{method_name} ll_dyn_meta_slot_take slot has no unique pair-ABI data call\n{}",
+                        graph.dump()
+                    )
+                });
                 let receiver = args.first().unwrap_or_else(|| {
                     panic!("{trait_root}::{method_name} IndirectCall has no args[0]")
                 });
                 let mut seen = HashSet::new();
-                assert!(
-                    walk_imp_vec_part(
-                        graph,
-                        block.id,
-                        receiver,
-                        &[VecFieldPart::FatData],
-                        &mut seen
-                    ),
-                    "{trait_root}::{method_name} args[0] does not reach FatData of imp\n{}",
+                let Some(data_op) = walk_to_producing_call(graph, block.id, receiver, &mut seen)
+                else {
+                    panic!(
+                        "{trait_root}::{method_name} args[0] does not reach a Call\n{}",
+                        graph.dump()
+                    );
+                };
+                assert_eq!(
+                    op_call_leaf(data_op),
+                    Some(data_leaf.as_str()),
+                    "{trait_root}::{method_name} args[0] does not reach {data_leaf}\n{}",
                     graph.dump()
                 );
+                let concrete = FunctionGraph::concretetype_of(base);
+                let OpKind::Call { result_ty, .. } = &meta_op.kind else {
+                    panic!(
+                        "{field_name} producer is not a Call: {:?}\n{}",
+                        meta_op.kind,
+                        graph.dump()
+                    );
+                };
                 assert_eq!(
-                    FunctionGraph::concretetype_of(base),
-                    ConcreteType::Signed,
-                    "vtable word must be an int so getfield_raw_i loads it"
+                    result_ty,
+                    &ValueType::Int,
+                    "vtable word must be an int so getfield_raw_i loads it; concretetype={concrete:?} result_ty={result_ty:?}\n{}",
+                    graph.dump()
                 );
             }
         }
@@ -1588,10 +1584,11 @@ mod tests {
         );
     }
 
-    /// Path B: a bodyless `dyn DictStrategy` method lowers to the same
-    /// `{vtable}.method_*` FieldRead plus `IndirectCall { family_key }` as
-    /// Path A's inline vtable-slot dispatch (`rclass.py` `getclsfield`,
-    /// `rpbc.py` `FunctionReprBase.call`).
+    /// Path B: a bodyless `dyn DictStrategy` method lowers to a
+    /// `{vtable}.method_*` FieldRead plus `IndirectCall { family_key }`
+    /// (`rclass.py` `getclsfield`, `rpbc.py` `FunctionReprBase.call`).
+    /// The vtable word is `ll_dyn_meta_slot_take` of the pair-ABI slot the
+    /// `&dyn` call filled; the receiver is that call's data word.
     ///
     /// `finditem_str_named`'s jitted shortcut calls
     /// `get_strategy().getitem_str_hashed` (`W_DictMultiObject.getitem_str`

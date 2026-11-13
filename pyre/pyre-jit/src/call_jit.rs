@@ -3427,12 +3427,17 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // recursive-portals (`bhimpl_recursive_call_r`) and the portal
     // reads the HEAP frame (`pyframe.py popvalue`). Bridge resume
     // already overlays stream slots (`reconstruct_inline_recipe`
-    // `overlay_stream_ref_slots`); do the same for every inner BH
-    // section before `_run_forever`.
+    // `overlay_stream_ref_slots`). Do the same for the guard's own
+    // frame and every inner BH section before `_run_forever`. A
+    // single-frame portal is that guard frame (`nextblackholeinterp`
+    // is None); skipping it leaves BINARY_SUBTRACT to pop locals
+    // off an empty merge-point stack (`consume_boxes` /
+    // `write_from_resume_data_partial`).
     {
         let mut interp: Option<&majit_metainterp::blackhole::BlackholeInterpreter> = Some(&bh);
+        let mut innermost = true;
         while let Some(cur) = interp {
-            if cur.nextblackholeinterp.is_some() {
+            if innermost || cur.nextblackholeinterp.is_some() {
                 if let Some(jc) = cur.jitcode.try_index() {
                     pyre_jit_trace::state::sync_inlined_bh_section_heap_frame(
                         jc as i32,
@@ -3443,6 +3448,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                     );
                 }
             }
+            innermost = false;
             interp = cur.nextblackholeinterp.as_deref();
         }
     }

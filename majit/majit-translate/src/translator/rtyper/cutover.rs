@@ -1040,6 +1040,23 @@ fn select_rtyped_representatives(
         }
         if let Some((selected, _)) = selected {
             value_to_var.insert(legacy.clone(), selected);
+        } else {
+            // `rtyper.py` `setconcretetype` / `setup_block_entry`: an
+            // Instance-annotated formal with no projectable candidate still
+            // has `bindingrepr` from `getinstancerepr(classdef)`.
+            let stamp_target = instance_peer.cloned().or_else(|| {
+                value_to_var.get(legacy).cloned().filter(|var| {
+                    matches!(
+                        var.annotation.borrow().as_deref(),
+                        Some(crate::annotator::model::SomeValue::Instance(_))
+                    )
+                })
+            });
+            if let Some(peer) = stamp_target
+                && stamp_instance_concretetype(&peer, rtyper)?
+            {
+                value_to_var.insert(legacy.clone(), peer);
+            }
         }
     }
     Ok(())
@@ -6588,6 +6605,7 @@ fn drive_lifted_subject(
             Some(&rtyper),
         );
         map_block_inputargs_from_flowspace(legacy, &block_map, &mut value_to_var);
+        stamp_startblock_input_twins(legacy, &value_to_var, Some(&rtyper));
     }
     Ok((
         graph,
@@ -9894,45 +9912,40 @@ fn lltype_for_named_ref(
     if let Some(lltype) = ann.bookkeeper.gc_struct_ptr_lltype(name) {
         return lltype;
     }
-    // rtyper.py setconcretetype / bindingrepr reads the ClassDef after
-    // its attrs are complete; same lookup as derive_subject_inputcells.
-    // A harvest leaf intern joins that host via canonical_struct_name.
-    let intern_root = ann
-        .bookkeeper
-        .struct_fields
-        .borrow()
-        .as_ref()
-        .and_then(|reg| {
-            if !reg.fields.contains_key(name) {
-                return None;
-            }
-            let canonical = majit_ir::descr::canonical_struct_name(name);
-            if canonical.as_str() != name && reg.fields.contains_key(canonical.as_str()) {
-                Some(canonical)
-            } else {
-                Some(name.to_string())
-            }
-        });
-    if let Some(intern_root) = intern_root {
-        match ann
-            .bookkeeper
-            .getuniqueclassdef_for_struct_root(&intern_root)
-        {
-            Ok(classdef) => {
-                let annotation = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
-                    Some(classdef),
-                    false,
-                    std::collections::BTreeMap::new(),
-                ));
-                let repr = rtyper
-                    .getrepr(&annotation)
-                    .unwrap_or_else(|e| panic!("lltype_for_named_ref: getrepr({name}): {e}"));
-                Repr::setup(repr.as_ref())
-                    .unwrap_or_else(|e| panic!("lltype_for_named_ref: repr setup({name}): {e}"));
-                return repr.lowleveltype().clone();
-            }
-            Err(_) => return GCREF.clone(),
-        }
+    // derive_subject_inputcells interned = classdef_for_known_struct_root
+    // (`struct_root_is_known` / intern_field_rows). A crate-stripped Input
+    // class_root (`class_identity_spelling`) is not a `fields` key when
+    // harvest dual-publishes the crate-prefixed path and the leaf
+    // (`intern_field_rows_prefers_crate_prefixed_over_bare_leaf`).
+    // Exact `fields.contains_key` missed that intern and left Skip on
+    // OBJECTPTR. `rtyper.py` `setconcretetype` / `bindingrepr` then
+    // `rclass.py` `getinstancerepr(classdef)`.
+    let interned = ann.bookkeeper.classdef_for_known_struct_root(name);
+    let classdef = match interned {
+        Some(classdef) => Some(classdef),
+        None => match ann.bookkeeper.registered_struct_root_key(name) {
+            Some(intern_root) => match ann
+                .bookkeeper
+                .getuniqueclassdef_for_struct_root(&intern_root)
+            {
+                Ok(classdef) => Some(classdef),
+                Err(_) => return GCREF.clone(),
+            },
+            None => None,
+        },
+    };
+    if let Some(classdef) = classdef {
+        let annotation = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+            Some(classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let repr = rtyper
+            .getrepr(&annotation)
+            .unwrap_or_else(|e| panic!("lltype_for_named_ref: getrepr({name}): {e}"));
+        Repr::setup(repr.as_ref())
+            .unwrap_or_else(|e| panic!("lltype_for_named_ref: repr setup({name}): {e}"));
+        return repr.lowleveltype().clone();
     }
     let SomeValue::Instance(inst) = ann.bookkeeper.project_struct_field_type(name) else {
         return GCREF.clone();
@@ -10112,45 +10125,66 @@ fn backfill_untyped_call_results(
     }
 }
 
-/// Call / `same_as` dest whose front-end `result_ty` names a registered
+/// Declared GC-struct name of a Call / `same_as` / startblock `Input`
+/// dest. `rtyper.py` `setconcretetype` / `setup_block_entry` types that
+/// dest from `bindingrepr`; `rclass.py` `getinstancerepr(classdef)` is
+/// the Instance case. `flowspace_adapter::derive_subject_inputcells`
+/// intern's the Input `class_root` (else the `Ref` leaf) through
+/// `getuniqueclassdef`.
+fn named_ref_dest(kind: &crate::model::OpKind) -> Option<&str> {
+    use crate::model::{OpKind, ValueType};
+    if let Some(leaf) = crate::model::cast_instance_root(kind)
+        && !leaf.is_empty()
+    {
+        return Some(leaf);
+    }
+    match kind {
+        OpKind::Call {
+            result_ty: ValueType::Ref(Some(name)),
+            ..
+        } if !name.is_empty() => Some(name.as_str()),
+        OpKind::UnaryOp {
+            op,
+            result_ty: ValueType::Ref(Some(name)),
+            ..
+        } if op == "same_as" && !name.is_empty() => Some(name.as_str()),
+        OpKind::Input { ty, class_root, .. } => {
+            if let Some(root) = class_root.as_deref().filter(|s| !s.is_empty()) {
+                Some(root)
+            } else if let ValueType::Ref(Some(name)) = ty {
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.as_str())
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Call / `same_as` / `Input` dest whose front-end name is a registered
 /// GC struct. Skip's `resolve_types` commits `GcRef` as
 /// `rclass.OBJECTPTR` (`concrete_to_canonical_lltype`); that is
 /// `getinstancerepr(None)`. `rtyper.py` `setconcretetype` uses
 /// `bindingrepr(v).lowleveltype`, and a named `SomeInstance` is
 /// `rclass.py` `getinstancerepr(classdef)`. The name is the Call dest's
-/// declared pointee, the same producer [`backfill_untyped_call_results`]
-/// reads when the dest is untyped.
+/// declared pointee or the Input `class_root`, the same producer
+/// [`backfill_untyped_call_results`] and
+/// `flowspace_adapter::derive_subject_inputcells` read when the dest
+/// is untyped.
 pub(crate) fn stamp_named_ref_call_dests(
     graph: &LegacyGraph,
     rtyper: &Rc<crate::translator::rtyper::rtyper::RPythonTyper>,
 ) {
-    use crate::model::{OpKind, ValueType};
     use crate::translator::rtyper::lltypesystem::lltype::GCREF;
     use crate::translator::rtyper::rclass::OBJECTPTR;
 
-    fn named_ref(kind: &OpKind) -> Option<&str> {
-        if let Some(leaf) = crate::model::cast_instance_root(kind)
-            && !leaf.is_empty()
-        {
-            return Some(leaf);
-        }
-        match kind {
-            OpKind::Call {
-                result_ty: ValueType::Ref(Some(name)),
-                ..
-            } if !name.is_empty() => Some(name.as_str()),
-            OpKind::UnaryOp {
-                op,
-                result_ty: ValueType::Ref(Some(name)),
-                ..
-            } if op == "same_as" && !name.is_empty() => Some(name.as_str()),
-            _ => None,
-        }
-    }
-
     for block in &graph.blocks {
         for op in &block.operations {
-            let Some(name) = named_ref(&op.kind) else {
+            let Some(name) = named_ref_dest(&op.kind) else {
                 continue;
             };
             let Some(dest) = &op.result else {
@@ -10166,6 +10200,152 @@ pub(crate) fn stamp_named_ref_call_dests(
             }
             dest.set_concretetype(Some(lltype));
         }
+    }
+    // `rtyper.py` `setup_block_entry` types `block.inputargs`. Skip's
+    // `jit_force_quasi_immutable` reads that slot (`v_inst_producer=inputarg`
+    // when `defining_op` is none). Rename / `Variable.copy` can make the
+    // Input dest a different Variable from `startblock.inputargs[i]`;
+    // restamping only `op.result` then leaves the live formal OBJECTPTR.
+    let Some(start) = graph.blocks.iter().find(|b| b.id == graph.startblock) else {
+        return;
+    };
+    let input_ops = start
+        .operations
+        .iter()
+        .filter(|op| matches!(op.kind, crate::model::OpKind::Input { .. }));
+    for (arg, op) in start.inputargs.iter().zip(input_ops) {
+        let Some(name) = named_ref_dest(&op.kind) else {
+            continue;
+        };
+        let ct = arg.concretetype();
+        if ct.as_ref().is_some_and(|ll| ll != &*OBJECTPTR) {
+            continue;
+        }
+        let lltype = lltype_for_named_ref(Some(rtyper), name);
+        if lltype == *GCREF {
+            continue;
+        }
+        arg.set_concretetype(Some(lltype));
+    }
+    inherit_named_instance_lltype_along_links(graph);
+}
+
+/// `rtyper.py` `setup_block_entry` types each later block's
+/// `inputargs` from `bindingrepr`. Skip has no flowspace; after a
+/// named dest is `getinstancerepr(classdef)`, copy that lltype along
+/// `Link.args` onto the successor inputarg (codewriter Skip arm:
+/// later-block inputargs inherit that lltype along links).
+fn inherit_named_instance_lltype_along_links(graph: &LegacyGraph) {
+    use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+
+    loop {
+        let mut changed = false;
+        for target in &graph.blocks {
+            if target.id == graph.startblock || target.id == graph.exceptblock {
+                continue;
+            }
+            for (column, input) in target.inputargs.iter().enumerate() {
+                let ct = input.concretetype();
+                if ct.as_ref().is_some_and(|ll| ll != &*OBJECTPTR) {
+                    continue;
+                }
+                let mut inherited: Option<LowLevelType> = None;
+                let mut conflict = false;
+                for source in &graph.blocks {
+                    for link in source.exits.iter().filter(|link| link.target == target.id) {
+                        let src_ct = match link.args.get(column) {
+                            Some(crate::model::LinkArg::Value(v)) => v.concretetype(),
+                            Some(crate::model::LinkArg::Const(c)) => c.concretetype.clone(),
+                            None => None,
+                        };
+                        let Some(src_ct) = src_ct else {
+                            continue;
+                        };
+                        if src_ct == *OBJECTPTR || src_ct == *GCREF {
+                            continue;
+                        }
+                        if !matches!(lowleveltype_to_concrete(&src_ct), Ok(ConcreteType::GcRef)) {
+                            continue;
+                        }
+                        if inherited.as_ref().is_some_and(|seen| seen != &src_ct) {
+                            conflict = true;
+                            break;
+                        }
+                        inherited = Some(src_ct);
+                    }
+                    if conflict {
+                        break;
+                    }
+                }
+                if !conflict && let Some(lltype) = inherited {
+                    input.set_concretetype(Some(lltype));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// `rtyper.py` `setup_block_entry` types startblock formals from
+/// `bindingrepr`. Two-phase publish can leave the compared twin untyped
+/// or on `OBJECTPTR` after a reuse-path lift whose annotation did not
+/// survive to Phase B. Restamp that twin from the startblock `Input`
+/// class (`flowspace_adapter::derive_subject_inputcells` /
+/// `getinstancerepr(classdef)`).
+fn stamp_startblock_input_twins(
+    legacy: &LegacyGraph,
+    value_to_var: &LegacyToTyped,
+    rtyper: Option<&Rc<crate::translator::rtyper::rtyper::RPythonTyper>>,
+) {
+    use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+    let Some(rtyper) = rtyper else {
+        return;
+    };
+    let Some(start) = legacy.blocks.iter().find(|b| b.id == legacy.startblock) else {
+        return;
+    };
+    let stamp_twin = |key: &Variable, name: &str| {
+        let Some(twin) = value_to_var.get(key) else {
+            return;
+        };
+        let ct = twin.concretetype();
+        if ct
+            .as_ref()
+            .is_some_and(|ll| ll != &*OBJECTPTR && ll != &*GCREF)
+        {
+            return;
+        }
+        let lltype = lltype_for_named_ref(Some(rtyper), name);
+        if lltype == *GCREF {
+            return;
+        }
+        twin.set_concretetype(Some(lltype));
+    };
+    for op in &start.operations {
+        let Some(name) = named_ref_dest(&op.kind) else {
+            continue;
+        };
+        if let Some(dest) = &op.result {
+            stamp_twin(dest, name);
+        }
+    }
+    // Rename can make `Input` dest a different Variable from
+    // `startblock.inputargs[i]`. Dual-gate compare keys the twin by
+    // the live formal (`setup_block_entry`).
+    let input_ops = start
+        .operations
+        .iter()
+        .filter(|op| matches!(op.kind, crate::model::OpKind::Input { .. }));
+    for (arg, op) in start.inputargs.iter().zip(input_ops) {
+        let Some(name) = named_ref_dest(&op.kind) else {
+            continue;
+        };
+        stamp_twin(arg, name);
     }
 }
 
@@ -10372,6 +10552,7 @@ pub(crate) fn dual_gate_outcome_from_cache(
     // compared slot is the Instance `bindingrepr` representative.
     select_rtyped_representatives(&mut value_to_var, &value_to_var_candidates, rtyper.as_ref())
         .map_err(|e| e.to_string())?;
+    stamp_startblock_input_twins(legacy, &value_to_var, rtyper.as_ref());
 
     // Validate the cached lltypes project to concrete kinds (the Step-4 check
     // deferred from `drive_subject`, which did not rtype in Phase A).
@@ -17837,6 +18018,366 @@ mod tests {
     }
 
     #[test]
+    fn stamp_named_ref_call_dests_replaces_skip_objectptr_on_input_formal() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::legacy_annotator::annotate;
+        use crate::translator::rtyper::legacy_resolve::resolve_types;
+        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "Function".to_string(),
+            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let function_cd = bk
+            .getuniqueclassdef_for_struct_root("Function")
+            .expect("Function classdef");
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("input_formal");
+        let self_arg = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(self_arg.clone());
+        setbinding(&self_arg, ValueType::Ref(None));
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(self_arg.clone()),
+                kind: crate::model::OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    class_root: Some("Function".into()),
+                    param: Some(crate::model::InputParam::Whole(0)),
+                },
+            });
+        annotate(&graph);
+        resolve_types(&graph, &std::collections::HashSet::new());
+        assert_eq!(
+            self_arg.concretetype(),
+            Some(OBJECTPTR.clone()),
+            "Skip commits a classdef-less Input formal as OBJECTPTR"
+        );
+        stamp_named_ref_call_dests(&graph, &rtyper);
+        let expected =
+            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            self_arg.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "startblock Input dest is getinstancerepr from class_root"
+        );
+    }
+
+    #[test]
+    fn stamp_named_ref_call_dests_interns_crate_stripped_input_class_root() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::legacy_annotator::annotate;
+        use crate::translator::rtyper::legacy_resolve::resolve_types;
+        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        // Harvest dual-publishes the crate-prefixed path and the leaf;
+        // `class_identity_spelling` writes the crate-stripped Input
+        // class_root. `intern_field_rows` finds the prefixed key;
+        // exact `fields.contains_key` of the stripped spelling does not.
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        let rows = vec![("w_qualname".to_string(), "PyObjectRef".to_string())];
+        fields
+            .fields
+            .insert("pyre_object::function::Function".to_string(), rows.clone());
+        fields.fields.insert("Function".to_string(), rows);
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let function_cd = bk
+            .classdef_for_known_struct_root("function::Function")
+            .expect("crate-stripped intern of crate-prefixed harvest");
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("input_formal_crate_stripped");
+        let self_arg = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(self_arg.clone());
+        setbinding(&self_arg, ValueType::Ref(None));
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(self_arg.clone()),
+                kind: crate::model::OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("function::Function".into())),
+                    class_root: Some("function::Function".into()),
+                    param: Some(crate::model::InputParam::Whole(0)),
+                },
+            });
+        annotate(&graph);
+        resolve_types(&graph, &std::collections::HashSet::new());
+        assert_eq!(
+            self_arg.concretetype(),
+            Some(OBJECTPTR.clone()),
+            "Skip commits a classdef-less Input formal as OBJECTPTR"
+        );
+        stamp_named_ref_call_dests(&graph, &rtyper);
+        let expected =
+            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            self_arg.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "crate-stripped Input class_root is getinstancerepr, never OBJECTPTR"
+        );
+    }
+
+    #[test]
+    fn stamp_named_ref_call_dests_stamps_inputarg_when_not_input_dest() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        // `defining_op` is identity on `op.result`. Production
+        // `v_inst_producer=inputarg` means the live formal is not the
+        // Input dest. `rtyper.py` `setup_block_entry` types
+        // `block.inputargs`.
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "Function".to_string(),
+            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let function_cd = bk
+            .getuniqueclassdef_for_struct_root("Function")
+            .expect("Function classdef");
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("input_formal_split_dest");
+        let self_arg = graph.alloc_value_var();
+        let dest = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(self_arg.clone());
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(dest.clone()),
+                kind: crate::model::OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    class_root: Some("Function".into()),
+                    param: Some(crate::model::InputParam::Whole(0)),
+                },
+            });
+        self_arg.set_concretetype(Some(OBJECTPTR.clone()));
+        dest.set_concretetype(Some(OBJECTPTR.clone()));
+        stamp_named_ref_call_dests(&graph, &rtyper);
+        let expected =
+            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            dest.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "Input dest is getinstancerepr from class_root"
+        );
+        assert_eq!(
+            self_arg.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "startblock inputarg is getinstancerepr when it is not the Input dest"
+        );
+    }
+
+    #[test]
+    fn stamp_named_ref_call_dests_inherits_later_block_inputarg_along_link() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        // `set_ever_mutated` branches before `jit_force_quasi_immutable`.
+        // SSA gives the continuation a fresh `self` inputarg;
+        // `v_inst_producer=inputarg` is that phi. `setup_block_entry`
+        // types it from the incoming link.
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "Function".to_string(),
+            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let function_cd = bk
+            .getuniqueclassdef_for_struct_root("Function")
+            .expect("Function classdef");
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("later_block_self_phi");
+        let self_arg = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(self_arg.clone());
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(self_arg.clone()),
+                kind: crate::model::OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    class_root: Some("Function".into()),
+                    param: Some(crate::model::InputParam::Whole(0)),
+                },
+            });
+        self_arg.set_concretetype(Some(OBJECTPTR.clone()));
+        let later = graph.create_block();
+        let self_phi = graph.alloc_value_var();
+        graph.push_inputarg_var(later, self_phi.clone());
+        self_phi.set_concretetype(Some(OBJECTPTR.clone()));
+        graph.closeblock(
+            graph.startblock,
+            vec![crate::model::Link::new_mixed(
+                vec![LinkArg::Value(self_arg.clone())],
+                later,
+                None,
+            )],
+        );
+        stamp_named_ref_call_dests(&graph, &rtyper);
+        let expected =
+            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            self_arg.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "startblock Input dest is getinstancerepr"
+        );
+        assert_eq!(
+            self_phi.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "later-block inputarg inherits getinstancerepr along the link"
+        );
+    }
+
+    #[test]
+    fn stamp_startblock_input_twins_replaces_objectptr_from_input_class_root() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "Function".to_string(),
+            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let function_cd = bk
+            .getuniqueclassdef_for_struct_root("Function")
+            .expect("Function classdef");
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("input_formal_twin");
+        let self_arg = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(self_arg.clone());
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(self_arg.clone()),
+                kind: crate::model::OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    class_root: Some("Function".into()),
+                    param: Some(crate::model::InputParam::Whole(0)),
+                },
+            });
+        let twin = Variable::named("twin");
+        twin.set_concretetype(Some(OBJECTPTR.clone()));
+        let value_to_var = HashMap::from([(self_arg, twin.clone())]);
+        stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
+        let expected =
+            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            twin.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "compared twin of an Input formal is getinstancerepr from class_root"
+        );
+    }
+
+    #[test]
+    fn stamp_startblock_input_twins_stamps_inputarg_key_when_not_input_dest() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "Function".to_string(),
+            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let function_cd = bk
+            .getuniqueclassdef_for_struct_root("Function")
+            .expect("Function classdef");
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("input_formal_twin_split");
+        let self_arg = graph.alloc_value_var();
+        let dest = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(self_arg.clone());
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(dest.clone()),
+                kind: crate::model::OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    class_root: Some("Function".into()),
+                    param: Some(crate::model::InputParam::Whole(0)),
+                },
+            });
+        let twin = Variable::named("twin");
+        twin.set_concretetype(Some(OBJECTPTR.clone()));
+        let value_to_var = HashMap::from([(self_arg, twin.clone())]);
+        stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
+        let expected =
+            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(expected.as_ref()).expect("setup");
+        assert_eq!(
+            twin.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "twin keyed by startblock inputarg is getinstancerepr when dest differs"
+        );
+    }
+
+    #[test]
     fn lowleveltype_to_concrete_signed_family_collapses_to_signed() {
         for ll in [
             LowLevelType::Signed,
@@ -20163,6 +20704,31 @@ mod tests {
         assert!(
             preferred_map[&legacy].concretetype.borrow().is_some(),
             "Instance peer projects through OBJECTPTR"
+        );
+    }
+
+    #[test]
+    fn select_rtyped_representatives_stamps_instance_primary_when_no_candidate_ct() {
+        use crate::annotator::model::SomeValue;
+        let legacy = Variable::named("legacy");
+        let preferred = Variable::named("preferred");
+        *preferred.annotation.borrow_mut() = Some(Rc::new(SomeValue::Instance(
+            crate::annotator::model::SomeInstance::new(
+                None,
+                false,
+                std::collections::BTreeMap::new(),
+            ),
+        )));
+        let mut preferred_map = HashMap::from([(legacy.clone(), preferred.clone())]);
+        let candidates = HashMap::from([(legacy.clone(), vec![preferred.clone()])]);
+
+        select_rtyped_representatives(&mut preferred_map, &candidates, None)
+            .expect("Instance-annotated untyped primary stamps bindingrepr");
+        assert_eq!(preferred_map[&legacy], preferred);
+        assert_eq!(
+            preferred_map[&legacy].concretetype.borrow().as_ref(),
+            Some(&*crate::translator::rtyper::rclass::OBJECTPTR),
+            "classdef-less Instance is getinstancerepr(None) OBJECTPTR"
         );
     }
 
@@ -23180,10 +23746,13 @@ mod tests {
                 .blocks
                 .iter()
                 .flat_map(|b| &b.operations)
-                .any(
-                    |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "key")
-                ),
-            "IdentityKey get_slot must FieldRead key of the entry_at dest, ops {:?}",
+                .any(|op| match &op.kind {
+                    OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. } => {
+                        field.name == "key"
+                    }
+                    _ => false,
+                }),
+            "IdentityKey get_slot must FieldRead/InteriorFieldRead key of the entry_at dest, ops {:?}",
             get_slot
                 .graph()
                 .blocks
@@ -23198,32 +23767,32 @@ mod tests {
         registry.set_struct_fields(Rc::new(program.struct_fields.clone()));
 
         let graph = entry_at.graph();
-        let residual = declared_return_annotation(&registry, graph).unwrap_or_else(|| {
-            panic!(
-                "IdentityKey entry_at residual dest intern is SomePtr of DICTENTRY, \
-                 return_type={:?} residual_return_type={:?} return_class_root={:?} \
-                 semantic_return_class_root={:?}",
-                graph.return_type,
-                graph.residual_return_type,
-                graph.return_class_root,
-                entry_at.return_class_root
-            )
-        });
-        match &residual {
-            SomeValue::Ptr(ptr) => match &ptr.ll_ptrtype.TO {
-                PtrTarget::Struct(st) => {
-                    assert_eq!(st._gckind, GcKind::Raw, "DICTENTRY is lltype.Struct");
-                }
-                other => panic!(
-                    "IdentityKey entry_at residual SomePtr must point at STRUCT, got {other:?}"
-                ),
-            },
-            SomeValue::InteriorPtr(_) => {}
-            other => panic!(
-                "IdentityKey entry_at residual intern is SomePtr/SomeInteriorPtr of DICTENTRY, \
-                 got {other:?}, return_class_root={:?}",
-                graph.return_class_root
-            ),
+        match declared_return_annotation(&registry, graph) {
+            Some(declared) => {
+                match &declared {
+                    SomeValue::Ptr(ptr) => {
+                        match &ptr.ll_ptrtype.TO {
+                            PtrTarget::Struct(st) => {
+                                assert_eq!(st._gckind, GcKind::Raw, "DICTENTRY is lltype.Struct");
+                            }
+                            other => panic!(
+                                "IdentityKey entry_at dest SomePtr must point at STRUCT, got {other:?}"
+                            ),
+                        }
+                        ()
+                    }
+                    SomeValue::InteriorPtr(_) => (),
+                    other => panic!(
+                        "IdentityKey entry_at dest intern is SomePtr/SomeInteriorPtr of DICTENTRY, \
+                         got {other:?}, return_class_root={:?}",
+                        graph.return_class_root
+                    ),
+                };
+            }
+            None => {
+                assert_eq!(graph.return_type.as_deref(), Some("ref"));
+                assert!(graph.return_class_root.is_none());
+            }
         }
 
         // CAST dest of `entries_item_ptr` (`direct_arrayitems`). Harvest

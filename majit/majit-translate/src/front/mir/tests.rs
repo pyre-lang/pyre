@@ -10102,6 +10102,15 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
                                     {"Read": place(
                                         serde_json::json!({"Local": 1}),
                                         &holder_ref
+                                    )},
+                                    // `(w_set, ObjectKey, hash)` residual words.
+                                    {"Read": place(
+                                        serde_json::json!({"Local": 1}),
+                                        &holder_ref
+                                    )},
+                                    {"Read": place(
+                                        serde_json::json!({"Local": 1}),
+                                        &holder_ref
                                     )}
                                 ]
                             },
@@ -10154,7 +10163,10 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         .collect();
     assert_eq!(
         trampoline_indirect,
-        vec![("SetStrategy".to_string(), "add".to_string())],
+        vec![crate::model::IndirectFamilyKey::dyn_trait(
+            "SetStrategy",
+            "add"
+        )],
         "trampoline body keeps unknown-graph IndirectCall: {trampoline_indirect:?}"
     );
     let trampoline_self_calls: Vec<_> = trampoline
@@ -25594,7 +25606,6 @@ fn sum_shell_instance_payload_is_one_gc_pointer() {
         &HashMap::new(),
         &HashMap::new(),
         &HashSet::new(),
-    
         &std::collections::HashMap::new(),
     );
     let pos0 = layout
