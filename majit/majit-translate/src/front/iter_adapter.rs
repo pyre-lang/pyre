@@ -4276,7 +4276,6 @@ mod tests {
             fun_decl_id: None,
             generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
-            generic_rust_args: Vec::new(),
         }
     }
 
@@ -4299,7 +4298,6 @@ mod tests {
             fun_decl_id: None,
             generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
-            generic_rust_args: Vec::new(),
         }
     }
 
@@ -4333,7 +4331,6 @@ mod tests {
                         fun_decl_id: None,
                         generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -4521,7 +4518,6 @@ mod tests {
                         fun_decl_id: None,
                         generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
