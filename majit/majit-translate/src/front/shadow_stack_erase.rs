@@ -73,8 +73,8 @@ use std::time::Instant;
 
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
-    CallFunc, FunDecl, Local, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue,
-    Statement, StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured,
+    CallFunc, FunDecl, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue, SpanRef,
+    Statement, StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured, UnwindKind,
     operand_json_place, splice_call_site,
 };
 use serde_json::{Value, json};
@@ -124,31 +124,50 @@ enum Leaf {
     GuardNew,
     /// `DictOperationGuard::root(k)`: Get of the k-th slot this guard published.
     GuardRoot,
+    /// `slot_top_ref`: the argument is a slot handle; answer the held frame.
+    SlotTop,
+    /// `cache_root_stack_slot`: write the TLS slot into a Cell. Dead in jitcode.
+    CacheSlot,
+    /// `slot_from_cached` / `shadow_stack_slot`: the slot handle. Dead once
+    /// a reload answers the frame the body already holds.
+    ResolveSlot,
+    /// `shadow_stack::push`: dest is the slot index, the value occupies that
+    /// slot. Distinct from `Pin`, whose dest is the value itself.
+    PushIndex,
+    /// `gc_current_object_address`: dest is a copy of the argument. A jitcode
+    /// already roots the live word on the jitframe gcmap, so the query is
+    /// `gc_restore_root` identity (`history.py` `getkind` of the GCREF).
+    Identity,
     /// Touches the stack in a way this pass does not model.
     Unmodeled,
 }
 
-/// Leaves that do not publish pins a callee could index: the cached-slot
-/// family, the top-slot reloads the erase answers from the held frame, and
-/// the address identity. Every other classified leaf keeps the
-/// leftover-callee gate (`_fix_graph_after_inlining`).
-fn leaf_publishes_no_pins(leaf: Leaf) -> bool {
+fn leaf_is_bracket(leaf: Leaf) -> bool {
     matches!(
         leaf,
-        Leaf::CacheSlot | Leaf::ResolveSlot | Leaf::SlotTop | Leaf::ReloadTop | Leaf::Identity
+        Leaf::Open
+            | Leaf::Close
+            | Leaf::Base
+            | Leaf::Len
+            | Leaf::Pin
+            | Leaf::Publish
+            | Leaf::Normalize
+            | Leaf::NormalizeMoved
+            | Leaf::Get
+            | Leaf::Set
+            | Leaf::PushIndex
+            | Leaf::Unmodeled
     )
 }
 
 /// Leaves that do not read or write a slot index. A refused bracket plan
 /// still rewrites these: the jitframe gcmap already roots the live word
 /// (`gc_restore_root` identity; `shadowstack.py` `push_roots` / `pop_roots`
-/// never reach jitcode). ReloadTop restores a proven saved slot
-/// (`shadowcolor.py` `postprocess_double_check`) and stays on the full
-/// plan. Cached-slot handles stay on the full plan: rewriting them
-/// independently would drop the handle while an unclassified use of it
+/// never reach jitcode). Cached-slot handles stay on the full plan: rewriting
+/// them independently would drop the handle while an unclassified use of it
 /// remains.
 fn leaf_is_depth_independent(leaf: Leaf) -> bool {
-    matches!(leaf, Leaf::Identity)
+    matches!(leaf, Leaf::Identity | Leaf::ReloadTop)
 }
 
 /// Classify a `gc_roots` callee, and say whether it takes the guard as
@@ -167,8 +186,59 @@ fn classify_call(
     let path = fd.item_meta.name_path_str();
     let segments: Vec<&str> = path.split("::").collect();
     let leaf = *segments.last()?;
+    // Cached-slot family of `gc_enter_roots_frame`. Other `shadow_stack`
+    // callees (walkers, jitframe stack, `push` / `pop_to`) stay unclassified:
+    // this module is not the RootScope bracket, and treating an unknown
+    // leaf as Unmodeled would refuse a body that also reloads the frame.
+    // A use of a slot handle in an unclassified call is reported with that
+    // call's path, or looked through when the callee body erases.
+    if segments.contains(&"shadow_stack") {
+        let method = segments
+            .iter()
+            .any(|s| s.starts_with('<') || s.starts_with('{'));
+        // Free-fn `push` / `get` / `pop_to` are the slot ops gctransform
+        // never puts in a jitcode. Methods on a slot handle
+        // (`ShadowStackSlot::push`) and `push_jf` stay unclassified:
+        // those are a different stack.
+        if method {
+            let kind = match leaf {
+                "cache_root_stack_slot" => Leaf::CacheSlot,
+                "slot_from_cached" | "shadow_stack_slot" => Leaf::ResolveSlot,
+                "slot_top_ref" => Leaf::SlotTop,
+                "top_ref" => Leaf::ReloadTop,
+                _ => return None,
+            };
+            return Some((kind, true));
+        }
+        let kind = match leaf {
+            "cache_root_stack_slot" => Leaf::CacheSlot,
+            "slot_from_cached" | "shadow_stack_slot" => Leaf::ResolveSlot,
+            "slot_top_ref" => Leaf::SlotTop,
+            "top_ref" => Leaf::ReloadTop,
+            "push" => Leaf::PushIndex,
+            "get" => Leaf::Get,
+            "pop_to" | "try_pop_to" => Leaf::Close,
+            _ => return None,
+        };
+        return Some((kind, false));
+    }
+    // `majit_gc::gc_current_object_address`: the jitframe gcmap already
+    // holds the live word, so a jitcode copies the argument. The
+    // in-window twin keeps the range compare; only this identity query
+    // is a restore.
+    if leaf == "gc_current_object_address" && segments.contains(&"majit_gc") {
+        return Some((Leaf::Identity, false));
+    }
     let names_type = |ty: &majit_charon_reader::ullbc::TyRef, name: &str| {
-        super::tyref_class_root(ty, llbc).is_some_and(|root| root.rsplit("::").next() == Some(name))
+        if super::tyref_class_root(ty, llbc)
+            .is_some_and(|root| root.rsplit("::").next() == Some(name))
+        {
+            return true;
+        }
+        name == super::ROOT_SCOPE_TYPE
+            && super::output_adt_def_id_free(ty, llbc)
+                .and_then(|id| llbc.type_by_id(id))
+                .is_some_and(|t| super::gc_root_scope_type_path(&t.item_meta.name_path()))
     };
     let receiver_ty = match call.args.first() {
         Some(Operand::Copy(p) | Operand::Move(p)) => Some(&p.ty),
@@ -177,12 +247,9 @@ fn classify_call(
     // `DictOperationGuard` lives in `dictmultiobject`, not `gc_roots`.
     // Charon names the slice constructor `dictmultiobject::<Impl>::new` and
     // the residual ABI `new0`..`new3`; the type is read off the destination
-    // (and the receiver for `root`). Gate the dest/receiver type walk on
-    // the leaf: `names_type` of every `Call` dest used to force the
-    // class-root table on ordinary `new`.
-    if dict_operation_guard_ctor_leaf(leaf)
-        && (segments.contains(&"DictOperationGuard")
-            || names_type(&call.dest.ty, "DictOperationGuard"))
+    // (and the receiver for `root`).
+    if (names_type(&call.dest.ty, "DictOperationGuard") && dict_operation_guard_ctor_leaf(leaf))
+        || (dict_operation_guard_ctor_leaf(leaf) && segments.contains(&"DictOperationGuard"))
     {
         return Some((Leaf::GuardNew, false));
     }
@@ -193,6 +260,7 @@ fn classify_call(
         match leaf {
             "root" => return Some((Leaf::GuardRoot, true)),
             "drop" | "drop_in_place" => return Some((Leaf::Close, true)),
+            "new" | "new0" | "new1" | "new2" | "new3" => {}
             _ => {}
         }
     }
@@ -281,1006 +349,30 @@ fn classify_call(
     Some((kind, false))
 }
 
-/// Free `majit_gc::shadow_stack::{push,get,pop_to,try_pop_to}`. Methods
-/// (`ShadowStackSlot::push`, `OwnerRootGuard::get`) carry an `Impl`
-/// segment; `gc_roots` wrappers (`shadow_stack_get`) live in that module
-/// and keep the modeled spelling.
-fn classify_raw_shadow_stack_leaf(fd: &FunDecl) -> Option<Leaf> {
-    if fd.item_meta.name.iter().any(|s| s.is_impl()) {
-        return None;
-    }
-    let path = fd.item_meta.name_path_str();
-    let mut segs = path.rsplit("::");
-    let leaf = segs.next()?;
-    let parent = segs.next()?;
-    if parent != "shadow_stack" {
-        return None;
-    }
-    if path.split("::").any(|s| s == super::ROOT_SCOPE_MODULE) {
-        return None;
-    }
+/// Slice constructor `new` and the residual-ABI `new0`..`new3`.
+fn dict_operation_guard_ctor_leaf(leaf: &str) -> bool {
+    matches!(leaf, "new" | "new0" | "new1" | "new2" | "new3")
+}
+
+/// Extra pins besides `obj` for `new0`..`new3`. The slice constructor
+/// `new` is not an arity form.
+fn dict_operation_guard_arity_extra(leaf: &str) -> Option<usize> {
     match leaf {
-        "push" => Some(Leaf::RawPush),
-        "get" => Some(Leaf::RawGet),
-        "pop_to" | "try_pop_to" => Some(Leaf::RawPopTo),
+        "new0" => Some(0),
+        "new1" => Some(1),
+        "new2" => Some(2),
+        "new3" => Some(3),
         _ => None,
     }
 }
 
-fn is_raw_stack_leaf(leaf: Leaf) -> bool {
-    matches!(leaf, Leaf::RawPush | Leaf::RawGet | Leaf::RawPopTo)
-}
-
-/// ADT def_id of `ty`, peeling `Ref` / `RawPtr`. Used to match a Drop
-/// receiver (`&mut T` / `*mut T`) to the constructor's returned `T`.
-fn tyref_adt_def_id_peeled(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
-    if let Some(id) = super::output_adt_def_id_free(ty, llbc) {
-        return Some(id);
-    }
-    let node = super::tyref_node(ty, llbc)?;
-    let node = super::strip_ty_wrappers(node, llbc)?;
-    if let Some(id) = super::adt_node_def_id(node) {
-        return Some(id);
-    }
-    let inner = node.as_object()?.get("RawPtr")?.as_array()?.first()?;
-    let inner = super::strip_ty_wrappers(inner, llbc)?;
-    super::adt_node_def_id(inner)
-}
-
-/// Locals that `Use`-copy a seed, closed under forward-reachable assigns.
-fn close_use_copies(body: &Unstructured, llbc: &Llbc, seeds: &mut HashSet<usize>) {
-    let forward = super::forward_reachable_mask(llbc, body);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (bb, block) in body.body().iter().enumerate() {
-            if !forward.get(bb).copied().unwrap_or(false) {
-                continue;
-            }
-            for stmt in &block.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let Some(dest) = place_local(place) else {
-                    continue;
-                };
-                if seeds.contains(&dest) {
-                    continue;
-                }
-                let from = match rvalue {
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
-                        place_local(src).filter(|l| seeds.contains(l))
-                    }
-                    _ => None,
-                };
-                if from.is_some() {
-                    seeds.insert(dest);
-                    changed = true;
-                }
-            }
-        }
-    }
-}
-
-fn local_flows_to_return(body: &Unstructured, llbc: &Llbc, local: usize) -> bool {
-    if local == 0 {
-        return true;
-    }
-    let mut copies = HashSet::from([local]);
-    close_use_copies(body, llbc, &mut copies);
-    copies.contains(&0)
-}
-
-/// Unique `RawPush` dest stored in field `F` of an ADT that reaches local 0.
-/// `None` when the body has a second push, a pop, or no such field.
-fn body_ctor_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64, usize)> {
-    let forward = super::forward_reachable_mask(llbc, body);
-    let mut push_dest: Option<usize> = None;
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward.get(bb).copied().unwrap_or(false) {
-            continue;
-        }
-        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
-            continue;
-        };
-        match classify_call(call, llbc) {
-            Some((Leaf::RawPush, _)) => {
-                let dest = place_local(&call.dest)?;
-                if push_dest.replace(dest).is_some() {
-                    return None;
-                }
-            }
-            Some((Leaf::RawPopTo, _)) => return None,
-            _ => {}
-        }
-    }
-    let dest = push_dest?;
-    let adt = body
-        .locals
-        .locals
-        .first()
-        .and_then(|l| tyref_adt_def_id_peeled(&l.ty, llbc))?;
-    let mut copies = HashSet::from([dest]);
-    close_use_copies(body, llbc, &mut copies);
-    let mut found_field: Option<u64> = None;
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward.get(bb).copied().unwrap_or(false) {
-            continue;
-        }
-        for stmt in &block.statements {
-            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                continue;
-            };
-            match rvalue {
-                Rvalue::Aggregate(_, operands) => {
-                    let Some(agg_local) = place_local(place) else {
-                        continue;
-                    };
-                    if !local_flows_to_return(body, llbc, agg_local) {
-                        continue;
-                    }
-                    for (i, op) in operands.iter().enumerate() {
-                        if operand_local(op).is_some_and(|l| copies.contains(&l)) {
-                            if found_field.is_some_and(|f| f != i as u64) {
-                                return None;
-                            }
-                            found_field = Some(i as u64);
-                        }
-                    }
-                }
-                Rvalue::Use(op, _) => {
-                    let Some((base, field)) = tuple_field_of_local(place) else {
-                        continue;
-                    };
-                    if !local_flows_to_return(body, llbc, base) {
-                        continue;
-                    }
-                    if !operand_local(op).is_some_and(|l| copies.contains(&l)) {
-                        continue;
-                    }
-                    if found_field.is_some_and(|f| f != field) {
-                        return None;
-                    }
-                    found_field = Some(field);
-                }
-                _ => {}
-            }
-        }
-    }
-    let field = found_field?;
-    Some((adt, field, dest))
-}
-
-fn operand_index_field(op: &Operand, aliases: &HashSet<usize>) -> Option<u64> {
-    match op {
-        Operand::Copy(p) | Operand::Move(p) => {
-            let (base, field) = tuple_field_of_local(p)?;
-            aliases.contains(&base).then_some(field)
-        }
-        Operand::Const(_) => None,
-    }
-}
-
-/// Drop of an ADT: `get` and `pop_to` of the same field of the receiver.
-fn body_drop_raw_field(body: &Unstructured, llbc: &Llbc) -> Option<(u64, u64)> {
-    if body.locals.arg_count < 1 {
-        return None;
-    }
-    let receiver = 1usize;
-    let adt = body
-        .locals
-        .locals
-        .get(receiver)
-        .and_then(|l| tyref_adt_def_id_peeled(&l.ty, llbc))?;
-    let forward = super::forward_reachable_mask(llbc, body);
-    let mut aliases = HashSet::from([receiver]);
-    close_use_copies(body, llbc, &mut aliases);
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward.get(bb).copied().unwrap_or(false) {
-            continue;
-        }
-        for stmt in &block.statements {
-            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                continue;
-            };
-            let Some(dest) = place_local(place) else {
-                continue;
-            };
-            match rvalue {
-                Rvalue::Ref { place: src, .. } | Rvalue::RawPtr { place: src, .. } => {
-                    if place_local(src)
-                        .or_else(|| deref_of_local(src))
-                        .is_some_and(|l| aliases.contains(&l))
-                    {
-                        aliases.insert(dest);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && matches!(classify_call(call, llbc), Some((Leaf::RawPush, _)))
-        {
-            return None;
-        }
-    }
-    let mut field_origin: HashMap<usize, u64> = HashMap::new();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (bb, block) in body.body().iter().enumerate() {
-            if !forward.get(bb).copied().unwrap_or(false) {
-                continue;
-            }
-            for stmt in &block.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let Some(dest) = place_local(place) else {
-                    continue;
-                };
-                if field_origin.contains_key(&dest) {
-                    continue;
-                }
-                let Rvalue::Use(op, _) = rvalue else {
-                    continue;
-                };
-                let field = operand_index_field(op, &aliases)
-                    .or_else(|| operand_local(op).and_then(|l| field_origin.get(&l).copied()));
-                if let Some(field) = field {
-                    field_origin.insert(dest, field);
-                    changed = true;
-                }
-            }
-        }
-    }
-    let mut get_fields = HashSet::new();
-    let mut pop_fields = HashSet::new();
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward.get(bb).copied().unwrap_or(false) {
-            continue;
-        }
-        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
-            continue;
-        };
-        let Some(op) = call.args.first() else {
-            continue;
-        };
-        let field = operand_index_field(op, &aliases)
-            .or_else(|| operand_local(op).and_then(|l| field_origin.get(&l).copied()));
-        let Some(field) = field else {
-            continue;
-        };
-        match classify_call(call, llbc) {
-            Some((Leaf::RawGet, _)) => {
-                get_fields.insert(field);
-            }
-            Some((Leaf::RawPopTo, _)) => {
-                pop_fields.insert(field);
-            }
-            _ => {}
-        }
-    }
-    let mut shared = get_fields.intersection(&pop_fields);
-    let field = *shared.next()?;
-    if shared.next().is_some() {
-        return None;
-    }
-    Some((adt, field))
-}
-
-fn llbc_has_paired_drop(llbc: &Llbc, adt: u64, field: u64) -> bool {
-    llbc.iter_fun_decls().any(|fd| {
-        if !fd.has_unstructured_body() {
-            return false;
-        }
-        let Some(recv) = fd.signature.inputs.first() else {
-            return false;
-        };
-        if tyref_adt_def_id_peeled(recv, llbc) != Some(adt) {
-            return false;
-        }
-        let Some(body) = fd.unstructured_shared() else {
-            return false;
-        };
-        body_drop_raw_field(&body, llbc) == Some((adt, field))
-    })
-}
-
-/// Unstructured body (or one hop through a `Call`) does `get` then
-/// `pop_to` of one receiver field. Recognition is the leaf calls and
-/// the index flow, not the type or function name.
-///
-/// Drop glue is typically a single `Call` of `Drop::drop`; the
-/// destructor itself holds the pair. Walks this `FunDecl` only.
-pub(in crate::front::mir) fn fun_is_paired_raw_owned_root_guard_drop(
-    fd: &FunDecl,
+fn dict_guard_arity_extra_of(
+    call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
-) -> bool {
-    let Some(body) = fd.unstructured_shared() else {
-        return false;
-    };
-    body_or_callee_drop_raw_field(&body, llbc)
-}
-
-fn body_or_callee_drop_raw_field(body: &Unstructured, llbc: &Llbc) -> bool {
-    if body_drop_raw_field(body, llbc).is_some() {
-        return true;
-    }
-    let forward = super::forward_reachable_mask(llbc, body);
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward.get(bb).copied().unwrap_or(false) {
-            continue;
-        }
-        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
-            continue;
-        };
-        let Some(callee) = callee_fun_decl(call, llbc) else {
-            continue;
-        };
-        let Some(callee_body) = callee.unstructured_shared() else {
-            continue;
-        };
-        if body_drop_raw_field(&callee_body, llbc).is_some() {
-            return true;
-        }
-    }
-    false
-}
-
-fn llbc_has_paired_ctor(llbc: &Llbc, adt: u64, field: u64) -> bool {
-    llbc.iter_fun_decls().any(|fd| {
-        if !fd.has_unstructured_body() {
-            return false;
-        }
-        if tyref_adt_def_id_peeled(&fd.signature.output, llbc) != Some(adt) {
-            return false;
-        }
-        let Some(body) = fd.unstructured_shared() else {
-            return false;
-        };
-        body_ctor_raw_field(&body, llbc).is_some_and(|(a, f, _)| a == adt && f == field)
-    })
-}
-
-/// One-level pointer onto an ADT, or `llmemory.GCREF`. The `GcRef`
-/// integer newtype is not this: harvest peels it to the index word.
-fn tyref_is_gc_word(ty: &TyRef, llbc: &Llbc) -> bool {
-    if super::tyref_is_gcref_spelling(ty, llbc) {
-        return true;
-    }
-    if tyref_is_gcref_wrapper(ty, llbc) {
-        return false;
-    }
-    let Some(node) = super::tyref_node(ty, llbc) else {
-        return false;
-    };
-    let Some(node) = super::strip_ty_wrappers(node, llbc) else {
-        return false;
-    };
-    let pointee = node
-        .get("RawPtr")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .or_else(|| {
-            node.get("Ref")
-                .and_then(Value::as_array)
-                .and_then(|a| a.get(1))
-        });
-    let Some(pointee) = pointee.and_then(|p| super::strip_ty_wrappers(p, llbc)) else {
-        return false;
-    };
-    super::adt_node_def_id(pointee).is_some()
-}
-
-/// `majit_ir::GcRef`: transparent usize newtype around pointer bits.
-fn tyref_is_gcref_wrapper(ty: &TyRef, llbc: &Llbc) -> bool {
-    let Some(id) = tyref_adt_def_id_peeled(ty, llbc) else {
-        return false;
-    };
-    llbc.type_by_id(id)
-        .is_some_and(|td| majit_ir::descr::class_root_leaf(&td.item_meta.name_path()) == "GcRef")
-}
-
-fn struct_field_ty(llbc: &Llbc, adt: u64, field: u64) -> Option<&TyRef> {
-    let td = llbc.type_by_id(adt)?;
-    match &td.kind {
-        TypeDeclKind::Struct(fields) => fields.get(field as usize).map(|f| &f.ty),
-        _ => None,
-    }
-}
-
-fn json_to_tyref(value: &Value) -> TyRef {
-    serde_json::from_value(value.clone()).unwrap_or(TyRef::Other(value.clone().into()))
-}
-
-/// `*mut GCREFOpaque`: the Ref-kind GCREF word when the wrap chain is
-/// not visible. The pointee is the Opaque decl, never the `GCREF` alias.
-fn gcref_opaque_ptr_ty(llbc: &Llbc) -> Option<TyRef> {
-    let td = llbc.iter_type_decls().find(|td| {
-        matches!(td.kind, TypeDeclKind::Opaque)
-            && crate::annotator::bookkeeper::is_gcref_type_spelling(td.item_meta.name_path_str())
-    })?;
-    let adt = json!({
-        "Adt": {
-            "id": td.def_id,
-            "builtin": null,
-            "generics": {
-                "regions": [],
-                "types": [],
-                "const_generics": [],
-                "trait_refs": []
-            }
-        }
-    });
-    Some(TyRef::Other(json!({ "RawPtr": [adt, "Mut"] }).into()))
-}
-
-fn unique_raw_push_arg_local(body: &Unstructured, llbc: &Llbc) -> Option<usize> {
-    let forward = super::forward_reachable_mask(llbc, body);
-    let mut arg = None;
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward.get(bb).copied().unwrap_or(false) {
-            continue;
-        }
-        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
-            continue;
-        };
-        if !matches!(classify_call(call, llbc), Some((Leaf::RawPush, _))) {
-            continue;
-        }
-        let local = operand_local(call.args.first()?)?;
-        if arg.replace(local).is_some() {
-            return None;
-        }
-    }
-    arg
-}
-
-fn wrap_src_local(body: &Unstructured, llbc: &Llbc, dest: usize) -> Option<usize> {
-    let mut found = None;
-    for block in body.body() {
-        for stmt in &block.statements {
-            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                continue;
-            };
-            if place_local(place) != Some(dest) {
-                continue;
-            }
-            let src = match rvalue {
-                Rvalue::Use(op, _) | Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _) => {
-                    operand_local(op)
-                }
-                Rvalue::Aggregate(_, operands) if operands.len() == 1 => {
-                    let dest_ty = &body.locals.locals.get(dest)?.ty;
-                    tyref_is_gcref_wrapper(dest_ty, llbc)
-                        .then(|| operand_local(&operands[0]))
-                        .flatten()
-                }
-                _ => None,
-            };
-            if found.is_some() {
-                return None;
-            }
-            found = src;
-        }
-    }
-    found
-}
-
-fn wrap_chain_gc_source(body: &Unstructured, llbc: &Llbc, start: usize) -> Option<(usize, TyRef)> {
-    let mut cur = start;
-    let mut seen = HashSet::new();
-    for _ in 0..16 {
-        if !seen.insert(cur) {
-            break;
-        }
-        let ty = body.locals.locals.get(cur)?.ty.clone();
-        if tyref_is_gc_word(&ty, llbc) {
-            return Some((cur, ty));
-        }
-        cur = wrap_src_local(body, llbc, cur)?;
-    }
-    None
-}
-
-fn ctor_push_gc_ty(body: &Unstructured, llbc: &Llbc) -> Option<TyRef> {
-    let arg = unique_raw_push_arg_local(body, llbc)?;
-    if let Some((_, ty)) = wrap_chain_gc_source(body, llbc, arg) {
-        return Some(ty);
-    }
-    let ty = body.locals.locals.get(arg)?.ty.clone();
-    if tyref_is_gc_word(&ty, llbc) {
-        return Some(ty);
-    }
-    gcref_opaque_ptr_ty(llbc)
-}
-
-fn paired_raw_owned_root_guard_fields(llbc: &Llbc) -> Vec<(u64, u64, TyRef)> {
-    let mut out = Vec::new();
-    for fd in llbc.iter_fun_decls() {
-        if !fd.has_unstructured_body() {
-            continue;
-        }
-        let Some(body) = fd.unstructured_shared() else {
-            continue;
-        };
-        let Some((adt, field, _)) = body_ctor_raw_field(&body, llbc) else {
-            continue;
-        };
-        if !llbc_has_paired_drop(llbc, adt, field) {
-            continue;
-        }
-        if out.iter().any(|(a, f, _)| *a == adt && *f == field) {
-            continue;
-        }
-        let Some(gc_ty) = ctor_push_gc_ty(&body, llbc) else {
-            continue;
-        };
-        out.push((adt, field, gc_ty));
-    }
-    out
-}
-
-/// Retype each paired raw owned-root-guard field to the pushed GC word
-/// before intern harvest, so the STRUCT field kind the codewriter reads
-/// is Ref.
-pub(crate) fn retype_paired_raw_owned_root_guard_fields(llbc: &mut Llbc) {
-    let pairs = paired_raw_owned_root_guard_fields(llbc);
-    if pairs.is_empty() {
-        return;
-    }
-    for td in llbc.type_decls_mut() {
-        for (adt, field, gc_ty) in &pairs {
-            if td.def_id != *adt {
-                continue;
-            }
-            let TypeDeclKind::Struct(fields) = &mut td.kind else {
-                continue;
-            };
-            if let Some(f) = fields.get_mut(*field as usize) {
-                f.ty = gc_ty.clone();
-            }
-        }
-    }
-}
-
-fn paired_field_gc_ty(llbc: &Llbc, adt: u64, field: u64) -> Option<TyRef> {
-    if let Some(ty) = struct_field_ty(llbc, adt, field).filter(|ty| tyref_is_gc_word(ty, llbc)) {
-        return Some(ty.clone());
-    }
-    paired_raw_owned_root_guard_fields(llbc)
-        .into_iter()
-        .find(|(a, f, _)| *a == adt && *f == field)
-        .map(|(_, _, ty)| ty)
-}
-
-fn place_json_is_field(place: &Value) -> Option<(&Value, u64)> {
-    let arr = place.get("kind")?.get("Projection")?.as_array()?;
-    let field = arr.get(1)?.get("Field")?.as_array()?.get(1)?.as_u64()?;
-    Some((arr.first()?, field))
-}
-
-fn place_paired_gc_ty_json(place: &Value, llbc: &Llbc) -> Option<Value> {
-    let (inner, field) = place_json_is_field(place)?;
-    let adt = ty_json_adt_id(inner.get("ty")?, llbc)?;
-    let field_ty = struct_field_ty(llbc, adt, field)?;
-    tyref_is_gc_word(field_ty, llbc).then(|| super::tyref_as_json(field_ty))
-}
-
-fn rvalue_use_place(rvalue: &Value) -> Option<&Value> {
-    operand_json_place(rvalue.get("Use")?.get(0)?)
-}
-
-fn json_is_place(v: &Value) -> bool {
-    v.get("kind").is_some() && v.get("ty").is_some()
-}
-
-fn place_json_local(place: &Value) -> Option<usize> {
-    place
-        .get("kind")?
-        .get("Local")?
-        .as_u64()
-        .map(|n| n as usize)
-}
-
-fn json_ty_is_gc_word(ty: &Value, llbc: &Llbc) -> bool {
-    tyref_is_gc_word(&json_to_tyref(ty), llbc)
-}
-
-/// ADT id of an Aggregate dest. The place's own `ty` is preferred; a
-/// `Local(n)` whose place ty is intern-elided (`Deduplicated`) falls
-/// back to the local's declared type.
-fn dest_adt_id(
-    dest: &Value,
-    llbc: &Llbc,
-    local_ty: impl Fn(usize) -> Option<TyRef>,
-) -> Option<u64> {
-    if let Some(id) = dest.get("ty").and_then(|ty| ty_json_adt_id(ty, llbc)) {
-        return Some(id);
-    }
-    local_ty(place_json_local(dest)?).and_then(|ty| tyref_adt_def_id_peeled(&ty, llbc))
-}
-
-fn aggregate_field_mismatch(assign: &Value, llbc: &Llbc, adt: Option<u64>) -> bool {
-    let Some(operands) = assign
-        .get(1)
-        .and_then(|rv| rv.get("Aggregate"))
-        .and_then(|agg| agg.get(1))
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    let Some(adt) = adt else {
-        return false;
-    };
-    for (i, op) in operands.iter().enumerate() {
-        let Some(field_ty) = struct_field_ty(llbc, adt, i as u64) else {
-            continue;
-        };
-        if !tyref_is_gc_word(field_ty, llbc) {
-            continue;
-        }
-        let Some(op_ty) = operand_json_ty(op) else {
-            continue;
-        };
-        if !tyref_is_gc_word(&json_to_tyref(&op_ty), llbc) {
-            return true;
-        }
-    }
-    false
-}
-
-fn json_needs_guard_retype(
-    v: &Value,
-    llbc: &Llbc,
-    locals: &[majit_charon_reader::ullbc::Local],
-) -> bool {
-    if let Some(assign) = v.get("Assign") {
-        let adt = assign
-            .get(0)
-            .and_then(|dest| dest_adt_id(dest, llbc, |n| locals.get(n).map(|l| l.ty.clone())));
-        if aggregate_field_mismatch(assign, llbc, adt) {
-            return true;
-        }
-    }
-    if json_is_place(v) {
-        if place_paired_gc_ty_json(v, llbc).is_some()
-            && v.get("ty").is_some_and(|ty| !json_ty_is_gc_word(ty, llbc))
-        {
-            return true;
-        }
-        // Emit patches the dest place ty to the GC word while the local
-        // declaration stays the index word. That mismatch is the body
-        // retype signal; a place whose local is already a GC word is
-        // not. A `GcRef.0` of a wrapper is rewritten only when that
-        // local is already in the retype set (the Drop GET dest).
-        if let Some(local) = place_json_local(v)
-            && v.get("ty").is_some_and(|ty| json_ty_is_gc_word(ty, llbc))
-            && locals
-                .get(local)
-                .is_some_and(|l| !tyref_is_gc_word(&l.ty, llbc))
-        {
-            return true;
-        }
-    }
-    match v {
-        Value::Object(map) => map
-            .values()
-            .any(|nested| json_needs_guard_retype(nested, llbc, locals)),
-        Value::Array(items) => items
-            .iter()
-            .any(|nested| json_needs_guard_retype(nested, llbc, locals)),
-        _ => false,
-    }
-}
-
-fn body_needs_guard_retype(body: &Unstructured, llbc: &Llbc) -> bool {
-    let locals = body.locals.locals.as_slice();
-    for block in body.body() {
-        if json_needs_guard_retype(block.terminator.kind_value(), llbc, locals) {
-            return true;
-        }
-        for stmt in &block.statements {
-            if json_needs_guard_retype(stmt.kind_value(), llbc, locals) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn note_assign_retype(
-    kind: &Value,
-    llbc: &Llbc,
-    local_ty: impl Fn(usize) -> Option<TyRef>,
-    map: &mut HashMap<usize, Value>,
-) -> bool {
-    let Some(assign) = kind.get("Assign") else {
-        return false;
-    };
-    let Some(dest) = assign.get(0) else {
-        return false;
-    };
-    let Some(rvalue) = assign.get(1) else {
-        return false;
-    };
-    let mut grew = false;
-    if let Some(gc_ty) = place_paired_gc_ty_json(dest, llbc)
-        && let Some(src) = rvalue_use_place(rvalue).and_then(place_json_local)
-    {
-        grew |= map.insert(src, gc_ty).is_none();
-    }
-    if let Some(dest_l) = place_json_local(dest) {
-        if let Some(ty) = dest.get("ty")
-            && json_ty_is_gc_word(ty, llbc)
-            && local_ty(dest_l).is_none_or(|declared| !tyref_is_gc_word(&declared, llbc))
-        {
-            grew |= map.insert(dest_l, ty.clone()).is_none();
-        }
-        if let Some(src_place) = rvalue_use_place(rvalue) {
-            if let Some(gc_ty) = place_paired_gc_ty_json(src_place, llbc) {
-                grew |= map.insert(dest_l, gc_ty).is_none();
-            }
-            if let Some(src_l) = place_json_local(src_place)
-                && let Some(ty) = map.get(&src_l).cloned()
-            {
-                grew |= map.insert(dest_l, ty).is_none();
-            }
-        }
-        if let Some(operands) = rvalue
-            .get("Aggregate")
-            .and_then(|agg| agg.get(1))
-            .and_then(Value::as_array)
-            && let Some(adt) = dest_adt_id(dest, llbc, &local_ty)
-        {
-            for (i, op) in operands.iter().enumerate() {
-                let Some(field_ty) = struct_field_ty(llbc, adt, i as u64) else {
-                    continue;
-                };
-                if !tyref_is_gc_word(field_ty, llbc) {
-                    continue;
-                }
-                let Some(src) = operand_json_place(op).and_then(place_json_local) else {
-                    continue;
-                };
-                grew |= map.insert(src, super::tyref_as_json(field_ty)).is_none();
-            }
-        }
-    }
-    grew
-}
-
-fn collect_retype_locals(body: &Unstructured, llbc: &Llbc) -> HashMap<usize, Value> {
-    let mut map = HashMap::new();
-    let locals = body.locals.locals.as_slice();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in body.body() {
-            for stmt in &block.statements {
-                if note_assign_retype(
-                    stmt.kind_value(),
-                    llbc,
-                    |n| locals.get(n).map(|loc| loc.ty.clone()),
-                    &mut map,
-                ) {
-                    changed = true;
-                }
-            }
-        }
-    }
-    map
-}
-
-fn rewrite_places_in_value(
-    v: &mut Value,
-    retype: &HashMap<usize, Value>,
-    unwrap: &HashSet<usize>,
-    llbc: &Llbc,
-) {
-    match v {
-        Value::Object(map) => {
-            let is_place = map.contains_key("kind") && map.contains_key("ty");
-            if is_place {
-                let field0 = map
-                    .get("kind")
-                    .and_then(|k| k.get("Projection"))
-                    .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        let field = arr.get(1)?.get("Field")?.as_array()?.get(1)?.as_u64()?;
-                        (field == 0)
-                            .then(|| arr.first()?.get("kind")?.get("Local")?.as_u64())
-                            .flatten()
-                    });
-                if let Some(local) = field0.map(|n| n as usize)
-                    && unwrap.contains(&local)
-                    && let Some(ty) = retype.get(&local)
-                {
-                    map.insert("kind".into(), json!({ "Local": local }));
-                    map.insert("ty".into(), ty.clone());
-                    return;
-                }
-                if let Some(local) = map
-                    .get("kind")
-                    .and_then(|k| k.get("Local"))
-                    .and_then(Value::as_u64)
-                    && let Some(ty) = retype.get(&(local as usize))
-                {
-                    map.insert("ty".into(), ty.clone());
-                }
-            }
-            for nested in map.values_mut() {
-                rewrite_places_in_value(nested, retype, unwrap, llbc);
-            }
-            if is_place {
-                let field_ty = map.get("kind").and_then(|kind| {
-                    let arr = kind.get("Projection")?.as_array()?;
-                    let field = arr.get(1)?.get("Field")?.as_array()?.get(1)?.as_u64()?;
-                    let inner_ty = arr.first()?.get("ty")?;
-                    let adt = ty_json_adt_id(inner_ty, llbc)?;
-                    let field_ty = struct_field_ty(llbc, adt, field)?;
-                    tyref_is_gc_word(field_ty, llbc).then(|| super::tyref_as_json(field_ty))
-                });
-                if let Some(ty) = field_ty {
-                    map.insert("ty".into(), ty);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for nested in items {
-                rewrite_places_in_value(nested, retype, unwrap, llbc);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn retype_paired_guard_in_body(body: &mut Unstructured, llbc: &Llbc) {
-    if !body_needs_guard_retype(body, llbc) {
-        return;
-    }
-    let unwrap: HashSet<usize> = body
-        .locals
-        .locals
-        .iter()
-        .enumerate()
-        .filter(|(_, loc)| tyref_is_gcref_wrapper(&loc.ty, llbc))
-        .map(|(i, _)| i)
-        .collect();
-    let retype = collect_retype_locals(body, llbc);
-    if retype.is_empty() {
-        return;
-    }
-    let retype_keys: HashSet<usize> = retype.keys().copied().collect();
-    let unwrap_cells: HashSet<usize> = unwrap.intersection(&retype_keys).copied().collect();
-    for (i, loc) in body.locals.locals.iter_mut().enumerate() {
-        if let Some(ty) = retype.get(&i) {
-            loc.ty = json_to_tyref(ty);
-        }
-    }
-    for block in body.body_mut() {
-        for stmt in &mut block.statements {
-            let mut kind = stmt.kind_value().clone();
-            rewrite_places_in_value(&mut kind, &retype, &unwrap_cells, llbc);
-            stmt.set_kind(kind);
-        }
-        let mut term = block.terminator.kind_value().clone();
-        rewrite_places_in_value(&mut term, &retype, &unwrap_cells, llbc);
-        block.set_terminator_kind(term);
-    }
-}
-
-/// Locals (and Drop receiver field) that hold the rooted word after
-/// value-replace. Empty when this body is not half of a paired raw guard.
-struct RawValueErase {
-    locals: HashSet<usize>,
-    drop_field: Option<(usize, u64)>,
-    gc_src: Option<usize>,
-    gc_ty: Option<Value>,
-}
-
-impl RawValueErase {
-    fn none() -> Self {
-        Self {
-            locals: HashSet::new(),
-            drop_field: None,
-            gc_src: None,
-            gc_ty: None,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.locals.is_empty() && self.drop_field.is_none()
-    }
-
-    fn is_local(&self, local: usize) -> bool {
-        self.locals.contains(&local)
-    }
-
-    fn is_operand(&self, op: Option<&Operand>) -> bool {
-        let Some(op) = op else {
-            return false;
-        };
-        match op {
-            Operand::Copy(p) | Operand::Move(p) => {
-                if place_local(p).is_some_and(|l| self.locals.contains(&l)) {
-                    return true;
-                }
-                tuple_field_of_local(p).is_some_and(|key| self.drop_field == Some(key))
-            }
-            Operand::Const(_) => false,
-        }
-    }
-}
-
-fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
-    if let Some((adt, field, dest)) = body_ctor_raw_field(body, llbc)
-        && llbc_has_paired_drop(llbc, adt, field)
-    {
-        let mut locals = HashSet::from([dest]);
-        close_use_copies(body, llbc, &mut locals);
-        let gc_ty = ctor_push_gc_ty(body, llbc);
-        let gc_src = unique_raw_push_arg_local(body, llbc)
-            .and_then(|arg| wrap_chain_gc_source(body, llbc, arg).map(|(l, _)| l));
-        return RawValueErase {
-            locals,
-            drop_field: None,
-            gc_src,
-            gc_ty: gc_ty.as_ref().map(super::tyref_as_json),
-        };
-    }
-    if let Some((adt, field)) = body_drop_raw_field(body, llbc)
-        && llbc_has_paired_ctor(llbc, adt, field)
-    {
-        let mut aliases = HashSet::from([1usize]);
-        close_use_copies(body, llbc, &mut aliases);
-        let mut locals = HashSet::new();
-        let forward = super::forward_reachable_mask(llbc, body);
-        for (bb, block) in body.body().iter().enumerate() {
-            if !forward.get(bb).copied().unwrap_or(false) {
-                continue;
-            }
-            for stmt in &block.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let Some(dest) = place_local(place) else {
-                    continue;
-                };
-                match rvalue {
-                    Rvalue::Ref { place: src, .. } | Rvalue::RawPtr { place: src, .. } => {
-                        if place_local(src)
-                            .or_else(|| deref_of_local(src))
-                            .is_some_and(|l| aliases.contains(&l))
-                        {
-                            aliases.insert(dest);
-                        }
-                    }
-                    Rvalue::Use(op, _) => {
-                        if operand_index_field(op, &aliases) == Some(field) {
-                            locals.insert(dest);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-                && matches!(classify_call(call, llbc), Some((Leaf::RawGet, _)))
-                && let Some(dest) = place_local(&call.dest)
-            {
-                locals.insert(dest);
-            }
-        }
-        close_use_copies(body, llbc, &mut locals);
-        return RawValueErase {
-            locals,
-            drop_field: Some((1, field)),
-            gc_src: None,
-            gc_ty: paired_field_gc_ty(llbc, adt, field).map(|ty| super::tyref_as_json(&ty)),
-        };
-    }
-    RawValueErase::none()
+) -> Option<usize> {
+    let fd = callee_fun_decl(call, llbc)?;
+    let path = fd.item_meta.name_path_str();
+    dict_operation_guard_arity_extra(path.rsplit("::").next()?)
 }
 
 /// Slice constructor `new` and the residual-ABI `new0`..`new3`.
@@ -1440,6 +532,8 @@ enum Special {
     SliceRuntimeIndexPair { slice_local: usize, index: usize },
     /// A cached-slot handle (`slot_from_cached` / `shadow_stack_slot`).
     SlotHandle,
+    /// The root a depth-0 reload answers: the frame the body already holds.
+    ReloadedRoot,
 }
 
 /// `drop(roots)` is `core::mem::drop` of the guard. rustc emits a Call that
@@ -2018,14 +1112,15 @@ fn operand_is_reloaded_root_json(op: &Value, specials: &HashMap<usize, Special>)
 /// already in the args is the live red frame: copying the original argument
 /// would keep it live across `jit_merge_point`. An intermediate (a cast of
 /// the hinted operand) is that live red; copy it, not a prior `debug_assert`
-/// temp. A `slot_top_ref` with only a handle falls back to a previous
-/// ReloadedRoot dest. Without a proven saved value the call stays.
+/// temp or the function argument. A `slot_top_ref` with only a handle falls
+/// back to a previous ReloadedRoot dest or the function argument.
 fn depth0_reload_copy(
     depth: usize,
     args_json: &Value,
     arg0: usize,
     specials: &HashMap<usize, Special>,
     body: &Unstructured,
+    dest_ty: &Value,
     reload_src: Option<&Value>,
     slot_ty: Option<&Value>,
     n_locals: usize,
@@ -2057,7 +1152,17 @@ fn depth0_reload_copy(
     if let Some(src) = reload_src {
         return Ok(src.clone());
     }
+    if let Some(arg_local) = function_held_root(body) {
+        return Ok(json!({ "Read": local_place_json(arg_local, dest_ty) }));
+    }
     Err("reload-empty-stack".into())
+}
+
+/// Last function argument: the frame value a depth-0 reload answers when the
+/// call itself only named the slot handle (`slot_top_ref`).
+fn function_held_root(body: &Unstructured) -> Option<usize> {
+    let n = body.locals.arg_count as usize;
+    (n >= 1).then_some(n)
 }
 
 fn zero_use(ty: &Value) -> Value {
@@ -2142,14 +1247,8 @@ fn json_term_forward_targets(kind: &Value) -> Vec<usize> {
         }
         return Vec::new();
     }
-    // `Block.exits`: Call, Drop and Assert all continue at `target`; their
-    // `on_unwind` is Rust panic cleanup, not a Python exception link.
-    if let Some(payload) = kind
-        .get("Call")
-        .or_else(|| kind.get("Drop"))
-        .or_else(|| kind.get("Assert"))
-    {
-        return payload
+    if let Some(call) = kind.get("Call") {
+        return call
             .get("target")
             .and_then(Value::as_u64)
             .map(|t| vec![t as usize])
@@ -2197,16 +1296,16 @@ fn json_term_forward_targets(kind: &Value) -> Vec<usize> {
 /// Forward definitely-assigned dataflow over the scalar-replaced slot
 /// locals. A slot read on a path that does not assign it gets a bb0
 /// null-init so `framestate.py` `FrameState.union` keeps the local.
-fn init_unassigned_slot_locals(u: &mut Unstructured, plan: &Plan) -> Result<(), Refusal> {
+fn init_unassigned_slot_locals(u: &mut Value, plan: &Plan) -> Result<(), Refusal> {
     if plan.slot_count == 0 {
         return Ok(());
     }
-    let locals_len = u.locals.locals.len();
+    let locals_len = u["locals"]["locals"].as_array().ok_or("body-json")?.len();
     if locals_len < plan.slot_count {
         return Err("body-json".into());
     }
     let base = locals_len - plan.slot_count;
-    let n_blocks = u.body().len();
+    let n_blocks = u["body"].as_array().ok_or("body-json")?.len();
     if n_blocks == 0 {
         return Ok(());
     }
@@ -2223,20 +1322,23 @@ fn init_unassigned_slot_locals(u: &mut Unstructured, plan: &Plan) -> Result<(), 
         let Some(in_set) = assigned_in[bb].clone() else {
             continue;
         };
-        let block = &u.body()[bb];
+        let block = &u["body"][bb];
         let mut assigned = in_set;
-        for stmt in &block.statements {
-            let kind = stmt.kind_value();
-            for k in json_stmt_slot_reads(kind, base, slot_count) {
-                if !assigned[k] {
-                    needs_init[k] = true;
+        let statements = block["statements"].as_array();
+        if let Some(stmts) = statements {
+            for stmt in stmts {
+                let kind = stmt.get("kind").unwrap_or(stmt);
+                for k in json_stmt_slot_reads(kind, base, slot_count) {
+                    if !assigned[k] {
+                        needs_init[k] = true;
+                    }
+                }
+                if let Some(k) = json_stmt_assign_slot_k(kind, base, slot_count) {
+                    assigned[k] = true;
                 }
             }
-            if let Some(k) = json_stmt_assign_slot_k(kind, base, slot_count) {
-                assigned[k] = true;
-            }
         }
-        let term_kind = block.terminator.kind_value();
+        let term_kind = &block["terminator"]["kind"];
         for k in json_stmt_slot_reads(term_kind, base, slot_count) {
             if !assigned[k] {
                 needs_init[k] = true;
@@ -2269,11 +1371,7 @@ fn init_unassigned_slot_locals(u: &mut Unstructured, plan: &Plan) -> Result<(), 
     if !needs_init.iter().any(|need| *need) {
         return Ok(());
     }
-    let stmt_span = u.body()[0]
-        .terminator
-        .span
-        .clone()
-        .ok_or("rewritten-body-unparsable")?;
+    let stmt_span = u["body"][0]["terminator"]["span"].clone();
     let mut inits = Vec::new();
     for k in 0..slot_count {
         if !needs_init[k] {
@@ -2285,12 +1383,15 @@ fn init_unassigned_slot_locals(u: &mut Unstructured, plan: &Plan) -> Result<(), 
             .cloned()
             .or_else(|| plan.slot_ty.clone())
             .ok_or("slot-untyped")?;
-        inits.push(Statement::from_kind(
-            assign_json(local_place_json(base + k, &ty), null_ptr_rvalue(&ty)),
-            stmt_span.clone(),
-        ));
+        inits.push(json!({
+            "span": stmt_span,
+            "kind": assign_json(local_place_json(base + k, &ty), null_ptr_rvalue(&ty)),
+            "comments_before": [],
+        }));
     }
-    let stmts = &mut u.body_mut()[0].statements;
+    let stmts = u["body"][0]["statements"]
+        .as_array_mut()
+        .ok_or("body-json")?;
     let mut new = inits;
     new.append(stmts);
     *stmts = new;
@@ -2455,337 +1556,13 @@ fn classify_or_look_through(
     }
     // FrameAnchor ops are identities of the frame, not shadow-stack leaves.
     // Looking through a helper that still pushes the native slot would
-    // paint the call as `RawPush` / `Get` / `Close`.
+    // paint the call as `PushIndex` / `Get` / `Close`.
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
     look_through(call, llbc, in_flight, allow_cached)
         .ok()
         .map(|leaf| (leaf, false))
-}
-
-/// Copy/cast definition of a wrapper local. Dual assignment clears the
-/// slot so a later resolve refuses.
-#[derive(Clone, Copy)]
-enum WrapperCopySrc {
-    Local(usize),
-    Const,
-}
-
-fn stmt_kind_is_nop(stmt: &Statement) -> bool {
-    match stmt.kind_value() {
-        Value::String(s) => s == "Nop",
-        Value::Object(m) => m.contains_key("Nop"),
-        _ => false,
-    }
-}
-
-fn operand_copy_src(op: &Operand) -> Option<WrapperCopySrc> {
-    match op {
-        Operand::Const(_) => Some(WrapperCopySrc::Const),
-        Operand::Copy(p) | Operand::Move(p) => place_local(p).map(WrapperCopySrc::Local),
-    }
-}
-
-fn rvalue_copy_src(rv: &Rvalue) -> Result<Option<WrapperCopySrc>, ()> {
-    match rv {
-        Rvalue::Use(op, _) => operand_copy_src(op).ok_or(()).map(Some),
-        Rvalue::Cast(_, op, _) => operand_copy_src(op).ok_or(()).map(Some),
-        Rvalue::UnaryOp(kind, op) if kind.get("Cast").is_some() => {
-            operand_copy_src(op).ok_or(()).map(Some)
-        }
-        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
-            if place_local(place).is_some() {
-                Ok(None)
-            } else {
-                Err(())
-            }
-        }
-        _ => Err(()),
-    }
-}
-
-fn wrapper_copy_defs(body: &Unstructured) -> Option<Vec<Option<WrapperCopySrc>>> {
-    let n = body.locals.locals.len();
-    let mut defs = vec![None; n];
-    let mut assigned = vec![false; n];
-    for block in body.body() {
-        if block.is_cleanup {
-            continue;
-        }
-        for stmt in &block.statements {
-            match stmt.stmt_kind_ref() {
-                Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_)) => {}
-                Ok(StmtKind::Assign(place, rv)) => {
-                    let dest = place_local(place)?;
-                    if dest >= n {
-                        return None;
-                    }
-                    let src = rvalue_copy_src(rv).ok()?;
-                    if assigned[dest] {
-                        defs[dest] = None;
-                    } else {
-                        assigned[dest] = true;
-                        defs[dest] = src;
-                    }
-                }
-                _ if stmt_kind_is_nop(stmt) => {}
-                _ => return None,
-            }
-        }
-    }
-    Some(defs)
-}
-
-fn local_resolves_to(mut local: usize, target: usize, defs: &[Option<WrapperCopySrc>]) -> bool {
-    let mut hops = 0usize;
-    loop {
-        if local == target {
-            return true;
-        }
-        if hops >= defs.len() {
-            return false;
-        }
-        hops += 1;
-        match defs.get(local).and_then(|d| d.as_ref()) {
-            Some(WrapperCopySrc::Local(src)) => local = *src,
-            _ => return false,
-        }
-    }
-}
-
-fn local_resolves_to_arg_or_const(
-    mut local: usize,
-    expected_arg: usize,
-    defs: &[Option<WrapperCopySrc>],
-) -> bool {
-    let mut hops = 0usize;
-    loop {
-        if local == expected_arg {
-            return true;
-        }
-        if hops >= defs.len() {
-            return false;
-        }
-        hops += 1;
-        match defs.get(local).and_then(|d| d.as_ref()) {
-            Some(WrapperCopySrc::Const) => return true,
-            Some(WrapperCopySrc::Local(src)) => local = *src,
-            None => return false,
-        }
-    }
-}
-
-fn operand_resolves_to_arg_or_const(
-    op: &Operand,
-    expected_arg: usize,
-    defs: &[Option<WrapperCopySrc>],
-) -> bool {
-    match op {
-        Operand::Const(_) => true,
-        Operand::Copy(p) | Operand::Move(p) => place_local(p)
-            .is_some_and(|local| local_resolves_to_arg_or_const(local, expected_arg, defs)),
-    }
-}
-
-fn rvalue_reads_local(rv: &Rvalue, local: usize) -> bool {
-    match rv {
-        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => {
-            operand_local(op) == Some(local)
-        }
-        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
-            place_local(place) == Some(local)
-        }
-        _ => false,
-    }
-}
-
-fn wrapper_stmts_read_local(body: &Unstructured, local: usize) -> bool {
-    for block in body.body() {
-        if block.is_cleanup {
-            continue;
-        }
-        for stmt in &block.statements {
-            if let Ok(StmtKind::Assign(_, rv)) = stmt.stmt_kind_ref()
-                && rvalue_reads_local(rv, local)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn local0_is_unit(body: &Unstructured, llbc: &Llbc) -> bool {
-    body.locals
-        .locals
-        .first()
-        .is_some_and(|l| super::is_unit_type(&l.ty, llbc))
-}
-
-fn wrapper_call_leaf(
-    call: &majit_charon_reader::ullbc::CallPayload,
-    llbc: &Llbc,
-    in_flight: &[u64],
-) -> Option<Leaf> {
-    match classify_call(call, llbc) {
-        Some((Leaf::Unmodeled, _)) => None,
-        Some((leaf, _)) => Some(leaf),
-        None => look_through(call, llbc, in_flight, false).ok(),
-    }
-}
-
-fn wrapper_terminators_ok(
-    body: &Unstructured,
-    llbc: &Llbc,
-    in_flight: &[u64],
-    single_leaf: Option<Leaf>,
-) -> bool {
-    let mut saw_leaf = false;
-    for block in body.body() {
-        if block.is_cleanup {
-            continue;
-        }
-        match block.term_ref(llbc) {
-            Ok(TermKind::Goto { .. } | TermKind::Return) => {}
-            Ok(TermKind::Call { call, .. }) => {
-                if call_is_anchor_identity(call, llbc) {
-                    continue;
-                }
-                match single_leaf {
-                    Some(expected) => {
-                        let Some(got) = wrapper_call_leaf(call, llbc, in_flight) else {
-                            return false;
-                        };
-                        if got != expected || saw_leaf {
-                            return false;
-                        }
-                        saw_leaf = true;
-                    }
-                    None => {
-                        if classify_or_look_through(call, llbc, in_flight, false).is_none() {
-                            return false;
-                        }
-                    }
-                }
-            }
-            _ => return false,
-        }
-    }
-    match single_leaf {
-        Some(_) => saw_leaf,
-        None => true,
-    }
-}
-
-fn wrapper_return_forwards_leaf(
-    body: &Unstructured,
-    llbc: &Llbc,
-    call: &majit_charon_reader::ullbc::CallPayload,
-    defs: &[Option<WrapperCopySrc>],
-) -> bool {
-    let Some(dest) = place_local(&call.dest) else {
-        return false;
-    };
-    if local0_is_unit(body, llbc) {
-        !wrapper_stmts_read_local(body, dest)
-    } else {
-        dest == 0 || local_resolves_to(0, dest, defs)
-    }
-}
-
-/// A wrapper body is copies, casts, and refs of bare locals around the
-/// one classified leaf: the same shape `inline.py` `BaseInliner.copy_block`
-/// keeps when substituting a callee.
-fn wrapper_forwards_single_leaf(
-    body: &Unstructured,
-    llbc: &Llbc,
-    in_flight: &[u64],
-    leaf: Leaf,
-) -> bool {
-    let Some(defs) = wrapper_copy_defs(body) else {
-        return false;
-    };
-    if !wrapper_terminators_ok(body, llbc, in_flight, Some(leaf)) {
-        return false;
-    }
-    let mut leaf_call = None;
-    for block in body.body() {
-        if block.is_cleanup {
-            continue;
-        }
-        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && !call_is_anchor_identity(call, llbc)
-            && wrapper_call_leaf(call, llbc, in_flight) == Some(leaf)
-        {
-            leaf_call = Some(call);
-            break;
-        }
-    }
-    let Some(call) = leaf_call else {
-        return false;
-    };
-    for (i, op) in call.args.iter().enumerate() {
-        if !operand_resolves_to_arg_or_const(op, i + 1, &defs) {
-            return false;
-        }
-    }
-    wrapper_return_forwards_leaf(body, llbc, call, &defs)
-}
-
-fn local0_resolves_to_reload_dest(
-    body: &Unstructured,
-    llbc: &Llbc,
-    in_flight: &[u64],
-    defs: &[Option<WrapperCopySrc>],
-) -> bool {
-    for block in body.body() {
-        if block.is_cleanup {
-            continue;
-        }
-        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
-            continue;
-        };
-        if !matches!(
-            classify_or_look_through(call, llbc, in_flight, false),
-            Some((Leaf::ReloadTop | Leaf::SlotTop, _))
-        ) {
-            continue;
-        }
-        if let Some(dest) = place_local(&call.dest)
-            && (dest == 0 || local_resolves_to(0, dest, defs))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Multi-leaf wrapper: copies/casts around the classified leaves
-/// `analyze_in` modeled. The returned value is what `inline.py`
-/// `BaseInliner.rewire_returnblock` would keep.
-fn wrapper_forwards_plan(
-    body: &Unstructured,
-    llbc: &Llbc,
-    in_flight: &[u64],
-    plan: &Plan,
-    leaf: Leaf,
-) -> bool {
-    let Some(defs) = wrapper_copy_defs(body) else {
-        return false;
-    };
-    if !wrapper_terminators_ok(body, llbc, in_flight, None) {
-        return false;
-    }
-    match leaf {
-        Leaf::ReloadTop | Leaf::SlotTop => {
-            matches!(plan.specials.get(&0), Some(Special::ReloadedRoot))
-                || local0_resolves_to_reload_dest(body, llbc, in_flight, &defs)
-        }
-        Leaf::ResolveSlot => matches!(plan.specials.get(&0), Some(Special::SlotHandle)),
-        Leaf::CacheSlot => local0_is_unit(body, llbc),
-        _ => false,
-    }
 }
 
 /// The callee body is copies, casts, a transparent wrap, and classified
@@ -2887,9 +1664,7 @@ fn look_through(
     if let Some(leaf) = found.filter(|_| !many && !opaque) {
         if !matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange) || found_index_local == Some(1)
         {
-            if wrapper_forwards_single_leaf(&body, llbc, &nested, leaf) {
-                return Ok(leaf);
-            }
+            return Ok(leaf);
         }
     }
     // Unmodeled inners (`opaque`) mean this body is not the reload
@@ -2921,19 +1696,10 @@ fn look_through(
                         break;
                     }
                 }
-                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, leaf) {
-                    return Err(unmodeled_use(&path));
-                }
                 Ok(leaf)
             } else if matches!(plan.specials.get(&0), Some(Special::SlotHandle)) {
-                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, Leaf::ResolveSlot) {
-                    return Err(unmodeled_use(&path));
-                }
                 Ok(Leaf::ResolveSlot)
             } else {
-                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, Leaf::CacheSlot) {
-                    return Err(unmodeled_use(&path));
-                }
                 Ok(Leaf::CacheSlot)
             }
         }
@@ -3575,17 +2341,8 @@ struct EraseWalk<'a> {
     /// shared-suffix delta (`current_depth - max snapshot`).
     arm_exit: &'a mut HashMap<(usize, u64), (usize, usize, usize, usize)>,
     slice_set_sites: &'a mut Vec<SliceSetSite>,
-    /// Edges after which a slice has been published.
-    published_slice_sites: &'a mut Vec<PublishedSliceSite>,
-    /// `CopyRange` restores dropped by this rewrite.
-    copy_range_sites: &'a mut Vec<CopyRangeSite>,
-    /// Locals that hold a nested owned guard this body drops. A leftover
-    /// from constructing or reading that dest is not this body's slots
-    /// (`_fix_graph_after_inlining`).
-    owned_scope_locals: &'a HashSet<usize>,
-    /// Value-cells of a paired raw owned-root-guard (`RawPush` dest /
-    /// Drop field). Empty when this body is not that shape.
-    raw_value: &'a RawValueErase,
+    /// Published slices whose `CopyRange` restore was dropped.
+    copy_range_slices: &'a mut Vec<usize>,
     /// The body publishes pins a callee would read. Cached-slot-only
     /// bodies are not gated on stack-sensitive callees.
     publishes: bool,
@@ -3682,6 +2439,12 @@ impl<'a> EraseWalk<'a> {
             }
         } else if lo != depth && k >= lo && k < self.join_band_hi(lo) {
             return Err("absolute-get-above-join-floor".into());
+        } else if k >= depth {
+            return Err(if set {
+                "set-above-depth".into()
+            } else {
+                "get-above-depth".into()
+            });
         }
         Ok(())
     }
@@ -4062,8 +2825,6 @@ impl<'a> EraseWalk<'a> {
         {
             return Ok((k, relative, floor));
         }
-        // A literal const index names a caller slot (`RootScope::get`,
-        // `shadow_stack_get`: `stack.slot(index)`), not this body's.
         Err("index-not-static".into())
     }
 
@@ -5064,6 +3825,11 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                     }
                     Leaf::RawGet | Leaf::Get => {
                         let index_local = call.args.get(arg0).and_then(operand_local);
+                        let const_k = call.args.get(arg0).and_then(|op| {
+                            const_usize(op, llbc).or_else(|| {
+                                operand_local(op).and_then(|l| cx.const_locals.get(&l).copied())
+                            })
+                        });
                         match index_local.and_then(|l| cx.specials.get(&l).copied()) {
                             Some(
                                 Special::Index { k, relative, floor }
@@ -5145,6 +3911,17 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                             dest_json,
                                             index,
                                         )?,
+                                    ));
+                                }
+                            }
+                            _ if const_k.is_some() => {
+                                let k = const_k.unwrap();
+                                cx.check_slot_read(k, false, 0, depth, lo, false)?;
+                                if cx.emit() {
+                                    let ty = cx.slot_ty_at(k).ok_or("get-before-any-pin")?;
+                                    stmts.push(assign_json(
+                                        dest_json.clone(),
+                                        json!({ "Use": [{ "Read": local_place_json(cx.slot_local(k), &ty) }, "Yes"] }),
                                     ));
                                 }
                             }
@@ -5291,7 +4068,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                         let dest_ty = dest_json["ty"].clone();
                         if depth > 0 {
-                            cx.check_slot_read(depth - 1, true, rel, depth, lo, false)?;
                             if cx.emit() {
                                 let ty = cx.slot_ty_at(depth - 1).ok_or("reload-before-any-pin")?;
                                 stmts.push(assign_json(
@@ -5306,6 +4082,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                 arg0,
                                 &cx.specials,
                                 body,
+                                &dest_ty,
                                 cx.plan.as_ref().and_then(|p| p.reload_src.as_ref()),
                                 None,
                                 cx.n_locals,
@@ -5344,6 +4121,34 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         if cx.emit() {
                             stmts.push(assign_json(dest_json.clone(), zero_use(&dest_json["ty"])));
                         }
+                    }
+                    Leaf::PushIndex => {
+                        let value = &args_json[arg0];
+                        let ty = value
+                            .as_object()
+                            .and_then(|m| m.values().next())
+                            .and_then(|p| p.get("ty"))
+                            .cloned()
+                            .ok_or("pin-value-untyped")?;
+                        cx.ensure_slot_ty(ty.clone());
+                        cx.record_slot_ty(depth, &ty)?;
+                        if cx.emit() {
+                            let copied = copy_operand_json(value);
+                            stmts.push(assign_json(
+                                local_place_json(cx.slot_local(depth), &ty),
+                                json!({ "Use": [copied, "Yes"] }),
+                            ));
+                        }
+                        cx.bind(
+                            dest.ok_or("index-dest-projected")?,
+                            Special::Index {
+                                k: depth,
+                                relative: false,
+                                floor: 0,
+                            },
+                        )?;
+                        pin_depth(&mut depth, &mut lo, 1);
+                        cx.bump_slot_count(depth);
                     }
                     Leaf::Identity => {
                         if cx.emit() {
@@ -5566,9 +4371,7 @@ fn analyze_in(
     let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     // Cached-slot resolve/reload does not publish pins a callee would
     // read, so a body that only has that family is not gated here.
-    let publishes = classified
-        .values()
-        .any(|(leaf, _)| !leaf_publishes_no_pins(*leaf));
+    let publishes = classified.values().any(|(leaf, _)| leaf_is_bracket(*leaf));
     if publishes {
         for (bb, block) in body.body().iter().enumerate() {
             if !forward_blocks[bb] {
@@ -5579,14 +4382,20 @@ fn analyze_in(
                 && classify_or_look_through(call, llbc, in_flight, false).is_none()
                 && !call_is_anchor_identity(call, llbc)
             {
-                // `reload_import = |i| get(base + i)` is ParamSlots on the
-                // addend, but the captured `base` is this body's pin dest.
-                // The walk answers it as Get (`shadowstack.py` `push_roots`);
-                // refusing here would keep residual `pin_roots` + `get`.
-                if call_is_slot_getter(call, llbc, &mut getter_cache) {
-                    continue;
+                let effect = resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
+                if effect.refuses_erase()
+                    && !callee_leftover_is_owned_scope(call, llbc, &owned_scope_locals)
+                    && !call_is_root_slot_getter(call, llbc, &mut getter_cache)
+                {
+                    if crate::decline::enabled() {
+                        eprintln!(
+                            "[erase] refuses_erase {} as {}",
+                            callee_path(call, llbc).as_deref().unwrap_or(""),
+                            effect.as_str()
+                        );
+                    }
+                    return Err("calls-stack-sensitive-fn".into());
                 }
-                // Leftover refuses in `run_erase_walk` (`open > 0 && refuses_erase()`).
             }
         }
     }
@@ -5699,10 +4508,7 @@ fn analyze_in(
             split_key_in: &mut split_key_in,
             arm_exit: &mut arm_exit,
             slice_set_sites: &mut slice_set_sites,
-            published_slice_sites: &mut published_slice_sites,
-            copy_range_sites: &mut copy_range_sites,
-            owned_scope_locals: &owned_scope_locals,
-            raw_value: &raw_value,
+            copy_range_slices: &mut copy_range_slices,
             publishes,
         };
         run_erase_walk(&mut cx)?;
@@ -5777,10 +4583,7 @@ fn analyze_in(
             split_key_in: &mut split_key_in,
             arm_exit: &mut arm_exit,
             slice_set_sites: &mut slice_set_sites,
-            published_slice_sites: &mut published_slice_sites,
-            copy_range_sites: &mut copy_range_sites,
-            owned_scope_locals: &owned_scope_locals,
-            raw_value: &raw_value,
+            copy_range_slices: &mut copy_range_slices,
             publishes,
         };
         run_erase_walk(&mut cx)?;
@@ -5899,17 +4702,10 @@ fn analyze_in(
                 };
                 let root =
                     incoming_slice_root(body, slice, arg_count, &assign_counts, &forward_blocks);
-                let restored_after_store = copy_range_sites.iter().any(|copy| {
-                    if copy.slice != slice && Some(copy.slice) != root {
-                        return false;
-                    }
-                    published_slice_sites.iter().any(|publish| {
-                        (publish.slice == copy.slice || Some(publish.slice) == root)
-                            && reachable_avoiding(&succs, n_blocks, publish.succ, bb, n_blocks)
-                            && reachable_avoiding(&succs, n_blocks, bb, copy.bb, n_blocks)
-                    })
-                });
-                if restored_after_store && !mirrors.contains(&(bb, si)) {
+                let published = copy_range_slices
+                    .iter()
+                    .any(|published| *published == slice || Some(*published) == root);
+                if published && !mirrors.contains(&(bb, si)) {
                     return Err("copy-range-after-unmirrored-store".into());
                 }
             }
@@ -7100,8 +5896,7 @@ fn find_mirror_store(
 
 /// Rewrite only the leaves that do not need a slot-index model. Used when
 /// the full bracket plan refuses (dynamic `publish`, an unmodeled walker)
-/// so `gc_current_object_address` still does not residualize. ReloadTop
-/// stays on the full plan (`shadowcolor.py` `postprocess_double_check`).
+/// so `gc_current_object_address` / `top_ref` still do not residualize.
 fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) -> Option<Plan> {
     let mut plan = Plan {
         specials: HashMap::new(),
@@ -7144,6 +5939,26 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
                     json!({ "Use": [src, "Yes"] }),
                 )]
             }
+            Leaf::ReloadTop => {
+                let dest_ty = &dest_json["ty"];
+                let Ok(src) = depth0_reload_copy(
+                    0,
+                    args_json,
+                    arg0,
+                    &plan.specials,
+                    body,
+                    dest_ty,
+                    plan.reload_src.as_ref(),
+                    None,
+                    0,
+                ) else {
+                    continue;
+                };
+                vec![assign_json(
+                    dest_json.clone(),
+                    json!({ "Use": [src, "Yes"] }),
+                )]
+            }
             Leaf::Open
             | Leaf::Close
             | Leaf::Base
@@ -7164,13 +5979,10 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
             | Leaf::ItemsClose
             | Leaf::GuardNew
             | Leaf::GuardRoot
-            | Leaf::ReloadTop
             | Leaf::SlotTop
             | Leaf::CacheSlot
             | Leaf::ResolveSlot
-            | Leaf::RawPush
-            | Leaf::RawGet
-            | Leaf::RawPopTo
+            | Leaf::PushIndex
             | Leaf::Unmodeled => continue,
         };
         plan.terms.insert(
@@ -7202,9 +6014,8 @@ pub(super) fn erase_shadow_stack(
     }
     // The root-stack runtime itself implements the leaves this pass removes;
     // its bodies stay as written for the callers that keep their brackets.
-    if fd.item_meta.name_path_str().contains("::gc_roots::")
-        || super::frame_anchor::is_helper(fd, llbc)
-    {
+    let name = fd.item_meta.name_path_str();
+    if runtime_shadow_stack_body(name) || super::frame_anchor::is_helper(fd, llbc) {
         return Ok(None);
     }
     // `body` keeps every extracted block at its original index (promoted
@@ -7256,61 +6067,77 @@ pub(super) fn erase_shadow_stack(
     } else {
         None
     };
-    for (bb, block) in out.body_mut().iter_mut().enumerate() {
-        // An unreachable block may still name a guard or an index whose
-        // definition is gone; nothing runs it.
-        if plan.unreachable.contains(&bb) {
-            block.statements.clear();
-            block.set_terminator_kind(json!({ "Abort": "UnwindTerminate" }));
-            continue;
-        }
-        let removed = plan.removed.get(&bb);
-        let term = plan.terms.get(&bb);
-        let has_inserts = plan.inserted_after.keys().any(|(b, _)| *b == bb);
-        let seed_here = bb == 0
-            && slot_seed
-                .as_ref()
-                .is_some_and(|(_, _, seeds)| seeds.iter().any(Option::is_some));
-        if removed.is_none() && term.is_none() && !has_inserts && !seed_here {
-            continue;
-        }
-        let creating = seed_here
-            || term.is_some_and(|t| !t.stmts.is_empty())
-            || plan
-                .inserted_after
-                .iter()
-                .any(|((b, _), extra)| *b == bb && !extra.is_empty());
-        let span = match block.terminator.span.clone() {
-            Some(span) => span,
-            None if creating => return Err("rewritten-body-unparsable".into()),
-            None => body.span.clone(),
-        };
-        let make_stmt = |kind: Value| Statement::from_kind(kind, span.clone());
-        let old = std::mem::take(&mut block.statements);
-        let mut new = Vec::with_capacity(old.len() + plan.slot_count);
-        if seed_here && let Some((base, tys, seeds)) = &slot_seed {
-            for (k, (ty, rv)) in tys.iter().zip(seeds.iter()).enumerate() {
-                if let Some(rv) = rv {
-                    new.push(make_stmt(assign_json(
-                        local_place_json(*base + k, ty),
-                        rv.clone(),
-                    )));
+    {
+        let blocks = u["body"].as_array_mut().ok_or("body-json")?;
+        for (bb, block) in blocks.iter_mut().enumerate() {
+            // An unreachable block may still name a guard or an index whose
+            // definition is gone; nothing runs it.
+            if plan.unreachable.contains(&bb) {
+                block["statements"] = Value::Array(Vec::new());
+                block["terminator"]["kind"] = json!({ "Abort": "UnwindTerminate" });
+                continue;
+            }
+            let removed = plan.removed.get(&bb);
+            let term = plan.terms.get(&bb);
+            let has_inserts = plan.inserted_after.keys().any(|(b, _)| *b == bb);
+            let seed_here = bb == 0
+                && slot_seed
+                    .as_ref()
+                    .is_some_and(|(_, _, seeds)| seeds.iter().any(Option::is_some));
+            if removed.is_none() && term.is_none() && !has_inserts && !seed_here {
+                continue;
+            }
+            let stmt_span = block["terminator"]["span"].clone();
+            let make_stmt = |kind: Value| {
+                json!({
+                    "span": stmt_span,
+                    "kind": kind,
+                    "comments_before": [],
+                })
+            };
+            let old = block["statements"].as_array().cloned().unwrap_or_default();
+            let mut new = Vec::with_capacity(old.len() + plan.slot_count);
+            if seed_here && let Some((base, tys, seeds)) = &slot_seed {
+                for (k, (ty, rv)) in tys.iter().zip(seeds.iter()).enumerate() {
+                    if let Some(rv) = rv {
+                        new.push(make_stmt(assign_json(
+                            local_place_json(*base + k, ty),
+                            rv.clone(),
+                        )));
+                    }
                 }
             }
-        }
-        for (si, stmt) in old.into_iter().enumerate() {
-            if !removed.is_some_and(|r| r.contains(&si)) {
-                new.push(stmt);
+            for (si, stmt) in old.into_iter().enumerate() {
+                if !removed.is_some_and(|r| r.contains(&si)) {
+                    new.push(stmt);
+                }
+                if let Some(extra) = plan.inserted_after.get(&(bb, si)) {
+                    new.extend(extra.iter().cloned().map(make_stmt));
+                }
             }
-            if let Some(extra) = plan.inserted_after.get(&(bb, si)) {
-                new.extend(extra.iter().cloned().map(make_stmt));
+            if let Some(term) = term {
+                new.extend(term.stmts.iter().cloned().map(make_stmt));
+                block["terminator"]["kind"] = json!({ "Goto": { "target": term.target } });
             }
+            block["statements"] = Value::Array(new);
         }
-        if let Some(term) = term {
-            new.extend(term.stmts.iter().cloned().map(make_stmt));
-            block.set_terminator_kind(json!({ "Goto": { "target": term.target } }));
-        }
-        block.statements = new;
+    }
+    init_unassigned_slot_locals(&mut u, &plan)?;
+    serde_json::from_value::<Unstructured>(u)
+        .map(Some)
+        .map_err(|_| Cow::Borrowed("rewritten-body-unparsable"))
+}
+
+fn span_ref_json(span: &SpanRef) -> Value {
+    match span {
+        SpanRef::Inline(data) => json!({
+            "data": {
+                "file_id": data.file_id,
+                "beg": { "line": data.beg.line, "col": data.beg.col },
+                "end": { "line": data.end.line, "col": data.end.col },
+            }
+        }),
+        SpanRef::Deduplicated(id) => json!({ "Deduplicated": id }),
     }
     retype_paired_guard_in_body(&mut out, llbc);
     init_unassigned_slot_locals(&mut out, &plan)?;
@@ -7493,8 +6320,6 @@ pub(super) fn erase_or_keep(
                     fd.item_meta.name_path_str(),
                 ),
             }
-            let mut body = body;
-            retype_paired_guard_in_body(&mut body, llbc);
             body
         }
     }
@@ -7907,7 +6732,7 @@ fn first_non_none_callee(body: &Unstructured, llbc: &Llbc) -> Option<(String, Ca
             continue;
         }
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && classify_call(call, llbc).is_none()
+            && classify_or_look_through(call, llbc, &[], false).is_none()
             && !call_is_anchor_identity(call, llbc)
             && let Some(identity) = callee_identity(call, llbc)
         {
@@ -8872,9 +7697,7 @@ fn stack_walk(
                     slice_bases.remove(&dest);
                 }
                 let path = callee_path(call, llbc);
-                let classified_leaf = classify_call(call, llbc)
-                    .filter(|(leaf, _)| !is_raw_stack_leaf(*leaf) || !raw_value.is_empty());
-                match classified_leaf {
+                match classify_or_look_through(call, llbc, &[], false) {
                     Some((leaf, method)) => {
                         let arg0 = usize::from(method);
                         let guard = call
@@ -8961,6 +7784,13 @@ fn stack_walk(
                                 }
                             }
                             Leaf::Pin | Leaf::ItemsPush => depth = depth.add(1),
+                            Leaf::PushIndex => {
+                                saw_open = true;
+                                if let Some(dest) = place_local(&call.dest) {
+                                    indices.insert(dest, depth);
+                                }
+                                depth = depth.add(1);
+                            }
                             Leaf::Publish => {
                                 let slice = call.args.get(arg0).and_then(operand_local);
                                 if let Some(n) = resolve_published_array_len(block, slice) {
@@ -8982,7 +7812,11 @@ fn stack_walk(
                             | Leaf::NormalizeMoved
                             | Leaf::ItemsNop
                             | Leaf::ItemsLen
-                            | Leaf::ItemsIsEmpty => {}
+                            | Leaf::ItemsIsEmpty
+                            | Leaf::CacheSlot
+                            | Leaf::ResolveSlot
+                            | Leaf::SlotTop
+                            | Leaf::Identity => {}
                             Leaf::Get | Leaf::Set | Leaf::CopyRange => {
                                 if !call
                                     .args
@@ -12047,7 +10881,7 @@ mod tests {
                 "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
             },
             "body": [
-                bb(call_fun(2, vec![copy(1)], 0, 1)),
+                bb(call_fun(2, vec![copy(1)], 2, 1)),
                 bb(json!("Return")),
             ]
         });
@@ -12109,25 +10943,25 @@ mod tests {
             walk.effect()
         );
         let caller = llbc.fn_by_id(7).expect("caller").unstructured().unwrap();
-        let reload_call = match caller.body()[3].term_ref(&llbc) {
+        let reload_call = match caller.body[3].term_ref(&llbc) {
             Ok(TermKind::Call { call, .. }) => call,
             other => panic!("expected wrapper Call, got {other:?}"),
         };
         assert!(
-            classify_or_look_through(&reload_call, &llbc, &[], false).is_none(),
+            classify_or_look_through(reload_call, &llbc, &[], false).is_none(),
             "Get of argument 2 must not look through as Get of the receiver"
         );
         let arg0_caller = body_of(
             2,
             vec![bb(call_fun(6, vec![copy(0)], 1, 1)), bb(json!("Return"))],
         );
-        let arg0_call = match arg0_caller.body()[0].term_ref(&llbc) {
+        let arg0_call = match arg0_caller.body[0].term_ref(&llbc) {
             Ok(TermKind::Call { call, .. }) => call,
             other => panic!("expected arg0 wrapper Call, got {other:?}"),
         };
         assert!(
             matches!(
-                classify_or_look_through(&arg0_call, &llbc, &[], false),
+                classify_or_look_through(arg0_call, &llbc, &[], false),
                 Some((Leaf::Get, false))
             ),
             "Get of argument 0 still looks through as Get"
@@ -12135,97 +10969,6 @@ mod tests {
         assert!(
             body_is_depth_neutral(&caller, &llbc, &|_| CalleeEffect::none()),
             "look-through as Get of the handle would Observe an untracked index"
-        );
-    }
-
-    /// The slot-local dataflow walks every `Block.exits` target: a Drop or
-    /// Assert continues at `target` like a Call. Missing those edges leaves
-    /// a block reached only through them unvisited, and a slot it reads
-    /// gets no bb0 null-init.
-    #[test]
-    fn slot_local_dataflow_follows_drop_and_assert_targets() {
-        let drop = json!({"Drop": {
-            "place": {"kind": {"Local": 0}, "ty": {"Deduplicated": 0}},
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": 3,
-            "on_unwind": 7
-        }});
-        assert_eq!(json_term_forward_targets(&drop), vec![3]);
-        let assert_term = json!({"Assert": {
-            "assert": {"cond": {"Copy": place(1)}, "expected": true, "check_kind": null},
-            "target": 4,
-            "on_unwind": 7
-        }});
-        assert_eq!(json_term_forward_targets(&assert_term), vec![4]);
-    }
-
-    /// A BinaryOp in the wrapper body is not a copy/cast forward of the
-    /// leaf (`inline.py` `BaseInliner.copy_block`). Look-through refuses.
-    #[test]
-    fn look_through_refuses_wrapper_with_binop() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..4u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb_stmts(
-                    vec![assign_local(
-                        2,
-                        json!({"BinaryOp": ["Add", copy(1), usize_lit(1)]}),
-                    )],
-                    call_fun(2, vec![copy(1)], 0, 1),
-                ),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 0,
-                "locals": (0..2u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(5, vec![copy(0)], 1, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let file = json!({
-            "charon_version": "t",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "c",
-                "fun_decls": [
-                    null,
-                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
-                    opaque_fun(2, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
-                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_len"], json!("Opaque")),
-                    opaque_fun(4, &["pyre_object", "gc_roots", "pin_root"], json!("Opaque")),
-                    opaque_fun(
-                        5,
-                        &["lib", "get_with_add"],
-                        json!({ "Unstructured": wrapper_body })
-                    ),
-                    opaque_fun(
-                        6,
-                        &["lib", "caller"],
-                        json!({ "Unstructured": caller_body })
-                    )
-                ]
-            }
-        });
-        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
-        llbc.mark_stack_sensitive_fns_complete();
-        let caller = llbc.fn_by_id(6).expect("caller").unstructured().unwrap();
-        let call = match caller.body()[0].term_ref(&llbc) {
-            Ok(TermKind::Call { call, .. }) => call,
-            other => panic!("expected wrapper Call, got {other:?}"),
-        };
-        assert!(
-            classify_or_look_through(&call, &llbc, &[], false).is_none(),
-            "BinaryOp wrapper must not look through as Get"
         );
     }
 
@@ -13251,8 +11994,9 @@ mod tests {
         );
     }
 
-    /// A dominating pin gets no bb0 null-init. An extra pin on one arm
-    /// and a `len - 1` read at the join is refused.
+    /// A slot assigned only on one arm and read after the join is not
+    /// definitely assigned; bb0 gets its null-init. A pin that dominates
+    /// its get does not.
     #[test]
     fn erase_inits_slot_read_without_dominating_assign() {
         let llbc = stack_ops_llbc();
@@ -13264,7 +12008,7 @@ mod tests {
                 super::local_place_json(slot_local, &ty()),
                 super::null_ptr_rvalue(&ty()),
             );
-            erased.body()[0]
+            erased.body[0]
                 .statements
                 .iter()
                 .any(|stmt| stmt.kind_value() == &expected)
@@ -13308,12 +12052,20 @@ mod tests {
                 bb(json!("Return")),
             ],
         );
-        match erase_shadow_stack(&fd, &correlated, &llbc) {
-            Err(reason) if reason == "relative-get-below-join" => {}
-            Ok(Some(_)) => panic!("expected relative-get-below-join, got accepted"),
-            Ok(None) => panic!("expected relative-get-below-join, got no bracket"),
-            Err(reason) => panic!("expected relative-get-below-join, got {reason}"),
-        }
+        let erased = match erase_shadow_stack(&fd, &correlated, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        };
+        let base = n_locals as usize;
+        assert!(
+            bb0_inits_slot(&erased, base + 1),
+            "a correlated extra-pin read after the join must null-init that slot at bb0"
+        );
+        assert!(
+            !bb0_inits_slot(&erased, base),
+            "the dominating first pin must not null-init at bb0"
+        );
     }
 
     /// Two-phase walk: the short arm reaches the join first. After the join
@@ -15305,40 +14057,13 @@ mod tests {
         }
     }
 
-    fn cached_slot_llbc(subject_body: Value) -> Llbc {
+    fn cached_slot_llbc(funs: Vec<Value>) -> Llbc {
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
             "translated": {
                 "crate_name": "c",
-                "fun_decls": [
-                    null,
-                    opaque_fun(
-                        1,
-                        &["majit_gc", "shadow_stack", "slot_from_cached"],
-                        json!("Opaque")
-                    ),
-                    opaque_fun(
-                        2,
-                        &["pyre_jit", "eval", "reload_entered"],
-                        json!("Opaque")
-                    ),
-                    opaque_fun(
-                        3,
-                        &["majit_gc", "shadow_stack", "cache_root_stack_slot"],
-                        json!("Opaque")
-                    ),
-                    opaque_fun(
-                        4,
-                        &["pyre_jit", "eval", "reload_frame"],
-                        json!({ "Unstructured": subject_body })
-                    ),
-                    opaque_fun(
-                        5,
-                        &["majit_gc", "shadow_stack", "slot_from_cached_body"],
-                        json!({ "Unstructured": subject_body })
-                    )
-                ]
+                "fun_decls": funs
             }
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
@@ -15346,35 +14071,362 @@ mod tests {
         llbc
     }
 
-    fn cached_slot_reload_body() -> Value {
-        let copy = |i| json!({"Read": place(i)});
+    fn cached_slot_leaves() -> Vec<Value> {
+        vec![
+            json!(null),
+            opaque_fun(
+                1,
+                &["majit_gc", "shadow_stack", "slot_from_cached"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                2,
+                &["majit_gc", "shadow_stack", "slot_top_ref"],
+                json!("Opaque"),
+            ),
+        ]
+    }
+
+    fn two_arg_body(blocks: Vec<Value>, n_locals: u64) -> Value {
         json!({
             "span": span(),
             "locals": {
                 "arg_count": 2,
-                "locals": (0..5).map(local_decl).collect::<Vec<_>>()
+                "locals": (0..n_locals).map(local_decl).collect::<Vec<_>>()
             },
-            "body": [
-                bb(call_fun(1, vec![copy(2)], 3, 1)),
-                // if-else merge of the handle onto a later local, the way
-                // `eval_loop_jit` binds `root_slot` from `shadow_stack_slot`
-                // / `slot_from_cached`.
-                bb_stmts(
-                    vec![assign_local(4, json!({"Use": [copy(3), "Yes"]}))],
-                    call_fun(2, vec![copy(4), copy(1)], 0, 2),
-                ),
-                bb(json!("Return"))
-            ]
+            "body": blocks
         })
     }
 
-    /// `slot_from_cached` + `reload_entered` is `gc_enter_roots_frame`:
+    /// `slot_from_cached` plus a merge copy plus `slot_top_ref` is
+    /// `gc_enter_roots_frame`: the reload answers the last argument (the
+    /// held frame), the first argument is the cached word.
+    fn cached_slot_reload_body() -> Value {
+        let copy = |i| json!({"Read": place(i)});
+        two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(1)], 3, 1)),
+                bb_stmts(
+                    vec![assign_local(4, json!({"Use": [copy(3), "Yes"]}))],
+                    call_fun(2, vec![copy(4)], 0, 2),
+                ),
+                bb(json!("Return")),
+            ],
+            5,
+        )
+    }
+
+    fn assert_reload_answers_frame(
+        fd: &FunDecl,
+        body: &Unstructured,
+        llbc: &Llbc,
+        frame_local: usize,
+    ) -> Unstructured {
+        let erased = match erase_shadow_stack(fd, body, llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
+            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
+        };
+        for block in &erased.body {
+            if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) {
+                let path = callee_path(call, llbc).unwrap_or_default();
+                assert!(
+                    !path.contains("slot_from_cached") && !path.contains("slot_top_ref"),
+                    "cached-slot resolve/reload must leave the jitcode: {path}"
+                );
+            }
+        }
+        let copies_frame = erased.body().iter().any(|block| {
+            block.statements.iter().any(|stmt| {
+                matches!(
+                    stmt.stmt_kind_ref(),
+                    Ok(StmtKind::Assign(place, Rvalue::Use(op, _)))
+                        if place_local(place) == Some(0)
+                            && operand_local(op) == Some(frame_local)
+                )
+            })
+        });
+        assert!(copies_frame, "reload dest is the held frame argument");
+        erased
+    }
+
+    /// `slot_from_cached` + merge copy + `slot_top_ref` is `gc_enter_roots_frame`:
     /// the reload answers the frame argument, the cached handle is dead.
     #[test]
     fn erase_cached_slot_reload_answers_the_held_frame() {
         let body_json = cached_slot_reload_body();
-        let llbc = cached_slot_llbc(body_json);
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(
+            3,
+            &["lib", "reload_frame"],
+            json!({ "Unstructured": body_json }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(3).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let _ = assert_reload_answers_frame(fd, &body, &llbc, 2);
+    }
+
+    /// Last-segment names outside `shadow_stack` / `gc_roots` are not leaves.
+    /// A handle passed to such a call is reported with the call path.
+    #[test]
+    fn erase_refuses_unclassified_handle_escape_with_call_path() {
+        let copy = |i| json!({"Read": place(i)});
+        let body_json = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(2)], 3, 1)),
+                bb(call_fun(3, vec![copy(3), copy(1)], 0, 2)),
+                bb(json!("Return")),
+            ],
+            4,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(3, &["lib", "reload_entered"], json!("Opaque")));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "caller"],
+            json!({ "Unstructured": body_json }),
+        ));
+        let llbc = cached_slot_llbc(funs);
         let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        match erase_shadow_stack(fd, &body, &llbc) {
+            Err(reason) => {
+                assert!(
+                    reason.contains("lib::reload_entered"),
+                    "unmodeled handle use must name the call path, got {reason}"
+                );
+            }
+            Ok(Some(_)) => panic!("escaped handle must not erase"),
+            Ok(None) => panic!("body has a cached-slot resolve"),
+        }
+    }
+
+    /// A wrapper whose body is `slot_top_ref` erases to the held frame.
+    /// The caller of that wrapper is rewritten the same way, without
+    /// naming the wrapper.
+    #[test]
+    fn erase_looks_through_wrapper_that_reloads_the_held_frame() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = two_arg_body(
+            vec![bb(call_fun(2, vec![copy(1)], 0, 1)), bb(json!("Return"))],
+            3,
+        );
+        let caller_body = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(2)], 3, 1)),
+                bb_stmts(
+                    vec![assign_local(4, json!({"Use": [copy(3), "Yes"]}))],
+                    call_fun(3, vec![copy(4), copy(1)], 0, 2),
+                ),
+                bb(json!("Return")),
+            ],
+            5,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(
+            3,
+            &["lib", "through_slot"],
+            json!({ "Unstructured": wrapper_body }),
+        ));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "caller"],
+            json!({ "Unstructured": caller_body }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = assert_reload_answers_frame(fd, &body, &llbc, 1);
+        for block in &erased.body {
+            if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
+                let path = callee_path(call, &llbc).unwrap_or_default();
+                assert!(
+                    !path.contains("through_slot"),
+                    "erased wrapper call must leave the jitcode: {path}"
+                );
+            }
+        }
+    }
+
+    /// Cached-slot resolve/reload does not publish pins. A stack-sensitive
+    /// callee in the same body does not refuse the erase.
+    #[test]
+    fn erase_cached_slot_with_stack_sensitive_callee() {
+        let copy = |i| json!({"Read": place(i)});
+        let body_json = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(2)], 3, 1)),
+                bb(call_fun(2, vec![copy(3)], 0, 2)),
+                bb(call_fun(3, vec![copy(1)], 4, 3)),
+                bb(json!("Return")),
+            ],
+            5,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(3, &["lib", "touch_stack"], json!("Opaque")));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "caller"],
+            json!({ "Unstructured": body_json }),
+        ));
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": funs
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        llbc.register_stack_sensitive_fns(vec!["lib::touch_stack".into()]);
+        llbc.mark_stack_sensitive_fns_complete();
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
+            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
+        };
+        let leftover = erased.body().iter().any(|block| {
+            matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
+                if callee_path(call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
+        });
+        assert!(!leftover, "cached-slot leaves must leave the jitcode");
+    }
+
+    /// The reload dest is the live frame. Passing it to an unclassified
+    /// callee is not an escape of the handle.
+    #[test]
+    fn erase_reloaded_frame_may_flow_to_an_unclassified_callee() {
+        let copy = |i| json!({"Read": place(i)});
+        let body_json = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(2)], 3, 1)),
+                bb(call_fun(2, vec![copy(3)], 4, 2)),
+                bb(call_fun(3, vec![copy(4)], 0, 3)),
+                bb(json!("Return")),
+            ],
+            5,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(3, &["lib", "touch_frame"], json!("Opaque")));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "caller"],
+            json!({ "Unstructured": body_json }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
+            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
+        };
+        let leftover = erased.body().iter().any(|block| {
+            matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
+                if callee_path(call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
+        });
+        assert!(!leftover, "cached-slot leaves must leave the jitcode");
+        let keeps_callee = erased.body().iter().any(|block| {
+            matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
+                if callee_path(call, &llbc).is_some_and(|p| p.contains("touch_frame")))
+        });
+        assert!(keeps_callee, "the reloaded frame flows to the callee");
+    }
+
+    /// A wrapper whose body is `gc_roots::reload_top_root` of the Input
+    /// frame (no handle, no prior ReloadedRoot). The body also has a
+    /// cached-slot resolve so the walk runs; look through the wrapper
+    /// the same way: the dest answers the held frame.
+    #[test]
+    fn erase_looks_through_a_reload_of_the_held_frame() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(3, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(2)], 3, 1)),
+                bb(call_fun(4, vec![copy(1)], 0, 2)),
+                bb(json!("Return")),
+            ],
+            4,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(
+            3,
+            &["pyre_object", "gc_roots", "reload_top_root"],
+            json!("Opaque"),
+        ));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "reload"],
+            json!({ "Unstructured": wrapper_body }),
+        ));
+        funs.push(opaque_fun(
+            5,
+            &["lib", "caller"],
+            json!({ "Unstructured": caller_body }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(5).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let _ = assert_reload_answers_frame(fd, &body, &llbc, 1);
+    }
+
+    /// A wrapper whose body is `gc_roots::reload_top_root` takes the
+    /// reloaded frame, not the handle. Look through it the same way.
+    #[test]
+    fn erase_looks_through_a_reload_of_the_reloaded_frame() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(3, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(1)], 3, 1)),
+                bb(call_fun(2, vec![copy(3)], 4, 2)),
+                bb(call_fun(4, vec![copy(4)], 0, 3)),
+                bb(json!("Return")),
+            ],
+            5,
+        );
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(
+            3,
+            &["pyre_object", "gc_roots", "reload_top_root"],
+            json!("Opaque"),
+        ));
+        funs.push(opaque_fun(
+            4,
+            &["lib", "reload"],
+            json!({ "Unstructured": wrapper_body }),
+        ));
+        funs.push(opaque_fun(
+            5,
+            &["lib", "caller"],
+            json!({ "Unstructured": caller_body }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(5).expect("subject");
         let body = fd.unstructured().expect("stripped body");
         let erased = match erase_shadow_stack(fd, &body, &llbc) {
             Ok(Some(erased)) => erased,
@@ -15385,12 +14437,311 @@ mod tests {
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
                 let path = callee_path(call, &llbc).unwrap_or_default();
                 assert!(
-                    !path.ends_with("slot_from_cached") && !path.ends_with("reload_entered"),
-                    "cached-slot resolve/reload must leave the jitcode: {path}"
+                    !path.contains("slot_from_cached")
+                        && !path.contains("slot_top_ref")
+                        && !path.contains("reload"),
+                    "cached-slot leaves and the reload wrapper must leave the jitcode: {path}"
                 );
             }
         }
-        let copies_frame = erased.body.iter().any(|block| {
+    }
+
+    /// ReloadTop is [`classify_call`] on the `gc_roots` reload primitive.
+    /// A body that also has an unmodeled Call is not that primitive, so
+    /// the wrapper Call stays (`ExtEnterLeaveMarker` methods).
+    #[test]
+    fn erase_does_not_look_through_reload_beside_unmodeled() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..4u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(3, vec![], 2, 1)),
+                bb(call_fun(1, vec![copy(1)], 0, 2)),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(4, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let funs = vec![
+            json!(null),
+            opaque_fun(
+                1,
+                &["pyre_object", "gc_roots", "reload_top_root"],
+                json!("Opaque"),
+            ),
+            json!(null),
+            opaque_fun(3, &["lib", "warm_work"], json!("Opaque")),
+            opaque_fun(
+                4,
+                &["lib", "warm_enter"],
+                json!({ "Unstructured": wrapper_body }),
+            ),
+            opaque_fun(
+                5,
+                &["lib", "caller"],
+                json!({ "Unstructured": caller_body }),
+            ),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(5).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let kept = erase_or_keep(fd, body, &llbc);
+        assert!(
+            !no_call_path_contains(&kept, &llbc, "warm_enter"),
+            "a reload beside unmodeled work is not a ReloadTop wrapper"
+        );
+    }
+
+    /// The shadow-stack runtime keeps executing the source; only callers
+    /// lose the cached-slot family from their jitcode.
+    #[test]
+    fn erase_skips_the_shadow_stack_runtime_body() {
+        let body_json = cached_slot_reload_body();
+        let mut funs = cached_slot_leaves();
+        funs.push(opaque_fun(
+            3,
+            &["majit_gc", "shadow_stack", "slot_from_cached_body"],
+            json!({ "Unstructured": body_json }),
+        ));
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(3).expect("runtime");
+        let body = fd.unstructured().expect("stripped body");
+        match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("shadow_stack runtime body must stay as written"),
+            Err(reason) => panic!("shadow_stack runtime skip is Ok(None), got {reason}"),
+        }
+    }
+    fn no_call_path_contains(body: &Unstructured, llbc: &Llbc, needle: &str) -> bool {
+        body.body().iter().all(|block| {
+            !matches!(
+                block.term_ref(llbc),
+                Ok(TermKind::Call { call, .. })
+                    if callee_path(call, llbc).is_some_and(|p| p.contains(needle))
+            )
+        })
+    }
+
+    /// Free-fn `shadow_stack::push` / `get` / `try_pop_to` scalar-replace:
+    /// dest of push is the slot index, get answers the slot local, close
+    /// rewinds. `push_roots` / `pop_roots` never appear in jitcode.
+    #[test]
+    fn erase_push_index_get_close_erases_bracket() {
+        let copy = |i| json!({"Read": place(i)});
+        let body_json = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(1)], 3, 1)),
+                bb(call_fun(2, vec![copy(3)], 4, 2)),
+                bb(call_fun(3, vec![copy(3)], 5, 3)),
+                bb(json!("Return")),
+            ],
+            6,
+        );
+        let funs = vec![
+            json!(null),
+            opaque_fun(1, &["majit_gc", "shadow_stack", "push"], json!("Opaque")),
+            opaque_fun(2, &["majit_gc", "shadow_stack", "get"], json!("Opaque")),
+            opaque_fun(
+                3,
+                &["majit_gc", "shadow_stack", "try_pop_to"],
+                json!("Opaque"),
+            ),
+            opaque_fun(4, &["lib", "anchor"], json!({ "Unstructured": body_json })),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected push/get/close erase, got no bracket"),
+            Err(reason) => panic!("expected push/get/close erase, got {reason}"),
+        };
+        assert!(no_call_path_contains(&erased, &llbc, "shadow_stack::push"));
+        assert!(no_call_path_contains(&erased, &llbc, "shadow_stack::get"));
+        assert!(no_call_path_contains(
+            &erased,
+            &llbc,
+            "shadow_stack::try_pop_to"
+        ));
+    }
+
+    /// Free-fn `frame_anchor_push` / `live` / `release` are FrameAnchor
+    /// identities (`frame_anchor::classify`). An anchor-only body has no
+    /// bracket for this pass.
+    #[test]
+    fn erase_frame_anchor_push_get_close_erases_bracket() {
+        let copy = |i| json!({"Read": place(i)});
+        let body_json = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(1)], 3, 1)),
+                bb(call_fun(2, vec![copy(3)], 4, 2)),
+                bb(call_fun(3, vec![copy(3)], 5, 3)),
+                bb(json!("Return")),
+            ],
+            6,
+        );
+        let funs = vec![
+            json!(null),
+            opaque_fun(
+                1,
+                &["pyre_interpreter", "eval", "frame_anchor_push"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                2,
+                &["pyre_interpreter", "eval", "frame_anchor_live"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                3,
+                &["pyre_interpreter", "eval", "frame_anchor_release"],
+                json!("Opaque"),
+            ),
+            opaque_fun(4, &["lib", "anchor"], json!({ "Unstructured": body_json })),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("expected no bracket, FrameAnchor ops are identities"),
+            Err(reason) => panic!("expected no bracket, got {reason}"),
+        }
+    }
+
+    /// A wrapper whose body is one `shadow_stack::push` is that leaf.
+    /// The caller is rewritten without naming the wrapper.
+    #[test]
+    fn erase_looks_through_wrapper_that_pushes_a_slot() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(1, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = two_arg_body(
+            vec![
+                bb(call_fun(2, vec![copy(1)], 3, 1)),
+                bb(call_fun(3, vec![copy(3)], 4, 2)),
+                bb(json!("Return")),
+            ],
+            5,
+        );
+        let funs = vec![
+            json!(null),
+            opaque_fun(1, &["majit_gc", "shadow_stack", "push"], json!("Opaque")),
+            opaque_fun(
+                2,
+                &["lib", "pin_frame"],
+                json!({ "Unstructured": wrapper_body }),
+            ),
+            opaque_fun(
+                3,
+                &["majit_gc", "shadow_stack", "try_pop_to"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                4,
+                &["lib", "caller"],
+                json!({ "Unstructured": caller_body }),
+            ),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected look-through push erase, got no bracket"),
+            Err(reason) => panic!("expected look-through push erase, got {reason}"),
+        };
+        assert!(no_call_path_contains(&erased, &llbc, "pin_frame"));
+        assert!(no_call_path_contains(&erased, &llbc, "shadow_stack::push"));
+        assert!(no_call_path_contains(
+            &erased,
+            &llbc,
+            "shadow_stack::try_pop_to"
+        ));
+    }
+
+    /// `gc_current_object_address` is identity in a jitcode: dest copies
+    /// the argument. A wrapper around it is the same leaf.
+    #[test]
+    fn erase_identity_copies_the_argument() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(1, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(2, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let funs = vec![
+            json!(null),
+            opaque_fun(
+                1,
+                &["majit_gc", "gc_current_object_address"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                2,
+                &["lib", "try_gc"],
+                json!({ "Unstructured": wrapper_body }),
+            ),
+            opaque_fun(
+                3,
+                &["lib", "caller"],
+                json!({ "Unstructured": caller_body }),
+            ),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(3).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected identity erase, got no bracket"),
+            Err(reason) => panic!("expected identity erase, got {reason}"),
+        };
+        assert!(no_call_path_contains(
+            &erased,
+            &llbc,
+            "gc_current_object_address"
+        ));
+        assert!(no_call_path_contains(&erased, &llbc, "try_gc"));
+        let copies_arg = erased.body().iter().any(|block| {
             block.statements.iter().any(|stmt| {
                 matches!(
                     stmt.stmt_kind_ref(),
@@ -15400,21 +14751,110 @@ mod tests {
                 )
             })
         });
-        assert!(copies_frame, "reload dest is the held frame argument");
+        assert!(copies_arg, "identity dest is a copy of the argument");
     }
 
-    /// The shadow-stack runtime keeps executing the source; only callers
-    /// lose the cached-slot family from their jitcode.
+    /// A refused RootScope bracket still rewrites `gc_current_object_address`.
+    /// The two families do not share a slot-index model.
     #[test]
-    fn erase_skips_the_shadow_stack_runtime_body() {
-        let body_json = cached_slot_reload_body();
-        let llbc = cached_slot_llbc(body_json);
-        let fd = llbc.fn_by_id(5).expect("runtime");
+    fn erase_identity_when_a_sibling_bracket_is_unmodeled() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(1, vec![copy(1)], 0, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..4u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(2, vec![copy(1)], 0, 1)),
+                bb(call_fun(3, vec![copy(1)], 2, 2)),
+                bb(json!("Return")),
+            ]
+        });
+        let funs = vec![
+            json!(null),
+            opaque_fun(
+                1,
+                &["majit_gc", "gc_current_object_address"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                2,
+                &["lib", "try_gc"],
+                json!({ "Unstructured": wrapper_body }),
+            ),
+            opaque_fun(
+                3,
+                &["lib", "gc_roots", "walk_shadow_stack"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                4,
+                &["lib", "caller"],
+                json!({ "Unstructured": caller_body }),
+            ),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(4).expect("subject");
+        let body = fd.unstructured().expect("stripped body");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected identity erase beside the unmodeled walker"),
+            Err(reason) => {
+                panic!("expected identity erase beside the unmodeled walker, got {reason}")
+            }
+        };
+        assert!(no_call_path_contains(
+            &erased,
+            &llbc,
+            "gc_current_object_address"
+        ));
+        assert!(no_call_path_contains(&erased, &llbc, "try_gc"));
+        assert!(
+            !no_call_path_contains(&erased, &llbc, "walk_shadow_stack"),
+            "unmodeled walker stays; only the identity leaf rewrites"
+        );
+    }
+
+    /// `ShadowStackSlot::push` is a method on a slot handle, not the
+    /// free-fn leaf. A body that only calls it keeps the call.
+    #[test]
+    fn erase_does_not_classify_slot_handle_method_push() {
+        let copy = |i| json!({"Read": place(i)});
+        let body_json = two_arg_body(
+            vec![
+                bb(call_fun(1, vec![copy(1), copy(2)], 3, 1)),
+                bb(json!("Return")),
+            ],
+            4,
+        );
+        let funs = vec![
+            json!(null),
+            opaque_fun(
+                1,
+                &["majit_gc", "shadow_stack", "{impl#0}", "push"],
+                json!("Opaque"),
+            ),
+            opaque_fun(2, &["lib", "caller"], json!({ "Unstructured": body_json })),
+        ];
+        let llbc = cached_slot_llbc(funs);
+        let fd = llbc.fn_by_id(2).expect("subject");
         let body = fd.unstructured().expect("stripped body");
         match erase_shadow_stack(fd, &body, &llbc) {
             Ok(None) => {}
-            Ok(Some(_)) => panic!("shadow_stack runtime body must stay as written"),
-            Err(reason) => panic!("shadow_stack runtime skip is Ok(None), got {reason}"),
+            Ok(Some(_)) => panic!("slot-handle method push must not erase"),
+            Err(reason) => panic!("slot-handle method push must stay unclassified, got {reason}"),
         }
     }
 
