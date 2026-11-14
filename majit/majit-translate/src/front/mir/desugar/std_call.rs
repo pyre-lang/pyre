@@ -2435,9 +2435,9 @@ impl<'a> Lowering<'a> {
                     .collect(),
                     resolved_path: None,
                     fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
                     generic_rust_args: Vec::new(),
                     is_closure_body: false,
+                    specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![sum]),
                 result_ty: ValueType::Ref(None),
@@ -11741,9 +11741,9 @@ impl<'a> Lowering<'a> {
                                 segments: vec!["__strlen".to_string()],
                                 resolved_path: None,
                                 fun_decl_id: None,
-                                specialization: crate::parse::GraphSpecialization::Regular,
                                 generic_rust_args: Vec::new(),
                                 is_closure_body: false,
+                                specialization: crate::parse::GraphSpecialization::Regular,
                             },
                             args: crate::model::call_args(vec![pat]),
                             result_ty: ValueType::Int,
@@ -11763,9 +11763,9 @@ impl<'a> Lowering<'a> {
                                 segments: vec!["__getslice_rangefrom".to_string()],
                                 resolved_path: None,
                                 fun_decl_id: None,
-                                specialization: crate::parse::GraphSpecialization::Regular,
                                 generic_rust_args: Vec::new(),
                                 is_closure_body: false,
+                                specialization: crate::parse::GraphSpecialization::Regular,
                             },
                             args: crate::model::call_args(vec![hay, plen]),
                             result_ty: ValueType::Str,
@@ -12462,9 +12462,9 @@ impl<'a> Lowering<'a> {
                     segments: vec!["__strlen".to_string()],
                     resolved_path: None,
                     fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
                     generic_rust_args: Vec::new(),
                     is_closure_body: false,
+                    specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![base.clone()]),
                 result_ty: ValueType::Int,
@@ -12475,9 +12475,9 @@ impl<'a> Lowering<'a> {
                     segments: vec!["__len".to_string()],
                     resolved_path: None,
                     fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
                     generic_rust_args: Vec::new(),
                     is_closure_body: false,
+                    specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(vec![base.clone()]),
                 result_ty: ValueType::Int,
@@ -13137,7 +13137,14 @@ impl<'a> Lowering<'a> {
         let Some(ty) = ptr_ty else {
             return false;
         };
-        if flavor_raw_pointer_class_root(ty, self.llbc, &self.raw_alloc_flavor_structs).is_some() {
+        if flavor_raw_pointer_class_root(
+            ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            &self.raw_alloc_flavor_structs,
+        )
+        .is_some()
+        {
             return false;
         }
         if tyref_raw_ptr_to_classed_instance_spelling(ty, self.llbc).is_none() {

@@ -1924,7 +1924,7 @@ pub struct JitCodeMachine<'mi, S, R> {
     frames: &'mi mut MIFrameStack,
     pub(super) last_exception_box: Option<OpRef>,
     pub(super) last_exception_value: i64,
-    class_of_last_exc_is_const: bool,
+    pub(super) class_of_last_exc_is_const: bool,
     cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
     issubclass: Option<fn(i64, i64) -> bool>,
     /// Outer interpreter pc captured BEFORE the
@@ -2739,7 +2739,7 @@ where
             return None;
         }
         for frame in &self.frames.frames {
-            for (i, slot) in frame.ref_regs.iter().enumerate() {
+            for slot in frame.ref_regs.iter() {
                 let Some(op) = *slot else {
                     continue;
                 };
@@ -2844,12 +2844,26 @@ where
     /// * [`TraceAction::SegmentedBridge`] — `compile_trace(metainterp,
     ///   resumekey, [exception_box])` with the `target_token is not token`
     ///   give-up (pyjitpl.py).
+    /// `pyjitpl.py MIFrame.get_list_of_active_boxes`: a non-residual
+    /// `generate_guard` snapshot steps `SIZE_LIVE_OP` back from the
+    /// opcode and asserts that byte is `-live-`. Abort when the
+    /// marker is missing so `convert_and_run_from_pyjitpl` runs
+    /// instead of panicking in `get_list_of_active_boxes`.
+    fn opcode_preceded_by_live(&mut self, opcode_pc: usize) -> bool {
+        const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
+        let live_pc = opcode_pc.saturating_sub(SIZE_LIVE_OP);
+        self.frames.current_mut().jitcode.code.get(live_pc) == Some(&crate::jitcode::insns::BC_LIVE)
+    }
+
     fn create_segmented_trace(
         &mut self,
         ctx: &mut TraceCtx,
         mp_opcode_pc: usize,
         mp_green_pc: Option<i64>,
     ) -> TraceAction {
+        if !self.opcode_preceded_by_live(mp_opcode_pc) {
+            return TraceAction::Abort;
+        }
         // pyjitpl.py `generate_guard(rop.GUARD_ALWAYS_FAILS)`.  The
         // resume position is the merge-point op, whose preceding `-live-`
         // marker names the boxes the blackhole resumes with — the same
@@ -3383,6 +3397,93 @@ where
     pub fn clear_exception(&mut self) {
         self.last_exception_value = 0;
         crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
+    }
+
+    /// pyjitpl.py `MetaInterp.execute_ll_raised(llexception, constant=False)`.
+    fn execute_ll_raised(&mut self, llexception: i64, constant: bool) {
+        self.last_exception_value = llexception;
+        self.class_of_last_exc_is_const = constant;
+    }
+
+    /// pyjitpl.py `MetaInterp.handle_possible_exception`.
+    ///
+    /// Records `GUARD_EXCEPTION` / `GUARD_NO_EXCEPTION` at `resume_pc`, then
+    /// `finishframe_exception` (`unwind_to_exception_handler`) when an
+    /// exception is standing. The class-const flag becomes true because this
+    /// guard was recorded.
+    fn handle_possible_exception(&mut self, ctx: &mut TraceCtx, resume_pc: usize) -> TraceAction {
+        if self.last_exception_value != 0 {
+            let exc = self.last_exception_value;
+            let class_is_const = self.class_of_last_exc_is_const;
+            let typeptr = self.read_typeptr_from_exception(exc);
+            let exc_class_box = ctx.const_int(typeptr);
+            let guard_op = self.record_state_guard_with_value(
+                ctx,
+                OpCode::GuardException,
+                &[exc_class_box],
+                resume_pc,
+                /* after_residual_call */ true,
+                Some(Value::Ref(majit_ir::GcRef(exc as usize))),
+            );
+            self.last_exception_box = Some(if class_is_const {
+                ctx.const_ref(exc)
+            } else {
+                guard_op
+            });
+            self.class_of_last_exc_is_const = true;
+            self.unwind_to_exception_handler(ctx)
+        } else {
+            self.record_state_guard(
+                ctx,
+                OpCode::GuardNoException,
+                &[],
+                resume_pc,
+                /* after_residual_call */ true,
+            );
+            TraceAction::Continue
+        }
+    }
+
+    /// pyjitpl.py `MetaInterp.prepare_resume_from_failure` exception-guard
+    /// arm: `RESTORE_EXCEPTION`, `execute_ll_raised` / `clear_exception`,
+    /// then `handle_possible_exception`. Unique walk of an exception-guard
+    /// bridge starts on a fresh machine; this is the same call sequence
+    /// `_handle_guard_failure` runs before `interpret()`.
+    fn prepare_resume_from_failure(&mut self, ctx: &mut TraceCtx) -> TraceAction {
+        if !(ctx.is_bridge_trace && ctx.bridge_source_is_exception_guard())
+            || ctx.bridge_exception_resume_prepared()
+        {
+            return TraceAction::Continue;
+        }
+        if let (Some(op1), Some(op2)) = (ctx.bridge_saved_exc_class_op, ctx.bridge_saved_exc_op) {
+            ctx.restore_exception(op1, op2);
+        }
+        let exception = crate::blackhole::GUARD_EXC_VALUE.with(|cell| cell.get());
+        if exception != 0 {
+            self.execute_ll_raised(exception, false);
+        } else {
+            self.clear_exception();
+        }
+        let (source_pc, source_jitcode) = match self.frames.frames.last() {
+            Some(frame) => (
+                Some(frame.pc),
+                frame.jitcode.try_index().map(|index| index as i32),
+            ),
+            None => (None, None),
+        };
+        let resume_pc = source_pc.unwrap_or(0);
+        let action = self.handle_possible_exception(ctx, resume_pc);
+        if matches!(action, TraceAction::Continue) {
+            ctx.bridge_exception_resume_prepared = true;
+            ctx.bridge_exception_source_pc = source_pc;
+            ctx.bridge_exception_source_jitcode = source_jitcode;
+            if let Some(frame) = self.frames.frames.last() {
+                ctx.bridge_exception_resume_pc = Some(frame.pc);
+                ctx.bridge_exception_resume_jitcode =
+                    frame.jitcode.try_index().map(|index| index as i32);
+            }
+        }
+        action
     }
 
     /// Pop the current frame during a return / exception unwind.  Restores
@@ -4084,6 +4185,7 @@ where
                 &reds_i,
                 &reds_r,
                 &reds_f,
+                None,
             );
         }
         // pc-aligned portal runtimes (dispatch.rs test fixtures) wire
@@ -4207,9 +4309,10 @@ where
                 &reds_i,
                 &reds_r,
                 &reds_f,
+                None,
             )
         } else {
-            refuse_unexecuted_recursive_call(ctx)
+            refuse_unexecuted_recursive_call(ctx, "no portal runner")
         }
     }
 
@@ -4233,6 +4336,13 @@ where
         reds_i: &[usize],
         reds_r: &[usize],
         reds_f: &[usize],
+        // `pyjitpl.py` `do_recursive_call(..., greenboxes + redboxes)`: the
+        // nested merge already holds the callee's merge-point boxes. Those
+        // live on the frame `finishframe` is about to pop, so the caller
+        // reads them first and passes them here. Empty `None` keeps the
+        // opcode path (`BC_RECURSIVE_CALL_*` register lists, or a
+        // `recursive_fresh_entry_reds` synthesiser).
+        prebuilt_reds: Option<(Vec<OpRef>, Vec<majit_ir::Value>, Vec<majit_ir::Type>)>,
     ) -> TraceAction {
         // Validate the (result_kind, result_dst) pairing: the three typed
         // kinds carry a destination register, `Void` carries none.  Any
@@ -4274,8 +4384,25 @@ where
         // synthesize a zeroed host state. `do_recursive_call` passes those
         // red boxes unchanged.
         let synthesized = sym.recursive_fresh_entry_reds();
+        let fresh_call_ei = majit_ir::EffectInfo {
+            can_collect: false,
+            ..majit_ir::EffectInfo::new(
+                majit_ir::descr::ExtraEffect::CannotRaise,
+                majit_ir::descr::OopSpecIndex::None,
+            )
+        };
         let (args, red_values, arg_types, alloc_results, fresh_call_ei, free_fp, _fresh_owner) =
-            if synthesized.is_none() {
+            if let Some((args, red_values, arg_types)) = prebuilt_reds {
+                (
+                    args,
+                    red_values,
+                    arg_types,
+                    Vec::new(),
+                    fresh_call_ei,
+                    std::ptr::null(),
+                    Box::new(()) as Box<dyn std::any::Any>,
+                )
+            } else if synthesized.is_none() {
                 let mut args = Vec::new();
                 let mut red_values = Vec::new();
                 let mut arg_types = Vec::new();
@@ -4297,13 +4424,6 @@ where
                     red_values.push(majit_ir::Value::Float(f64::from_bits(bits as u64)));
                     arg_types.push(majit_ir::Type::Float);
                 }
-                let fresh_call_ei = majit_ir::EffectInfo {
-                    can_collect: false,
-                    ..majit_ir::EffectInfo::new(
-                        majit_ir::descr::ExtraEffect::CannotRaise,
-                        majit_ir::descr::OopSpecIndex::None,
-                    )
-                };
                 (
                     args,
                     red_values,
@@ -5742,13 +5862,27 @@ where
 /// Return [`TraceAction::Abort`]: discard the trace and let the interpreter
 /// answer. `check.py` treats a default-hook `panicked at` on stderr as
 /// JIT-PANIC even when `run_to_end`'s `catch_unwind` would convert it.
-fn typed_return_without_caller_destination(insn: &str, argcode: char) -> TraceAction {
+fn typed_return_without_caller_destination(
+    insn: &str,
+    argcode: char,
+    frames: &MIFrameStack,
+) -> TraceAction {
     if crate::majit_log_enabled() {
+        let depth = frames.frames.len();
+        let callee = frames.frames.last();
+        let caller = frames.frames.get(depth.saturating_sub(2));
         eprintln!(
             "[jit] {insn} returned an `{argcode}` value into a non-empty framestack, \
              but the caller's BC_INLINE_CALL encoded NO_RETURN_REG for that bank. \
-             The `inline_call_*_{argcode}` form and the callee's terminator are one \
-             decision (jtransform.py:434 `reskind`); aborting the trace"
+             callee={} pc={} last_op={} caller={} pc={} last_op={} depth={depth}. The \
+             `inline_call_*_{argcode}` form and the callee's terminator are one \
+             decision (jtransform.py:434 `reskind`); aborting the trace",
+            callee.map(|f| f.jitcode.name()).unwrap_or("-"),
+            callee.map(|f| f.code_cursor).unwrap_or(0),
+            callee.map(|f| f.last_opcode_position).unwrap_or(0),
+            caller.map(|f| f.jitcode.name()).unwrap_or("-"),
+            caller.map(|f| f.code_cursor).unwrap_or(0),
+            caller.map(|f| f.last_opcode_position).unwrap_or(0),
         );
     }
     TraceAction::Abort
@@ -5891,8 +6025,11 @@ fn publish_walk_abort_handoff_from_frames(
 ) {
     if matches!(
         action,
-        TraceAction::Abort | TraceAction::SwitchToBlackhole(_)
-    ) && !frames.is_empty()
+        TraceAction::Abort
+            | TraceAction::SwitchToBlackhole(_)
+            | TraceAction::SegmentedLoop
+            | TraceAction::SegmentedBridge { .. }
+    ) && !standalone.frames.is_empty()
     {
         // `None` is itself a resume choice: the generated dispatch loop falls
         // through and re-runs the source arm. The trace-start reachable-set
@@ -5929,15 +6066,27 @@ fn publish_walk_abort_handoff_from_frames(
         {
             return;
         }
-        if let Some(pc) = frames.frames[0]
-            .int_regs
-            .first()
-            .copied()
-            .flatten()
-            .and_then(|op| ctx.box_bits(op))
-            .and_then(|pc| usize::try_from(pc).ok())
-        {
-            ctx.walk_final_pc = Some(pc);
+        // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` CRNs from
+        // the merge the blackhole reaches, not the aborted walk's root i0.
+        // A bridge whose portal frame is still sitting on the failing
+        // opcode (POP_JUMP extra already 0) would publish that opcode as
+        // next_instr. Prefer the last depth-0 merge; leave the field empty
+        // on a bridge with none so `stage_cancel` converts the framestack
+        // instead of ContinueRunningNormally.
+        if ctx.walk_final_pc.is_none() {
+            if let Some(pc) = ctx.last_mp_green_pc {
+                ctx.walk_final_pc = Some(pc);
+            } else if !ctx.is_bridge_trace
+                && let Some(pc) = standalone.frames.frames[0]
+                    .int_regs
+                    .first()
+                    .copied()
+                    .flatten()
+                    .and_then(|op| ctx.box_bits(op))
+                    .and_then(|pc| usize::try_from(pc).ok())
+            {
+                ctx.walk_final_pc = Some(pc);
+            }
         }
         // An arm that failed to lower is emitted as a degraded stub: a
         // sub-JitCode whose entire body is the single `abort` byte, pushed by
@@ -6112,6 +6261,16 @@ where
     R: JitCodeRuntime,
 {
     let mut standalone = StandaloneFrameStack::new();
+    // pyjitpl.py `initialize_state_from_guard_failure`:
+    // `portal_call_depth = -1` then `newframe` per resume section
+    // (`jitcode.jitdriver_sd` increments). Unique interpret walks a
+    // StandaloneFrameStack; `portal_call_depth_fn` still samples
+    // MetaInterp.portal_call_depth, so seed it the same way. Depth 0 is
+    // the outermost portal; inner merges must not publish last_mp / CRN.
+    {
+        let current = ctx.portal_call_depth();
+        ctx.adjust_portal_call_depth(-1 - current);
+    }
     for (depth, resume_frame) in frames.iter().enumerate() {
         let mut frame = standalone.frames.take_frame(
             resume_frame.jitcode.clone(),
@@ -6119,6 +6278,14 @@ where
             None,
             Some(ctx),
         );
+        if let Some(jd) = resume_frame.jitcode.jitdriver_sd() {
+            ctx.adjust_portal_call_depth(1);
+            // Resume rebuild does not record ENTER_PORTAL_FRAME
+            // (`newframe` greenkey is None). `portal_entered` still
+            // pairs popframe's depth decrement.
+            frame.portal_entered = true;
+            frame.portal_jd = jd;
+        }
         // `resume.py rebuild_from_resumedata` does `newframe`, then
         // `setup_resume_at_op`, then `consume_boxes` into that frame's
         // registers. The resume list already holds the portal reds.
@@ -6206,7 +6373,15 @@ where
 
     let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
     machine.set_outer_program_pc(outer_program_pc);
-    let action = machine.run_to_end(ctx, sym, runtime);
+    machine.set_cpu(ctx.metainterp_cpu.clone());
+    // pyjitpl.py `_handle_guard_failure`: `prepare_resume_from_failure`
+    // then `interpret()`. Unique walk of an exception-guard bridge has
+    // no MetaInterp machine, so the same sequence runs here before
+    // `run_to_end`.
+    let action = match machine.prepare_resume_from_failure(ctx) {
+        TraceAction::Continue => machine.run_to_end(ctx, sym, runtime),
+        other => other,
+    };
     drop(machine);
     publish_walk_abort_handoff(ctx, &action, &mut standalone);
     action

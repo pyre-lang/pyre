@@ -415,7 +415,7 @@ impl<'a> Lowering<'a> {
         // class; `rnone.py` `rtype_is_None` is `ptr_iszero` of that
         // pointer. Promoting the Address to Instance is the
         // `Ptr ∪ Instance` union (`project_struct_rows`).
-        if self.option_niche_is_int_bank(option_ty) {
+        if self.option_niche_word_is_int_bank(option_ty) {
             return None;
         }
         let payload = strip_ty_indirections(
@@ -441,7 +441,7 @@ impl<'a> Lowering<'a> {
         // including `Option<&Vec<T>>`. The Option<&T> peel below would
         // otherwise name the Vec ADT as a GC instance class. `Vec<u8>`
         // is the list model and keeps the later payload walk.
-        if tyref_rust_vec_item_kind(&TyRef::Other((payload.clone()).into()), self.llbc).is_some() {
+        if tyref_rust_vec_item_kind(&TyRef::Other(payload.clone().into()), self.llbc).is_some() {
             return None;
         }
         if let Some(root) =
@@ -626,7 +626,7 @@ impl<'a> Lowering<'a> {
             .get(0)?;
         // One-word Vec header Int niche: `None` is `option_niche_int_null`,
         // not a GC `Vec<…>` instance. `Vec<u8>` is the list model.
-        if tyref_rust_vec_item_kind(&TyRef::Other((payload.clone()).into()), self.llbc).is_some() {
+        if tyref_rust_vec_item_kind(&TyRef::Other(payload.clone().into()), self.llbc).is_some() {
             return None;
         }
         let stripped = strip_ty_wrappers(payload, self.llbc)?;
@@ -725,7 +725,7 @@ impl<'a> Lowering<'a> {
         // `Int ∪ Ref(PyObject)` at the flatten return (`rnone.py`
         // `rtype_is_None` / `rclass.py` `convert_const(None)`: one None
         // per pointer, the outer tag cannot reuse it).
-        if self.option_niche_is_int_bank(place_ty) {
+        if self.option_niche_word_is_int_bank(place_ty) {
             return false;
         }
         if self
@@ -1349,7 +1349,7 @@ impl<'a> Lowering<'a> {
         let def_id = self.tyref_adt_def_id(dest_ty)?;
         let payload_node = tyref_node(payload, self.llbc)?.clone();
         Some(TyRef::Other(
-            (serde_json::json!({
+            serde_json::json!({
                 "Adt": {
                     "id": def_id,
                     "generics": {
@@ -1360,7 +1360,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
             })
-            .into()),
+            .into(),
         ))
     }
 
@@ -2436,6 +2436,18 @@ impl<'a> Lowering<'a> {
         self.tyref_ref_adt_def_id(ty)
             .and_then(|def_id| self.llbc.type_by_id(def_id))
             .is_some_and(|td| type_decl_is_fieldless_enum(td, self.llbc))
+    }
+
+    /// The niche Option word itself is painted Int / Unsigned
+    /// (`history.py` `getkind` of the Option variable), as opposed to
+    /// [`Self::option_niche_is_int_bank`], which also accepts an
+    /// int-banked payload under a Ref-painted word.
+    pub(in crate::front::mir) fn option_niche_word_is_int_bank(&self, option_ty: &TyRef) -> bool {
+        self.tyref_is_niche_option_ptr(option_ty)
+            && matches!(
+                self.value_type_of(option_ty),
+                ValueType::Int | ValueType::Unsigned
+            )
     }
 
     /// Niche `Option` whose remaining word is an int-bank address.

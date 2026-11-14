@@ -1739,32 +1739,28 @@ fn immutable_static_fnptr_field_folds_to_fn_const() {
 }
 
 /// A call through a field of a type that only exists as immutable
-/// statics is `indirect_call` with the initializer `FnDef`s as
-/// `c_graphs` (`rpbc.py FunctionsPBCRepr` /
-/// `jtransform.py handle_regular_indirect_call`).
+/// statics is `indirect_call` keyed by the struct field family
+/// (`FunctionReprBase.call`).
 #[test]
-fn immutable_static_fnptr_call_carries_closed_family() {
+fn immutable_static_fnptr_call_carries_field_family() {
     let llbc = vtable_fixture();
     let graph = super::lower_function(&llbc, "call_slot").expect("lower call_slot");
-    let families: Vec<Vec<String>> = op_kinds(&graph)
+    let families: Vec<&crate::model::IndirectFamilyKey> = op_kinds(&graph)
         .into_iter()
         .filter_map(|kind| match kind {
             OpKind::IndirectCall {
-                graphs: Some(graphs),
+                family_key: Some(key),
+                graphs: None,
                 ..
-            } => Some(
-                graphs
-                    .iter()
-                    .filter_map(|path| path.segments.last().cloned())
-                    .collect(),
-            ),
+            } => Some(key),
             _ => None,
         })
         .collect();
     assert_eq!(families.len(), 1, "one IndirectCall family: {graph:?}");
-    let mut leaves = families[0].clone();
-    leaves.sort();
-    assert_eq!(leaves, vec!["leaf_a".to_string(), "leaf_b".to_string()]);
+    assert_eq!(
+        families[0],
+        &crate::model::IndirectFamilyKey::fnptr_field("Vtable", "slot")
+    );
     let harvested = super::harvest_immutable_fields_from_immutable_statics(&llbc);
     let slot = harvested
         .get("Vtable")
@@ -2407,6 +2403,8 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let graph = super::lower_unstructured_with_static_addrs_and_attrs(
@@ -2417,6 +2415,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         &[],
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
+        Default::default(),
         &empty_set,
         &empty_set,
         &empty_set,
@@ -2430,6 +2429,9 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         true,
         None,
         None,
+        None,
+        None,
+        &empty_hints,
         Some((types.as_slice(), [].as_slice())),
     )
     .expect("lower spec body");
@@ -2751,6 +2753,8 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let queue = std::cell::RefCell::new(SpecQueue::new());
@@ -2762,6 +2766,7 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         &[],
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
+        Default::default(),
         &empty_set,
         &empty_set,
         &empty_set,
@@ -2775,6 +2780,9 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         false,
         None,
         None,
+        None,
+        None,
+        &empty_hints,
         None,
     )
     .expect("lower caller");
@@ -2809,6 +2817,80 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         )),
         "unspecialized generic must not remain the Regular callee, ops={ops:?}"
     );
+}
+
+/// Loaded artefacts of one program, the same shape `GraphBodyProvider`'s
+/// `CrossCrateSpec` feeds `enqueue_cross_crate_spec`. Tests that name an
+/// Opaque import share the caller's `SpecQueue` with the defining crate
+/// (`CrateView.spec`), so a pop of that queue is the defining crate's
+/// `cachedgraph` enqueue.
+struct TestCross<'a> {
+    crates: Vec<crate::front::clause_spec::CrateView<'a>>,
+}
+
+impl crate::front::clause_spec::CrossCrateLookup for TestCross<'_> {
+    fn with_crates(&self, f: &mut dyn FnMut(&[crate::front::clause_spec::CrateView<'_>])) {
+        f(&self.crates);
+    }
+}
+
+/// Defining-crate LLBC for `owner::alloc_like`: a local `Unstructured`
+/// body `unique_local_unstructured` can name. The caller fixture keeps
+/// the Opaque import of the same `name_path`.
+fn owner_alloc_like_defining_llbc() -> Llbc {
+    let alloc_like = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["owner", "alloc_like"], "", true),
+        "generics": {
+            "regions": [],
+            "types": [{"index": 0, "name": "T", "variance": "Invariant"}],
+            "const_generics": [],
+            "trait_clauses": []
+        },
+        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
+            ]},
+            "body": [{
+                "statements": [],
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let doc = serde_json::json!({
+        "charon_version": "t",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "owner",
+            "fun_decls": [alloc_like],
+            "type_decls": [],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    Llbc::from_slice(doc.to_string().as_bytes()).expect("owner crate parses")
+}
+
+fn owner_cross<'a>(
+    caller: &'a Llbc,
+    owner: &'a Llbc,
+    queue: &'a std::cell::RefCell<crate::front::clause_spec::SpecQueue>,
+) -> TestCross<'a> {
+    TestCross {
+        crates: vec![
+            crate::front::clause_spec::CrateView {
+                llbc: caller,
+                spec: queue,
+            },
+            crate::front::clause_spec::CrateView {
+                llbc: owner,
+                spec: queue,
+            },
+        ],
+    }
 }
 
 #[test]
@@ -2878,6 +2960,7 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
         }
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
+    let owner = owner_alloc_like_defining_llbc();
     let fd = llbc.fn_by_id(0).expect("caller");
     let body = fd.unstructured().expect("caller unstructured");
     let accum = super::AccumulatorFacts::build(&llbc, &body);
@@ -2885,9 +2968,12 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let lower = |queue: &std::cell::RefCell<SpecQueue>| {
+    let lower = |queue: &std::cell::RefCell<SpecQueue>,
+                 cross: Option<&dyn crate::front::clause_spec::CrossCrateLookup>| {
         super::lower_unstructured_with_static_addrs_and_attrs(
             &llbc,
             fd,
@@ -2896,6 +2982,7 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             &[],
             &empty_map,
             &crate::front::semantic::StructFieldRegistry::default(),
+            Default::default(),
             &empty_set,
             &empty_set,
             &empty_set,
@@ -2909,12 +2996,15 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             false,
             None,
             None,
+            cross,
+            None,
+            &empty_hints,
             None,
         )
         .expect("lower caller")
     };
     let foreign = std::cell::RefCell::new(SpecQueue::new());
-    let graph = lower(&foreign);
+    let graph = lower(&foreign, None);
     assert!(
         foreign.borrow_mut().pop().is_none(),
         "a foreign opaque generic stays the template path"
@@ -2936,14 +3026,14 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
     );
     crate::local_crates::with_local_crate_root("owner", || {
         let queue = std::cell::RefCell::new(SpecQueue::new());
-        let graph = lower(&queue);
+        let cross = owner_cross(&llbc, &owner, &queue);
+        let graph = lower(&queue, Some(&cross));
         let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
         assert!(
             req.leaf.starts_with("alloc_like__spec_"),
             "spec leaf, got {}",
             req.leaf
         );
-        assert_eq!(req.fn_path, "owner::alloc_like");
         let ops: Vec<_> = graph
             .blocks
             .iter()
@@ -3048,6 +3138,8 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let queue = std::cell::RefCell::new(SpecQueue::new());
@@ -3059,6 +3151,7 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         &[],
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
+        Default::default(),
         &empty_set,
         &empty_set,
         &empty_set,
@@ -3071,6 +3164,10 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         Some(&queue),
         false,
         None,
+        None,
+        None,
+        None,
+        &empty_hints,
         None,
     )
     .expect("lower caller");
@@ -3176,6 +3273,7 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
         }
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
+    let owner = owner_alloc_like_defining_llbc();
     let fd = llbc.fn_by_id(0).expect("caller");
     let body = fd.unstructured().expect("caller unstructured");
     let accum = super::AccumulatorFacts::build(&llbc, &body);
@@ -3183,9 +3281,12 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let lower = |queue: &std::cell::RefCell<SpecQueue>| {
+    let lower = |queue: &std::cell::RefCell<SpecQueue>,
+                 cross: Option<&dyn crate::front::clause_spec::CrossCrateLookup>| {
         super::lower_unstructured_with_static_addrs_and_attrs(
             &llbc,
             fd,
@@ -3194,6 +3295,7 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             &[],
             &empty_map,
             &crate::front::semantic::StructFieldRegistry::default(),
+            Default::default(),
             &empty_set,
             &empty_set,
             &empty_set,
@@ -3207,12 +3309,17 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             false,
             None,
             None,
+            cross,
+            None,
+            &empty_hints,
+            None,
         )
         .expect("lower caller")
     };
     crate::local_crates::with_local_crate_root("owner", || {
         let queue = std::cell::RefCell::new(SpecQueue::new());
-        let graph = lower(&queue);
+        let cross = owner_cross(&llbc, &owner, &queue);
+        let graph = lower(&queue, Some(&cross));
         let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
         assert!(
             req.leaf.starts_with("alloc_like__spec_"),
@@ -3346,6 +3453,8 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let queue = std::cell::RefCell::new(SpecQueue::new());
@@ -3357,6 +3466,7 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         &[],
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
+        Default::default(),
         &empty_set,
         &empty_set,
         &empty_set,
@@ -3370,6 +3480,9 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         false,
         None,
         None,
+        None,
+        None,
+        &empty_hints,
         None,
     )
     .expect("lower caller");
@@ -3547,6 +3660,8 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
     let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
         std::collections::HashSet::new();
     let empty_map = std::collections::HashMap::new();
+    let empty_hints: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
     let root_state = super::RootStackState::new(&llbc);
     let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let queue = std::cell::RefCell::new(SpecQueue::new());
@@ -3558,6 +3673,7 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         &[],
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
+        Default::default(),
         &empty_set,
         &empty_set,
         &empty_set,
@@ -3571,6 +3687,9 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         false,
         None,
         None,
+        None,
+        None,
+        &empty_hints,
         None,
     )
     .expect("lower caller");

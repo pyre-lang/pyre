@@ -285,7 +285,7 @@ fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
             info.skip_binder.get_or_insert_with(|| skip.clone());
         }
         let alias_ty = TyRef::Other(
-            (serde_json::json!({
+            serde_json::json!({
                 "Adt": {
                     "id": td.def_id,
                     "generics": {
@@ -296,7 +296,7 @@ fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
                     }
                 }
             })
-            .into()),
+            .into(),
         );
         let rendered = tyref_to_ast_string(&alias_ty, llbc);
         push_unique_spelling(&mut info.spellings, rendered.clone());
@@ -3511,7 +3511,7 @@ pub(in crate::front::mir) fn is_string_identity_call(llbc: &Llbc, call: &CallPay
         Some("as_bytes") => true,
         Some("bytes") if np.contains("str") => true,
         Some(leaf @ ("as_ref" | "as_str" | "as_str_unchecked" | "borrow")) => {
-            (tyref_strips_to_str(&call.dest.ty, llbc) && !tyref_is_rust_heap_string(first_ty, llbc))
+            tyref_strips_to_str(&call.dest.ty, llbc)
                 || is_as_ref_byte_view(Some(leaf), &call.dest.ty, llbc)
         }
         Some("deref" | "deref_mut") => tyref_is_string_family(&call.dest.ty, llbc),
@@ -6328,7 +6328,7 @@ pub fn stamp_call_target_fun_decl(
 /// The `()` type expected by drop glue.
 pub(in crate::front::mir) fn unit_tyref() -> TyRef {
     TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Adt": {
                 "id": 0, "builtin": "Tuple",
                 "generics": {
@@ -6339,7 +6339,7 @@ pub(in crate::front::mir) fn unit_tyref() -> TyRef {
                 }
             }
         })
-        .into()),
+        .into(),
     )
 }
 /// The scalar `TypedItemsBlock` accessor, kept separate from the object-array

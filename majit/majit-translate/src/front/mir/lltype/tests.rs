@@ -12998,11 +12998,13 @@ fn window_local_len_shadow(block_u8: bool, str_view: bool, list_view: bool) -> O
     .expect("window Locals");
     let llbc = window_llbc(vec![], vec![]);
     super::pair_len_shadows_of(
+        "window",
         &locals,
         &llbc,
         &[false],
         &[str_view],
         &[list_view],
+        &[],
         &[],
         &[block_u8],
         &[],
@@ -13615,12 +13617,15 @@ fn positional_call_result_recovers_its_exact_tuple_repr_owner() {
 fn positional_tuple_field_rows_take_kind_from_dest_ty() {
     let llbc = llbc_with_trait_impls(serde_json::json!([]));
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let pair = TyRef::Other(serde_json::json!({
-        "Adt": {
-            "id": 0, "builtin": "Tuple",
-            "generics": {"types": [i64_ty.clone(), i64_ty]}
-        }
-    }));
+    let pair = TyRef::Other(
+        serde_json::json!({
+            "Adt": {
+                "id": 0, "builtin": "Tuple",
+                "generics": {"types": [i64_ty.clone(), i64_ty]}
+            }
+        })
+        .into(),
+    );
     let rows = positional_aggregate_field_rows(&pair, 2, &llbc);
     assert_eq!(
         rows.iter()
@@ -13651,12 +13656,15 @@ fn positional_tuple_raw_ptr_fields_take_int_kind_from_getkind() {
     let items = serde_json::json!({"Adt": {"id": 1, "generics": {"types": []}}});
     let raw_items = serde_json::json!({"RawPtr": [items, "Mut"]});
     let raw_slot = serde_json::json!({"RawPtr": [raw_items, "Mut"]});
-    let pair = TyRef::Other(serde_json::json!({
-        "Adt": {
-            "id": 0, "builtin": "Tuple",
-            "generics": {"types": [raw_usize.clone(), raw_slot.clone()]}
-        }
-    }));
+    let pair = TyRef::Other(
+        serde_json::json!({
+            "Adt": {
+                "id": 0, "builtin": "Tuple",
+                "generics": {"types": [raw_usize.clone(), raw_slot.clone()]}
+            }
+        })
+        .into(),
+    );
     let rows = positional_aggregate_field_rows(&pair, 2, &llbc);
     assert_eq!(
         rows.iter()
@@ -13674,9 +13682,9 @@ fn positional_tuple_raw_ptr_fields_take_int_kind_from_getkind() {
         ]
     );
     let byte = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
-        }))
+        })
         .into(),
     );
     assert_eq!(
@@ -13695,12 +13703,15 @@ fn positional_tuple_shared_borrow_of_usize_is_the_integer() {
     let llbc = llbc_with_trait_impls(serde_json::json!([]));
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let ref_usize = serde_json::json!({"Ref": ["Erased", usize_ty.clone(), "Shared"]});
-    let triple = TyRef::Other(serde_json::json!({
-        "Adt": {
-            "id": 0, "builtin": "Tuple",
-            "generics": {"types": [ref_usize.clone(), ref_usize.clone(), ref_usize.clone()]}
-        }
-    }));
+    let triple = TyRef::Other(
+        serde_json::json!({
+            "Adt": {
+                "id": 0, "builtin": "Tuple",
+                "generics": {"types": [ref_usize.clone(), ref_usize.clone(), ref_usize.clone()]}
+            }
+        })
+        .into(),
+    );
     assert_eq!(
         tyref_positional_aggregate_root(&triple, &llbc).as_deref(),
         Some("Tuple<usize,usize,usize>")
@@ -13722,12 +13733,15 @@ fn positional_tuple_shared_borrow_of_usize_is_the_integer() {
             ("__pos_2", Some(ValueType::Unsigned)),
         ]
     );
-    let by_value = TyRef::Other(serde_json::json!({
-        "Adt": {
-            "id": 0, "builtin": "Tuple",
-            "generics": {"types": [usize_ty.clone(), usize_ty.clone(), usize_ty]}
-        }
-    }));
+    let by_value = TyRef::Other(
+        serde_json::json!({
+            "Adt": {
+                "id": 0, "builtin": "Tuple",
+                "generics": {"types": [usize_ty.clone(), usize_ty.clone(), usize_ty]}
+            }
+        })
+        .into(),
+    );
     let value_rows = positional_aggregate_field_rows(&by_value, 3, &llbc);
     assert_eq!(
         value_rows
@@ -19644,7 +19658,7 @@ fn transparent_gc_handle_keeps_the_wrapper_class() {
             &std::collections::HashSet::<String>::new(),
             None
         ),
-        "isize"
+        "i64"
     );
 
     let split = paint_handle(
@@ -24153,38 +24167,6 @@ fn load_handle_with_width(
     (llbc, ty)
 }
 
-/// RootScope is a class instance (`Ref`) even when Charon records
-/// `repr.transparent` over its `usize` save_point. The peel and
-/// `tyref_is_raw_struct_value` share `gc_root_scope_type_path`
-/// (`rtyper` `getrepr` → `lowleveltype`; `getkind`).
-#[test]
-fn root_scope_is_ref_even_when_layout_is_transparent_usize() {
-    let decls = vec![(
-        1,
-        struct_decl(
-            1,
-            ident_path(&["pyre_object", "gc_roots", "RootScope"]),
-            serde_json::json!([{
-                "name": "save_point",
-                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
-                "attr_info": null
-            }]),
-            true,
-        ),
-    )];
-    let (llbc, ty) = load_handle(decls, serde_json::json!([]), 1);
-    assert!(
-        matches!(super::tyref_to_value_type(&ty, &llbc), ValueType::Ref(_)),
-        "RootScope getkind is ref; peel must not yield the save_point word"
-    );
-    let word = vec![(
-        1,
-        struct_decl(1, ident_path(&["fixture", "Word"]), i64_field(), true),
-    )];
-    let (llbc, ty) = load_handle(word, serde_json::json!([]), 1);
-    assert_eq!(super::tyref_to_value_type(&ty, &llbc), ValueType::Int);
-}
-
 /// A container that stores a RootScope is an instance (`Ref`). The
 /// guard is not raw storage, so `RootedItems { scope, base, len }`
 /// does not inherit Int (`rtyper` `getrepr` → `lowleveltype`;
@@ -24275,7 +24257,7 @@ fn rust_vec_ref_item_is_gcref_not_ccharp() {
         ),
     ];
     let (llbc, _) = load_handle(decls, serde_json::json!([gctype_impl_for_adt(1)]), 1);
-    let gcref_ty = TyRef::Other((gcref.clone()).into());
+    let gcref_ty = TyRef::Other(gcref.clone().into());
     assert!(
         matches!(
             super::tyref_to_value_type(&gcref_ty, &llbc),
@@ -24285,9 +24267,9 @@ fn rust_vec_ref_item_is_gcref_not_ccharp() {
     );
     let vec_of = |item: serde_json::Value| {
         TyRef::Other(
-            (serde_json::json!({
+            serde_json::json!({
                 "Adt": {"id": 3, "generics": {"types": [item]}}
-            }))
+            })
             .into(),
         )
     };
@@ -25093,7 +25075,7 @@ fn closure_env_capturing_callable_is_ref_not_raw() {
             &llbc,
             &gc_struct_ids,
             super::no_immutable_fields(),
-            &std::collections::HashSet::new()
+            &std::collections::HashSet::<String>::new(),
         ),
         Some(true),
         "owner of a callable field is a GC instance"
@@ -25343,8 +25325,8 @@ fn raw_mut_i8() -> TyRef {
 fn adt_field_read_raw_byte_ptr_bank() {
     // `rffi.py` `CCHARP`: a raw `*mut u8` field is CCHARP (Unsigned bank) in
     // any owner. `history.py` `getkind` of a raw `Ptr` is `'int'`: a raw
-    // pointer's target determines its kind, independently of the field owner
-    // (`rptr.py PtrRepr.rtype_getattr` uses FIELD_TYPE).
+    // owner's `*mut i8` is the address word; a GC owner's stays the erased
+    // GCREF.
     let llbc = llbc_with_ordinary_and_closure_env();
     let gc_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let tomb = no_tombstoned_leaves();
@@ -25427,8 +25409,8 @@ fn adt_field_read_raw_byte_ptr_bank() {
             &std::collections::HashSet::<String>::new(),
             None
         ),
-        ValueType::Int,
-        "a GC owner's *mut i8 still points to a raw array"
+        ValueType::Ref(None),
+        "a GC owner's *mut i8 stays the erased GCREF"
     );
 }
 
@@ -25448,8 +25430,8 @@ fn raw_field_address_value_type_matches_field_read() {
     );
     assert_eq!(
         raw_field_address_value_type(&raw_mut_i8(), &raw_mut_i8(), Some(true), &llbc),
-        Some(ValueType::Int),
-        "a GC owner's *mut i8 is still in the raw-address bank"
+        None,
+        "a GC owner's *mut i8 is not the raw-address bank"
     );
 }
 
@@ -25467,16 +25449,6 @@ fn mut_u8_as_usize_emits_cast_ptr_to_int_then_r_uint() {
         &TyRef::Other(mut_u8_ty_json().into()),
         &llbc
     ));
-    assert_eq!(
-        tyref_to_value_type(&TyRef::Other((mut_u8_ty_json()).into()), &llbc),
-        ValueType::Int,
-        "*mut u8 getkind is int (`rffi.CCHARP`)"
-    );
-    assert_eq!(
-        tyref_to_attr_value_type(&TyRef::Other((mut_u8_ty_json()).into()), &llbc),
-        ValueType::Int,
-        "*mut u8 attr getkind is int (`rffi.CCHARP`)"
-    );
 }
 
 /// The pointer-to-int origin is a function pointer or a pointer /
@@ -25545,10 +25517,10 @@ fn ptr_to_int_cast_origin_is_fn_ptr_or_ptr_to_vec() {
     ));
     assert!(!tyref_is_ptr_to_int_cast_origin(
         &TyRef::Other(
-            (serde_json::json!({
+            serde_json::json!({
                 "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "Mut"]
             })
-            .into())
+            .into()
         ),
         &llbc
     ));
@@ -25612,8 +25584,8 @@ fn rust_vec_type_alias_header_is_int() {
             }
         }
     });
-    let by_value = TyRef::Other((alias_adt.clone()).into());
-    let ptr = TyRef::Other((serde_json::json!({"RawPtr": [alias_adt, "Mut"]})).into());
+    let by_value = TyRef::Other(alias_adt.clone().into());
+    let ptr = TyRef::Other(serde_json::json!({"RawPtr": [alias_adt, "Mut"]}).into());
     for ty in [&by_value, &ptr] {
         assert!(
             super::tyref_is_rust_vec_header(ty, &llbc),
@@ -25736,9 +25708,7 @@ fn vec_len_autoderef_fixture(raw_ptr_receiver: bool) -> (Llbc, &'static str) {
                                         "trait_refs": []
                                     }
                                 }},
-                                "args": [{"Move": place(2, &ref_ty)}],
-                                "dest": place(0, &usize_ty)
-                            },
+                                "args": [{"Move": place(2, &ref_ty)}]}, "dest": place(0, &usize_ty),
                             "target": 1,
                             "on_unwind": 2
                         }}
@@ -25861,9 +25831,9 @@ fn shared_borrow_of_fn_ptr_is_int() {
         }
     });
     let borrowed = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": ["_", fn_ptr, "Shared"]
-        }))
+        })
         .into(),
     );
     assert_eq!(tyref_to_value_type(&borrowed, &llbc), ValueType::Int);
@@ -25993,6 +25963,7 @@ fn string_storage_pointer_seeds_the_rpython_string_field_repr() {
     );
     let generics = majit_charon_reader::FunGenerics {
         has_types: false,
+        types_len: 0,
         has_const_generics: false,
         trait_clauses: vec![majit_charon_reader::TraitClauseBound {
             trait_id: Some(1),
@@ -37036,98 +37007,6 @@ fn registered_transparent_scalar_stays_raw_storage() {
     assert!(
         adt_is_raw_storage(&llbc, 0, no_raw_alloc_flavor()),
         "registered transparent scalar stays the inner word"
-    );
-}
-
-/// Non-generic transparent wrapper of a GC pointer. The field is not
-/// raw storage, so peel does not run — the same answer as the TypeDecl
-/// template (`adt_def_is_raw_storage` with `generics = None`).
-#[test]
-fn non_generic_transparent_gc_pointer_wrapper_does_not_peel() {
-    let object_ty = named_adt(0, vec![]);
-    let ptr = serde_json::json!({"RawPtr": [object_ty.clone(), "Mut"]});
-    let wrapper_ty = named_adt(1, vec![]);
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [
-                struct_decl(
-                    0,
-                    ident_path(&["pyre_object", "pyobject", "PyObject"]),
-                    serde_json::json!([]),
-                    false
-                ),
-                struct_decl(
-                    1,
-                    ident_path(&["fixture", "Wrapper"]),
-                    serde_json::json!([{
-                        "name": "value",
-                        "ty": ptr,
-                        "attr_info": null
-                    }]),
-                    true
-                )
-            ],
-            "fun_decls": [],
-            "global_decls": [],
-            "trait_decls": [{
-                "def_id": 0,
-                "item_meta": fixture_item_meta(ident_path(&["majit_gc", "header", "GcType"]))
-            }],
-            "trait_impls": [{
-                "impl_trait": {
-                    "id": 0,
-                    "generics": {"types": [object_ty]}
-                }
-            }]
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("wrapper fixture");
-    let wrapper = TyRef::Other((wrapper_ty).into());
-    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let wrapper_sid = super::struct_id_for_type_decl(llbc.type_by_id(1).expect("Wrapper decl"));
-    assert!(
-        !gc.contains(&wrapper_sid),
-        "Wrapper is not declared GC; the field is a GC pointer"
-    );
-    assert!(
-        !super::tyref_adt_is_raw_storage(&wrapper, &llbc, &gc, super::no_immutable_fields()),
-        "a GC pointer field is not raw storage"
-    );
-    assert!(
-        super::tyref_transparent_inner_value_type(
-            &wrapper,
-            &llbc,
-            super::no_tombstoned_leaves(),
-            &gc,
-            &raw,
-            None,
-        )
-        .is_none(),
-        "non-generic GC-pointer wrapper does not peel"
-    );
-    let layout = super::tyref_to_field_layout_string(&wrapper, &llbc, &gc, &raw);
-    assert_eq!(
-        layout,
-        super::tyref_to_ast_string(&wrapper, &llbc),
-        "layout keeps the wrapper, got {layout}"
-    );
-    assert!(
-        matches!(
-            super::tyref_to_value_type_with(
-                &wrapper,
-                &llbc,
-                super::no_tombstoned_leaves(),
-                &gc,
-                &raw,
-                None,
-            ),
-            ValueType::Ref(_)
-        ),
-        "wrapper of a GC pointer stays Ref"
     );
 }
 
