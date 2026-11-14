@@ -1216,10 +1216,6 @@ pub(in crate::front::mir) fn global_tyref(g: &GlobalDecl) -> Option<TyRef> {
     g.tyref.clone()
 }
 
-pub(in crate::front::mir) fn global_tyref(g: &GlobalDecl) -> Option<TyRef> {
-    g.tyref.clone()
-}
-
 pub(in crate::front::mir) fn global_decl_adt_id(llbc: &Llbc, g: &GlobalDecl) -> Option<u64> {
     llbc.global_ty_adt_def_id(g)
 }

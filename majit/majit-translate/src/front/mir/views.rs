@@ -1709,8 +1709,8 @@ impl<'a> Lowering<'a> {
                     segments,
                     resolved_path: None,
                     fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
                     generic_rust_args: Vec::new(),
+                    specialization: crate::parse::GraphSpecialization::Regular,
                 },
                 args: crate::model::call_args(args),
                 result_ty: ValueType::Ref(None),
@@ -6165,7 +6165,7 @@ pub(in crate::front::mir) fn tyref_rust_vec_item_ty(ty: &TyRef, llbc: &Llbc) -> 
         .as_array()?
         .first()?;
     let stripped = strip_ty_indirections(item, llbc).unwrap_or(item);
-    Some(TyRef::Other((stripped.clone()).into()))
+    Some(TyRef::Other(stripped.clone().into()))
 }
 
 /// Whether `ty` is `Vec<u8>` (by value, borrow, or raw pointer). The
@@ -6198,7 +6198,7 @@ pub(in crate::front::mir) fn rust_vec_item_kind_of_item_node(
     {
         return Some(majit_ir::rvec::VecItemKind::Ref);
     }
-    let item_ty = TyRef::Other((item.clone()).into());
+    let item_ty = TyRef::Other(item.clone().into());
     if tyref_is_raw_pointer(&item_ty, llbc) {
         return match tyref_to_value_type(&item_ty, llbc) {
             ValueType::Ref(_) => Some(majit_ir::rvec::VecItemKind::Ref),
