@@ -39,7 +39,11 @@ def main():
             return value + 1
 
         if i % 1000 == 0:
-            if i % 50000 == 0:
+            # i=0 tenures W_Code so the compiled GUARD_VALUE address stays
+            # still. i=200000 is the 200th i%1000 deopt: collect there so that
+            # failure compiles the collect-path bridge and the rest of the
+            # exception path fills a second, not inside the burst (i%50000).
+            if i == 0 or i == 200000:
                 gc.collect()
             try:
                 add_one.__code__ = CLOSURE_CODE

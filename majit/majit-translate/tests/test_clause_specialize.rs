@@ -755,14 +755,15 @@ fn byteskey_as_bytes_is_str_identity_not_window_strlen() {
     );
 }
 
-/// `RDict::get<Q>` specialized at `V = PyObjectRef` (`*mut PyObject`).
+/// `RDict::get_value_with_hash<Q>` (the body `RDict::get_value<Q>`
+/// forwards to) specialized at `V = PyObjectRef` (`*mut PyObject`).
 ///
 /// `_orig_w_dict_lookup_int_strategy` is the `look_inside_iff` body
-/// (`entries.get(&k).copied()`). The public name is the dispatch wrapper
+/// (`entries.get_value(&k)`). The public name is the dispatch wrapper
 /// (`rlib/jit.py look_inside_iff`); a function-name filter on that wrapper
-/// never queues the generic `get`. The spec copy's `lookup()?` break arm
-/// returns the enclosing `Option<&V>` None. After substitution that Option
-/// is a one-word nullable pointer, so the None arm is a null Ref
+/// never queues the generic `get_value`. The spec copy's `lookup()?` break
+/// arm returns the enclosing `Option<V>` None. After substitution that
+/// Option is a one-word nullable pointer, so the None arm is a null Ref
 /// (`null_mut`), not a tagged `Option` New. `aggregate_shape` already
 /// identity-returns `Some` as the payload; the `?` rewrite must classify
 /// the same specialized type.
@@ -779,16 +780,16 @@ fn rdict_get_object_spec_none_is_null_ref_not_option_new() {
     let gets: Vec<_> = program
         .functions
         .iter()
-        .filter(|f| f.name.starts_with("get__spec_") && f.name.contains("PyObject"))
+        .filter(|f| f.name.contains("get_value_with_hash__spec_") && f.name.contains("PyObject"))
         .collect();
     assert!(
         !gets.is_empty(),
-        "no RDict::get spec at PyObject, names {:?}",
+        "no RDict::get_value_with_hash spec at PyObject, names {:?}",
         program
             .functions
             .iter()
             .map(|f| f.name.as_str())
-            .filter(|n| n.contains("get__spec_"))
+            .filter(|n| n.contains("get_value") && n.contains("__spec_"))
             .collect::<Vec<_>>()
     );
     for f in &gets {
@@ -989,7 +990,9 @@ fn graph_has_option_new(graph: &FunctionGraph) -> bool {
         .iter()
         .flat_map(|block| &block.operations)
         .any(|op| match &op.kind {
-            OpKind::New { owner } => owner.contains("option::Option") || owner.contains("Option<"),
+            OpKind::New { owner, .. } => {
+                owner.contains("option::Option") || owner.contains("Option<")
+            }
             _ => false,
         })
 }

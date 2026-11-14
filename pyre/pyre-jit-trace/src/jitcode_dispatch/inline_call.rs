@@ -1990,69 +1990,6 @@ fn abort_reachable_from(code: &[u8], pc: usize) -> bool {
     false
 }
 
-fn helper_resume_blocker_summary(
-    jitcode_index: usize,
-    pc: usize,
-    entry_array_len: Option<usize>,
-) -> DescentBlockerSummary {
-    // Runtime-installed payloads (`install_codeless_jitcode`) live in
-    // `MetaInterpStaticData.jitcodes`, not the build-time `JITCODE_CELLS`
-    // table `get_jitcode_ref_by_index` reads.
-    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
-        return body_not_walked();
-    };
-    let jitcode = &pjc.jitcode;
-    // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
-    // read this jitcode's own `exec.descrs`. A codeless payload the
-    // builder filled (`ctor_continuation` `build` → `add_call_descr`)
-    // must not resolve `d` against the build-time `descr_ref_table`.
-    let payload_descrs = helper_resume_codeless_descrs(&pjc);
-    let descr_refs = payload_descrs.unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index));
-    let entry_array_lengths: Vec<(usize, usize)> =
-        entry_array_len.map(|len| (0, len)).into_iter().collect();
-    let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
-    let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
-    let mut callee_fnaddr = |index| jitcode_fnaddr_for_descr_in(payload_descrs, index);
-    let mut tracker = DescentSummaryTracker::new();
-    summarize_body_blockers_from(
-        Some(pc),
-        jitcode.code.as_slice(),
-        jitcode.num_regs_i(),
-        jitcode.constants_i.as_slice(),
-        |descr_index, _caller_effect, _entry_lens| {
-            helper_resume_descr_at(payload_descrs, descr_index)
-                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
-                .map(|callee| {
-                    // `bhimpl_inline_call_*` calls `jitcode.fnaddr` and does
-                    // not interpret this body; the native call can still
-                    // allocate, raise or write the heap.
-                    let calls_native = jitcode_fnaddr_for_descr_in(payload_descrs, descr_index)
-                        .is_some_and(|fnaddr| !blackhole_interprets_inline_callee(fnaddr));
-                    if calls_native {
-                        DescentBlockerSummary {
-                            may_execute_effect: true,
-                            ..DescentBlockerSummary::default()
-                        }
-                    } else {
-                        summarize_descent_blockers_with_entry_inner(callee, &mut tracker, &[], None)
-                    }
-                })
-        },
-        &mut |_blocker, _effect| true,
-        &mut call_effect_free,
-        &mut switch_targets,
-        &entry_array_lengths,
-        &mut callee_fnaddr,
-        descr_refs,
-    )
-}
-
-fn helper_resume_summary_is_blocker(summary: &DescentBlockerSummary) -> bool {
-    summary.body_not_walked
-        || summary.blocker_effect_free.is_some()
-        || summary.blocker_after_effect.is_some()
-}
-
 /// Own-body summary: nested `inline_call_*` callees are not counted.
 fn helper_own_body_summary(
     jitcode_index: usize,
@@ -2089,55 +2026,6 @@ fn helper_own_body_cannot_finish(
 ) -> bool {
     let summary = helper_own_body_summary(jitcode_index, pc, entry_array_len);
     summary.has_reachable_abort && !summary.has_reachable_return
-}
-
-/// A direct `inline_call_*` callee of this wrap is interpreted
-/// (`blackhole_interprets_inline_callee`) and that callee's resume from
-/// entry still reaches a blocker. The same property for every wrap: a
-/// callable nested fnaddr runs `bhimpl_inline_call_*` natively, so its
-/// unused-arm `abort` is not this decline.
-fn wrap_nested_callee_cannot_finish(
-    jitcode_index: usize,
-    pc: usize,
-    entry_array_len: Option<usize>,
-) -> bool {
-    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
-        return true;
-    };
-    let jitcode = &pjc.jitcode;
-    let descrs = crate::jitcode_runtime::descr_ref_table();
-    let entry_array_lengths: Vec<(usize, usize)> =
-        entry_array_len.map(|len| (0, len)).into_iter().collect();
-    let found = std::cell::Cell::new(false);
-    summarize_body_blockers_from(
-        Some(pc),
-        jitcode.code.as_slice(),
-        jitcode.num_regs_i(),
-        jitcode.constants_i.as_slice(),
-        |descr_index, _caller_effect, _entry_lens| {
-            if let Some(callee) = descrs
-                .at(descr_index)
-                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
-            {
-                let fnaddr = crate::state::pyjitcode_for_jitcode_index(callee as i32)
-                    .map(|callee_pjc| callee_pjc.jitcode.fnaddr)
-                    .unwrap_or(0);
-                if blackhole_interprets_inline_callee(fnaddr)
-                    && helper_resume_reaches_blocker(callee, 0, None)
-                {
-                    found.set(true);
-                }
-            }
-            Some(DescentBlockerSummary::default())
-        },
-        &mut |_blocker, _effect| true,
-        &mut residual_call_is_effect_free,
-        &mut switch_descr_targets,
-        &entry_array_lengths,
-        &mut jitcode_fnaddr_for_descr,
-        descr_refs_for_jitcode_index(jitcode_index),
-    );
-    found.get()
 }
 
 /// Why a descent into a body is refused.
@@ -7222,7 +7110,6 @@ pub(crate) struct SubWalkRewind {
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     effects_before: usize,
     unjournaled_kinds_before: (bool, bool),
-    journal_mark: FbwEffectJournalMark,
 }
 
 impl SubWalkRewind {
@@ -7235,7 +7122,6 @@ impl SubWalkRewind {
             pre_fold_pos,
             effects_before,
             unjournaled_kinds_before,
-            journal_mark: fbw_effect_journal_mark(),
         }
     }
 
@@ -7259,16 +7145,6 @@ impl SubWalkRewind {
 
     pub(crate) fn nothing_unrewindable_applied(&self) -> bool {
         self.nothing_unrewindable_applied_at(self.pre_fold_pos)
-    }
-
-    /// Journals pushed since enter were undone by the nested cut, even if
-    /// the executed-effect odometer still drifted. The wrap CALL can
-    /// residualize once (`do_residual_call`).
-    fn journals_clear(&self) -> bool {
-        !self.unjournaled_kinds_before.0
-            && !self.unjournaled_kinds_before.1
-            && !fbw_has_unjournaled_effect()
-            && fbw_journaled_effect_delta_since(self.journal_mark) == 0
     }
 
     /// Whether every effect executed since `pos` is one the cut undoes.
@@ -14963,13 +14839,17 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 level.jd_no = Some(jd_no);
             }
             drop(_setup_state_guard);
+            // `MIFrame.jitcode` of the body about to run (`pyjitpl.py
+            // setup_call`).
+            let callee_index =
+                (inline_consts.jitcode_index >= 0).then_some(inline_consts.jitcode_index as usize);
             super::vable_ops::push_helper_live(
                 ctx.session,
                 &callee_regs_r,
                 &registers_i,
                 &registers_f,
                 &callee_state,
-                walk_jc_index,
+                callee_index,
             );
             let frame_id = {
                 let pointer = SUBWALK_DRIVER.with(|slot| slot.get());
@@ -24632,7 +24512,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             // constructor's items were lost. Skip-cut until a callable
             // ancestor residualizes the CALL once. A re-entered walk of a
             // *callable* helper that already journaled stores skip-cuts too:
-            // the wrap rolls back (`journals_clear`) and the Python CALL
+            // the wrap rolls back (`nothing_applied`) and the Python CALL
             // residualizes once. Residualizing H on top of those stores
             // doubles the effect. BinaryOpDescent of *this* helper still
             // residualizes after cut.
@@ -26455,7 +26335,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         helper_class_state: bool,
         entry_pos: majit_metainterp::recorder::TracePosition,
     ) -> Result<(), DispatchError> {
-        let (parent_id, pending_caller_pc, entry_pos) = {
+        let (parent_id, pending_caller_pc) = {
             let parent = self
                 .frames
                 .last()
@@ -26464,7 +26344,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 .pending_generator_bind
                 .as_ref()
                 .expect("pending generator bind missing");
-            (parent.id, pending.caller_pc, parent.entry_pos)
+            (parent.id, pending.caller_pc)
         };
         let skip_reentry_residual = match &helper_result {
             Err(error) => {
@@ -28024,10 +27904,11 @@ fn collect_paused_driver_helper_parents<Sym: WalkSym>(
 ///
 /// `convert_and_run_from_pyjitpl` / `_copy_data_from_miframe`
 /// (`blackhole.py`) copies every `metainterp.framestack` level once,
-/// helpers included (`MetaInterp.newframe`). Python inline ancestors and
-/// each published helper parent already sit on `session.framestack`
-/// (`build_multi_frame_miframe`). A paused helper sits at the CALL that
-/// entered its child (`child.caller_pc`). The frame's jitcode is
+/// helpers included (`MetaInterp.newframe`). Parents-path copies published
+/// helper parents from `session.framestack`; portal-first copies only the
+/// paused portal plus innermost, so leftover helper parents still splice.
+/// A paused helper sits at the CALL that entered its child
+/// (`child.caller_pc`). The frame's jitcode is
 /// `transparent_helper_jitcode_index` or `SubJitCodeBody.jitcode_index`
 /// (`MIFrame.jitcode`); a missing index on an unpublished ancestor is a
 /// failed splice, not a scan.
@@ -28222,7 +28103,9 @@ fn splice_ancestor_helper_slice<Sym: WalkSym>(
             .get(i + 1)
             .map(|child| child.caller_pc)
             .unwrap_or(innermost_caller_pc);
-        if helper_activation_already_on_framestack(&frame.session.borrow(), &frame.frame_state) {
+        if helper_activation_already_on_framestack(&frame.session.borrow(), &frame.frame_state)
+            && !super::residual_call::latched_multi_was_built_portal_first()
+        {
             debug_assert!(
                 !seen_unpublished,
                 "unpublished helper ancestor is not an innermost-ward suffix"
@@ -29293,6 +29176,7 @@ mod subwalk_checkpoint_tests {
                 _pos: 0,
                 _count: 0,
                 _index: 0,
+                _box_id: 0,
                 snapshot_data_len: 0,
                 snapshot_array_data_len: 0,
             },
@@ -29447,6 +29331,7 @@ mod subwalk_checkpoint_tests {
             step_effect_count: 0,
             step_heap_writing: 0,
             step_unjournaled: false,
+            step_residual_counts: (0, 0, 0),
             cut_residual_preamble: false,
             residual_step: false,
             ancestor_frames: std::ptr::null(),

@@ -4000,10 +4000,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// Window data word is `CCHARP` (int-kind address) on every link.
-    /// A GC fat box is split; a STR / BytesBlock header is chars
-    /// (`rstr.py` `STR`, `llmemory.offsetof(STR, 'chars')`); any other
-    /// GC header is `rffi.cast(CCHARP, p)`; a Signed / unstamped Integer
-    /// address is `cast_int_to_ptr(CCHARP, int)`
+    /// A GC fat box is split; a STR / BytesBlock header is
+    /// `chars_ptr_of_header` (`rewrite_op_getsubstruct` raw `int_add`,
+    /// GC Abort RawAddr); any other GC header is `rffi.cast(CCHARP, p)`;
+    /// a Signed / unstamped Integer address is `cast_int_to_ptr(CCHARP, int)`
     /// (`lltype.py` `ann_cast_int_to_ptr`, `rffi.py` `rffi.cast`) so
     /// `rffi.py` `charpsize2str` merge does not union `Ptr(Array)` with
     /// `Integer`.
@@ -7477,7 +7477,7 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
     ) -> bool {
         let forward_blocks = forward_reachable_mask(self.llbc, self.body);
-        for (bb_idx, bb) in self.body.body.iter().enumerate() {
+        for (bb_idx, bb) in self.body.body().iter().enumerate() {
             if !forward_blocks[bb_idx] {
                 continue;
             }

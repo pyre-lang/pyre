@@ -320,18 +320,12 @@ impl Drop for SocketWritableBuffer {
 #[cfg(any(unix, windows))]
 #[pyre_macros::gc_roots]
 fn socket_writebuf(
-    obj: pyre_object::PyObjectRef,
+    mut obj: pyre_object::PyObjectRef,
 ) -> Result<(&'static mut [u8], pyre_object::PyObjectRef), pyre_interpreter::PyError> {
     if unsafe { pyre_object::bytearrayobject::is_bytearray(obj) } {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(obj);
-        let addr = unsafe {
-            pyre_object::bytearrayobject::w_bytearray_raw_address(
-                pyre_object::gc_roots::shadow_stack_get(slot),
-            )
-        };
-        let obj = pyre_object::gc_roots::shadow_stack_get(slot);
+        // `get_raw_address` / `ll_nonmovable_raw_ptr_for_resizable_list` can
+        // collect. `#[gc_roots]` wraps that call with the live `obj`.
+        let addr = unsafe { pyre_object::bytearrayobject::w_bytearray_raw_address(obj) };
         if addr == 0 {
             return Err(pyre_interpreter::PyError::memory_error(""));
         }
@@ -369,20 +363,20 @@ fn socket_writebuf(
                 "a read-write bytes-like object is required, not 'memoryview'",
             ));
         }
-        let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(obj);
-        let view = unsafe {
-            pyre_object::memoryview::w_memoryview_view(pyre_object::gc_roots::shadow_stack_get(
-                slot,
-            ))
-        };
+        let view = unsafe { pyre_object::memoryview::w_memoryview_view(obj) };
         // The view itself carries the export, as it does for `readinto`. Its
         // backing is already held by the view's own construction, so nothing
         // can resize the storage underneath while this one is alive either.
         // `get_raw_address` makes a bytearray payload non-moving before the
-        // syscall holds the interior pointer.
-        let base = match unsafe { view.backing().get_raw_address() } {
+        // syscall holds the interior pointer. Offset, length, and the backing
+        // length are taken first so only `obj` is live across that call.
+        let off = unsafe { view.offset() } as usize;
+        let len = unsafe { pyre_object::memoryview::w_memoryview_length(obj) } as usize;
+        let full_len = unsafe { view.backing().as_bytes() }.len();
+        // `get_raw_address` reaches the collector; the table wrap is product-only
+        // so the ULLBC body still needs a source bracket around this call.
+        let base = match pyre_object::with_roots!(obj => unsafe { view.backing().get_raw_address() })
+        {
             Ok(ptr) => ptr,
             Err(pyre_object::buffer::RawAddressError::Memory) => {
                 return Err(pyre_interpreter::PyError::memory_error(""));
@@ -393,11 +387,6 @@ fn socket_writebuf(
                 ));
             }
         };
-        let obj = pyre_object::gc_roots::shadow_stack_get(slot);
-        let view = unsafe { pyre_object::memoryview::w_memoryview_view(obj) };
-        let off = unsafe { view.offset() } as usize;
-        let len = unsafe { pyre_object::memoryview::w_memoryview_length(obj) } as usize;
-        let full_len = unsafe { view.backing().as_bytes() }.len();
         if off.checked_add(len).is_none_or(|end| end > full_len) {
             return Err(pyre_interpreter::PyError::value_error(
                 "memoryview buffer is no longer valid",

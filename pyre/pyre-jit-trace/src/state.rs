@@ -11298,8 +11298,9 @@ fn apply_bridge_prepare(
 /// `setarrayitem`, `ExecutionContext.sys_exc_value` included: a lazy
 /// `PUSH_EXC_INFO` store parked on the guard must land before the bridge body
 /// reads the handled exception (`executioncontext.py sys_exc_info`). A pending
-/// `ec_sys_exc_value_descr` store also seeds `last_exc_*` / `current_exc_*`
-/// so the walker's exception channel matches the heap store.
+/// `ec_sys_exc_value_descr` store also updates `current_exc_*`, the walker's
+/// cache of that same field. `pyjitpl.py prepare_resume_from_failure` seeds
+/// `last_exc_*` only for exception guards, from `cpu.grab_exc_value(deadframe)`.
 #[allow(clippy::too_many_arguments)]
 fn prepare_bridge_pending_fields(
     sym: &mut PyreSym,
@@ -11342,8 +11343,7 @@ fn prepare_bridge_pending_fields(
 
         // resume.py `_prepare_pendingfields`: replay every pending write as a
         // bridge-entry SETFIELD_GC / SETARRAYITEM_GC op, exception-channel
-        // descr included. Seed last_exc / current_exc from that descr; do
-        // not `continue` before the execute+emit below.
+        // descr included. Do not `continue` before the execute+emit below.
         let (target_op, target_concrete) = bridge_decode_box(
             ctx,
             &target,
@@ -11387,12 +11387,11 @@ fn prepare_bridge_pending_fields(
         ctx.try_set_opref_concrete(value_op, value_concrete);
         if is_exc_channel && let majit_ir::Value::Ref(value_ref) = value_concrete {
             let exc = value_ref.as_usize() as pyre_object::PyObjectRef;
-            sym.last_exc_box = value_op;
-            sym.last_exc_value.set(exc);
-            sym.class_of_last_exc_is_const = false;
-            // PUSH_EXC_INFO published this same word (`pyopcode.py`
-            // current-exception slot). A nested handler's bare `raise`
-            // re-reads it via GETFIELD of `sys_exc_value`.
+            // `current_exc_*` is the walker's cache of
+            // `ExecutionContext.sys_exc_value` (`pyopcode.py` PUSH_EXC_INFO
+            // current-exception slot). Keep it in step with this pending
+            // store. `_prepare_pendingfields` restores the field only;
+            // `prepare_resume_from_failure` seeds `last_exc_*`.
             sym.current_exc_box = value_op;
             sym.current_exc_value.set(exc);
         }

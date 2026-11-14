@@ -682,6 +682,15 @@ pub(crate) fn force_int_bank_cells(graph: &FunctionGraph) {
         for op in &block.operations {
             match &op.kind {
                 kind if integer_address_binop(kind) => {
+                    // Operands too: Unknown reports as `'r'`
+                    // (`get_value_kind_var`) and would assemble
+                    // `int_add/ri>i`. `integer_address_binop` already
+                    // requires both words Signed or Unknown, so this
+                    // never restamps a GcRef pointer as int.
+                    if let OpKind::BinOp { lhs, rhs, .. } = kind {
+                        stamp_signed(lhs);
+                        stamp_signed(rhs);
+                    }
                     if let Some(result) = &op.result {
                         stamp_signed(result);
                     }
@@ -1838,6 +1847,34 @@ mod tests {
             FunctionGraph::concretetype_of(&operand),
             ConcreteType::Signed
         );
+    }
+
+    #[test]
+    fn force_int_bank_cells_stamps_unknown_int_add_operands() {
+        let mut graph = FunctionGraph::new("unknown_int_add_lhs");
+        let lhs = push_input(&mut graph, "p", ValueType::Int);
+        let rhs = push_input(&mut graph, "n", ValueType::Int);
+        assert_eq!(FunctionGraph::concretetype_of(&lhs), ConcreteType::Unknown);
+        FunctionGraph::set_concretetype_of_inline(&rhs, ConcreteType::Signed);
+        let sum = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::BinOp {
+                    op: "add".into(),
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(sum.clone()));
+
+        force_int_bank_cells(&graph);
+
+        assert_eq!(FunctionGraph::concretetype_of(&lhs), ConcreteType::Signed);
+        assert_eq!(FunctionGraph::concretetype_of(&rhs), ConcreteType::Signed);
+        assert_eq!(FunctionGraph::concretetype_of(&sum), ConcreteType::Signed);
     }
 
     #[test]

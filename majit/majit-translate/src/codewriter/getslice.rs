@@ -936,6 +936,7 @@ pub fn build_ll_copy_graph(
             name: "l".to_string(),
             ty: ValueType::Ref(None),
             class_root: None,
+            param: None,
         },
         l.clone(),
     );
@@ -1608,6 +1609,7 @@ mod tests {
                     name: "s".into(),
                     ty: ValueType::Str,
                     class_root: Some("BytesBlock".into()),
+                    param: None,
                 },
                 true,
             )
@@ -1619,6 +1621,7 @@ mod tests {
                     name: "start".into(),
                     ty: ValueType::Int,
                     class_root: None,
+                    param: None,
                 },
                 true,
             )
@@ -1630,6 +1633,7 @@ mod tests {
                     name: "stop".into(),
                     ty: ValueType::Int,
                     class_root: None,
+                    param: None,
                 },
                 true,
             )
@@ -1641,6 +1645,7 @@ mod tests {
                     target: CallTarget::FunctionPath {
                         specialization: crate::parse::GraphSpecialization::Regular,
                         segments: vec!["__getslice_range".into()],
+                        resolved_path: None,
                         fun_decl_id: None,
                     },
                     args: crate::model::call_args(vec![s.clone(), start, stop]),
@@ -1676,6 +1681,7 @@ mod tests {
                     target: CallTarget::FunctionPath {
                         specialization: crate::parse::GraphSpecialization::Regular,
                         segments: vec!["w_bytearray_data".into()],
+                        resolved_path: None,
                         fun_decl_id: None,
                     },
                     args: crate::model::call_args(vec![owner]),
@@ -1691,6 +1697,7 @@ mod tests {
                     name: "start".into(),
                     ty: ValueType::Int,
                     class_root: None,
+                    param: None,
                 },
                 true,
             )
@@ -1702,6 +1709,7 @@ mod tests {
                     name: "stop".into(),
                     ty: ValueType::Int,
                     class_root: None,
+                    param: None,
                 },
                 true,
             )
@@ -1713,6 +1721,7 @@ mod tests {
                     target: CallTarget::FunctionPath {
                         specialization: crate::parse::GraphSpecialization::Regular,
                         segments: vec!["__getslice_range".into()],
+                        resolved_path: None,
                         fun_decl_id: None,
                     },
                     args: crate::model::call_args(vec![buf.clone(), start, stop]),
