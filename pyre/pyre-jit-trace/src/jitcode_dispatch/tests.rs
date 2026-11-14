@@ -15662,6 +15662,7 @@ fn recipe_consume_boxes_ref_color_is_not_slot_identity() {
         nargs: 0,
         len_tail: false,
         ctor_tail: false,
+        helper_section: false,
         rebuilt_frame: None,
         rebuilt_ec: None,
     };
@@ -29582,6 +29583,8 @@ fn probe_try_perform_call_helper_unbound(
             // (`helper_subwalk_level`). This fixture is the already-entered
             // helper walk (`new_uninit` keeps `test_helper_snapshot_sym_absent`
             // so `latch_test_helper_without_snapshot` can stage the image).
+            // A helper walk runs under both flags (`run_sub_jitcode_walk`).
+            mode.inline_subwalk = true;
             mode.transparent_helper_subwalk = true;
             mode
         },

@@ -19857,6 +19857,7 @@ mod tests {
                     name: "host".into(),
                     ty: ValueType::Ref(Some(leaf.into())),
                     class_root: Some(leaf.into()),
+                    param: None,
                 },
                 true,
             )
@@ -19963,6 +19964,7 @@ mod tests {
                     name: "block".into(),
                     ty: ValueType::Ref(Some("TypedItemsBlock".into())),
                     class_root: Some("TypedItemsBlock".into()),
+                    param: None,
                 },
                 true,
             )
@@ -20060,6 +20062,7 @@ mod tests {
                     name: "x".into(),
                     ty: ValueType::Ref(Some(owner.into())),
                     class_root: Some(owner.into()),
+                    param: None,
                 },
                 true,
             )
@@ -20152,6 +20155,7 @@ mod tests {
                     name: "block".into(),
                     ty: ValueType::Ref(Some("TypedItemsBlock".into())),
                     class_root: Some("TypedItemsBlock".into()),
+                    param: None,
                 },
                 true,
             )
@@ -20261,6 +20265,7 @@ mod tests {
                     name: "block".into(),
                     ty: ValueType::Ref(Some(owner_a.into())),
                     class_root: Some(owner_a.into()),
+                    param: None,
                 },
                 true,
             )
@@ -20273,6 +20278,7 @@ mod tests {
                     name: "other".into(),
                     ty: ValueType::Ref(Some(owner_b.into())),
                     class_root: Some(owner_b.into()),
+                    param: None,
                 },
                 true,
             )

@@ -765,6 +765,11 @@ pub(crate) struct LatchedMultiFrameBlackhole {
     pub(crate) mirror_stack: Option<MirrorStackImage>,
     /// Which latch published this image — see the single-frame counterpart.
     pub(crate) origin: &'static str,
+    /// `build_multi_frame_miframe` took the portal-first path
+    /// (`python_inline_depth() == 0`): paused portal plus innermost, leftover
+    /// helper `InlineFrame.parents` not copied. Splice still inserts those
+    /// leftover activations; skip a WalkSession parent only when this is false.
+    pub(crate) built_portal_first: bool,
 }
 
 pub(crate) fn single_frame_blackhole_cell_ptr()
@@ -815,6 +820,21 @@ pub(crate) fn take_multi_frame_blackhole() -> Option<LatchedMultiFrameBlackhole>
 
 pub(crate) fn multi_frame_blackhole_is_latched() -> bool {
     FBW_MULTI_FRAME_BLACKHOLE.with(|slot| slot.borrow().is_some())
+}
+
+/// Whether the staged convert image was built portal-first.
+///
+/// Leftover helper `InlineFrame.parents` live on `WalkSession` even when
+/// `build_multi_frame_miframe` did not copy them. `splice_active_driver_ancestors`
+/// still inserts those activations (`convert_and_run_from_pyjitpl`). Skip a
+/// `helper_activation_already_on_framestack` parent only when this is false
+/// (the parents-path already copied that activation).
+pub(crate) fn latched_multi_was_built_portal_first() -> bool {
+    FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|latched| latched.built_portal_first)
+    })
 }
 
 /// True when an abort-recovery image is already staged.
@@ -1055,6 +1075,7 @@ pub(crate) fn stage_test_helper_abort_image() {
             raising_exception: false,
             mirror_stack: None,
             origin: "test-splice-fail",
+            built_portal_first: false,
         });
     });
 }
@@ -1074,6 +1095,7 @@ pub(crate) fn stage_test_multi_frame_stack(framestack: majit_metainterp::MIFrame
             raising_exception: false,
             mirror_stack: None,
             origin: "test-splice-dedup",
+            built_portal_first: false,
         });
     });
 }
@@ -1127,6 +1149,7 @@ pub(crate) fn stage_test_helper_abort_image_at(
             raising_exception: false,
             mirror_stack: None,
             origin,
+            built_portal_first: false,
         });
     });
 }
@@ -1428,14 +1451,19 @@ pub(crate) fn capture_paused_portal_mirror_stack<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     origin: &'static str,
 ) -> Option<MirrorStackImage> {
-    if ctx
-        .session
-        .borrow()
-        .framestack
-        .last()
-        .and_then(|frame| frame.paused_live())
-        .is_none()
-    {
+    if {
+        let session = ctx.session.borrow();
+        let idx = super::vable_ops::innermost_python_framestack_index(&session.framestack);
+        idx.and_then(|i| session.framestack.get(i))
+            .and_then(|frame| frame.paused_live())
+            .or_else(|| {
+                session
+                    .framestack
+                    .last()
+                    .and_then(|frame| frame.paused_live())
+            })
+            .is_none()
+    } {
         return None;
     }
     let py_pc = ctx.fbw_mode.inline_caller_py_pc.unwrap_or(0) as usize;
@@ -1638,6 +1666,7 @@ fn latch_test_helper_without_snapshot<Sym: WalkSym>(
             raising_exception: false,
             mirror_stack: None,
             origin,
+            built_portal_first: false,
         });
     });
     true
@@ -1927,7 +1956,8 @@ pub(crate) fn latch_abort_blackhole_innermost<Sym: WalkSym>(
         // escape-flush arm). Adopt of WalkAbort / VableEscape / TraceTooLong
         // declines and relatches when the image is missing; convert still
         // copies the walk pcs.
-        let mirror_stack = if ctx.session.borrow().at_portal() {
+        let built_portal_first = ctx.session.borrow().python_inline_depth() == 0;
+        let mirror_stack = if built_portal_first {
             capture_paused_portal_mirror_stack(ctx, origin)
         } else {
             capture_root_vable_stack_image(ctx, origin)
@@ -1957,6 +1987,7 @@ pub(crate) fn latch_abort_blackhole_innermost<Sym: WalkSym>(
                 raising_exception: false,
                 mirror_stack,
                 origin,
+                built_portal_first,
             });
         });
         true
@@ -2123,7 +2154,6 @@ fn blackhole_level_starts(
     in_flight_callee_may_raise: bool,
 ) -> Option<Vec<usize>> {
     let code = &frame.jitcode.code;
-    let jitcode = frame.jitcode.as_ref();
     blackhole_scan_root_pcs(frame)
         .into_iter()
         .map(|start| {
@@ -3020,6 +3050,7 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
             raising_exception: result.is_none(),
             mirror_stack: Some(mirror_stack),
             origin,
+            built_portal_first: false,
         });
     });
     true
@@ -3302,6 +3333,7 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
         raising_exception: false,
         mirror_stack: Some(mirror_stack),
         origin,
+        built_portal_first: false,
     };
     drop(result_pins);
     Some(image)
@@ -3478,6 +3510,7 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
             raising_exception,
             mirror_stack: Some(mirror_stack),
             origin,
+            built_portal_first: false,
         });
     });
     true
@@ -3727,7 +3760,7 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
             }
         };
     }
-    if !ctx.session.borrow().at_portal() {
+    if ctx.session.borrow().python_inline_depth() != 0 {
         super::resume_snapshot::refresh_framestack_parent_blackholes(
             &mut ctx.session.borrow_mut().framestack,
         );
@@ -3735,7 +3768,12 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
     let session = ctx.session.borrow();
     let mut frames = majit_metainterp::MIFrameStack::empty();
     let mut banks = Vec::new();
-    if session.at_portal() {
+    // Leftover helper `InlineFrame`s (`w_code == 0`) make `at_portal()`
+    // false even when no Python callee is inlined. Main's convert image
+    // for a helper abort from the portal is still portal-first, then
+    // `splice_active_driver_ancestors` inserts the unpublished helpers
+    // (`blackhole.py` `convert_and_run_from_pyjitpl`).
+    if session.python_inline_depth() == 0 {
         if !ctx.fbw_mode.transparent_helper_subwalk {
             s2dbg!(
                 "origin={origin} framestack empty depth={} transparent_helper_subwalk={}",
@@ -3744,10 +3782,16 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
             );
             return None;
         }
-        let paused = session
-            .framestack
-            .last()
-            .and_then(|frame| frame.paused_live());
+        let idx = super::vable_ops::innermost_python_framestack_index(&session.framestack);
+        let paused = idx
+            .and_then(|i| session.framestack.get(i))
+            .and_then(|frame| frame.paused_live())
+            .or_else(|| {
+                session
+                    .framestack
+                    .last()
+                    .and_then(|frame| frame.paused_live())
+            });
         drop(session);
         let Some(portal) = build_paused_portal_miframe(ctx, paused.as_ref(), origin) else {
             s2dbg!("origin={origin} paused-portal declined");
@@ -3787,7 +3831,10 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
     if ctx.fbw_mode.transparent_helper_jitcode_index.is_some() {
         let live = {
             let session = ctx.session.borrow();
-            if session.at_portal() {
+            // Portal-first already pushed the portal. Leftover helpers
+            // make `at_portal()` false; `python_inline_depth() == 0` is
+            // the same convert image.
+            if session.python_inline_depth() == 0 {
                 None
             } else {
                 let idx = super::vable_ops::innermost_python_framestack_index(&session.framestack);
@@ -7668,6 +7715,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                             raising_exception,
                             mirror_stack: capture_root_vable_stack_image(ctx, "escape-flush"),
                             origin: "escape-flush",
+                            built_portal_first: ctx.session.borrow().python_inline_depth() == 0,
                         });
                     });
                 }

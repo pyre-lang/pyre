@@ -11146,16 +11146,13 @@ fn pair_of_bytes_block_view_chars_offset_is_two_words() {
     let llbc = window_llbc(vec![], vec![caller, take]);
     let graph = super::lower_function(&llbc, "pass_mut_slice")
         .expect("lower pair_of_bytes_block_view site");
-    let consts: Vec<i64> = window_graph_ops(&graph)
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::ConstInt(n) => Some(*n),
-            _ => None,
-        })
-        .collect();
     assert!(
-        consts.contains(&(offset as i64)),
-        "pair_of_bytes_block_view chars offset is two words; consts={consts:?} graph={}",
+        window_graph_ops(&graph).iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
+                if *variant == crate::model::UnsupportedExprKind::RawAddr
+        )),
+        "GC BytesBlock/STR interior chars is rewrite_op_getsubstruct raise; graph={}",
         graph.dump()
     );
 }
@@ -11167,7 +11164,6 @@ fn pair_of_bytes_block_view_chars_offset_is_two_words() {
 fn window_from_raw_parts_of_header_chars_add_keeps_chars_offset() {
     use crate::model::OpKind;
 
-    let offset = super::lowlevel_string_chars_byte_offset();
     let shared = window_shared_slice();
     let u8_ptr = window_const_u8_ptr();
     let n = window_usize();
@@ -11265,17 +11261,13 @@ fn window_from_raw_parts_of_header_chars_add_keeps_chars_offset() {
     );
     let graph = super::lower_function(&llbc, "window_header_chars_live_len")
         .expect("lower window from_raw_parts of header chars add");
-    let consts: Vec<i64> = window_graph_ops(&graph)
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::ConstInt(v) => Some(*v),
-            OpKind::ConstUInt(v) => i64::try_from(*v).ok(),
-            _ => None,
-        })
-        .collect();
     assert!(
-        consts.contains(&(offset as i64)),
-        "window from_raw_parts of header.add(CHARS_OFFSET) keeps chars offset; consts={consts:?} graph={}",
+        window_graph_ops(&graph).iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
+                if *variant == crate::model::UnsupportedExprKind::RawAddr
+        )),
+        "GC STR.chars interior pointer is rewrite_op_cast_ptr_to_adr raise; graph={}",
         graph.dump()
     );
 }

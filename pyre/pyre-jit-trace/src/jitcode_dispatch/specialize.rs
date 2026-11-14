@@ -644,12 +644,8 @@ fn walker_emit_specialised_pair_item<Sym: WalkSym>(
 /// `offset2lineno` instead of `bh_load_attr_fn`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TracebackWalkField {
-    /// `tb.tb_next` — the chain link.  A null slot is the terminator;
-    /// `descr_get_next` surfaces it as `None`.  The fold records
-    /// `GETFIELD` plus `_establish_nullity`'s `GUARD_ISNULL`, then
-    /// `replace_box` onto `None`, so a longer chain's fail path still
-    /// holds the GETFIELD result (`do_residual_call` would re-run the
-    /// getter; this keeps the field read and resumes after it).
+    /// `tb.tb_next` — the chain link; a null slot is the terminator and
+    /// surfaces as `None`.
     TbNext,
     /// `tb.tb_frame` — `interp_attrproperty_w('frame')`, the node's frame slot.
     TbFrame,
@@ -859,51 +855,30 @@ fn walker_specialize_traceback_walk_field<Sym: WalkSym>(
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(stored);
     let raw_value = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, obj, descr);
-    if stored.is_null() {
-        // End of the chain.  `_establish_nullity` (`pyjitpl.py`) records
-        // `GUARD_ISNULL` then `replace_box`; `descr_get_next` returns
-        // `None` for a null slot, not C NULL.  `GUARD_VALUE` is the wrong
-        // pin: `compile.py make_a_counter_per_value` keys the jitcounter
-        // on the failing value, and this slot is a different PyTraceback
-        // on every walk, so the continuation never reaches
-        // `trace_eagerness`.
-        //
-        // Write the GETFIELD result into dst *before* the guard and
-        // capture it as an after-residual snapshot.  The goto-shaped
-        // `live_before` capture (`walker_emit_guard_with_snapshot` for
-        // `GUARD_ISNULL`) keys liveness on LOAD_ATTR's block-head, which
-        // does not include dst; Jump then carries Const None and a
-        // longer chain deopts as a 1-tuple.  `capture_resumedata(
-        // after_residual_call=True)` (`pyjitpl.py`) reads the trailing
-        // `-live-` of this getattr, so failargs keep the GETFIELD box.
-        // Fail resumes past LOAD_ATTR with that box (the next node);
-        // the pass path `replace_box`es it onto None for the Jump.
+    let value = if stored.is_null() {
+        // End of the chain.  A nullity test is `pyjitpl.py
+        // _establish_nullity`'s GUARD_ISNULL plus a `replace_box` onto the null
+        // constant `constant_from_op` gives it — not a promote.  The
+        // distinction is load-bearing: `compile.py
+        // make_a_counter_per_value` keys a GUARD_VALUE's jitcounter on the
+        // *failing value*, and this slot holds a different PyTraceback on every
+        // walk, so no one value here ever reaches `trace_eagerness` and the
+        // continuation for a non-null link never gets a bridge.
+        // Stamped ahead of the guard because `stamp_guard_value_concrete` only
+        // does it for a GUARD_VALUE, and the snapshot the guard captures reads
+        // the slot's concrete. `generate_guard` sets `after_residual_call`
+        // only for GUARD_EXCEPTION / NO_EXCEPTION / NOT_FORCED / ALWAYS_FAILS;
+        // GUARD_ISNULL is not in that set.
         ctx.trace_ctx
             .set_opref_concrete(raw_value, majit_ir::Value::Ref(majit_ir::GcRef(0)));
-        write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, raw_value)?;
-        if !raw_value.is_constant() && !ctx.trace_ctx.heapcache_nullity_answered(raw_value) {
-            ctx.trace_ctx
-                .record_guard(OpCode::GuardIsnull, &[raw_value]);
-            ctx.trace_ctx.heap_cache_mut().nullity_now_known(raw_value);
-            // `walker_capture_snapshot_for_last_guard_scoped` keys
-            // `after_residual_call` on the guard opcode, and
-            // `GUARD_ISNULL` is not in that set, so it would still
-            // snapshot `live_before_jit_pc`.  Call the impl with
-            // `after_residual_call=true` so failargs keep the GETFIELD
-            // box at the trailing `-live-`.
-            walker_capture_snapshot_for_last_guard_impl(
-                ctx,
-                op_pc,
-                true,
-                GuardCaptureScope::default(),
-            )?;
-        }
-        let none = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-        vable_ops::walker_replace_box(ctx, raw_value, none);
-        return Ok(Some(()));
-    }
-    walker_guard_stamped_nonnull(ctx, op_pc, raw_value, stored)?;
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, raw_value)?;
+        walker_guard_stamped_isnull(ctx, op_pc, raw_value)?;
+        ctx.trace_ctx.const_ref(pyre_object::w_none() as i64)
+    } else {
+        walker_guard_stamped_nonnull(ctx, op_pc, raw_value, stored)?;
+        raw_value
+    };
+
+    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
     Ok(Some(()))
 }
 
@@ -11484,7 +11459,8 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
-    // Next item is the call dest.
+    // `descr_next` returns the yielded item, so the helper return is the
+    // FOR_ITER dest (`finish_inline_callee_return` / `HelperReturn::CallResult`).
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
         return Ok(None);
@@ -15237,6 +15213,33 @@ fn walker_guard_fold_class<Sym: WalkSym>(
     type_addr: i64,
 ) -> Result<(), DispatchError> {
     if !obj.is_constant() && !ctx.trace_ctx.heap_cache().is_class_known(obj) {
+        let type_const = ctx.trace_ctx.const_int(type_addr);
+        ctx.trace_ctx
+            .record_guard(OpCode::GuardClass, &[obj, type_const]);
+        walker_capture_snapshot_for_last_guard(ctx, pc)?;
+    }
+    ctx.trace_ctx.heap_cache_mut().class_now_known(obj);
+    Ok(())
+}
+
+/// `GuardClass` for a range-iterator FOR_ITER. Always records on a
+/// non-constant box.
+///
+/// `SubWalkDriver` cuts the specialize preamble and restores a heap-cache
+/// snapshot taken at helper suspend (`snapshot_residual_heap_before_suspend`),
+/// after this fold already ran `class_now_known`. The frame-loaded iterator
+/// predates the CALL, so `drop_dead_frontend_ops` leaves that flag and a
+/// replay through [`walker_guard_fold_class`] would skip. PyPy's
+/// `opimpl_guard_class` after `getarrayitem_gc_r` of the generator valuestack
+/// keeps `GUARD_CLASS` (`W_IntRangeOneArgIterator.next` has no JIT hint).
+/// `optimize_GUARD_CLASS` still drops a later same-box `NewWithVtable`.
+fn walker_guard_range_iter_class<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pc: usize,
+    obj: OpRef,
+    type_addr: i64,
+) -> Result<(), DispatchError> {
+    if !obj.is_constant() {
         let type_const = ctx.trace_ctx.const_int(type_addr);
         ctx.trace_ctx
             .record_guard(OpCode::GuardClass, &[obj, type_const]);
@@ -21012,7 +21015,10 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         return Ok(None);
     };
     let sym = unsafe { &*sym_ptr };
-    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
+    // `descr_next` returns the yielded item, so the helper return
+    // is the FOR_ITER dest (`HelperReturn::CallResult`).
+    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
+    else {
         return Ok(None);
     };
     if take_operator_residual_decline::<Sym>(op_pc) {
@@ -21029,7 +21035,7 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
     let type_addr = shape.type_addr();
     // The guard appends to `opencoder.py Trace._ops` and can minor-collect.
     let iter_pin = residual_call::owner_root_if_gc(iter_obj as usize);
-    walker_guard_fold_class(ctx, op_pc, iter_op, type_addr)?;
+    walker_guard_range_iter_class(ctx, op_pc, iter_op, type_addr)?;
     let iter_obj = pinned_obj(&iter_pin, iter_obj);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let journal_mark = fbw_effect_journal_mark();
@@ -21167,9 +21173,11 @@ pub(crate) fn try_walker_specialize_for_iter_next<Sym: WalkSym>(
         .unwrap_or_else(|| InflightForiterBody::Py(ctx.entry_py_pc() as usize + 1));
     fbw_foriter_inflight_mark_attempt(InflightForiterOwner::current(ctx.session), body);
 
-    // guard_class W_IntRangeIterator, unless the operand is already known.
+    // guard_class W_IntRangeIterator. Always recorded: the three range-iter
+    // layouts share the Python type name `range_iterator`, so a compiled
+    // loop must re-check `ob_type` after a generator-frame reload.
     let range_iter_type_addr = &pyre_object::functional::RANGE_ITER_TYPE as *const _ as i64;
-    walker_guard_fold_class(ctx, op_pc, iter_op, range_iter_type_addr)?;
+    walker_guard_range_iter_class(ctx, op_pc, iter_op, range_iter_type_addr)?;
 
     if !concrete_continues {
         // Exhausted arrival: the walker concretely reached remaining==0 (a nested

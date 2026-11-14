@@ -4789,6 +4789,7 @@ impl<'a> Lowering<'a> {
             self.tombstoned_leaves,
             self.gc_struct_ids,
             &self.raw_alloc_flavor_structs,
+            self.struct_fields,
         );
         let header = self.retype_word(mir_bb, vec, &from, &ValueType::Unsigned);
         let ptr = self.emit_path_call(
@@ -4872,15 +4873,14 @@ impl<'a> Lowering<'a> {
 
     /// Interior `chars` pointer as a host-pair word.
     ///
-    /// Same integer sequence as [`Self::emit_array_tail_item_ptr`] /
-    /// `rewrite_op_getsubstruct`: `cast_ptr_to_int(header)` then `add`
-    /// of the byte offset. Both operands are Signed, so the assembler
-    /// emits `int_add/ii>i`. `direct_ptradd` of a GC header keeps the
-    /// operand as `SomePtr` and `rewrite_op_direct_ptradd` then
-    /// assembles `int_add/ri>i`, which the production blackhole leaves
-    /// unwired (`wire_bhimpl_handlers_leaves_mixed_ref_int_int_ops_unwired`).
-    /// The pair word stays the integer (`r_uint`); it is not
-    /// `cast_int_to_ptr` back to a GC pointer.
+    /// `jtransform.py rewrite_op_getsubstruct` is `int_add(ptr, ofs)` only
+    /// for `gckind=raw`; a GC STRUCT raises. `rewrite_op_cast_ptr_to_adr`
+    /// raises for GC (`"cast_ptr_to_adr for GC types unsupported"`).
+    /// `rstr.py _get_raw_buf` is that GC address-of and sits behind
+    /// oopspec `stroruni.copy_contents` (`copystrcontent`); it is not a
+    /// jitcode. Abort RawAddr is the per-op port of those raises.
+    /// A raw (int-kind) header keeps `int_add` with no `cast_ptr_to_int`
+    /// (`blackhole.py bhimpl_cast_ptr_to_int` is tagged-immediate identity).
     pub(in crate::front::mir) fn chars_ptr_of_header(
         &mut self,
         mir_bb: usize,
@@ -4888,7 +4888,34 @@ impl<'a> Lowering<'a> {
         offset: usize,
     ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
-        let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, header);
+        // `getattr(STRUCT, '_gckind', 'gc')`: STR / BytesBlock is a
+        // GcStruct (`rstr.py` `STR`). A Rust `*const Utf8Str` may already
+        // sit in the int bank; it is still that GC header.
+        let gc_header = self.var_is_string_header_word(&header)
+            || self.var_is_gc_ref_value(&header)
+            || !self.var_is_int_kind(&header);
+        if gc_header {
+            let result = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::Abort {
+                    kind: crate::model::UnknownKind::UnsupportedExpr {
+                        variant: crate::model::UnsupportedExprKind::RawAddr,
+                    },
+                },
+            });
+            return self.retype_word(mir_bb, result, &ValueType::Int, &ValueType::Unsigned);
+        }
+        // `rewrite_op_getsubstruct` is `int_add(ptr, ofs)` for gckind=raw;
+        // `history.getkind` of that Ptr is `'int'`. Unknown reports as
+        // `'r'` (`get_value_kind_var`) and would assemble `int_add/ri>i`
+        // (`blackhole.py` integer ops are `@arguments("i", "i")`).
+        crate::model::FunctionGraph::set_concretetype_of_inline(
+            &header,
+            crate::model::ConcreteType::Signed,
+        );
         let off = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
@@ -4903,7 +4930,7 @@ impl<'a> Lowering<'a> {
             result: Some(sum.clone()),
             kind: OpKind::BinOp {
                 op: "add".to_string(),
-                lhs: addr,
+                lhs: header,
                 rhs: off,
                 result_ty: ValueType::Int,
             },
@@ -5954,12 +5981,13 @@ pub(in crate::front::mir) fn tyref_pair_field_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
-    tyref_pair_or_host_u8_item_kind(ty, llbc)
+    tyref_pair_slice_item_kind(ty, llbc)
         .or_else(|| {
             let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
             let referent = node.get("Ref")?.as_array()?.get(1)?;
-            tyref_pair_or_host_u8_item_kind(&TyRef::Other(referent.clone().into()), llbc)
+            tyref_pair_slice_item_kind(&TyRef::Other(referent.clone().into()), llbc)
         })
+        .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
         // A struct field of `&mut [PyObjectRef]` stays the one-word object
         // array. Body locals of that type are the `{ptr, len}` view.
         .filter(|_| !tyref_is_object_pointer_mut_slice_or_iter(ty, llbc))
@@ -7744,7 +7772,7 @@ fn chars_offset_from_raw_parts_dest_locals(body: &Unstructured, llbc: &Llbc) -> 
     let n = body.locals.locals.len();
     let mut mark = vec![false; n];
     let forward_blocks = forward_reachable_mask(llbc, body);
-    for (bb_idx, bb) in body.body.iter().enumerate() {
+    for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
         }
@@ -8846,9 +8874,9 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
             {
                 return None;
             }
-            // Host `&mut [u8]` is a W2 list / Vec view. `tyref_pair_field_kind`
-            // now answers a pair item for it; a length shadow then makes a
-            // One-bound owner look like a STR view joining a window.
+            // Host `&mut [u8]` is a W2 list / Vec view, not a pair-slice
+            // length shadow. A shadow would make a One-bound owner look
+            // like a STR view joining a window.
             if tyref_host_u8_pair_item_kind(&local.ty, llbc).is_some() {
                 return None;
             }

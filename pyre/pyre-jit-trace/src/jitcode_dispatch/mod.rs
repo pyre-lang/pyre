@@ -6339,7 +6339,7 @@ pub fn walk<Sym: WalkSym>(
                     other => other,
                 };
                 let coordinate_belongs_to_this_frame =
-                    helper_convertible || walk_err_coordinate_belongs_to_this_frame(&error, ctx);
+                    walk_err_coordinate_belongs_to_this_frame(&error, ctx);
                 if fbw_state::fbw_debug_abort_enabled() {
                     let helper_index = ctx.fbw_mode.transparent_helper_jitcode_index;
                     let helper_name = helper_index.and_then(|idx| {
@@ -6471,15 +6471,6 @@ pub fn walk<Sym: WalkSym>(
                 // the enclosing Python CALL image
                 // (`run_blackhole_interp_to_cancel_tracing`).
                 //
-                // A translated helper is its own MIFrame (`blackhole.py
-                // setposition`). Latch `[portal/opcode frame, ..., helper]`
-                // from the live banks; the parent sits at the CALL's `next_pc`
-                // (`MIFrame.run_one_step` / `get_list_of_active_boxes(
-                // in_a_call=True)`). A failed helper latch leaves the claim
-                // unset so the enclosing Python walk can still remap.
-                // Trace-length is not deferred: `_interpret` checks it on the
-                // helper MIFrame itself, and the post-step arm below does too.
-                //
                 // A seeded inline whose abort is a modeling gap rather than a
                 // missing value latches even when the root allow-list has not
                 // named the class: `run_blackhole_interp_to_cancel_tracing`
@@ -6518,7 +6509,7 @@ pub fn walk<Sym: WalkSym>(
                     // `next_pc` (`make_result_of_lastop`: pc is past dest)
                     // with dest spliced (`vable_after_residual_call`).
                     // An unexecuted op stays at `opcode_position`.
-                    let latched = match error.residual_executed_resume() {
+                    let _ = match error.residual_executed_resume() {
                         Some((next_pc, lastop)) => latch_abort_blackhole_innermost(
                             ctx,
                             next_pc,
@@ -6547,13 +6538,6 @@ pub fn walk<Sym: WalkSym>(
                             InnermostMiframeBuild::TraceTooLong,
                         ),
                     };
-                    if latched && helper_convertible {
-                        let splice_ok =
-                            inline_call::splice_active_driver_ancestors::<Sym>(ctx.trace_ctx);
-                        if finish_helper_abort_latch(ctx.session, splice_ok) {
-                            ctx.session.borrow_mut().abort_in_subwalk = true;
-                        }
-                    }
                 }
                 if effects_moved
                     && !abort_blackhole_latched()
@@ -10348,7 +10332,7 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
         }
     }
     if let Some(parent) = session.helper_outer_call_parent.as_mut() {
-        walk_inline_parent_frame(parent, visitor);
+        walk_inline_parent_frame(parent, owner, visitor);
     }
 }
 

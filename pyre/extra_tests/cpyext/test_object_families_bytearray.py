@@ -12,6 +12,8 @@
 # checks its argument with an `assert` and so reads a release build's
 # answer off whatever it was handed, which is not behaviour to match.
 
+import gc
+
 import cpyext_object_families as m
 
 class BA(bytearray):
@@ -64,6 +66,16 @@ eq('as_string(subclass)', m.ba_as_string(BA(b'qq')), (b'qq', True))
 target = bytearray(b'abc')
 m.ba_write_through(target)
 eq('write through is visible', bytes(target), b'Zbc')
+
+# A young block's AsString pointer must survive a collection that does not
+# resize the object.
+young = bytearray(b'payload')
+addr = m.ba_as_string_addr(young)
+eq('as_string of young', m.ba_as_string(young), (b'payload', True))
+gc.collect()
+eq('as_string addr after collect', m.ba_as_string_addr(young), addr)
+eq('as_string after collect', m.ba_as_string(young), (b'payload', True))
+eq('kept pointer still reads', m.ba_read_at(addr, 7), b'payload')
 
 grow = bytearray(b'ab')
 m.ba_resize(grow, 5)

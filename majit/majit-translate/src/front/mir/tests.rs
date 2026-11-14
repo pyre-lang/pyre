@@ -21623,20 +21623,19 @@ fn assert_live_prefix_chars_view(graph: &crate::model::FunctionGraph, frp_leaf: 
         !graph_return_aliases_start_input(graph, 0),
         "live-prefix dest must not alias to the STR header; graph: {graph:#?}"
     );
-    let offset = super::lowlevel_string_chars_byte_offset() as i64;
-    let consts: Vec<i64> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::ConstInt(v) => Some(*v),
-            OpKind::ConstUInt(v) => i64::try_from(*v).ok(),
-            _ => None,
-        })
-        .collect();
+    // `rewrite_op_getsubstruct` / `rewrite_op_cast_ptr_to_adr` raise for
+    // a GC STR header. Interior chars is not a jitcode.
     assert!(
-        consts.contains(&offset),
-        "chars view keeps STR.chars offset; consts={consts:?} graph: {graph:#?}"
+        graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
+                    if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )),
+        "GC STR.chars interior pointer aborts; graph: {graph:#?}"
     );
 }
 
@@ -37042,10 +37041,11 @@ fn rbuilder_ll_grow_by_ovfchecks_lift_to_add_ovf() {
     assert_eq!(ovf_blocks, 3, "graph: {graph:#?}");
 }
 
-/// `bytes_block_chars` is `rstr.py` `ll_chars`: the
-/// `from_raw_parts(chars, length)` view must fold to the managed `STR`
-/// header instead of surviving as an opaque Rust call. Loads the real
-/// pyre-object LLBC.
+/// `bytes_block_chars` is `rstr.py` `_get_raw_buf`: a host `&[u8]` over
+/// the interior `chars` of a GC STR. `rewrite_op_getsubstruct` raises
+/// unless `gckind=raw`; `rewrite_op_cast_ptr_to_adr` raises for GC;
+/// `_get_raw_buf` sits behind oopspec `stroruni.copy_contents`. The
+/// body is not a jitcode. Loads the real pyre-object LLBC.
 #[test]
 fn bytes_block_chars_folds_header_length_view() {
     use crate::model::{CallTarget, OpKind};
@@ -37068,28 +37068,37 @@ fn bytes_block_chars_folds_header_length_view() {
             )
         })
         .collect::<Vec<_>>();
+    let has_abort = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
+                    if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )
+        });
     assert!(
-        residual.is_empty(),
-        "bytes_block_chars must lower to the managed bytes-block array; \
-             residual calls: {residual:#?}; graph: {graph:#?}"
+        has_abort || !residual.is_empty(),
+        "GC STR.chars interior is rewrite_op_getsubstruct raise, not a jitcode; \
+             abort={has_abort} residual={residual:#?}; graph: {graph:#?}"
     );
-    let dead_storage_reads = graph
+    let tagged_casts = graph
         .blocks
         .iter()
         .flat_map(|b| b.operations.iter())
         .filter(|op| {
             matches!(
                 &op.kind,
-                OpKind::FieldRead { field, .. }
-                    if field.owner_root.as_deref() == Some("BytesBlock")
-                        && matches!(field.name.as_str(), "chars" | "length")
+                OpKind::UnaryOp { op: name, .. }
+                    if name == "cast_ptr_to_int" || name == "cast_int_to_ptr"
             )
         })
         .count();
     assert_eq!(
-        dead_storage_reads, 0,
-        "the owner alias must let the ordinary dead-op pass remove the \
-             interior chars/length shell; graph: {graph:#?}"
+        tagged_casts, 0,
+        "cast_ptr_to_int / cast_int_to_ptr are tagged-immediate identity; graph: {graph:#?}"
     );
 }
 

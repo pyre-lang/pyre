@@ -31630,6 +31630,7 @@ mod tests {
             result: None,
             kind: OpKind::New {
                 owner: "SetItemsStorage".to_string(),
+                owner_id: None,
             },
         });
         graph.set_return(start, None);
