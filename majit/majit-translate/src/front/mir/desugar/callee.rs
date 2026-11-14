@@ -283,7 +283,7 @@ fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
             info.skip_binder.get_or_insert_with(|| skip.clone());
         }
         let alias_ty = TyRef::Other(
-            (serde_json::json!({
+            serde_json::json!({
                 "Adt": {
                     "id": td.def_id,
                     "generics": {
@@ -294,7 +294,7 @@ fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
                     }
                 }
             })
-            .into()),
+            .into(),
         );
         let rendered = tyref_to_ast_string(&alias_ty, llbc);
         push_unique_spelling(&mut info.spellings, rendered.clone());
@@ -5708,7 +5708,7 @@ pub fn stamp_call_target_fun_decl(
 /// The `()` type expected by drop glue.
 pub(in crate::front::mir) fn unit_tyref() -> TyRef {
     TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Adt": {
                 "id": 0, "builtin": "Tuple",
                 "generics": {
@@ -5719,7 +5719,7 @@ pub(in crate::front::mir) fn unit_tyref() -> TyRef {
                 }
             }
         })
-        .into()),
+        .into(),
     )
 }
 /// The scalar `TypedItemsBlock` accessor, kept separate from the object-array
