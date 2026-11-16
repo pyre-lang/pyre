@@ -1114,11 +1114,17 @@ fn compute_named_jitcode_index(name: &str) -> Option<usize> {
     Some(index as usize)
 }
 
-/// Resolve a JitCode by the Regular graph's `CallPath::canonical_key` —
-/// the `::`-joined segments. Production `pathed_*` literals name Regular
-/// graphs; AccessDirect copies of the same segments live in a sibling map,
-/// matching `description.py FunctionDesc.cachedgraph`
+/// Resolve a JitCode by `CallPath::canonical_key` — the `::`-joined
+/// segments. Production `pathed_*` literals name Regular graphs
+/// (`jtransform.py handle_regular_call` / `call.py CallControl.get_jitcode`
+/// keys by graph). AccessDirect copies of the same segments live in a
+/// sibling map, matching `description.py FunctionDesc.cachedgraph`
 /// (`FunctionDesc._cache[key]`).
+///
+/// Portal `hint_access_directly` (`rlib/jit.py hint`) mints only the
+/// `(AccessDirect, None)` copy for some frame methods, so Regular is
+/// absent and this lookup takes that AccessDirect graph. When both exist
+/// (`PyFrame.get_w_globals`), Regular wins.
 ///
 /// `CallControl::get_jitcode` keys `self.jitcodes` by `CallPath`, mirroring
 /// `call.py get_jitcode`'s graph-keyed dict, and takes the JitCode's `name`
@@ -1148,11 +1154,90 @@ pub(crate) fn compute_pathed_jitcode_index(canonical_path: &str) -> Option<usize
     if canonical_path.is_empty() {
         return None;
     }
-    lookup_pathed_jitcode_index(
-        pathed_jitcode_table(GraphSpecialization::Regular),
-        canonical_path,
-    )
+    lookup_pathed_index(&PATHED_JITCODE_INDEX, canonical_path)
 }
+
+/// Reverse map of frozen `JitCodeIndex.paths` plus `alias_groups`, one
+/// `IndexMap` per `GraphSpecialization`. Keys are `CallPath::canonical_key()`.
+struct PathedJitcodeIndex {
+    regular: indexmap::IndexMap<String, usize>,
+    /// Split from `regular` the way `FunctionDesc._cache[key]` splits
+    /// `(AccessDirect, None)` from every other key. This map keeps the
+    /// AccessDirect copy of `owner::f` from colliding with a Regular last
+    /// segment of the same spelling. [`lookup_pathed_index`] reads it only
+    /// when Regular is absent.
+    access_directly: indexmap::IndexMap<String, usize>,
+}
+
+fn lookup_pathed_index(index: &PathedJitcodeIndex, canonical_path: &str) -> Option<usize> {
+    index
+        .regular
+        .get(canonical_path)
+        .or_else(|| index.access_directly.get(canonical_path))
+        .copied()
+}
+
+fn insert_pathed_path(index: &mut PathedJitcodeIndex, path: &CallPath, jitcode_index: usize) {
+    let map = match path.specialization {
+        GraphSpecialization::Regular => &mut index.regular,
+        GraphSpecialization::AccessDirect => &mut index.access_directly,
+    };
+    match map.entry(path.canonical_key()) {
+        indexmap::map::Entry::Vacant(slot) => {
+            slot.insert(jitcode_index);
+        }
+        indexmap::map::Entry::Occupied(existing) => {
+            // Same graph, another GraphStore spelling (`get_jitcode` keys
+            // by graph object). A second JitCode under one path is the
+            // broken `CallControl.jitcodes` invariant.
+            if *existing.get() != jitcode_index {
+                panic!(
+                    "pyre-jit-trace: build-time pipeline has more than one jitcode \
+                     under path `{}`; CallControl.jitcodes keys each graph once",
+                    path.display_name()
+                );
+            }
+        }
+    }
+}
+
+fn build_pathed_jitcode_index(
+    paths: &[Option<CallPath>],
+    alias_groups: &[Vec<CallPath>],
+) -> PathedJitcodeIndex {
+    let mut index = PathedJitcodeIndex {
+        regular: indexmap::IndexMap::with_capacity(paths.len()),
+        access_directly: indexmap::IndexMap::with_capacity(paths.len()),
+    };
+    for (jitcode_index, path) in paths.iter().enumerate() {
+        if let Some(path) = path {
+            insert_pathed_path(&mut index, path, jitcode_index);
+        }
+        if let Some(aliases) = alias_groups.get(jitcode_index) {
+            for alias in aliases {
+                insert_pathed_path(&mut index, alias, jitcode_index);
+            }
+        }
+    }
+    index
+}
+
+/// Process-wide reverse lookup of `CallControl.jitcodes`.
+///
+/// RPython keeps one dict on `CallControl` (`call.py get_jitcode`);
+/// `description.py FunctionDesc.cachedgraph` splits the same segments under
+/// different specialization keys. Frozen `jitcode_index().paths` is the
+/// canonical harvest DISPLAY key, allocation-aligned with `ALL_JITCODES`.
+/// `alias_groups` are the other GraphStore spellings of that same graph so
+/// a host-published identity path still finds the one JitCode. This map is
+/// the reverse lookup, built once, shared by every thread. `None` paths are
+/// omitted: those jitcodes were minted without a graph key. Two different
+/// jitcodes under one path in one specialization map is a broken `IndexMap`
+/// invariant.
+static PATHED_JITCODE_INDEX: LazyLock<PathedJitcodeIndex> = LazyLock::new(|| {
+    let index = jitcode_index();
+    build_pathed_jitcode_index(&index.paths, &index.alias_groups)
+});
 
 /// The JitCode allocated under `canonical_path`, or `None` when the build-time
 /// pipeline does not contain that graph. See [`compute_pathed_jitcode_index`].
@@ -3565,9 +3650,8 @@ pub fn build_default_bh_builder_with_unwired_report() -> (
 /// This builder therefore registers only shapes with an explicit handler
 /// contract.  Any emitted byte outside that setup surface now reaches
 /// `dispatch_step`'s unwired-opcode panic; there is no legacy fallback.
-/// Leftover `cond_call_*_ext` / `record_known_result_*_ext` bytes stay
-/// unwired; canonical `conditional_call_*` / `record_known_result_*`
-/// keys are registered by `build_inline_call_only_bh_builder`.
+/// Canonical `conditional_call_*` / `record_known_result_*` keys are
+/// registered by `build_inline_call_only_bh_builder`.
 pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::BlackholeInterpBuilder {
     install_py_container_ctors();
     // Same `JitCode::descr_at` pool helper jitcodes index through
@@ -3580,8 +3664,14 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
     // `getfield_raw_r/id>r` is still overlay-only. A mismatch is the overlay
     // assert in `INSNS_OPNAME_TO_BYTE`. `int_isvirtual/i>i` is already in
     // the curated list; keep it here so a build that emitted it before the
-    // pin still binds. `_get_adapted_tick_counter` (`interp_jit.py`) emits
-    // `current_trace_length/>i`; no BC_* pin, assembler get_opnum.
+    // pin still binds.
+    // `getfield_raw_r/id>r` has no `BC_*` (`assembler.py setdefault`);
+    // `wire_bhimpl_handlers` binds `handler_getfield_raw_r`
+    // (`blackhole.py bhimpl_getfield_raw_r`).
+    // `record_quasiimmut_field/idd` is pinned as
+    // `BC_RECORD_QUASIIMMUT_FIELD_I`.
+    // `_get_adapted_tick_counter` (`interp_jit.py`) emits
+    // `current_trace_length/>i`; pinned as `BC_CURRENT_TRACE_LENGTH`.
     const DYNAMIC_INSN_KEYS: &[&str] = &[
         "recursive_call_i/iIRFIRF>i",
         "recursive_call_r/iIRFIRF>r",
@@ -3589,8 +3679,6 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
         "recursive_call_v/iIRFIRF",
         "int_isvirtual/i>i",
         "getfield_raw_r/id>r",
-        "record_quasiimmut_field/idd",
-        "current_trace_length/>i",
         "newstr/i>r",
         "newstr/c>r",
         "strsetitem/rii",
@@ -3833,11 +3921,6 @@ impl DecodedOp {
 /// | `call_assembler_ref_ext`           | `:3451 call_assembler_ref_like`       | same as int |
 /// | `call_assembler_float_ext`         | `:3489 call_assembler_float_like`     | same as int |
 /// | `call_assembler_void_ext`          | `:3370 call_assembler_void_like`      | `4 + num_args*2`  (omits `dst u8`) |
-/// | `cond_call_void_ext`               | `:2642 call_cond_like`                | `4 + arg_count*2`  (`first_reg u8 + fn_ptr_idx u16 + arg_count u8 + arg_count × (kind u8) + arg_count × (reg u8)`) |
-/// | `record_known_result_int_ext`      | `:2618 call_cond_like`                | same as cond_call |
-/// | `record_known_result_ref_ext`      | `:2630 call_cond_like`                | same as cond_call |
-/// | `cond_call_value_int_ext`          | `:2660 call_cond_value_like`          | `5 + arg_count*2`  (cond_call layout + trailing `dst u8`) |
-/// | `cond_call_value_ref_ext`          | `:2660 call_cond_value_like`          | same as int variant |
 fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize> {
     match opname {
         "inline_call_nested_ext" => {
@@ -3858,16 +3941,6 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
             let num_args =
                 u16::from_le_bytes([*code.get(cursor + 2)?, *code.get(cursor + 3)?]) as usize;
             Some(4 + num_args * 2)
-        }
-        "cond_call_void_ext" | "record_known_result_int_ext" | "record_known_result_ref_ext" => {
-            // first_reg u8 + fn_ptr_idx u16 + arg_count u8 + arg_count × (kind u8) + arg_count × (reg u8)
-            let arg_count = *code.get(cursor + 3)? as usize;
-            Some(4 + arg_count * 2)
-        }
-        "cond_call_value_int_ext" | "cond_call_value_ref_ext" => {
-            // cond_call shape + trailing dst u8
-            let arg_count = *code.get(cursor + 3)? as usize;
-            Some(5 + arg_count * 2)
         }
         _ => None,
     }
@@ -6033,6 +6106,28 @@ mod tests {
         );
         assert!(pathed_runtime_jitcode_cached("__missing_jitcode_path__").is_none());
         assert!(compute_pathed_jitcode_index("").is_none());
+        // Portal `hint_access_directly` can mint only `(AccessDirect, None)`
+        // (`description.py FunctionDesc.cachedgraph`). Regular-first lookup
+        // still finds that graph.
+        let ad_only = jitcode_index()
+            .paths
+            .iter()
+            .enumerate()
+            .find_map(|(i, path)| {
+                let path = path.as_ref()?;
+                if path.specialization != GraphSpecialization::AccessDirect {
+                    return None;
+                }
+                let key = path.canonical_key();
+                PATHED_JITCODE_INDEX
+                    .regular
+                    .get(&key)
+                    .is_none()
+                    .then_some((key, i))
+            });
+        if let Some((key, idx)) = ad_only {
+            assert_eq!(compute_pathed_jitcode_index(&key), Some(idx));
+        }
     }
 
     #[test]
@@ -6573,12 +6668,42 @@ mod tests {
     }
 
     #[test]
-    fn pathed_tables_are_sorted_with_unique_keys() {
-        for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
-            for pair in table.windows(2) {
-                assert!(pair[0].0 < pair[1].0, "{} vs {}", pair[0].0, pair[1].0);
-            }
-        }
+    fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let regular_suffix = CallPath::from_segments(["owner", "f__AccessDirect_None"]);
+        let mut access_direct = CallPath::from_segments(["owner", "f"]);
+        access_direct.specialization = GraphSpecialization::AccessDirect;
+        let regular = CallPath::from_segments(["owner", "f"]);
+        let index = build_pathed_jitcode_index(
+            &[
+                Some(regular_suffix),
+                Some(access_direct),
+                None,
+                Some(regular),
+            ],
+            &[],
+        );
+        assert_eq!(index.regular.get("owner::f__AccessDirect_None"), Some(&0));
+        assert_eq!(index.regular.get("owner::f"), Some(&3));
+        assert_eq!(index.access_directly.get("owner::f"), Some(&1));
+        assert_eq!(lookup_pathed_index(&index, "owner::f"), Some(3));
+        assert_eq!(
+            lookup_pathed_index(&index, "owner::f__AccessDirect_None"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn pathed_lookup_takes_access_direct_when_regular_is_absent() {
+        let mut access_direct = CallPath::from_segments(["owner", "f"]);
+        access_direct.specialization = GraphSpecialization::AccessDirect;
+        let only_ad = build_pathed_jitcode_index(&[Some(access_direct)], &[]);
+        assert_eq!(lookup_pathed_index(&only_ad, "owner::f"), Some(0));
+        let regular = CallPath::from_segments(["owner", "g"]);
+        let mut both_ad = regular.clone();
+        both_ad.specialization = GraphSpecialization::AccessDirect;
+        let both = build_pathed_jitcode_index(&[Some(regular), Some(both_ad)], &[]);
+        assert_eq!(lookup_pathed_index(&both, "owner::g"), Some(0));
     }
 
     #[test]
@@ -7953,19 +8078,15 @@ mod tests {
             .map(|(key, _)| key.clone())
             .collect();
         gap.sort();
-        // blackhole.py has no `bhimpl_call_assembler` and no leftover
-        // `cond_call_*_ext` / `record_known_result_*_ext`. Those
+        // blackhole.py has no `bhimpl_call_assembler`. Those
         // `extension_insns()` bytes stay reserved for tracing
-        // `opimpl_call_assembler_*` / `opimpl_cond_call_void`.
+        // `opimpl_call_assembler_*`.
         let expected = [
             "call_assembler_float_ext/P",
             "call_assembler_int_ext/P",
             "call_assembler_ref_ext/P",
             "call_assembler_void_ext/P",
             "check_neg_index/rid>i",
-            "cond_call_value_int_ext/P",
-            "cond_call_value_ref_ext/P",
-            "cond_call_void_ext/P",
             "gc_load_indexed_f/riiii>f",
             "getlistitem_gc_f/ridd>f",
             "getlistitem_gc_i/ridd>i",
@@ -7974,8 +8095,6 @@ mod tests {
             "newlist_clear/idddd>r",
             "newlist_hint/idddd>r",
             "record_exact_class/ri",
-            "record_known_result_int_ext/P",
-            "record_known_result_ref_ext/P",
             "rvmprof_code/ii",
         ];
         assert_eq!(
@@ -7996,20 +8115,14 @@ mod tests {
         // `*_ir>i` alias.
         let (_builder, mut unwired) = build_default_bh_builder_with_unwired_report();
         unwired.sort();
-        // blackhole.py has no `bhimpl_call_assembler` and no leftover
-        // `cond_call_*_ext` / `record_known_result_*_ext`. Those
+        // blackhole.py has no `bhimpl_call_assembler`. Those
         // `extension_insns()` bytes stay reserved for tracing
-        // `opimpl_call_assembler_*` / `opimpl_cond_call_void`.
+        // `opimpl_call_assembler_*`.
         let expected = [
             "call_assembler_float_ext/P",
             "call_assembler_int_ext/P",
             "call_assembler_ref_ext/P",
             "call_assembler_void_ext/P",
-            "cond_call_value_int_ext/P",
-            "cond_call_value_ref_ext/P",
-            "cond_call_void_ext/P",
-            "record_known_result_int_ext/P",
-            "record_known_result_ref_ext/P",
         ]
         .into_iter()
         .map(str::to_string)

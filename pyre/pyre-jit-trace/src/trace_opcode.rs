@@ -98,7 +98,7 @@ pub(crate) extern "C" fn normalize_raise_varargs_jit(
             roots.normalize(base, 2);
             let result = {
                 let _plain_guard = pyre_interpreter::call::force_plain_eval();
-                pyre_interpreter::call::call_function_impl_result(roots.get(exc_slot), &[])
+                pyre_interpreter::call::call_function_impl_result(roots.get(base), &[])
             };
             exc = roots.get(base);
             if cause.is_some() {

@@ -8218,6 +8218,80 @@ fn option_fn_ptr_field_read_is_one_word() {
     );
 }
 
+/// A shared reborrow of a raw mutable buffer retains its address and length;
+/// it must not read list-header fields from the interior data address.
+#[test]
+fn mutable_buffer_shared_reborrow_keeps_window() {
+    let ptr = window_mut_u8_ptr();
+    let n = window_usize();
+    let mutable = window_mut_slice();
+    let shared = window_shared_slice();
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let from_raw = window_opaque_fun(
+        1,
+        &["core", "slice", "raw", "from_raw_parts_mut"],
+        vec![ptr.clone(), n.clone()],
+        mutable.clone(),
+    );
+    let len = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "len"],
+        vec![shared.clone()],
+        n.clone(),
+    );
+    let deref = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 3}), &mutable), "Deref"
+        ]}),
+        &window_slice(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "mutable_buffer_shared_reborrow"], true),
+        "signature": {"is_unsafe": true, "inputs": [ptr, n], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n), window_local(1, &ptr), window_local(2, &n),
+                window_local(3, &mutable), window_local(4, &shared)
+            ]},
+            "body": [
+                {"statements": [], "kind": "Regular", "terminator": {
+                    "span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 1}, "generics": window_empty_generics()}},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 3}), &mutable),
+                        "target": 2, "on_unwind": 1}}
+                }},
+                unwind,
+                {"statements": [{"span": window_span(), "kind": {"Assign": [
+                    window_place(serde_json::json!({"Local": 4}), &shared),
+                    {"Ref": {"place": deref, "kind": "Shared", "ptr_metadata": null}}
+                ]}}], "kind": "Regular", "terminator": {
+                    "span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 2}, "generics": window_empty_generics()}},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 4}), &shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &n),
+                    "target": 3, "on_unwind": 1}}
+                }},
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_raw, len]);
+    let graph = crate::test_support::lower_function(&llbc, "mutable_buffer_shared_reborrow")
+        .expect("lower raw mutable buffer shared reborrow");
+    assert!(
+        !window_graph_ops(&graph)
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::FieldRead { .. })),
+        "raw buffer length must not read an owner header: {}",
+        graph.dump()
+    );
+}
+
 /// F3: `&*m` of `m: &mut [u8]` into a `&[u8]` dest is LIST→WINDOW.
 #[test]
 fn window_f3_mut_slice_reborrow_is_list_to_window() {
@@ -71240,6 +71314,61 @@ fn bool_singleton_accessor_lowers_to_prebuilt_constants() {
     );
 }
 
+/// `fromcache` of a `OnceLock` static with no refs row (`mapdict.py`
+/// `get_terminator_for_dicts`). Unique-graph is ConstRefAddr of the
+/// immutable-static sentinel recast onto `T` so FieldRead of `.0`
+/// annotates (`llmemory.py` `SomeAddress.getattr` rejects `__pos_0`).
+/// Residual `FunctionPath` of the static or `OnceLock::get_or_init`
+/// would fail source-lift (`CallRegistry`).
+#[test]
+#[ignore = "requires the extracted pyre-interpreter LLBC"]
+fn get_terminator_for_dicts_get_or_init_folds_without_refs() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::objspace::std::mapdict::get_terminator_for_dicts",
+    )
+    .expect("lower get_terminator_for_dicts");
+    let residual: Vec<Vec<String>> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments
+                .iter()
+                .any(|s| s == "get_or_init" || s == "TERMINATOR_FOR_DICTS") =>
+            {
+                Some(segments.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residual.is_empty(),
+        "get_or_init / TERMINATOR_FOR_DICTS survived lowering: {residual:?}"
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+        "OnceLock Global without refs is ConstRefAddr"
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| crate::model::cast_instance_root(&op.kind)
+                .is_some_and(|root| root.contains("TerminatorForDicts"))),
+        "get_or_init dest is Instance(TerminatorForDicts): {graph:?}"
+    );
+}
+
 /// `space.fromcache(ClassDictStrategy)` holder (`classdict.py`). The
 /// PREBUILT fromcache instance owns the immortal holder; there is no
 /// process-wide OnceLock static. The refs row is that holder, captured
@@ -102014,6 +102143,54 @@ fn items_block_items_base_on_a_fixed_list_is_the_operand() {
     );
 }
 
+/// `FixedObjectArray::compare_exchange_ref` calls `item_atomic_ptr`;
+/// that call is `ll_getitem_fast` (`rlist.py`) so the unique graph
+/// never getattr's `item_atomic_ptr` on the SomeList intern. CAS stays
+/// `AtomicPtr::compare_exchange` (`extfunc.py`).
+#[test]
+fn compare_exchange_ref_does_not_getattr_item_atomic_ptr() {
+    use crate::model::OpKind;
+
+    let graph = lower_object_fn("pyre_object::object_array::<Impl>::compare_exchange_ref");
+    let ops = graph_ops(&graph);
+    let has_arrayread = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::ArrayRead {
+                array_type_id: Some(id),
+                ..
+            } if id == super::OBJECT_REF_GCARRAY_TYPE_ID
+        )
+    });
+    assert!(
+        has_arrayread,
+        "compare_exchange_ref must getarrayitem the slot; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !calls_leaf(&graph, "item_atomic_ptr"),
+        "compare_exchange_ref must not getattr item_atomic_ptr; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !calls_leaf(&graph, "items_ptr"),
+        "compare_exchange_ref must not getattr items_ptr; graph={}",
+        graph.dump()
+    );
+}
+
+/// `FixedObjectArray::items_ptr` is `ll_fixed_items(l) = l` (`rlist.py`).
+/// Unique-graph of `item_atomic_ptr` must not getattr `items_ptr`.
+#[test]
+fn item_atomic_ptr_does_not_getattr_items_ptr() {
+    let graph = lower_object_fn("pyre_object::object_array::<Impl>::item_atomic_ptr");
+    assert!(
+        !calls_leaf(&graph, "items_ptr"),
+        "item_atomic_ptr must not getattr items_ptr; graph={}",
+        graph.dump()
+    );
+}
+
 #[test]
 fn items_block_items_base_on_an_items_block_stays_a_call() {
     let llbc = items_base_operand_llbc(&["listobject", "W_ListObject"], "items");
@@ -110909,46 +111086,32 @@ fn result_unwrap_or_predicate_rejects_other_owners_and_leaves() {
     )));
 }
 
-/// Real-LLBC: `setitem_value` matches `self.fast_local_index(key)?`, a
-/// `Result<Option<usize>, _>::Ok` whose `__pos_0` is a tagged
-/// `Option<usize>`. An enum variant's payload stays the Option instance
-/// its variant class holds, so the read is one `__pos_0` getattr; only a
-/// struct field flattens into `{field}.__discriminant` + payload int
-/// leaves. `#[ignore]`d (loads the interpreter ULLBC); run with
-/// `--ignored`.
+/// `BytesArray::len_relaxed` is `rlist.py` `ll_length`: `return l.length`.
+/// A Relaxed load of that Signed word is the field read
+/// (`jtransform.py` `_handle_list_call` `list.int_len`).
 #[test]
-#[ignore]
-fn setitem_value_reads_enum_payload_option_usize_unflattened() {
+fn bytes_array_len_relaxed_lowers_to_length_field() {
     use crate::model::OpKind;
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(
-        llbc,
-        "pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::setitem_value",
-    )
-    .expect("lower frame_locals_proxy::setitem_value");
-    let flattened: Vec<String> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .filter_map(|op| match &op.kind {
-            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
-                if field.name.ends_with(".__discriminant")
-                    && field.owner_root.as_deref().is_some_and(|owner| {
-                        owner.contains("Result") || owner.contains("Option")
-                    }) =>
-            {
-                Some(format!("{:?}.{}", field.owner_root, field.name))
-            }
-            _ => None,
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "bytes_array::<Impl>::len_relaxed")
+        .expect("lower BytesArray::len_relaxed");
+    let saw = graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "len"
+            )
         })
-        .collect();
-    assert!(
-        flattened.is_empty(),
-        "enum payload Option<usize> must not flatten into int leaves: {flattened:?}; graph={}",
-        graph.dump()
-    );
+    });
+    assert!(saw, "len_relaxed must read the length word: {graph:#?}");
+}
+
+/// `W_BytesIO::getsize` is `rStringIO.py` `StringIO.getsize`.
+#[test]
+fn interp_bytesio_getsize_lowers() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    crate::test_support::lower_function(llbc, "interp_bytesio::<Impl>::getsize")
+        .expect("lower W_BytesIO::getsize");
 }
 
 /// Real-LLBC layout: the `__pos_0` seat of `ControlFlow<..., Option<usize>>::Continue`

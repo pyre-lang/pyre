@@ -1970,81 +1970,11 @@ pub unsafe fn raise_cause_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir
 }
 
 fn alloc_raise_cause(w_cause: PyObjectRef, invalid: Option<PyError>) -> RaiseCauseRef {
-    let invalid_word = invalid
-        .as_ref()
-        .map(|err| err.0.as_ptr())
-        .unwrap_or(pyre_object::PY_NULL);
-    let _roots = pyre_object::gc_roots::push_roots();
-    let cause_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_cause);
-    let invalid_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(invalid_word);
-    let ptr = pyre_object::lltype::malloc_typed_managed(RaiseCause {
-        w_cause: pyre_object::PY_NULL,
-        invalid: None,
-    });
-    unsafe {
-        (*ptr).w_cause = pyre_object::gc_roots::shadow_stack_get(cause_slot);
-        let inv = pyre_object::gc_roots::shadow_stack_get(invalid_slot);
-        if !inv.is_null() {
-            (*ptr).invalid = Some(PyError::from_raw(inv));
-        }
-        pyre_object::gc_hook::try_gc_write_barrier_managed(ptr as pyre_object::gc_hook::GCREF);
-    }
+    // `malloc_typed_managed` is the host `try_gc_alloc` path and does not
+    // collect, so the payload can be written at birth. The allocator's own
+    // write barrier sees the nursery fields.
+    let ptr = pyre_object::lltype::malloc_typed_managed(RaiseCause { w_cause, invalid });
     RaiseCauseRef(unsafe { std::ptr::NonNull::new_unchecked(ptr) })
-}
-
-/// Shadow-stack slots [`RaiseCause::pin`] claimed.
-pub struct RaiseCauseRoots {
-    cause_slot: Option<usize>,
-    invalid_slot: Option<usize>,
-}
-
-impl RaiseCause {
-    /// `framework.py` `push_roots` / `pop_roots`: `w_cause` and the
-    /// invalid `OperationError` (`PyError.message` rstr) stay live across
-    /// `space.call_function` (`instantiate_raised_class`).
-    pub fn pin(&mut self, roots: &pyre_object::gc_roots::RootScope) -> RaiseCauseRoots {
-        let cause_slot = if !self.w_cause.is_null() {
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = roots.pin_root(self.w_cause);
-            Some(slot)
-        } else {
-            None
-        };
-        // `mem::replace` moves `Option<PyError>` out of `&mut self` without
-        // `option::Option::as_mut` / `take`.
-        let invalid = std::mem::replace(&mut self.invalid, None);
-        let (invalid, invalid_slot) = match invalid {
-            Some(mut err) => {
-                let slot = err.pin(roots);
-                (Some(err), Some(slot))
-            }
-            None => (None, None),
-        };
-        self.invalid = invalid;
-        RaiseCauseRoots {
-            cause_slot,
-            invalid_slot,
-        }
-    }
-
-    /// `pop_roots`: reload each livevar the pin published.
-    pub fn reload(&mut self, roots: &pyre_object::gc_roots::RootScope, pinned: RaiseCauseRoots) {
-        if let Some(slot) = pinned.cause_slot {
-            self.w_cause = roots.get(slot);
-        }
-        let invalid = std::mem::replace(&mut self.invalid, None);
-        self.invalid = match invalid {
-            Some(mut err) => {
-                if let Some(slot) = pinned.invalid_slot {
-                    err.reload(roots, slot);
-                }
-                Some(err)
-            }
-            None => None,
-        };
-    }
 }
 
 /// Instantiate the `from` cause of a `raise X from Y` when it is an exception
@@ -2121,13 +2051,18 @@ pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCauseRef>) -> Res
     // chain.  It must still become the context of a new exception raised by
     // the generator. `get_sys_exception` is residual, so this does not expose
     // the virtualizable frame to the tracer.
-    let _roots = pyre_object::gc_roots::push_roots();
+    // The raised exception and the `RaiseCause` handle are both GC objects
+    // held in Rust locals; root them across `chain_context` and re-read.
+    let roots = pyre_object::gc_roots::push_roots();
+    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(exc);
     let cause_slot = cause.map(|c| {
         let slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
         slot
     });
-    crate::error::chain_context(exc, get_sys_exception());
+    crate::error::chain_context(roots.get(exc_slot), get_sys_exception());
+    let exc = roots.get(exc_slot);
     let cause = cause_slot.map(|slot| unsafe {
         RaiseCauseRef::from_pyobject_ref(pyre_object::gc_roots::shadow_stack_get(slot))
     });
@@ -2742,8 +2677,9 @@ pub fn handle_operation_error_unwind(
         // here so a re-thrown PyError does not double-consume.
         err.set_reraise_lasti(-1);
         err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        let exc_obj = err.to_exc_object();
-        // Materialise, then push onto the frame the materialisation left live.
+        let exc_obj = crate::error::exc_cell_w_value(err.as_raw() as pyre_object::PyObjectRef);
+        // Same shape as `opcode_build_list`: materialise, then push. The push
+        // has to land on the frame the materialisation left live.
         let frame = unsafe { &mut *frame_anchor.live() };
         pyre_object::gc_roots::shadow_stack_set(exc_slot, exc_obj);
         frame.push(pyre_object::gc_roots::shadow_stack_get(exc_slot));
@@ -3257,7 +3193,11 @@ pub fn eval_loop_plain(frame: &mut PyFrame) -> PyResult {
 /// move, so the loop re-reads it from its `FrameAnchor` slot after every
 /// collecting call (`shadowstack.py` `pop_roots`), matching `eval_loop_jit`.
 /// A JIT nursery frame is resumed through `eval_loop_jit`.
-fn eval_loop(frame: &mut PyFrame, ec: *mut crate::PyExecutionContext, relink: bool) -> PyResult {
+pub fn eval_loop(
+    frame: &mut PyFrame,
+    ec: *mut crate::PyExecutionContext,
+    relink: bool,
+) -> PyResult {
     // Bump the monotonic frame eval-loop entry odometer: a user Python frame
     // is about to run bytecode.  The FBW FOR_ITER Option-C guard snapshots
     // this around a residual call to detect a body effect that ran through

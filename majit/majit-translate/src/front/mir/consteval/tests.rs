@@ -2412,7 +2412,7 @@ fn align_of_instantiated_pointer_folds_to_the_word() {
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
     let graph = super::lower_function(&llbc, "read_align").expect("lower read_align");
-    let word = crate::layout::target_word_size() as i64;
+    let word = crate::layout::target_word_size() as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2420,7 +2420,7 @@ fn align_of_instantiated_pointer_folds_to_the_word() {
         .collect();
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == word)),
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == word)),
         "instantiated align_of of a pointer must fold to the word, ops={ops:?}"
     );
     assert!(
@@ -2545,6 +2545,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -2558,10 +2559,12 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         None,
         None,
         &empty_hints,
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
         Some((types.as_slice(), [].as_slice())),
     )
     .expect("lower spec body");
-    let word = crate::layout::target_word_size() as i64;
+    let word = crate::layout::target_word_size() as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2569,7 +2572,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         .collect();
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == word)),
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == word)),
         "spec-body align_of::<GcEntries<ptr>>() must fold to the word, ops={ops:?}"
     );
     assert!(
@@ -2741,7 +2744,7 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
     let graph = super::lower_function(&llbc, "w_code_const").expect("lower w_code_const");
     let expected = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject")
         .and_then(|layout| layout.align)
-        .expect("host CodeObject layout") as i64;
+        .expect("host CodeObject layout") as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2749,7 +2752,7 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
         .collect();
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == expected)),
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == expected)),
         "w_code_const align_of::<CodeObject<_>>() must fold, ops={ops:?}"
     );
     assert!(
@@ -2896,6 +2899,7 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -2909,6 +2913,8 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         None,
         None,
         &empty_hints,
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
         None,
     )
     .expect("lower caller");
@@ -3112,6 +3118,7 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             &empty_set,
             &empty_set,
             &empty_set,
+            &empty_set,
             &empty_gc_struct_ids,
             super::no_immutable_fields(),
             &empty_set,
@@ -3125,6 +3132,8 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             cross,
             None,
             &empty_hints,
+            crate::front::repr_binding::BindingKey::all_one(),
+            None,
             None,
         )
         .expect("lower caller")
@@ -3281,6 +3290,7 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -3294,6 +3304,8 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         None,
         None,
         &empty_hints,
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
         None,
     )
     .expect("lower caller");
@@ -3425,6 +3437,7 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             &empty_set,
             &empty_set,
             &empty_set,
+            &empty_set,
             &empty_gc_struct_ids,
             super::no_immutable_fields(),
             &empty_set,
@@ -3438,6 +3451,8 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             cross,
             None,
             &empty_hints,
+            crate::front::repr_binding::BindingKey::all_one(),
+            None,
             None,
         )
         .expect("lower caller")
@@ -3596,6 +3611,7 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -3609,6 +3625,8 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         None,
         None,
         &empty_hints,
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
         None,
     )
     .expect("lower caller");
@@ -3803,6 +3821,7 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -3816,6 +3835,8 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         None,
         None,
         &empty_hints,
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
         None,
     )
     .expect("lower caller");
@@ -5647,7 +5668,7 @@ fn oncelock_usize_global_llbc() -> majit_charon_reader::Llbc {
         serde_json::json!({
             "def_id": 1,
             "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
-            "global_kind": "Static",
+            "global_kind": immutable_static_kind(),
             "ty": cell_ty
         }),
     ];
@@ -5682,6 +5703,26 @@ fn oncelock_usize_struct_global_does_not_cast_instance() {
             segments.last().map(String::as_str) != Some("__cast_instance_intrinsic")
         }),
         "OnceLock<usize> must not wrap ConstRefAddr as an instance: {graph:?}"
+    );
+}
+
+/// A Struct `OnceLock<usize>` Global with no refs row is the immutable
+/// static's sentinel address, not a residual `FunctionPath` of the
+/// static (`bookkeeper.py immutablevalue`).
+#[test]
+fn oncelock_usize_struct_global_without_refs_does_not_cast_instance() {
+    super::register_foldable_const_lits(Vec::new());
+    let graph = super::lower_function(&oncelock_usize_global_llbc(), "read_cell")
+        .expect("Struct OnceLock<usize> Global lowers without refs");
+    assert!(
+        !const_ref_addrs(&graph).is_empty(),
+        "OnceLock Global without refs is ConstRefAddr: {graph:?}"
+    );
+    assert!(
+        call_paths_in(&graph).iter().all(|segments| {
+            segments.last().map(String::as_str) != Some("__cast_instance_intrinsic")
+        }),
+        "OnceLock<usize> without refs must not wrap ConstRefAddr: {graph:?}"
     );
 }
 
@@ -5887,7 +5928,7 @@ fn oncelock_usize_get_or_init_llbc() -> majit_charon_reader::Llbc {
         serde_json::json!({
             "def_id": 1,
             "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
-            "global_kind": "Static",
+            "global_kind": immutable_static_kind(),
             "ty": cell_ty
         }),
     ];
@@ -7796,6 +7837,27 @@ fn oncelock_generic_struct_payload_global_emits_instantiated_cast_root() {
         nullary_calls_ending(&graph, "CELL"),
         0,
         "OnceLock<RefCell<Payload>> Global must not residualize: {graph:?}"
+    );
+}
+
+/// `ONCE.get_or_init(f)` of a ConstRefAddr cell with no refs row is
+/// still `Bookkeeper.immutablevalue`: dest is `&T`, not a residual
+/// `OnceLock::get_or_init` (`cache.py Cache.getorbuild`).
+#[test]
+fn oncelock_usize_get_or_init_without_refs_folds_to_const_ref_addr() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_usize_get_or_init_llbc();
+    let graph = super::lower_function(&llbc, "read_cell")
+        .expect("OnceLock<usize>::get_or_init without refs lowers");
+    assert!(
+        !const_ref_addrs(&graph).is_empty(),
+        "OnceLock Global without refs is ConstRefAddr: {graph:?}"
+    );
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get_or_init")),
+        "get_or_init must fold to the ConstRefAddr cell: {graph:?}"
     );
 }
 

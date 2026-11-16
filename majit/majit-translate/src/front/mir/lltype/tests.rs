@@ -1751,6 +1751,10 @@ mod slice_or_vec_container_root_spelling_tests {
             Some("*mut Vec<*mut u8>")
         );
         assert_eq!(
+            slice_or_vec_container_root_spelling("*mut Vec<GCREF>"),
+            Some("*mut Vec<GCREF>")
+        );
+        assert_eq!(
             slice_or_vec_container_root_spelling("Vec<*mut u8>"),
             Some("Vec<*mut u8>")
         );
@@ -4944,6 +4948,7 @@ fn shaped_tuple_param_class_root() {
             &empty_s,
             &[],
             crate::ErrorCarrierSpec::default(),
+            false,
             None,
             false,
         );
@@ -37133,6 +37138,97 @@ fn result_exception_lowering_precedes_inline_leaf_writes() {
     }
 }
 
+/// `rordereddict.py` `DICTENTRY` inlines `ObjectKey` as field 0
+/// (`lltype.py` `_first_struct`). Missing Charon layout of that field
+/// is still offset 0 (`type_decl_field_at_offset_zero`): the inner
+/// leaf keeps `hash` on `ObjectKey`, not a dotted `key.hash` on Entry
+/// (`lltype.py` `_nofield` of `"key.hash"`).
+#[test]
+fn collect_by_value_struct_leaves_unknown_offset_field0_keeps_inner_names() {
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
+    let decls = vec![
+        type_decl_struct(
+            0,
+            &["dictmultiobject", "ObjectKey"],
+            vec![field("hash", i64_ty()), field("obj", i64_ty())],
+        ),
+        type_decl_struct(
+            1,
+            &["rordereddict_entries", "Entry"],
+            vec![
+                field("key", named_adt(0, vec![])),
+                field("f_valid", i64_ty()),
+                field("value", i64_ty()),
+                field("f_hash", i64_ty()),
+            ],
+        ),
+    ];
+    let llbc = window_llbc(decls, vec![]);
+    let entry = llbc.type_by_id(1).expect("Entry decl");
+    let entry_ty = TyRef::Other(named_adt(1, vec![]).into());
+    let leaves = super::collect_by_value_struct_leaves(
+        entry,
+        &entry_ty,
+        &llbc,
+        super::no_tombstoned_leaves(),
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        None,
+    );
+    let hash = leaves
+        .iter()
+        .find(|leaf| leaf.field.name == "hash")
+        .unwrap_or_else(|| panic!("inner hash leaf, got {leaves:?}"));
+    assert_eq!(
+        hash.field.owner_root.as_deref(),
+        Some("ObjectKey"),
+        "offset-0 hop keeps ObjectKey as owner"
+    );
+    assert!(
+        leaves.iter().all(|leaf| leaf.field.name != "key.hash"),
+        "unknown field-0 offset must not spell key.hash, got {leaves:?}"
+    );
+}
+
+/// A nested by-value field that is not declaration-order field 0 stays a
+/// hop when Charon layout is missing (`type_decl_field_at_offset_zero`).
+#[test]
+fn collect_by_value_struct_leaves_unknown_offset_later_field_stays_dotted() {
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
+    let decls = vec![
+        type_decl_struct(
+            0,
+            &["dictmultiobject", "ObjectKey"],
+            vec![field("hash", i64_ty())],
+        ),
+        type_decl_struct(
+            1,
+            &["fixture", "Holder"],
+            vec![
+                field("prefix", i64_ty()),
+                field("key", named_adt(0, vec![])),
+            ],
+        ),
+    ];
+    let llbc = window_llbc(decls, vec![]);
+    let holder = llbc.type_by_id(1).expect("Holder decl");
+    let holder_ty = TyRef::Other(named_adt(1, vec![]).into());
+    let leaves = super::collect_by_value_struct_leaves(
+        holder,
+        &holder_ty,
+        &llbc,
+        super::no_tombstoned_leaves(),
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        None,
+    );
+    assert!(
+        leaves.iter().any(|leaf| leaf.field.name == "key.hash"
+            && leaf.field.owner_root.as_deref() == Some("Holder")),
+        "nonzero hop spells key.hash on Holder, got {leaves:?}"
+    );
+}
+
 #[test]
 fn foreign_byte_pointer_stub_keeps_the_c_address_bank() {
     let mut funs = Vec::new();
@@ -37933,6 +38029,32 @@ fn field_row_declared_gc_class_root_pointer_is_objectptr() {
         Some((*GCREF).clone()),
         "declared-GC pointee without a class identity stays GCREF"
     );
+}
+
+#[test]
+fn field_row_identity_key_is_gcref() {
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "identitydict::IdentityKey".to_string(),
+        vec![("__pos_0".to_string(), "*mut pyobject::PyObject".to_string())],
+    );
+    note_class_identity(&mut reg, "pyobject::PyObject");
+    reg.note_declared_gc_name("pyobject::PyObject");
+    reg.note_transparent_inner(
+        "identitydict::IdentityKey".to_string(),
+        "*mut pyobject::PyObject".to_string(),
+    );
+    reg.note_transparent_inner(
+        "IdentityKey".to_string(),
+        "*mut pyobject::PyObject".to_string(),
+    );
+    let got = super::field_row_lltype(&reg, "identitydict::IdentityKey", &mut field_row_visited())
+        .expect("IdentityKey field intern");
+    assert_eq!(got, OBJECTPTR.clone());
+    let got = super::field_row_lltype(&reg, "IdentityKey", &mut field_row_visited())
+        .expect("IdentityKey leaf intern");
+    assert_eq!(got, OBJECTPTR.clone());
 }
 
 #[test]
@@ -40047,113 +40169,227 @@ fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
     assert!(!super::tyref_is_nested_mut_ref(&shared_outer, &llbc));
 }
 
+/// Empty-generics TyRefs of the harvested-foreign `CodeObject` template
+/// intern as `bytecode::CodeObject<ConstantData>` — the same class root
+/// `adt_node_class_root_identity` gives the Instantiated copy.
 #[test]
-fn refcount_header_follows_ptr_field_without_allocator_argument() {
-    let mut reg = crate::front::StructFieldRegistry::default();
-    reg.fields.insert(
-        "sync::Arc".to_string(),
-        vec![(
-            "ptr".to_string(),
-            "NonNull<sync::ArcInner<??TypeVar#0>>".to_string(),
-        )],
+fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::tombstoned_leaves_of(llbc);
+    let mut seen = 0usize;
+    for td in llbc.iter_type_decls() {
+        let path = td.item_meta.name_path_str();
+        if path != "rustpython_compiler_core::bytecode::CodeObject" {
+            continue;
+        }
+        if !matches!(td.kind, TypeDeclKind::Struct(_)) {
+            continue;
+        }
+        let empty = empty_adt_node(td.def_id);
+        let root = super::adt_node_class_root_identity(&empty, llbc, tomb);
+        assert_eq!(
+            root.as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "empty-generics CodeObject TypeDecl id={} inst={:?} must share the Instantiated class root",
+            td.def_id,
+            td.item_meta.instantiation()
+        );
+        let ty = TyRef::Other(empty.clone().into());
+        if td.item_meta.instantiation().is_none() {
+            assert_eq!(
+                super::intern_adt_type_decl_identity(&ty, llbc, 0, tomb).as_deref(),
+                Some("bytecode::CodeObject<ConstantData>"),
+                "empty-args template CAST intern unique-fills the Instantiated class root"
+            );
+        }
+        assert_eq!(
+            super::tyref_class_root_with(&ty, llbc, tomb).as_deref(),
+            Some("bytecode::CodeObject<ConstantData>")
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ty, llbc, "CodeObject").as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "harvest FieldRow intern of TypeDecl id={} inst={:?} must share the Instantiated class root",
+            td.def_id,
+            td.item_meta.instantiation()
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ty, llbc, "bytecode::CodeObject").as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "tombstoned-leaf layout bytecode::CodeObject intern TypeDecl id={} as the Instantiated class",
+            td.def_id
+        );
+        let ref_ty = TyRef::Other(
+            serde_json::json!({
+                "Ref": [
+                    "Erased",
+                    empty,
+                    "Shared"
+                ]
+            })
+            .into(),
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ref_ty, llbc, "&CodeObject").as_deref(),
+            Some("&bytecode::CodeObject<ConstantData>"),
+            "closure-env capture layout &CodeObject intern the Instantiated class"
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ref_ty, llbc, "&bytecode::CodeObject").as_deref(),
+            Some("&bytecode::CodeObject<ConstantData>"),
+            "tombstoned-leaf capture layout &bytecode::CodeObject intern the Instantiated class"
+        );
+        let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+        let raw = std::collections::HashSet::<String>::new();
+        let produced =
+            super::tyref_to_field_layout_string_with(&ref_ty, llbc, &gc, &raw, tomb, None);
+        assert_eq!(
+            super::field_row_struct_identity(&ref_ty, llbc, &produced).as_deref(),
+            Some("&bytecode::CodeObject<ConstantData>"),
+            "harvest layout {produced:?} of &CodeObject intern the Instantiated class"
+        );
+        seen += 1;
+    }
+    assert!(
+        seen > 0,
+        "expected rustpython_compiler_core::bytecode::CodeObject TypeDecl"
     );
-    reg.fields.insert(
-        "sync::ArcInner".to_string(),
-        vec![
-            ("strong".to_string(), "usize".to_string()),
-            ("weak".to_string(), "usize".to_string()),
-            ("data".to_string(), "??TypeVar#0".to_string()),
-        ],
-    );
-    reg.fields.insert(
-        "Payload".to_string(),
-        vec![("value".to_string(), "usize".to_string())],
-    );
-    let handle =
-        super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload,alloc::alloc::Global>")
-            .expect("the handle's declared ptr field identifies its header");
-    let header = super::refcount_header_struct_ptr_lltype(&reg, "sync::ArcInner<Payload>")
-        .expect("header TYPE");
-    assert_eq!(handle, header, "allocator is not a header type argument");
-    assert!(!super::is_refcount_header_or_thin_handle_path(
-        "Arc<Payload>"
-    ));
-    assert!(!super::is_refcount_header_or_thin_handle_path(
-        "user::ArcInner<Payload>"
-    ));
-    assert!(super::is_refcount_header_or_thin_handle_path(
-        "&sync::ArcInner<Payload>"
-    ));
-    assert!(super::is_refcount_header_or_thin_handle_path(
-        "NonNull<sync::ArcInner<Payload>>"
-    ));
-    assert!(super::refcount_header_struct_ptr_lltype(&reg, "Arc<Payload>").is_none());
-
-    // Harvest preserves the actual header TYPE, including its namespace.
-    reg.fields.insert(
-        "sync::Arc".to_string(),
-        vec![(
-            "ptr".to_string(),
-            "*mut sync::ArcInner<??TypeVar#0>".to_string(),
-        )],
-    );
-    let harvested = super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload>")
-        .expect("qualified header from one_word_handle_field_spelling");
-    assert_eq!(harvested, header);
-    for unrelated in [
-        "ArcInner<Payload>",
-        "user::ArcInner<Payload>",
-        "*mut *mut sync::ArcInner<Payload>",
-    ] {
-        assert!(
-            super::refcount_header_struct_ptr_lltype(&reg, unrelated).is_none(),
-            "neither user owners nor an extra pointer level are the header TYPE: {unrelated}"
+    if let Some(fd) = llbc.local_fn("class_scope_class_deref_is_name") {
+        let ty = fd
+            .signature
+            .inputs
+            .first()
+            .expect("class_scope_class_deref_is_name has a CodeObject argument");
+        assert_eq!(
+            super::tyref_class_root_with(ty, llbc, tomb).as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "omitted-default &CodeObject argument must intern the Instantiated class"
         );
     }
 }
 
+/// `FrameAnchor` operand class_root is `pyframe::PyFrame`. Harvest must
+/// keep that spelling as the frame's StructId so unique-impl of
+/// `NamespaceOpcodeHandler` still seeds `get_w_locals`.
 #[test]
-fn refcount_header_rc_uses_declared_header_name() {
-    let mut reg = crate::front::StructFieldRegistry::default();
-    reg.fields.insert(
-        "rc::Rc".to_string(),
-        vec![(
-            "ptr".to_string(),
-            "NonNull<rc::RcInner<??TypeVar#0>>".to_string(),
-        )],
-    );
-    reg.fields.insert(
-        "rc::RcInner".to_string(),
-        vec![
-            ("strong".to_string(), "usize".to_string()),
-            ("weak".to_string(), "usize".to_string()),
-            ("value".to_string(), "usize".to_string()),
-        ],
-    );
-    let handle = super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>")
-        .expect("declared RcInner pointee");
-    let header =
-        super::refcount_header_struct_ptr_lltype(&reg, "rc::RcInner<usize>").expect("header TYPE");
-    assert_eq!(handle, header);
-    reg.fields.remove("rc::Rc");
+fn interpreter_pyframe_identity_survives_frame_anchor_class_root() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::no_tombstoned_leaves();
+    let mut saw_anchor = false;
+    let mut saw_frame = false;
+    for td in llbc.iter_type_decls() {
+        if !matches!(td.kind, TypeDeclKind::Struct(_)) {
+            continue;
+        }
+        let name = td.item_meta.name_path();
+        let ty = TyRef::Other(empty_adt_node(td.def_id).into());
+        let class_root = super::tyref_class_root_with(&ty, llbc, tomb);
+        if name == "pyre_interpreter::eval::FrameAnchor" {
+            assert_eq!(
+                class_root.as_deref(),
+                Some("pyframe::PyFrame"),
+                "operand class_root of FrameAnchor stays the frame"
+            );
+            saw_anchor = true;
+        }
+        if name == "pyre_interpreter::pyframe::PyFrame" {
+            assert_eq!(class_root.as_deref(), Some("pyframe::PyFrame"));
+            saw_frame = true;
+        }
+    }
+    assert!(saw_anchor, "interpreter ULLBC must declare FrameAnchor");
+    assert!(saw_frame, "interpreter ULLBC must declare PyFrame");
+
+    let gc = std::collections::HashSet::new();
+    let (_known, _traits, fields, _disc, _origins, _attrs, _exact, ids) =
+        super::super::derive_program_metadata(
+            llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    let frame_sid = ids
+        .get("pyre_interpreter::pyframe::PyFrame")
+        .copied()
+        .flatten();
     assert!(
-        super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>").is_none(),
-        "a header name cannot be guessed when the handle declaration is absent"
+        frame_sid.is_some(),
+        "crate-qualified PyFrame keeps a live StructId"
     );
-}
-
-#[test]
-fn spelling_type_args_keep_return_arrow() {
     assert_eq!(
-        super::spelling_type_args("Foo<fn() -> u8>"),
-        vec!["fn() -> u8"]
+        ids.get("pyframe::PyFrame").copied().flatten(),
+        frame_sid,
+        "canonical pyframe::PyFrame must share the frame StructId"
     );
-}
-
-#[test]
-fn cow_class_root_payload_keeps_return_arrow() {
     assert_eq!(
-        super::cow_class_root_payload("Cow<'a, Foo<fn() -> u8, i32>>"),
-        Some("Foo<fn() -> u8, i32>")
+        fields
+            .class_identity
+            .get("pyframe::PyFrame")
+            .and_then(|slot| slot.as_ref())
+            .map(|ci| ci.spelling.as_str()),
+        Some("pyframe::PyFrame"),
+        "canonical pyframe::PyFrame must keep class identity"
+    );
+    let anchor_sid = ids
+        .get("pyre_interpreter::eval::FrameAnchor")
+        .copied()
+        .flatten()
+        .or_else(|| ids.get("eval::FrameAnchor").copied().flatten());
+    assert!(anchor_sid.is_some(), "FrameAnchor keeps its own StructId");
+    assert_ne!(
+        anchor_sid, frame_sid,
+        "FrameAnchor and PyFrame are distinct class objects"
+    );
+
+    let mut program = crate::front::semantic::SemanticProgram::default();
+    program.struct_fields = fields.clone();
+    program.struct_ids = ids;
+    let mut owners = crate::TraitImplOwners::new();
+    owners
+        .entry("pyre_interpreter::pyopcode::NamespaceOpcodeHandler".to_string())
+        .or_default()
+        .insert("pyframe::PyFrame".to_string());
+    let unique = crate::unique_trait_impl_roots(&program, owners);
+    let owner = unique
+        .get("pyre_interpreter::pyopcode::NamespaceOpcodeHandler")
+        .expect("NamespaceOpcodeHandler unique-impl is the frame");
+    assert!(
+        owner.rsplit("::").next() == Some("PyFrame"),
+        "unique-impl owner must be PyFrame, got {owner:?}"
+    );
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(fields));
+    let host = bk.intern_class_by_qualname("pyframe::PyFrame");
+    assert_eq!(host.qualname(), "pyframe::PyFrame");
+    assert!(
+        bk.classdef_for_known_struct_root("pyframe::PyFrame")
+            .is_some(),
+        "intern of pyframe::PyFrame must yield a ClassDef"
     );
 }

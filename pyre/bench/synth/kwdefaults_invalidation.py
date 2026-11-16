@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=argument_shapes,hot,missing_window
+# pyre-check: selfcheck-compiles=argument_shapes,hot,missing_window,subclass_hot
 # pyre-check: trace-shape=argument_shapes:max=CallMayForceR:12
 # Self-checking guard for the pins under an inlined callee's keyword-only
 # defaults.
