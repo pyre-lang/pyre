@@ -2690,7 +2690,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return None;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return None,
             }
@@ -2746,7 +2746,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return None;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return None,
             }
@@ -2795,7 +2795,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return false;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return false,
             }
@@ -2839,7 +2839,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return false;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return false,
             }
@@ -2877,7 +2877,7 @@ impl<'a> Lowering<'a> {
             if !seen.insert(id) || seen.len() > 64 {
                 return None;
             }
-            match self.input_copied_from.get(&id).copied() {
+            match self.input_copied_from.get(id) {
                 Some(next) => id = next,
                 None => return None,
             }
@@ -10898,12 +10898,6 @@ impl<'a> Lowering<'a> {
         &self,
         field_ty: &TyRef,
     ) -> bool {
-        if matches!(
-            tyref_rust_vec_layout(field_ty, self.llbc),
-            Some(RustVecLayout::ByValue)
-        ) {
-            return true;
-        }
         let Some(node) = tyref_node(field_ty, self.llbc) else {
             return false;
         };
@@ -12546,12 +12540,9 @@ impl<'a> Lowering<'a> {
                             .with_owner_declared_gc(owner_declared_gc)
                             .with_base_is_deref(true)
                             .with_host_index(host_index);
-                    if let Some(word) = self.llbc_scalar_field_word(
-                        &field_base_ty,
-                        host_index,
-                        &field_ty,
-                        dest_ty,
-                    ) {
+                    if let Some(word) =
+                        self.llbc_scalar_field_word(&field_base_ty, host_index, &field_ty, dest_ty)
+                    {
                         field = field.with_scalar_word(word);
                     }
                     self.emit_interior_field_write(
@@ -15148,8 +15139,8 @@ impl<'a> Lowering<'a> {
                 // fn payload is `tyref_is_fnptrcell` /
                 // `tyref_is_oncelock_fn`.
                 if (tyref_is_fnptrcell(&place_ty, self.llbc)
-                    || tyref_is_oncelock(&place_ty, self.llbc)
-                    || tyref_is_oncelock_newtype(&place_ty, self.llbc))
+                    || tyref_is_oncelock(&place_ty, self.llbc))
+                    && self.static_ref_kind_of(&segments) != Some(crate::StaticRefKind::Identity)
                     && let Some(op @ OpKind::ConstRefAddr(_)) =
                         self.static_addr_op(&segments).or_else(|| {
                             tyref_is_oncelock(&place_ty, self.llbc)

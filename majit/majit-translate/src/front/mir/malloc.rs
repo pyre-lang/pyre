@@ -75,6 +75,10 @@ pub(in crate::front::mir) struct StructAggregateCtorSite {
     /// Annotator `SomePtr` of a raw stack struct (`tyref_is_raw_struct_value`).
     /// Not GC-allocatable; the New fallback must not fire.
     pub(in crate::front::mir) raw: bool,
+    /// The allocated STRUCT's identity carried by the constructor call
+    /// (`CallTarget::allocated_struct_id`), the TYPE `malloc.py
+    /// recreate_malloc` keeps for the recreated malloc.
+    pub(in crate::front::mir) owner_id: Option<majit_ir::descr::StructId>,
 }
 
 /// Owner of a niladic named-struct `SyntheticTransparentCtor`.
@@ -185,6 +189,7 @@ pub(in crate::front::mir) fn next_struct_aggregate_ctor(
                 result: result.clone(),
                 owner,
                 raw,
+                owner_id,
             });
         }
     }
@@ -1479,6 +1484,7 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
         result,
         owner,
         raw,
+        owner_id,
     } = site;
     let foreign_field_ops = graph.blocks.iter().enumerate().any(|(idx, block)| {
         idx != block_idx
@@ -1626,7 +1632,7 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
         materialize_whole_value_copies_in_block(
             graph, block_idx, op_idx, &result, &owner, has_vtable,
         );
-        return true;
+        return StructReplace::Rewritten;
     }
 
     let apply_alias = |var: &Variable| -> Variable {

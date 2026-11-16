@@ -1048,7 +1048,7 @@ pub mod word_publish {
     impl WordAbi for rustpython_compiler_core::bytecode::oparg::LoadAttr {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        unsafe fn from_reg(reg: i64) -> Self {
             Self::from_u32(reg as u32)
         }
         fn into_reg(self) -> i64 {
@@ -1118,7 +1118,7 @@ pub mod word_publish {
     impl WordAbi for crate::eval::ContextSource {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        unsafe fn from_reg(reg: i64) -> Self {
             super::context_source_arg(reg)
         }
         fn into_reg(self) -> i64 {

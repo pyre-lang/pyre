@@ -2890,7 +2890,7 @@ pub unsafe fn function_get_func_name(obj: PyObjectRef) -> &'static str {
 /// existing `_utf8`; non-surrogate runs are `&str` views of that payload
 /// (`from_utf8_unchecked` / `utf8_payload_bytes`). The UTF-8 setter path
 /// never reaches here.
-unsafe fn name_utf8_mirror(w_name: PyObjectRef) -> String {
+pub unsafe fn name_utf8_mirror(w_name: PyObjectRef) -> String {
     let storage = unsafe { w_str_storage(w_name) };
     let wtf8 = unsafe { utf8_payload_wtf8(storage) };
     let bytes = unsafe { utf8_payload_bytes(storage) };
@@ -4449,9 +4449,6 @@ fn funccall_flat_from_args(
         }
         _ => unreachable!(),
     }
-    // `function.py funccall` writes locals through `setarrayitem_gc`;
-    // `set_locals_w` is that store.
-    new_frame.fix_array_ptrs();
     // function.py `Function.funccall` — `new_frame.run(self.name, self.qualname)`
     // → `initialize_as_generator(name, qualname)` / `GeneratorIterator`.
     // Same arm as `_flat_pycall`: transfer the owned `FrameBox`, do not
@@ -4554,11 +4551,12 @@ pub fn funccall_valuestack(
     // it on the shadow stack beside the anchored frame.
     let _entry_roots = pyre_object::gc_roots::push_roots();
     let func = _entry_roots.pin_root(func);
-    // `function.py funccall_valuestack` never extracts `locals_cells_stack_w`.
-    // Value-stack stores go through `set_ref` (`setarrayitem_gc`) in the same
-    // block as the virtualizable array field read (`jtransform.py
-    // _check_no_vable_array`).
-
+    // `function.py funccall_valuestack` does not register an extra root: the
+    // caller frame is already a GC object kept live by `FrameAnchor` and the
+    // execution-context chain, and `pyframe_object_custom_trace` visits
+    // `locals_cells_stack_w`. Value-stack stores can still leave a young
+    // pointer in an old array, so the write barrier runs before anything allocates.
+    crate::pyframe::remember_frame_locals(frame);
     // A compiled callee prologue can publish an overflow before control
     // returns to this dispatcher.  The fresh stack check belongs to the
     // Python frame entry (`PyFrame.execute_frame.insert_stack_check_here`),
@@ -4862,8 +4860,6 @@ fn _flat_pycall(
     for i in 0..nargs {
         new_frame.set_locals_w(i, frame.peekvalue(nargs - 1 - i));
     }
-    // function.py `_flat_pycall` writes `new_frame.locals_cells_stack_w[i]`
-    // through `set_locals_w` (`setarrayitem_gc`).
     let frame = unsafe { &mut *caller.live() };
     frame.dropvalues(dropvalues);
 
@@ -4881,9 +4877,13 @@ fn _flat_pycall(
             }
         }
     } else {
-        // `function.py` `_flat_pycall` returns `new_frame.run(...)`.
-        // `call::eval_current_frame_raw` is that call (`dont_look_inside`).
-        crate::call::eval_current_frame_raw(&mut new_frame)
+        match new_frame.run() {
+            Ok(v) => v,
+            Err(e) => {
+                crate::call::set_call_error(e);
+                pyre_object::PY_NULL
+            }
+        }
     }
 }
 
@@ -4968,7 +4968,6 @@ fn _flat_pycall_defaults(
         }
     }
 
-    // Same as `_flat_pycall`: `set_locals_w` is `setarrayitem_gc`.
     let frame = unsafe { &mut *caller.live() };
     frame.dropvalues(dropvalues);
 
@@ -4985,8 +4984,13 @@ fn _flat_pycall_defaults(
             }
         }
     } else {
-        // `function.py` `_flat_pycall_defaults` returns `new_frame.run(...)`.
-        crate::call::eval_current_frame_raw(&mut new_frame)
+        match new_frame.run() {
+            Ok(v) => v,
+            Err(e) => {
+                crate::call::set_call_error(e);
+                pyre_object::PY_NULL
+            }
+        }
     }
 }
 

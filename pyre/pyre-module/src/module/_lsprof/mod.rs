@@ -378,7 +378,8 @@ fn module_name_wtf8(w_module: PyObjectRef) -> Option<Wtf8Buf> {
     }
 }
 
-fn create_spec_for_method(mut w_function: PyObjectRef, mut w_type: PyObjectRef) -> PyObjectRef {
+#[pyre_macros::gc_roots]
+fn create_spec_for_method(w_function: PyObjectRef, w_type: PyObjectRef) -> PyObjectRef {
     let name = if !w_function.is_null()
         && unsafe { pyre_interpreter::function::is_function(w_function) }
     {
@@ -391,14 +392,9 @@ fn create_spec_for_method(mut w_function: PyObjectRef, mut w_type: PyObjectRef) 
         && !w_type.is_null()
         && unsafe { pyre_object::is_type(w_type) }
     {
-        pyre_object::with_roots!(w_function, w_type => unsafe {
-            pyre_interpreter::baseobjspace::lookup_where_pair(
-                w_type,
-                name.as_str(),
-            )
-        })
-        .map(|(w_realclass, _)| unsafe { pyre_object::w_type_get_name(w_realclass) })
-        .unwrap_or_else(|| unsafe { pyre_object::w_type_get_name(w_type) })
+        unsafe { pyre_interpreter::baseobjspace::lookup_where_pair(w_type, &name) }
+            .map(|(w_realclass, _)| unsafe { pyre_object::w_type_get_name(w_realclass) })
+            .unwrap_or_else(|| unsafe { pyre_object::w_type_get_name(w_type) })
     } else if !w_type.is_null() && unsafe { pyre_object::is_type(w_type) } {
         unsafe { pyre_object::w_type_get_name(w_type) }
     } else {

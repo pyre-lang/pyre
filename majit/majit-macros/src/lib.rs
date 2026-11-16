@@ -6735,15 +6735,13 @@ mod tests {
         );
         assert!(text.contains("lookup_trampoline ("), "{text}");
         assert!(
-            text.contains(":: core :: option :: Option :: Some (__majit_ptr)"),
-            "{text}"
-        );
-        assert!(
-            text.contains(":: core :: option :: Option :: None => 0"),
+            text.contains(
+                "< Option < * mut u8 > as :: majit_ir :: helper_fnaddr :: ResidualIntoI64 > :: into_residual_i64 (lookup_trampoline (__majit_arg_0 , __majit_arg_1))"
+            ),
             "{text}"
         );
         assert!(text.contains("stringify ! (lookup_trampoline)"), "{text}");
-        assert!(text.contains("as * const () , 2"), "{text}");
+        assert!(text.contains("as * const () , 2u8 , \"ww>w\""), "{text}");
     }
 
     /// Same move when `#[oopspec]` already expanded and left markers in the

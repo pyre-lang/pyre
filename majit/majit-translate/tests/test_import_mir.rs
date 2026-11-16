@@ -1334,7 +1334,7 @@ fn w_code_qualname_obj_get_ptr_call_result_is_raw_int() {
 
     let mut cw = CodeWriter::new();
     cw.run_two_phase_prepass(&callcontrol);
-    let published =
+    let (published, _) =
         cw.dual_gate_publish_concretetypes(&qualname_graph, &mut callcontrol, &qualname_path);
     let is_match = published.is_some();
 
@@ -1513,18 +1513,15 @@ fn execute_store_name_names_index_is_raw_item_address() {
         "names[idx] is not a one-word ArrayRead of a Vec<String> item. dump={dump:?}"
     );
 
-    let names_items = ops.iter().find_map(|op| match &op.kind {
-        OpKind::FieldRead { field, .. }
-            if field.name == "names"
-                && field.vec_part == Some(majit_translate::model::VecFieldPart::FatData) =>
-        {
-            op.result.clone()
-        }
-        _ => None,
-    });
-    let names_items =
-        names_items.unwrap_or_else(|| panic!("names FatData is the items pointer. dump={dump:?}"));
-
+    // `co_names` is a `Names<String>` newtype over the boxed slice: the
+    // items pointer is the result of `Names::as_slice` on the `names` field.
+    let names_fields: HashSet<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "names" => op.result.clone(),
+            _ => None,
+        })
+        .collect();
     fn item_ptr_aliases(
         graph: &FunctionGraph,
         root: &majit_translate::flowspace::model::Variable,
@@ -1586,6 +1583,24 @@ fn execute_store_name_names_index_is_raw_item_address() {
         }
         set
     }
+    let names_items = ops.iter().find_map(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments
+            .last()
+            .is_some_and(|leaf| leaf.starts_with("as_slice"))
+            && args
+                .iter()
+                .any(|a| a.as_variable().is_some_and(|v| names_fields.contains(v))) =>
+        {
+            op.result.clone()
+        }
+        _ => None,
+    });
+    let names_items = names_items
+        .unwrap_or_else(|| panic!("Names::as_slice result is the items pointer. dump={dump:?}"));
 
     let item_bytes = 3 * majit_translate::layout::target_word_size() as usize;
     fn is_string_header_items_ptr(ty: &LowLevelType, item_bytes: usize) -> bool {
@@ -1684,15 +1699,22 @@ fn execute_store_name_names_index_is_raw_item_address() {
         "rtype_str of the header is Ptr(STR). dump={dump:?}"
     );
 
-    let saw_fat_len = ops.iter().any(|op| match &op.kind {
-        OpKind::FieldRead { field, .. } => {
-            field.vec_part == Some(majit_translate::model::VecFieldPart::FatLen)
+    let saw_names_len = ops.iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } => {
+            segments.last().is_some_and(|leaf| leaf.starts_with("len"))
+                && args
+                    .iter()
+                    .any(|a| a.as_variable().is_some_and(|v| names_fields.contains(v)))
         }
         _ => false,
     });
     assert!(
-        saw_fat_len,
-        "fat-box Index bounds-checks against the sibling FatLen part"
+        saw_names_len,
+        "the index bounds-checks against `Names::len` of the names field. dump={dump:?}"
     );
     let saw_lt = ops.iter().any(|op| {
         matches!(
@@ -1700,18 +1722,10 @@ fn execute_store_name_names_index_is_raw_item_address() {
             OpKind::BinOp { op, .. } if op == "lt"
         )
     });
-    assert!(saw_lt, "guard_item_index emits index < FatLen");
-    let saw_bounds_panic = ops.iter().any(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } => segments.iter().any(|s| s.contains("ll_slice_bounds_panic")),
-        _ => false,
-    });
-    assert!(
-        saw_bounds_panic,
-        "out-of-bounds arm is ll_slice_bounds_panic"
-    );
+    // `as_slice()[idx]` indexes a slice returned by a call, not a fat-box
+    // field, so no `guard_item_index` arm is emitted: the only bounds test
+    // is the source's own `idx < code.names.len()`.
+    assert!(saw_lt, "the source's `idx < names.len()` test is kept");
 
     let mut callcontrol = CallControl::new();
     callcontrol.set_known_struct_names(program.known_struct_names.clone());
@@ -1856,6 +1870,10 @@ fn execute_store_name_names_index_is_raw_item_address() {
 /// `nolength` ArrayRead of `[ConstantData]` (headerless slice spelling)
 /// with `taken_by_address`. jtransform rewrites it as `getarraysubstruct`
 /// (`int_mul` sizeof(ConstantData) + `int_add`, kind `'i'`).
+///
+/// `co_consts_w` is a `FixedObjectArray`; `load_atomic` is
+/// `ll_getitem_fast` (`rlist.py`) of that length-prefixed list and stays
+/// `getarrayitem_gc` after rewrite.
 #[test]
 fn w_code_const_constants_index_is_raw_item_address() {
     let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
@@ -2081,15 +2099,43 @@ fn w_code_const_constants_index_is_raw_item_address() {
         saw_int_add,
         "getarraysubstruct is int_add kind 'i'. dump={rewrite_dump:?}"
     );
-    let leftover_gc_item = rewritten.graph.blocks.iter().any(|block| {
+    let leftover_constants_gc_item = rewritten.graph.blocks.iter().any(|block| {
         block.operations.iter().any(|op| match &op.kind {
-            OpKind::ArrayRead { nolength, .. } => !nolength,
+            OpKind::ArrayRead {
+                nolength,
+                array_type_id,
+                ..
+            } => {
+                !*nolength
+                    && array_type_id.as_deref()
+                        != Some(majit_translate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
+            }
             _ => false,
         })
     });
     assert!(
-        !leftover_gc_item,
-        "no getarrayitem_gc after rewrite. dump={rewrite_dump:?}"
+        !leftover_constants_gc_item,
+        "constants index is not leftover getarrayitem_gc. dump={rewrite_dump:?}"
+    );
+    let saw_consts_w_getitem = rewritten.graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| match &op.kind {
+            OpKind::ArrayRead {
+                array_type_id,
+                nolength,
+                taken_by_address,
+                ..
+            } => {
+                array_type_id.as_deref()
+                    == Some(majit_translate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
+                    && !*nolength
+                    && !*taken_by_address
+            }
+            _ => false,
+        })
+    });
+    assert!(
+        saw_consts_w_getitem,
+        "co_consts_w load_atomic is ll_getitem_fast. dump={rewrite_dump:?}"
     );
     let leftover_raw_r = rewritten.graph.blocks.iter().any(|block| {
         block.operations.iter().any(|op| match &op.kind {
@@ -2120,6 +2166,8 @@ fn cc_nested_u8_array_id(id: &str) -> bool {
 /// `[[u8; 1]; NCCS]`: the outer item is ContainerType, so the Index is
 /// `getarraysubstruct` (`int_mul` sizeof(`[u8;1]`) + `int_add`, kind `'i'`),
 /// and the inner `[0]` is `getarrayitem_raw_i`.
+// The termios module is built on unix only, so its LLBC has no such body elsewhere.
+#[cfg(unix)]
 #[test]
 fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
     let llbc = load_llbc(MODULE_LLBC);

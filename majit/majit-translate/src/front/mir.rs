@@ -4694,6 +4694,8 @@ impl<'l> CrateLowering<'l> {
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
+            bindings,
+            Some(&self.state.binding_graphs),
             None,
         ) {
             Ok(g) => Ok(g),
@@ -4903,6 +4905,7 @@ impl<'l> CrateLowering<'l> {
                 segments,
                 body,
                 fn_id: fd.def_id,
+                bindings: req.bindings,
                 types: req.types,
                 const_generics: req.const_generics,
             }),
@@ -5064,6 +5067,8 @@ impl<'l> CrateLowering<'l> {
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
+            spec.bindings.clone(),
+            Some(&self.state.binding_graphs),
             Some((spec.types.as_slice(), spec.const_generics.as_slice())),
         ) {
             Ok(g) => g,
@@ -5117,6 +5122,7 @@ pub(crate) struct SpecBody {
     segments: Vec<String>,
     body: majit_charon_reader::ullbc::Unstructured,
     fn_id: u64,
+    bindings: crate::front::repr_binding::BindingKey,
     /// Call-site `generics.types` this copy was keyed on.
     ///
     /// `FunctionDesc.cachedgraph` is a separate graph whose annotations are
@@ -10842,6 +10848,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         func_hints,
         input_bindings,
         binding_graphs,
+        None,
     )?;
     Ok(graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
@@ -11005,6 +11012,8 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         None,
         Some(gc_root_effects),
         func_hints,
+        input_bindings,
+        binding_graphs,
         None,
     )?;
     // Whole-program lowering stamps the header (`graph_stamp`) after the
@@ -11124,7 +11133,21 @@ pub(crate) use self::lltype::{
     ThreadLocalRefLlop, adt_head_instantiation_suffix, cached_global_marker_str,
     charon_array_len_to_string, charon_literal_to_ast_string, charon_type_value_to_ast_string,
     collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
-    fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation, gcarray_item_struct_ptr_lltype, harvest_freeze_classes_from_llbcs_with_known, host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling, is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root, items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero, output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt, seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, unichr_call, fixed_array_lowers_to_gcarray, fixed_list_reader, resolve_trait_assoc_type, type_decl_adt_tyref, tyref_to_value_type,
+    fixed_array_index_identity, fixed_array_lowers_to_gcarray, fixed_list_reader,
+    fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation, gcarray_item_struct_ptr_lltype,
+    harvest_freeze_classes_from_llbcs_with_known, host_rthread_threadlocalref_llop,
+    impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind,
+    is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name,
+    is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,
+    is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling, is_rstr_str_layout_declaration,
+    is_rustc_pointer_niche_spelling, is_str_family_class_root, is_str_length_field_class_root,
+    is_str_oopspec_class_root, items_block_accessor_returns_its_block, llbc_exception_class_hints,
+    nonzero_option_zero, output_type_is_objectptr, push_unichr,
+    raw_ptr_pointee_is_non_adt_spelling, resolve_trait_assoc_type, same_nominal_adt,
+    seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
+    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_adt_tyref,
+    type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn,
+    tyref_to_value_type, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -11356,6 +11379,8 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
     gc_root_effects: Option<&gc_root_registration::EffectMemo>,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
+    input_bindings: crate::front::repr_binding::BindingKey,
+    binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
     spec_instantiation: Option<(&[serde_json::Value], &[serde_json::Value])>,
 ) -> Result<FunctionGraph, LowerError> {
     // A clause specialization's readable name (`RDict::new__spec_…`) is
@@ -12469,6 +12494,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             if let Some(cache) = gc_root_effects {
                 lo.set_gc_root_effects(cache);
             }
+            lo.fn_id = fd.def_id;
             if let Some((types, consts)) = spec_instantiation {
                 lo.set_spec_instantiation(types, consts);
             }

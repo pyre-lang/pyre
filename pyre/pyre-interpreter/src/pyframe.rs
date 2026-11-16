@@ -1428,7 +1428,7 @@ pub mod frame_locals_proxy {
 /// length, which is red, while the slot loop that precedes it is bounded by
 /// the green `locals_plus_names` and is what lets the caller carry
 /// `@jit.unroll_safe`.
-fn merge_extra_locals(snapshot: PyObjectRef, extra: PyObjectRef) -> Result<(), crate::PyError> {
+pub fn merge_extra_locals(snapshot: PyObjectRef, extra: PyObjectRef) -> Result<(), crate::PyError> {
     // `setitem` allocates and can run the key's `__hash__`, so the pairs still
     // queued in this native snapshot are published first and read back per
     // store.
@@ -1717,49 +1717,17 @@ unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObjectArray {
 /// Allocate a frame locals array in the lifetime regime selected by its owner.
 /// The old-gen form is the type-9 GcArray layout `[GcHeader | len | items]`.
 ///
-/// `pyframe.py __init__` `[None] * size`: the allocation and its fill loop run
-/// behind one residual call per regime, selected here.
+/// `rlist.py` `_ll_alloc_and_set_jit`: `_ll_zero_or_null(item)` then
+/// `_ll_alloc_and_clear`. The dispatcher is loop-free; the NULL nursery
+/// fill lives in [`alloc_frame_locals_array_clear`].
 unsafe fn alloc_frame_locals_array(
     len: usize,
     fill: pyre_object::PyObjectRef,
     allocation: FrameLocalsArrayAllocation,
 ) -> *mut FixedObjectArray {
-    match allocation {
-        FrameLocalsArrayAllocation::NurseryGc => alloc_frame_locals_array_nursery(len, fill),
-        FrameLocalsArrayAllocation::OldGenGc => alloc_frame_locals_array_old_gen(len, fill),
-        FrameLocalsArrayAllocation::StdAlloc => alloc_frame_locals_array_std(len, fill),
+    if matches!(allocation, FrameLocalsArrayAllocation::NurseryGc) && fill.is_null() {
+        return unsafe { alloc_frame_locals_array_clear(len as i64) };
     }
-}
-
-#[majit_macros::dont_look_inside]
-fn alloc_frame_locals_array_nursery(
-    len: usize,
-    fill: pyre_object::PyObjectRef,
-) -> *mut FixedObjectArray {
-    unsafe { alloc_frame_locals_array_in(len, fill, FrameLocalsArrayAllocation::NurseryGc) }
-}
-
-#[majit_macros::dont_look_inside]
-fn alloc_frame_locals_array_old_gen(
-    len: usize,
-    fill: pyre_object::PyObjectRef,
-) -> *mut FixedObjectArray {
-    unsafe { alloc_frame_locals_array_in(len, fill, FrameLocalsArrayAllocation::OldGenGc) }
-}
-
-#[majit_macros::dont_look_inside]
-fn alloc_frame_locals_array_std(
-    len: usize,
-    fill: pyre_object::PyObjectRef,
-) -> *mut FixedObjectArray {
-    unsafe { alloc_frame_locals_array_in(len, fill, FrameLocalsArrayAllocation::StdAlloc) }
-}
-
-unsafe fn alloc_frame_locals_array_in(
-    len: usize,
-    fill: pyre_object::PyObjectRef,
-    allocation: FrameLocalsArrayAllocation,
-) -> *mut FixedObjectArray {
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
         + len * std::mem::size_of::<pyre_object::PyObjectRef>();
     let raw = match allocation {
@@ -1849,6 +1817,15 @@ pub fn remember_frame_locals_array(array: *mut FixedObjectArray) {
     if tracks_young {
         pyre_object::gc_hook::try_gc_write_barrier(array as pyre_object::gc_hook::GCREF);
     }
+}
+
+/// Same barrier as [`remember_frame_locals_array`], taking the frame so a
+/// looked-inside caller (`function.py funccall_valuestack`, `_flat_pycall`)
+/// does not pass `locals_cells_stack_w` (`jtransform.py check_no_vable_array`).
+#[inline]
+#[majit_macros::dont_look_inside]
+pub fn remember_frame_locals(frame: &PyFrame) {
+    remember_frame_locals_array(frame.locals_cells_stack_w);
 }
 
 /// Deallocate a `FixedObjectArray` allocated with
@@ -2482,7 +2459,7 @@ impl FrameBox {
 /// Creation therefore walks the live ExecutionContext from its current top
 /// frame, using the PyPy no-hidden-frame traversal, and records summaries in
 /// most-recent-first order.
-fn capture_coroutine_origin(ec: *const PyExecutionContext) -> PyObjectRef {
+pub fn capture_coroutine_origin(ec: *const PyExecutionContext) -> PyObjectRef {
     if ec.is_null() {
         return w_none();
     }
@@ -2670,6 +2647,15 @@ pub fn unregister_frame_locals_slot(frame_ptr: *mut PyFrame) {
 /// projection, which `vable_projection_census` allows only on
 /// `FrameBox::new`. `inline(never)` keeps the deref in this function's
 /// LLBC so the census does not attribute it to the caller.
+///
+/// `pyframe.py PyFrame.__init__` does `self = hint(self,
+/// access_directly=True, fresh_virtualizable=True)` before writing
+/// `self.locals_cells_stack_w`.  pyre's hint is per-block
+/// (`hint_fresh_virtualizable`), so this helper — the write's own
+/// graph once `finish_for_call_with_globals_obj` is looked inside —
+/// needs the same pair.  Without it `is_virtualizable_getset` classifies
+/// the array field as a live virtualizable and `rewrite_op_setfield`
+/// panics (`jtransform.py`: "writing the array field itself").
 #[inline(never)]
 unsafe fn store_locals_cells_stack_w(frame_ptr: *mut PyFrame, array: *mut FixedObjectArray) {
     unsafe {
@@ -5650,45 +5636,6 @@ impl PyFrame {
         }
     }
 
-    /// `run`, but dispatching the non-generator body through the registered
-    /// eval function (`call::get_eval_fn`) instead of the plain interpreter.
-    ///
-    /// `interp_jit.py dispatch` applies the jitdriver to every frame uniformly,
-    /// so module / class / exec'd code reaches `jit_merge_point` exactly like
-    /// a called function does.  `run` hardcodes the plain interpreter, which
-    /// keeps these entry frames off the portal; this variant restores the
-    /// uniform routing for the run-sites that want it (exec / eval / import /
-    /// class body), matching how `call_user_function` reaches the portal via
-    /// `get_eval_fn`.
-    ///
-    /// `settrace` is honored without forcing plain eval: installing a tracefunc
-    /// does not set `FORCE_PLAIN_EVAL` (that flag is a blackhole / `force_fn`
-    /// re-entry guard, unrelated to tracing).  The JIT eval override
-    /// (`eval_with_jit`) instead reads `ec.w_tracefunc` inline each bytecode
-    /// for line events and routes non-JIT-eligible frames through
-    /// `execute_frame` (so `call_trace` / `return_trace` frame events still
-    /// fire), exactly as a normal call reaches the portal via `get_eval_fn`;
-    /// and when the portal declines a frame it falls back to `execute_frame`
-    /// (plain), so this never re-enters the portal.
-    #[inline]
-    pub fn run_with_jit(&mut self) -> crate::PyResult {
-        if self._is_generator_or_coroutine() {
-            self.initialize_as_generator()
-        } else {
-            // `Function.call_args` / `eval_current_frame_raw`: the five-word
-            // portal runner (`warmspot.py rewrite_jit_merge_point`), not the
-            // `EvalFn` pointer. A look-inside of `get_eval_fn()(self)` is an
-            // indirect call of that pointer through a word stub.
-            let result = crate::call::eval_current_frame_raw(self);
-            if result.is_null() {
-                Err(crate::call::take_call_error()
-                    .unwrap_or_else(|| crate::PyError::value_error("call failed")))
-            } else {
-                Ok(result)
-            }
-        }
-    }
-
     /// pyframe.py resume_execute_frame, after any suspended delegate has
     /// either yielded or completed in `eval_frame_plain_with_resume`.
     ///
@@ -6868,6 +6815,14 @@ impl PyFrame {
     /// `pick_builtin(w_globals)`, which raises a non-KeyError
     /// `OperationError` straight out of `__init__`.  Fallible frame builder
     /// mirroring that path.
+    ///
+    /// `function.py _flat_pycall` is `@jit.unroll_safe`: the argument
+    /// copy into `locals_cells_stack_w` is over a length fixed per call
+    /// site.  This builder's `args` loop is that copy (plus the live-set
+    /// reload around `pick_builtin`).  Without the hint
+    /// `look_inside_graph` residualizes the whole frame construction,
+    /// so `funccall` never reaches `new_frame.run`.
+    #[majit_macros::unroll_safe]
     pub fn try_new_for_call_with_closure_and_globals_obj(
         code: *const (),
         args: &[PyObjectRef],
@@ -6952,6 +6907,13 @@ impl PyFrame {
     /// Common tail of the frame builders: everything in `Frame.__init__`
     /// except the `pick_builtin` resolution, which is lifted to the callers
     /// so the fallible variant can propagate its error.
+    ///
+    /// `pyframe.py initialize_frame_scopes` is `@jit.unroll_safe`.  The
+    /// cellvar / freevar / positional-arg loops below are that body
+    /// fused into `Frame.__init__`; without the hint
+    /// `look_inside_graph` residualizes the constructor and the
+    /// FLATPYCALL path never looks inside to `new_frame.run`.
+    #[majit_macros::unroll_safe]
     fn finish_for_call_with_globals_obj(
         code: *const (),
         args: &[PyObjectRef],
@@ -6993,6 +6955,7 @@ impl PyFrame {
         let num_locals = code_ref.varnames.len();
         let num_cells = ncells(code_ref);
         let max_stack = code_ref.max_stackdepth as usize;
+        let size = num_locals + num_cells + max_stack;
 
         // `pyframe.py PyFrame.__init__`: `self.locals_cells_stack_w = [None] * size`.
         // That list-multiply is `_ll_alloc_and_clear`; call the oopspec helper

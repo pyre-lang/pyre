@@ -986,12 +986,10 @@ impl StructFieldRegistry {
     /// True when `class_root` or its generic-stripped lookup is in
     /// `raw_word_owners`. An empty set (unharvested fixture) is never a
     /// member, so the `GcKind::Raw` mint gate stays in force.
+    /// Instantiation suffix is a class-root paint, not a TypeDecl
+    /// (`type_decl_from_owner_index`).
     pub(crate) fn raw_word_owner_contains(&self, class_root: &str) -> bool {
-        let lookup = class_root
-            .split_once('<')
-            .map(|(bare, _)| bare)
-            .unwrap_or(class_root);
-        self.raw_word_owners.contains(lookup) || self.raw_word_owners.contains(class_root)
+        Self::owner_set_contains(&self.raw_word_owners, class_root)
     }
 
     pub(crate) fn has_exact_layout(&self, id: majit_ir::descr::StructId) -> bool {
@@ -1181,12 +1179,24 @@ impl StructFieldRegistry {
         }
     }
 
+    /// Harvest-set membership for a class root. Exact key, then the
+    /// generic-args-stripped TypeDecl spelling (`strip_generic_args`),
+    /// the same fallback `type_decl_from_owner_index` uses:
+    /// Instantiation suffix is a class-root paint, not a TypeDecl.
+    /// `Request<Utf8Drive>` shares the `Request` harvest key.
     fn owner_set_contains(set: &std::collections::HashSet<String>, root: &str) -> bool {
-        if set.contains(root) {
+        fn hit(set: &std::collections::HashSet<String>, key: &str) -> bool {
+            if set.contains(key) {
+                return true;
+            }
+            let canonical = majit_ir::descr::canonical_struct_name(key);
+            canonical != key && set.contains(&canonical)
+        }
+        if hit(set, root) {
             return true;
         }
-        let canonical = majit_ir::descr::canonical_struct_name(root);
-        canonical != root && set.contains(&canonical)
+        let stripped = majit_ir::descr::strip_generic_args(root);
+        stripped.as_ref() != root && hit(set, stripped.as_ref())
     }
 
     /// `adt_def_is_raw_storage` (`_gckind == 'raw'` word-storage ADT).

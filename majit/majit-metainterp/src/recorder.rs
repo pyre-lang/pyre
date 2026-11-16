@@ -3251,6 +3251,7 @@ mod tests {
             opcode: OpCode::New,
             heapc: majit_trace::heapcache::HeapcRecord::default(),
             young_listed: Cell::new(false),
+            gc_referent: Cell::new(false),
             position: 0,
             frontend: std::cell::OnceCell::new(),
         };
@@ -3271,6 +3272,7 @@ mod tests {
             opcode: OpCode::New,
             heapc: majit_trace::heapcache::HeapcRecord::default(),
             young_listed: Cell::new(false),
+            gc_referent: Cell::new(false),
             position: 1,
             frontend: std::cell::OnceCell::new(),
         };

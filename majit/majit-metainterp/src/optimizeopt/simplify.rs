@@ -178,15 +178,13 @@ mod tests {
             (OpCode::CallPureF, OpCode::CallF),
             (OpCode::CallPureN, OpCode::CallN),
         ] {
-            // pure_op(i0, i1) over two header inputargs; Finish keeps
-            // the result live so rewrite (not unused-Remove) runs.
+            // pure_op(i0, i1) over two header inputargs.
             let mut b = TraceBuilder::new();
             let i0 = b.input(Type::Int, 0);
             let i1 = b.input(Type::Int, 1);
-            let v = b.op(pure_op, &[i0, i1]);
-            b.op(OpCode::Finish, &[v]);
+            b.op(pure_op, &[i0, i1]);
             let result = run_trace(b);
-            assert_eq!(result.len(), 2);
+            assert_eq!(result.len(), 1);
             assert_eq!(result[0].opcode, expected_op);
             assert_eq!(
                 &result[0]

@@ -877,6 +877,37 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// `FixedObjectArray::load_atomic(self, index, order)` — `ll_getitem_fast`
+    /// (`rlist.py`) of the same length-prefixed array `set_ref` writes.
+    /// The body is `item_atomic_ptr(index).load(order)`; collapsing the
+    /// call keeps `item_atomic_ptr` off the SomeList intern.
+    pub(in crate::front::mir) fn is_object_array_load_atomic_call(
+        &self,
+        reg: &RegularCall,
+    ) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc.fn_by_id(*id).is_some_and(|fd| {
+            fd.item_meta.name_path_str() == "pyre_object::object_array::<Impl>::load_atomic"
+        })
+    }
+
+    /// `FixedObjectArray::item_atomic_ptr(self, index)` — address of
+    /// `l.items[index]` (`rlist.py` `ll_getitem_fast` interior). Callers
+    /// `Atomic::load` that slot or `AtomicPtr::compare_exchange` it.
+    pub(in crate::front::mir) fn is_object_array_item_atomic_ptr_call(
+        &self,
+        reg: &RegularCall,
+    ) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc.fn_by_id(*id).is_some_and(|fd| {
+            fd.item_meta.name_path_str() == "pyre_object::object_array::<Impl>::item_atomic_ptr"
+        })
+    }
+
     /// `object_array::items_block_set_ref(block, index, value)`, the
     /// `ItemsBlock` element store whose body hand-rolls the write barrier.
     pub(in crate::front::mir) fn is_items_block_set_ref_call(&self, reg: &RegularCall) -> bool {
@@ -2669,6 +2700,24 @@ impl<'a> Lowering<'a> {
         repr_c_struct_field_offset(self.llbc, td, &subst, field_idx)
     }
 
+    /// Whether `payload` names an inlined struct field at offset 0 of
+    /// `base_ty` (`lltype.py` `_first_struct`). Unknown Charon offset of
+    /// declaration-order field 0 is offset 0
+    /// (`type_decl_field_at_offset_zero`).
+    pub(in crate::front::mir) fn struct_field_at_offset_zero(
+        &self,
+        base_ty: &TyRef,
+        payload: &serde_json::Value,
+    ) -> bool {
+        let Some((None, field_idx)) = indexed_field_parts(payload) else {
+            return false;
+        };
+        self.field_base_adt(base_ty)
+            .and_then(type_decl_ref_adt_id)
+            .and_then(|id| self.llbc.type_by_id(id))
+            .is_some_and(|td| type_decl_field_at_offset_zero(td, self.llbc, field_idx))
+    }
+
     /// Whole-enum move: switch on `__discriminant`, then copy that
     /// variant's fields. `new_value` stores into `place`; `None` reads
     /// `place` and returns the join phi.
@@ -4109,14 +4158,16 @@ impl<'a> Lowering<'a> {
     }
 
     /// `std::sync::OnceLock::get_or_init` whose receiver is a
-    /// [`OpKind::ConstRefAddr`] taken from a Payload `refs` row, or that
-    /// address wrapped as `__cast_instance_intrinsic` of the payload
-    /// STRUCT. Those rows register the initialized object, not the
-    /// `OnceLock` container, so the only receivers that qualify are
-    /// statics the host already initialized (`cache.py Cache.getorbuild`).
-    /// An Identity row is never a payload. std's `get_or_init` cannot
-    /// carry `specialize:memo` (`objectmodel.py specialize.memo`), so
-    /// it keeps this by-name rule.
+    /// [`OpKind::ConstRefAddr`], or that address wrapped as
+    /// `__cast_instance_intrinsic` of the payload STRUCT. dest is `&T`
+    /// (`cache.py Cache.getorbuild` / `bookkeeper.py immutablevalue`): a
+    /// refs row is the initialized object, and an immutable-static
+    /// sentinel is the cell address unique-graph treats as that prebuilt
+    /// when the host table has no row. Aliasing dest typed as `&T` makes
+    /// a subsequent `.0.get()` a FieldRead of `T`.
+    /// std's `get_or_init` cannot carry `specialize:memo`
+    /// (`objectmodel.py specialize.memo`), so it keeps this by-name
+    /// rule.
     pub(in crate::front::mir) fn is_prebuilt_once_lock_get_or_init(
         &self,
         reg: &RegularCall,
@@ -4129,7 +4180,7 @@ impl<'a> Lowering<'a> {
             let name = fd.item_meta.name_path_str();
             name.contains("::once_lock::") && name.rsplit("::").next() == Some("get_or_init")
         });
-        is_get_or_init && self.is_refs_payload_receiver(recv)
+        is_get_or_init && self.is_once_lock_prebuilt_receiver(recv)
     }
 
     fn is_specialize_memo_callee(&self, reg: &RegularCall) -> bool {
@@ -4360,6 +4411,31 @@ impl<'a> Lowering<'a> {
             })
     }
 
+    /// Receiver of a prebuilt OnceLock cell: any `ConstRefAddr` (refs row
+    /// or immutable-static sentinel), or `__cast_instance_intrinsic` of
+    /// that address when the payload `T` is a STRUCT
+    /// (`Bookkeeper.immutablevalue` of the memo result).
+    fn is_once_lock_prebuilt_receiver(&self, recv: &Variable) -> bool {
+        if self.is_const_ref_addr_cell(recv) {
+            return true;
+        }
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                op.result.as_ref() == Some(recv)
+                    && crate::model::cast_instance_root(&op.kind).is_some()
+                    && match &op.kind {
+                        OpKind::Call { args, .. } => args
+                            .first()
+                            .and_then(|arg| arg.as_variable())
+                            .is_some_and(|operand| self.is_const_ref_addr_cell(operand)),
+                        _ => false,
+                    }
+            })
+    }
+
     fn is_refs_payload_const_ref_addr(&self, var: &Variable) -> bool {
         self.graph
             .blocks
@@ -4372,6 +4448,22 @@ impl<'a> Lowering<'a> {
                         OpKind::ConstRefAddr(addr)
                             if self.static_addrs.ref_kind_for_addr(addr)
                                 == Some(crate::StaticRefKind::Payload)
+                    )
+            })
+    }
+
+    fn is_const_ref_addr_cell(&self, var: &Variable) -> bool {
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                op.result.as_ref() == Some(var)
+                    && matches!(
+                        op.kind,
+                        OpKind::ConstRefAddr(addr)
+                            if self.static_addrs.ref_kind_for_addr(addr)
+                                != Some(crate::StaticRefKind::Identity)
                     )
             })
     }
@@ -5101,6 +5193,12 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         list: Variable,
     ) -> Variable {
+        if list.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+            // Already the items address (`rffi.py` `CCHARP`). A second
+            // `nonmoving_raw_ptr_for_resizable_list` would annotate the
+            // CCHARP as a list (`rgc.py` `_check_resizable_list_of_chars`).
+            return self.ensure_window_ccharp(mir_bb, list);
+        }
         let bb_id = self.emit_bb(mir_bb);
         let data = self
             .graph
@@ -5464,17 +5562,21 @@ impl<'a> Lowering<'a> {
             // Stamp only an int-kind source (`rffi.py` `CCHARP`). A
             // declared raw pointer that is not `*u8` is one `rffi.cast`
             // (`ll2ctypes.py` `ForceCastEntry`). A Ref-banked GC start
-            // still `rffi.cast`s via `cast_ptr_to_int`.
+            // still `rffi.cast`s via `cast_ptr_to_int`. An items-base
+            // accessor aliases `<*mut u8>::add` to the GC header
+            // (`rlist.py` `ll_items`); ForceCast of that Input would
+            // make the offset arm Int beside a GC `null_mut`.
+            let accessor = graph_is_items_block_base_accessor(&self.graph.name);
             if self.var_is_int_kind(&args[i])
-                || matches!(
+                || (matches!(
                     self.input_ccharp_kind(&args[i]),
                     Some(InputCcharpKind::ForceCast)
-                )
+                ) && (convert_window || !accessor))
             {
                 let coerced = self.ensure_window_ccharp(mir_bb, args[i].clone());
                 stamp_as_ccharp(&coerced);
                 args[i] = coerced;
-            } else if convert_window || !graph_is_items_block_base_accessor(&self.graph.name) {
+            } else if convert_window || !accessor {
                 args[i] = self.emit_gc_ref_as_ccharp(mir_bb, args[i].clone());
             }
         }
@@ -10768,7 +10870,12 @@ impl<'a> Lowering<'a> {
         self.llbc.fn_by_id(*id).is_some_and(|fd| {
             matches!(
                 fd.item_meta.name_path_str(),
-                "core::slice::<Impl>::as_ptr" | "core::slice::<Impl>::as_mut_ptr"
+                "core::slice::<Impl>::as_ptr"
+                    | "core::slice::<Impl>::as_mut_ptr"
+                    // `FixedObjectArray::items_ptr` is `ll_fixed_items(l) = l`
+                    // (`rlist.py`): the receiver is already the object list.
+                    | "pyre_object::object_array::<Impl>::items_ptr"
+                    | "pyre_object::object_array::<Impl>::items_mut_ptr"
             )
         })
     }
@@ -11844,7 +11951,7 @@ impl<'a> Lowering<'a> {
             let leaf = path.rsplit("::").next().unwrap_or("from");
             return Some(IntoDevirt::Target {
                 segments: spec_segments(self.llbc, fd, leaf),
-                fun_decl_id: fn_id,
+                fn_id,
             });
         }
         None
@@ -11855,7 +11962,7 @@ impl<'a> Lowering<'a> {
     /// FunDecl, not the Into declaration still sitting on the RegularCall.
     pub(in crate::front::mir) fn call_target_fun_decl_id(&self, reg: &RegularCall) -> Option<u64> {
         match self.blanket_into_devirt(reg) {
-            Some(IntoDevirt::Target { fun_decl_id, .. }) => Some(fun_decl_id),
+            Some(IntoDevirt::Target { fn_id, .. }) => Some(fn_id),
             _ => regular_call_fun_decl_id(&reg.kind),
         }
     }

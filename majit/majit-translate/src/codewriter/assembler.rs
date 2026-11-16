@@ -13945,7 +13945,7 @@ mod tests {
         let header_id = majit_ir::descr::StructId::from_canonical(host_header_owner());
         ids.insert(host_header_owner().to_string(), Some(header_id));
         cc.set_struct_layout(header_id, host_header_layout());
-        let guard = crate::test_support::register_struct_ids_serialized(ids);
+        let guard = crate::test_support::register_struct_registries_serialized(ids, HashMap::new());
         let mut fields = crate::front::StructFieldRegistry::default();
         fields
             .fields
@@ -13988,7 +13988,8 @@ mod tests {
             ids.insert(name.to_string(), Some(sid));
             cc.set_struct_layout(sid, sized_layout(size, 8));
         }
-        let _guard = crate::test_support::register_struct_ids_serialized(ids);
+        let _guard =
+            crate::test_support::register_struct_registries_serialized(ids, HashMap::new());
         let mut fields = crate::front::StructFieldRegistry::default();
         fields
             .fields

@@ -9312,7 +9312,7 @@ fn drive_portal_metatrace(
             set_pending_loop_exit(
                 ec_pending,
                 LoopResult::Done(Err(unsafe {
-                    pyre_interpreter::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
+                    pyre_interpreter::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
                 })),
             );
             true
@@ -13311,13 +13311,12 @@ pub extern "C" fn ll_generatorentry_portal_runner_shim(
             // GuardNoException (recorded green because recording executed
             // `jit_next`) and resumes past that guard onto STORE_FAST of
             // the null dest.
-            let (stop, mut err) = err.matches_stop_iteration_keep();
+            let (stop, err) = err.matches_stop_iteration_keep();
             if stop {
                 crate::call_jit::clear_residual_call_exception();
                 0
             } else {
-                let exc = err.to_exc_object();
-                crate::call_jit::publish_residual_call_exception(exc);
+                crate::call_jit::publish_residual_call_error(err);
                 0
             }
         }
@@ -14994,10 +14993,11 @@ pub(crate) fn green_pc_position(pc: i64) -> Option<usize> {
 /// A green of 0 would store `last_instr = -1`; leave the
 /// field as the blackhole wrote it.
 ///
-/// `handle_jitexception` does not rewrite `valuestackdepth`;
-/// `bhimpl_setfield_vable_i` / `bhimpl_setarrayitem_vable_r` (`blackhole.py`)
-/// already wrote those fields, and `dispatch` (`interp_jit.py`) promotes
-/// the live `valuestackdepth`.
+/// Upstream does not rewrite `valuestackdepth` on CRN: the assembler
+/// reads the green pc. Fallthrough `eval_loop_jit` dispatches at
+/// `last_instr`, so the published depth must be that green's entry depth
+/// (`liveness.py` stack_depth_at). A leftover inner vsd at the outer
+/// FOR_ITER makes `opcode_for_iter` `peek_at(1)` NULL.
 #[majit_macros::dont_look_inside]
 fn apply_blackhole_crn_handoff(frame: &mut PyFrame, green_int: &[i64]) {
     let Some(green_pc) = green_int.first().copied().and_then(green_pc_position) else {
@@ -15007,6 +15007,12 @@ fn apply_blackhole_crn_handoff(frame: &mut PyFrame, green_int: &[i64]) {
         return;
     }
     frame.set_last_instr_from_next_instr(green_pc);
+    if let Some(corrected) =
+        pyre_jit_trace::state::depth_based_vsd_for_wcode(frame.pycode as usize, green_pc)
+    {
+        frame.valuestackdepth = corrected;
+        frame.clear_stack_above(corrected);
+    }
 }
 
 /// compile.py handle_fail.

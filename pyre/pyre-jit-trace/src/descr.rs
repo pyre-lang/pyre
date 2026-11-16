@@ -1722,10 +1722,14 @@ static W_UNICODE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| 
                 "index_storage",
                 pyre_object::unicodeobject::UNICODE_INDEX_STORAGE_OFFSET,
                 std::mem::size_of::<*mut pyre_object::rutf8::Utf8IndexStorage>(),
-                // `*mut Utf8IndexStorage` is `*mut Vec<Utf8LocElem>`: the
-                // raw `RustVec` header address (`rrustvec.rs rust_vec_lltype`),
-                // kind `int`.
-                Type::Int,
+                // `_index_storage` is `rutf8.null_storage()` / a
+                // `UTF8_INDEX_STORAGE` GcArray pointer (`unicodeobject.py`
+                // `_get_index_storage`, `rutf8.py`). `get_type_flag` of a
+                // GC Ptr is FLAG_POINTER; `getkind` is `'ref'`;
+                // `rewrite_op_getfield` emits `getfield_gc_r`. The slot
+                // holds `gc_alloc_storage_box` storage, not an inlined
+                // `rust_vec_lltype` header.
+                Type::Ref,
                 false,
                 false,
                 false,

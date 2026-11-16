@@ -9108,7 +9108,7 @@ pub extern "C" fn bh_load_method_self_fn(
     if idx >= code.names.len() {
         return pyre_object::PY_NULL;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     pyre_interpreter::eval::compute_load_method_bound(obj, attr, name)
 }
 

@@ -467,10 +467,12 @@ impl BuiltinCodePassThroughArguments1 {
     /// gateway.py `BuiltinCodePassThroughArguments1.funcrun_obj`: call the
     /// builtin with `[w_obj] + args_w`.
     ///
-    /// `args` is a native Vec no root walker updates. Publish `[code, w_obj,
-    /// ...args]` before any collecting call (`builtin_code_call` does the
-    /// same for its slice), then rebuild the flat `[w_obj, ...args]` from
-    /// the forwarded slots. A `|index| get` closure over the RootScope
+    /// `args` is a native Vec no root walker updates. Publish `[code]`,
+    /// `[w_obj]`, and `args` before any collecting call, then one
+    /// `normalize` of the whole run (`RootScope::publish` /
+    /// `normalize`; sequential `pin_root` queries after the first write
+    /// and leaves the rest invisible). Rebuild the flat `[w_obj, ...args]`
+    /// from the forwarded slots. A `|index| get` closure over the RootScope
     /// unions `Ptr(RootScope)` with the index word; the copy helper is the
     /// `framework.py pop_roots` loop, outside this graph.
     ///
@@ -485,10 +487,10 @@ impl BuiltinCodePassThroughArguments1 {
         let n_rest = args.len();
         let roots = pyre_object::gc_roots::push_roots();
         let root_base = roots.base();
-        let _ = roots.pin_root(code);
-        let _ = roots.pin_root(w_obj);
+        let _ = roots.publish(&[code]);
+        let _ = roots.publish(&[w_obj]);
         let args_base = roots.publish(&args);
-        roots.normalize(args_base, n_rest);
+        roots.normalize(root_base, 2 + n_rest);
         let mut live = vec![pyre_object::PY_NULL; 1 + n_rest];
         live[0] = roots.get(root_base + 1);
         pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut live[1..]);
@@ -502,10 +504,9 @@ impl BuiltinCodePassThroughArguments1 {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCode0 {
-    pub code: PyObjectRef,
-}
+/// `gateway.py` `BuiltinCode0.fastfunc_0` — `make_fastfunc` body taking no
+/// wrapped arguments. Pyre omits `space`; unwraps are free functions.
+pub type BuiltinFastFn0 = fn() -> Result<PyObjectRef, crate::PyError>;
 
 /// `gateway.py` `BuiltinCode1.fastfunc_1`.
 pub type BuiltinFastFn1 = fn(PyObjectRef) -> Result<PyObjectRef, crate::PyError>;

@@ -798,6 +798,42 @@ impl<'a> Lowering<'a> {
         // (`emit_str_to_window` / `emit_list_view_to_window`). Keepalive
         // after the last use of that raw `char *` (`keepalive_until_here`).
         let mut converted_window_owners: Vec<Variable> = Vec::new();
+        let call_bindings = self.binding_key_of_call_args(&arg_locals);
+        let look_inside_fd_id: Option<u64> = match &call.func {
+            CallFunc::Regular(RegularCall {
+                kind: CallKind::Fun(FunId::Regular { id }),
+                ..
+            }) => self.llbc.fn_by_id(*id).and_then(|fd| {
+                (!fun_decl_is_residual(self.llbc, fd, self.dont_look_inside)).then_some(*id)
+            }),
+            _ => None,
+        };
+        // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
+        // for every BindingKey, all-One included. A generic FunDecl's
+        // BindingKey copy stays the spec body (`decl_is_generic`).
+        let dest_from_return_eligible = look_inside_fd_id.is_some_and(|fd_id| {
+            self.llbc
+                .fn_by_id(fd_id)
+                .is_some_and(|fd| !crate::front::clause_spec::decl_is_generic(fd))
+        });
+        // A failed callee graph is no graph (`ensure_cached_graph`
+        // `None`). `find_all_graphs` residualizes `func.graph.is_none()`,
+        // so dest uses the residual dest path below.
+        let callee_return_binding =
+            if dest_from_return_eligible && let Some(fd_id) = look_inside_fd_id {
+                let need_callee_graph = call_bindings.has_field_interior()
+                    || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+                let fd = self.llbc.fn_by_id(fd_id).ok_or_else(|| {
+                    LowerError::Schema(format!("bb{mir_bb}: look-inside FunDecl {fd_id} missing"))
+                })?;
+                if need_callee_graph {
+                    self.ensure_cached_graph(fd, &call_bindings)?
+                } else {
+                    Some(crate::model::GraphReturnBinding::One)
+                }
+            } else {
+                None
+            };
         self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Every argument's place type, captured before the operands are
         // consumed. A residual `fn f<T>(x: &T)` keeps `T` as a `TypeVar`
@@ -4742,24 +4778,6 @@ impl<'a> Lowering<'a> {
                             dest_root.as_deref(),
                         );
                         self.local_var[dest_local] = Some(LocalValue::One(raw));
-                    } else if let Some((base, offset)) =
-                        self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
-                        && let Some(root) =
-                            tyref_class_root_with(&call.dest.ty, self.llbc, self.tombstoned_leaves)
-                    {
-                        // `direct_arrayitems` of a GC array header
-                        // (`addr_of_mut!((*header).items).cast::<Entry>()`).
-                        // Dest is a pointer to the inlined item STRUCT, whose
-                        // declared kind is Raw; the header's `GcType` is what
-                        // makes this `direct_arrayitems`, not dest paint.
-                        let res = self.emit_array_tail_item_ptr(
-                            bb_id,
-                            base,
-                            offset,
-                            &root,
-                            &call.dest.ty,
-                        );
-                        self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else if dest_is_ref
                         && let Some((base, offset)) =
                             self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
@@ -11947,7 +11965,11 @@ impl<'a> Lowering<'a> {
             }
             return self.opaque_nullary_impl_target(fd);
         }
-        if let Some(segments) = self.enqueue_spec(fd, &generics) {
+        if let Some(segments) = self.enqueue_spec(
+            fd,
+            &generics,
+            crate::front::repr_binding::BindingKey::all_one(),
+        ) {
             return Some((segments, None));
         }
         // A provided default whose `cachedgraph` copy was not minted
@@ -12130,8 +12152,15 @@ impl<'a> Lowering<'a> {
         let trait_refs =
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)
                 .unwrap_or_default();
-        let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
-        let leaf = crate::front::clause_spec::spec_leaf(&leaf, fd.def_id, generics, self.llbc);
+        let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
+        // Non-generic BindingKey copies keep the harvest leaf
+        // (`specialize_argtype` analog). `spec_leaf` still suffixes
+        // `__spec_{hash}` with empty type args.
+        let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
+            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
+        } else {
+            harvest
+        };
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,
