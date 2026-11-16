@@ -16097,11 +16097,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             callee_frame,
             majit_ir::Value::Ref(majit_ir::GcRef(concrete_frame_ptr as usize)),
         );
-        crate::helpers::stamp_inline_frame_locals_array(
-            ctx.trace_ctx,
-            callee_frame,
-            concrete_frame_ptr,
-        );
         // The emitted cells above are the trace's objects; the sub-walk runs
         // the callee's residuals for real, and one that reads a cell
         // (`bh_load_deref_value_fn`) must reach the object the constructor

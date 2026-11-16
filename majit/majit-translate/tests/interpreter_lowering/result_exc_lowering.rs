@@ -163,7 +163,7 @@ fn pop_n_ok_payload_field_is_int() {
 /// close, and the word-ABI bridge whose argument is the guard's save_point
 /// word.
 fn is_close_leaf(s: &str) -> bool {
-    s == "root_scope_close_word" || s == "root_scope_close" || s == "root_scope_close_jit_abi"
+    s == "root_scope_close_word" || s == "root_scope_close"
 }
 
 /// A lowered `RootScope` drop closes the scope by value
@@ -3125,11 +3125,12 @@ fn object_setattr_erases_with_roots_pin_run() {
         Vec::new(),
     );
     let _reset = ResetRootStackEffects(llbc);
+    let context = LowerContext::new(llbc);
     let erase_status = shadow_stack_erase_status(llbc, fd, &body);
     let force_path = "pyre_interpreter::module::_weakref::interp__weakref::force";
     let force_sensitive = llbc.is_stack_sensitive_fn(force_path);
     let root_stack_state = RootStackState::new(llbc);
-    let erased = erased_root_bracket_guards(llbc, fd, &body, &root_stack_state);
+    let erased = erased_root_bracket_guards(&context, fd, &body, &root_stack_state);
     if !erased.contains(&7) {
         use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
         let callee_of = |call: &majit_charon_reader::ullbc::CallPayload| -> String {
@@ -3158,7 +3159,7 @@ fn object_setattr_erases_with_roots_pin_run() {
             ),
         ));
         dump.push_str("--- object_setattr stack/root calls ---\n");
-        for (bb_idx, bb) in body.body.iter().enumerate() {
+        for (bb_idx, bb) in body.body().iter().enumerate() {
             let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
                 continue;
             };
@@ -3187,7 +3188,7 @@ fn object_setattr_erases_with_roots_pin_run() {
             && let Some(force_body) = force_fd.unstructured()
         {
             dump.push_str("--- force callees ---\n");
-            for (bb_idx, bb) in force_body.body.iter().enumerate() {
+            for (bb_idx, bb) in force_body.body().iter().enumerate() {
                 let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
                     continue;
                 };
@@ -3221,7 +3222,7 @@ fn object_setattr_erases_with_roots_pin_run() {
                 .find(|fd| fd.item_meta.name_path() == helper)
                 && let Some(helper_body) = helper_fd.unstructured()
             {
-                for (bb_idx, bb) in helper_body.body.iter().enumerate() {
+                for (bb_idx, bb) in helper_body.body().iter().enumerate() {
                     let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
                         continue;
                     };
@@ -3252,7 +3253,7 @@ fn object_setattr_erases_with_roots_pin_run() {
         ));
         dump.push_str("--- bb0-bb10 terminators ---\n");
         for bb_idx in 0..11 {
-            let Some(bb) = body.body.get(bb_idx) else {
+            let Some(bb) = body.body().get(bb_idx) else {
                 break;
             };
             match bb.term_ref(llbc) {
@@ -3342,7 +3343,7 @@ fn object_setattr_erases_with_roots_pin_run() {
         use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, StmtKind, TermKind};
         let mut dump = format!("residual promoted_const: {}\n", promoted.join("\n"));
         dump.push_str("--- object_setattr calls to promoted_const ---\n");
-        for (bb_idx, bb) in body.body.iter().enumerate() {
+        for (bb_idx, bb) in body.body().iter().enumerate() {
             let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
                 continue;
             };
@@ -3382,7 +3383,7 @@ fn object_setattr_erases_with_roots_pin_run() {
                 dump.push_str("no body\n");
                 continue;
             };
-            for (bb_idx, bb) in body.body.iter().enumerate() {
+            for (bb_idx, bb) in body.body().iter().enumerate() {
                 for (si, stmt) in bb.statements.iter().enumerate() {
                     let kind = match stmt.stmt_kind_ref() {
                         Ok(
@@ -3424,10 +3425,10 @@ fn object_setattr_erases_with_roots_pin_run() {
             }
             dump.push_str(&format!(
                 "term_kind_value={} const_meta={:?}\n",
-                body.body[0].terminator.kind_value(),
+                body.body()[0].terminator.kind_value(),
                 {
                     let mut found = None;
-                    for stmt in &body.body[0].statements {
+                    for stmt in &body.body()[0].statements {
                         if let Ok(StmtKind::Assign(
                             _,
                             majit_charon_reader::ullbc::Rvalue::Use(
@@ -3968,7 +3969,7 @@ fn readinto_impl_closure_writable_buffer_capture_is_ptr() {
 
 /// `bare_super_frame_layout` captures `&CodeObject`. `_alloc_flavor_CodeObject`
 /// / `rclass.py getgcflavor` makes that pointer a raw-flavored `Ptr`.
-/// Front FieldWrite ty stays `Ref(Some("bytecode::CodeObject"))`;
+/// Front FieldWrite ty stays `Ref(Some("bytecode::CodeObject<ConstantData>"))`;
 /// `rewrite_op_setfield` banks Int.
 #[test]
 fn bare_super_frame_layout_closure_code_capture_is_raw_ptr_int_kind() {
@@ -4011,12 +4012,13 @@ fn bare_super_frame_layout_closure_code_capture_is_raw_ptr_int_kind() {
     assert!(
         writes.iter().any(|(_, _, ty, _)| matches!(
             ty,
-            ValueType::Ref(Some(root)) if root == "bytecode::CodeObject"
+            ValueType::Ref(Some(root)) if root == "bytecode::CodeObject<ConstantData>"
         )),
         "{path}: expected a raw-Ptr CodeObject capture; writes={writes:?}"
     );
     for (owner, name, ty, value_kind) in &writes {
-        if !matches!(ty, ValueType::Ref(Some(root)) if root == "bytecode::CodeObject") {
+        if !matches!(ty, ValueType::Ref(Some(root)) if root == "bytecode::CodeObject<ConstantData>")
+        {
             continue;
         }
         assert_ne!(
@@ -4469,6 +4471,7 @@ fn unpack_raw_struct_func_result_matches_cfg() {
 /// `Result<(i32, Vec<u8>, bool), PyError>`. A Ref store into a raw
 /// (Int) owner is `setfield_raw_r`, which `jtransform.py`
 /// `rewrite_op_setfield` refuses.
+#[cfg(unix)]
 #[test]
 fn stage_ioctl_has_no_setfield_raw_r() {
     use majit_translate::model::{ConcreteType, FunctionGraph, ValueType};
@@ -4566,7 +4569,7 @@ fn stack_base_production_callcontrol_harvest_contains_codeobject() {
 }
 
 /// `stack_base` calls `code` (`&CodeObject`). Front result_ty is the
-/// harvest intern key; both the call-result cell and `code`'s returnblock
+/// Instantiated class root; both the call-result cell and `code`'s returnblock
 /// go through `valuetype_to_concrete_for_legacy` (`history.getkind` int).
 #[test]
 fn stack_base_code_call_result_is_raw_ptr_int_kind() {
@@ -4613,11 +4616,11 @@ fn stack_base_code_call_result_is_raw_ptr_int_kind() {
             panic!("{stack_path} call {target} result_ty={result_ty:?}");
         };
         assert_eq!(
-            name, "bytecode::CodeObject",
+            name, "bytecode::CodeObject<ConstantData>",
             "{stack_path} call {target} result_ty={result_ty:?}"
         );
         assert!(
-            harvest.contains(name),
+            harvest.contains(majit_ir::descr::strip_generic_args(name).as_ref()),
             "{stack_path} intern key {name} missing from harvest={harvest:?}"
         );
         let ct = op
@@ -4698,7 +4701,6 @@ fn stack_base_code_call_result_is_raw_ptr_int_kind() {
         "pyre_interpreter::eval::<Impl>::reraise",
         "pyre_interpreter::eval::walk_depth",
         "pyre_interpreter::pyframe::<Impl>::_check_stack_index",
-        "pyre_interpreter::pyframe::<Impl>::clear_stack_above",
         "pyre_interpreter::pyframe::<Impl>::peekvalue_maybe_none",
         "pyre_interpreter::pyframe::report_stack_underflow",
     ] {

@@ -580,12 +580,15 @@ pub(crate) fn lower_std_primitive_op(
         // Identity only when the wrapper word *is* the payload: `Ref` /
         // `RefMut` deref, `RefCell` borrow (`tyref_std_cell_payload_value_type`),
         // std path/ffi-string Deref (`rpath.py` `_posix_rnormpath` `s_Str0`),
-        // or `Cell::new`. `MutexGuard` deref is a field access
+        // `Cell::new`, or the opaque foreign `lock_api::mutex::MutexGuard`
+        // (`parking_lot`; RPython has no lock cell, `jtransform.py`
+        // `rewrite_op_same_as`). Std `MutexGuard` deref is a field access
         // (`InstanceRepr.getfield`).
         let payload_is_wrapper = is_std_cell_ref_deref_target(target, receiver_path)
             || is_std_cell_refcell_borrow_target(target, receiver_path)
             || is_std_os_path_deref_target(target)
-            || is_std_cell_new_target(target, dest_path);
+            || is_std_cell_new_target(target, dest_path)
+            || is_mutex_guard_deref_target(target, receiver_path);
         if banks_agree && payload_is_wrapper {
             return same_as(operand, result_ty.clone());
         }
@@ -714,6 +717,34 @@ fn is_peeled_ref_or_guard_deref_path(segments: &[String]) -> bool {
     matches!(function_leaf(segments), Some("deref" | "deref_mut"))
         && (path_has(segments, "MutexGuard")
             || (path_has(segments, "Ref") && !path_has(segments, "RefCell")))
+}
+
+/// `lock_api::mutex::MutexGuard::deref` / `deref_mut`, including the peeled
+/// `mutex::MutexGuard::<impl DerefMut<lock_api::mutex::MutexGuard<v0,v1>>>`
+/// path Charon emits for `parking_lot`. Std `sync::poison::mutex::MutexGuard`
+/// stays a call / field read (`InstanceRepr.getfield`).
+fn is_mutex_guard_deref_target(target: &CallTarget, receiver_path: Option<&str>) -> bool {
+    let is_lock_api_recv = receiver_path.is_some_and(|p| p.contains("lock_api"));
+    match target {
+        CallTarget::FunctionPath { segments, .. } => {
+            is_peeled_ref_or_guard_deref_path(segments)
+                && path_has(segments, "MutexGuard")
+                && (is_lock_api_recv || segments.iter().any(|s| s.contains("lock_api")))
+        }
+        CallTarget::Method {
+            name,
+            receiver_root,
+            ..
+        } => {
+            matches!(name.as_str(), "deref" | "deref_mut")
+                && path_leaf(receiver_root.as_deref().or(receiver_path)) == Some("MutexGuard")
+                && (is_lock_api_recv
+                    || receiver_root
+                        .as_deref()
+                        .is_some_and(|r| r.contains("lock_api")))
+        }
+        _ => false,
+    }
 }
 
 /// `cell::RefCell::borrow` after `core` is peeled. The body is
@@ -1978,6 +2009,56 @@ mod tests {
         assert!(
             matches!(disagree, OpKind::Call { .. }),
             "opaque Ref::deref keeps the residual Call when banks disagree, got {disagree:?}"
+        );
+
+        let lock_api = lower_std_primitive_op(
+            call(
+                path(&[
+                    "mutex",
+                    "MutexGuard",
+                    "<impl core::ops::deref::DerefMut<lock_api::mutex::MutexGuard<v0,v1>>>",
+                    "deref_mut",
+                ]),
+                vec![v.clone()],
+                ValueType::Ref(Some("HashSet".into())),
+            ),
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            false,
+        );
+        assert!(
+            matches!(lock_api, OpKind::UnaryOp { ref op, .. } if op == "same_as"),
+            "opaque lock_api MutexGuard::deref_mut is the inner value, got {lock_api:?}"
+        );
+
+        let lock_disagree = lower_std_primitive_op(
+            call(
+                path(&[
+                    "mutex",
+                    "MutexGuard",
+                    "<impl core::ops::deref::DerefMut<lock_api::mutex::MutexGuard<v0,v1>>>",
+                    "deref_mut",
+                ]),
+                vec![v.clone()],
+                ValueType::Ref(Some("HashSet".into())),
+            ),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            false,
+        );
+        assert!(
+            matches!(lock_disagree, OpKind::Call { .. }),
+            "opaque MutexGuard::deref_mut keeps the residual Call when banks disagree, got {lock_disagree:?}"
         );
     }
 

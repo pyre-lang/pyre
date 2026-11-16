@@ -4556,6 +4556,73 @@ pub fn attribute_last_escape_force() {
     }
 }
 
+/// Pair `virtualizable.py tracing_before_residual_call` with
+/// `tracing_after_residual_call` when the walk returns `Err` between them.
+///
+/// `record_forced_inline_locals_before_call` and `record_call` sit after
+/// the before-stamp and before `vable_after_residual_call`. A `?` there
+/// leaves `TOKEN_TRACING_RESCALL` on the live frame. RPython's
+/// `do_residual_call` aborts the whole `MetaInterp` and the next
+/// `initialize_virtualizable` / `clear_vable_token` clears it; a pyre
+/// helper subwalk `Err` can residualize again on the same recorder
+/// (`residualize_inline_call_via_fnaddr`) without that clear.
+struct ResidualTokenPairGuard {
+    obj_slot: *mut i64,
+    token_offset: usize,
+    roots_depth: Option<usize>,
+    disarmed: bool,
+}
+
+impl ResidualTokenPairGuard {
+    fn idle() -> Self {
+        Self {
+            obj_slot: std::ptr::null_mut(),
+            token_offset: 0,
+            roots_depth: None,
+            disarmed: true,
+        }
+    }
+
+    fn arm(obj_slot: *mut i64, token_offset: usize, roots_depth: usize) -> Self {
+        Self {
+            obj_slot,
+            token_offset,
+            roots_depth: Some(roots_depth),
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        self.roots_depth = None;
+        self.obj_slot = std::ptr::null_mut();
+    }
+}
+
+impl Drop for ResidualTokenPairGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if !self.obj_slot.is_null() {
+            unsafe {
+                let ptr = *self.obj_slot as *mut u8;
+                if !ptr.is_null() {
+                    let token_ptr = ptr.add(self.token_offset) as *mut usize;
+                    if *token_ptr
+                        == majit_metainterp::virtualizable::token_tracing_rescall() as usize
+                    {
+                        *token_ptr = 0;
+                    }
+                }
+            }
+        }
+        if let Some(depth) = self.roots_depth.take() {
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
+        }
+    }
+}
+
 /// `pyjitpl.py vable_after_residual_call`: after a residual that may force,
 /// `vinfo.tracing_after_residual_call(virtualizable_boxes[-1])`. A cleared
 /// token is `SwitchToBlackhole(Counters.ABORT_ESCAPE, raising_exception=True)`.
@@ -5811,6 +5878,63 @@ fn residual_rerun_safe_after_floor<Sym: WalkSym>(
         && residual_ref_args_are_unescaped(ctx, call_descr, allboxes, Some(floor_index))
 }
 
+/// `incminimark.py malloc_fixedsize` residual: two signed arguments
+/// (typeid, size) and a GCREF whose header tid is that typeid.
+///
+/// `pyjitpl.py execute_new` / `execute_new_with_vtable` stamp
+/// `heapcache.new` (`HF_SEEN_ALLOCATION`). A destructor STRUCT stays a
+/// residual (`jtransform.py rewrite_op_malloc` `alloc_with_del` /
+/// `try_gc_alloc_nursery_raw` with a foreign write-barrier use), so the
+/// walker has to stamp the same flag on this result. Otherwise
+/// `setfield_gc_via_heapcache` journals the initializing stores
+/// (`fbw_gc_store_journal_push` is for an object the walk did not
+/// allocate) and `fbw_store_journal_rollback` restores leftover nursery
+/// words into a destructor-registered object.
+/// `pyjitpl.py execute_and_record` keeps those stores; abort convert
+/// (`convert_and_run_from_pyjitpl`) sees a fully initialized object.
+fn residual_result_is_gc_malloc<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    call_descr: &dyn majit_ir::descr::CallDescr,
+    allboxes: &[OpRef],
+    recorded: OpRef,
+) -> bool {
+    if call_descr.result_type() != majit_ir::Type::Ref {
+        return false;
+    }
+    if !matches!(
+        call_descr.arg_types(),
+        [majit_ir::Type::Int, majit_ir::Type::Int]
+    ) {
+        return false;
+    }
+    let Some(&type_id_box) = allboxes.get(1) else {
+        return false;
+    };
+    let Some(majit_ir::Value::Int(type_id)) = ctx.trace_ctx.box_value(type_id_box) else {
+        return false;
+    };
+    if !(0..=u32::MAX as i64).contains(&type_id) {
+        return false;
+    }
+    let Some(&size_box) = allboxes.get(2) else {
+        return false;
+    };
+    let Some(majit_ir::Value::Int(size)) = ctx.trace_ctx.box_value(size_box) else {
+        return false;
+    };
+    if size < 0 {
+        return false;
+    }
+    let Some(majit_ir::Value::Ref(r)) = ctx.trace_ctx.box_value(recorded) else {
+        return false;
+    };
+    if r.0 == 0 || !majit_gc::gc_owns_object(r.0) {
+        return false;
+    }
+    let header_tid = unsafe { (*majit_gc::header::header_of(r.0)).type_id() };
+    header_tid == type_id as u32
+}
+
 /// Allocation-only helpers whose residual creates a fresh object and cannot
 /// mutate anything visible before the call.  Omitting one marks a non-pure
 /// residual and `try_walker_call_assembler` denies a later `CALL_ASSEMBLER`.
@@ -6998,6 +7122,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // meaning in the outer jitcode's py_pc tables.
     let inline_callee_pc = inline_callee_py_pc(ctx, op_pc);
     let mut saved_last_instr_shadow: Option<(OpRef, Value)> = None;
+    let mut token_pair = ResidualTokenPairGuard::idle();
     let vable_root_depth = if let Some(obj) = vable_obj_root.as_mut() {
         let info = crate::frame_layout::build_pyframe_virtualizable_info();
         let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
@@ -7080,6 +7205,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             // (`f_locals` / `sys._getframe` / `_current_frames`)
             // → `vable_after_residual_call` / `SwitchToBlackhole(ABORT_ESCAPE)`.
         }
+        token_pair =
+            ResidualTokenPairGuard::arm(&mut **obj as *mut i64, info.token_offset, root_depth);
         Some(root_depth)
     } else {
         None
@@ -7402,6 +7529,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         if let Some(depth) = vable_root_depth {
             majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
         }
+        token_pair.disarm();
         // Snapshot after identity: resume-ref roots pop LIFO (`push_roots`/`pop_roots`).
         saved_vable_root.take();
         // Match `LiveLastInstrGuard` by restoring both halves after the
@@ -10640,6 +10768,13 @@ fn try_perform_call<Sym: WalkSym>(
     {
         return Ok(None);
     }
+    if jitcode.jitdriver_sd().is_some() {
+        // Portal jitcode. `pyjitpl.py` `newframe` increments
+        // `portal_call_depth`; this helper walk cannot host that frame.
+        // `recursive_call_*` rebuilds greens/reds through
+        // `_opimpl_recursive_call`.
+        return Ok(None);
+    }
     let Some(sub_body) = crate::jitcode_dispatch::sub_jitcode_body_by_index(jitcode.index()) else {
         // A jitcode with no body cannot `perform_call`.
         return Ok(None);
@@ -11176,6 +11311,17 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
         )?;
     }
 
+    // After dest write and `invalidate_caches_varargs`: residual
+    // `malloc_fixedsize` is this walk's allocation (`heapcache.py new`).
+    // Stamp past the invalidate so `HF_SEEN_ALLOCATION` is what
+    // `setfield_gc_via_heapcache` `local_allocation` reads.
+    if !raised
+        && dst_bank == 'r'
+        && residual_result_is_gc_malloc(ctx, call_descr, allboxes, recorded)
+    {
+        ctx.trace_ctx.heap_cache_mut().new_object(recorded);
+    }
+
     // Trailing `-live-` after this residual (`pyjitpl.py` residual-call
     // resume at `self.pc`). Leave it on the context until the step ends so
     // a later `handle_possible_exception` snapshot failure can still resume
@@ -11461,17 +11607,21 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
 
     // BuiltinCode.func is an indirect PBC target exactly like RPython's
     // gateway wrappers.  Enter its generated JitCode before considering the
-    // user-function-only full-body walk below.
-    if let Some(inlined) = try_walker_inline_builtin_call(
-        ctx,
-        op,
-        code,
-        1,
-        &r_args,
-        foldable_runtime_helper,
-        dst_bank,
-        dst,
-    )? {
+    // user-function-only full-body walk below. A substitution already
+    // matched above skips this descent so `Method.__call__` cannot swallow
+    // the bound-method CALL.
+    if direct_subst.is_none()
+        && let Some(inlined) = try_walker_inline_builtin_call(
+            ctx,
+            op,
+            code,
+            1,
+            &r_args,
+            foldable_runtime_helper,
+            dst_bank,
+            dst,
+        )?
+    {
         apply_inlined_call_stack_effect_after_success(
             ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
         );
@@ -13721,6 +13871,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                                 &[],
                                 dst,
                                 dst_bank,
+                                ei,
                             )?
                         {
                             return Ok(outcome);

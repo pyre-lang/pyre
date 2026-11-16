@@ -23312,10 +23312,10 @@ mod tests {
                 ("storage".to_string(), 56),
                 ("queue".to_string(), 64),
                 ("label".to_string(), 120),
-                ("callback".to_string(), 136),
-                ("seen".to_string(), 152),
-                ("boxed".to_string(), 216),
-                ("tail".to_string(), 232),
+                ("callback".to_string(), 144),
+                ("seen".to_string(), 160),
+                ("boxed".to_string(), 224),
+                ("tail".to_string(), 240),
             ]));
         exact.set_type_size("queue", 40);
         exact.set_type_size("seen", 48);
@@ -23324,7 +23324,7 @@ mod tests {
         layout.apply_exact_layout(
             &rows,
             &exact,
-            Some(240),
+            Some(248),
             &known,
             &sizes,
             &std::collections::HashMap::new(),
@@ -23378,27 +23378,27 @@ mod tests {
         assert_eq!(queue.field_type, majit_ir::value::Type::Int);
         let label = field("label");
         assert_eq!(label.offset, 120);
-        assert_eq!(label.flag, ArrayFlag::Pointer);
-        assert_eq!(label.size, word);
+        assert_eq!(label.flag, ArrayFlag::Struct);
+        assert_eq!(label.size, 3 * word);
         let callback = field("callback");
-        assert_eq!(callback.offset, 136);
+        assert_eq!(callback.offset, 144);
         assert_eq!(callback.flag, ArrayFlag::Pointer);
         assert_eq!(callback.size, word);
         assert_eq!(callback.field_type, majit_ir::value::Type::Ref);
         let seen = field("seen");
-        assert_eq!(seen.offset, 152);
+        assert_eq!(seen.offset, 160);
         assert_eq!(seen.flag, ArrayFlag::Struct);
         assert_eq!(seen.size, 48);
         assert_eq!(seen.field_type, majit_ir::value::Type::Int);
         let boxed = field("boxed");
-        assert_eq!(boxed.offset, 216);
+        assert_eq!(boxed.offset, 224);
         assert_eq!(boxed.flag, ArrayFlag::Pointer);
         assert_eq!(boxed.size, word);
         assert_eq!(boxed.field_type, majit_ir::value::Type::Ref);
         let tail = field("tail");
         assert_eq!(tail.flag, ArrayFlag::Unsigned);
         assert_eq!(tail.size, 8);
-        assert_eq!(layout.size, 240);
+        assert_eq!(layout.size, 248);
     }
 
     /// Classified pointers keep the `get_type_flag` width when the next
@@ -31903,6 +31903,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert_eq!(descr.result_type, 'i');
         assert_eq!(descr.result_size, 1);
@@ -31934,6 +31935,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_type, 'i');
@@ -31968,6 +31970,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(descr.result_type, 'i');
@@ -37842,6 +37845,7 @@ mod tests {
                     None,
                     &mut cache,
                     None,
+                    None,
                 )
             };
 
@@ -38119,6 +38123,7 @@ mod tests {
             None,
             &mut cache,
             None,
+            None,
         );
         assert!(
             descriptor
@@ -38181,6 +38186,7 @@ mod tests {
             OopSpecIndex::None,
             None,
             &mut cache,
+            None,
             None,
         );
         assert_eq!(

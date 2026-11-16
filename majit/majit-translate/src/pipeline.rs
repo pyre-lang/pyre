@@ -32,11 +32,6 @@ pub struct JitDriverSpec {
     /// to the runner classify as recursive in `CallControl.guess_call_kind`.
     #[serde(default)]
     pub portal_runner: Option<CallPath>,
-    /// Interpreter-side portal entry (`eval_current_frame_raw` inlines to
-    /// this). Same recursive identity as `portal_runner_ptr` after the
-    /// crate split; `rewrite_jit_merge_point` still calls `portal_runner`.
-    #[serde(default)]
-    pub portal_enter: Option<CallPath>,
     pub greens: Vec<String>,
     pub reds: Vec<String>,
     /// Optional operand-kind declarations parallel to `greens`.
@@ -426,7 +421,6 @@ mod tests {
             jit_drivers: vec![JitDriverSpec {
                 portal: CallPath::from_segments(["engine", "mainloop"]),
                 portal_runner: None,
-                portal_enter: None,
                 greens: Vec::new(),
                 reds: Vec::new(),
                 green_kinds: Vec::new(),

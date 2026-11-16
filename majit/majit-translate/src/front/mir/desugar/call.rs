@@ -4856,24 +4856,6 @@ impl<'a> Lowering<'a> {
                             dest_root.as_deref(),
                         );
                         self.local_var[dest_local] = Some(LocalValue::One(raw));
-                    } else if let Some((base, offset)) =
-                        self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
-                        && let Some(root) =
-                            tyref_class_root_with(&call.dest.ty, self.llbc, self.tombstoned_leaves)
-                    {
-                        // `direct_arrayitems` of a GC array header
-                        // (`addr_of_mut!((*header).items).cast::<Entry>()`).
-                        // Dest is a pointer to the inlined item STRUCT, whose
-                        // declared kind is Raw; the header's `GcType` is what
-                        // makes this `direct_arrayitems`, not dest paint.
-                        let res = self.emit_array_tail_item_ptr(
-                            bb_id,
-                            base,
-                            offset,
-                            &root,
-                            &call.dest.ty,
-                        );
-                        self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else if dest_is_ref
                         && let Some((base, offset)) =
                             self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
@@ -12541,8 +12523,15 @@ impl<'a> Lowering<'a> {
         let trait_refs =
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)
                 .unwrap_or_default();
-        let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
-        let leaf = crate::front::clause_spec::spec_leaf(&leaf, fd.def_id, generics, self.llbc);
+        let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
+        // Non-generic BindingKey copies keep the harvest leaf
+        // (`specialize_argtype` analog). `spec_leaf` still suffixes
+        // `__spec_{hash}` with empty type args.
+        let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
+            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
+        } else {
+            harvest
+        };
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,

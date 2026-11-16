@@ -4807,6 +4807,13 @@ fn flat_pycall_frame_comes_from_deref_mut() {
                 OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
                     frame_box_verdict(graph, operand.id(), live, known, stack)
                 }
+                OpKind::Call { .. }
+                    if majit_translate::model::cast_instance_root(&op.kind).is_some() =>
+                {
+                    receiver_id(&op.kind)
+                        .map(|id| frame_box_verdict(graph, id, live, known, stack))
+                        .unwrap_or(0)
+                }
                 _ => 0,
             }
         } else {
@@ -4930,6 +4937,22 @@ fn flat_pycall_frame_comes_from_deref_mut() {
                 && matches!(field.name.as_str(), "owner_root" | "ptr")
                 && frame_boxes.contains(&base.id())
             {
+                2
+            } else if let OpKind::FieldRead {
+                field, base, ty, ..
+            } = &op.kind
+                && field.name == "__pos_0"
+                && matches!(ty, majit_translate::model::ValueType::Ref(Some(root)) if root == "pyframe::PyFrame")
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(|root| root.ends_with("Result<FrameBox,PyError>::Ok"))
+                && frame_box_verdict(graph, base.id(), live, frame_boxes, &mut HashSet::new()) == 2
+            {
+                // `FrameBox::new` is fallible. Its Ok payload is already the
+                // GC PyFrame word, so the erased `deref_mut` body is identity
+                // (`ObjSpace.createframe` / `Function._flat_pycall`). The
+                // Result wrapper itself is still rejected above.
                 2
             } else if let OpKind::FieldRead { base, .. } = &op.kind {
                 from_deref_mut_or_body(graph, base.id(), frame_boxes, live, seen)

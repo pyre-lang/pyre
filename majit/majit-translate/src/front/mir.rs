@@ -5465,6 +5465,7 @@ impl<'l> CrateLowering<'l> {
                 segments,
                 body,
                 fn_id: fd.def_id,
+                bindings: req.bindings,
                 types: req.types,
                 const_generics: req.const_generics,
             }),
@@ -11622,6 +11623,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         input_bindings,
         binding_graphs,
         cache_leaf,
+        None,
     )?;
     Ok(finish_lowered_fun_decl_graph(graph, fd, llbc))
 }

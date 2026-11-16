@@ -1403,10 +1403,10 @@ mod tests {
             kind: OpKind::Call {
                 target: CallTarget::FunctionPath {
                     segments: vec!["__getslice_rangefrom".into()],
+                    resolved_path: None,
                     fun_decl_id: None,
                     generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
-                    resolved_path: None,
                 },
                 args: crate::model::call_args(vec![Variable::new(), Variable::new()]),
                 result_ty: ValueType::Int,

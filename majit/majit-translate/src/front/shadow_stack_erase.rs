@@ -44,7 +44,8 @@
 //! — after the rewrite nothing rewinds a leftover
 //! (`_fix_graph_after_inlining`). A callee that *returns* the leftover
 //! inside an owned guard (`body_returns_owned_scope`; the dest is the
-//! nested `RootScope`, as `RootedItems::new` packages one) is the
+//! nested `RootScope`, as `RootedItems::new` packages one, or a leftover
+//! index packaged in dest whose Drop rewinds to that stored index) is the
 //! nested-Open shape: the leftover is that dest, the caller drops it,
 //! and ParamSlots methods of the dest read the nested bracket the
 //! callee kept rather than this body's slot locals. A call whose resolved path is the
@@ -63,8 +64,8 @@ use std::time::Instant;
 
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
-    CallFunc, FunDecl, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue, SpanRef,
-    Statement, StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured, UnwindKind,
+    CallFunc, FunDecl, Local, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue,
+    Statement, StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured,
     operand_json_place, splice_call_site,
 };
 use serde_json::{Value, json};
@@ -219,17 +220,12 @@ fn classify_call(
     if leaf == "gc_current_object_address" && segments.contains(&"majit_gc") {
         return Some((Leaf::Identity, false));
     }
-    let names_type = |ty: &majit_charon_reader::ullbc::TyRef, name: &str| {
-        if super::tyref_class_root(ty, llbc)
-            .is_some_and(|root| root.rsplit("::").next() == Some(name))
-        {
-            return true;
-        }
-        name == super::ROOT_SCOPE_TYPE
-            && super::output_adt_def_id_free(ty, llbc)
-                .and_then(|id| llbc.type_by_id(id))
-                .is_some_and(|t| super::gc_root_scope_type_path(&t.item_meta.name_path()))
-    };
+    // Last TypeDecl segment, not `tyref_class_root`: the class-root walk
+    // builds the foreign generic-instantiation table and then scans it
+    // (`unique_foreign_generic_struct_instantiation_suffix`). These
+    // leaves only need the ADT's own name (`DictOperationGuard`,
+    // `RootScope`, `RootedOnceRef`).
+    let names_type = |ty: &TyRef, name: &str| tyref_adt_last_segment(ty, llbc) == Some(name);
     let receiver_ty = match call.args.first() {
         Some(Operand::Copy(p) | Operand::Move(p)) => Some(&p.ty),
         _ => None,
@@ -237,9 +233,12 @@ fn classify_call(
     // `DictOperationGuard` lives in `dictmultiobject`, not `gc_roots`.
     // Charon names the slice constructor `dictmultiobject::<Impl>::new` and
     // the residual ABI `new0`..`new3`; the type is read off the destination
-    // (and the receiver for `root`).
-    if (names_type(&call.dest.ty, "DictOperationGuard") && dict_operation_guard_ctor_leaf(leaf))
-        || (dict_operation_guard_ctor_leaf(leaf) && segments.contains(&"DictOperationGuard"))
+    // (and the receiver for `root`). Gate the dest/receiver type walk on
+    // the leaf: `names_type` of every `Call` dest used to force the
+    // class-root table on ordinary `new`.
+    if dict_operation_guard_ctor_leaf(leaf)
+        && (segments.contains(&"DictOperationGuard")
+            || names_type(&call.dest.ty, "DictOperationGuard"))
     {
         return Some((Leaf::GuardNew, false));
     }
@@ -250,7 +249,6 @@ fn classify_call(
         match leaf {
             "root" => return Some((Leaf::GuardRoot, true)),
             "drop" | "drop_in_place" => return Some((Leaf::Close, true)),
-            "new" | "new0" | "new1" | "new2" | "new3" => {}
             _ => {}
         }
     }
@@ -1247,16 +1245,16 @@ fn json_term_forward_targets(kind: &Value) -> Vec<usize> {
 /// Forward definitely-assigned dataflow over the scalar-replaced slot
 /// locals. A slot read on a path that does not assign it gets a bb0
 /// null-init so `framestate.py` `FrameState.union` keeps the local.
-fn init_unassigned_slot_locals(u: &mut Value, plan: &Plan) -> Result<(), Refusal> {
+fn init_unassigned_slot_locals(u: &mut Unstructured, plan: &Plan) -> Result<(), Refusal> {
     if plan.slot_count == 0 {
         return Ok(());
     }
-    let locals_len = u["locals"]["locals"].as_array().ok_or("body-json")?.len();
+    let locals_len = u.locals.locals.len();
     if locals_len < plan.slot_count {
         return Err("body-json".into());
     }
     let base = locals_len - plan.slot_count;
-    let n_blocks = u["body"].as_array().ok_or("body-json")?.len();
+    let n_blocks = u.body().len();
     if n_blocks == 0 {
         return Ok(());
     }
@@ -1273,23 +1271,20 @@ fn init_unassigned_slot_locals(u: &mut Value, plan: &Plan) -> Result<(), Refusal
         let Some(in_set) = assigned_in[bb].clone() else {
             continue;
         };
-        let block = &u["body"][bb];
+        let block = &u.body()[bb];
         let mut assigned = in_set;
-        let statements = block["statements"].as_array();
-        if let Some(stmts) = statements {
-            for stmt in stmts {
-                let kind = stmt.get("kind").unwrap_or(stmt);
-                for k in json_stmt_slot_reads(kind, base, slot_count) {
-                    if !assigned[k] {
-                        needs_init[k] = true;
-                    }
-                }
-                if let Some(k) = json_stmt_assign_slot_k(kind, base, slot_count) {
-                    assigned[k] = true;
+        for stmt in &block.statements {
+            let kind = stmt.kind_value();
+            for k in json_stmt_slot_reads(kind, base, slot_count) {
+                if !assigned[k] {
+                    needs_init[k] = true;
                 }
             }
+            if let Some(k) = json_stmt_assign_slot_k(kind, base, slot_count) {
+                assigned[k] = true;
+            }
         }
-        let term_kind = &block["terminator"]["kind"];
+        let term_kind = block.terminator.kind_value();
         for k in json_stmt_slot_reads(term_kind, base, slot_count) {
             if !assigned[k] {
                 needs_init[k] = true;
@@ -1322,7 +1317,11 @@ fn init_unassigned_slot_locals(u: &mut Value, plan: &Plan) -> Result<(), Refusal
     if !needs_init.iter().any(|need| *need) {
         return Ok(());
     }
-    let stmt_span = u["body"][0]["terminator"]["span"].clone();
+    let stmt_span = u.body()[0]
+        .terminator
+        .span
+        .clone()
+        .ok_or("rewritten-body-unparsable")?;
     let mut inits = Vec::new();
     for k in 0..slot_count {
         if !needs_init[k] {
@@ -1334,15 +1333,12 @@ fn init_unassigned_slot_locals(u: &mut Value, plan: &Plan) -> Result<(), Refusal
             .cloned()
             .or_else(|| plan.slot_ty.clone())
             .ok_or("slot-untyped")?;
-        inits.push(json!({
-            "span": stmt_span,
-            "kind": assign_json(local_place_json(base + k, &ty), null_ptr_rvalue(&ty)),
-            "comments_before": [],
-        }));
+        inits.push(Statement::from_kind(
+            assign_json(local_place_json(base + k, &ty), null_ptr_rvalue(&ty)),
+            stmt_span.clone(),
+        ));
     }
-    let stmts = u["body"][0]["statements"]
-        .as_array_mut()
-        .ok_or("body-json")?;
+    let stmts = &mut u.body_mut()[0].statements;
     let mut new = inits;
     new.append(stmts);
     *stmts = new;
@@ -1785,7 +1781,7 @@ fn classify_capture_plus_const(
 ) -> Option<SlotGetter> {
     let fd = llbc.fn_by_id(fun_id)?;
     let raw = fd.body.as_ref()?;
-    if raw.get().len() > 16 * 1024 {
+    if raw.len() > 16 * 1024 {
         return None;
     }
     let body = fd.unstructured()?;
@@ -2228,8 +2224,10 @@ struct EraseWalk<'a> {
     /// shared-suffix delta (`current_depth - max snapshot`).
     arm_exit: &'a mut HashMap<(usize, u64), (usize, usize, usize, usize)>,
     slice_set_sites: &'a mut Vec<SliceSetSite>,
-    /// Published slices whose `CopyRange` restore was dropped.
-    copy_range_slices: &'a mut Vec<usize>,
+    /// Edges after which a slice has been published.
+    published_slice_sites: &'a mut Vec<PublishedSliceSite>,
+    /// `CopyRange` restores dropped by this rewrite.
+    copy_range_sites: &'a mut Vec<CopyRangeSite>,
     /// The body publishes pins a callee would read. Cached-slot-only
     /// bodies are not gated on stack-sensitive callees.
     publishes: bool,
@@ -2326,12 +2324,6 @@ impl<'a> EraseWalk<'a> {
             }
         } else if lo != depth && k >= lo && k < self.join_band_hi(lo) {
             return Err("absolute-get-above-join-floor".into());
-        } else if k >= depth {
-            return Err(if set {
-                "set-above-depth".into()
-            } else {
-                "get-above-depth".into()
-            });
         }
         Ok(())
     }
@@ -2712,6 +2704,8 @@ impl<'a> EraseWalk<'a> {
         {
             return Ok((k, relative, floor));
         }
+        // A literal const index names a caller slot (`RootScope::get`,
+        // `shadow_stack_get`: `stack.slot(index)`), not this body's.
         Err("index-not-static".into())
     }
 
@@ -3685,11 +3679,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                     }
                     Leaf::Get => {
                         let index_local = call.args.get(arg0).and_then(operand_local);
-                        let const_k = call.args.get(arg0).and_then(|op| {
-                            const_usize(op, llbc).or_else(|| {
-                                operand_local(op).and_then(|l| cx.const_locals.get(&l).copied())
-                            })
-                        });
                         match index_local.and_then(|l| cx.specials.get(&l).copied()) {
                             Some(
                                 Special::Index { k, relative, floor }
@@ -3771,17 +3760,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                             dest_json,
                                             index,
                                         )?,
-                                    ));
-                                }
-                            }
-                            _ if const_k.is_some() => {
-                                let k = const_k.unwrap();
-                                cx.check_slot_read(k, false, 0, depth, lo, false)?;
-                                if cx.emit() {
-                                    let ty = cx.slot_ty_at(k).ok_or("get-before-any-pin")?;
-                                    stmts.push(assign_json(
-                                        dest_json.clone(),
-                                        json!({ "Use": [{ "Read": local_place_json(cx.slot_local(k), &ty) }, "Yes"] }),
                                     ));
                                 }
                             }
@@ -3928,6 +3906,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                         let dest_ty = dest_json["ty"].clone();
                         if depth > 0 {
+                            cx.check_slot_read(depth - 1, true, rel, depth, lo, false)?;
                             if cx.emit() {
                                 let ty = cx.slot_ty_at(depth - 1).ok_or("reload-before-any-pin")?;
                                 stmts.push(assign_json(
@@ -3978,7 +3957,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         if let Some(dest) = dest {
                             cx.bind(dest, Special::SlotHandle)?;
                         }
-                        cx.check_slot_read(depth - 1, true, rel, depth, lo, false)?;
                         if cx.emit() {
                             stmts.push(assign_json(dest_json.clone(), zero_use(&dest_json["ty"])));
                         }
@@ -4307,7 +4285,8 @@ fn analyze_in(
             split_key_in: &mut split_key_in,
             arm_exit: &mut arm_exit,
             slice_set_sites: &mut slice_set_sites,
-            copy_range_slices: &mut copy_range_slices,
+            published_slice_sites: &mut published_slice_sites,
+            copy_range_sites: &mut copy_range_sites,
             publishes,
         };
         run_erase_walk(&mut cx)?;
@@ -4382,7 +4361,8 @@ fn analyze_in(
             split_key_in: &mut split_key_in,
             arm_exit: &mut arm_exit,
             slice_set_sites: &mut slice_set_sites,
-            copy_range_slices: &mut copy_range_slices,
+            published_slice_sites: &mut published_slice_sites,
+            copy_range_sites: &mut copy_range_sites,
             publishes,
         };
         run_erase_walk(&mut cx)?;
@@ -4501,10 +4481,17 @@ fn analyze_in(
                 };
                 let root =
                     incoming_slice_root(body, slice, arg_count, &assign_counts, &forward_blocks);
-                let published = copy_range_slices
-                    .iter()
-                    .any(|published| *published == slice || Some(*published) == root);
-                if published && !mirrors.contains(&(bb, si)) {
+                let restored_after_store = copy_range_sites.iter().any(|copy| {
+                    if copy.slice != slice && Some(copy.slice) != root {
+                        return false;
+                    }
+                    published_slice_sites.iter().any(|publish| {
+                        (publish.slice == copy.slice || Some(publish.slice) == root)
+                            && reachable_avoiding(&succs, n_blocks, publish.succ, bb, n_blocks)
+                            && reachable_avoiding(&succs, n_blocks, bb, copy.bb, n_blocks)
+                    })
+                });
+                if restored_after_store && !mirrors.contains(&(bb, si)) {
                     return Err("copy-range-after-unmirrored-store".into());
                 }
             }
@@ -5860,78 +5847,63 @@ pub(super) fn erase_shadow_stack(
     } else {
         None
     };
-    {
-        let blocks = u["body"].as_array_mut().ok_or("body-json")?;
-        for (bb, block) in blocks.iter_mut().enumerate() {
-            // An unreachable block may still name a guard or an index whose
-            // definition is gone; nothing runs it.
-            if plan.unreachable.contains(&bb) {
-                block["statements"] = Value::Array(Vec::new());
-                block["terminator"]["kind"] = json!({ "Abort": "UnwindTerminate" });
-                continue;
-            }
-            let removed = plan.removed.get(&bb);
-            let term = plan.terms.get(&bb);
-            let has_inserts = plan.inserted_after.keys().any(|(b, _)| *b == bb);
-            let seed_here = bb == 0
-                && slot_seed
-                    .as_ref()
-                    .is_some_and(|(_, _, seeds)| seeds.iter().any(Option::is_some));
-            if removed.is_none() && term.is_none() && !has_inserts && !seed_here {
-                continue;
-            }
-            let stmt_span = block["terminator"]["span"].clone();
-            let make_stmt = |kind: Value| {
-                json!({
-                    "span": stmt_span,
-                    "kind": kind,
-                    "comments_before": [],
-                })
-            };
-            let old = block["statements"].as_array().cloned().unwrap_or_default();
-            let mut new = Vec::with_capacity(old.len() + plan.slot_count);
-            if seed_here && let Some((base, tys, seeds)) = &slot_seed {
-                for (k, (ty, rv)) in tys.iter().zip(seeds.iter()).enumerate() {
-                    if let Some(rv) = rv {
-                        new.push(make_stmt(assign_json(
-                            local_place_json(*base + k, ty),
-                            rv.clone(),
-                        )));
-                    }
-                }
-            }
-            for (si, stmt) in old.into_iter().enumerate() {
-                if !removed.is_some_and(|r| r.contains(&si)) {
-                    new.push(stmt);
-                }
-                if let Some(extra) = plan.inserted_after.get(&(bb, si)) {
-                    new.extend(extra.iter().cloned().map(make_stmt));
-                }
-            }
-            if let Some(term) = term {
-                new.extend(term.stmts.iter().cloned().map(make_stmt));
-                block["terminator"]["kind"] = json!({ "Goto": { "target": term.target } });
-            }
-            block["statements"] = Value::Array(new);
+    for (bb, block) in out.body_mut().iter_mut().enumerate() {
+        // An unreachable block may still name a guard or an index whose
+        // definition is gone; nothing runs it.
+        if plan.unreachable.contains(&bb) {
+            block.statements.clear();
+            block.set_terminator_kind(json!({ "Abort": "UnwindTerminate" }));
+            continue;
         }
-    }
-    init_unassigned_slot_locals(&mut u, &plan)?;
-    serde_json::from_value::<Unstructured>(u)
-        .map(Some)
-        .map_err(|_| Cow::Borrowed("rewritten-body-unparsable"))
-}
-
-fn span_ref_json(span: &SpanRef) -> Value {
-    match span {
-        SpanRef::Inline(data) => json!({
-            "data": {
-                "file_id": data.file_id,
-                "beg": { "line": data.beg.line, "col": data.beg.col },
-                "end": { "line": data.end.line, "col": data.end.col },
+        let removed = plan.removed.get(&bb);
+        let term = plan.terms.get(&bb);
+        let has_inserts = plan.inserted_after.keys().any(|(b, _)| *b == bb);
+        let seed_here = bb == 0
+            && slot_seed
+                .as_ref()
+                .is_some_and(|(_, _, seeds)| seeds.iter().any(Option::is_some));
+        if removed.is_none() && term.is_none() && !has_inserts && !seed_here {
+            continue;
+        }
+        let creating = seed_here
+            || term.is_some()
+            || plan
+                .inserted_after
+                .iter()
+                .any(|((b, _), extra)| *b == bb && !extra.is_empty());
+        let span = match block.terminator.span.clone() {
+            Some(span) => span,
+            None if creating => return Err("rewritten-body-unparsable".into()),
+            None => body.span.clone(),
+        };
+        let make_stmt = |kind: Value| Statement::from_kind(kind, span.clone());
+        let old = std::mem::take(&mut block.statements);
+        let mut new = Vec::with_capacity(old.len() + plan.slot_count);
+        if seed_here && let Some((base, tys, seeds)) = &slot_seed {
+            for (k, (ty, rv)) in tys.iter().zip(seeds.iter()).enumerate() {
+                if let Some(rv) = rv {
+                    new.push(make_stmt(assign_json(
+                        local_place_json(*base + k, ty),
+                        rv.clone(),
+                    )));
+                }
             }
-        }),
-        SpanRef::Deduplicated(id) => json!({ "Deduplicated": id }),
+        }
+        for (si, stmt) in old.into_iter().enumerate() {
+            if !removed.is_some_and(|r| r.contains(&si)) {
+                new.push(stmt);
+            }
+            if let Some(extra) = plan.inserted_after.get(&(bb, si)) {
+                new.extend(extra.iter().cloned().map(make_stmt));
+            }
+        }
+        if let Some(term) = term {
+            new.extend(term.stmts.iter().cloned().map(make_stmt));
+            block.set_terminator_kind(json!({ "Goto": { "target": term.target } }));
+        }
+        block.statements = new;
     }
+    init_unassigned_slot_locals(&mut out, &plan)?;
     Ok(Some(out))
 }
 
@@ -6066,7 +6038,7 @@ pub(super) fn erase_after_inlining(
     body: &Unstructured,
     llbc: &Llbc,
     always_inline: &dyn Fn(&FunDecl) -> bool,
-) -> Result<Option<Unstructured>, &'static str> {
+) -> Result<Option<Unstructured>, Refusal> {
     if let Some(spliced) = inline_stack_helpers(fd, body, llbc, always_inline) {
         if let Ok(Some(erased)) = erase_shadow_stack(fd, &spliced, llbc) {
             return Ok(Some(erased));
@@ -6500,7 +6472,7 @@ fn first_non_none_callee(body: &Unstructured, llbc: &Llbc) -> Option<(String, Ca
             continue;
         }
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && classify_or_look_through(call, llbc, &[], false).is_none()
+            && classify_call(call, llbc).is_none()
             && !call_is_anchor_identity(call, llbc)
             && let Some(identity) = callee_identity(call, llbc)
         {
@@ -6563,6 +6535,199 @@ fn call_fun_decl_id(call: &majit_charon_reader::ullbc::CallPayload) -> Option<u6
 
 fn call_returns_owned_scope(call: &majit_charon_reader::ullbc::CallPayload, llbc: &Llbc) -> bool {
     call_fun_decl_id(call).is_some_and(|id| super::fn_returns_owned_scope(llbc, id))
+}
+
+/// Dest owns the leftover this call publishes: the callee returns an own
+/// index, and dest's Drop rewinds to that stored index.
+fn dest_packages_leftover_index(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    callee: &CalleeEffect,
+    llbc: &Llbc,
+) -> bool {
+    callee.leaves_above
+        && callee.returns_index
+        && type_drop_rewinds_stored_index(&call.dest.ty, llbc)
+}
+
+/// Whether `body` pushes a leftover index into the value it returns, and
+/// that value's Drop rewinds to the stored index. The leftover is that
+/// returned guard, not an abandoned slot on this body.
+pub(super) fn body_packages_leftover_index_in_returned_guard(
+    llbc: &Llbc,
+    body: &Unstructured,
+) -> bool {
+    let mut push_dests = bit_set::BitSet::new();
+    for block in body.body() {
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        if classify_call(call, llbc) != Some((Leaf::PushIndex, false)) {
+            continue;
+        }
+        if let Some(dest) = place_local(&call.dest) {
+            push_dests.insert(dest);
+        }
+    }
+    if push_dests.is_empty() {
+        return false;
+    }
+    let Some(ret) = body.locals.locals.first() else {
+        return false;
+    };
+    type_drop_rewinds_stored_index(&ret.ty, llbc)
+        && leftover_index_reaches_return(body, llbc, &push_dests)
+}
+
+fn leftover_index_reaches_return(
+    body: &Unstructured,
+    llbc: &Llbc,
+    push_dests: &bit_set::BitSet,
+) -> bool {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let mut reaching = bit_set::BitSet::new();
+    reaching.insert(0);
+    loop {
+        let before = reaching.count();
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, value)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let Some(dest) = place_local(place) else {
+                    continue;
+                };
+                if !reaching.contains(dest) {
+                    continue;
+                }
+                match value {
+                    Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => {
+                        if let Some(src) = operand_local(op) {
+                            reaching.insert(src);
+                        }
+                    }
+                    Rvalue::Aggregate(_, operands) => {
+                        for op in operands {
+                            if let Some(src) = operand_local(op) {
+                                reaching.insert(src);
+                            }
+                        }
+                    }
+                    Rvalue::Ref { place: src, .. } | Rvalue::RawPtr { place: src, .. } => {
+                        if let Some(local) = place_local(src)
+                            .or_else(|| deref_of_local(src))
+                            .or_else(|| tuple_field_of_local(src).map(|(base, _)| base))
+                        {
+                            reaching.insert(local);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if reaching.count() == before {
+            break;
+        }
+    }
+    push_dests.iter().any(|d| reaching.contains(d))
+}
+
+/// Dest type's destructor closes the shadow stack to an index stored in
+/// a field of the receiver.
+fn type_drop_rewinds_stored_index(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(adt_id) = tyref_adt_id(ty, llbc) else {
+        return false;
+    };
+    super::gc_root_registration::drop_method_id(llbc, adt_id)
+        .and_then(|id| llbc.fn_by_id(id))
+        .is_some_and(|fd| drop_body_closes_stored_index(fd, llbc))
+}
+
+fn tyref_adt_id(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let node = super::tyref_node(ty, llbc)?;
+    let node = super::strip_ty_indirections(node, llbc)?;
+    super::adt_node_def_id(node)
+}
+
+fn drop_body_closes_stored_index(fd: &FunDecl, llbc: &Llbc) -> bool {
+    let Some(body) = fd.unstructured_shared() else {
+        return false;
+    };
+    let (bases, fields) = drop_receiver_index_copies(&body);
+    body.body().iter().any(|block| {
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            return false;
+        };
+        classify_call(call, llbc) == Some((Leaf::Close, false))
+            && close_index_is_stored_field(&call.args, &bases, &fields)
+    })
+}
+
+fn close_index_is_stored_field(
+    args: &[Operand],
+    bases: &HashSet<usize>,
+    fields: &HashSet<usize>,
+) -> bool {
+    let Some(arg) = args.first() else {
+        return false;
+    };
+    match arg {
+        Operand::Copy(place) | Operand::Move(place) => {
+            if let Some(local) = place_local(place) {
+                return fields.contains(&local);
+            }
+            tuple_field_of_local(place)
+                .is_some_and(|(base, _)| bases.contains(&base) || fields.contains(&base))
+        }
+        Operand::Const(_) => false,
+    }
+}
+
+/// Locals in a `Drop::drop` body that hold the receiver (`bases`) or a
+/// field copied off it (`fields`). Close of a stored index reads one of
+/// those fields, possibly through a temp.
+fn drop_receiver_index_copies(body: &Unstructured) -> (HashSet<usize>, HashSet<usize>) {
+    let mut bases = HashSet::from([1usize]);
+    let mut fields = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in body.body() {
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let Some(dest) = place_local(place) else {
+                    continue;
+                };
+                let src = match rvalue {
+                    Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => {
+                        match op {
+                            Operand::Copy(p) | Operand::Move(p) => p,
+                            Operand::Const(_) => continue,
+                        }
+                    }
+                    Rvalue::Ref { place: p, .. } | Rvalue::RawPtr { place: p, .. } => p,
+                    _ => continue,
+                };
+                if let Some((base, _)) = tuple_field_of_local(src)
+                    && (bases.contains(&base) || fields.contains(&base))
+                {
+                    changed |= fields.insert(dest);
+                    continue;
+                }
+                let local = place_local(src).or_else(|| deref_of_local(src));
+                if local.is_some_and(|l| bases.contains(&l)) {
+                    changed |= bases.insert(dest);
+                } else if local.is_some_and(|l| fields.contains(&l)) {
+                    changed |= fields.insert(dest);
+                }
+            }
+        }
+    }
+    (bases, fields)
 }
 
 /// Locals that hold a nested owned guard this body received, plus the
@@ -7064,7 +7229,7 @@ fn stack_walk(
                     slice_bases.remove(&dest);
                 }
                 let path = callee_path(call, llbc);
-                match classify_or_look_through(call, llbc, &[], false) {
+                match classify_call(call, llbc) {
                     Some((leaf, method)) => {
                         let arg0 = usize::from(method);
                         let guard = call
@@ -7243,6 +7408,14 @@ fn stack_walk(
                         }
                         if !call_is_anchor_identity(call, llbc) {
                             let callee = resolved_callee_effect(call, llbc, effect);
+                            let leftover_owned = dest_packages_leftover_index(call, &callee, llbc);
+                            if leftover_owned {
+                                saw_open = true;
+                                if let Some(dest) = place_local(&call.dest) {
+                                    let entry = guards.entry(dest).or_insert(depth);
+                                    *entry = entry.join(depth);
+                                }
+                            }
                             // Four fields independently (`GraphAnalyzer` product
                             // transfer). Observes does not gate param-slots or
                             // `returns_index`. At Known(0) every live slot is
@@ -7258,10 +7431,13 @@ fn stack_walk(
                                 );
                             }
                             let depth_at_call = depth;
-                            if callee.leaves_above {
+                            if callee.leaves_above && !leftover_owned {
                                 // ObservesLeaves may be an unbounded exit
                                 // (below or above); LeavesAbove alone is a
                                 // publish of unknown length at this depth.
+                                // A dest whose Drop rewinds the returned
+                                // index is that leftover; the caller Drop
+                                // owns it.
                                 depth = if callee.observes {
                                     Depth::Unknown
                                 } else {
@@ -9151,7 +9327,7 @@ mod tests {
         let caller_fd = harvested.fn_by_id(5).expect("caller");
         let caller = caller_fd.unstructured().expect("caller body");
         match analyze(&caller, &harvested) {
-            Err("calls-stack-sensitive-fn") => {
+            Err(reason) if reason == "calls-stack-sensitive-fn" => {
                 panic!(
                     "caller of a depth-neutral own-bracket helper must not be calls-stack-sensitive-fn"
                 )
@@ -10181,25 +10357,25 @@ mod tests {
             walk.effect()
         );
         let caller = llbc.fn_by_id(7).expect("caller").unstructured().unwrap();
-        let reload_call = match caller.body[3].term_ref(&llbc) {
+        let reload_call = match caller.body()[3].term_ref(&llbc) {
             Ok(TermKind::Call { call, .. }) => call,
             other => panic!("expected wrapper Call, got {other:?}"),
         };
         assert!(
-            classify_or_look_through(reload_call, &llbc, &[], false).is_none(),
+            classify_or_look_through(&reload_call, &llbc, &[], false).is_none(),
             "Get of argument 2 must not look through as Get of the receiver"
         );
         let arg0_caller = body_of(
             2,
             vec![bb(call_fun(6, vec![copy(0)], 1, 1)), bb(json!("Return"))],
         );
-        let arg0_call = match arg0_caller.body[0].term_ref(&llbc) {
+        let arg0_call = match arg0_caller.body()[0].term_ref(&llbc) {
             Ok(TermKind::Call { call, .. }) => call,
             other => panic!("expected arg0 wrapper Call, got {other:?}"),
         };
         assert!(
             matches!(
-                classify_or_look_through(arg0_call, &llbc, &[], false),
+                classify_or_look_through(&arg0_call, &llbc, &[], false),
                 Some((Leaf::Get, false))
             ),
             "Get of argument 0 still looks through as Get"
@@ -10813,7 +10989,7 @@ mod tests {
             bb(json!("Return")),
         ];
         match analyze(&body_of(32, blocks), &llbc) {
-            Err("calls-stack-sensitive-fn") => {}
+            Err(reason) if reason == "calls-stack-sensitive-fn" => {}
             Ok(Some(_)) => panic!("expected calls-stack-sensitive-fn, got accepted"),
             Ok(None) => panic!("expected calls-stack-sensitive-fn, got no bracket"),
             Err(reason) => panic!("expected calls-stack-sensitive-fn, got {reason}"),
@@ -11232,9 +11408,8 @@ mod tests {
         );
     }
 
-    /// A slot assigned only on one arm and read after the join is not
-    /// definitely assigned; bb0 gets its null-init. A pin that dominates
-    /// its get does not.
+    /// A dominating pin gets no bb0 null-init. An extra pin on one arm
+    /// and a `len - 1` read at the join is refused.
     #[test]
     fn erase_inits_slot_read_without_dominating_assign() {
         let llbc = stack_ops_llbc();
@@ -11246,7 +11421,7 @@ mod tests {
                 super::local_place_json(slot_local, &ty()),
                 super::null_ptr_rvalue(&ty()),
             );
-            erased.body[0]
+            erased.body()[0]
                 .statements
                 .iter()
                 .any(|stmt| stmt.kind_value() == &expected)
@@ -11290,20 +11465,12 @@ mod tests {
                 bb(json!("Return")),
             ],
         );
-        let erased = match erase_shadow_stack(&fd, &correlated, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected accepted erase, got no bracket"),
-            Err(reason) => panic!("expected accepted erase, got {reason}"),
-        };
-        let base = n_locals as usize;
-        assert!(
-            bb0_inits_slot(&erased, base + 1),
-            "a correlated extra-pin read after the join must null-init that slot at bb0"
-        );
-        assert!(
-            !bb0_inits_slot(&erased, base),
-            "the dominating first pin must not null-init at bb0"
-        );
+        match erase_shadow_stack(&fd, &correlated, &llbc) {
+            Err(reason) if reason == "relative-get-below-join" => {}
+            Ok(Some(_)) => panic!("expected relative-get-below-join, got accepted"),
+            Ok(None) => panic!("expected relative-get-below-join, got no bracket"),
+            Err(reason) => panic!("expected relative-get-below-join, got {reason}"),
+        }
     }
 
     /// Two-phase walk: the short arm reaches the join first. After the join
@@ -12044,7 +12211,7 @@ mod tests {
             let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) else {
                 continue;
             };
-            if callee_path(call, &llbc)
+            if callee_path(&call, &llbc)
                 .as_deref()
                 .is_some_and(|p| p.rsplit("::").next() == Some("push_roots"))
             {
@@ -12195,7 +12362,7 @@ mod tests {
             .iter()
             .filter_map(|bb| match bb.term_ref(llbc) {
                 Ok(TermKind::Call { call, .. }) => {
-                    super::callee_path(call, llbc).filter(|path| path.contains("RootedItems"))
+                    super::callee_path(&call, llbc).filter(|path| path.contains("RootedItems"))
                 }
                 _ => None,
             })
@@ -13143,6 +13310,77 @@ mod tests {
         }
     }
 
+    /// `expand_one_pop_roots` restores only writes that ran after
+    /// `push_roots` published the slice. An earlier store already belongs to
+    /// both the live slice and the later shadow-stack snapshot.
+    #[test]
+    fn erase_copy_range_ignores_stores_before_slice_publish() {
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
+                    null,
+                    null,
+                    opaque_fun(5, &["pyre_object", "gc_roots", "shadow_stack_copy_range"], json!("Opaque"))
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        llbc.mark_stack_sensitive_fns_complete();
+        let copy = copy_local;
+        let before_publish = body_of_args(
+            1,
+            8,
+            vec![
+                bb(call_fun(1, vec![], 2, 1)),
+                bb_stmts(
+                    vec![assign_place(
+                        index_place(1, usize_lit(0)),
+                        json!({"Use": [copy(5), "Yes"]}),
+                    )],
+                    call_fun(2, vec![copy(1)], 3, 2),
+                ),
+                bb(call_fun(5, vec![copy(3), copy(1)], 7, 3)),
+                bb(drop_local(2, 4)),
+                bb(json!("Return")),
+            ],
+        );
+        match analyze(&before_publish, &llbc) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected pre-publish store to be accepted, got {reason}"),
+        }
+
+        let after_publish = body_of_args(
+            1,
+            8,
+            vec![
+                bb(call_fun(1, vec![], 2, 1)),
+                bb(call_fun(2, vec![copy(1)], 3, 2)),
+                bb_stmts(
+                    vec![assign_place(
+                        index_place(1, usize_lit(0)),
+                        json!({"Use": [copy(5), "Yes"]}),
+                    )],
+                    call_fun(5, vec![copy(3), copy(1)], 7, 3),
+                ),
+                bb(drop_local(2, 4)),
+                bb(json!("Return")),
+            ],
+        );
+        match analyze(&after_publish, &llbc) {
+            Err(reason) if reason == "copy-range-after-unmirrored-store" => {}
+            Ok(Some(_)) => panic!("expected post-publish store refusal, got accepted"),
+            Ok(None) => panic!("expected post-publish store refusal, got no bracket"),
+            Err(reason) => panic!("expected post-publish store refusal, got {reason}"),
+        }
+    }
+
     fn cached_slot_llbc(funs: Vec<Value>) -> Llbc {
         let file = json!({
             "charon_version": "t",
@@ -13213,9 +13451,9 @@ mod tests {
             Ok(None) => panic!("expected cached-slot erase, got no bracket"),
             Err(reason) => panic!("expected cached-slot erase, got {reason}"),
         };
-        for block in &erased.body {
+        for block in erased.body() {
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) {
-                let path = callee_path(call, llbc).unwrap_or_default();
+                let path = callee_path(&call, llbc).unwrap_or_default();
                 assert!(
                     !path.contains("slot_from_cached") && !path.contains("slot_top_ref"),
                     "cached-slot resolve/reload must leave the jitcode: {path}"
@@ -13227,8 +13465,8 @@ mod tests {
                 matches!(
                     stmt.stmt_kind_ref(),
                     Ok(StmtKind::Assign(place, Rvalue::Use(op, _)))
-                        if place_local(place) == Some(0)
-                            && operand_local(op) == Some(frame_local)
+                        if place_local(&place) == Some(0)
+                            && operand_local(&op) == Some(frame_local)
                 )
             })
         });
@@ -13324,9 +13562,9 @@ mod tests {
         let fd = llbc.fn_by_id(4).expect("subject");
         let body = fd.unstructured().expect("stripped body");
         let erased = assert_reload_answers_frame(fd, &body, &llbc, 1);
-        for block in &erased.body {
+        for block in erased.body() {
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
-                let path = callee_path(call, &llbc).unwrap_or_default();
+                let path = callee_path(&call, &llbc).unwrap_or_default();
                 assert!(
                     !path.contains("through_slot"),
                     "erased wrapper call must leave the jitcode: {path}"
@@ -13376,7 +13614,7 @@ mod tests {
         };
         let leftover = erased.body().iter().any(|block| {
             matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
-                if callee_path(call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
+                if callee_path(&call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
         });
         assert!(!leftover, "cached-slot leaves must leave the jitcode");
     }
@@ -13412,12 +13650,12 @@ mod tests {
         };
         let leftover = erased.body().iter().any(|block| {
             matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
-                if callee_path(call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
+                if callee_path(&call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
         });
         assert!(!leftover, "cached-slot leaves must leave the jitcode");
         let keeps_callee = erased.body().iter().any(|block| {
             matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
-                if callee_path(call, &llbc).is_some_and(|p| p.contains("touch_frame")))
+                if callee_path(&call, &llbc).is_some_and(|p| p.contains("touch_frame")))
         });
         assert!(keeps_callee, "the reloaded frame flows to the callee");
     }
@@ -13519,9 +13757,9 @@ mod tests {
             Ok(None) => panic!("expected cached-slot erase, got no bracket"),
             Err(reason) => panic!("expected cached-slot erase, got {reason}"),
         };
-        for block in &erased.body {
+        for block in erased.body() {
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
-                let path = callee_path(call, &llbc).unwrap_or_default();
+                let path = callee_path(&call, &llbc).unwrap_or_default();
                 assert!(
                     !path.contains("slot_from_cached")
                         && !path.contains("slot_top_ref")
@@ -13584,7 +13822,7 @@ mod tests {
         let llbc = cached_slot_llbc(funs);
         let fd = llbc.fn_by_id(5).expect("subject");
         let body = fd.unstructured().expect("stripped body");
-        let kept = erase_or_keep(fd, body, &llbc);
+        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
         assert!(
             !no_call_path_contains(&kept, &llbc, "warm_enter"),
             "a reload beside unmodeled work is not a ReloadTop wrapper"
@@ -13616,7 +13854,7 @@ mod tests {
             !matches!(
                 block.term_ref(llbc),
                 Ok(TermKind::Call { call, .. })
-                    if callee_path(call, llbc).is_some_and(|p| p.contains(needle))
+                    if callee_path(&call, llbc).is_some_and(|p| p.contains(needle))
             )
         })
     }
@@ -13832,8 +14070,8 @@ mod tests {
                 matches!(
                     stmt.stmt_kind_ref(),
                     Ok(StmtKind::Assign(place, Rvalue::Use(op, _)))
-                        if place_local(place) == Some(0)
-                            && operand_local(op) == Some(1)
+                        if place_local(&place) == Some(0)
+                            && operand_local(&op) == Some(1)
                 )
             })
         });
@@ -13942,5 +14180,46 @@ mod tests {
             Ok(Some(_)) => panic!("slot-handle method push must not erase"),
             Err(reason) => panic!("slot-handle method push must stay unclassified, got {reason}"),
         }
+    }
+
+    /// `enter_recursive_frame` / `enter_native_dispatch` package a leftover
+    /// index in the returned guard; Drop of that dest rewinds. Harvest must
+    /// not mark them leaves-above, and owned-scope must see the packaging.
+    #[test]
+    fn enter_recursive_frame_packages_leftover_index_as_owned_scope() {
+        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+            return;
+        };
+        ensure_stack_sensitive_fns(llbc);
+        let mut found = 0;
+        for fd in llbc.iter_local_fns() {
+            let p = fd.item_meta.name_path_str();
+            let leaf = p.rsplit("::").next().unwrap_or("");
+            if !matches!(leaf, "enter_recursive_frame" | "enter_native_dispatch") {
+                continue;
+            }
+            found += 1;
+            let identity = crate::front::mir::scope_owner_identity(llbc, fd);
+            let effect = callee_effect_of(llbc, &identity);
+            assert!(
+                !effect.leaves_above,
+                "{p} leftover is dest Drop, not leaves_above: {}",
+                effect.describe()
+            );
+            assert!(
+                effect.returns_index,
+                "{p} returns the stored index: {}",
+                effect.describe()
+            );
+            assert!(
+                crate::front::mir::fn_returns_owned_scope(llbc, fd.def_id),
+                "{p} packages leftover index in the returned guard"
+            );
+        }
+        assert!(
+            found >= 2,
+            "enter_recursive_frame / enter_native_dispatch must be in the interpreter artefact"
+        );
     }
 }

@@ -27553,12 +27553,13 @@ mod tests {
 
     /// `rordereddict.py` `DICTENTRY` inlines `ObjectKey` at offset 0
     /// (`lltype.py` `_first_struct`). `mark_deleted` stores
-    /// `e.key = K::dummy()` as leaf FieldWrites. ObjectKey is the
+    /// `e.key = K::dummy()` with `InteriorPtrRepr.rtype_setattr` (`rptr.py`), hence leaf
+    /// `setinteriorfield` operations. ObjectKey is the
     /// pointer-only wrapper (`repr(transparent)` over `PyObjectRef`);
     /// the interned digest is `Entry.f_hash` (`rclass.py`
     /// `mangled_name`), not nested `key.hash` (`lltype.py` `_nofield`).
     #[test]
-    fn objectkey_mark_deleted_fieldwrite_hash_not_key_hash() {
+    fn objectkey_mark_deleted_interiorfieldwrite_hash_not_key_hash() {
         use crate::model::OpKind;
 
         let Some(object) = crate::test_support::load_ullbc_if_present(
@@ -27584,30 +27585,35 @@ mod tests {
             .iter()
             .find(|f| f.name.contains("mark_deleted") && f.name.contains("ObjectKey"))
             .unwrap_or_else(|| panic!("expected ObjectKey mark_deleted spec, got {names:?}"));
-        let writes: Vec<&str> = mark_deleted
+        let writes: Vec<(&str, bool)> = mark_deleted
             .graph()
             .blocks
             .iter()
             .flat_map(|b| &b.operations)
             .filter_map(|op| match &op.kind {
-                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                OpKind::InteriorFieldWrite { field, .. } => Some((field.name.as_str(), true)),
+                OpKind::FieldWrite { field, .. } => Some((field.name.as_str(), false)),
                 _ => None,
             })
             .collect();
         assert!(
-            writes.iter().any(|name| *name == "f_hash"),
-            "ObjectKey mark_deleted FieldWrite f_hash, got {writes:?}"
+            writes
+                .iter()
+                .any(|(name, interior)| *name == "f_hash" && *interior),
+            "ObjectKey mark_deleted InteriorFieldWrite f_hash, got {writes:?}"
         );
         assert!(
-            writes.iter().any(|name| *name == "key"),
-            "ObjectKey mark_deleted FieldWrite key, got {writes:?}"
+            writes
+                .iter()
+                .any(|(name, interior)| *name == "key" && *interior),
+            "ObjectKey mark_deleted InteriorFieldWrite key, got {writes:?}"
         );
         assert!(
-            writes.iter().all(|name| *name != "key.hash"),
-            "ObjectKey mark_deleted must not FieldWrite key.hash, got {writes:?}"
+            writes.iter().all(|(name, _)| *name != "key.hash"),
+            "ObjectKey mark_deleted must not store key.hash, got {writes:?}"
         );
         assert!(
-            writes.iter().all(|name| *name != "obj"),
+            writes.iter().all(|(name, _)| *name != "obj"),
             "pointer-only ObjectKey has no obj field, got {writes:?}"
         );
     }

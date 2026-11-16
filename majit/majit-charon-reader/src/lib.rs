@@ -465,11 +465,13 @@ fn present_named<'a, T>(
 impl Llbc {
     /// Load and parse a `.llbc` / `.ullbc` JSON file.
     ///
-    /// The file is memory-mapped and function bodies keep ranges into the
-    /// mapping. The caller must not truncate or rewrite the file in place
-    /// while the returned `Llbc` is alive. Replace it by rename instead.
-    /// On Windows a mapped destination cannot be replaced until this `Llbc`
-    /// is dropped.
+    /// The file is memory-mapped while the document is deserialized; function
+    /// bodies keep file offsets into that mapping. [`Llbc::release_mapped_backings`]
+    /// drops the mapping so later readers read the range from the file handle
+    /// opened here. The caller must not truncate or rewrite the file in place
+    /// while the returned `Llbc` is alive. Replace it by rename instead. On
+    /// Windows a mapped destination cannot be replaced until the mapping is
+    /// dropped.
     #[allow(unsafe_code)]
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SchemaError> {
         let file = std::fs::File::open(path.as_ref()).map_err(SchemaError::Io)?;
@@ -481,8 +483,9 @@ impl Llbc {
         // temp file and `os.replace` it — so a mapped file is never
         // truncated or rewritten while a reader holds it
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(SchemaError::Io)?;
+        let file = std::sync::Arc::new(file);
         let backing = std::sync::Arc::new(raw_body::Backing::Mapped(map));
-        raw_body::with_parse_backing(&backing, || Self::from_slice(&backing))
+        raw_body::with_parse_backing(&file, &backing, || Self::from_slice(&backing))
     }
 
     /// Parse a `.llbc` / `.ullbc` artefact from an in-memory byte slice.
@@ -1529,6 +1532,31 @@ impl Llbc {
         }
     }
 
+    /// Drop each `FunDecl` body's live file mapping so the artefact mmap can
+    /// munmap. Later [`FunDecl::unstructured`] re-reads that body's JSON range
+    /// from the file handle opened at [`Llbc::load`]. `translator.py` keeps the
+    /// function object, not a copy of its bytecode; the mapping is the extra
+    /// retained cost here.
+    pub fn release_mapped_backings(&self) {
+        for fd in self.iter_fun_decls() {
+            // Fill `has_unstructured_body`'s OnceLock from the live mapping
+            // so later call-site queries do not reopen the file for the
+            // variant key.
+            let _ = fd.has_unstructured_body();
+            if let Some(body) = &fd.body {
+                body.release_mapping();
+            }
+        }
+        if let Some(rows) = self.target_fun_decls() {
+            for fd in rows.iter().flatten() {
+                let _ = fd.has_unstructured_body();
+                if let Some(body) = &fd.body {
+                    body.release_mapping();
+                }
+            }
+        }
+    }
+
     /// Iterate over every present `GlobalDecl` (skipping opaque `null`
     /// entries).  Used by the hint harvester to read the macro-emitted
     /// `_elidable_function_<NAME>` / `_jit_*_<NAME>` marker consts.
@@ -2352,5 +2380,58 @@ mod tests {
         assert_eq!(assoc.trait_id, Some(1));
         assert_eq!(assoc.assoc, Some(serde_json::json!({"name":"Item"})));
         assert_eq!(assoc.value, Some(serde_json::json!({"Deduplicated":4})));
+    }
+
+    #[test]
+    fn release_mapped_backings_rereads_the_body_range() {
+        let doc = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [{"Ident": ["f", 0]}],
+                        "span": {"Deduplicated": 0},
+                        "source_text": null,
+                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                        "is_local": true
+                    },
+                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Deduplicated": 0}},
+                    "body": {"Unstructured": {
+                        "span": {"Deduplicated": 0},
+                        "locals": {"arg_count": 0, "locals": []},
+                        "body": [{
+                            "statements": [],
+                            "terminator": {"span": {"Deduplicated": 0}, "kind": "Return"},
+                            "kind": "Regular"
+                        }]
+                    }}
+                }]
+            }
+        });
+        let path = std::env::temp_dir().join(format!(
+            "llbc-release-mapped-{}-{}.ullbc",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let llbc = Llbc::load(&path).expect("load");
+        let before = llbc.fn_by_id(0).unwrap().body.as_ref().unwrap().get();
+        assert!(before.contains("Unstructured"));
+        llbc.release_mapped_backings();
+        let after = llbc.fn_by_id(0).unwrap().body.as_ref().unwrap().get();
+        assert_eq!(before, after);
+        let body = llbc
+            .fn_by_id(0)
+            .unwrap()
+            .unstructured()
+            .expect("body after release");
+        assert_eq!(body.body().len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }

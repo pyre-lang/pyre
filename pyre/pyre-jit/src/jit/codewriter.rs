@@ -18348,6 +18348,32 @@ impl CodeWriter {
                 head_block_range_meta.push((k, has_end));
             }
         }
+        let continuation_index_base = combined_indices.len();
+        let mut continuation_entries = Vec::new();
+        for entry in inline_call_continuations {
+            let mut call_index = None;
+            for (start, end) in
+                labeled_block_insn_ranges(&ssarepr, std::slice::from_ref(&entry.block))
+            {
+                for idx in start..end.unwrap_or(ssarepr.insns.len()) {
+                    if matches!(&ssarepr.insns[idx], super::flatten::Insn::Op {
+                        opname, result: Some(result), ..
+                    } if opname.starts_with("inline_call_")
+                        && result.kind == Kind::Ref && result.index == entry.result_color)
+                    {
+                        call_index = Some(idx);
+                        break;
+                    }
+                }
+                if call_index.is_some() {
+                    break;
+                }
+            }
+            if let Some(idx) = call_index {
+                combined_indices.push(idx);
+                continuation_entries.push(entry);
+            }
+        }
         let (mut jitcode, combined_bytes) = {
             let mut asm = self.assembler.borrow_mut();
             assembler.finish_with_positions_from(&mut *asm, ssarepr, &combined_indices, num_regs)
@@ -22410,9 +22436,12 @@ mod tests {
         let mut walker_after_call_pc_indices = vec![None; code.instructions.len()];
         walker_after_call_pc_indices[reachable_pc] = Some(after_call_idx);
 
-        let pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
-            vec![vec![(1, DEAD_ARG, 0)]; code.instructions.len()];
-        let (_, after_call_post_merge, _, _) = filter_liveness_in_place(
+        // The argument color is a frame color of the call's own opcode
+        // start only; the fallthrough coordinate no longer holds it.
+        let mut pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
+            vec![Vec::new(); code.instructions.len()];
+        pcdep_color_slots[reachable_pc] = vec![(1, DEAD_ARG, 0)];
+        let (_, after_call_post_merge, _, _, _) = filter_liveness_in_place(
             &mut ssarepr,
             &code,
             &pcdep_color_slots,

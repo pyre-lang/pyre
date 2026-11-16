@@ -5122,130 +5122,94 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
                     .iter()
                     .map(|op| opref_concrete(ctx.trace_ctx.concrete_of_opref(*op)))
                     .collect();
-                let inline_w_code = green_types
-                    .iter()
-                    .zip(green_values.iter())
-                    .find_map(|(spec, value)| {
-                        matches!(majit_ir::green_type_to_ir(*spec), Type::Ref)
-                            .then_some(*value as usize)
-                            .filter(|&v| v != 0)
-                    })
-                    .unwrap_or(0);
-                let callee_frame = red_ops.first().copied().unwrap_or(OpRef::NONE);
-                let callee_ec = red_ops.get(1).copied().unwrap_or(OpRef::NONE);
-                let is_being_profiled = greens_i.get(1).is_some_and(|opref| {
-                    matches!(
-                        ctx.trace_ctx.concrete_of_opref(*opref),
-                        Some(Value::Int(n)) if n != 0
-                    )
-                });
-                // Replay: `ChangeFrame` left the child MIFrame. Pop it
-                // instead of `perform_call` a second time.
-                if let Some(replayed) = inline_call::take_replayed_subwalk(ctx, op.pc) {
-                    crate::state::note_inline_subwalk_end();
-                    return Ok(Some(finish_recursive_inline(
+                // Replay after a nested SubWalkDriver yield: the first
+                // entry already `perform_call`ed. Do not push a second
+                // portal `MIFrame`.
+                if let Some(done) = inline_call::take_completed_nested_subwalk(ctx, op.pc) {
+                    let walked = match done {
+                        Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
+                        Err(error) => {
+                            close_nested_recursive_portal(true);
+                            return Err(error);
+                        }
+                        Ok(outcome) => outcome,
+                    };
+                    match finish_recursive_inline(
+                        ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
+                    )? {
+                        Some(r) => return Ok(Some(r)),
+                        None => {
+                            // Nested merge point closed the frame without a
+                            // portal leave. Record `do_recursive_call(
+                            // assembler_call=True)` via the tail, then
+                            // `leave_portal_frame`.
+                            leave_portal_after_assembler.armed = true;
+                        }
+                    }
+                } else {
+                    // pyjitpl.py `_opimpl_recursive_call`: `perform_call(portal_code, allboxes, greenkey=greenboxes)`.
+                    // `get_uhash` → `id_or_identityhash` / `_find_shadow`. Hash
+                    // the reloaded key, then reload again before the log clone.
+                    pin.reload(&mut live);
+                    let hash = live.get_uhash();
+                    pin.reload(&mut live);
+                    let _subwalk_jd = crate::state::note_inline_subwalk_start(
+                        (hash, live.clone()),
+                        Some(index),
+                        &recursive_call_argboxes(
+                            &int_args,
+                            &int_concretes,
+                            &ref_args,
+                            &ref_concretes,
+                            &float_args,
+                            &float_concretes,
+                        ),
+                        ctx.walk_jitcode_index(),
+                        op.next_pc,
+                    );
+                    let inline_w_code = recursive_call_inline_w_code(ctx, jd_index, greens_r);
+                    // `perform_call(portal_code)` raises `ChangeFrame`;
+                    // `finishframe` / `make_result_of_lastop` write the dest.
+                    // An unlowered op aborts; it does not residualize
+                    // `recursive_call_*`.
+                    inline_call::keep_residual_recordings_across_suspend::<Sym>();
+                    inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
+                    let walked = match inline_call::run_driver_portal_subwalk(
                         ctx,
-                        op,
-                        dst,
-                        dst_bank,
-                        replayed?,
-                        callee_frame,
-                        callee_ec,
-                        inline_w_code as *const (),
-                        is_being_profiled,
-                        None,
-                    )?));
-                }
-                // pyjitpl.py `_opimpl_recursive_call`: `perform_call(portal_code, allboxes, greenkey=greenboxes)`.
-                // `get_uhash` → `id_or_identityhash` / `_find_shadow`. Hash
-                // the reloaded key, then reload again before the log clone.
-                pin.reload(&mut live);
-                let hash = live.get_uhash();
-                pin.reload(&mut live);
-                // `newframe(portal_code, greenkey)` is a Python portal
-                // MIFrame (`walk_generator_resume`), not a transparent
-                // helper. Helper kind leaves `inline_w_code == 0`, so a
-                // nested eval-loop merge reads the caller's pycode and can
-                // CloseLoop the outer drain at the inner CALL.
-                let subwalk_jd = crate::state::note_inline_subwalk_start(
-                    (hash, live.clone()),
-                    Some(index),
-                    &recursive_call_argboxes(
+                        op.pc,
+                        &body,
                         &int_args,
                         &int_concretes,
                         &ref_args,
                         &ref_concretes,
                         &float_args,
-                        &float_concretes,
-                    ),
-                    ctx.walk_jitcode_index(),
-                    op.next_pc,
-                );
-                let portal_site = inline_call::python_portal_subwalk_site(
-                    ctx,
-                    op.pc,
-                    ctx.fbw_mode.inline_subwalk,
-                );
-                let walked = match inline_call::run_sub_jitcode_walk_from(
-                    ctx,
-                    op.pc,
-                    0,
-                    &body,
-                    &int_args,
-                    &int_concretes,
-                    &ref_args,
-                    &ref_concretes,
-                    &float_args,
-                    &[],
-                    &[],
-                    inline_w_code,
-                    inline_call::SubwalkFrameKind::PythonPortal(portal_site),
-                ) {
-                    // `popframe` records `LEAVE_PORTAL_FRAME`. The raise has
-                    // already left `_interpret`, so the close must not run.
-                    Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
-                    // `ChangeFrame`: the child MIFrame stays until the
-                    // driver finishes it (`pyjitpl.py` `perform_call`).
-                    Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
-                    other => other,
-                };
-                // `opimpl_jit_merge_point` depth>0: `finishframe` then
-                // `do_recursive_call(assembler_call=True)` then
-                // `leave_portal_frame`. Defer the leave until the
-                // CALL_ASSEMBLER is recorded (`walk_generator_resume`).
-                let deferred_portal_leave = if let Some(jd_no) = subwalk_jd {
-                    match &walked {
-                        Ok(DispatchOutcome::SubLoopCalleeCallAssembler { .. }) => {
-                            if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                                let meta = driver.meta_interp_mut();
-                                if meta.framestack.frames.len() >= 2 {
-                                    let _ = meta.finishframe(None, false);
-                                }
-                            }
-                            ctx.clear_last_exc_value();
-                            Some(jd_no)
+                        inline_w_code,
+                    ) {
+                        // `popframe` records `LEAVE_PORTAL_FRAME`. The raise has
+                        // already left `_interpret`, so the close must not run.
+                        Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
+                        // Nested driver still owns the portal `MIFrame`
+                        // `note_inline_subwalk_start` pushed. Close it when
+                        // the completed child is replayed.
+                        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+                        other => other,
+                    };
+                    let walked = match walked {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            close_nested_recursive_portal(true);
+                            return Err(error);
                         }
-                        _ => {
-                            crate::state::note_inline_subwalk_end();
-                            None
+                    };
+                    match finish_recursive_inline(
+                        ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
+                    )? {
+                        Some(r) => return Ok(Some(r)),
+                        None => {
+                            leave_portal_after_assembler.armed = true;
                         }
                     }
-                } else {
-                    None
-                };
-                let walked = walked?;
-                return Ok(Some(finish_recursive_inline(
-                    ctx,
-                    op,
-                    dst,
-                    dst_bank,
-                    walked,
-                    callee_frame,
-                    callee_ec,
-                    inline_w_code as *const (),
-                    is_being_profiled,
-                    deferred_portal_leave,
-                )?));
+                }
             }
         }
     }
@@ -5746,12 +5710,11 @@ fn finish_recursive_inline<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
     walked: DispatchOutcome,
-    callee_frame: OpRef,
-    callee_ec: OpRef,
-    w_code: *const (),
-    is_being_profiled: bool,
-    deferred_portal_leave: Option<usize>,
-) -> Result<(DispatchOutcome, usize), DispatchError> {
+    greens_i: &[OpRef],
+    greens_r: &[OpRef],
+    reds_r: &[OpRef],
+    jd_index: usize,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     match walked {
         DispatchOutcome::SubReturn { result } => {
             close_nested_recursive_portal(true);
@@ -5769,29 +5732,48 @@ fn finish_recursive_inline<Sym: WalkSym>(
                 op.next_pc,
             )))
         }
-        DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
-            // `opimpl_jit_merge_point` else: `do_recursive_call(
-            // assembler_call=True)` records CALL_ASSEMBLER in the caller
-            // (`walk_generator_resume`) and continues that caller. Passing
-            // the outcome out of a helper residualizes the whole CALL.
-            if callee_frame == OpRef::NONE || callee_ec == OpRef::NONE || w_code.is_null() {
-                inline_call::record_deferred_portal_leave(deferred_portal_leave);
+        DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc }
+            if jd_index == crate::state::PyreJitState::PYPYJIT_JD_INDEX
+                && reds_r.len() >= 2
+                && !greens_r.is_empty() =>
+        {
+            // `opimpl_jit_merge_point` (`portal_call_depth != 0`):
+            // `finishframe(None, leave_portal_frame=False)` then
+            // `do_recursive_call(..., assembler_call=True)` then
+            // `leave_portal_frame`.
+            close_nested_recursive_portal(false);
+            ctx.clear_last_exc_value();
+            let frame_box = reds_r[0];
+            let ec_box = reds_r[1];
+            let w_code = opref_known_i64(ctx, greens_r[0]).unwrap_or(0) as *const ();
+            let is_being_profiled = greens_i
+                .get(1)
+                .copied()
+                .and_then(|op| opref_known_i64(ctx, op))
+                .is_some_and(|value| value != 0);
+            if w_code.is_null()
+                || !inline_call::loop_callee_portal_call_can_record(
+                    ctx, frame_box, w_code, target_pc,
+                )
+            {
+                inline_call::record_deferred_portal_leave(Some(jd_index));
                 return Err(DispatchError::callee_inline_unsupported(op.pc));
             }
+            // `get_assembler_token` (`warmstate.py`) hashes the Ref green
+            // and can collect. Pin the nursery `W_Code` and adopt the slot.
+            let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
             let token = match token {
                 Some(token) => Some(token),
-                None => {
-                    let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
-                    portal_assembler_token(pin.save(), target_pc, is_being_profiled)
-                }
+                None => portal_assembler_token(pin.save(), target_pc, is_being_profiled),
             };
+            let w_code = pin.get() as *const ();
             let emitted = inline_call::emit_walker_loop_callee_call_assembler(
                 ctx,
                 op,
                 dst_bank,
                 dst,
-                callee_frame,
-                callee_ec,
+                frame_box,
+                ec_box,
                 0,
                 token,
                 target_pc,
@@ -5801,14 +5783,29 @@ fn finish_recursive_inline<Sym: WalkSym>(
                 None,
                 None,
                 None,
-            );
-            inline_call::record_deferred_portal_leave(deferred_portal_leave);
-            match emitted? {
-                Some(outcome) => Ok(outcome),
-                None => Err(DispatchError::callee_inline_unsupported(op.pc)),
-            }
+            )?;
+            inline_call::record_deferred_portal_leave(Some(jd_index));
+            Ok(Some(emitted.ok_or_else(|| {
+                DispatchError::callee_inline_unsupported(op.pc)
+            })?))
         }
-        other => Ok((other, op.next_pc)),
+        DispatchOutcome::SubLoopCalleeCallAssembler { .. }
+            if jd_index != crate::state::PyreJitState::PYPYJIT_JD_INDEX =>
+        {
+            // `MIFrame.opimpl_jit_merge_point` nested arm: `portal_call_depth != 0`.
+            // `MetaInterp.finishframe(None, leave_portal_frame=False)`, then
+            // `do_recursive_call(..., assembler_call=True)` (`direct_assembler_call`)
+            // with this driver's reds, then `leave_portal_frame`.
+            // `Ok(None)` falls through to the assembler tail; the caller records
+            // `leave_portal_frame` after that call.
+            close_nested_recursive_portal(false);
+            ctx.clear_last_exc_value();
+            Ok(None)
+        }
+        other => {
+            close_nested_recursive_portal(true);
+            Ok(Some((other, op.next_pc)))
+        }
     }
 }
 
@@ -6628,6 +6625,27 @@ pub fn walk<Sym: WalkSym>(
                             ctx.live_after_jit_pc,
                             effects_at_step,
                         )
+                        .or_else(|| {
+                            // Nested abort whose missing value lives in a
+                            // callee jitcode (`crossed_inline_subwalk`). This
+                            // frame's banks are complete. The CALL has not
+                            // published `live_after`, so the helper-gap pc is
+                            // None: latching `next_pc` would skip it.
+                            // `abort_latch_resume_pc` re-runs the CALL when
+                            // dest is unwritten. Entry replay of the whole
+                            // function would re-apply earlier residuals
+                            // (`run_blackhole_interp_to_cancel_tracing`).
+                            // Missing-value classes only: a complete-image
+                            // helper abort converts the helper MIFrame
+                            // (`effectful_helper_abort_does_not_latch_enclosing_call_start`).
+                            if ctx.session.borrow().crossed_inline_subwalk
+                                && !error.leaves_complete_image()
+                            {
+                                Some(residual_call::abort_latch_resume_pc(ctx, opcode_position))
+                            } else {
+                                None
+                            }
+                        })
                     } else {
                         Some(residual_call::abort_latch_resume_pc(ctx, opcode_position))
                     };
@@ -11179,6 +11197,12 @@ pub fn py_unit_is_cache(frame: usize, pc: usize) -> bool {
 ///
 /// The success-path push of that dest sits above GET_ITER's two slots; pop
 /// it so the rewound `FOR_ITER` still peeks the iterator.
+///
+/// Residual (`rlib/jit.py` `dont_look_inside`): compiled-loop CRN park
+/// (`pyjitpl.py` `_establish_nullity`) is JIT-dispatch, and the helper
+/// lives outside the interpreter minting closure.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
 pub fn rewind_foriter_cache_park(frame: &mut pyre_interpreter::pyframe::PyFrame) -> bool {
     let next = frame.next_instr();
     let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
@@ -11250,6 +11274,11 @@ fn foriter_header_for_null_tos_park(
 /// `YIELD_VALUE` has a one-unit CACHE pad. Compiled-loop CRN parks on
 /// that CACHE (`next` is not `RESUME`); `owning_instruction` walks it
 /// back to the yield. A specialised `RESUME_CHECK` is the same park.
+///
+/// Residual (`rlib/jit.py` `dont_look_inside`): same JIT-dispatch
+/// boundary as [`rewind_foriter_cache_park`].
+#[inline(never)]
+#[majit_macros::dont_look_inside]
 pub fn push_resume_send_none_if_parked(frame: &mut pyre_interpreter::pyframe::PyFrame) -> bool {
     let next = frame.next_instr();
     let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());

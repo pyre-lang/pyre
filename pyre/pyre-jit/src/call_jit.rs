@@ -4441,6 +4441,27 @@ fn bridge_resolution_from_bool(compiled_continue: bool) -> BridgeResolution {
     }
 }
 
+/// `jitexc.py ExitFrameWithExceptionRef` after `abort_trace`.
+///
+/// `abort_trace` / `compile_exit_frame_with_exception` allocate;
+/// `GUARD_EXC_VALUE` is the walked park (`GuardExcRoot` /
+/// `llmodel.py grab_exc_value`). The Copy inside the signal is
+/// from-space (`prepare_resume_from_failure` already re-reads the
+/// cell for the same reason). This is reached only from
+/// `prepare_resume_from_failure` (no except body runs), so the cell
+/// and the carried word name the same object.
+fn finished_exception_after_abort(copied: usize) -> BridgeResolution {
+    let live = majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|cell| cell.get());
+    let word = if live != 0 { live as usize } else { copied };
+    BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
+        word as PyObjectRef,
+    ))
+}
+
+/// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` →
+/// `convert_and_run_from_pyjitpl` on the live framestack. `compile.py
+/// handle_fail`'s `must_compile` arm never falls through to
+/// `resume_in_blackhole` from the deadframe; this mapping is that raise.
 fn bridge_resolution_from_abort_blackhole(
     resume: majit_metainterp::jitexc::PortalResume,
     driver: &mut majit_metainterp::JitDriver<pyre_jit_trace::state::PyreJitState>,
@@ -9111,7 +9132,7 @@ pub extern "C" fn bh_load_method_self_fn(
     if idx >= code.names.len() {
         return pyre_object::PY_NULL;
     }
-    let name = code.names[idx].as_ref();
+    let name = code.names.as_slice()[idx].as_ref();
     pyre_interpreter::eval::compute_load_method_bound(obj, attr, name)
 }
 

@@ -753,9 +753,19 @@ pub fn rebind_type_static_size_vtable(descr: &mut majit_jitcode::jitcode::BhDesc
 ///
 /// The correspondence maps a build-process address onto this process's
 /// address, and only when the two differ. A symbolic residual constant that
-/// is a key was replaced before any wrapper observed the body.
+/// is a key was replaced before any wrapper observed the body. Generated
+/// residual shims bind a `symbolic_fnaddr_for_path` hash whose path is in
+/// `GENERATED_RESIDUAL_SHIMS`; those hashes are not keys of the
+/// `jit_trace_fnaddrs` correspondence, so the path table is the second
+/// owner (`rebind_callinfo_func` already follows it).
 pub fn is_bound_symbolic_fnaddr(fnaddr: i64) -> bool {
-    FNADDR_CORRESPONDENCE.contains_key(&fnaddr)
+    if FNADDR_CORRESPONDENCE.contains_key(&fnaddr) {
+        return true;
+    }
+    if !majit_jitcode::codewriter::call::is_symbolic_fnaddr(fnaddr) {
+        return false;
+    }
+    symbolic_fnaddr_path(fnaddr).is_some_and(|path| runtime_fnaddr_by_path(path).is_some())
 }
 
 /// Resolve one build-process function address to this process's address.
@@ -3343,9 +3353,12 @@ mod tests {
         let mut jcs = vec![jitcode_with_str_consts(descs)];
         materialize_str_consts(&mut jcs);
         let addr = jcs[0].body().constants_r[0].get();
-        let wrapper =
-            pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new("__add__"));
-        assert_eq!(addr, wrapper as i64);
+        let wrapper = addr as pyre_object::PyObjectRef;
+        assert!(unsafe { pyre_object::unicodeobject::is_str(wrapper) });
+        assert_eq!(
+            unsafe { pyre_object::unicodeobject::w_str_get_wtf8(wrapper) },
+            rustpython_wtf8::Wtf8::new("__add__")
+        );
         let storage = unsafe { pyre_object::unicodeobject::w_str_storage(wrapper) } as i64;
         assert_ne!(addr, storage, "w_name is the wrapper, not the rstr payload");
     }

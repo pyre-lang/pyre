@@ -1097,7 +1097,7 @@ pub mod word_publish {
     impl WordAbi for rustpython_compiler_core::bytecode::oparg::LoadAttr {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        unsafe fn from_reg(reg: i64) -> Self {
             Self::from_u32(reg as u32)
         }
         fn into_reg(self) -> i64 {
@@ -1167,7 +1167,7 @@ pub mod word_publish {
     impl WordAbi for crate::eval::ContextSource {
         type Reg = i64;
         const IS_WORD: bool = false;
-        fn from_reg(reg: i64) -> Self {
+        unsafe fn from_reg(reg: i64) -> Self {
             super::context_source_arg(reg)
         }
         fn into_reg(self) -> i64 {
@@ -2799,9 +2799,10 @@ fn jit_stringbuilder_append(
     pyre_object::rbuilder::rbuilder_runtime::jit_ll_append_res0(builder, piece);
 }
 
-/// [`jit_trace_fnaddrs`] and the [`is_abi_unsound_argument_residual`] set,
-/// which the publication sites fill in one pass.
-fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
+/// [`jit_trace_fnaddrs`] and the [`is_abi_unsound_argument_residual`] /
+/// [`is_abi_unsound_result_residual`] sets, which the publication sites fill
+/// in one pass.
+fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     let mut entries = Vec::new();
     let mut abi_unsound_arguments = Vec::new();
     let mut abi_unsound_results = Vec::new();
