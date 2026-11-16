@@ -35,7 +35,7 @@ mod common;
 use common::{
     INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, interpreter_llbc, load_llbc, module_llbc,
     object_llbc, object_root_stack_touching_paths, shared_context, with_llbc_link_read,
-    with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
+    with_llbc_link_state, with_llbc_link_write, with_shared_lowering, with_shared_lowering_many,
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
@@ -149,7 +149,7 @@ fn lower_named_with_pytypes(
 /// close, and the word-ABI bridge whose argument is the guard's save_point
 /// word.
 fn is_close_leaf(s: &str) -> bool {
-    s == "root_scope_close_word" || s == "root_scope_close" || s == "root_scope_close_jit_abi"
+    s == "root_scope_close_word" || s == "root_scope_close"
 }
 
 /// Count calls whose path ends with `leaf`, over every block of the graph.
@@ -908,6 +908,15 @@ fn funccall_flat_from_args_bracket_is_scalar_replaced() {
     let llbc = interpreter_llbc();
     with_llbc_link_state(llbc, || {
         majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
+        let fd = fun_decl_named(llbc, "funccall_flat_from_args");
+        let body = fd
+            .unstructured()
+            .expect("funccall_flat_from_args has an unstructured body");
+        match shadow_stack_erase_status(llbc, fd, &body) {
+            Ok(true) => {}
+            Ok(false) => panic!("funccall_flat_from_args has no bracket to erase"),
+            Err(reason) => panic!("funccall_flat_from_args erase refused: {reason}"),
+        }
         let graph = lower_named(llbc, "funccall_flat_from_args");
         for leaf in [
             "push_roots",
@@ -1550,7 +1559,7 @@ fn residual_dict_operation_guard_ctor(kind: &OpKind) -> bool {
 
 /// ULLBC terminator whose callee is `Vec::index` of a `RangeFrom`.
 fn body_calls_vec_rangefrom_index(llbc: &Llbc, body: &Unstructured) -> bool {
-    for bb in &body.body {
+    for bb in body.body() {
         let Ok(TermKind::Call { call, .. }) = bb.term(llbc) else {
             continue;
         };

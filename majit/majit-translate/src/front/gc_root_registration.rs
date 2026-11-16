@@ -656,7 +656,7 @@ fn unique_assign_rvalue<'a>(
     found
 }
 
-fn drop_method_id(llbc: &Llbc, adt_id: u64) -> Option<u64> {
+pub(super) fn drop_method_id(llbc: &Llbc, adt_id: u64) -> Option<u64> {
     llbc.iter_fun_decls().find_map(|fd| {
         (fn_leaf(fd) == Some("drop")
             && impl_self_id(fd, llbc) == Some(adt_id)

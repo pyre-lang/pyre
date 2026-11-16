@@ -1556,6 +1556,17 @@ fn real_main() {
                     "listobject",
                     "w_list_getitem_inner",
                 ]),
+                // BUILD_MAP 0 residualises `build_map_from_empty_array` /
+                // NewEmptyDict. The portal never calls `newdict_empty` in
+                // source (`pyopcode.py BUILD_MAP` is `space.newdict()`;
+                // pyre's codewriter lowers the opcode to the residual), so
+                // the walker looks the body up by this graph key
+                // (`specialize.rs NEWDICT_DESCENT`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "dictmultiobject",
+                    "newdict_empty",
+                ]),
             ],
             // `support.py` `builtin_func_for_spec` / `inline_calls_to`
             // look the helper up under the single-segment impl name.
@@ -1600,13 +1611,6 @@ fn real_main() {
                         "call_jit",
                         "ll_portal_runner_shim",
                     ])),
-                    // `eval_current_frame_raw` inlines to this; five args are
-                    // `portalfunc_ARGS`. `rewrite_jit_merge_point` still
-                    // calls `ll_portal_runner_shim`.
-                    portal_enter: Some(majit_translate::CallPath::from_segments([
-                        "call",
-                        "recursive_portal_enter",
-                    ])),
                     greens: pypyjit_driver_layout::PYPYJIT_GREEN_VARS
                         .iter()
                         .map(|(name, _)| (*name).to_string())
@@ -1649,7 +1653,7 @@ fn real_main() {
                         "eval",
                         "ll_unpackiterable_portal_runner_shim",
                     ])),
-                    portal_enter: None,
+
                     greens: vec!["greenkey".to_string()],
                     reds: vec![],
                     green_kinds: vec![majit_ir::Type::Ref],
@@ -1675,7 +1679,7 @@ fn real_main() {
                         "eval",
                         "ll_generatorentry_portal_runner_shim",
                     ])),
-                    portal_enter: None,
+
                     greens: vec!["pycode".to_string()],
                     reds: vec!["gen".to_string(), "w_arg".to_string()],
                     green_kinds: vec![majit_ir::Type::Ref],
@@ -1705,7 +1709,7 @@ fn real_main() {
                         "eval",
                         "ll_tuple_hash_portal_runner_shim",
                     ])),
-                    portal_enter: None,
+
                     greens: vec!["w_type".to_string()],
                     reds: vec![],
                     green_kinds: vec![majit_ir::Type::Ref],

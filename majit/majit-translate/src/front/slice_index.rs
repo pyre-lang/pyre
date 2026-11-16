@@ -1271,6 +1271,7 @@ mod tests {
                 name: "slice".into(),
                 ty: ValueType::Ref(None),
                 class_root: Some("[*mut PyObject]".into()),
+                param: None,
             },
             slice.clone(),
         );
@@ -2646,6 +2647,7 @@ mod tests {
                 name: "args_w".into(),
                 ty: ValueType::Ref(None),
                 class_root: Some("[*mut PyObject]".into()),
+                param: None,
             },
             slice.clone(),
         );
@@ -3206,6 +3208,7 @@ mod tests {
                     name: "end".into(),
                     ty: ValueType::Unsigned,
                     class_root: None,
+                    param: None,
                 },
                 true,
             )
@@ -3232,10 +3235,10 @@ mod tests {
                 OpKind::Call {
                     target: CallTarget::FunctionPath {
                         segments: vec!["vec".into(), "Vec".into(), "index".into()],
+                        resolved_path: None,
                         fun_decl_id: None,
                         generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
-                        resolved_path: None,
                     },
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Ref(None),

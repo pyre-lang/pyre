@@ -12334,12 +12334,9 @@ impl<'a> Lowering<'a> {
                             .with_owner_declared_gc(owner_declared_gc)
                             .with_base_is_deref(true)
                             .with_host_index(host_index);
-                    if let Some(word) = self.llbc_scalar_field_word(
-                        &field_base_ty,
-                        host_index,
-                        &field_ty,
-                        dest_ty,
-                    ) {
+                    if let Some(word) =
+                        self.llbc_scalar_field_word(&field_base_ty, host_index, &field_ty, dest_ty)
+                    {
                         field = field.with_scalar_word(word);
                     }
                     self.emit_interior_field_write(

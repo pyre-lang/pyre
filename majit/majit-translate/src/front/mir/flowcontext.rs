@@ -542,11 +542,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// is `ITEM_TYPE` being a ContainerType (`rptr.py` `rtype_getitem`)
     /// at any depth.
     pub(in crate::front::mir) projection_base_depth: u32,
-    /// Results of calls whose declared type is a fat `&dyn` or `Box<dyn>`.
-    /// `FunctionGraph::set_return` carries one word, so
-    /// [`crate::front::dyn_fat`] splices these callees and reads `method_*`
-    /// from the metadata word of the fat field.
-    pub(in crate::front::mir) dyn_return_calls: Vec<Variable>,
     /// MIR locals bound by [`Lowering::is_prebuilt_once_lock_get_or_init`].
     /// Each holds the `&usize` a `OnceLock<usize>` singleton hands back, and
     /// its word is the registered GC object, so a later `*local as *mut T`
@@ -968,15 +963,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // (RPython `DictStrategy` instance / `history.getkind` of a Gc
         // Ptr): rustc still passes the pointer, and RPython method
         // `indirect_call` always has self. See [`fundecl_keeps_zst_self`].
-        let mut ty = input_param_value_type(
-            ty,
-            &local.ty,
-            llbc,
-            keep_zst_self,
-            i == 1,
-            tombstoned_leaves,
-        );
-        if residual_raw_addr && let Some(kind) = pass_by_value_multiword_kind(&local.ty, llbc) {
+        let mut ty =
+            input_param_value_type(ty, param_ty, llbc, keep_zst_self, i == 1, tombstoned_leaves);
+        if residual_raw_addr && let Some(kind) = pass_by_value_multiword_kind(param_ty, llbc) {
             ty = kind;
         }
         // Same membership as [`gc_mut_ref_param_locals`] /
@@ -1152,6 +1141,11 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         if class_root.as_deref() == Some("CCHARP") {
             stamp_as_ccharp(&var);
         }
+        let param = if len_slot.is_some() {
+            crate::model::InputParam::Data(i)
+        } else {
+            crate::model::InputParam::Whole(i)
+        };
         input_ops.push(SpaceOperation {
             result: Some(var.clone()),
             kind: OpKind::Input {
@@ -1804,6 +1798,7 @@ impl<'a> Lowering<'a> {
                 static_addrs.error_carrier,
                 self_dont_look_inside,
             );
+        let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);
         let slice_next_iter = slice_next_iters(body, llbc);
@@ -2115,6 +2110,11 @@ impl<'a> Lowering<'a> {
             if class_root.as_deref() == Some("CCHARP") {
                 stamp_as_ccharp(&var);
             }
+            let param = if len_slot.is_some() {
+                crate::model::InputParam::Data(i)
+            } else {
+                crate::model::InputParam::Whole(i)
+            };
             input_ops.push(SpaceOperation {
                 result: Some(var.clone()),
                 kind: OpKind::Input {
@@ -2641,7 +2641,6 @@ impl<'a> Lowering<'a> {
             exception_rstr_attr_vars: Vec::new(),
             rust_heap_string_attr_call_results: Vec::new(),
             projection_base_depth: 0,
-            dyn_return_calls: Vec::new(),
             prebuilt_once_value_locals: Vec::new(),
             string_array_view_locals: Vec::new(),
             numeric_array_view_locals: Vec::new(),
@@ -3570,15 +3569,21 @@ impl<'a> Lowering<'a> {
                                 "framestate: union of predecessors failed at bb{tmir}"
                             ))
                         })?;
-                        copy_agreed_concretetypes(&prev, &ex, &merged);
-                        for source in [&prev, &ex] {
+                        copy_agreed_concretetypes(&prev_fs, &ex, &merged);
+                        for source in [&prev_fs, &ex] {
                             for (src, dst) in source.entries.iter().zip(&merged.entries) {
                                 if let (Some(src), Some(dst)) = (src, dst) {
                                     self.inherit_copied_var(src, dst);
                                 }
                             }
                         }
-                        merged
+                        let interiors =
+                            prev.union_reprs_for_entries(&packed_ex, &merged.entries)
+                                .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let mut packed = PackedFrameState::pack(merged);
+                        packed.interiors = interiors;
+                        packed.reprs_complete = true;
+                        packed
                     }
                 };
                 entry_state[trow] = Some(merged);

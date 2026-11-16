@@ -1579,10 +1579,10 @@ impl<'a> Lowering<'a> {
             kind: OpKind::Call {
                 target: CallTarget::FunctionPath {
                     segments: object_vec_rangefrom_marker_segments(),
+                    resolved_path: None,
                     fun_decl_id: None,
                     generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
-                    resolved_path: None,
                 },
                 args: crate::model::call_args(vec![list_var, start]),
                 result_ty: ValueType::Ref(None),
@@ -4407,7 +4407,11 @@ impl<'a> Lowering<'a> {
                     {
                         majit_ir::rvec::SLICE_ARRAYCOPY_U8
                     } else {
-                        let kind = self.pair_slice_kind(recv_ty).expect("pair receiver");
+                        let kind = stride_kind.ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: {name} of a non-word pair slice"
+                            ))
+                        })?;
                         majit_ir::rvec::slice_helper_path(majit_ir::rvec::SliceOp::ArrayCopy, kind)
                     };
                     self.emit_path_call(
@@ -4506,7 +4510,9 @@ impl<'a> Lowering<'a> {
                             "bb{mir_bb}: {name} of a non-word pair slice"
                         ))
                     })?;
-                    self.emit_path_call(
+                    let item = tyref_rust_vec_item_spelling(&dest_ty, self.llbc);
+                    let signed_word = matches!(item.as_deref(), Some("isize" | "i64"));
+                    let result = self.emit_path_call(
                         mir_bb,
                         majit_ir::rvec::slice_to_vec_helper_path(kind, signed_word),
                         vec![args[0].clone(), len],
@@ -4948,6 +4954,9 @@ impl<'a> Lowering<'a> {
             if tyref_is_u8_window(ty, self.llbc) {
                 return true;
             }
+            if tyref_fat_dyn_takes_pair_abi(ty, self.llbc) {
+                return true;
+            }
             if substituted.is_none() && tyref_slice_item_is_generic_param(ty, self.llbc) {
                 return false;
             }
@@ -5053,6 +5062,7 @@ impl<'a> Lowering<'a> {
                 if let Some(id) = self.call_target_fun_decl_id(reg) {
                     target = target.with_fun_decl_id(id);
                     if let Some(fd) = self.llbc.fn_by_id(id) {
+                        target = stamp_call_target_fun_decl(target, self.llbc, fd);
                         target = self.attach_call_generics(target, fd, &reg.generics, None);
                     }
                 }
@@ -9244,6 +9254,40 @@ pub(in crate::front::mir) fn raw_vec_pair_view_locals(
     view
 }
 
+/// Integer kind of a pair length/metadata Input word.
+///
+/// Ordinary slice/str/Vec lengths are Unsigned (`usize`). Fat-dyn
+/// metadata is Signed (`two_word_fat_struct` / `dyn_fat_field_annotation`;
+/// `ConstVtable`; `rclass.py` `ClassRepr.getvtable`).
+pub(in crate::front::mir) fn pair_len_input_value_type(ty: &TyRef, llbc: &Llbc) -> ValueType {
+    if tyref_is_fat_dyn(ty, llbc) {
+        fat_part_value_type(crate::model::VecFieldPart::FatMeta, None)
+    } else {
+        ValueType::Unsigned
+    }
+}
+
+/// Out-slot store helper for a pair return. Fat-dyn metadata uses
+/// `ll_dyn_meta_slot_store` (`two_word_fat_struct` item 1); slice/str/Vec
+/// lengths use `ll_slice_len_slot_store`.
+pub(in crate::front::mir) fn pair_out_slot_store_path(ty: &TyRef, llbc: &Llbc) -> &'static str {
+    if tyref_is_fat_dyn(ty, llbc) {
+        majit_ir::rvec::DYN_META_SLOT_STORE
+    } else {
+        majit_ir::rvec::SLICE_LEN_SLOT_STORE
+    }
+}
+
+/// Out-slot take helper for a pair return. Fat-dyn metadata uses
+/// `ll_dyn_meta_slot_take`; slice/str/Vec lengths use `ll_slice_len_slot_take`.
+pub(in crate::front::mir) fn pair_out_slot_take_path(ty: &TyRef, llbc: &Llbc) -> &'static str {
+    if tyref_is_fat_dyn(ty, llbc) {
+        majit_ir::rvec::DYN_META_SLOT_TAKE
+    } else {
+        majit_ir::rvec::SLICE_LEN_SLOT_TAKE
+    }
+}
+
 pub(in crate::front::mir) fn pair_len_shadows_of(
     name: &str,
     locals: &majit_charon_reader::ullbc::Locals,
@@ -9480,14 +9524,20 @@ pub(in crate::front::mir) fn tyref_raw_array_parts<'l>(
 /// `[T; N]` whose item is an int/uint/float register. `history.py getkind`
 /// has no kind for a `FixedSizeArray` value; the items are the registers.
 /// Length may be a const-generic, so this does not parse `N`.
+///
+/// The item must be a Charon `Scalar` of a non-pointer-width integer or
+/// float (`rffi.CFixedArray` of `u8` / `i32` / `f64`). `usize` / `isize`
+/// / `i64` / `u64` are pointer-width: `vec![w_none(); N]` inlines to
+/// `[usize; N]` of the OnceLock word, and unrolling that Array intern's
+/// a classdef-less instance that `mergeinputargs` cannot join with List
+/// (`binaryop.py` has `pairtype(SomeList, SomeList)` and `obj.noneify()`,
+/// not List ∪ Instance). `rlist.py` `ll_alloc_and_set` is `__array_repeat`.
 pub(in crate::front::mir) fn scalar_fixed_array_item(ty: &TyRef, llbc: &Llbc) -> Option<ValueType> {
     let item = tyref_array_item(ty, llbc)?;
-    let item_ty = tyref_to_value_type(&item, llbc);
-    matches!(
-        item_ty,
-        ValueType::Int | ValueType::Unsigned | ValueType::Float
-    )
-    .then_some(item_ty)
+    let node = tyref_node(&item, llbc)?;
+    let node = strip_ty_indirections(node, llbc).unwrap_or(node);
+    let scalar = node.as_object()?.get("Scalar")?;
+    cfixedarray_scalar_value_type(scalar)
 }
 
 /// Whether the JSON `place` is `a` or `*b` for a raw-array storage local `a`

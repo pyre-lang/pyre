@@ -10476,6 +10476,13 @@ fn try_perform_call<Sym: WalkSym>(
     {
         return Ok(None);
     }
+    if jitcode.jitdriver_sd().is_some() {
+        // Portal jitcode. `pyjitpl.py` `newframe` increments
+        // `portal_call_depth`; this helper walk cannot host that frame.
+        // `recursive_call_*` rebuilds greens/reds through
+        // `_opimpl_recursive_call`.
+        return Ok(None);
+    }
     let Some(sub_body) = crate::jitcode_dispatch::sub_jitcode_body_by_index(jitcode.index()) else {
         // A jitcode with no body cannot `perform_call`.
         return Ok(None);
@@ -11297,17 +11304,21 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
 
     // BuiltinCode.func is an indirect PBC target exactly like RPython's
     // gateway wrappers.  Enter its generated JitCode before considering the
-    // user-function-only full-body walk below.
-    if let Some(inlined) = try_walker_inline_builtin_call(
-        ctx,
-        op,
-        code,
-        1,
-        &r_args,
-        foldable_runtime_helper,
-        dst_bank,
-        dst,
-    )? {
+    // user-function-only full-body walk below. A substitution already
+    // matched above skips this descent so `Method.__call__` cannot swallow
+    // the bound-method CALL.
+    if direct_subst.is_none()
+        && let Some(inlined) = try_walker_inline_builtin_call(
+            ctx,
+            op,
+            code,
+            1,
+            &r_args,
+            foldable_runtime_helper,
+            dst_bank,
+            dst,
+        )?
+    {
         apply_inlined_call_stack_effect_after_success(
             ctx, &r_args, dst_bank, dst, &inlined.0, op.pc,
         );
@@ -13555,6 +13566,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                                 &[],
                                 dst,
                                 dst_bank,
+                                ei,
                             )?
                         {
                             return Ok(outcome);

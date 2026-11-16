@@ -695,9 +695,19 @@ pub fn rebind_type_static_size_vtable(descr: &mut majit_jitcode::jitcode::BhDesc
 ///
 /// The correspondence maps a build-process address onto this process's
 /// address, and only when the two differ. A symbolic residual constant that
-/// is a key was replaced before any wrapper observed the body.
+/// is a key was replaced before any wrapper observed the body. Generated
+/// residual shims bind a `symbolic_fnaddr_for_path` hash whose path is in
+/// `GENERATED_RESIDUAL_SHIMS`; those hashes are not keys of the
+/// `jit_trace_fnaddrs` correspondence, so the path table is the second
+/// owner (`rebind_callinfo_func` already follows it).
 pub fn is_bound_symbolic_fnaddr(fnaddr: i64) -> bool {
-    FNADDR_CORRESPONDENCE.contains_key(&fnaddr)
+    if FNADDR_CORRESPONDENCE.contains_key(&fnaddr) {
+        return true;
+    }
+    if !majit_jitcode::codewriter::call::is_symbolic_fnaddr(fnaddr) {
+        return false;
+    }
+    symbolic_fnaddr_path(fnaddr).is_some_and(|path| runtime_fnaddr_by_path(path).is_some())
 }
 
 /// Resolve one build-process function address to this process's address.

@@ -770,11 +770,18 @@ pub fn get_recursion_limit() -> i32 {
 /// applies the 4-case logic (first-time capture, thread switch,
 /// underflow revision, or real overflow).
 ///
-/// `stack_check._always_inline_ = True` (`rstack.py`): the translator
-/// inlines the body into the caller rather than residualizing a `CallN`.
-/// The slow path stays opaque (`stack_check_slowpath._dont_inline_`).
+/// `rstack.py stack_check._always_inline_ = True` inlines this into the
+/// caller; `current = llop.stack_current(Signed)` is a real SP read.
+/// pyre's `current_sp` is `&probe as *const usize as usize`, and
+/// `front::mir` lowers that address-of-local as the local's value
+/// `Int(0)` (`cutover.rs` `cast-ptr-to-int-non-ptr`). The inlined body
+/// then residual-calls `stack_check_slowpath(0)`, which
+/// `LL_stack_too_big_slowpath` reports as overflow. Keep the function
+/// opaque (`dont_look_inside`) so `current_sp` runs natively until
+/// `llop.stack_current` is a typed SP read. The slow path
+/// stays opaque (`stack_check_slowpath._dont_inline_`).
 #[inline]
-#[majit_macros::always_inline]
+#[majit_macros::dont_look_inside]
 pub fn stack_check() -> Result<(), PyError> {
     // CPython 3.14 checks `py_recursion_remaining`, i.e. Python interpreter
     // depth, independently of native stack protection.  pyre's matching

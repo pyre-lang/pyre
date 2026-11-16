@@ -253,6 +253,7 @@ fn build_semantic_program_via_active_frontend(
             let mut freeze_classes = std::collections::HashMap::new();
             let mut unsafe_fn_stubs = Vec::new();
             let mut residual_fn_catalog = Vec::new();
+            let mut fun_decl_identity_aliases = Vec::new();
             let mut foreign_opaque_method_externals = Vec::new();
             let mut eval_hook_graphs = Vec::new();
             let mut eval_override_graphs = Vec::new();
@@ -596,6 +597,12 @@ fn build_semantic_program_via_active_frontend(
             program.foreign_opaque_method_externals = foreign_opaque_method_externals;
             program.fnptr_field_families = fnptr_field_families;
             program.residual_fn_catalog = residual_fn_catalog;
+            program.inherited_trait_defaults = inherited_trait_defaults;
+            // Headers and locals are already projected. Drop the artefact
+            // mmaps before `find_all_graphs` / two-phase so those phases do
+            // not retain ~1.5 GiB of file-backed RSS. A still-unbuilt
+            // `LazyGraph` re-reads its FunDecl JSON range from the file.
+            graph_bodies.release_mapped_backings();
             return (
                 program,
                 gc_struct_ids,
@@ -4889,19 +4896,9 @@ fn register_configured_jitdrivers(
             spec.portal.clone(),
         );
         call_control.set_jitdriver_portal_runner(index, spec.portal_runner.clone());
-        // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_point` runs on
-        // `_jit_merge_point_in`, the graph callers still name, after
-        // `split_graph_and_record_jitdriver` has copied the loop into
-        // `portal_graph`. The original already carries greens plus
-        // autodetected reds (`find_portals` /
-        // `support.py autodetect_jit_markers_redvars`), so decode uses
-        // that `numreds`. `guess_call_kind` classifies a direct call to
-        // `portal_runner_ptr` as recursive.
-        // The runner identity is the canonical spelling
-        // `set_jitdriver_portal_runner` stored.
-        let runner = call_control
-            .jitdriver_sd_from_jitdriver(index)
-            .and_then(|jd| jd.portal_runner.clone());
+        // `jitdriver.numreds` after `autodetect_jit_markers_redvars`
+        // (`jitdriver_sd_from_jitdriver_mut`). `rewrite_jit_merge_points`
+        // reads it after rtyping.
         if spec.split_portal
             && spec.autoreds
             && let Some(jd) = call_control.jitdriver_sd_from_jitdriver_mut(index)
@@ -5668,7 +5665,7 @@ mod portal_driver_tests {
         pipeline::JitDriverSpec {
             portal,
             portal_runner: None,
-            portal_enter: None,
+
             greens: Vec::new(),
             reds: Vec::new(),
             green_kinds: Vec::new(),
@@ -6020,7 +6017,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-                portal_enter: None,
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -6211,7 +6208,7 @@ mod portal_driver_tests {
                     "call_jit",
                     "ll_portal_runner_shim",
                 ])),
-                portal_enter: None,
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -6444,6 +6441,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(runner.clone()),
+
                 greens: vec!["w_type".into()],
                 reds: vec![],
                 green_kinds: vec![majit_ir::Type::Ref],
@@ -6679,7 +6677,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-                portal_enter: None,
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -6824,7 +6822,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-                portal_enter: None,
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -7151,7 +7149,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-                portal_enter: None,
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -7306,7 +7304,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-                portal_enter: None,
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
