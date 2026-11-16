@@ -1653,6 +1653,7 @@ mod tests {
                     nolength: false,
                     gckind: ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
                 true,
             )
@@ -1779,6 +1780,7 @@ mod tests {
                     nolength: false,
                     gckind: ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
                 true,
             )

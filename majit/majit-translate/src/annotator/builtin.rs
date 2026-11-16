@@ -348,6 +348,9 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "lltype.malloc",
         crate::translator::rtyper::lltypesystem::lltype::ann_malloc,
     );
+    // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
+    analyzer_for(&mut reg, "annlowlevel.hlstr", hlstr);
+    analyzer_for(&mut reg, "annlowlevel.llstr", llstr);
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out

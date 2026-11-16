@@ -9,7 +9,9 @@
 //! `extern "C"` shims whose ABI matches the calldescr the codewriter already
 //! computed.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use syn::parse::Parser;
 
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{FunDecl, TyRef, TypeDeclKind};
@@ -377,6 +379,23 @@ fn lookup_catalog<'a>(
     if let Some(entry) = by_path.get(key) {
         return Some(*entry);
     }
+    // JitCode reloc / harvest spelling is `Owner::<impl Trait>::method`.
+    // Catalog `callable_path` is UFCS `<Owner as Trait>::method`, with a
+    // crate-qualified Self when the reloc stripped the crate segment.
+    if let Some(ufcs) = impl_angle_path_to_ufcs(key) {
+        if let Some(entry) = by_path.get(ufcs.as_str()) {
+            return Some(*entry);
+        }
+        let mut ufcs_matches = catalog.iter().filter(|entry| {
+            entry.callable_path == ufcs
+                || ufcs_callable_matches_harvest(&entry.callable_path, &ufcs)
+        });
+        if let Some(first) = ufcs_matches.next()
+            && ufcs_matches.next().is_none()
+        {
+            return Some(first);
+        }
+    }
     let suffix = format!("::{key}");
     let mut matches = catalog.iter().filter(|entry| {
         entry.path == key
@@ -387,6 +406,99 @@ fn lookup_catalog<'a>(
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+/// `Owner::<impl Trait>::method` → `<Owner as Trait>::method`.
+fn impl_angle_path_to_ufcs(key: &str) -> Option<String> {
+    const MARKER: &str = "::<impl ";
+    let mut depth = 0i32;
+    let mut marker_at = None;
+    let bytes = key.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' => depth -= 1,
+            b':' if depth == 0 && key[i..].starts_with(MARKER) => {
+                marker_at = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let at = marker_at?;
+    let owner = &key[..at];
+    let after = &key[at + MARKER.len()..];
+    depth = 0;
+    let mut trait_end = None;
+    let after_bytes = after.as_bytes();
+    let mut j = 0usize;
+    while j < after_bytes.len() {
+        match after_bytes[j] {
+            b'<' => depth += 1,
+            b'>' => {
+                if depth == 0 && after[j..].starts_with(">::") {
+                    trait_end = Some(j);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let trait_end = trait_end?;
+    // `render_trait_impl` puts the impl's trait generic args (often Self)
+    // on the harvest marker; `ufcs_callable_path` uses the trait
+    // `name_path` without those args.
+    let trait_ty = strip_trailing_generic_args(&after[..trait_end]);
+    let method = &after[trait_end + ">::".len()..];
+    if owner.is_empty() || trait_ty.is_empty() || method.is_empty() {
+        return None;
+    }
+    Some(format!("<{owner} as {trait_ty}>::{method}"))
+}
+
+/// `Trait<Args>` → `Trait`. A trailing `>` with no matching `<` is left.
+fn strip_trailing_generic_args(ty: &str) -> &str {
+    let bytes = ty.as_bytes();
+    if bytes.last() != Some(&b'>') {
+        return ty;
+    }
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate().rev() {
+        match b {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &ty[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    ty
+}
+
+/// Harvest UFCS used a crate-stripped Self; catalog UFCS keeps the crate.
+fn ufcs_callable_matches_harvest(callable: &str, harvest_ufcs: &str) -> bool {
+    let Some((self_c, rest_c)) = split_ufcs_self_and_rest(callable) else {
+        return false;
+    };
+    let Some((self_h, rest_h)) = split_ufcs_self_and_rest(harvest_ufcs) else {
+        return false;
+    };
+    if rest_c != rest_h {
+        return false;
+    }
+    self_c == self_h || self_c.ends_with(&format!("::{self_h}"))
+}
+
+fn split_ufcs_self_and_rest(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix('<')?;
+    rest.split_once(" as ")
 }
 
 /// UFCS `<Self as Trait>::method` for a trait-impl FunDecl, `Owner::method`
@@ -441,7 +553,9 @@ fn ufcs_callable_path(fd: &FunDecl, llbc: &Llbc) -> Option<String> {
 /// (`shared_opcode::pop_n`, [`pyre_interpreter::pyframe::PyFrame`]).
 ///
 /// `::<` at depth 0 is the callee's instantiation. Nested `::<` inside a
-/// type argument is depth > 0 because it sits in `<...>`.
+/// type argument is depth > 0 because it sits in `<...>`. Harvest
+/// `Owner::<impl Trait>::method` and Charon `::<Impl>` are path markers,
+/// not turbofish.
 fn split_instance_path(path: &str) -> (String, Vec<String>) {
     let bytes = path.as_bytes();
     let mut depth = 0usize;
@@ -458,6 +572,10 @@ fn split_instance_path(path: &str) -> (String, Vec<String>) {
                 i += 1;
             }
             b':' if depth == 0 && bytes[i + 1] == b':' && bytes[i + 2] == b'<' => {
+                if is_impl_path_marker(&bytes[i..]) {
+                    i += 3;
+                    continue;
+                }
                 turbofish_at = Some(i);
                 i += 3;
             }
@@ -471,6 +589,17 @@ fn split_instance_path(path: &str) -> (String, Vec<String>) {
     let rest = &path[at + 3..];
     let args = rest.strip_suffix('>').unwrap_or(rest);
     (template, split_top_level_generic_args(args))
+}
+
+/// `::<impl Trait>` (harvest / identity) or Charon's `::<Impl>` segment.
+fn is_impl_path_marker(rest: &[u8]) -> bool {
+    if rest.starts_with(b"::<impl ") {
+        return true;
+    }
+    let Some(after) = rest.strip_prefix(b"::<Impl") else {
+        return false;
+    };
+    after.is_empty() || after.starts_with(b">") || after.starts_with(b"::")
 }
 
 fn split_top_level_generic_args(args: &str) -> Vec<String> {
@@ -561,6 +690,54 @@ fn rust_source_ident(seg: &str) -> String {
         .unwrap_or_else(|_| seg.to_string())
 }
 
+/// Target `cfg` names Cargo exposes to a build script as `CARGO_CFG_*`.
+///
+/// Boolean flags (`unix`, `windows`) are present-or-absent. Key/value
+/// options (`target_os=linux`) keep the cargo comma-separated list.
+#[derive(Debug, Clone, Default)]
+pub struct TargetCfg {
+    names: BTreeSet<String>,
+    values: BTreeMap<String, Vec<String>>,
+}
+
+impl TargetCfg {
+    /// `CARGO_CFG_UNIX`, `CARGO_CFG_TARGET_OS`, … as cargo sets them on
+    /// the build script for the crate being compiled.
+    pub fn from_cargo_env() -> Self {
+        let mut names = BTreeSet::new();
+        let mut values = BTreeMap::new();
+        for (key, value) in std::env::vars() {
+            let Some(rest) = key.strip_prefix("CARGO_CFG_") else {
+                continue;
+            };
+            let name = rest.to_ascii_lowercase();
+            names.insert(name.clone());
+            if !value.is_empty() {
+                values.insert(name, value.split(',').map(str::to_string).collect());
+            }
+        }
+        Self { names, values }
+    }
+
+    #[cfg(test)]
+    fn from_names(names: &[&str]) -> Self {
+        Self {
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+            values: BTreeMap::new(),
+        }
+    }
+
+    fn has_flag(&self, name: &str) -> bool {
+        self.names.contains(&name.to_ascii_lowercase())
+    }
+
+    fn value_matches(&self, key: &str, value: &str) -> bool {
+        self.values
+            .get(&key.to_ascii_lowercase())
+            .is_some_and(|vals| vals.iter().any(|item| item == value))
+    }
+}
+
 /// Crate and module paths `pyre-jit-trace` can name, from its Cargo.toml
 /// dependencies and the `pub mod` tree of collected sources.
 #[derive(Debug, Clone, Default)]
@@ -578,8 +755,23 @@ impl Nameability {
         enabled_features: &BTreeSet<String>,
         source_paths: &[String],
     ) -> Self {
+        Self::from_cargo_sources_and_cfg(
+            cargo_toml,
+            enabled_features,
+            source_paths,
+            &TargetCfg::from_cargo_env(),
+        )
+    }
+
+    pub fn from_cargo_sources_and_cfg(
+        cargo_toml: &str,
+        enabled_features: &BTreeSet<String>,
+        source_paths: &[String],
+        target_cfg: &TargetCfg,
+    ) -> Self {
         let reachable_crates = rustc_dep_crate_names(cargo_toml, enabled_features);
-        let (public_modules, public_types) = public_items_from_sources(source_paths);
+        let (public_modules, public_types) =
+            public_items_from_sources(source_paths, target_cfg, enabled_features);
         Self {
             reachable_crates,
             public_modules,
@@ -594,7 +786,10 @@ impl Nameability {
         }
         let template = split_instance_path(rust_path).0;
         if let Some((self_ty, trait_ty)) = parse_ufcs_item(&template) {
-            return self.can_name_item_path(self_ty) && self.can_name_item_path(trait_ty);
+            return self.can_name_item_path(self_ty)
+                && self.can_name_item_path(trait_ty)
+                && std_item_path_writable(self_ty)
+                && std_item_path_writable(trait_ty);
         }
         self.can_name_item_path(&template)
     }
@@ -715,7 +910,11 @@ fn optional_dep_enabled(dep_name: &str, enabled_features: &BTreeSet<String>) -> 
     enabled_features.contains(dep_name) || enabled_features.contains(&dep_name.replace('-', "_"))
 }
 
-fn public_items_from_sources(source_paths: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
+fn public_items_from_sources(
+    source_paths: &[String],
+    target_cfg: &TargetCfg,
+    enabled_features: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut public_modules = BTreeSet::new();
     let mut public_types = BTreeSet::new();
     for path in source_paths {
@@ -738,23 +937,63 @@ fn public_items_from_sources(source_paths: &[String]) -> (BTreeSet<String>, BTre
         for item in file.items {
             match item {
                 syn::Item::Mod(module_item)
-                    if matches!(module_item.vis, syn::Visibility::Public(_)) =>
+                    if public_item_cfg_holds(
+                        &module_item.vis,
+                        &module_item.attrs,
+                        target_cfg,
+                        enabled_features,
+                    ) =>
                 {
                     public_modules.insert(format!("{parent}::{}", module_item.ident));
                 }
-                syn::Item::Struct(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                syn::Item::Struct(item)
+                    if public_item_cfg_holds(
+                        &item.vis,
+                        &item.attrs,
+                        target_cfg,
+                        enabled_features,
+                    ) =>
+                {
                     public_types.insert(format!("{parent}::{}", item.ident));
                 }
-                syn::Item::Enum(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                syn::Item::Enum(item)
+                    if public_item_cfg_holds(
+                        &item.vis,
+                        &item.attrs,
+                        target_cfg,
+                        enabled_features,
+                    ) =>
+                {
                     public_types.insert(format!("{parent}::{}", item.ident));
                 }
-                syn::Item::Union(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                syn::Item::Union(item)
+                    if public_item_cfg_holds(
+                        &item.vis,
+                        &item.attrs,
+                        target_cfg,
+                        enabled_features,
+                    ) =>
+                {
                     public_types.insert(format!("{parent}::{}", item.ident));
                 }
-                syn::Item::Type(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                syn::Item::Type(item)
+                    if public_item_cfg_holds(
+                        &item.vis,
+                        &item.attrs,
+                        target_cfg,
+                        enabled_features,
+                    ) =>
+                {
                     public_types.insert(format!("{parent}::{}", item.ident));
                 }
-                syn::Item::Trait(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                syn::Item::Trait(item)
+                    if public_item_cfg_holds(
+                        &item.vis,
+                        &item.attrs,
+                        target_cfg,
+                        enabled_features,
+                    ) =>
+                {
                     public_types.insert(format!("{parent}::{}", item.ident));
                 }
                 _ => {}
@@ -762,6 +1001,105 @@ fn public_items_from_sources(source_paths: &[String]) -> (BTreeSet<String>, BTre
         }
     }
     (public_modules, public_types)
+}
+
+fn public_item_cfg_holds(
+    vis: &syn::Visibility,
+    attrs: &[syn::Attribute],
+    target_cfg: &TargetCfg,
+    enabled_features: &BTreeSet<String>,
+) -> bool {
+    matches!(vis, syn::Visibility::Public(_)) && cfg_attrs_hold(attrs, target_cfg, enabled_features)
+}
+
+fn cfg_attrs_hold(
+    attrs: &[syn::Attribute],
+    target_cfg: &TargetCfg,
+    enabled_features: &BTreeSet<String>,
+) -> bool {
+    for attr in attrs {
+        if !attr.path().is_ident("cfg") {
+            continue;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        let Ok(pred) = syn::parse2::<syn::Meta>(list.tokens.clone()) else {
+            // Keep the item nameable when the predicate cannot be read, so a
+            // host census does not drop a path this walk used to emit.
+            continue;
+        };
+        if !cfg_pred_holds(&pred, target_cfg, enabled_features) {
+            return false;
+        }
+    }
+    true
+}
+
+fn cfg_pred_holds(
+    meta: &syn::Meta,
+    target_cfg: &TargetCfg,
+    enabled_features: &BTreeSet<String>,
+) -> bool {
+    match meta {
+        syn::Meta::Path(path) => {
+            let Some(ident) = path.get_ident() else {
+                return true;
+            };
+            let name = ident.to_string();
+            if name == "test" || name == "doc" {
+                return false;
+            }
+            target_cfg.has_flag(&name)
+        }
+        syn::Meta::NameValue(nv) => {
+            let Some(ident) = nv.path.get_ident() else {
+                return true;
+            };
+            let key = ident.to_string();
+            let syn::Expr::Lit(expr_lit) = &nv.value else {
+                return true;
+            };
+            let syn::Lit::Str(value) = &expr_lit.lit else {
+                return true;
+            };
+            let value = value.value();
+            if key == "feature" {
+                return feature_cfg_enabled(enabled_features, &value);
+            }
+            target_cfg.value_matches(&key, &value)
+        }
+        syn::Meta::List(list) => {
+            let Some(ident) = list.path.get_ident() else {
+                return true;
+            };
+            let nested =
+                match syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+                    .parse2(list.tokens.clone())
+                {
+                    Ok(pred) => pred,
+                    Err(_) => return true,
+                };
+            match ident.to_string().as_str() {
+                "all" => nested
+                    .iter()
+                    .all(|pred| cfg_pred_holds(pred, target_cfg, enabled_features)),
+                "any" => nested
+                    .iter()
+                    .any(|pred| cfg_pred_holds(pred, target_cfg, enabled_features)),
+                "not" => {
+                    nested.len() == 1 && !cfg_pred_holds(&nested[0], target_cfg, enabled_features)
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+fn feature_cfg_enabled(enabled_features: &BTreeSet<String>, name: &str) -> bool {
+    enabled_features.contains(name)
+        || enabled_features.contains(&name.replace('_', "-"))
+        || enabled_features.contains(&name.replace('-', "_"))
 }
 
 fn crate_name_from_source_path(path: &str) -> Option<String> {
@@ -845,10 +1183,10 @@ fn rust_type_nameable(ty: &str, nameability: &Nameability) -> bool {
         if !nameability.can_name(&path, true) {
             return false;
         }
-        let crate_name = path.split("::").next().unwrap_or("");
-        if matches!(crate_name, "core" | "std" | "alloc") {
-            return std_type_path_writable(&path);
+        if !std_item_path_writable(&path) {
+            return false;
         }
+        let crate_name = path.split("::").next().unwrap_or("");
         if !nameability.public_types.is_empty()
             && nameability.public_modules.contains(crate_name)
             && !nameability.public_types.contains(&path)
@@ -861,6 +1199,16 @@ fn rust_type_nameable(ty: &str, nameability: &Nameability) -> bool {
 
 /// Charon spells `std::hash::RandomState` as `std::hash::random::RandomState`
 /// (the defining module is private). A turbofish has to name the public path.
+/// The same filter applies to a UFCS trait (`core::ops::deref::Deref`).
+fn std_item_path_writable(path: &str) -> bool {
+    let crate_name = path.split("::").next().unwrap_or("");
+    if matches!(crate_name, "core" | "std" | "alloc") {
+        std_type_path_writable(path)
+    } else {
+        true
+    }
+}
+
 fn std_type_path_writable(path: &str) -> bool {
     let mut segs: Vec<&str> = path.split("::").collect();
     if segs.len() < 2 {
@@ -1005,19 +1353,32 @@ pub fn generate_residual_shim_source(targets: &[&ResidualShimTarget]) -> String 
     out.push_str("pub static GENERATED_RESIDUAL_SHIMS: &[(&str, ResidualShimAddr)] = &[\n");
     for (index, target) in targets.iter().enumerate() {
         let ident = shim_ident(index, &target.path);
-        out.push_str(&format!(
-            "    (\"{}\", ResidualShimAddr({ident} as *const ())),\n",
-            escape_path(&target.path)
-        ));
-        if target.path != target.rust_path {
+        for key in shim_table_keys(target) {
             out.push_str(&format!(
                 "    (\"{}\", ResidualShimAddr({ident} as *const ())),\n",
-                escape_path(&target.rust_path)
+                escape_path(&key)
             ));
         }
     }
     out.push_str("];\n");
     out
+}
+
+/// Reloc paths the runtime patcher looks up. Keep the catalog spelling,
+/// the callable spelling, and the crate-stripped alias `canonical_key`
+/// uses when the CallPath has no crate segment.
+fn shim_table_keys(target: &ResidualShimTarget) -> Vec<String> {
+    let mut keys = vec![target.path.clone()];
+    if target.rust_path != target.path {
+        keys.push(target.rust_path.clone());
+    }
+    if let Some((_, rest)) = target.path.split_once("::")
+        && !rest.is_empty()
+        && !keys.iter().any(|key| key == rest)
+    {
+        keys.push(rest.to_string());
+    }
+    keys
 }
 
 fn escape_path(path: &str) -> String {
@@ -1798,6 +2159,79 @@ mod tests {
     }
 
     #[test]
+    fn impl_angle_path_to_ufcs_rewrites_harvest_reloc() {
+        let harvest = "pyframe::PyFrame::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value";
+        assert_eq!(
+            impl_angle_path_to_ufcs(harvest).as_deref(),
+            Some(
+                "<pyframe::PyFrame as pyre_interpreter::pyopcode::NamespaceOpcodeHandler>::load_global_value"
+            )
+        );
+    }
+
+    #[test]
+    fn split_instance_path_keeps_harvest_impl_marker() {
+        let harvest = "pyframe::PyFrame::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value";
+        let (template, args) = split_instance_path(harvest);
+        assert_eq!(template, harvest);
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn collect_matches_harvest_impl_path_to_ufcs_callable() {
+        let path = CallPath::from_segments([
+            "pyframe",
+            "PyFrame",
+            "<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>",
+            "load_global_value",
+        ]);
+        let mut descrs = HashMap::new();
+        descrs.insert(
+            path,
+            CallDescriptor::from_signature(
+                &[Type::Ref, Type::Ref, Type::Int],
+                Type::Ref,
+                EffectInfo::default(),
+            ),
+        );
+        let catalog = vec![LlbcFnCatalogEntry {
+            path: "pyre_interpreter::pyopcode::NamespaceOpcodeHandler::load_global_value".into(),
+            lookup_path: "pyre_interpreter::eval::<Impl>::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value".into(),
+            callable_path: "<pyre_interpreter::pyframe::PyFrame as pyre_interpreter::pyopcode::NamespaceOpcodeHandler>::load_global_value".into(),
+            crate_name: "pyre_interpreter".into(),
+            public: true,
+            is_generic: false,
+            is_method: true,
+            is_unsafe: false,
+            arg_rust_types: Some(vec![
+                "&mut pyre_interpreter::pyframe::PyFrame".into(),
+                "&str".into(),
+                "usize".into(),
+            ]),
+            ret_rust_type: Some(ShimReturn {
+                rust_type: "pyre_object::pyobject::PyObjectRef".into(),
+                is_exc: true,
+            }),
+            impl_callable: true,
+            nullable_str_enum_args: Vec::new(),
+        }];
+        let targets = collect_residual_shim_targets(
+            &HashSet::new(),
+            &descrs,
+            &HashMap::<CallPath, BoundFnAddr>::new(),
+            &catalog,
+        );
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].path.contains("load_global_value"));
+        assert_eq!(targets[0].arg_classes, "rri");
+        assert!(targets[0].generic_rust_args.is_empty());
+        assert_eq!(
+            targets[0].rust_path,
+            "<pyre_interpreter::pyframe::PyFrame as pyre_interpreter::pyopcode::NamespaceOpcodeHandler>::load_global_value"
+        );
+    }
+
+    #[test]
     fn collect_spells_a_keyword_leaf_as_a_raw_ident() {
         let path = CallPath::from_segments(["pyre_interpreter", "error", "PyError", "async"]);
         let mut declined = HashSet::new();
@@ -1862,6 +2296,10 @@ mod tests {
         assert!(src.contains("extern \"C\""));
         assert!(src.contains("pyre_object::function::w_method_new"));
         assert!(src.contains("GENERATED_RESIDUAL_SHIMS"));
+        assert!(
+            src.contains("\"function::w_method_new\""),
+            "crate-stripped reloc alias: {src}"
+        );
         assert!(src.contains("residual_word_to_value"));
         assert!(src.contains("residual_value_to_word"));
         assert!(src.contains("__a0: i64, __a1: i64, __a2: i64"));
@@ -2419,10 +2857,56 @@ mod tests {
             "<pyre_object::function::Foo as pyre_object::function::Trait>::method",
             true
         ));
+        assert!(!nameability.can_name(
+            "<pyre_object::function::Foo as core::ops::deref::Deref>::deref",
+            true
+        ));
+        assert!(nameability.can_name(
+            "<pyre_object::function::Foo as core::ops::Deref>::deref",
+            true
+        ));
         assert!(nameability.can_name(
             "pyre_object::function::pop_n::<pyre_object::pyobject::PyObject>",
             true
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nameability_skips_a_module_whose_cfg_is_false_for_the_target() {
+        let dir = tempfile_dir();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n[dependencies]\ndemo-crate = { path = \"demo-crate\" }\n",
+        )
+        .unwrap();
+        let src_dir = dir.join("demo-crate").join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            "#[cfg(any(unix, windows))]\npub mod host_only;\npub mod always;\n",
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("host_only.rs"), "pub fn entry() {}\n").unwrap();
+        std::fs::write(src_dir.join("always.rs"), "pub fn entry() {}\n").unwrap();
+        let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let sources = vec![
+            src_dir.join("lib.rs").to_string_lossy().into_owned(),
+            src_dir.join("host_only.rs").to_string_lossy().into_owned(),
+            src_dir.join("always.rs").to_string_lossy().into_owned(),
+        ];
+        let unix = TargetCfg::from_names(&["unix"]);
+        let wasm = TargetCfg::default();
+        let named_unix =
+            Nameability::from_cargo_sources_and_cfg(&cargo, &BTreeSet::new(), &sources, &unix);
+        let named_wasm =
+            Nameability::from_cargo_sources_and_cfg(&cargo, &BTreeSet::new(), &sources, &wasm);
+        assert!(named_unix.public_modules.contains("demo_crate::host_only"));
+        assert!(named_unix.can_name("demo_crate::host_only::entry", true));
+        assert!(named_unix.can_name("demo_crate::always::entry", true));
+        assert!(!named_wasm.public_modules.contains("demo_crate::host_only"));
+        assert!(!named_wasm.can_name("demo_crate::host_only::entry", true));
+        assert!(named_wasm.can_name("demo_crate::always::entry", true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2513,6 +2997,8 @@ mod tests {
         assert!(!std_type_path_writable("std::hash::random::RandomState"));
         assert!(std_type_path_writable("std::hash::RandomState"));
         assert!(std_type_path_writable("core::hash::BuildHasherDefault"));
+        assert!(!std_type_path_writable("core::ops::deref::Deref"));
+        assert!(std_type_path_writable("core::ops::Deref"));
     }
 
     #[test]

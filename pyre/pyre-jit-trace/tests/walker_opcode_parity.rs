@@ -256,12 +256,7 @@ const MAJIT_ONLY: &[&str] = &[
     "call_assembler_int_ext/P",
     "call_assembler_ref_ext/P",
     "call_assembler_void_ext/P",
-    "cond_call_value_int_ext/P",
-    "cond_call_value_ref_ext/P",
-    "cond_call_void_ext/P",
     "inline_call_nested_ext/P",
-    "record_known_result_int_ext/P",
-    "record_known_result_ref_ext/P",
     // Singles.  `goto_if_not_int_is_true/iL` left this list when #1679
     // re-landed the fusion with the walker arm it needs, which is the move
     // this file exists to make visible. The three raw-array keys
@@ -303,11 +298,9 @@ const PYRE_ONLY: &[&str] = &[
     // `opimpl_strgetitem` onto those bytes.
     // Raw float store.
     "raw_store_f/iifd",
-    // `pyjitpl.py` `_opimpl_getinteriorfield_gc_any` /
-    // `execute_setinteriorfield_gc`. Majit's tracer has no arm.
-    "getinteriorfield_gc_f/rid>f",
-    "getinteriorfield_gc_i/rid>i",
-    "getinteriorfield_gc_r/rid>r",
+    // `pyjitpl.py` `execute_setinteriorfield_gc`. The getinteriorfield
+    // twins left this list when majit's tracer gained
+    // `opimpl_getinteriorfield_gc_{i,r,f}`.
     "setinteriorfield_gc_f/rifd",
     "setinteriorfield_gc_i/riid",
     "setinteriorfield_gc_r/rird",
@@ -409,20 +402,23 @@ fn the_two_tracers_opcode_coverage_matches_its_snapshot() {
 /// `getfield_raw_r/id>r` left this list when `insns.rs` named
 /// `BC_GETFIELD_RAW_R`; both tracers decode that byte.
 ///
-/// `record_quasiimmut_field/idd` is numbered the same way. A headerless
-/// raw owner (`AuditHolder`, `GilReadyState`) puts the pointer in the
-/// int bank, so `jtransform.py rewrite_op_getfield` keys
-/// `record_quasiimmut_field/idd`; `blackhole.rs wire_bhimpl_handlers`
-/// binds `handler_record_quasiimmut_field` next to `/rdd` (`blackhole.py
-/// bhimpl_record_quasiimmut_field`). A GC `CellFamily` is interned with
-/// `const_ref` and takes `/rdd`. `insns.rs` has no `BC_*`.
+/// `record_quasiimmut_field/idd` left this list when `insns.rs` pinned
+/// `BC_RECORD_QUASIIMMUT_FIELD_I` and majit's tracer bound
+/// `opimpl_record_quasiimmut_field_i`. A headerless raw owner
+/// (`AuditHolder`, `GilReadyState`) puts the pointer in the int bank, so
+/// `jtransform.py rewrite_op_getfield` keys `/idd`; `blackhole.rs
+/// wire_bhimpl_handlers` binds `handler_record_quasiimmut_field` next to
+/// `/rdd` (`blackhole.py bhimpl_record_quasiimmut_field`). A GC
+/// `CellFamily` is interned with `const_ref` and takes `/rdd`.
 ///
-/// `current_trace_length/>i` is numbered the same way. `_get_adapted_tick_counter`
+/// `current_trace_length/>i` left this list when `insns.rs` pinned
+/// `BC_CURRENT_TRACE_LENGTH` and majit's tracer bound
+/// `opimpl_current_trace_length`. `_get_adapted_tick_counter`
 /// (`interp_jit.py`) calls `jit.current_trace_length`, which `jtransform.py`
 /// lowers to `current_trace_length`; the walker answers it as
 /// `pyjitpl.py opimpl_current_trace_length` and `blackhole.rs
 /// wire_bhimpl_handlers` binds `handler_current_trace_length`
-/// (`blackhole.py bhimpl_current_trace_length`). `insns.rs` has no `BC_*`.
+/// (`blackhole.py bhimpl_current_trace_length`).
 #[test]
 fn the_walker_answers_no_key_the_encoding_cannot_name() {
     let root = repo_root();
@@ -434,8 +430,6 @@ fn the_walker_answers_no_key_the_encoding_cannot_name() {
         .collect();
     unnamed.sort();
     let mut expected: Vec<String> = [
-        "record_quasiimmut_field/idd",
-        "current_trace_length/>i",
         "int_same_as/i>i",
         "newstr/i>r",
         "newstr/c>r",

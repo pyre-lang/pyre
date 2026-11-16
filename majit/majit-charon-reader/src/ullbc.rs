@@ -461,7 +461,7 @@ impl FunDecl {
     pub fn is_extern(&self) -> bool {
         self.body
             .as_ref()
-            .is_some_and(|body| raw_object_first_key_is(body.get(), "Extern"))
+            .is_some_and(|body| body.with_prefix(96, |s| raw_object_first_key_is(s, "Extern")))
     }
 
     /// The `GlobalDecl` id when the function is a compiler-synthesised
@@ -520,21 +520,23 @@ impl FunDecl {
             unstructured: Unstructured,
         }
         let body = self.body.as_ref()?;
-        let mut u = serde_json::from_str::<Proj>(body.get())
-            .ok()
-            .map(|p| p.unstructured)?;
-        let splices = *self.splices_promoted.get_or_init(|| {
-            self.promoted_inits
-                .as_ref()
-                .is_some_and(|table| table.iter().any(Option::is_some))
-                && memchr::memmem::find(body.get().as_bytes(), b"\"Global\"").is_some()
-        });
-        if splices && let Some(table) = &self.promoted_inits {
-            splice_promoted_reads(&mut u, table, false);
-        }
-        self.rewrite_checked_binop_calls(&mut u);
-        duplicate_return(&mut u);
-        Some(u)
+        body.with_json(|raw| {
+            let mut u = serde_json::from_str::<Proj>(raw)
+                .ok()
+                .map(|p| p.unstructured)?;
+            let splices = *self.splices_promoted.get_or_init(|| {
+                self.promoted_inits
+                    .as_ref()
+                    .is_some_and(|table| table.iter().any(Option::is_some))
+                    && memchr::memmem::find(raw.as_bytes(), b"\"Global\"").is_some()
+            });
+            if splices && let Some(table) = &self.promoted_inits {
+                splice_promoted_reads(&mut u, table, false);
+            }
+            self.rewrite_checked_binop_calls(&mut u);
+            duplicate_return(&mut u);
+            Some(u)
+        })
     }
 
     /// [`FunDecl::unstructured`], parsed on first query and shared until
@@ -838,9 +840,11 @@ impl FunDecl {
             unstructured: Body,
         }
         let body = self.body.as_ref()?;
-        serde_json::from_str::<Proj>(body.get())
-            .ok()
-            .map(|p| p.unstructured.locals)
+        body.with_json(|raw| {
+            serde_json::from_str::<Proj>(raw)
+                .ok()
+                .map(|p| p.unstructured.locals)
+        })
     }
 
     /// Whether the body is the `Unstructured` variant, the one
@@ -852,9 +856,9 @@ impl FunDecl {
     /// the payload is not scanned.
     pub fn has_unstructured_body(&self) -> bool {
         *self.has_unstructured_body.get_or_init(|| {
-            self.body
-                .as_ref()
-                .is_some_and(|body| raw_object_first_key_is(body.get(), "Unstructured"))
+            self.body.as_ref().is_some_and(|body| {
+                body.with_prefix(96, |s| raw_object_first_key_is(s, "Unstructured"))
+            })
         })
     }
 
@@ -906,11 +910,13 @@ impl FunDecl {
             name: Option<String>,
         }
         let body = self.body.as_ref()?;
-        let proj = serde_json::from_str::<Proj>(body.get()).ok()?;
-        if proj.u.locals.arg_count < 1 {
-            return None;
-        }
-        proj.u.locals.locals.get(1).and_then(|l| l.name.clone())
+        body.with_json(|raw| {
+            let proj = serde_json::from_str::<Proj>(raw).ok()?;
+            if proj.u.locals.arg_count < 1 {
+                return None;
+            }
+            proj.u.locals.locals.get(1).and_then(|l| l.name.clone())
+        })
     }
 
     fn project_arg_local_names(&self) -> Option<Vec<String>> {
@@ -959,9 +965,7 @@ impl FunDecl {
             msg: String,
         }
         let body = self.body.as_ref()?;
-        serde_json::from_str::<Proj>(body.get())
-            .ok()
-            .map(|p| p.error.msg)
+        body.with_json(|raw| serde_json::from_str::<Proj>(raw).ok().map(|p| p.error.msg))
     }
 }
 
@@ -6936,8 +6940,11 @@ mod tests {
     fn rewrite_str_literal_reads_on_a_separately_parsed_body() {
         let llbc = str_literal_global_borrow_fixture();
         let fd = llbc.fn_by_id(0).unwrap();
-        let raw = serde_json::from_str::<serde_json::Value>(fd.body.as_ref().unwrap().get())
-            .expect("raw body");
+        let raw = fd
+            .body
+            .as_ref()
+            .unwrap()
+            .with_json(|s| serde_json::from_str::<serde_json::Value>(s).expect("raw body"));
         let mut u = serde_json::from_value::<Unstructured>(raw["Unstructured"].clone())
             .expect("unstructured");
         match u.body()[0].statements[1].stmt_kind().expect("typed") {

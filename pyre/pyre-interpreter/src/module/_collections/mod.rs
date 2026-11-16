@@ -663,7 +663,7 @@ pub mod deque_rev_iter {
 /// `interp_deque.py W_Deque._extend`: iterate `iterable` and append every
 /// item on the right (`is_extend_right`) or on the left, one at a time.
 /// Extending a deque by itself first copies it into a list.
-fn extend_from_iterable(
+pub fn extend_from_iterable(
     self_obj: PyObjectRef,
     iterable: PyObjectRef,
     is_extend_right: bool,
@@ -883,7 +883,7 @@ fn check_index_under_guard(self_obj: PyObjectRef, idx: i64) -> Result<(), crate:
 }
 
 /// `W_Deque.locate`: choose the nearer endpoint and walk whole blocks.
-fn locate(self_obj: PyObjectRef, mut index: i64) -> (PyObjectRef, i64) {
+pub fn locate(self_obj: PyObjectRef, mut index: i64) -> (PyObjectRef, i64) {
     let deque = W_Deque::from_obj(self_obj).expect("deque");
     if index < (deque.len >> 1) {
         index += deque.leftindex;
@@ -906,7 +906,7 @@ fn locate(self_obj: PyObjectRef, mut index: i64) -> (PyObjectRef, i64) {
 
 /// `W_Deque.compare`: `NotImplemented` unless the other operand has the
 /// deque layout, then `space.compare_by_iteration`.
-fn deque_compare(
+pub fn deque_compare(
     self_obj: PyObjectRef,
     other: PyObjectRef,
     op: crate::baseobjspace::CompareOp,
@@ -967,10 +967,7 @@ fn inplace_repeat(self_obj: PyObjectRef, num: i64) -> Result<PyObjectRef, crate:
 }
 
 /// `W_Deque.mul`.
-pub(crate) fn deque_repeat(
-    self_obj: PyObjectRef,
-    n: PyObjectRef,
-) -> Result<PyObjectRef, crate::PyError> {
+pub fn deque_repeat(self_obj: PyObjectRef, n: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     // PyPy's W_Deque.mul receives `w_int` and starts with `space.int_w`.
     // CPython v3.14.6 routes the public sq_repeat slot through
     // abstract.c sequence_repeat first, so only __index__ is admitted and an
@@ -992,7 +989,7 @@ pub(crate) fn deque_repeat(
     inplace_repeat(copy, num)
 }
 
-fn reverse_unlocked(self_obj: PyObjectRef) {
+pub fn reverse_unlocked(self_obj: PyObjectRef) {
     let deque = W_Deque::from_obj(self_obj).expect("deque");
     let mut li = deque.leftindex;
     let mut lb = deque.leftblock;

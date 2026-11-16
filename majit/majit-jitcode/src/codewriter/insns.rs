@@ -245,12 +245,24 @@ pub const BC_INT_ISVIRTUAL_R: u8 = 43;
 /// (`MapNodeTerminatorView.w_cls`). Slot 44 was formerly
 /// `BC_CALL_RELEASE_GIL_FLOAT`.
 pub const BC_GETFIELD_RAW_R: u8 = 44;
-// slot 45 (formerly BC_CALL_RELEASE_GIL_VOID) freed — same.
-// slots 46..=48 (formerly BC_CALL_LOOPINVARIANT_{INT,REF,FLOAT}) freed
+/// `pyjitpl.py opimpl_current_trace_length` /
+/// `blackhole.py bhimpl_current_trace_length`. `_get_adapted_tick_counter`
+/// (`interp_jit.py`) emits `current_trace_length/>i`. Slot 45 was formerly
+/// `BC_CALL_RELEASE_GIL_VOID`; the translator `get_opnum` already filled
+/// this first unreserved gap with that key.
+pub const BC_CURRENT_TRACE_LENGTH: u8 = 45;
+/// `record_quasiimmut_field/idd` — headerless raw owner (`getfield_raw_*`
+/// int-bank base). `jtransform.py rewrite_op_getfield` keys `/idd`;
+/// `blackhole.py bhimpl_record_quasiimmut_field` is the same no-op skip
+/// as `/rdd` ([`BC_RECORD_QUASIIMMUT_FIELD`]). Slot 46 is the first
+/// unreserved gap after [`BC_CURRENT_TRACE_LENGTH`]; the translator
+/// `get_opnum` already filled it with this key.
+pub const BC_RECORD_QUASIIMMUT_FIELD_I: u8 = 46;
+// slots 47..=48 (formerly BC_CALL_LOOPINVARIANT_{REF,FLOAT}) freed
 // — loop-invariant policy rides on
 // `EffectInfo.extraeffect = EF_LOOPINVARIANT` (`effectinfo.py`).
 // slot 49 (formerly BC_CALL_LOOPINVARIANT_VOID) freed — see slots
-// 46..=48 above.
+// 47..=48 above.
 pub const BC_CALL_ASSEMBLER_INT: u8 = 50;
 pub const BC_CALL_ASSEMBLER_REF: u8 = 51;
 pub const BC_CALL_ASSEMBLER_FLOAT: u8 = 52;
@@ -288,14 +300,10 @@ pub const BC_REF_RETURN: u8 = 76;
 pub const BC_RAISE: u8 = 77;
 /// blackhole.py bhimpl_reraise: re-raise exception_last_value.
 pub const BC_RERAISE: u8 = 78;
-// RPython jtransform.py rewrite_op_jit_conditional_call — conditional_call_ir_v
-pub const BC_COND_CALL_VOID: u8 = 79;
-// RPython jtransform.py rewrite_op_jit_conditional_call_value — conditional_call_value_ir_i / conditional_call_value_ir_r
-pub const BC_COND_CALL_VALUE_INT: u8 = 80;
-pub const BC_COND_CALL_VALUE_REF: u8 = 81;
-// RPython jtransform.py rewrite_op_jit_record_known_result — record_known_result_i_ir_v / record_known_result_r_ir_v
-pub const BC_RECORD_KNOWN_RESULT_INT: u8 = 82;
-pub const BC_RECORD_KNOWN_RESULT_REF: u8 = 83;
+// slots 79..=83 (formerly BC_COND_CALL_{VOID,VALUE_INT,VALUE_REF} /
+// BC_RECORD_KNOWN_RESULT_{INT,REF} leftover `/P` adapters) freed —
+// jitcode emits the canonical `conditional_call_*` /
+// `record_known_result_*_ir_v` keys at 26/28/29/30/31.
 /// pyjitpl.py opimpl_int_guard_value: promote int to constant via GUARD_VALUE.
 pub const BC_INT_GUARD_VALUE: u8 = 84;
 /// pyjitpl.py opimpl_ref_guard_value: promote ref to constant via GUARD_VALUE.
@@ -978,13 +986,12 @@ pub fn wellknown_bh_insns() -> IndexMap<&'static str, u8> {
     m.insert("recursive_call_r/iIRFIRF>r", BC_RECURSIVE_CALL_REF);
     m.insert("recursive_call_f/iIRFIRF>f", BC_RECURSIVE_CALL_FLOAT);
     m.insert("recursive_call_v/iIRFIRF", BC_RECURSIVE_CALL_VOID);
-    // jtransform.py rewrite_op_jit_record_known_result / 1672-1688 conditional/known-result family
-    // intentionally omitted. The helper-side `BC_COND_CALL_*` /
-    // `BC_RECORD_KNOWN_RESULT_*` adapters encode argc + per-arg kind tags
-    // in a flat payload, which is not line-by-line compatible with the
-    // canonical `iiIRd` / `riIRd>r` argcode layout. The translator-owned
-    // codewriter pipeline emits the real canonical keys when it actually
-    // assembles those operations.
+    // jtransform.py rewrite_op_jit_record_known_result / 1672-1688
+    // conditional/known-result family: canonical keys
+    // `conditional_call_ir_v/iiIRd` / `conditional_call_value_ir_{i,r}` /
+    // `record_known_result_{i,r}_ir_v` are registered below. The leftover
+    // helper-side `/P` adapters (`cond_call_*_ext`, `record_known_result_*_ext`)
+    // are unpinned.
     // blackhole.py:1278-1319 inline-call family intentionally omitted.
     // The helper-side `BC_INLINE_CALL` adapter in majit-metainterp uses a
     // typed arg + caller-destination payload that is not line-by-line compatible
@@ -1148,6 +1155,8 @@ pub fn wellknown_bh_insns() -> IndexMap<&'static str, u8> {
     m.insert("getfield_raw_i/id>i", BC_GETFIELD_RAW_I);
     m.insert("getfield_raw_r/id>r", BC_GETFIELD_RAW_R);
     m.insert("getfield_raw_f/id>f", BC_GETFIELD_RAW_F);
+    // `pyjitpl.py opimpl_current_trace_length` (`@arguments()`, result int).
+    m.insert("current_trace_length/>i", BC_CURRENT_TRACE_LENGTH);
     // `blackhole.py bhimpl_setfield_raw_{i,f}`: int-bank store, not in
     // USE_C_FORM (`assembler.py`).
     m.insert("setfield_raw_i/iid", BC_SETFIELD_RAW_I);
@@ -1235,6 +1244,7 @@ pub fn wellknown_bh_insns() -> IndexMap<&'static str, u8> {
     // `bhimpl_record_quasiimmut_field`.  Argcodes `rdd`: struct ref +
     // field descr + mutate descr (no result).
     m.insert("record_quasiimmut_field/rdd", BC_RECORD_QUASIIMMUT_FIELD);
+    m.insert("record_quasiimmut_field/idd", BC_RECORD_QUASIIMMUT_FIELD_I);
     m.insert("jit_force_quasi_immutable/rd", BC_JIT_FORCE_QUASI_IMMUTABLE);
     m.insert(
         "jit_force_quasi_immutable/id",
@@ -1484,21 +1494,8 @@ pub fn extension_insns() -> IndexMap<&'static str, u8> {
     m.insert("call_assembler_ref_ext/P", BC_CALL_ASSEMBLER_REF);
     m.insert("call_assembler_float_ext/P", BC_CALL_ASSEMBLER_FLOAT);
     m.insert("call_assembler_void_ext/P", BC_CALL_ASSEMBLER_VOID);
-    // Byte reservations for `BC_COND_CALL_{VOID,VALUE_INT,VALUE_REF}`
-    // and `BC_RECORD_KNOWN_RESULT_{INT,REF}` (79-83). Tracing
-    // `opimpl_cond_call_void` still indexes `opimpl` on these constants;
-    // `is_reserved_opcode_byte` keeps dynamic allocators off them.
-    // Jitcode emits the canonical `conditional_call_ir_v` /
-    // `conditional_call_value_ir_{i,r}` / `record_known_result_{i,r}_ir_v`
-    // keys. `blackhole.py` `bhimpl_conditional_call_ir_v` /
-    // `bhimpl_conditional_call_value_ir_{i,r}` / pass-bodied
-    // `bhimpl_record_known_result_{i,r}_ir_v` handle those; the
-    // production builder leaves these leftover bytes unwired.
-    m.insert("cond_call_void_ext/P", BC_COND_CALL_VOID);
-    m.insert("cond_call_value_int_ext/P", BC_COND_CALL_VALUE_INT);
-    m.insert("cond_call_value_ref_ext/P", BC_COND_CALL_VALUE_REF);
-    m.insert("record_known_result_int_ext/P", BC_RECORD_KNOWN_RESULT_INT);
-    m.insert("record_known_result_ref_ext/P", BC_RECORD_KNOWN_RESULT_REF);
+    // slots 79..=83 (formerly leftover `cond_call_*_ext` /
+    // `record_known_result_*_ext` `/P` adapters) are unreserved.
     // pyre-only `abort/>r` — Ref-result variant of `abort/`.  Emitted by
     // `Assembler::encode_op`'s default branch when an `OpKind::Abort` with
     // `result_kind: Ref` reaches the assembler.  The blackhole-side

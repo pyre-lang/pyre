@@ -405,11 +405,11 @@ fn rewire_one_slice_first_site(
                 kind: OpKind::Call {
                     target: CallTarget::FunctionPath {
                         segments,
+                        resolved_path: None,
                         fun_decl_id: None,
                         generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
-                        resolved_path: None,
                     },
                     args: crate::model::call_args(vec![slice_in_then, start_in_then]),
                     result_ty: site.payload_ty.clone(),
@@ -1158,6 +1158,7 @@ mod tests {
                 name: "slice".into(),
                 ty: ValueType::Ref(None),
                 class_root: Some(class_root.into()),
+                param: None,
             },
             slice.clone(),
         );
@@ -1338,10 +1339,10 @@ mod tests {
                             "<Impl>".into(),
                             "get".into(),
                         ],
+                        resolved_path: None,
                         fun_decl_id: None,
                         generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
-                        resolved_path,
                     },
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Ref(None),

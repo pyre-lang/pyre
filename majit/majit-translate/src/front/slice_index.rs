@@ -1235,6 +1235,7 @@ mod tests {
             ],
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         }
@@ -1251,6 +1252,7 @@ mod tests {
                 name: "slice".into(),
                 ty: ValueType::Ref(None),
                 class_root: Some("[*mut PyObject]".into()),
+                param: None,
             },
             slice.clone(),
         );
@@ -2534,7 +2536,19 @@ mod tests {
     fn rewrite_does_not_lift_rangefrom_array_index_mut_to_getslice() {
         let mut g = FunctionGraph::new("test_array_index_mut");
         let a = g.startblock;
-        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let slice = g
+            .push_op_var(
+                a,
+                OpKind::Input {
+                    name: "slice".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        g.push_inputarg_var(a, slice.clone());
         let k = g.push_op_var(a, OpKind::ConstInt(8), true).unwrap();
         let range = g
             .push_op_var(
@@ -2559,6 +2573,7 @@ mod tests {
                         segments: vec!["array".into(), "<Impl>".into(), "index_mut".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -2630,6 +2645,7 @@ mod tests {
                 name: "args_w".into(),
                 ty: ValueType::Ref(None),
                 class_root: Some("[*mut PyObject]".into()),
+                param: None,
             },
             slice.clone(),
         );
@@ -3190,6 +3206,7 @@ mod tests {
                     name: "end".into(),
                     ty: ValueType::Unsigned,
                     class_root: None,
+                    param: None,
                 },
                 true,
             )
@@ -3216,10 +3233,10 @@ mod tests {
                 OpKind::Call {
                     target: CallTarget::FunctionPath {
                         segments: vec!["vec".into(), "Vec".into(), "index".into()],
+                        resolved_path: None,
                         fun_decl_id: None,
                         generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
-                        resolved_path: None,
                     },
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Ref(None),
@@ -3328,7 +3345,9 @@ mod tests {
     fn rangeto_rewrites_string_inherent_index() {
         let mut g = FunctionGraph::new("test_string_inherent_rangeto");
         let a = g.startblock;
-        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let slice = g
+            .push_op_var(a, OpKind::ConstStr(b"abcd".to_vec()), true)
+            .unwrap();
         let end = g
             .push_op_var(
                 a,
@@ -3385,7 +3404,9 @@ mod tests {
     fn rangefrom_rewrites_string_inherent_index() {
         let mut g = FunctionGraph::new("test_string_inherent_rangefrom");
         let a = g.startblock;
-        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let slice = g
+            .push_op_var(a, OpKind::ConstStr(b"abcd".to_vec()), true)
+            .unwrap();
         let start = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
         let range = g
             .push_op_var(
@@ -3446,7 +3467,9 @@ mod tests {
     fn range_rewrites_string_inherent_index() {
         let mut g = FunctionGraph::new("test_string_inherent_range");
         let a = g.startblock;
-        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let slice = g
+            .push_op_var(a, OpKind::ConstStr(b"abcd".to_vec()), true)
+            .unwrap();
         let start = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
         let end = g.push_op_var(a, OpKind::ConstInt(4), true).unwrap();
         let range = g

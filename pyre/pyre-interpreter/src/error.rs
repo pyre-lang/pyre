@@ -15,7 +15,7 @@ use std::io::Write;
 /// before evaluation resumes.  Live exception propagation uses
 /// [`OperationError`] below.
 #[derive(Debug, Clone)]
-pub(crate) struct ExceptionNormalization {
+pub struct ExceptionNormalization {
     pub w_type: PyObjectRef,
     pub w_value: PyObjectRef,
     pub _application_traceback: Option<PyObjectRef>,
@@ -310,7 +310,7 @@ pub fn exception_from_call_type_error(w_constructor: PyObjectRef, w_inst: PyObje
 /// [`chain_context`] stay the loop-free prefix and Call this on the
 /// store path, the `sys_exc_info` / `_get_topmost_exception` split.
 #[inline(never)]
-fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<(), PyError> {
+pub fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<(), PyError> {
     let mut w_rabbit = w_context;
     let mut w_tortoise = w_context;
     let mut update_tortoise_toggle = false;
