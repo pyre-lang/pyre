@@ -22,6 +22,7 @@ pub struct W_CDataIter {
 }
 
 /// `W_CTypeArray.iter` — `W_CDataIter(space, self.ctitem, cdata)`.
+#[pyre_macros::gc_roots]
 pub fn new_cdata_iter(mut w_cdata: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let cdata = pyre_object::with_roots!(w_cdata => cdataobj::cdata_arg(w_cdata))?;
     let ct = ctypeobj::ctype_at(cdata.ctype)

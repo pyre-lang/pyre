@@ -218,6 +218,7 @@ mod simplequeue_methods {
     use super::*;
 
     #[pyre_interpreter::pyre_methods(weakrefable, unhashable)]
+    #[pyre_macros::gc_roots]
     impl W_SimpleQueue {
         #[staticmethod]
         fn __new__(

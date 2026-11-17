@@ -26,6 +26,7 @@ cranelift = ["pyre-interpreter/cranelift", "majit-metainterp/cranelift"]
 [dependencies]
 pyre-object = { workspace = true }
 pyre-interpreter = { workspace = true }
+pyre-macros = { workspace = true }
 pyre-native = { workspace = true }
 ctor = { workspace = true }
 libc = { workspace = true }

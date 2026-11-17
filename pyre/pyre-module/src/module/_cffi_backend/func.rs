@@ -217,6 +217,7 @@ pub fn typeoffsetof(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
 
 /// `W_CType.direct_typeoffsetof`, shared by the module-level function and
 /// `W_FFIObject._more_{addressof,offsetof}`.
+#[pyre_macros::gc_roots]
 pub fn direct_typeoffsetof(
     w_ctype: PyObjectRef,
     w_field_or_index: PyObjectRef,
@@ -491,6 +492,7 @@ unsafe fn get_raw_address_of_string(w_x: PyObjectRef) -> Result<*mut u8, PyError
 }
 
 /// `func.py from_buffer`.
+#[pyre_macros::gc_roots]
 pub fn from_buffer(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let a = bind_entry_point(args, "from_buffer", &["ctype", "x", "require_writable"], 2)?;
     let w_ctype = a[0];

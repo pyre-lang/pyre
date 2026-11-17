@@ -40,6 +40,7 @@ fn wrapper_arg(w_wrapper: PyObjectRef) -> Result<&'static mut W_FunctionWrapper,
         .ok_or_else(|| PyError::type_error("expected an FFI function wrapper"))
 }
 
+#[pyre_macros::gc_roots]
 pub fn new_function_wrapper(
     w_ffi: PyObjectRef,
     fnptr: usize,

@@ -318,6 +318,7 @@ impl Drop for SocketWritableBuffer {
 /// stores are `bytearray` and a `memoryview` over one, so those are resolved
 /// here and anything else is rejected as `writebuf_w` does.
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 fn socket_writebuf(
     obj: pyre_object::PyObjectRef,
 ) -> Result<(&'static mut [u8], pyre_object::PyObjectRef), pyre_interpreter::PyError> {
@@ -3516,6 +3517,7 @@ fn socket_set_attr(mut obj: pyre_object::PyObjectRef, key: &str, mut v: pyre_obj
 /// A 3.15.0 run reports each of these, `settimeout(1e-10)` reading back
 /// `1e-09` and `-1e300` raising OverflowError.  No JIT hint covers either
 /// wrapper.
+#[pyre_macros::gc_roots]
 fn socket_timeout_w(w_timeout: pyre_object::PyObjectRef) -> Result<f64, pyre_interpreter::PyError> {
     const SEC_TO_NS: i64 = 1_000_000_000;
     let pytime_overflow =
@@ -4496,6 +4498,7 @@ fn resolve_ip_host(
 }
 
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 fn pack_inet_addr(
     caller: &str,
     family: libc::c_int,
@@ -5450,6 +5453,7 @@ pyre_interpreter::builtin_wrapper_descriptor!(
 );
 
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 fn socket_descr_new(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {

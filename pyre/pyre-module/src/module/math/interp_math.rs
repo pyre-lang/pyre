@@ -2172,6 +2172,7 @@ pub fn fsum(args: &[PyObjectRef]) -> PyResult {
     Ok(floatobject::w_float_new(hi))
 }
 
+#[pyre_macros::gc_roots]
 pub fn prod(args: &[PyObjectRef]) -> PyResult {
     // math.prod(iterable, /, *, start=1) — PyPy: interp_math.py `prod`.
     // Bound scope: pos-only `iterable`, kw-only `start` (`PY_NULL` omitted).

@@ -2985,6 +2985,7 @@ dependencies = [
  "paste",
  "pymath",
  "pyre-interpreter",
+ "pyre-macros",
  "pyre-native",
  "pyre-object",
  "rustpython-common",

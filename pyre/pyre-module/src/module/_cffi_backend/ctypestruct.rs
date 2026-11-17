@@ -84,6 +84,7 @@ pub fn make_shifted(field: &W_CField, offset: i64, fflags: i64) -> PyObjectRef {
 ///
 /// # Safety
 /// `cdata` must point at the start of the struct this field belongs to.
+#[pyre_macros::gc_roots]
 pub unsafe fn read(
     field: &W_CField,
     cdata: *mut u8,

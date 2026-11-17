@@ -155,6 +155,7 @@ impl W_Random {
     doc = "Random() -> create a random number generator.\n\nNot for security or cryptographic use.",
     weakrefable
 )]
+#[pyre_macros::gc_roots]
 impl W_Random {
     /// PyPy `interp_random.py` `descr_new__`: allocate the requested subtype and
     /// initialise it from the first constructor argument (or `None`).

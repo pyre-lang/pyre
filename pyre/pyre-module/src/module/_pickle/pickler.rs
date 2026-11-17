@@ -168,6 +168,7 @@ struct PickleCtx {
     reducer_override: PinnedRef,
 }
 
+#[pyre_macros::gc_roots]
 impl PickleCtx {
     /// The memo `list`, re-read from its pinned slot (it may have moved).
     fn memo_list(&self) -> PyObjectRef {
@@ -490,6 +491,7 @@ impl Framer {
     doc = "Pickler(file, protocol=None) -> pickler writing to file.",
     _text_signature_ = "(file, protocol=None, fix_imports=True, buffer_callback=None)"
 )]
+#[pyre_macros::gc_roots]
 impl W_Pickler {
     #[staticmethod]
     fn __new__(cls: PyObjectRef, _args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
@@ -1366,6 +1368,7 @@ fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, w_pid: PyObjectRef) -> Resul
 /// [`dispatch_save`].  The memo is consulted before `reducer_override` (a
 /// repeated reference becomes a GET, matching CPython 3.14: a second
 /// occurrence of the same object never re-enters the hook).
+#[pyre_macros::gc_roots]
 fn save_object(
     ctx: &mut PickleCtx,
     buf: &mut Framer,

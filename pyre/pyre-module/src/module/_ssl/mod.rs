@@ -735,6 +735,7 @@ mod context_methods {
     }
 
     #[pyre_interpreter::pyre_methods(doc = "An SSLContext holds TLS configuration and state.")]
+    #[pyre_macros::gc_roots]
     impl W_SSLContext {
         #[staticmethod]
         fn __new__(
@@ -1672,6 +1673,7 @@ mod memory_bio_methods {
     use super::*;
 
     #[pyre_interpreter::pyre_methods(doc = "Memory BIO for TLS protocol data.")]
+    #[pyre_macros::gc_roots]
     impl W_MemoryBIO {
         #[staticmethod]
         fn __new__(cls: PyObjectRef) -> Result<PyObjectRef, pyre_interpreter::PyError> {

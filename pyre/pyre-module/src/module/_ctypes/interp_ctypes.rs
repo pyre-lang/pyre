@@ -947,6 +947,7 @@ fn comerror_init(
 // ── sizeof / alignment (types and instances) ──────────────────────────
 
 #[cfg(all(any(unix, windows), feature = "host_env"))]
+#[pyre_macros::gc_roots]
 fn ctypes_sizeof(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
@@ -977,6 +978,7 @@ fn ctypes_sizeof(
 }
 
 #[cfg(all(any(unix, windows), feature = "host_env"))]
+#[pyre_macros::gc_roots]
 fn ctypes_alignment(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
@@ -1006,6 +1008,7 @@ fn ctypes_alignment(
 // ── addressof / byref / resize (instances) ────────────────────────────
 
 #[cfg(all(any(unix, windows), feature = "host_env"))]
+#[pyre_macros::gc_roots]
 fn ctypes_addressof(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
@@ -1136,6 +1139,7 @@ pub(super) fn carg_type() -> pyre_object::PyObjectRef {
 }
 
 #[cfg(all(any(unix, windows), feature = "host_env"))]
+#[pyre_macros::gc_roots]
 pub(super) fn make_carg(
     addr: usize,
     mut obj: pyre_object::PyObjectRef,

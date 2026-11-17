@@ -378,6 +378,7 @@ fn module_name_wtf8(w_module: PyObjectRef) -> Option<Wtf8Buf> {
     }
 }
 
+#[pyre_macros::gc_roots]
 fn create_spec_for_method(w_function: PyObjectRef, w_type: PyObjectRef) -> PyObjectRef {
     let name = if !w_function.is_null()
         && unsafe { pyre_interpreter::function::is_function(w_function) }
@@ -428,6 +429,7 @@ fn create_spec_for_object(w_type: PyObjectRef) -> PyObjectRef {
     pyre_object::w_str_new_managed(&format!("<'{class_name}' object>"))
 }
 
+#[pyre_macros::gc_roots]
 fn prepare_spec(w_arg: PyObjectRef) -> (PyObjectRef, PyObjectRef, PyObjectRef) {
     if !w_arg.is_null() && unsafe { pyre_object::function::is_method(w_arg) } {
         let w_func = unsafe { pyre_object::function::w_method_get_func(w_arg) };
@@ -689,6 +691,7 @@ mod profiler_methods {
     use super::*;
 
     #[pyre_interpreter::pyre_methods]
+    #[pyre_macros::gc_roots]
     impl W_Profiler {
         #[staticmethod]
         fn __new__(

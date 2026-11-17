@@ -648,6 +648,7 @@ fn mmap_check_valid(obj: pyre_object::PyObjectRef) -> Result<(), pyre_interprete
 /// plus the name plus NUL must fit in 80 bytes. A file-backed mapping is
 /// refused; other platforms raise NotImplementedError.
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 fn mmap_set_name(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
@@ -759,6 +760,7 @@ fn mmap_handle(obj: pyre_object::PyObjectRef) -> Option<host_mmap::Handle> {
 /// `mmap_mmap_size_impl` — a live fd is `fstat`; otherwise `trackfd`
 /// reports the mapped length and `trackfd=False` raises ValueError.
 #[cfg(unix)]
+#[pyre_macros::gc_roots]
 fn mmap_file_size(mut obj: pyre_object::PyObjectRef) -> Result<i64, pyre_interpreter::PyError> {
     let fd = pyre_object::with_roots!(obj => mmap_get_attr_i64(obj, "_fd")) as libc::c_int;
     if fd >= 0 {
@@ -839,6 +841,7 @@ struct MmapPattern {
 }
 
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 impl MmapPattern {
     /// The root scope the pin lands in belongs to the caller, as it does for
     /// `SocketWritableBuffer::acquire`.
@@ -1099,6 +1102,7 @@ fn mmap_external_buffer_view(
 /// the mmap layout (a Python subclass still does); the inner error
 /// preserves the closed-mapping failure.
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 pub(crate) fn mmap_buffer_view(
     obj: pyre_object::PyObjectRef,
 ) -> Option<Result<(usize, usize, bool), pyre_interpreter::PyError>> {
@@ -1139,6 +1143,7 @@ fn mmap_iterator_type() -> pyre_object::PyObjectRef {
 }
 
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 fn make_mmap_iterator(
     m: pyre_object::PyObjectRef,
     start: i64,
@@ -2387,6 +2392,7 @@ fn mmap_new_object(
 // `test_trackfd_parameter` / `test_trackfd_neg1` pass `trackfd=False` and
 // assert `size()`/`resize()` refuse while the mapping itself works.
 #[cfg(unix)]
+#[pyre_macros::gc_roots]
 fn mmap_construct(
     mut cls: pyre_object::PyObjectRef,
     args: &[pyre_object::PyObjectRef],

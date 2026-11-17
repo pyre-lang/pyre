@@ -1011,6 +1011,7 @@ fn errcheck_deleter(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interprete
 /// Drop one of the per-instance slots a [`CallPlan`] is settled from.  Every
 /// key here reaches the plan, so the delete drops it the way [`instance_set`]
 /// does; deleting one that was never set is not an error.
+#[pyre_macros::gc_roots]
 fn instance_del(obj: PyObjectRef, key: &str) {
     let d = pyre_interpreter::baseobjspace::getdict_native(obj);
     if d.is_null() {
@@ -1038,6 +1039,7 @@ pub(super) enum Ret {
     Aggregate(PyObjectRef),
 }
 
+#[pyre_macros::gc_roots]
 pub(super) fn resolve_restype(obj: PyObjectRef) -> Result<Ret, pyre_interpreter::PyError> {
     let mut cls = unsafe { pyre_object::w_instance_get_type(obj) };
     let rt = pyre_object::with_roots!(cls => instance_get(obj, RESTYPE_KEY))
@@ -1193,6 +1195,7 @@ fn type_display_name(obj: PyObjectRef) -> String {
 /// `_check_outarg_type` — the callee writes an `out` parameter through the
 /// argument, so the argtype has to be something there is a through: a pointer
 /// or array type, or one of the simple codes that is already an address.
+#[pyre_macros::gc_roots]
 fn check_outarg_type(mut at: PyObjectRef, index: usize) -> Result<(), pyre_interpreter::PyError> {
     if let Some(info) = stginfo::stginfo_of(at)
         && matches!(
@@ -1773,6 +1776,7 @@ fn ignore_python_callback_exception(
     pyre_object::w_int_new(0)
 }
 
+#[pyre_macros::gc_roots]
 pub(super) fn callback_result(
     mut obj: PyObjectRef,
     result: Result<PyObjectRef, pyre_interpreter::PyError>,
@@ -2621,6 +2625,7 @@ fn get_arg(
 /// The instance an `out` parameter is given for the callee to write into.  The
 /// argtype points at the thing written, so that is what gets built — an array
 /// type being its own such thing.
+#[pyre_macros::gc_roots]
 fn out_parameter(mut at: PyObjectRef) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let mut info = stginfo::stginfo_of(at).unwrap_or(pyre_object::PY_NULL);
     if pyre_object::with_roots!(
@@ -2733,6 +2738,7 @@ fn build_return_value(
     }
 }
 
+#[pyre_macros::gc_roots]
 fn argument_address(mut obj: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
     if unsafe { pyre_object::is_none(obj) } {
         return Ok(0);
@@ -2950,6 +2956,7 @@ fn internal_wstring_at(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpr
     Ok(pyre_object::w_str_from_wtf8_managed(value))
 }
 
+#[pyre_macros::gc_roots]
 fn internal_memoryview_at(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     if args.len() < 2 {
         return Err(pyre_interpreter::PyError::type_error(
@@ -3199,6 +3206,7 @@ pub(super) enum ArgKind {
 /// The three questions a marshalled argument asks — pointer? aggregate? which
 /// code? — all read the same `StgInfo` and the same `_type_`, so they are
 /// asked together and the reads happen once.
+#[pyre_macros::gc_roots]
 pub(super) fn classify_argtype(mut at: PyObjectRef) -> Option<ArgKind> {
     let mut info = stginfo::stginfo_of(at).unwrap_or(pyre_object::PY_NULL);
     let paramfunc = pyre_object::with_roots!(at, info => {
@@ -3296,6 +3304,7 @@ fn struct_field_types(t: PyObjectRef) -> Result<Vec<PyObjectRef>, pyre_interpret
 /// Build the recursive `CTypeLayout` of a ctypes type, driven by its `StgInfo`
 /// `paramfunc`: simple → code, pointer → `Pointer`, array → element layout +
 /// length, struct/union → per-field layouts from `_fields_`.
+#[pyre_macros::gc_roots]
 pub(super) fn build_layout(mut t: PyObjectRef) -> Result<CTypeLayout, pyre_interpreter::PyError> {
     let mut info = stginfo::stginfo_of(t)
         .ok_or_else(|| pyre_interpreter::PyError::type_error("type has no ctypes layout info"))?;
@@ -3364,6 +3373,7 @@ fn marshal_aggregate_arg(
 
 /// Create a fresh instance of aggregate type `ty` whose owned buffer holds the
 /// returned `bytes`.
+#[pyre_macros::gc_roots]
 fn make_aggregate_instance(
     mut ty: PyObjectRef,
     bytes: &[u8],
@@ -3427,6 +3437,7 @@ fn marshal_simple_arg(
 
 /// Marshal one argument with no explicit `argtype` (ConvParam / `_conv_param`
 /// defaults: None, bytes, str, int).
+#[pyre_macros::gc_roots]
 fn marshal_default_arg(
     mut arg: PyObjectRef,
     keepalive: &mut Vec<Vec<u8>>,
@@ -3509,6 +3520,7 @@ pub(super) fn conv_param_pointer(
 /// `PyCPointerType.from_param` accepts an instance of the type a `POINTER(T)`
 /// argtype points at by taking its address, which is what lets `f(c_int(5))`
 /// fill in a callee's `int *` — the address of the box, not the number in it.
+#[pyre_macros::gc_roots]
 fn pointer_argument_addr(
     mut arg: PyObjectRef,
     at: PyObjectRef,
@@ -3530,6 +3542,7 @@ fn pointer_argument_addr(
 /// Resolve the address a pointer-kind argument lowers to: `byref()` carriers,
 /// `_Pointer`/`Array`/`Structure` instances, pointer-typed scalars, bytes, an
 /// integer address, or `None`.
+#[pyre_macros::gc_roots]
 pub(super) fn resolve_pointer_addr(
     mut arg: PyObjectRef,
     keepalive: &mut Vec<Vec<u8>>,

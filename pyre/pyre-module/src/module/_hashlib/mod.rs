@@ -369,6 +369,7 @@ fn hash_xof_type() -> PyObjectRef {
 /// `UnicodeEncodeError`, an embedded null raises `ValueError`.  This runs as
 /// part of the argument parse, before the constructor body, so `new` validates
 /// the name ahead of the `data`/`string` and buffer handling.
+#[pyre_macros::gc_roots]
 fn check_digest_name(name_obj: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
     if !unsafe { pyre_interpreter::baseobjspace::isinstance_str_w(name_obj) } {
         return Err(pyre_interpreter::PyError::type_error(format!(
@@ -952,6 +953,7 @@ fn blake2_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyE
 }
 
 /// Constant-time equality of two ASCII strings or two bytes-like objects.
+#[pyre_macros::gc_roots]
 fn compare_digest(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let a_obj = args.first().copied().unwrap_or_else(w_none);
     let b_obj = args.get(1).copied().unwrap_or_else(w_none);
@@ -995,6 +997,7 @@ fn compare_digest(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter:
 /// raising the `GET_BUFFER_VIEW_OR_ERROR` TypeErrors a str or other non-buffer
 /// draws.  A caller reaches this only for a value that was actually supplied;
 /// absent data leaves the digest empty and never lands here.
+#[pyre_macros::gc_roots]
 fn read_hash_buffer(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
     if unsafe { pyre_interpreter::baseobjspace::isinstance_str_w(obj) } {
         return Err(pyre_interpreter::PyError::type_error(

@@ -51,6 +51,7 @@ fn encode_basestring_impl(obj: PyObjectRef, ascii_only: bool) -> PyResult {
     ))
 }
 
+#[pyre_macros::gc_roots]
 fn scanstring_impl(mut doc: PyObjectRef, end: i64, strict_obj: PyObjectRef) -> PyResult {
     let value = require_string(doc)?;
     // `py_scanstring` bounds `end` against the code point count before using
@@ -604,6 +605,7 @@ fn apply_array_hook(
     }
 }
 
+#[pyre_macros::gc_roots]
 fn scanner_call_impl(self_obj: PyObjectRef, doc: PyObjectRef, index: i64) -> PyResult {
     require_string(doc)?;
     if index < 0 {
@@ -865,6 +867,7 @@ fn short_type_name(obj: PyObjectRef) -> String {
     pyre_interpreter::baseobjspace::object_functionstr_type_name(obj)
 }
 
+#[pyre_macros::gc_roots]
 fn encode_child(
     mut self_obj: PyObjectRef,
     obj: PyObjectRef,
@@ -957,6 +960,7 @@ where
     }
 }
 
+#[pyre_macros::gc_roots]
 fn encode_value(
     self_obj: PyObjectRef,
     obj: PyObjectRef,
@@ -1095,6 +1099,7 @@ fn encode_sequence(
     Ok(out)
 }
 
+#[pyre_macros::gc_roots]
 fn coerce_key(self_obj: PyObjectRef, mut key: PyObjectRef) -> Result<Option<PyObjectRef>, PyError> {
     unsafe {
         if is_instance(key, &pyre_object::STR_TYPE) {
@@ -1288,6 +1293,7 @@ fn encoder_call_impl(self_obj: PyObjectRef, obj: PyObjectRef, level: i64) -> PyR
 }
 
 #[allow(clippy::too_many_arguments)]
+#[pyre_macros::gc_roots]
 fn make_encoder_impl(
     mut markers: PyObjectRef,
     mut default: PyObjectRef,

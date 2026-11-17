@@ -775,6 +775,7 @@ fn map_memory_error(e: majit_rlib::rffi::MemoryError) -> pyre_interpreter::PyErr
 /// The third argument as `PyArg_Parse(arg, "s*")` reads it: any readable
 /// buffer, or a `str`'s UTF-8, which `readbuf_w` alone does not accept.
 #[cfg(all(unix, feature = "host_env"))]
+#[pyre_macros::gc_roots]
 fn arg_readbuf(
     arg: pyre_object::PyObjectRef,
     callable: &str,

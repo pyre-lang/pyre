@@ -632,6 +632,7 @@ pub(crate) fn convert_error(
 }
 
 /// `W_CType.cast`.
+#[pyre_macros::gc_roots]
 pub fn cast(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctype_arg(w_ctype)?;
     match ct.kind {
@@ -650,6 +651,7 @@ pub fn newp(w_ctype: PyObjectRef, w_init: PyObjectRef) -> Result<PyObjectRef, Py
 }
 
 /// `W_CType.newp(w_init, allocator)`.
+#[pyre_macros::gc_roots]
 pub fn newp_with_allocator(
     w_ctype: PyObjectRef,
     w_init: PyObjectRef,
@@ -720,6 +722,7 @@ pub unsafe fn nonzero(ct: &W_CType, cdata: *const u8) -> Result<bool, PyError> {
 }
 
 /// `W_CType.add` — pointer arithmetic on a cdata.
+#[pyre_macros::gc_roots]
 pub fn add(w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, PyError> {
     let ct = ctype_arg(w_ctype)?;
     match ct.kind {
@@ -820,6 +823,7 @@ pub fn unexpected_string_argument(ct: &W_CType) -> PyError {
 
 /// `W_CType.get_vararg_type` — the type an argument is promoted to when it
 /// is passed through `...`.
+#[pyre_macros::gc_roots]
 pub fn get_vararg_type(w_ctype: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctype_arg(w_ctype)?;
     match ct.kind {
