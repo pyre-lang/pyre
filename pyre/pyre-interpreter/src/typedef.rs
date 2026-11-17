@@ -5605,31 +5605,27 @@ fn str_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 ///
 /// `__new__` must NOT populate from the constructor arguments:
 /// `object.__new__`/`dict.__new__` ignore them, and filling is the job of
-/// `__init__` (`:137-138 descr_init` → `:1430 init_or_update`, the inherited
+/// `__init__` (`descr_init` → `init_or_update`, the inherited
 /// `dict.__init__` for a plain subclass, or the subclass override).
 /// Pre-filling here consumes the argument a second time: a re-iterable one is
 /// walked twice (`dict(mapping)` calling `keys`/`__getitem__` twice), a
 /// one-shot one raises on the second walk, and a subclass whose `__init__`
 /// accumulates (e.g. `Counter`, whose `update` adds rather than sets)
 /// double-applies it.
-fn dict_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    dict_descr_new_from(if args.is_empty() {
+///
+/// Named `__majit_wrap_*` so the type-call walker has a jitcode for
+/// `dict.__new__` after `__init__` is known-descendable
+/// (`__majit_wrap_list_descr_new`).
+pub fn __majit_wrap_dict_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    // Type-call `dict()` / `dict(src)` walks this with `[cls]` or `[cls, src]`.
+    // `descr_new` ignores the source; the body is this leaf so the wrapper
+    // walk does not abort at a trampoline onto a private graph.
+    let cls = if args.is_empty() {
         pyre_object::PY_NULL
     } else {
         args[0]
-    })
-}
-
-fn dict_descr_new_args(
-    w_type: PyObjectRef,
-    _args: &crate::argument::Arguments,
-) -> Result<PyObjectRef, crate::PyError> {
-    dict_descr_new_from(w_type)
-}
-
-fn dict_descr_new_from(cls: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    };
     let dict_type = crate::typedef::gettypeobject(&pyre_object::pyobject::DICT_TYPE);
-
     if cls.is_null() || std::ptr::eq(cls, dict_type) {
         return Ok(pyre_object::w_dict_new());
     }
@@ -5656,6 +5652,18 @@ fn dict_descr_new_from(cls: PyObjectRef) -> Result<PyObjectRef, crate::PyError> 
     );
     Ok(instance)
 }
+
+fn dict_descr_new_args(
+    w_type: PyObjectRef,
+    _args: &crate::argument::Arguments,
+) -> Result<PyObjectRef, crate::PyError> {
+    __majit_wrap_dict_descr_new(&[w_type])
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_dict_descr_new,
+    __majit_wrap_dict_descr_new
+);
 
 fn frozendict_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let cls = if args.is_empty() {
@@ -7112,7 +7120,7 @@ fn init_zip_type(mut ns: PyObjectRef) {
     }
 }
 
-// dict_new handled by dict_descr_new above (supports dict subclasses)
+// dict_new handled by __majit_wrap_dict_descr_new above (supports dict subclasses)
 
 /// typeobject.py W_TypeObject.check_user_subclass.
 ///
@@ -7654,9 +7662,9 @@ fn set_descr_init_from_peel(
     arguments.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
         &mut scope_w,
-        "set.__init__",
+        Wtf8::new("set.__init__"),
         &signature,
-        Some(&defaults),
+        &defaults,
         pyre_object::PY_NULL,
     )?;
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -7709,9 +7717,9 @@ fn set_descr_init_bind(
     arguments.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
         &mut scope_w,
-        "set.__init__",
+        Wtf8::new("set.__init__"),
         &signature,
-        Some(&defaults),
+        &defaults,
         pyre_object::PY_NULL,
     )?;
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -9798,7 +9806,7 @@ fn init_dict_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "__new__",
-            make_new_descr_passthrough1(dict_descr_new, dict_descr_new_args)
+            make_new_descr_passthrough1(__majit_wrap_dict_descr_new, dict_descr_new_args)
         )
     };
     // dictmultiobject.py:446 __class_getitem__ = interp2app(
@@ -9825,7 +9833,7 @@ fn init_dict_type(ns: PyObjectRef) {
             "__init__",
             crate::gateway::make_builtin_function_passthrough1(
                 "__init__",
-                crate::type_methods::dict_descr_init,
+                crate::type_methods::__majit_wrap_dict_descr_init,
                 crate::type_methods::dict_descr_init_args,
             )
         )
@@ -36644,9 +36652,9 @@ fn itertools_constructor_scope_from_args_kwonly(
     arguments.parse_into_scope(
         PY_NULL,
         &mut scope_w,
-        fn_name,
+        Wtf8::new(fn_name),
         &signature,
-        Some(&defaults_w),
+        &defaults_w,
         w_kw_defs,
     )?;
     Ok((pyre_object::gc_roots::shadow_stack_get(cls_slot), scope_w))
@@ -36728,9 +36736,9 @@ fn itertools_constructor_scope_kwonly(
     arguments.parse_into_scope(
         PY_NULL,
         &mut scope_w,
-        fn_name,
+        Wtf8::new(fn_name),
         &signature,
-        Some(&defaults_w),
+        &defaults_w,
         w_kw_defs,
     )?;
     Ok((pyre_object::gc_roots::shadow_stack_get(cls_slot), scope_w))
@@ -37873,6 +37881,7 @@ fn batched_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     let exact_slot = pyre_object::gc_roots::publish_roots(&[exact]);
     let values_base = pyre_object::gc_roots::publish_roots(&[iterable, n_obj, strict_obj]);
     pyre_object::gc_roots::normalize_roots(cls_slot, 1 + 1 + 3);
+
     let value =
         |index: usize| unsafe { pyre_object::gc_roots::shadow_stack_get(values_base + index) };
     let n = crate::builtins::space_index_w(value(1))?;

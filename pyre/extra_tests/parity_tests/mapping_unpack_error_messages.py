@@ -1,6 +1,9 @@
 # CPython-suite gap: `test_unpack_ex` pins these `{**x}` errors but its row
 # stays FAIL for parser messages, so nothing gates them; it never covers
 # `f(**x)` on a raising `keys`, nor `dict.update` / `dict()` on `BrokenKeys`.
+# pyre-check: pypy-diverges: pypy3 binds `seq_or_map` as a keyword on
+# `dict.__init__` / `dict.update`; 3.15 `dict(iterable, /, **kwargs)` stores
+# the name as a key (`dict(seq_or_map={'x': 1})` is `{'seq_or_map': {'x': 1}}`).
 #
 # parity-tests reason: `_DICT_UPDATE` and `_PyEval_FormatKwargsError` rewrite
 # an `AttributeError` to a mapping TypeError only when `keys` is absent
@@ -92,4 +95,17 @@ show("{**o}", "TupleKeys", lambda: {**TupleKeys()})
 show("f(**o)", "TupleKeys", lambda: f(**TupleKeys()))
 show("{**o}", "GenKeys", lambda: {**GenKeys()})
 show("f(**o)", "GenKeys", lambda: f(**GenKeys()))
+# [3.15-spec] ours posonly seq_or_map ↔ pypy keyword-binding —
+# `dict(seq_or_map=...)` / `dict.update(seq_or_map=...)` store the name as a key.
+assert dict(seq_or_map={"x": 1}) == {"seq_or_map": {"x": 1}}
+assert dict({}, seq_or_map=1) == {"seq_or_map": 1}
+d = {}
+d.update(seq_or_map=2)
+assert d == {"seq_or_map": 2}
+try:
+    dict({}, {})
+except TypeError as e:
+    assert str(e) == "dict expected at most 1 argument, got 2", e
+else:
+    raise AssertionError("two-arg constructor succeeded")
 print("OK")

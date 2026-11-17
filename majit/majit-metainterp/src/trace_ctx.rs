@@ -8084,7 +8084,19 @@ impl TraceCtx {
             // `optimize_VIRTUAL_REF_FINISH` after that write already ran.
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            self.execute_setarrayitem_gc(array_opref, index, value, adescr.clone());
+            // `optimize_VIRTUAL_REF_FINISH` (`virtualize.py`) emits
+            // SETARRAYITEM_GC into the history; it does not run
+            // `executor.py do_setarrayitem_gc`. `stop_tracking_virtualref`
+            // records VIRTUAL_REF_FINISH before CALL_MAY_FORCE
+            // (`pyjitpl.py vrefs_after_residual_call`). The residual already
+            // wrote the live array (`virtualizable.py`: values are always
+            // correct during tracing), so `record_only` records the op and
+            // heapcache without `cpu.bh_setarrayitem_gc_*`.
+            if record_only {
+                self.record_setarrayitem_gc(array_opref, index, value, adescr.clone());
+            } else {
+                self.execute_setarrayitem_gc(array_opref, index, value, adescr.clone());
+            }
             if !record_only {
                 // `executor.py do_setarrayitem_gc` writes the live array.
                 // Prefer the vable's concrete frame → its locals pointer
@@ -8570,7 +8582,6 @@ impl TraceCtx {
         value: OpRef,
         descr: DescrRef,
     ) {
-        let descr_index = descr.index();
         if let Some(array_ptr) = self.live_ptr_of(array_opref) {
             let index_i = index
                 .inline_const_to_value()
@@ -8595,6 +8606,23 @@ impl TraceCtx {
                 let _ = self.array_store(array_ptr, index_i, &descr, stored);
             }
         }
+        self.record_setarrayitem_gc(array_opref, index, value, descr);
+    }
+
+    /// `execute_and_record(SETARRAYITEM_GC)` plus `heapcache.setarrayitem`,
+    /// without `cpu.bh_setarrayitem_gc_*`.
+    ///
+    /// `vable_setarrayitem_record_only` uses this so
+    /// `optimize_VIRTUAL_REF_FINISH` stores land in the history before
+    /// CALL_MAY_FORCE without rewriting the residual's live array.
+    fn record_setarrayitem_gc(
+        &mut self,
+        array_opref: OpRef,
+        index: OpRef,
+        value: OpRef,
+        descr: DescrRef,
+    ) {
+        let descr_index = descr.index();
         self.execute_and_record(
             None,
             OpCode::SetarrayitemGc,

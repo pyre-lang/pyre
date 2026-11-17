@@ -10133,6 +10133,13 @@ fn run_compiled_generatorentry(
         if dbg {
             eprintln!("[jd2] run_compiled finish exc={is_exception_exit}");
         }
+        // `ll_generatorentry_portal_runner_shim` clears the residual
+        // cells on `Ok` so a later `GUARD_NO_EXCEPTION` is not failed
+        // by a stale raise. This Rust door is `send_ex` → `space.next`
+        // (`pyopcode.py FOR_ITER`); `jit_next` answers exhaustion with
+        // a null return and no published exception. Drain both arms so
+        // that residual's `GUARD_NO_EXCEPTION` sees empty cells.
+        crate::call_jit::clear_residual_call_exception();
         if is_exception_exit {
             let word = values.first().copied().unwrap_or(0);
             if let Some(err) = portal_error_from_exc_ref(word) {
@@ -10222,9 +10229,11 @@ fn run_compiled_generatorentry(
                         pyre_jit_trace::state::ConcreteValue::Null => pyre_object::w_none(),
                         other => other.to_pyobj(),
                     };
+                    crate::call_jit::clear_residual_call_exception();
                     return GenentryStep::Done(Ok(v));
                 }
                 crate::call_jit::BridgeResolution::FinishedException(cv) => {
+                    crate::call_jit::clear_residual_call_exception();
                     return GenentryStep::Done(Err(finish_concrete_raise_error(cv)));
                 }
                 crate::call_jit::BridgeResolution::ResumeBlackhole => {}
@@ -10264,12 +10273,14 @@ fn run_compiled_generatorentry(
             if dbg {
                 eprintln!("[jd2] run_compiled exc");
             }
+            crate::call_jit::clear_residual_call_exception();
             return GenentryStep::Done(Err(err));
         }
         crate::call_jit::BlackholeResult::BailToInterpreter => {
             if dbg {
                 eprintln!("[jd2] run_compiled bail");
             }
+            crate::call_jit::clear_residual_call_exception();
             return GenentryStep::NotEntered;
         }
         // `blackhole.py` `DoneWithThisFrame*`: box via `take_pyresult`.
@@ -10278,6 +10289,7 @@ fn run_compiled_generatorentry(
         | crate::call_jit::BlackholeResult::DoneWithThisFrameVoid
         | crate::call_jit::BlackholeResult::DoneWithThisFrameInt(_)
         | crate::call_jit::BlackholeResult::DoneWithThisFrameFloat(_)) => {
+            crate::call_jit::clear_residual_call_exception();
             return GenentryStep::Done(
                 done.take_pyresult()
                     .expect("DoneWithThisFrame* boxes to a PyResult"),
@@ -11386,6 +11398,12 @@ fn run_compiled_unpack_iterable(
             // takes the value from result slot 0, not from `jf_guard_exc`.
             if is_exception_exit {
                 pending_err = drain_error_from_exc_ref(values.first().copied().unwrap_or(0));
+                // The drain consumed the loop-exit `StopIteration` (or
+                // parked a real error). Leave the residual cells empty
+                // so a later `GUARD_NO_EXCEPTION` / blackhole resume
+                // does not reread it (`pyjitpl.py execute_raised`
+                // dies with the MetaInterp; pyre's TLS cell does not).
+                crate::call_jit::clear_residual_call_exception();
             }
             break;
         }
@@ -15213,6 +15231,20 @@ pub(crate) fn resume_in_blackhole(
         );
     }
 
+    // `compile.py resume_in_blackhole` / `blackhole.py
+    // _prepare_resume_from_failure` take the exception off this fail
+    // descr (`cpu.grab_exc_value`). Pyre's residual helpers also write
+    // `BH_LAST_EXC_VALUE` / `_store_exception`, and a nested `list(gen)`
+    // that already caught `StopIteration` can leave those cells set.
+    // A non-exception guard (`GuardFalse` on a red local) has
+    // `guard_exc == 0`; a leftover cell would be read as this resume's
+    // pending raise and escape the generator body (`generator.py`
+    // `_leak_stopiteration`). Drain it here, the same discard
+    // `ResidualExceptionScope` does at the end of a tracing drive.
+    if guard_exc == 0 {
+        crate::call_jit::clear_residual_call_exception();
+    }
+
     // resume.py blackhole_from_resumedata is the single blackhole
     // resume mechanism: every descr that carries resume storage
     // (`ResumeGuardDescr.get_resumestorage` returns self) decodes through
@@ -16465,17 +16497,9 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
                 }
             }
         }
-        if majit_metainterp::majit_log_enabled() {
-            eprintln!(
-                "[jit][func-entry] run compiled frame=0x{:x} locals=0x{:x} key={} arg0={:?} depth={} raw_finish_known={}",
-                frame_root.frame() as *mut PyFrame as usize,
-                frame_root.frame().locals_cells_stack_w as usize,
-                green_key,
-                debug_first_arg_int(frame_root.frame()),
-                call_depth(),
-                driver.has_raw_int_finish()
-            );
-        }
+        // `interp_jit.py` / `warmstate.py bound_reached` have no per-iteration
+        // print on the compiled entry. `MAJIT_LOG=1` would otherwise write
+        // one line per remaining iteration and starve `logger.py log_loop`.
         let env = PyreEnv;
         // Same concrete boundary as `execute_assembler`: a function-entry
         // compiled trace reads its arg locals as heap `W_IntObject`
@@ -16504,22 +16528,6 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
         // `_build_stack_check_slowpath`), not in this slot.
         if let Err(exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
             return Some(Err(exc));
-        }
-        if majit_metainterp::majit_log_enabled() {
-            let kind = match &outcome {
-                DetailedDriverRunOutcome::Finished { .. } => "finished",
-                DetailedDriverRunOutcome::Jump { .. } => "jump",
-                DetailedDriverRunOutcome::Abort { .. } => "abort",
-                DetailedDriverRunOutcome::GuardFailure { .. } => "guard-failure",
-            };
-            eprintln!(
-                "[jit][func-entry] compiled outcome frame=0x{:x} locals=0x{:x} key={} arg0={:?} kind={}",
-                frame_root.frame() as *mut PyFrame as usize,
-                frame_root.frame().locals_cells_stack_w as usize,
-                green_key,
-                debug_first_arg_int(frame_root.frame()),
-                kind
-            );
         }
 
         // compile.py handle_fail parity.

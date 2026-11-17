@@ -79,4 +79,16 @@ for i in range(400):
     if len(junk) > 8:
         junk.pop(0)
 
+class S(str): pass
+C = type('C', (), {S('x'): 42})
+print(C.x)
+
+# `_create_new_type` rebuilds the namespace key-by-key (`dict_w = {}` then
+# setitem). `dict(GLOBAL=...)` is a kwargs-strategy source and must still
+# populate the type dict so `__dict__.get` and attribute lookup see the names.
+d = dict(GLOBAL="g", USER="u")
+E = type("E", (), d)
+assert E.__dict__.get("GLOBAL") == "g", E.__dict__.get("GLOBAL")
+assert E.GLOBAL == "g"
+
 print("OK")

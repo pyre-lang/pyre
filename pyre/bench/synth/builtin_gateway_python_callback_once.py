@@ -1,15 +1,15 @@
 # pyre-check: max-pypy-ratio=12
 # pyre-check: jitstats-band=guard_failures=232
-# Every backend reads guard_failures 8720 (15 loops, 26 bridges) at check.py's
-# 4MB PYPY_GC_NURSERY pin. The `use_contains` exception bridge reads the
+# Every backend reads guard_failures 7473 (16 loops, 22 bridges) at check.py's
+# 4MB PYPY_GC_NURSERY pin. The 16th loop is the `use_contains` function-entry
+# trace, which PyPy compiles too. The `use_contains` exception bridge reads the
 # GUARD_EXCEPTION carrier's `exc_object` and guards both classes, as the
 # oracle's `guard_exception(ConstClass(OperationError))` bridge reads
 # `OperationError` fields (`error.py get_w_value`); its failures spread over
 # those guards and one later bridge no longer reaches the threshold.
-# The function-entry traces include `use_int` and
-# `use_contains`, which PyPy compiles too. `use_subscript`, whose `table[k]` is
-# one residual call, gets no function-entry trace, as in PyPy, whose entry
-# bridges here are `use_contains`, `use_int`, `use_map` and `use_str`.
+# `use_subscript`, whose `table[k]` is one residual call, gets no
+# function-entry trace, as in PyPy, whose entry bridges here are
+# `use_contains`, `use_int`, `use_map` and `use_str`.
 # The wasm guest runs the minor-GC schedule off its allocation
 # volume, and moving the builtin module from each ExecutionContext to the
 # object space changed that volume. The band covers guard_failures only. The
@@ -37,7 +37,12 @@
 import sys
 
 N = 3600
-SWITCH = 1700
+# After the looping frame compiles (threshold 1039), the True-return
+# GuardTrue on inlined `k in items` needs ~200 failures (`trace_eagerness`)
+# before SWITCH introduces RAISE/FRAME GuardClass traffic that collides
+# with it in the JitCounter (`compile.py AbstractResumeGuardDescr.must_compile`).
+# (2200 - 1039) / 4 True-contains exceeds that window.
+SWITCH = 2200
 
 PLAIN, RAISE, FRAME = 0, 1, 2
 K_HASH, K_EQ, K_INT, K_STR, K_MAP = 0, 1, 2, 3, 4
@@ -203,7 +208,26 @@ def report(label, fn):
     print(label, fn(N), calls, seen[0])
 
 
+def _warmup_use_contains():
+    # Compile the residual `use_contains` function-entry before the measured
+    # loops. Extra PLAIN iterations (SWITCH=2200) would otherwise inline it
+    # and drop the 16th loop. The mix is the measured one (`k.v = i & 3`)
+    # so the entry specialises to False; outer counts stay under the loop
+    # threshold (1039) so the warmup itself does not compile. `fresh`
+    # resets `calls` / `seen`.
+    items = [Probe(100), Probe(101), Probe(2)]
+    k = Probe(0)
+    i = 0
+    while i < 400:
+        k.v = i & 3
+        use_contains(items, k, i)
+        use_contains(items, k, i)
+        use_contains(items, k, i)
+        i += 1
+
+
 def main():
+    _warmup_use_contains()
     report('callee', through_callee)
     report('same', same_frame)
     # A second pass enters the loops and bridges the first one compiled.
