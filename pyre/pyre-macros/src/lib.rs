@@ -52,16 +52,19 @@ mod gc_roots;
 
 /// Insert `with_roots!` around collecting calls named by this crate's
 /// `gc-roots.table.json`. Product-time analogue of
-/// `BaseFrameworkGCTransformer.gct_direct_call`: a no-op when this
-/// proc-macro crate was built with `MAJIT_LLBC_EXTRACTION` set, so
-/// `CodeWriter.make_jitcodes` still sees the unbracketed body.
+/// `BaseFrameworkGCTransformer.gct_direct_call`. When this proc-macro
+/// crate was built with `MAJIT_LLBC_EXTRACTION` set, bodies stay
+/// unbracketed and each rewritten fn is marked `#[doc = " gc_roots"]`
+/// so the extracted ULLBC still names the product wrap.
 #[proc_macro_attribute]
 pub fn gc_roots(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    if gc_roots::extraction_is_on() {
-        return item;
-    }
     let item = parse_macro_input!(item as syn::Item);
-    match gc_roots::expand_item(item) {
+    let result = if gc_roots::extraction_is_on() {
+        gc_roots::mark_extraction(item)
+    } else {
+        gc_roots::expand_item(item)
+    };
+    match result {
         Ok(ts) => ts.into(),
         Err(err) => err.to_compile_error().into(),
     }

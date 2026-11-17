@@ -1,12 +1,14 @@
 //! Product-time GC root insertion, analogue of
 //! `BaseFrameworkGCTransformer.gct_direct_call`.
 //!
-//! `CodeWriter.make_jitcodes` runs on the un-gctransformed graphs. This
-//! attribute is a token-stream no-op when `pyre-macros` itself was compiled
-//! with `MAJIT_LLBC_EXTRACTION` set, so Charon's ULLBC stays bracket-free.
+//! `CodeWriter.make_jitcodes` runs on the un-gctransformed graphs. When
+//! `pyre-macros` itself was compiled with `MAJIT_LLBC_EXTRACTION` set, this
+//! attribute leaves each body unchanged and adds `#[doc = " gc_roots"]` so
+//! Charon's ULLBC still records which functions the product would wrap.
 
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
+use syn::parse_quote;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
@@ -16,8 +18,59 @@ use syn::{
 
 const EXTRACTION: Option<&str> = option_env!("MAJIT_LLBC_EXTRACTION");
 
+/// Doc-comment text Charon records as `{"DocComment": " gc_roots"}`.
+const MARKER_DOC: &str = " gc_roots";
+
 pub(crate) fn extraction_is_on() -> bool {
     EXTRACTION.is_some()
+}
+
+/// Extraction-mode expansion: keep bodies byte-identical and mark each
+/// rewritten fn so the ULLBC gate can see `#[gc_roots]` without the
+/// `with_roots!` brackets.
+pub fn mark_extraction(item: Item) -> syn::Result<TokenStream> {
+    match item {
+        Item::Fn(mut func) => {
+            prepend_marker_doc(&mut func.attrs);
+            Ok(quote! { #func })
+        }
+        Item::Impl(mut imp) => {
+            for item in &mut imp.items {
+                if let ImplItem::Fn(method) = item {
+                    prepend_marker_doc(&mut method.attrs);
+                }
+            }
+            Ok(quote! { #imp })
+        }
+        other => Err(syn::Error::new_spanned(
+            other,
+            "#[gc_roots] applies to a free fn or an impl block",
+        )),
+    }
+}
+
+fn prepend_marker_doc(attrs: &mut Vec<syn::Attribute>) {
+    if attrs.iter().any(is_marker_doc) {
+        return;
+    }
+    attrs.insert(0, parse_quote!(#[doc = " gc_roots"]));
+}
+
+fn is_marker_doc(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("doc") {
+        return false;
+    }
+    let syn::Meta::NameValue(nv) = &attr.meta else {
+        return false;
+    };
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(s),
+        ..
+    }) = &nv.value
+    else {
+        return false;
+    };
+    s.value() == MARKER_DOC
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -55,9 +108,10 @@ pub(crate) fn expand_item(item: Item) -> syn::Result<TokenStream> {
 }
 
 /// Watch the crate's `gc-roots.table.json` so cargo rebuilds when it changes.
-/// Extraction never compiles this include: `#[gc_roots]` returns the item
-/// unchanged when `pyre-macros` was built with `MAJIT_LLBC_EXTRACTION`, so
-/// `CodeWriter.make_jitcodes` still sees the unbracketed body.
+/// Extraction never compiles this include: `#[gc_roots]` marks the item with
+/// `#[doc = " gc_roots"]` when `pyre-macros` was built with
+/// `MAJIT_LLBC_EXTRACTION`, so `CodeWriter.make_jitcodes` still sees the
+/// unbracketed body.
 fn table_watch_const() -> TokenStream {
     quote! {
         const _: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json"));
@@ -72,8 +126,9 @@ pub fn rewrite_fn(func: ItemFn, rows: &[TableRow]) -> syn::Result<TokenStream> {
         .iter()
         .filter(|row| row_matches(row, &ident, None, &loc))
         .collect();
+    let err_span = func.sig.ident.span();
     let mut func = func;
-    apply_body(&mut func.sig, &mut func.block, &matched);
+    apply_body(&mut func.sig, &mut func.block, &matched, err_span)?;
     Ok(quote! { #func })
 }
 
@@ -116,7 +171,8 @@ pub fn rewrite_impl(imp: ItemImpl, rows: &[TableRow]) -> syn::Result<TokenStream
             .iter()
             .filter(|row| row_matches(row, &ident, self_name, &loc))
             .collect();
-        apply_body(&mut method.sig, &mut method.block, &matched);
+        let err_span = method.sig.ident.span();
+        apply_body(&mut method.sig, &mut method.block, &matched, err_span)?;
     }
     Ok(quote! { #imp })
 }
@@ -179,9 +235,14 @@ fn impl_self_name(ty: &Type) -> Option<String> {
     }
 }
 
-fn apply_body(sig: &mut Signature, block: &mut Block, rows: &[&TableRow]) {
+fn apply_body(
+    sig: &mut Signature,
+    block: &mut Block,
+    rows: &[&TableRow],
+    err_span: Span,
+) -> syn::Result<()> {
     if rows.is_empty() {
-        return;
+        return Ok(());
     }
     let mut collector = CallCollector::new();
     collector.collect_params(sig);
@@ -190,6 +251,7 @@ fn apply_body(sig: &mut Signature, block: &mut Block, rows: &[&TableRow]) {
     let mut wraps: Vec<Option<Vec<String>>> = vec![None; calls.len()];
     let mut mut_targets: Vec<Binding> = Vec::new();
     let report = std::env::var("PYRE_GC_ROOTS_REPORT").ok().as_deref() == Some("1");
+    let mut err: Option<syn::Error> = None;
     for row in rows {
         match decide_row(row, &calls) {
             RowDecision::Apply { visit_index, live } => {
@@ -211,8 +273,22 @@ fn apply_body(sig: &mut Signature, block: &mut Block, rows: &[&TableRow]) {
                 if report {
                     eprintln!("{}", format_report(row, &format!("unapplied({reason})")));
                 }
+                let this = syn::Error::new(
+                    err_span,
+                    format!(
+                        "gc_roots table row does not apply: segment={} ordinal={} reason={reason}",
+                        row.segment, row.ordinal
+                    ),
+                );
+                match &mut err {
+                    Some(acc) => acc.combine(this),
+                    None => err = Some(this),
+                }
             }
         }
+    }
+    if let Some(err) = err {
+        return Err(err);
     }
     let mut rewriter = CallRewriter { wraps, index: 0 };
     rewriter.visit_block_mut(block);
@@ -221,6 +297,7 @@ fn apply_body(sig: &mut Signature, block: &mut Block, rows: &[&TableRow]) {
     };
     mutator.visit_signature_mut(sig);
     mutator.visit_block_mut(block);
+    Ok(())
 }
 
 enum RowDecision {
@@ -670,10 +747,83 @@ mod tests {
     }
 
     #[test]
-    fn segment_calls_mismatch_left_unapplied() {
+    fn segment_calls_mismatch_is_error() {
         let func = parse_fn("fn f(a: T) { foo(a); }");
-        let tokens = rewrite_fn(func, &[row("f", None, "foo", 0, 2, &["a"])]).unwrap();
-        assert_eq!(norm(tokens), "fn f (a : T) { foo (a) ; }");
+        let err = rewrite_fn(func, &[row("f", None, "foo", 0, 2, &["a"])]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("segment=foo"), "{msg}");
+        assert!(msg.contains("ordinal=0"), "{msg}");
+        assert!(msg.contains("reason=segment_calls"), "{msg}");
+    }
+
+    fn doc_values(attrs: &[syn::Attribute]) -> Vec<String> {
+        attrs
+            .iter()
+            .filter_map(|attr| {
+                if !attr.path().is_ident("doc") {
+                    return None;
+                }
+                let syn::Meta::NameValue(nv) = &attr.meta else {
+                    return None;
+                };
+                let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = &nv.value
+                else {
+                    return None;
+                };
+                Some(s.value())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extraction_marker_adds_doc_attr_and_keeps_body() {
+        let func = parse_fn("fn f(a: T) { foo(a); }");
+        let body_before = func.block.clone();
+        let tokens = mark_extraction(Item::Fn(func)).unwrap();
+        let marked: ItemFn = syn::parse2(tokens).unwrap();
+        assert!(
+            doc_values(&marked.attrs).contains(&MARKER_DOC.to_string()),
+            "{:?}",
+            doc_values(&marked.attrs)
+        );
+        let body_after = &marked.block;
+        assert_eq!(norm(quote! { #body_after }), norm(quote! { #body_before }));
+    }
+
+    #[test]
+    fn extraction_marker_marks_each_impl_method() {
+        let imp = parse_impl("impl Foo { fn f(a: T) { foo(a); } fn g() { bar(); } }");
+        let bodies: Vec<String> = imp
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ImplItem::Fn(method) => {
+                    let body = &method.block;
+                    Some(norm(quote! { #body }))
+                }
+                _ => None,
+            })
+            .collect();
+        let tokens = mark_extraction(Item::Impl(imp)).unwrap();
+        let marked: ItemImpl = syn::parse2(tokens).unwrap();
+        let mut seen = 0usize;
+        for (item, body) in marked.items.iter().zip(bodies.iter()) {
+            let ImplItem::Fn(method) = item else {
+                continue;
+            };
+            seen += 1;
+            assert!(
+                doc_values(&method.attrs).contains(&MARKER_DOC.to_string()),
+                "{}",
+                method.sig.ident
+            );
+            let after = &method.block;
+            assert_eq!(norm(quote! { #after }), *body);
+        }
+        assert_eq!(seen, 2);
     }
 
     #[test]

@@ -2591,11 +2591,30 @@ struct InstantiatedPayload {
 
 #[derive(Debug, Deserialize)]
 pub struct AttrInfo {
+    /// Charon `attr_info.attributes`: `{"DocComment": "..."}`, plus
+    /// Outer / Builtin / … variants kept as [`Value`] under the
+    /// schema-drift policy.
+    #[serde(default)]
+    pub attributes: Vec<Value>,
     /// `"Hint"` / `"Always"` / `"Never"` for explicit `#[inline*]` ;
     /// `null` for functions without any inline attribute.
     pub inline: Option<String>,
     pub rename: Option<String>,
     pub public: bool,
+}
+
+impl AttrInfo {
+    /// Doc comments Charon recorded (`{"DocComment": "..."}`).
+    pub fn doc_comments(&self) -> impl Iterator<Item = &str> {
+        self.attributes
+            .iter()
+            .filter_map(|attr| attr.get("DocComment")?.as_str())
+    }
+
+    /// Whether `text` is one of [`Self::doc_comments`].
+    pub fn has_doc_comment(&self, text: &str) -> bool {
+        self.doc_comments().any(|comment| comment == text)
+    }
 }
 
 /// A span field. Inline bodies carry [`SpanData`]; `{"Deduplicated": id}`
@@ -4616,6 +4635,28 @@ mod tests {
             "is_local": true
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn attr_info_reads_doc_comment() {
+        let meta: ItemMeta = serde_json::from_value(serde_json::json!({
+            "name": [{"Ident": ["f", 0]}],
+            "span": {"Deduplicated": 0},
+            "source_text": null,
+            "attr_info": {
+                "attributes": [{"DocComment": " gc_roots"}, {"DocComment": " other"}],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        }))
+        .unwrap();
+        assert!(meta.attr_info.has_doc_comment(" gc_roots"));
+        assert!(meta.attr_info.has_doc_comment(" other"));
+        assert!(!meta.attr_info.has_doc_comment("gc_roots"));
+        let comments: Vec<&str> = meta.attr_info.doc_comments().collect();
+        assert_eq!(comments, [" gc_roots", " other"]);
     }
 
     /// A monomorphized copy keeps its generic item's path; its arguments

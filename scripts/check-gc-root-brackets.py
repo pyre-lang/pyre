@@ -97,6 +97,8 @@ PATTERNS = [
      r"unbracketed calls that can collect with a live PyObjectRef: (?P<v>\d+) in (?P<w>\d+) fn"),
     ("unbracketed_if_host_malloc_collects",
      r"unbracketed calls if host malloc collected: (?P<v>\d+) in (?P<w>\d+) fn"),
+    ("inserted_by_table",
+     r"inserted_by_table: (?P<v>\d+)"),
     ("unresolved_collecting_calls",
      r"counting unresolved dispatch as collecting too: (?P<v>\d+) in (?P<w>\d+) fn"),
     ("tier1_calls",
@@ -136,6 +138,7 @@ LIVENESS_KEYS = (
     "unread_brackets",
     "stale_pins",
     "unbracketed_if_host_malloc_collects",
+    "inserted_by_table",
     "unresolved_collecting_calls",
     "tier15_unresolved_calls",
 )
@@ -257,6 +260,9 @@ def run_one(
     )
     if host_malloc_json is not None:
         env["GC_HOST_MALLOC_JSON"] = host_malloc_json
+    table = table_path_for_subject(subject)
+    if table is not None:
+        env["GC_ROOTS_TABLE"] = table
     proc = subprocess.run(
         [str(EXAMPLE), subject],
         cwd=ROOT,
@@ -293,6 +299,8 @@ def run_analysis(host_malloc_json: str | None = None) -> dict:
     for subject in SUBJECTS:
         donors = [path for path in LLBC if path != subject]
         part = parse(run_one(subject, donors, crates, host_malloc_json))
+        inserted = part.pop("inserted_by_table", 0)
+        print(f"{pathlib.Path(subject).stem}: inserted_by_table: {inserted}")
         got = part if got is None else merge_counts(got, part)
     assert got is not None
     return got
@@ -346,6 +354,13 @@ def parse(report: str) -> dict:
 
 def last_segment(path: str) -> str:
     return path.rsplit("::", 1)[-1] if path else path
+
+
+def table_path_for_subject(subject: str) -> str | None:
+    """The committed insertion table for one ULLBC subject path."""
+    key = pathlib.Path(subject).stem.replace("-", "_")
+    path = TABLE_PATHS.get(key)
+    return str(path) if path else None
 
 
 def is_pyobjectref_type(spelling: str) -> bool:
@@ -421,7 +436,11 @@ def table_row(row: dict) -> dict:
 
 
 def write_tables(jsonl_path: pathlib.Path) -> None:
-    """Write one insertion table per subject from the host-malloc JSONL."""
+    """Write one insertion table per subject from the host-malloc JSONL.
+
+    Rows with `inserted: true` stay: regenerating after a fn is annotated
+    must not drop the rows the product `#[gc_roots]` macro still reads.
+    """
     if not jsonl_path.is_file():
         sys.exit(
             f"error: --write-table needs host-malloc JSONL at {jsonl_path}, "
