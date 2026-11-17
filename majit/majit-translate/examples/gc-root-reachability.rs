@@ -71,6 +71,57 @@ fn live_non_arg_nameable(live_non_arg: &[String]) -> bool {
     live_non_arg.iter().all(|n| !is_mir_temporary(n))
 }
 
+/// Last path segment of the `impl` self type for a method, else `None`.
+///
+/// `ItemMeta::name_path` renders the impl as `<Impl>` and drops the
+/// receiver type; a later `#[gc_roots]` attribute needs that leaf to
+/// find the method on the right `impl` block.
+fn impl_self_leaf(llbc: &majit_charon_reader::Llbc, func: u64) -> Option<String> {
+    let fd = llbc.fn_by_id(func)?;
+    let seg = fd.item_meta.name.iter().rev().find(|s| s.is_impl())?;
+    let ty = seg.impl_ty_skip_binder().or_else(|| {
+        let id = seg.impl_trait_id()?;
+        llbc.trait_impls_raw()
+            .get(id as usize)?
+            .get("impl_trait")?
+            .get("generics")?
+            .get("types")?
+            .as_array()?
+            .first()
+    })?;
+    impl_adt_leaf(llbc, ty)
+}
+
+fn impl_adt_leaf<'a>(
+    llbc: &'a majit_charon_reader::Llbc,
+    mut node: &'a serde_json::Value,
+) -> Option<String> {
+    for _ in 0..24 {
+        if let Some(id) = node.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            node = llbc.dedup_body(id)?;
+            continue;
+        }
+        if let Some(pair) = node.get("Value").and_then(serde_json::Value::as_array) {
+            node = pair.get(1)?;
+            continue;
+        }
+        break;
+    }
+    let adt = node.get("Adt")?;
+    if let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64) {
+        let path = llbc.type_by_id(id)?.item_meta.name_path_str();
+        return Some(path.rsplit("::").next().unwrap_or(path).to_string());
+    }
+    if let Some(path) = adt
+        .get("id")
+        .and_then(|i| i.get("Path"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return Some(path.rsplit("::").next().unwrap_or(path).to_string());
+    }
+    None
+}
+
 /// Resident set size in MB, or `None` where the platform has no cheap answer.
 ///
 /// A phase trace, not a budget: this run holds a multi-hundred-megabyte
@@ -898,9 +949,12 @@ fn main() {
                     "callee_ordinal": f.callee_ordinal,
                     "segment_calls": f.segment_calls,
                     "span_dups": f.span_dups,
+                    "segment_span_dups": f.segment_span_dups,
                     "live_non_arg": f.live_non_arg,
+                    "live_non_arg_types": f.live_non_arg_types,
                     "live_arg": f.live_arg,
                     "nameable": live_non_arg_nameable(&f.live_non_arg),
+                    "impl_self": impl_self_leaf(&llbc, f.func),
                 });
                 out.push_str(&row.to_string());
                 out.push('\n');
