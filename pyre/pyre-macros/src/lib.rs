@@ -48,6 +48,25 @@ use syn::{
     parse_macro_input, parse_quote, spanned::Spanned,
 };
 
+mod gc_roots;
+
+/// Insert `with_roots!` around collecting calls named by this crate's
+/// `gc-roots.table.json`. Product-time analogue of
+/// `BaseFrameworkGCTransformer.gct_direct_call`: a no-op when this
+/// proc-macro crate was built with `MAJIT_LLBC_EXTRACTION` set, so
+/// `CodeWriter.make_jitcodes` still sees the unbracketed body.
+#[proc_macro_attribute]
+pub fn gc_roots(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    if gc_roots::extraction_is_on() {
+        return item;
+    }
+    let item = parse_macro_input!(item as syn::Item);
+    match gc_roots::expand_item(item) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 #[proc_macro_attribute]
 pub fn pyre_function(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let func = parse_macro_input!(item as ItemFn);

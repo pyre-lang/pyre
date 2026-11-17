@@ -354,8 +354,8 @@ def include_closure(root: Path, files: set[Path]) -> set[Path]:
     Only a plain string literal is resolvable from the text, so an argument in
     any other spelling stops extraction instead of being skipped: a skip is
     indistinguishable from a fresh artefact, which is the failure this walk
-    exists to remove. The two spellings in the tree today are allowed by shape
-    and each is checked below; a third has to be audited the same way before it
+    exists to remove. The three spellings in the tree today are allowed by shape
+    and each is checked below; a fourth has to be audited the same way before it
     can pass.
 
     An argument matched inside a comment or a string names either nothing or a
@@ -428,6 +428,16 @@ def _reject_unresolvable_include(where: str, tail: str) -> None:
     # `concat!(env!("OUT_DIR"), ...)` names a file the build script generates
     # into the cargo out dir, from sources this enumeration already carries.
     if tail.startswith("concat!") and 'env!("OUT_DIR")' in tail:
+        return
+    # `concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json")` is the
+    # watch const `#[gc_roots]` emits so cargo rebuilds the product crate
+    # when the table changes. The attribute returns the item unchanged when
+    # `pyre-macros` was built with `MAJIT_LLBC_EXTRACTION` (the extraction
+    # build), so no extracted crate ever compiles this include; the table
+    # feeds only the product build.
+    if tail.startswith(
+        'concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json")'
+    ):
         return
     # A `macro_rules!` parameter, resolved at each call site. The one instance
     # is the `appleveldefs:` arm of `pyre_module_init!`, whose call sites pass
