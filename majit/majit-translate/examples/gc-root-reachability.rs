@@ -36,6 +36,41 @@ fn write_rows(
     opts.open(path)?.write_all(rows.as_bytes())
 }
 
+/// Append rows, creating the file if needed, never truncating.
+///
+/// `write_rows` truncates on the first open in this process. Host-malloc
+/// rows are collected across two subject processes: the gate script deletes
+/// the file once, then each run appends. Truncating here would drop the
+/// first subject's rows.
+fn append_rows(path: &str, rows: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(rows.as_bytes())
+}
+
+fn callgraph_key<'a>(cg: &'a framework::CallGraph, f: &'a liveness::Finding) -> &'a str {
+    cg.keys
+        .get(&f.func)
+        .map(String::as_str)
+        .unwrap_or(&f.func_name)
+}
+
+/// Locals without a Charon name are stored as `_{index}` (`scan`'s
+/// `gc_locals`); those cannot be named by `with_roots!(ident…)`.
+fn is_mir_temporary(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('_') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn live_non_arg_nameable(live_non_arg: &[String]) -> bool {
+    live_non_arg.iter().all(|n| !is_mir_temporary(n))
+}
+
 /// Resident set size in MB, or `None` where the platform has no cheap answer.
 ///
 /// A phase trace, not a budget: this run holds a multi-hundred-megabyte
@@ -837,6 +872,44 @@ fn main() {
                 // A report that says it wrote and did not is worse than one
                 // that fails, so this is loud even though the scan itself
                 // succeeded, and the run's exit status carries it too.
+                Err(e) => {
+                    println!("       FAILED to write {path}: {e}");
+                    write_failed = true;
+                }
+            }
+        }
+        // Host-malloc column as data. The printed count above is parsed
+        // positionally by the gate; a later insertion table needs the
+        // site itself. Append-only: two subject processes share the path.
+        if let Ok(path) = std::env::var("GC_HOST_MALLOC_JSON") {
+            let subject = llbc.crate_name();
+            let mut out = String::new();
+            for f in &found_host_malloc {
+                let row = serde_json::json!({
+                    "subject": subject,
+                    "file": f.file,
+                    "func": f.func_name,
+                    "func_key": callgraph_key(&cg, f),
+                    "line": f.line,
+                    "col": f.col,
+                    "end_line": f.end_line,
+                    "end_col": f.end_col,
+                    "callee": f.callee_name,
+                    "callee_ordinal": f.callee_ordinal,
+                    "segment_calls": f.segment_calls,
+                    "span_dups": f.span_dups,
+                    "live_non_arg": f.live_non_arg,
+                    "live_arg": f.live_arg,
+                    "nameable": live_non_arg_nameable(&f.live_non_arg),
+                });
+                out.push_str(&row.to_string());
+                out.push('\n');
+            }
+            match append_rows(&path, &out) {
+                Ok(()) => println!(
+                    "       wrote {} host-malloc finding(s) to {path}",
+                    found_host_malloc.len()
+                ),
                 Err(e) => {
                     println!("       FAILED to write {path}: {e}");
                     write_failed = true;

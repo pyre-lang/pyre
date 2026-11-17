@@ -35,8 +35,25 @@ pub struct Finding {
     /// file table.
     pub file: String,
     pub line: u64,
+    /// `SpanData.beg.col` of the same call terminator as [`Finding::line`].
+    pub col: u64,
+    /// `SpanData.end.line` of that terminator.
+    pub end_line: u64,
+    /// `SpanData.end.col` of that terminator.
+    pub end_col: u64,
     pub callee_id: u64,
     pub callee_name: String,
+    /// 0-based index of this call among every forward-reachable call
+    /// terminator in the same body whose callee last path segment matches,
+    /// ordered by `(line, col)`. A token-level rewriter counts the same way.
+    pub callee_ordinal: u64,
+    /// How many forward-reachable call terminators in this body share that
+    /// last segment. [`Finding::callee_ordinal`] is in `0..segment_calls`.
+    pub segment_calls: u64,
+    /// How many forward-reachable call terminators share this finding's
+    /// `(line, col)`. Greater than one is a macro expansion or desugaring;
+    /// a token rewriter cannot pick a unique call there.
+    pub span_dups: u64,
     /// Live across the call and *not* passed to it — the shape both proven
     /// defects had.
     pub live_non_arg: Vec<String>,
@@ -3076,6 +3093,13 @@ pub fn scan(
             });
         }
 
+        // Every forward call terminator in this body, so a finding's
+        // ordinal is among those calls, not among the findings list.
+        // `gct_direct_call` sees the same set; a source rewriter counts
+        // last-segment tokens the same way.
+        let body_calls =
+            collect_forward_calls(llbc, &body, &terms, &forward, &fd.item_meta.span, &cg.names);
+
         // Now re-walk, and at every collecting Call read the live-after set.
         for (b, bb) in body.body().iter().enumerate() {
             if !is_forward(&forward, b) {
@@ -3309,13 +3333,23 @@ pub fn scan(
             // block's last statement names a line that runs after it.
             // A terminator with no span at all falls back to the function's.
             let at = term_span(llbc, &bb.terminator.span, &fd.item_meta.span);
+            let callee_name = cg.names.get(callee).cloned().unwrap_or_default();
+            let last = callee_last_segment(&callee_name);
+            let (callee_ordinal, segment_calls, span_dups) =
+                body_call_rank(&body_calls, b, last, at.beg.line, at.beg.col);
             findings.push(Finding {
                 func: id,
                 func_name: fd.item_meta.name_path(),
                 file: llbc.file_path(at.file_id).unwrap_or_default().to_string(),
                 line: at.beg.line,
+                col: at.beg.col,
+                end_line: at.end.line,
+                end_col: at.end.col,
                 callee_id: *callee,
-                callee_name: cg.names.get(callee).cloned().unwrap_or_default(),
+                callee_name,
+                callee_ordinal,
+                segment_calls,
+                span_dups,
                 live_non_arg: non_arg,
                 live_arg: in_arg,
                 movable_use,
@@ -3352,6 +3386,91 @@ fn transfer_stmt(k: &StmtKind, live: &mut HashSet<u64>, tracked: &HashMap<u64, S
         // `get_livevars_for_roots` stops at the last real use.
         StmtKind::PlaceMention(_) | StmtKind::Borrowck(_) | StmtKind::Unknown => {}
     }
+}
+
+fn callee_last_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// One forward-reachable `Call` terminator. `last` is empty when the
+/// callee has no name in the call graph.
+struct BodyCall {
+    block: usize,
+    line: u64,
+    col: u64,
+    last: String,
+}
+
+fn call_callee_last_segment<'a>(
+    func: &CallFunc,
+    names: &'a HashMap<u64, String>,
+) -> Option<&'a str> {
+    let id = match func {
+        CallFunc::Regular(reg) => match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => *id,
+            CallKind::Trait(v) => v.get(2).and_then(|x| x.as_u64())?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    names.get(&id).map(|n| callee_last_segment(n))
+}
+
+fn collect_forward_calls(
+    llbc: &majit_charon_reader::Llbc,
+    body: &Unstructured,
+    terms: &[Option<&TermKind>],
+    forward: &[bool],
+    item_span: &majit_charon_reader::ullbc::SpanRef,
+    names: &HashMap<u64, String>,
+) -> Vec<BodyCall> {
+    let mut calls = Vec::new();
+    for (b, bb) in body.body.iter().enumerate() {
+        if !is_forward(forward, b) {
+            continue;
+        }
+        let Some(TermKind::Call { call, .. }) = terms[b] else {
+            continue;
+        };
+        let at = term_span(llbc, &bb.terminator.span, item_span);
+        calls.push(BodyCall {
+            block: b,
+            line: at.beg.line,
+            col: at.beg.col,
+            last: call_callee_last_segment(&call.func, names)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    calls
+}
+
+fn body_call_rank(
+    calls: &[BodyCall],
+    block: usize,
+    last: &str,
+    line: u64,
+    col: u64,
+) -> (u64, u64, u64) {
+    let mut same: Vec<usize> = (0..calls.len())
+        .filter(|&i| calls[i].last == last)
+        .collect();
+    same.sort_by(|&a, &b| {
+        calls[a]
+            .line
+            .cmp(&calls[b].line)
+            .then(calls[a].col.cmp(&calls[b].col))
+    });
+    let ordinal = same
+        .iter()
+        .position(|&i| calls[i].block == block)
+        .unwrap_or(0) as u64;
+    let segment_calls = same.len() as u64;
+    let span_dups = calls
+        .iter()
+        .filter(|c| c.line == line && c.col == col)
+        .count() as u64;
+    (ordinal, segment_calls, span_dups)
 }
 
 fn term_span<'a>(
@@ -3718,6 +3837,48 @@ mod tests {
         let mut v: Vec<u64> = out.into_iter().collect();
         v.sort();
         v
+    }
+
+    fn body_call(block: usize, line: u64, col: u64, last: &str) -> BodyCall {
+        BodyCall {
+            block,
+            line,
+            col,
+            last: last.to_string(),
+        }
+    }
+
+    #[test]
+    fn call_ordinal_is_among_all_same_segment_calls_in_source_order() {
+        let calls = [
+            body_call(0, 10, 4, "map"),
+            body_call(1, 10, 20, "len"),
+            body_call(2, 11, 4, "map"),
+        ];
+        let (ord, n, dups) = body_call_rank(&calls, 2, "map", 11, 4);
+        assert_eq!(ord, 1);
+        assert_eq!(n, 2);
+        assert_eq!(dups, 1);
+        let (ord0, n0, _) = body_call_rank(&calls, 0, "map", 10, 4);
+        assert_eq!(ord0, 0);
+        assert_eq!(n0, 2);
+    }
+
+    #[test]
+    fn span_dups_counts_every_call_on_the_same_span() {
+        let calls = [
+            body_call(0, 10, 1, "map"),
+            body_call(1, 10, 1, "ok"),
+            body_call(2, 10, 1, "map"),
+        ];
+        let (ord, n, dups) = body_call_rank(&calls, 0, "map", 10, 1);
+        assert_eq!(ord, 0);
+        assert_eq!(n, 2);
+        assert_eq!(dups, 3);
+        let (ord2, n2, dups2) = body_call_rank(&calls, 2, "map", 10, 1);
+        assert_eq!(ord2, 1);
+        assert_eq!(n2, 2);
+        assert_eq!(dups2, 3);
     }
 
     /// The set is named by `pin_roots`, never by the opener.  Reading the

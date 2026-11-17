@@ -230,7 +230,12 @@ def workspace_crates() -> str:
     return ",".join(names)
 
 
-def run_one(subject: str, donors: list[str], crates: str) -> str:
+def run_one(
+    subject: str,
+    donors: list[str],
+    crates: str,
+    host_malloc_json: str | None = None,
+) -> str:
     # Option<PyObjectRef> and &[PyObjectRef] locals count as GC pointers.
     env = dict(
         os.environ,
@@ -239,6 +244,8 @@ def run_one(subject: str, donors: list[str], crates: str) -> str:
         GC_SLICE_ARGS="1",
         GC_WORKSPACE_CRATES=crates,
     )
+    if host_malloc_json is not None:
+        env["GC_HOST_MALLOC_JSON"] = host_malloc_json
     proc = subprocess.run(
         [str(EXAMPLE), subject],
         cwd=ROOT,
@@ -252,7 +259,7 @@ def run_one(subject: str, donors: list[str], crates: str) -> str:
     return proc.stdout
 
 
-def run_analysis() -> dict:
+def run_analysis(host_malloc_json: str | None = None) -> dict:
     if not EXAMPLE.exists():
         sys.exit(
             f"error: {EXAMPLE.relative_to(ROOT)} is not built.\n"
@@ -267,10 +274,14 @@ def run_analysis() -> dict:
             "pyre-interpreter pyre-module pyre-jit"
         )
     crates = workspace_crates()
+    if host_malloc_json is not None:
+        # One file for both subjects. Each analyzer process appends; truncating
+        # per process would drop the first subject's rows.
+        pathlib.Path(host_malloc_json).unlink(missing_ok=True)
     got: dict | None = None
     for subject in SUBJECTS:
         donors = [path for path in LLBC if path != subject]
-        part = parse(run_one(subject, donors, crates))
+        part = parse(run_one(subject, donors, crates, host_malloc_json))
         got = part if got is None else merge_counts(got, part)
     assert got is not None
     return got
@@ -327,9 +338,22 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from this run")
+    ap.add_argument(
+        "--host-malloc-json",
+        metavar="PATH",
+        help="write one JSONL row per unbracketed host-malloc call; "
+             "appended across subjects",
+    )
     args = ap.parse_args()
 
-    got = run_analysis()
+    host_malloc_json = args.host_malloc_json
+    if host_malloc_json is not None:
+        path = pathlib.Path(host_malloc_json)
+        if not path.is_absolute():
+            path = ROOT / path
+        host_malloc_json = str(path)
+
+    got = run_analysis(host_malloc_json)
     got["base"] = merge_base()
     key = platform_key()
 
