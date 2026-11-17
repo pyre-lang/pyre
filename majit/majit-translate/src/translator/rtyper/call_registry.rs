@@ -1012,12 +1012,15 @@ impl CallRegistry {
             // FORCE of `Ptr(FuncType)` is SomeInteger (`classdesc.py`
             // `FORCE_ATTRIBUTES_INTO_CLASSES`, process-global). Integer ∪
             // Function-PBC is swallowed (`let _ = add_source`); getattr
-            // stays Integer. Drop the FORCE shell so the family PBC lands
-            // (`ClassRepr.getclsfield`).
+            // stays Integer. Drop only the recorded FORCE shell so the
+            // family PBC lands (`ClassRepr.getclsfield`).
             {
                 let mut cd_mut = cd.borrow_mut();
                 if let Some(attr) = cd_mut.attrs.get_mut(&field) {
-                    if matches!(&attr.s_value, SomeValue::Integer(_) | SomeValue::Impossible) {
+                    if matches!(attr.s_value, SomeValue::Impossible)
+                        || (attr.holds_force_shell()
+                            && matches!(attr.s_value, SomeValue::Integer(_)))
+                    {
                         attr.s_value = SomeValue::Impossible;
                     }
                 }
@@ -3306,6 +3309,68 @@ mod tests {
         };
         assert_eq!(pbc.descriptions.len(), 2);
         assert_eq!(pbc.get_kind().unwrap(), DescKind::Function);
+    }
+
+    /// FORCE of `Ptr(FuncType)` reconstructs Integer with the stored
+    /// flags (`ForceAnnotation::to_somevalue`), which need not equal
+    /// `valuetype_to_someshell(Int)`. Drop that recorded shell.
+    #[test]
+    fn seed_fnptr_field_pbc_attrs_wipes_recorded_unsigned_force_integer() {
+        use crate::annotator::model::{SomeInteger, SomeValue};
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "mapdict::UnsignedForceAccess".to_string(),
+            vec![crate::front::semantic::FieldRow::named(
+                "getclass",
+                "fn(*mut pyobject::PyObject) -> *mut pyobject::PyObject",
+            )],
+        );
+        let registry = CallRegistry::new(bk);
+        registry.set_struct_fields(Rc::new(fields));
+        registry.get_or_register(
+            FunctionPathKey::from_segments(["mapdict", "unsigned_force_getclass"]),
+            signature(&["obj"]),
+        );
+        let host = registry
+            .bookkeeper()
+            .intern_class_by_qualname("mapdict::UnsignedForceAccess");
+        let cd = registry
+            .bookkeeper()
+            .getuniqueclassdef(&host)
+            .expect("UnsignedForceAccess classdef");
+        {
+            let mut cd_mut = cd.borrow_mut();
+            let attr = cd_mut
+                .attrs
+                .entry("getclass".to_string())
+                .or_insert_with(|| crate::annotator::classdesc::Attribute::new("getclass"));
+            let shell = SomeValue::Integer(SomeInteger::new(false, true));
+            attr.s_value = shell.clone();
+            attr.force_shell = Some(shell);
+        }
+        let mut families = std::collections::HashMap::new();
+        families.insert(
+            (
+                "mapdict::UnsignedForceAccess".to_string(),
+                "getclass".to_string(),
+            ),
+            vec![CallPath::from_segments([
+                "mapdict",
+                "unsigned_force_getclass",
+            ])],
+        );
+        registry.seed_fnptr_field_pbc_attrs(&families);
+        let s_value = crate::annotator::classdesc::ClassDef::s_getattr(
+            &cd,
+            "getclass",
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("getattr of harvested FnPtr field");
+        assert!(
+            matches!(s_value, SomeValue::PBC(_)),
+            "recorded FORCE Integer of any flags must yield to the family PBC, got {s_value:?}"
+        );
     }
 
     fn cloned_attr(

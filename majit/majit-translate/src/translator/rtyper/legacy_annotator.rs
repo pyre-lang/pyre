@@ -2675,6 +2675,7 @@ mod tests {
                     name: "self".into(),
                     ty: ValueType::Ref(Some("Q2FreezeInputHost".into())),
                     class_root: Some("Q2FreezeInputHost".into()),
+                    param: None,
                 },
                 true,
             )
@@ -2733,6 +2734,7 @@ mod tests {
                     name: "self".into(),
                     ty: ValueType::Ref(Some("Q2FreezeFieldHost".into())),
                     class_root: Some("Q2FreezeFieldHost".into()),
+                    param: None,
                 },
                 true,
             )
@@ -2796,6 +2798,7 @@ mod tests {
                     name: "self".into(),
                     ty: ValueType::Ref(Some("Q2BoxHost".into())),
                     class_root: Some("Q2BoxHost".into()),
+                    param: None,
                 },
                 true,
             )
@@ -2984,6 +2987,7 @@ mod tests {
                     name: "self".into(),
                     ty: ValueType::Ref(Some("Q2HkeyHost".into())),
                     class_root: Some("Q2HkeyHost".into()),
+                    param: None,
                 },
                 true,
             )
@@ -3075,6 +3079,7 @@ mod tests {
                     name: "self".into(),
                     ty: ValueType::Ref(Some("Q2VoidpHkeyHost".into())),
                     class_root: Some("Q2VoidpHkeyHost".into()),
+                    param: None,
                 },
                 true,
             )

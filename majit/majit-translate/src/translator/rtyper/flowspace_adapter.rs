@@ -1705,6 +1705,52 @@ fn is_slice_reverse_segments(segments: &[String]) -> bool {
         && segments[3] == "reverse"
 }
 
+/// Residual `core::slice::<Impl>::copy_from_slice` (`dst.copy_from_slice(src)`).
+/// The write-lift may leave the call; leftover source lift then hits
+/// CallRegistry. Same `lst[start:stop] = src` as `rlist.py`
+/// `ListRepr.rtype_setslice`.
+fn is_slice_copy_from_slice_segments(segments: &[String]) -> bool {
+    segments.len() == 4
+        && segments[0] == "core"
+        && segments[1] == "slice"
+        && segments[2] == "<Impl>"
+        && segments[3] == "copy_from_slice"
+}
+
+/// Residual `core::convert::num::<Impl>::try_from` / `ptr_try_from_impls`.
+/// The write-lift may leave the call; leftover source lift then hits
+/// CallRegistry. Same integer conversion as `usize.try_from`
+/// (`rbuiltin.py` primitive From/TryFrom).
+fn is_core_convert_num_try_from_segments(segments: &[String]) -> bool {
+    let segs: Vec<&str> = segments
+        .iter()
+        .map(String::as_str)
+        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
+        .collect();
+    let n = segs.len();
+    n >= 2
+        && segs[n - 1] == "try_from"
+        && segs.iter().any(|s| *s == "convert")
+        && segs.iter().any(|s| *s == "num")
+}
+
+/// Residual `MutexGuard::deref` / `deref_mut`. Looking inside lifts
+/// lock_api internals as FunctionPaths with no CallRegistry entry.
+/// Identity of the guard (`same_as`): intern of the guard is the
+/// locked payload (`unaryop.py` `SomeInstance.getattr` of a
+/// transparent wrapper).
+fn is_mutex_guard_deref_segments(segments: &[String]) -> bool {
+    let segs: Vec<&str> = segments
+        .iter()
+        .map(String::as_str)
+        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
+        .collect();
+    let n = segs.len();
+    n >= 2
+        && (segs[n - 1] == "deref" || segs[n - 1] == "deref_mut")
+        && segs.iter().any(|s| *s == "MutexGuard")
+}
+
 /// `Vec::with_capacity(n)` / `Vec::new()` (Rust MIR `vec::Vec::{with_capacity,
 /// new}`) — the resizable-list constructor. Routed in [`translate_op`] to the
 /// `newlist` operation with no element args, the shape `rtype_newlist`
@@ -2101,6 +2147,27 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
             target: crate::model::CallTarget::FunctionPath { segments, .. },
             ..
         } if is_slice_reverse_segments(segments) => false,
+        // Residual `core::slice::<Impl>::copy_from_slice` lowers to
+        // `setslice`, whose `canraise` is `[]` (`operation.py`). Matched
+        // before the general `Call` arm.
+        OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if args.len() == 2 && is_slice_copy_from_slice_segments(segments) => false,
+        // `core::convert::num::<Impl>::try_from` lowers to the integer
+        // conversion builtin, whose `canraise` is `[]` after unwrap.
+        OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if args.len() == 1 && is_core_convert_num_try_from_segments(segments) => false,
+        // `MutexGuard::deref` / `deref_mut` lowers to `same_as`.
+        OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if args.len() == 1 && is_mutex_guard_deref_segments(segments) => false,
         // `vec::Vec::{with_capacity,new}` lowers (in `translate_op`) to the
         // `newlist` operation, whose `canraise` is `[]` (operation.py
         // `class NewList`); classify the originating Call non-raising so a `?`
@@ -2141,7 +2208,8 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
             ..
         } if args.len() == 2
             && (vec_inherent_index_segments(segments)
-                || vec_inherent_index_mut_segments(segments)) =>
+                || vec_inherent_index_mut_segments(segments)
+                || core_array_index_segments(segments)) =>
         {
             true
         }
@@ -2639,15 +2707,21 @@ fn enum_discriminant_getattr_ops(
     if !is_enum {
         return Ok(None);
     }
-    call_registry
-        .bookkeeper()
-        .getuniqueclassdef_for_struct_root(owner)
-        .map_err(|err| {
-            TyperError::message(format!(
-                "enum discriminant {owner}.__discriminant: {}",
-                err.msg.unwrap_or_default()
-            ))
-        })?;
+    // A generic core enum receiver (`option::Option`) intern's through
+    // `getuniqueclassdef_for_core_enum_decl_receiver` (`ClassRepr.getclsfield`
+    // of the harvested TypeDecl). `getuniqueclassdef_for_struct_root` of
+    // that template path refuses (`struct_root_refuses_classdef_new`).
+    let bk = call_registry.bookkeeper();
+    if let Err(err) = bk.getuniqueclassdef_for_struct_root(owner)
+        && bk
+            .getuniqueclassdef_for_core_enum_decl_receiver(owner)
+            .is_none()
+    {
+        return Err(TyperError::message(format!(
+            "enum discriminant {owner}.__discriminant: {}",
+            err.msg.unwrap_or_default()
+        )));
+    }
     let callable_host = HOST_ENV
         .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
         .ok_or_else(|| {
@@ -2960,7 +3034,11 @@ enum FunctionPathHighLevel<'a> {
     DelsliceRange,
     VecIndex,
     VecExtendFromSlice,
+    SliceCopyFromSlice,
+    SliceIterEnumerate,
     RdictInsertOrGet(&'static str),
+    MutexGuardDeref,
+    PrimitiveTryFrom,
 }
 
 /// True when this `CallTarget::FunctionPath` is rewritten by [`translate_op`]
@@ -3060,6 +3138,24 @@ fn core_minmax_leaf(segments: &[String], nargs: usize) -> Option<&'static str> {
     }
 }
 
+/// Residual `core::array::<Impl>::index` / `index_mut` (`arr[i]` of a
+/// fixed-size array). The write-lift may leave the call; leftover
+/// source lift then hits CallRegistry. Same `lst[i]` as
+/// [`vec_inherent_index_mut_segments`] (`rlist.py`
+/// `pairtype(AbstractBaseListRepr, IntegerRepr).rtype_getitem`).
+fn core_array_index_segments(segments: &[String]) -> bool {
+    let segs: Vec<&str> = segments
+        .iter()
+        .map(String::as_str)
+        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
+        .collect();
+    let n = segs.len();
+    n >= 3
+        && segs[n - 3] == "array"
+        && segs[n - 2] == "<Impl>"
+        && (segs[n - 1] == "index" || segs[n - 1] == "index_mut")
+}
+
 /// The high-level op [`translate_op`] emits for this FunctionPath, if any.
 /// Arms match [`translate_op`]'s FunctionPath early returns in order, so
 /// the predicate and the emitter cannot drift.
@@ -3110,6 +3206,9 @@ fn function_path_high_level_kind<'a>(
         return Some(FunctionPathHighLevel::ArrayRepeat);
     }
     if crate::front::iter_next::is_iter_next_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::IterNext);
+    }
+    if crate::front::iter_next::is_enumerate_adapter_next_segments(segments) && nargs == 1 {
         return Some(FunctionPathHighLevel::IterNext);
     }
     if let Some(leaf) = core_minmax_leaf(segments, nargs) {
@@ -3166,11 +3265,26 @@ fn function_path_high_level_kind<'a>(
     if is_delslice_range_marker(segments) && nargs == 3 {
         return Some(FunctionPathHighLevel::DelsliceRange);
     }
-    if vec_inherent_index_segments(segments) || vec_inherent_index_mut_segments(segments) {
+    if vec_inherent_index_segments(segments)
+        || vec_inherent_index_mut_segments(segments)
+        || core_array_index_segments(segments)
+    {
         return Some(FunctionPathHighLevel::VecIndex);
     }
     if is_vec_extend_from_slice_segments(segments) {
         return Some(FunctionPathHighLevel::VecExtendFromSlice);
+    }
+    if is_slice_copy_from_slice_segments(segments) && nargs == 2 {
+        return Some(FunctionPathHighLevel::SliceCopyFromSlice);
+    }
+    if is_core_convert_num_try_from_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::PrimitiveTryFrom);
+    }
+    if is_mutex_guard_deref_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::MutexGuardDeref);
+    }
+    if crate::front::iter_next::is_slice_iter_enumerate_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::SliceIterEnumerate);
     }
     if let Some(leaf) = rdict_insert_or_get_leaf(segments) {
         return Some(FunctionPathHighLevel::RdictInsertOrGet(
@@ -3619,6 +3733,71 @@ fn emit_function_path_high_level_op(
                 )));
             }
             Ok(vec![FlowspaceOp::new("getitem", arg_hls, result)])
+        }
+        FunctionPathHighLevel::MutexGuardDeref => {
+            if arg_hls.len() != 1 {
+                return Err(TyperError::message(format!(
+                    "MutexGuard::deref / deref_mut require exactly one arg, got {}",
+                    arg_hls.len()
+                )));
+            }
+            Ok(vec![FlowspaceOp::new("same_as", arg_hls, result)])
+        }
+        FunctionPathHighLevel::PrimitiveTryFrom => {
+            let module = HOST_ENV.import_module("usize").ok_or_else(|| {
+                TyperError::message("usize module missing from HOST_ENV bootstrap".to_string())
+            })?;
+            let callable = module.module_get("try_from").ok_or_else(|| {
+                TyperError::message("usize.try_from missing from HOST_ENV usize module".to_string())
+            })?;
+            let mut call_args = Vec::with_capacity(arg_hls.len() + 1);
+            call_args.push(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                callable,
+            ))));
+            call_args.extend(arg_hls);
+            Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
+        }
+        FunctionPathHighLevel::SliceCopyFromSlice => {
+            if arg_hls.len() != 2 {
+                return Err(TyperError::message(format!(
+                    "slice::copy_from_slice requires exactly two args \
+                     (dest, src), got {}",
+                    arg_hls.len()
+                )));
+            }
+            let mut iter = arg_hls.into_iter();
+            let dest = iter.next().ok_or_else(|| {
+                TyperError::message("slice::copy_from_slice requires a dest arg".to_string())
+            })?;
+            let src = iter.next().ok_or_else(|| {
+                TyperError::message("slice::copy_from_slice requires a src arg".to_string())
+            })?;
+            Ok(vec![FlowspaceOp::new(
+                "setslice",
+                vec![
+                    dest,
+                    Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
+                    Hlvalue::Constant(Constant::new(ConstValue::None)),
+                    src,
+                ],
+                result,
+            )])
+        }
+        FunctionPathHighLevel::SliceIterEnumerate => {
+            if arg_hls.len() != 1 {
+                return Err(TyperError::message(format!(
+                    "IterMut::enumerate requires exactly one receiver arg, got {}",
+                    arg_hls.len()
+                )));
+            }
+            let builtin = HOST_ENV.lookup_builtin("enumerate").ok_or_else(|| {
+                TyperError::message("builtin `enumerate` missing from HOST_ENV".to_string())
+            })?;
+            let callable = Hlvalue::Constant(Constant::new(ConstValue::HostObject(builtin)));
+            let mut call_args = Vec::with_capacity(2);
+            call_args.push(callable);
+            call_args.extend(arg_hls);
+            Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
         }
         FunctionPathHighLevel::VecExtendFromSlice => {
             if arg_hls.len() != 2 {
@@ -12844,6 +13023,204 @@ mod tests {
             assert_eq!(translated[0].args, vec![receiver.clone(), index.clone()]);
             assert_eq!(translated[0].result, result);
         }
+    }
+
+    #[test]
+    fn translate_op_slice_copy_from_slice_lowers_to_setslice() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_copy_from_slice_fixture");
+        let vars = mint_vars(&mut graph, 3);
+        let dest = Hlvalue::Variable(Variable::new());
+        let src = Hlvalue::Variable(Variable::new());
+        let result = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), dest.clone());
+        value_map.insert(vars[1].clone(), src.clone());
+        value_map.insert(vars[2].clone(), result.clone());
+        let segments = vec![
+            "core".into(),
+            "slice".into(),
+            "<Impl>".into(),
+            "copy_from_slice".into(),
+        ];
+        let op = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath {
+                    segments,
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
+                result_ty: ValueType::Void,
+            },
+        };
+        assert!(
+            !op_canraise(&op.kind),
+            "copy_from_slice lowers to setslice, which does not raise"
+        );
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("copy_from_slice must lower to setslice");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "setslice");
+        assert_eq!(translated[0].args[0], dest);
+        assert_eq!(translated[0].args[3], src);
+        assert_eq!(translated[0].result, result);
+    }
+
+    #[test]
+    fn translate_op_core_convert_num_try_from_lowers_to_integer_conversion() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_try_from_fixture");
+        let vars = mint_vars(&mut graph, 2);
+        let src = Hlvalue::Variable(Variable::new());
+        let result = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), src.clone());
+        value_map.insert(vars[1].clone(), result.clone());
+        let segments = vec![
+            "core".into(),
+            "convert".into(),
+            "num".into(),
+            "<Impl>".into(),
+            "try_from".into(),
+        ];
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath {
+                    segments,
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![vars[0].clone()]),
+                result_ty: ValueType::Int,
+            },
+        };
+        assert!(
+            !op_canraise(&op.kind),
+            "try_from lowers to the integer conversion builtin"
+        );
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("try_from must lower to simple_call(usize.try_from)");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "simple_call");
+        assert_eq!(translated[0].result, result);
+    }
+
+    #[test]
+    fn translate_op_mutex_guard_deref_mut_lowers_to_same_as() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_mutex_guard_fixture");
+        let vars = mint_vars(&mut graph, 2);
+        let guard = Hlvalue::Variable(Variable::new());
+        let result = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), guard.clone());
+        value_map.insert(vars[1].clone(), result.clone());
+        let segments = vec![
+            "mutex".into(),
+            "MutexGuard".into(),
+            "<impl core::ops::deref::DerefMut<lock_api::mutex::MutexGuard<v0,v1>>>".into(),
+            "deref_mut".into(),
+        ];
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath {
+                    segments,
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![vars[0].clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+        };
+        assert!(
+            !op_canraise(&op.kind),
+            "MutexGuard::deref_mut lowers to same_as"
+        );
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("MutexGuard::deref_mut must lower to same_as");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "same_as");
+        assert_eq!(translated[0].args[0], guard);
+        assert_eq!(translated[0].result, result);
+    }
+
+    #[test]
+    fn translate_op_itermut_enumerate_lowers_to_enumerate_call() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_itermut_enumerate_fixture");
+        let vars = mint_vars(&mut graph, 2);
+        let receiver = Hlvalue::Variable(Variable::new());
+        let result = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), receiver.clone());
+        value_map.insert(vars[1].clone(), result.clone());
+        let segments = vec![
+            "slice".into(),
+            "iter".into(),
+            "IterMut".into(),
+            "enumerate".into(),
+        ];
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath {
+                    segments,
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![vars[0].clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+        };
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("IterMut::enumerate must lower to simple_call(enumerate)");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "simple_call");
+        assert_eq!(translated[0].args.len(), 2);
+        assert_eq!(translated[0].args[1], receiver);
+        assert_eq!(translated[0].result, result);
+    }
+
+    #[test]
+    fn translate_op_enumerate_adapter_next_lowers_to_next() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_enumerate_next_fixture");
+        let vars = mint_vars(&mut graph, 2);
+        let receiver = Hlvalue::Variable(Variable::new());
+        let result = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[0].clone(), receiver.clone());
+        value_map.insert(vars[1].clone(), result.clone());
+        let segments = vec![
+            "iter".into(),
+            "adapters".into(),
+            "enumerate".into(),
+            "Enumerate".into(),
+            "<impl core::iter::traits::iterator::Iterator<core::iter::adapters::enumerate::Enumerate<v0>>>".into(),
+            "next".into(),
+        ];
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath {
+                    segments,
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![vars[0].clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+        };
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("Enumerate::next must lower to next");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "next");
+        assert_eq!(translated[0].args, vec![receiver]);
+        assert_eq!(translated[0].result, result);
     }
 
     /// A graph `fn f(v: Vec<i64>, i: usize) -> i64 { v[i] }` annotates the

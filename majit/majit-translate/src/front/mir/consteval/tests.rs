@@ -1419,13 +1419,13 @@ fn discover_foldable_const_lits_harvests_size_of_usize() {
     );
     let graph = crate::test_support::lower_function(&inline, "ptr_size")
         .expect("lower size_of of *mut nominal ADT");
-    let word = crate::layout::target_word_size() as i64;
+    let word = crate::layout::target_word_size() as u64;
     assert!(
         graph
             .blocks
             .iter()
             .flat_map(|block| &block.operations)
-            .any(|op| matches!(op.kind, OpKind::ConstInt(n) if n == word)),
+            .any(|op| matches!(op.kind, OpKind::ConstUInt(n) if n == word)),
         "size_of of a raw pointer to a nominal ADT with ptr_metadata None folds to the target word: {graph:#?}"
     );
     assert_eq!(

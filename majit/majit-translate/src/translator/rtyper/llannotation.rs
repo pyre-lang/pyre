@@ -273,7 +273,7 @@ impl SomePtr {
                 // `rewrite_op_direct_ptradd` can read `sizeof(TO.OF)`.
                 // Field getattr of a named struct item reads `Array.OF`
                 // (`_example()` of a length-0 array cannot `getitem(0)`).
-                if let Some(field_t) = carray_item_struct_field_type(&self.ll_ptrtype, attr) {
+                if let Some((_, field_t)) = carray_item_struct_field(&self.ll_ptrtype, attr) {
                     return Ok(carray_item_field_annotation(field_t));
                 }
                 match example.getattr(attr) {
@@ -315,6 +315,13 @@ impl SomePtr {
                         )))
                     }
                     Err(e) => {
+                        // `heaptracker.py` `all_fielddescrs` flattens an
+                        // inlined `lltype.Struct` into a dotted leaf
+                        // (`key.hash`, `key.__pos_0`) on the outer pointer.
+                        // `_ptr.getattr` looks up one name (`lltype.py`).
+                        if let Some(s) = named_ptr_field_annotation(&self.ll_ptrtype, attr) {
+                            return Ok(s);
+                        }
                         if let Some(parent) = self.ll_ptrtype.first_struct_ptr() {
                             return SomePtr::new(parent).getattr(s_attr);
                         }
@@ -390,11 +397,21 @@ impl SomePtr {
             }
             return Ok(SomeValue::Impossible);
         }
+        // Layout type-check first: a dotted inlined leaf (`key.hash`)
+        // is not a `_ptr.getattr` name (`lltype.py` `SomePtr.setattr`
+        // is "just doing checking"). Walking `first_struct_ptr` would
+        // otherwise report the nested struct as missing that dotted name.
+        if let Some(field_t) = named_ptr_field_type(&self.ll_ptrtype, attr) {
+            if field_t != lltype::LowLevelType::Void {
+                let _ = lltype_for_ptr_field_store(s_value, Some(&field_t))?;
+            }
+            return Ok(SomeValue::Impossible);
+        }
         let mut example = self.ll_ptrtype._example();
         match example.getattr(attr) {
             Ok(v) => {
                 if v != lltype::LowLevelValue::Void {
-                    let v_lltype = annotation_to_lltype(s_value, None)?;
+                    let v_lltype = lltype_for_ptr_field_store(s_value, None)?;
                     example
                         .setattr(attr, v_lltype._defl())
                         .map_err(AnnotatorError::new)?;
@@ -428,6 +445,106 @@ fn highlevel_of_ptr_field_annotation(s: SomeValue) -> SomeValue {
         return inst;
     }
     s
+}
+
+/// `heaptracker.py` `all_fielddescrs` / `lltype.Struct._note_inlined_into`:
+/// a by-value nested struct is flattened to a dotted leaf on the outer
+/// owner (`key.hash`, `key.__pos_0`). `_ptr.getattr` looks up one name.
+/// A `repr(transparent)` wrapper interned as its payload word
+/// (`celldict.py` `StrKey(*mut Utf8Str)`, `dictmultiobject.py`
+/// `BytesKey(*mut BytesBlock)`) still writes `key.__pos_0`; the outer
+/// field is already that word.
+fn struct_field_type_at_path(st: &lltype::Struct, attr: &str) -> Option<lltype::LowLevelType> {
+    if let Some(t) = st.getattr_field_type(attr) {
+        return Some(t);
+    }
+    let (head, rest) = attr.split_once('.')?;
+    match st.getattr_field_type(head)? {
+        lltype::LowLevelType::Struct(inner) => struct_field_type_at_path(&inner, rest),
+        lltype::LowLevelType::Ptr(p) => {
+            let walked = match &p.TO {
+                lltype::PtrTarget::Struct(inner) => struct_field_type_at_path(inner, rest),
+                _ => None,
+            };
+            walked.or_else(|| transparent_pos0_payload(rest, lltype::LowLevelType::Ptr(p)))
+        }
+        other if is_pointer_word_lltype(&other) => transparent_pos0_payload(rest, other),
+        _ => None,
+    }
+}
+
+fn transparent_pos0_payload(
+    rest: &str,
+    payload: lltype::LowLevelType,
+) -> Option<lltype::LowLevelType> {
+    (rest == "__pos_0").then_some(payload)
+}
+
+fn named_ptr_field_type(ptr: &lltype::Ptr, attr: &str) -> Option<lltype::LowLevelType> {
+    match &ptr.TO {
+        lltype::PtrTarget::Struct(st) => struct_field_type_at_path(st, attr),
+        _ => carray_item_struct(ptr).and_then(|st| struct_field_type_at_path(st, attr)),
+    }
+}
+
+fn interior_ptr_field_type(ip: &lltype::InteriorPtr, attr: &str) -> Option<lltype::LowLevelType> {
+    match ip.TO.as_ref() {
+        lltype::LowLevelType::Struct(st) => struct_field_type_at_path(st, attr),
+        lltype::LowLevelType::Ptr(p) => named_ptr_field_type(p, attr),
+        _ => match ip.PARENTTYPE.as_ref() {
+            lltype::LowLevelType::Struct(st) => struct_field_type_at_path(st, attr),
+            lltype::LowLevelType::Ptr(p) => named_ptr_field_type(p, attr),
+            _ => None,
+        },
+    }
+}
+
+fn named_ptr_field_annotation(ptr: &lltype::Ptr, attr: &str) -> Option<SomeValue> {
+    let field_t = named_ptr_field_type(ptr, attr)?;
+    if field_t.is_container_type() {
+        return None;
+    }
+    Some(lltype_to_annotation(field_t))
+}
+
+fn interior_ptr_field_annotation(ip: &lltype::InteriorPtr, attr: &str) -> Option<SomeValue> {
+    let field_t = interior_ptr_field_type(ip, attr)?;
+    if field_t.is_container_type() {
+        return None;
+    }
+    Some(lltype_to_annotation(field_t))
+}
+
+/// `annotation_to_lltype` has no SomeInstance / SomeString case
+/// (`llannotation.py`). A store of SomeInstance into a pointer-word
+/// field, or into a one-field inlined wrapper whose payload is that
+/// word (`identitydict.py` `IdentityKey`), is that layout
+/// (`InstanceRepr.lowleveltype` is `Ptr(GcStruct)`; the same
+/// `carray_item_struct_field_accepts` / `SomePtr.call` adaptation).
+/// A store of SomeString into `rstr.STRPTR` is that pointer
+/// (`rstr.py` `STRPTR`).
+fn lltype_for_ptr_field_store(
+    s_value: &SomeValue,
+    field_t: Option<&lltype::LowLevelType>,
+) -> Result<lltype::LowLevelType, AnnotatorError> {
+    match annotation_to_lltype(s_value, None) {
+        Ok(ty) => Ok(ty),
+        Err(e) => {
+            if matches!(s_value, SomeValue::Instance(_))
+                && let Some(field_t) = field_t
+                && instance_fits_ptr_field(field_t)
+            {
+                Ok(field_t.clone())
+            } else if matches!(s_value, SomeValue::String(_))
+                && let Some(field_t) = field_t
+                && lltype_is_strptr(field_t)
+            {
+                Ok(field_t.clone())
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 /// A field whose lltype is `rstr.STRPTR` (`Ptr(GcStruct('rpy_string'))`)
@@ -470,6 +587,22 @@ fn gc_class_root_ptr_as_instance(s: &SomeValue) -> Option<SomeValue> {
     let SomeValue::Ptr(p) = s else {
         return None;
     };
+    if let lltype::PtrTarget::Struct(st) = &p.ll_ptrtype.TO {
+        let leaf = st._name.rsplit("::").next().unwrap_or(&st._name);
+        // `ObjectKey` is a Rust-repr aggregate (`rclass.py` `getinstancerepr`).
+        // Raw gckind intern is SomePtr (`raw_struct_ptr_annotation`); leftover
+        // FieldRead dest Ref writes SomeInstance. Surface the classed Instance
+        // so getattr / setattr / mergeinputargs share one kind.
+        if leaf == "ObjectKey" {
+            let bk = bookkeeper::getbookkeeper()?;
+            let classdef = bk.getuniqueclassdef_for_struct_root(&st._name).ok()?;
+            return Some(SomeValue::Instance(SomeInstance::new(
+                Some(classdef),
+                false,
+                std::collections::BTreeMap::new(),
+            )));
+        }
+    }
     let classdef = gc_class_root_classdef(&p.ll_ptrtype)?;
     Some(SomeValue::Instance(SomeInstance::new(
         Some(classdef),
@@ -504,8 +637,7 @@ fn gc_class_root_classdef(
 /// `SomePtr.setattr` stores a value only when its lowleveltype is the
 /// field type. A `SomeInstance` lowers to its classdef's
 /// `InstanceRepr.lowleveltype`, so it fits the GC class-root pointer field
-/// whose root is that classdef -- the field `getattr` reads back as the
-/// same `SomeInstance` (`highlevel_of_ptr_field_annotation`).
+/// whose root is that classdef.
 ///
 /// A `GCREF` field takes only a `SomePtr(GCREF)`: an instance is erased
 /// first by an explicit `cast_instance_to_gcref` (`annlowlevel.py`), as
@@ -537,10 +669,6 @@ fn carray_item_struct(ptr: &lltype::Ptr) -> Option<&lltype::Struct> {
     }
 }
 
-fn carray_item_struct_field_type(ptr: &lltype::Ptr, attr: &str) -> Option<lltype::LowLevelType> {
-    carray_item_struct(ptr)?.getattr_field_type(attr)
-}
-
 /// Address-typed item fields are GC pointer words whose overlay missed
 /// `GCREF`. Annotate them as classdef-less instances so they union with
 /// `SomeInstance(PyObject)`.
@@ -567,12 +695,15 @@ fn carray_item_struct_field<'a>(
     attr: &str,
 ) -> Option<(&'a lltype::Struct, lltype::LowLevelType)> {
     let st = carray_item_struct(ptr)?;
-    let field_t = st.getattr_field_type(attr)?;
+    let field_t = struct_field_type_at_path(st, attr)?;
     Some((st, field_t))
 }
 
 /// `InstanceRepr.lowleveltype` is `Ptr(GcStruct)`. A store of
 /// `SomeInstance` into an item-struct pointer or Address field is that word.
+/// A one-field inlined wrapper around a pointer word is the same store
+/// (`identitydict.py` `IdentityKey`). SomeString into `rstr.STRPTR` is
+/// that pointer.
 fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &SomeValue) -> bool {
     match annotation_to_lltype(s_value, None) {
         Ok(v_lltype) if v_lltype == *field_t => true,
@@ -580,11 +711,28 @@ fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &So
         Ok(v_lltype) if is_pointer_word_lltype(&v_lltype) && is_pointer_word_lltype(field_t) => {
             true
         }
-        Err(_) if matches!(s_value, SomeValue::Instance(_)) && is_pointer_word_lltype(field_t) => {
+        Err(_) if matches!(s_value, SomeValue::Instance(_)) && instance_fits_ptr_field(field_t) => {
             true
         }
+        Err(_) if matches!(s_value, SomeValue::String(_)) && lltype_is_strptr(field_t) => true,
         _ => false,
     }
+}
+
+/// A GC instance pointer word, or a `repr(transparent)` inlined struct
+/// whose only field is that word (`identitydict.py` `IdentityKey`).
+fn instance_fits_ptr_field(ty: &lltype::LowLevelType) -> bool {
+    if is_pointer_word_lltype(ty) {
+        return true;
+    }
+    let lltype::LowLevelType::Struct(st) = ty else {
+        return false;
+    };
+    if st._names.len() != 1 {
+        return false;
+    }
+    st.getattr_field_type(&st._names[0])
+        .is_some_and(|inner| is_pointer_word_lltype(&inner))
 }
 
 /// Named scalar fields of `rust_vec_lltype`'s `Struct(raw) "RustVec"`
@@ -636,6 +784,14 @@ impl SomeRustVec {
         };
         if let Some(s_method) = SomeValue::RustVec(self.clone()).find_method(attr) {
             return Ok(s_method);
+        }
+        // `emit_gc_mut_ref_field_read` getattr of `value` on a
+        // `&mut Vec<T>` interned as the payload `SomeRustVec`
+        // (`Bookkeeper::project_rust_vec`). The cell is already the
+        // payload; identity is that intern (`unaryop.py`
+        // `SomeObject.getattr` of a payload interned as itself).
+        if attr == "value" {
+            return Ok(SomeValue::RustVec(self.clone()));
         }
         let Some(field_t) = rust_vec_header_field_type(attr) else {
             return Err(AnnotatorError::new(format!(
@@ -737,10 +893,15 @@ impl SomeInteriorPtr {
         };
         let example = self.ll_ptrtype._example();
         match example._lookup_adtmeth(attr) {
-            Err(lltype::AttributeError) => {
-                let v = example.getattr(attr).map_err(AnnotatorError::new)?;
-                Ok(ll_to_annotation(v))
-            }
+            Err(lltype::AttributeError) => match example.getattr(attr) {
+                Ok(v) => Ok(ll_to_annotation(v)),
+                Err(e) => {
+                    if let Some(s) = interior_ptr_field_annotation(&self.ll_ptrtype, attr) {
+                        return Ok(s);
+                    }
+                    Err(AnnotatorError::new(e))
+                }
+            },
             Ok(lltype::LowLevelAdtMember::Method { ll_ptrtype, func }) => {
                 Ok(SomeValue::LLADTMeth(SomeLLADTMeth::new(ll_ptrtype, func)))
             }
@@ -793,19 +954,36 @@ impl SomeInteriorPtr {
                 s_attr.const_()
             );
         };
+        if let Some(field_t) = interior_ptr_field_type(&self.ll_ptrtype, attr) {
+            if field_t != lltype::LowLevelType::Void {
+                // `llannotation.py` `SomePtr.setattr` checks
+                // `annotation_to_lltype(s_value)`. A `SomeInstance` projected
+                // for a GC class-root field stands for that field's pointer
+                // type; any other instance goes through the plain check.
+                let _ = match s_value {
+                    SomeValue::Instance(_)
+                        if instance_is_class_root_field_type(&field_t, s_value) =>
+                    {
+                        field_t
+                    }
+                    SomeValue::Instance(_) => annotation_to_lltype(s_value, None)?,
+                    _ => lltype_for_ptr_field_store(s_value, Some(&field_t))?,
+                };
+            }
+            return Ok(SomeValue::Impossible);
+        }
         let mut example = self.ll_ptrtype._example();
         if example.getattr(attr).map_err(AnnotatorError::new)? != lltype::LowLevelValue::Void {
-            // `getattr` hands a GC class-root pointer field back as
-            // `SomeInstance` (`highlevel_of_ptr_field_annotation`); storing
-            // that annotation back is the `InstanceRepr.lowleveltype` word of
-            // the same class, which is the field type itself.
+            // A projected GC class-root `SomeInstance` stores as the
+            // `InstanceRepr.lowleveltype` word of the same class, which is
+            // the field type itself.
             if matches!(s_value, SomeValue::Instance(_)) {
                 let field_t = interior_ptr_struct_field_type(&self.ll_ptrtype.TO, attr)?;
                 if instance_is_class_root_field_type(&field_t, s_value) {
                     return Ok(SomeValue::Impossible);
                 }
             }
-            let v_lltype = annotation_to_lltype(s_value, None)?;
+            let v_lltype = lltype_for_ptr_field_store(s_value, None)?;
             example
                 .setattr(attr, v_lltype._defl())
                 .map_err(AnnotatorError::new)?;
@@ -1996,7 +2174,7 @@ mod tests {
     /// `SomePtr` (`lltype.py` `SomePtr.getattr` / `ll_to_annotation`).
     /// Mix-level code converts with `cast_base_ptr_to_instance`.
     #[test]
-    fn raw_struct_field_to_gc_class_root_reads_as_instance() {
+    fn raw_struct_field_to_gc_class_root_reads_as_someptr() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use std::rc::Rc;
         let bk = Rc::new(Bookkeeper::new());
@@ -2047,7 +2225,7 @@ mod tests {
     /// stays SomePtr (`lltype.py` `SomePtr.getattr` / `ll_to_annotation`).
     /// Mix-level code converts with `hlstr`.
     #[test]
-    fn raw_struct_strptr_field_reads_as_somestring() {
+    fn raw_struct_strptr_field_reads_as_someptr() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rclass::OBJECTPTR;
@@ -2082,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn interior_ptr_strptr_field_reads_as_somestring() {
+    fn interior_ptr_strptr_field_reads_as_someptr() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rclass::OBJECTPTR;
@@ -2116,6 +2294,167 @@ mod tests {
         assert!(
             matches!(value, SomeValue::Ptr(_)),
             "interior OBJECTPTR value stays SomePtr, got {value:?}"
+        );
+    }
+
+    fn attr_name(name: &str) -> SomeValue {
+        let mut s = crate::annotator::model::SomeString::new(false, false);
+        s.inner.base.const_box = Some(Constant::new(ConstValue::byte_str(name)));
+        SomeValue::String(s)
+    }
+
+    /// `RDict::mark_deleted` of ObjectKey writes `dummy.hash` through
+    /// the flattened leaf `key.hash` (`heaptracker.py` `all_fielddescrs`).
+    #[test]
+    fn setattr_dotted_inlined_objectkey_hash_is_int() {
+        use crate::annotator::model::SomeInteger;
+
+        let object_key = lltype::Struct::registry_fields(
+            "ObjectKey",
+            vec![
+                ("hash".into(), lltype::LowLevelType::Signed),
+                ("obj".into(), (*lltype::GCREF).clone()),
+            ],
+            lltype::GcKind::Raw,
+        );
+        let entry = SomePtr::new(lltype::Ptr {
+            TO: lltype::PtrTarget::Struct(lltype::Struct::registry_fields(
+                "rordereddict_entries::Entry<ObjectKey,*mut PyObject>",
+                vec![
+                    (
+                        "key".into(),
+                        lltype::LowLevelType::Struct(Box::new(object_key)),
+                    ),
+                    ("value".into(), (*lltype::GCREF).clone()),
+                    ("f_valid".into(), lltype::LowLevelType::Bool),
+                ],
+                lltype::GcKind::Raw,
+            )),
+        });
+        let s_hash = SomeValue::Integer(SomeInteger::new(false, false));
+        entry
+            .setattr(&attr_name("key.hash"), &s_hash)
+            .expect("setattr key.hash of Signed");
+        let s_obj = SomeValue::Instance(SomeInstance::new(
+            None,
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        entry
+            .setattr(&attr_name("key.obj"), &s_obj)
+            .expect("setattr key.obj of Instance");
+        let got = entry
+            .getattr(&attr_name("key.hash"))
+            .expect("getattr key.hash");
+        assert!(
+            matches!(got, SomeValue::Integer(_)),
+            "getattr key.hash is Integer, got {got:?}"
+        );
+    }
+
+    /// `IdentityKey` is `repr(transparent)` over `PyObjectRef`.
+    /// `mark_deleted` stores `dummy()` (Instance(PyObject)) onto `key`.
+    #[test]
+    fn setattr_identity_key_instance_onto_transparent_wrapper() {
+        let identity_key = lltype::Struct::registry_fields(
+            "identitydict::IdentityKey",
+            vec![("__pos_0".into(), (*lltype::GCREF).clone())],
+            lltype::GcKind::Raw,
+        );
+        let entry = SomePtr::new(lltype::Ptr {
+            TO: lltype::PtrTarget::Struct(lltype::Struct::registry_fields(
+                "rordereddict_entries::Entry<IdentityKey,*mut PyObject>",
+                vec![
+                    (
+                        "key".into(),
+                        lltype::LowLevelType::Struct(Box::new(identity_key)),
+                    ),
+                    ("value".into(), (*lltype::GCREF).clone()),
+                ],
+                lltype::GcKind::Raw,
+            )),
+        });
+        let s_key = SomeValue::Instance(SomeInstance::new(
+            None,
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        entry
+            .setattr(&attr_name("key"), &s_key)
+            .expect("setattr IdentityKey of Instance(PyObject)");
+    }
+
+    /// `StrKey` dummy writes the inner STR through `key.__pos_0`.
+    #[test]
+    fn setattr_dotted_strkey_pos0_getattr_is_someptr() {
+        use crate::annotator::model::SomeString;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let str_key = lltype::Struct::registry_fields(
+            "celldict::StrKey",
+            vec![("__pos_0".into(), STRPTR.clone())],
+            lltype::GcKind::Raw,
+        );
+        let entry = SomePtr::new(lltype::Ptr {
+            TO: lltype::PtrTarget::Struct(lltype::Struct::registry_fields(
+                "rordereddict_entries::Entry<StrKey,*mut PyObject>",
+                vec![(
+                    "key".into(),
+                    lltype::LowLevelType::Struct(Box::new(str_key)),
+                )],
+                lltype::GcKind::Raw,
+            )),
+        });
+        let s_str = SomeValue::String(SomeString::new(true, true));
+        entry
+            .setattr(&attr_name("key.__pos_0"), &s_str)
+            .expect("setattr key.__pos_0 of SomeString");
+        let SomeValue::Ptr(got) = entry
+            .getattr(&attr_name("key.__pos_0"))
+            .expect("getattr key.__pos_0")
+        else {
+            panic!("getattr key.__pos_0 stays SomePtr (`llannotation.py` `SomePtr.getattr`)");
+        };
+        assert_eq!(lltype::LowLevelType::from(got.ll_ptrtype), *STRPTR);
+    }
+
+    /// Production intern of `StrKey(*mut Utf8Str)` is the payload word
+    /// on `Entry.key`, while MIR flatten still writes `key.__pos_0`.
+    #[test]
+    fn setattr_dotted_strkey_pos0_on_payload_word() {
+        use crate::annotator::model::SomeString;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let entry = SomePtr::new(lltype::Ptr {
+            TO: lltype::PtrTarget::Struct(lltype::Struct::registry_fields(
+                "rordereddict_entries::Entry<StrKey,*mut PyObject>",
+                vec![("key".into(), STRPTR.clone())],
+                lltype::GcKind::Raw,
+            )),
+        });
+        let s_str = SomeValue::String(SomeString::new(true, true));
+        entry
+            .setattr(&attr_name("key.__pos_0"), &s_str)
+            .expect("setattr key.__pos_0 onto payload-word key");
+    }
+
+    #[test]
+    fn rustvec_getattr_value_is_identity() {
+        // `emit_gc_mut_ref_field_read` getattr of `value` on a
+        // `&mut Vec<T>` interned as the payload `SomeRustVec`
+        // (`Bookkeeper::project_rust_vec`). Identity is that intern.
+        use crate::annotator::model::SomeString;
+        use crate::flowspace::model::{ConstValue, Constant};
+
+        let s_vec = SomeRustVec::for_kind(majit_ir::rvec::VecItemKind::Ref);
+        let mut s_attr = SomeString::new(false, false);
+        s_attr.inner.base.const_box = Some(Constant::new(ConstValue::byte_str("value")));
+        let got = s_vec
+            .getattr(&SomeValue::String(s_attr))
+            .expect("getattr value on SomeRustVec");
+        assert!(
+            matches!(got, SomeValue::RustVec(_)),
+            "getattr value is identity SomeRustVec, got {got:?}"
         );
     }
 }

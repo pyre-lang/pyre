@@ -14125,6 +14125,87 @@ pub(in crate::front::mir) fn fun_decl_is_dont_look_inside(
     dont_look_inside: &std::collections::HashSet<String>,
 ) -> bool {
     crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, fd, dont_look_inside)
+        || fun_decl_is_translator_residual(llbc, fd)
+}
+
+/// Translator-side residual whose body the frontend must not copy
+/// (`error.py` `pin` / `shadowstack.py` `push_roots`). `PyError::pin`
+/// is `#[inline(always)]`; harvest never sees a Call, and
+/// `enqueue_spec` of an impl method would still copy the body
+/// (`desugar/call.rs`). Residualize so HOST_ENV `error.pin` fires.
+pub(in crate::front::mir) fn fun_decl_is_translator_residual(llbc: &Llbc, fd: &FunDecl) -> bool {
+    if fun_decl_path_is_pyerror_pin(fd.item_meta.name_path_str()) {
+        return true;
+    }
+    if fun_decl_path_is_w_globals_stamped(fd.item_meta.name_path_str()) {
+        return true;
+    }
+    if let Some((owner, leaf)) = impl_method_owner_for_fundecl(llbc, fd)
+        && leaf == "pin"
+        && (owner.contains("PyError") || owner.contains("error"))
+    {
+        return true;
+    }
+    false
+}
+
+/// `pyre_interpreter::pycode::register_w_globals_stamped_code` /
+/// `w_globals_stamped_codes`. Body reads `W_GLOBALS_STAMPED_CODES`
+/// OnceLock (`pycode.py` `frame_stores_global`).
+pub(in crate::front::mir) fn fun_decl_path_is_w_globals_stamped(path: &str) -> bool {
+    let leaf = path.rsplit("::").next().unwrap_or("");
+    matches!(
+        leaf,
+        "register_w_globals_stamped_code" | "w_globals_stamped_codes"
+    ) && path.contains("pycode")
+}
+
+/// `pyre_interpreter::error::<Impl>::pin` / `error::PyError::pin`.
+/// Leaf `pin` only: `pin_root` / `pin_roots` / `pin_free_builtin_ord`
+/// stay look-inside.
+pub(in crate::front::mir) fn fun_decl_path_is_pyerror_pin(path: &str) -> bool {
+    let leaf = path.rsplit("::").next().unwrap_or("");
+    leaf == "pin" && (path.contains("error") || path.contains("PyError"))
+}
+
+#[cfg(test)]
+mod translator_residual_path_tests {
+    use super::{fun_decl_path_is_pyerror_pin, fun_decl_path_is_w_globals_stamped};
+
+    #[test]
+    fn w_globals_stamped_paths_match() {
+        for path in [
+            "pyre_interpreter::pycode::register_w_globals_stamped_code",
+            "pycode::w_globals_stamped_codes",
+        ] {
+            assert!(fun_decl_path_is_w_globals_stamped(path), "{path}");
+        }
+        for path in [
+            "pyre_interpreter::pycode::w_code_set_w_globals",
+            "pyre_object::gc_roots::pin_root",
+        ] {
+            assert!(!fun_decl_path_is_w_globals_stamped(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn pyerror_pin_paths_match_and_pin_root_does_not() {
+        for path in [
+            "pyre_interpreter::error::<Impl>::pin",
+            "error::PyError::pin",
+            "pyre_interpreter::error::PyError::pin",
+        ] {
+            assert!(fun_decl_path_is_pyerror_pin(path), "{path}");
+        }
+        for path in [
+            "pyre_object::gc_roots::pin_root",
+            "gc_roots::pin_roots",
+            "descroperation::pin_free_builtin_ord",
+            "error::set_kind",
+        ] {
+            assert!(!fun_decl_path_is_pyerror_pin(path), "{path}");
+        }
+    }
 }
 
 /// A callee reached through its real Rust ABI. It has no unstructured

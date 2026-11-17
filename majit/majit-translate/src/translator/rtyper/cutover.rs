@@ -2974,6 +2974,63 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     if canonical_strip == ["lltype", "malloc_raw"] {
         return Some("skip-malloc-raw-intrinsic");
     }
+    // `sys_exc_info_code` loads a process-global PyObjectRef. Harvest
+    // walks `AtomicPtr::load` and intern of that word is Instance
+    // (`project_struct_field_type` of PyObjectRef); a residual GCREF
+    // signature then fails `enforce_signature_return` (`signature.py`).
+    // Skip the user graph so Layer-3b reaches the HOST_ENV residual.
+    if canonical_strip == ["function", "sys_exc_info_code"]
+        || canonical_strip == ["pyre_interpreter", "function", "sys_exc_info_code"]
+    {
+        return Some("skip-sys-exc-info-code");
+    }
+    // `sys_exc_info_direct_fn` reads `SYS_EXC_INFO_DIRECT_FN`. Looking
+    // inside lifts `OnceLock::get` as a FunctionPath with no CallRegistry
+    // entry. Skip the user graph so Layer-3b reaches the HOST_ENV residual.
+    if canonical_strip == ["function", "sys_exc_info_direct_fn"]
+        || canonical_strip == ["pyre_interpreter", "function", "sys_exc_info_direct_fn"]
+    {
+        return Some("skip-sys-exc-info-direct-fn");
+    }
+    // `dummy_family` reads `DUMMY_FAMILY`. Looking inside lifts that
+    // static as a FunctionPath with no CallRegistry entry.
+    if canonical_strip == ["nestedscope", "dummy_family"]
+        || canonical_strip == ["pyre_object", "nestedscope", "dummy_family"]
+    {
+        return Some("skip-dummy-family");
+    }
+    // `register_w_globals_stamped_code` / `w_globals_stamped_codes` read
+    // `W_GLOBALS_STAMPED_CODES`. Looking inside lifts that static as a
+    // FunctionPath with no CallRegistry entry.
+    if canonical_strip == ["pycode", "register_w_globals_stamped_code"]
+        || canonical_strip
+            == [
+                "pyre_interpreter",
+                "pycode",
+                "register_w_globals_stamped_code",
+            ]
+        || canonical_strip == ["pycode", "w_globals_stamped_codes"]
+        || canonical_strip == ["pyre_interpreter", "pycode", "w_globals_stamped_codes"]
+    {
+        return Some("skip-w-globals-stamped");
+    }
+    // `is_possibly_shadowing` reads `SYS_PATH_0`. Looking inside lifts
+    // that static as a FunctionPath with no CallRegistry entry.
+    if canonical_strip == ["importing", "is_possibly_shadowing"]
+        || canonical_strip == ["pyre_interpreter", "importing", "is_possibly_shadowing"]
+    {
+        return Some("skip-is-possibly-shadowing");
+    }
+    // `PyError::pin` getattr of `.0` on intern `MutRef<PyError>` unions
+    // that cell with intern `PyErrorObject` (`binaryop.py` `commonbase`).
+    // Skip the user graph so Layer-3b reaches the HOST_ENV residual.
+    if canonical_strip.last().map(String::as_str) == Some("pin")
+        && canonical_strip
+            .iter()
+            .any(|segment| segment == "error" || segment == "PyError")
+    {
+        return Some("skip-error-pin");
+    }
     // `pyre_object::lltype::malloc_varsize_clear` is `lltype.malloc(ARRAY, n, zero=True)`,
     // recognised as a host builtin (annotator `malloc_varsize_clear_alloc`, HOST_ENV
     // `pyre_object.lltype` module). Its body writes the GcArray length header, which only the
@@ -6260,12 +6317,17 @@ pub(crate) fn register_runtime_residual_externals(registry: &CallRegistry) {
     );
     // `sys_exc_info_code` loads the process-global BuiltinCode pointer
     // (`function.py` `space._code_of_sys_exc_info`). Residual; the
-    // result is a `PyObjectRef`.
-    register_opaque_external(
+    // result is a `PyObjectRef` Instance (`signature.py`
+    // `annotationoftype`), not GCREF SomePtr.
+    let sys_exc_info_result = registry
+        .bookkeeper()
+        .project_struct_field_type("PyObjectRef");
+    register_opaque_external_shell(
         registry,
         &["pyre_interpreter", "function", "sys_exc_info_code"],
         &[],
-        crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+        crate::translator::rtyper::rclass::OBJECTPTR.clone(),
+        sys_exc_info_result,
     );
 }
 
@@ -6323,14 +6385,24 @@ fn register_opaque_external(
     argnames: &[&str],
     return_lltype: LowLevelType,
 ) {
+    let Some(s_result) = default_someshell_for_lltype(&return_lltype) else {
+        return;
+    };
+    register_opaque_external_shell(registry, segments, argnames, return_lltype, s_result);
+}
+
+fn register_opaque_external_shell(
+    registry: &CallRegistry,
+    segments: &[&str],
+    argnames: &[&str],
+    return_lltype: LowLevelType,
+    s_result: crate::annotator::model::SomeValue,
+) {
     let signature = Signature::new(
         argnames.iter().map(|n| (*n).to_string()).collect(),
         None,
         None,
     );
-    let Some(s_result) = default_someshell_for_lltype(&return_lltype) else {
-        return;
-    };
     let stub_pygraph = build_stub_pygraph_with_result_shell(
         segments.last().copied().unwrap_or_default().to_string(),
         signature.clone(),
@@ -6659,6 +6731,10 @@ pub(crate) fn register_foreign_opaque_method_externals(
     registry: &CallRegistry,
     externals: &[(Vec<String>, Signature, crate::model::ValueType)],
 ) {
+    let mut harvest_count: HashMap<&[String], usize> = HashMap::new();
+    for (segments, _, _) in externals {
+        *harvest_count.entry(segments.as_slice()).or_default() += 1;
+    }
     for (segments, signature, result_ty) in externals {
         let Some(return_someval) = foreign_opaque_method_return_shell(registry, result_ty) else {
             continue;
@@ -6672,9 +6748,25 @@ pub(crate) fn register_foreign_opaque_method_externals(
             signature.clone(),
             return_someval.clone(),
         );
-        registry
-            .get_or_register(key, signature.clone())
-            .install_external_stub(stub_pygraph, return_someval);
+        // `spec_segments` / `CallPath::for_impl_method` drop type args, so
+        // two Charon monomorphizations of a bodyless foreign
+        // (`Mutex::new<Decompressor>` and `Mutex::new<Option<..>>::None`)
+        // share this harvest spelling. `specialize.py` `specialize_argtype`
+        // keys `cachedgraph` on `args_s[i].knowntype` so `mergeinputargs`
+        // does not union unrelated classdescs on one stub.
+        let colliding = harvest_count.get(segments.as_slice()).copied().unwrap_or(0) > 1
+            && !signature.argnames.is_empty();
+        let entry = if colliding {
+            let mut graph_func = GraphFunc::new(
+                segments.last().cloned().unwrap_or_default(),
+                Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
+            );
+            graph_func.annspecialcase = Some("specialize:argtype(0)".to_string());
+            registry.get_or_register_with_func(key, signature.clone(), graph_func)
+        } else {
+            registry.get_or_register(key, signature.clone())
+        };
+        entry.install_external_stub(stub_pygraph, return_someval);
     }
 }
 
@@ -11300,6 +11392,79 @@ mod tests {
     }
 
     #[test]
+    fn registration_decline_skips_sys_exc_info_and_is_possibly_shadowing() {
+        assert_eq!(
+            registration_decline(&["function".into(), "sys_exc_info_code".into()]),
+            Some("skip-sys-exc-info-code")
+        );
+        assert_eq!(
+            registration_decline(&[
+                "pyre_interpreter".into(),
+                "function".into(),
+                "sys_exc_info_code".into()
+            ]),
+            Some("skip-sys-exc-info-code")
+        );
+        assert_eq!(
+            registration_decline(&["importing".into(), "is_possibly_shadowing".into()]),
+            Some("skip-is-possibly-shadowing")
+        );
+        assert_eq!(
+            registration_decline(&[
+                "pyre_interpreter".into(),
+                "importing".into(),
+                "is_possibly_shadowing".into()
+            ]),
+            Some("skip-is-possibly-shadowing")
+        );
+        assert_eq!(
+            registration_decline(&["function".into(), "sys_exc_info_direct_fn".into()]),
+            Some("skip-sys-exc-info-direct-fn")
+        );
+        assert_eq!(
+            registration_decline(&["nestedscope".into(), "dummy_family".into()]),
+            Some("skip-dummy-family")
+        );
+        assert_eq!(
+            registration_decline(&[
+                "pyre_object".into(),
+                "nestedscope".into(),
+                "dummy_family".into()
+            ]),
+            Some("skip-dummy-family")
+        );
+        assert_eq!(
+            registration_decline(&["pycode".into(), "register_w_globals_stamped_code".into()]),
+            Some("skip-w-globals-stamped")
+        );
+        assert_eq!(
+            registration_decline(&[
+                "pyre_interpreter".into(),
+                "pycode".into(),
+                "register_w_globals_stamped_code".into()
+            ]),
+            Some("skip-w-globals-stamped")
+        );
+        assert_eq!(
+            registration_decline(&["pycode".into(), "w_globals_stamped_codes".into()]),
+            Some("skip-w-globals-stamped")
+        );
+        assert_eq!(
+            registration_decline(&["error".into(), "<Impl>".into(), "pin".into()]),
+            Some("skip-error-pin")
+        );
+        assert_eq!(
+            registration_decline(&[
+                "pyre_interpreter".into(),
+                "error".into(),
+                "<Impl>".into(),
+                "pin".into()
+            ]),
+            Some("skip-error-pin")
+        );
+    }
+
+    #[test]
     fn registration_decline_skips_malloc_varsize_clear() {
         assert_eq!(
             registration_decline(&["lltype".into(), "malloc_varsize_clear".into()]),
@@ -14243,6 +14408,53 @@ mod tests {
         assert_eq!(func.annspecialcase.as_deref(), Some("specialize:ll"));
     }
 
+    /// Two bodyless foreign monomorphizations share `for_impl_method`
+    /// (`Mutex::new<T>`). `specialize.py` `specialize_argtype` keys
+    /// `cachedgraph` on `args_s[i].knowntype`.
+    #[test]
+    fn foreign_opaque_harvest_collision_stamps_specialize_argtype() {
+        let registry = CallRegistry::new(Rc::new(crate::annotator::bookkeeper::Bookkeeper::new()));
+        let signature = Signature::new(vec!["arg0".into()], None, None);
+        let result = crate::model::ValueType::Void;
+        let mutex_new = vec!["Mutex".into(), "new".into()];
+        register_foreign_opaque_method_externals(
+            &registry,
+            &[
+                (mutex_new.clone(), signature.clone(), result.clone()),
+                (mutex_new.clone(), signature.clone(), result.clone()),
+                (
+                    vec!["HashMap".into(), "new".into()],
+                    Signature::new(Vec::new(), None, None),
+                    result.clone(),
+                ),
+            ],
+        );
+        let mutex = registry
+            .lookup(&FunctionPathKey::from_segments(["Mutex", "new"]))
+            .expect("Mutex::new residual");
+        assert!(
+            matches!(
+                mutex.function_desc.borrow().specializer,
+                Some(crate::annotator::policy::Specializer::Argtype { ref parms })
+                    if parms == &[0]
+            ),
+            "shared harvest spelling must specialize:argtype(0), got {:?}",
+            mutex.function_desc.borrow().specializer
+        );
+        let hashmap = registry
+            .lookup(&FunctionPathKey::from_segments(["HashMap", "new"]))
+            .expect("HashMap::new residual");
+        assert!(
+            hashmap.function_desc.borrow().specializer.is_none()
+                || matches!(
+                    hashmap.function_desc.borrow().specializer,
+                    Some(crate::annotator::policy::Specializer::Default)
+                ),
+            "a unique zero-arity harvest must stay default_specialize, got {:?}",
+            hashmap.function_desc.borrow().specializer
+        );
+    }
+
     #[test]
     fn registry_population_keeps_memo_source_policy_without_lifting_host_body() {
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
@@ -15449,7 +15661,7 @@ mod tests {
             },
             graph,
         );
-        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &registry).unwrap();
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry).unwrap();
         let entry = registry
             .lookup(&FunctionPathKey::from_segments([
                 "cache",

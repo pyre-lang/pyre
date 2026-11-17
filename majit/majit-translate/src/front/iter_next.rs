@@ -137,8 +137,36 @@ fn iterator_trait_impl_identity_segment(segment: &str) -> bool {
 /// `ll_listnext`).  A non-slice iterator's `Iterator::next` (different
 /// owner) stays residual; the constructor gate then refuses the rewrite.
 pub(crate) fn is_slice_iter_next_segments(segments: &[String]) -> bool {
+    is_slice_iter_method_segments(segments, "next")
+}
+
+/// Residual `slice::iter::{Iter,IterMut}::enumerate` — the same owners
+/// [`is_slice_iter_next_segments`] rewrites. `unaryop.py`
+/// `SomeIterator(s, "enumerate")` / `builtin.py` `builtin_enumerate`.
+pub(crate) fn is_slice_iter_enumerate_segments(segments: &[String]) -> bool {
+    is_slice_iter_method_segments(segments, "enumerate")
+}
+
+/// Residual `Enumerate::next` after `IterMut::enumerate` is rewritten to
+/// `simple_call(enumerate)`. The front `iter_adapter` rewrite declines a
+/// non-list inner (`originates_from_iter_op`); leftover source lift then
+/// hits CallRegistry. Same `next` op [`is_iter_next_segments`] emits
+/// (`rrange.py` `EnumerateIteratorRepr.rtype_next`).
+///
+/// Charon spells the trait-impl identity
+/// `["iter","adapters","enumerate","Enumerate","<impl Iterator<Enumerate<v0>>>","next"]`.
+pub(crate) fn is_enumerate_adapter_next_segments(segments: &[String]) -> bool {
+    if segments.last().map(String::as_str) != Some("next") {
+        return false;
+    }
+    segments.iter().any(|segment| {
+        majit_ir::descr::class_root_leaf(segment).split('<').next() == Some("Enumerate")
+    })
+}
+
+fn is_slice_iter_method_segments(segments: &[String], leaf: &str) -> bool {
     let n = segments.len();
-    if n == 0 || crate::front::clause_spec::unspecialized_leaf(&segments[n - 1]) != "next" {
+    if n == 0 || crate::front::clause_spec::unspecialized_leaf(&segments[n - 1]) != leaf {
         return false;
     }
     let owner_end = if n >= 2 && crate::front::mir::is_trait_impl_identity_segment(&segments[n - 2])
@@ -2095,6 +2123,60 @@ mod tests {
             "Iter",
             "<impl core::iter::traits::double_ended::DoubleEndedIterator<core::slice::iter::Iter<v0>>>",
             "next",
+        ])));
+    }
+
+    #[test]
+    fn slice_iter_enumerate_segments_match_inherent_itermut() {
+        assert!(is_slice_iter_enumerate_segments(&segs(&[
+            "slice",
+            "iter",
+            "IterMut",
+            "enumerate"
+        ])));
+        assert!(is_slice_iter_enumerate_segments(&segs(&[
+            "slice",
+            "iter",
+            "Iter",
+            "enumerate"
+        ])));
+        assert!(!is_slice_iter_enumerate_segments(&segs(&[
+            "slice", "iter", "IterMut", "next"
+        ])));
+        assert!(!is_slice_iter_enumerate_segments(&segs(&[
+            "option",
+            "iter",
+            "IntoIter",
+            "enumerate",
+        ])));
+    }
+
+    #[test]
+    fn enumerate_adapter_next_segments_match_trait_impl_identity() {
+        assert!(is_enumerate_adapter_next_segments(&segs(&[
+            "iter",
+            "adapters",
+            "enumerate",
+            "Enumerate",
+            "<impl core::iter::traits::iterator::Iterator<core::iter::adapters::enumerate::Enumerate<v0>>>",
+            "next",
+        ])));
+        assert!(is_enumerate_adapter_next_segments(&segs(&[
+            "iter",
+            "adapters",
+            "enumerate",
+            "Enumerate",
+            "next",
+        ])));
+        assert!(!is_enumerate_adapter_next_segments(&segs(&[
+            "slice", "iter", "IterMut", "next",
+        ])));
+        assert!(!is_enumerate_adapter_next_segments(&segs(&[
+            "iter",
+            "adapters",
+            "enumerate",
+            "Enumerate",
+            "enumerate",
         ])));
     }
 

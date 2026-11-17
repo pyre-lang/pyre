@@ -4110,13 +4110,19 @@ fn init_someiterator_overrides(
 /// plain method invocation on a SomeIterator value.
 fn someiterator_next(ann: &RPythonAnnotator, it: &SomeIterator) -> SomeValue {
     let position = ann.bookkeeper.current_position_key();
+    // `SomeIterator.iter()` returns self (`unaryop.py`). A frontend
+    // `IterMut::enumerate` rewrite emits `enumerate(iter)` so this
+    // iterator's `s_container` is another `SomeIterator`. `next` does
+    // `s_container.getanyitem` (`unaryop.py`), which has no Iterator
+    // arm. Peel to the getitem-able container.
+    let s_container = peel_iterator_container(&it.s_container);
     // upstream: `if s_None.contains(self.s_container): return s_ImpossibleValue`.
-    if matches!(&*it.s_container, SomeValue::None_(_)) {
+    if matches!(&s_container, SomeValue::None_(_)) {
         return s_impossible_value();
     }
     // upstream: `if self.variant and self.variant[0] == "enumerate": ...`.
     if it.variant.first().map(String::as_str) == Some("enumerate") {
-        let s_item = container_getanyitem(&it.s_container, None, position.clone());
+        let s_item = container_getanyitem(&s_container, None, position.clone());
         return SomeValue::Tuple(SomeTuple::new(vec![
             SomeValue::Integer(SomeInteger::new(true, false)),
             s_item,
@@ -4134,7 +4140,19 @@ fn someiterator_next(ann: &RPythonAnnotator, it: &SomeIterator) -> SomeValue {
     } else {
         it.variant.first().map(String::as_str)
     };
-    container_getanyitem(&it.s_container, variant, position)
+    container_getanyitem(&s_container, variant, position)
+}
+
+/// Peel nested `SomeIterator` wrappers down to the getitem-able
+/// container. `SomeIterator.iter()` returns self (`unaryop.py`); the
+/// frontend may still wrap `iter` in another iterator
+/// (`IterMut::enumerate` → `enumerate(iter)`).
+pub(crate) fn peel_iterator_container(s: &SomeValue) -> SomeValue {
+    let mut cur = s.clone();
+    while let SomeValue::Iterator(it) = &cur {
+        cur = (*it.s_container).clone();
+    }
+    cur
 }
 
 /// RPython `container.getanyitem(position, *variant)` dispatch —
@@ -5037,6 +5055,12 @@ fn init_someinstance_overrides(
                     });
                     attrdef.s_value.clone()
                 };
+                // Leftover FieldRead dest Ref of a classed raw struct is
+                // SomeInstance (`getattr_matches_legacy_kind`);
+                // `SomePtr.getattr` of the same field is SomePtr.
+                // Recast onto the intern kind so `generalize_attr` unions
+                // a same-kind pair (`unaryop.py` `SomeInstance.setattr`).
+                let s_obj = super::bookkeeper::recast_setattr_to_intern_kind(&s_value, s_obj);
                 let already_contains = s_value.contains(&s_obj);
                 if !already_contains {
                     // unaryop.py — `clsdef.generalize_attr(attr, s_obj)`.
@@ -5819,6 +5843,85 @@ mod tests {
             matches!(cls, SomeValue::Ptr(_)),
             "overlay payload is GCREF SomePtr, got {cls:?}"
         );
+    }
+
+    #[test]
+    fn consider_getattr_dictentry_value_gcref_is_pyobject_instance() {
+        // Overlay of `*mut PyObject` is GCREF (`field_row_lltype`).
+        // Leftover FieldRead dest Ref is Instance(PyObject).
+        // `SomePtr.getattr` of `value` must match that Instance so
+        // `RDict::get_slot` newtuple setattr unions with intern.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GCREF, GcKind, LowLevelType, Ptr, SomePtr, Struct,
+        };
+
+        let ann = mk_ann();
+        ann.install_tls_bookkeeper();
+        let pyobj = "pyobject::PyObject";
+        let entry = "rordereddict_entries::Entry<StrKey,*mut pyobject::PyObject>";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(pyobj.to_string(), vec![("header".into(), "i64".into())]);
+        reg.note_declared_gc_name(pyobj);
+        reg.fields.insert(
+            "rordereddict_entries::Entry".to_string(),
+            vec![
+                ("key".to_string(), "??TypeVar#0".to_string()),
+                ("value".to_string(), "??TypeVar#1".to_string()),
+            ],
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(reg));
+
+        let item = Struct::registry_fields(
+            entry,
+            vec![
+                ("key".into(), LowLevelType::Signed),
+                ("value".into(), (*GCREF).clone()),
+            ],
+            GcKind::Raw,
+        );
+        let ptr_ty = Ptr::from_container_type(LowLevelType::Struct(Box::new(item)))
+            .expect("DICTENTRY struct yields Ptr");
+        let mut v = Variable::named("entry");
+        ann.setbinding(&mut v, SomeValue::Ptr(SomePtr::new(ptr_ty)));
+        let hl = HLOperation::new(
+            OpKind::GetAttr,
+            vec![
+                Hlvalue::Variable(v.clone()),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str("value"))),
+            ],
+        );
+        let s = hl.consider(&ann).expect("DICTENTRY.value getattr").unwrap();
+        let SomeValue::Instance(inst) = s else {
+            panic!("DICTENTRY.value getattr is Instance(PyObject), got {s:?}");
+        };
+        let name = inst
+            .classdef
+            .as_ref()
+            .expect("classed PyObject")
+            .borrow()
+            .name
+            .clone();
+        let leaf = name.rsplit("::").next().unwrap_or(&name);
+        assert_eq!(leaf, "PyObject", "got {name}");
+
+        // `RDict::mark_deleted` / `set_slot_value` setattr of that
+        // Instance onto the GCREF overlay field. `annotation_to_lltype`
+        // has no SomeInstance case; the store is the pointer word
+        // (`carray_item_struct_field_accepts` / `SomePtr.call`).
+        let mut val = Variable::named("val");
+        ann.setbinding(&mut val, SomeValue::Instance(inst));
+        let set = HLOperation::new(
+            OpKind::SetAttr,
+            vec![
+                Hlvalue::Variable(v),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str("value"))),
+                Hlvalue::Variable(val),
+            ],
+        );
+        set.consider(&ann)
+            .expect("DICTENTRY.value setattr of Instance(PyObject)");
     }
 
     #[test]
@@ -6969,6 +7072,31 @@ mod tests {
         let r = hl.consider(&ann).unwrap().unwrap();
         let SomeValue::Tuple(t) = r else {
             panic!("expected SomeTuple");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_enumerate_of_nested_iterator_peels_container() {
+        // `IterMut::enumerate` rewrite emits `enumerate(iter)`. next
+        // does `s_container.getanyitem` (`unaryop.py`); peel the nested
+        // iterator to the tuple container.
+        let ann = mk_ann();
+        let inner = SomeIterator::new(
+            SomeValue::Tuple(SomeTuple::new(vec![SomeValue::Integer(
+                SomeInteger::default(),
+            )])),
+            vec![],
+        );
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec!["enumerate".to_string()]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
         };
         assert_eq!(t.items.len(), 2);
         assert!(matches!(t.items[0], SomeValue::Integer(_)));

@@ -357,6 +357,104 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         crate::runtime_names::modules::MALLOC_RAW,
         malloc_raw_alloc,
     );
+    // `Box::into_raw` — `malloc_raw` residualises its own body so this
+    // analyser is not needed there. `FrameBox::new_boxed` looks inside
+    // `Box::into_raw(Box::new(GcFramePrefix { .. }))` (`lltype.py`
+    // `malloc` flavor='raw' of a classed T is the payload instance).
+    analyzer_for(&mut reg, "Box.into_raw", box_into_raw);
+    analyzer_for(&mut reg, "boxed.Box.into_raw", box_into_raw);
+    // Residual `is_possibly_shadowing` (`importing.py`). Looking inside
+    // lifts `SYS_PATH_0` as a FunctionPath with no CallRegistry entry.
+    analyzer_for(
+        &mut reg,
+        "is_possibly_shadowing",
+        is_possibly_shadowing_bool,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter.importing.is_possibly_shadowing",
+        is_possibly_shadowing_bool,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter::importing::is_possibly_shadowing",
+        is_possibly_shadowing_bool,
+    );
+    // Residual `sys_exc_info_code` (`function.py` `_code_of_sys_exc_info`).
+    // Signature intern is Instance(PyObject), matching `PyObjectRef`.
+    analyzer_for(&mut reg, "sys_exc_info_code", sys_exc_info_code_pyobject);
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter.function.sys_exc_info_code",
+        sys_exc_info_code_pyobject,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter::function::sys_exc_info_code",
+        sys_exc_info_code_pyobject,
+    );
+    // Residual `sys_exc_info_direct_fn` (`function.py` `funccall_valuestack`
+    // JIT-direct helper). Looking inside lifts `OnceLock::get`. Result is
+    // nullable `fn(&mut PyFrame) -> PyObjectRef` (`lltype.py` `nullptr(FUNC)`).
+    analyzer_for(
+        &mut reg,
+        "sys_exc_info_direct_fn",
+        sys_exc_info_direct_fn_pbc,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter.function.sys_exc_info_direct_fn",
+        sys_exc_info_direct_fn_pbc,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter::function::sys_exc_info_direct_fn",
+        sys_exc_info_direct_fn_pbc,
+    );
+    // Residual `dummy_family` (`nestedscope.py` `CellFamily` dummy). Looking
+    // inside lifts `DUMMY_FAMILY` OnceLock as a FunctionPath. Result is
+    // `*const CellFamily` (`lltype.malloc` of a classed T).
+    analyzer_for(&mut reg, "dummy_family", dummy_family_cell);
+    analyzer_for(
+        &mut reg,
+        "pyre_object.nestedscope.dummy_family",
+        dummy_family_cell,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_object::nestedscope::dummy_family",
+        dummy_family_cell,
+    );
+    // Residual `register_w_globals_stamped_code` (`pycode.py`
+    // `frame_stores_global`). Body reads `W_GLOBALS_STAMPED_CODES`
+    // OnceLock; looking inside lifts that static as a FunctionPath.
+    // `dont_look_inside`; result is None (`void`).
+    analyzer_for(
+        &mut reg,
+        "register_w_globals_stamped_code",
+        register_w_globals_stamped_code_void,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter.pycode.register_w_globals_stamped_code",
+        register_w_globals_stamped_code_void,
+    );
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter::pycode::register_w_globals_stamped_code",
+        register_w_globals_stamped_code_void,
+    );
+    // Residual `PyError::pin` (`error.py` / `shadowstack.py` `push_roots`).
+    // Looking inside unions intern `MutRef<PyError>` with intern
+    // `PyErrorObject` (`binaryop.py` `pairtype(SomeInstance, SomeInstance).union`
+    // `commonbase`). `dont_look_inside`; result is the slot `usize`.
+    analyzer_for(&mut reg, "error.pin", pyerror_pin_slot);
+    analyzer_for(&mut reg, "pyre_interpreter.error.pin", pyerror_pin_slot);
+    analyzer_for(
+        &mut reg,
+        "pyre_interpreter::error::<Impl>::pin",
+        pyerror_pin_slot,
+    );
     // `majit_gc::header::alloc_varsize_with_gc_header[_immortal][_zeroed]` —
     // `malloc_varsize` + `init_gc_object_immortal`. Concrete helpers, so a
     // look-inside graph would poison `alloc_lowlevel_string` /
@@ -1015,6 +1113,12 @@ pub fn builtin_enumerate(
         ));
     }
     let const_start = s_start.and_then(|s| s.const_().cloned());
+    // `builtin.py` `builtin_enumerate` wraps `s_obj` as-is.
+    // `next` then does `s_container.getanyitem` (`unaryop.py`), which
+    // has no Iterator arm. A frontend `IterMut::enumerate` rewrite
+    // emits `enumerate(iter)`; peel to the getitem-able container
+    // (`SomeIterator.iter()` returns self).
+    let s_obj = super::unaryop::peel_iterator_container(&s_obj);
     Ok(SomeValue::Iterator(SomeIterator::new_with_enumerate_start(
         s_obj,
         vec!["enumerate".to_string()],
@@ -2352,6 +2456,56 @@ fn instantiates_variant_declaration(
 /// (`class_identity_spelling` of `pyre_object::object_array::ItemsBlock`).
 const ITEMS_BLOCK_CAST_ROOT: &str = "object_array::ItemsBlock";
 
+/// ClassDef intern of a `__cast_instance_intrinsic` instance dest.
+/// `getuniqueclassdef_for_struct_root` refuses the core Option/Result
+/// template (`struct_root_refuses_classdef_new`); the harvested TypeDecl
+/// intern (`getuniqueclassdef_for_core_enum_decl_receiver`) and the
+/// variant subclass (`getuniqueclassdef_for_enum_variant`,
+/// `ClassRepr.getclsfield`) are the same objects `instantiate` already
+/// published on the operand.
+fn classdef_for_cast_instance_root(
+    bk: &Rc<Bookkeeper>,
+    root: &str,
+) -> Result<Rc<RefCell<crate::annotator::classdesc::ClassDef>>, AnnotatorError> {
+    match bk.getuniqueclassdef_for_struct_root(root) {
+        Ok(cd) => Ok(cd),
+        Err(err) => {
+            if let Some(cd) = bk.getuniqueclassdef_for_core_enum_decl_receiver(root) {
+                return Ok(cd);
+            }
+            if let Some((enum_root, variant)) = root.rsplit_once("::")
+                && !variant.is_empty()
+                && !variant.contains('<')
+            {
+                let is_enum = {
+                    let guard = bk.struct_fields.borrow();
+                    guard.as_ref().is_some_and(|reg| {
+                        reg.is_enum_base(enum_root)
+                            || reg.enum_base_registry_key(enum_root).is_some()
+                    })
+                };
+                if is_enum {
+                    return bk.getuniqueclassdef_for_enum_variant(enum_root, variant);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Payload of `Option<(A, B)>` / `option::Option<(A, B)>` / a
+/// `Tuple<A, B>` payload. `None` when the Option is not of a tuple.
+fn option_tuple_payload_spelling(root: &str) -> Option<&str> {
+    let inner = majit_ir::descr::option_payload_spelling(root)?.trim();
+    if (inner.starts_with('(') && inner.ends_with(')'))
+        || majit_ir::descr::is_shaped_tuple_name(inner)
+    {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
 /// Dest annotation of `__cast_instance_intrinsic` for `root`, with the
 /// operand's nullability applied. `malloc_varsize_clear_alloc` returns
 /// this for [`ITEMS_BLOCK_CAST_ROOT`] so a GC array malloc is the same
@@ -2401,8 +2555,14 @@ fn project_cast_root(
     // (`Bookkeeper.newlist` / `getlistdef`). `project_struct_field_type`
     // mints a fresh list, and the next reflow's `setbinding` refuses it:
     // the new list does not contain the one already bound.
+    // Named structs that *model* as a list (`FixedObjectArray._items`)
+    // keep the attribute identity (`ClassDef.about_attribute`); rebinding
+    // those to `getlistdef` of the CAST position makes
+    // `enforce_signature_return` see two ListDefs (`signature.py`
+    // `s_sig.contains`, `listdef.py` `same_as`).
     if let SomeValue::List(list) = &projected
         && bk.position_entered.get()
+        && majit_ir::descr::is_list_container_spelling(root)
     {
         let item = list.listdef.s_value();
         match bk.newlist(&[item], None) {
@@ -2786,6 +2946,29 @@ fn cast_instance_intrinsic(
             if projected.tag() == other.tag() {
                 return Ok(operand.clone());
             }
+            // `SomeIterator.next` of enumerate returns SomeTuple
+            // (`unaryop.py`). Rust `Enumerate::next` CAST dest is
+            // `Option<(K, V)>`. SomeTuple cannot noneify (`model.py`
+            // `SomeTuple.can_be_none` is False), so dest intern stays
+            // the tagged Option. Wrap the Tuple as `Option::Some` so
+            // getattr of `__discriminant` / `__pos_0` resolve and the
+            // None arm can noneify (`ClassDef.commonbase`). Identity-
+            // returning the Tuple made getattr `__discriminant` fail.
+            if matches!(other, SomeValue::Tuple(_))
+                && option_tuple_payload_spelling(&root).is_some()
+            {
+                let classdef = bk.getuniqueclassdef_for_enum_variant(&root, "Some")?;
+                let _ = crate::annotator::classdesc::ClassDef::generalize_attr(
+                    &classdef,
+                    "__pos_0",
+                    Some(operand.clone()),
+                );
+                return Ok(SomeValue::Instance(SomeInstance::new(
+                    Some(classdef),
+                    false,
+                    Default::default(),
+                )));
+            }
             return Err(AnnotatorError::new(format!(
                 "__cast_instance_intrinsic: non-pointer operand for root {root:?}: {other:?}"
             )));
@@ -2810,7 +2993,22 @@ fn cast_instance_intrinsic(
     // instantiations included). `payload_dest` only chooses Ptr vs
     // Instance; using its ClassDef would collapse `Result<f64,E>::Ok`
     // onto the `Result::Ok` template (`strip_generic_args`).
-    let classdef = bk.getuniqueclassdef_for_struct_root(&root)?;
+    // `rclass.py` `InstanceRepr.convert_from_to` is identity when the
+    // class objects match. A core Option/Result receiver already carries
+    // the declaration ClassDef
+    // (`getuniqueclassdef_for_core_enum_decl_receiver`) that
+    // `getuniqueclassdef_for_struct_root` refuses to mint.
+    if let SomeValue::Instance(inst) = operand
+        && let Some(cd) = inst.classdef.as_ref()
+        && cd.borrow().name == root
+    {
+        return Ok(SomeValue::Instance(SomeInstance::new(
+            inst.classdef.clone(),
+            can_be_none,
+            inst.flags.clone(),
+        )));
+    }
+    let classdef = classdef_for_cast_instance_root(bk, &root)?;
     if let Some(folded) = bk.try_intern_freeze_cast(&classdef, operand)? {
         return Ok(folded);
     }
@@ -3873,6 +4071,141 @@ fn malloc_raw_alloc(
     }
 }
 
+/// Residual `is_possibly_shadowing(origin) -> bool` (`importing.py`
+/// `_PyModule_IsPossiblyShadowing`). Body reads `SYS_PATH_0`; looking
+/// inside lifts that static as a FunctionPath with no CallRegistry
+/// entry. `dont_look_inside`.
+fn is_possibly_shadowing_bool(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "is_possibly_shadowing() expects a single (origin) positional argument",
+        ));
+    }
+    let _ = arg_at(args_s, 0, "is_possibly_shadowing");
+    Ok(SomeValue::Bool(super::model::SomeBool::new()))
+}
+
+/// Residual `sys_exc_info_code() -> PyObjectRef` (`function.py`
+/// `space._code_of_sys_exc_info`). Result is the PyObject instance
+/// (`signature.py` `annotationoftype`), not GCREF SomePtr.
+fn sys_exc_info_code_pyobject(
+    bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || !args_s.is_empty() {
+        return Err(AnnotatorError::new(
+            "sys_exc_info_code() expects no arguments",
+        ));
+    }
+    Ok(bk.project_struct_field_type("PyObjectRef"))
+}
+
+/// Residual `sys_exc_info_direct_fn() -> Option<fn(&mut PyFrame) -> PyObjectRef>`
+/// (`function.py` `funccall_valuestack`). Body reads `OnceLock::get`;
+/// looking inside lifts that path as a FunctionPath with no CallRegistry
+/// entry. `dont_look_inside`. Option wrapping does not change FuncType
+/// (`fn_ptr_somevalue_for_spelling` of `Option<fn>`).
+fn sys_exc_info_direct_fn_pbc(
+    bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || !args_s.is_empty() {
+        return Err(AnnotatorError::new(
+            "sys_exc_info_direct_fn() expects no arguments",
+        ));
+    }
+    super::bookkeeper::fn_ptr_somevalue_for_spelling_in(
+        "Option<fn(&mut PyFrame) -> PyObjectRef>",
+        Some(bk.as_ref()),
+    )
+    .ok_or_else(|| AnnotatorError::new("sys_exc_info_direct_fn: fn-pointer spelling"))
+}
+
+/// Residual `dummy_family() -> *const CellFamily` (`nestedscope.py`
+/// `CellFamily` dummy). Body reads `DUMMY_FAMILY` OnceLock; looking
+/// inside lifts that static as a FunctionPath. `dont_look_inside`.
+fn dummy_family_cell(
+    bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || !args_s.is_empty() {
+        return Err(AnnotatorError::new("dummy_family() expects no arguments"));
+    }
+    Ok(bk.project_struct_field_type("*const CellFamily"))
+}
+
+/// Residual `register_w_globals_stamped_code(obj)` (`pycode.py`
+/// `frame_stores_global`). Body reads `W_GLOBALS_STAMPED_CODES`
+/// OnceLock and inserts into a host HashSet; looking inside lifts
+/// that static as a FunctionPath with no CallRegistry entry.
+/// `dont_look_inside`. Result is None (`void`).
+fn register_w_globals_stamped_code_void(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "register_w_globals_stamped_code() expects one positional argument",
+        ));
+    }
+    let _ = arg_at(args_s, 0, "register_w_globals_stamped_code");
+    Ok(s_none())
+}
+
+/// Residual `PyError::pin(&mut self, roots) -> usize` (`error.py`
+/// `OperationError` pin / `shadowstack.py` `push_roots`). Body getattr
+/// of `.0` on intern `MutRef<PyError>` unions that cell with intern
+/// `PyErrorObject` (`binaryop.py` `commonbase`). `dont_look_inside`.
+fn pyerror_pin_slot(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 2 {
+        return Err(AnnotatorError::new(
+            "error.pin() expects (self, roots) positional arguments",
+        ));
+    }
+    let _ = arg_at(args_s, 0, "error.pin");
+    let _ = arg_at(args_s, 1, "error.pin");
+    Ok(SomeValue::Integer(SomeInteger::new(true, true)))
+}
+
+/// Analyzer for `Box::into_raw(b: Box<T>) -> *mut T`.
+///
+/// `malloc_raw` residualises this call. A looked-inside constructor
+/// (`FrameBox::new_boxed`) still reaches the HOST_ENV stub
+/// (`flowspace/model.rs` `Box.into_raw`). The result is the payload
+/// instance (`lltype.malloc` flavor='raw' of a classed T), not
+/// `ann_malloc`'s `SomePtr(Ptr(T))`.
+fn box_into_raw(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "Box.into_raw() expects a single (box) positional argument",
+        ));
+    }
+    match arg_at(args_s, 0, "Box.into_raw") {
+        SomeValue::Instance(inst) => Ok(SomeValue::Instance(SomeInstance::new(
+            inst.classdef.clone(),
+            false,
+            Default::default(),
+        ))),
+        other => Ok(other.clone()),
+    }
+}
+
 /// Analyzer for `majit_gc::header::alloc_varsize_with_gc_header`
 /// / `_immortal` / `_zeroed` — `(payload_size, type_id) -> *mut u8`.
 ///
@@ -4244,16 +4577,20 @@ fn union_many(s_values: &[Option<SomeValue>], analyser: &str) -> Result<SomeValu
 /// recurse on the inner iterator so the element annotation still
 /// surfaces correctly.
 fn someiterator_next_stub(bk: &Rc<Bookkeeper>, it: &SomeIterator) -> SomeValue {
+    // `SomeIterator.iter()` returns self (`unaryop.py`). Peel nested
+    // iterators so `getanyitem` sees the getitem-able container
+    // (`unaryop.py` `SomeIterator.next`).
+    let s_container = super::unaryop::peel_iterator_container(&it.s_container);
     // upstream `if s_None.contains(self.s_container): return s_ImpossibleValue`
     // (unaryop.py:819-820).
-    if matches!(&*it.s_container, SomeValue::None_(_)) {
+    if matches!(&s_container, SomeValue::None_(_)) {
         return s_impossible_value();
     }
     // upstream `if self.variant and self.variant[0] == "enumerate": ...`
     // (unaryop.py:822-824).
     if it.variant.first().map(String::as_str) == Some("enumerate") {
         let s_item =
-            super::unaryop::container_getanyitem(&it.s_container, None, bk.current_position_key());
+            super::unaryop::container_getanyitem(&s_container, None, bk.current_position_key());
         return SomeValue::Tuple(SomeTuple::new(vec![
             SomeValue::Integer(SomeInteger::new(true, false)),
             s_item,
@@ -4265,15 +4602,7 @@ fn someiterator_next_stub(bk: &Rc<Bookkeeper>, it: &SomeIterator) -> SomeValue {
     } else {
         it.variant.first().map(String::as_str)
     };
-    // When the container is itself a `SomeIterator`, unwrap once — upstream
-    // `SomeIterator.iter()` returns self (unaryop.py), so chaining
-    // `.iter().next()` reaches the underlying container. The direct
-    // `container_getanyitem` dispatch does not recognise Iterator inputs, so
-    // we route them through another `someiterator_next_stub` hop first.
-    if let SomeValue::Iterator(inner) = &*it.s_container {
-        return someiterator_next_stub(bk, inner);
-    }
-    super::unaryop::container_getanyitem(&it.s_container, variant, bk.current_position_key())
+    super::unaryop::container_getanyitem(&s_container, variant, bk.current_position_key())
 }
 
 // Tests.
@@ -4924,6 +5253,88 @@ mod tests {
                 "result::Result<f64,PyError>::Ok"
             ),
             "a concrete instantiation destination is not a template"
+        );
+    }
+
+    /// `Try::branch` recasts `SomeInstance(option::Option)` onto the
+    /// declaration root that `getuniqueclassdef_for_struct_root` refuses.
+    /// `rclass.py` `convert_from_to` is identity on the same class object.
+    #[test]
+    fn cast_instance_identity_core_option_decl_receiver() {
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+        use std::collections::HashMap;
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "option::Option".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        let id = majit_ir::descr::StructId::from_canonical("option::Option");
+        reg.class_identity.insert(
+            "option::Option".to_string(),
+            Some(ClassIdentity {
+                id,
+                spelling: "option::Option".to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::Record,
+            }),
+        );
+        reg.note_core_option_struct("option::Option");
+        bk.set_struct_fields(Rc::new(reg));
+        let cd = bk
+            .getuniqueclassdef_for_core_enum_decl_receiver("option::Option")
+            .expect("declaration ClassDef");
+        let s_op = SomeValue::Instance(SomeInstance::new(
+            Some(cd.clone()),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let mut s_root = crate::annotator::model::s_str0();
+        s_root.set_const_box(crate::flowspace::model::Constant::new(
+            crate::flowspace::model::ConstValue::byte_str("option::Option"),
+        ));
+        let out = cast_instance_intrinsic(&bk, &[Some(s_op), Some(s_root)], &HashMap::new())
+            .expect("identity cast of option::Option");
+        let SomeValue::Instance(inst_out) = out else {
+            panic!("expected SomeInstance, got {out:?}");
+        };
+        assert!(
+            inst_out
+                .classdef
+                .as_ref()
+                .is_some_and(|got| std::rc::Rc::ptr_eq(got, &cd)),
+            "cast must keep the declaration ClassDef, got {:?}",
+            inst_out
+                .classdef
+                .as_ref()
+                .map(|got| got.borrow().name.clone())
+        );
+
+        let some_cd = bk
+            .getuniqueclassdef_for_enum_variant("option::Option", "Some")
+            .expect("Some subclass");
+        let s_some = SomeValue::Instance(SomeInstance::new(
+            Some(some_cd.clone()),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let mut s_some_root = crate::annotator::model::s_str0();
+        s_some_root.set_const_box(crate::flowspace::model::Constant::new(
+            crate::flowspace::model::ConstValue::byte_str("option::Option::Some"),
+        ));
+        let out_some =
+            cast_instance_intrinsic(&bk, &[Some(s_some), Some(s_some_root)], &HashMap::new())
+                .expect("identity cast of option::Option::Some");
+        let SomeValue::Instance(inst_some) = out_some else {
+            panic!("expected SomeInstance, got {out_some:?}");
+        };
+        assert!(
+            inst_some
+                .classdef
+                .as_ref()
+                .is_some_and(|got| std::rc::Rc::ptr_eq(got, &some_cd)),
+            "cast must keep the Some ClassDef"
         );
     }
 
@@ -6969,6 +7380,67 @@ mod tests {
     }
 
     #[test]
+    fn cast_instance_intrinsic_option_of_tuple_dest_wraps_tuple_as_some() {
+        // `Enumerate::next` CAST dest is `option::Option<(usize, *mut PyObject)>`.
+        // `SomeIterator.next` of enumerate is SomeTuple (`unaryop.py`).
+        // Dest intern stays the tagged Option; a Tuple operand wraps as
+        // `Option::Some` so getattr `__discriminant` resolves. A None
+        // operand keeps the Option dest.
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::s_none;
+        use crate::front::StructFieldRegistry;
+
+        let bk = bk();
+        let root = "option::Option<(usize,*mut PyObject)>";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            root.to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            format!("{root}::Some"),
+            vec![("__pos_0".to_string(), "(usize,*mut PyObject)".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let s_tuple = SomeValue::Tuple(SomeTuple::new(vec![
+            SomeValue::Integer(SomeInteger::new(true, true)),
+            SomeValue::Instance(SomeInstance::new(None, true, Default::default())),
+        ]));
+        let s_root = bk
+            .immutablevalue(&ConstValue::byte_str(root))
+            .expect("Option tuple root constant");
+        let out = call_builtin(
+            &bk,
+            crate::runtime_names::shims::CAST_INSTANCE,
+            &[Some(s_tuple.clone()), Some(s_root.clone())],
+            &no_kwds(),
+        )
+        .expect("Option<(A,B)> dest must accept a Tuple operand");
+        let SomeValue::Instance(inst) = &out else {
+            panic!("Tuple operand wraps as Option::Some, got {out:?}");
+        };
+        let cd = inst.classdef.as_ref().expect("Some classdef");
+        assert!(
+            cd.borrow().name.ends_with("::Some"),
+            "wrapped class is Option::Some, got {}",
+            cd.borrow().name
+        );
+        ClassDef::s_getattr(cd, "__discriminant", &Default::default())
+            .expect("Option::Some getattr __discriminant");
+        let none_out = call_builtin(
+            &bk,
+            crate::runtime_names::shims::CAST_INSTANCE,
+            &[Some(s_none()), Some(s_root)],
+            &no_kwds(),
+        )
+        .expect("None operand of Option<(A,B)> dest keeps the Option intern");
+        assert!(
+            !matches!(none_out, SomeValue::Tuple(_)),
+            "None operand must not project dest as Tuple, got {none_out:?}"
+        );
+    }
+
+    #[test]
     fn cast_instance_gcref_to_tuple_of_vecs_is_sometuple_and_getitem_is_somelist() {
         // `KwargsDictStrategy.copy` unerase (`kwargsdict.py`): GCREF
         // `dstorage` recast to the tuple of two lists, then `dstorage[0]`
@@ -8519,6 +8991,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cast_instance_intrinsic_fixed_object_array_keeps_intern_listdef() {
+        // `FixedObjectArray._items` is the class-attr ListDef
+        // (`ClassDef.about_attribute`). CAST dest must not rebind it to
+        // `Bookkeeper.getlistdef` of the op (`signature.py`
+        // `enforce_signature_return` / `listdef.py` `same_as`).
+        use crate::annotator::bookkeeper::PositionKey;
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "pyre_object::object_array::FixedObjectArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                (
+                    "_items".to_string(),
+                    "[pyre_object::PyObjectRef; 0]".to_string(),
+                ),
+            ],
+        );
+        reg.fields.insert(
+            "pyobject::PyObject".to_string(),
+            vec![("type_ptr".to_string(), "usize".to_string())],
+        );
+        reg.note_declared_gc_name("pyre_object::object_array::FixedObjectArray");
+        bk.set_struct_fields(Rc::new(reg));
+        let intern =
+            bk.project_struct_field_type("*mut pyre_object::object_array::FixedObjectArray");
+        let intern2 =
+            bk.project_struct_field_type("*mut pyre_object::object_array::FixedObjectArray");
+        let SomeValue::List(intern_list) = &intern else {
+            panic!("*mut FixedObjectArray intern must be SomeList, got {intern:?}");
+        };
+        let SomeValue::List(intern_list2) = &intern2 else {
+            panic!("second intern must be SomeList, got {intern2:?}");
+        };
+        assert!(
+            intern_list.listdef.same_as(&intern_list2.listdef),
+            "two intern projections of *mut FixedObjectArray share one ListDef"
+        );
+        let _guard = bk.at_position(Some(PositionKey::new(4, 5, 6)));
+        let s_ptr = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+        let s_root = bk
+            .immutablevalue(&ConstValue::byte_str(
+                "*mut pyre_object::object_array::FixedObjectArray",
+            ))
+            .expect("FixedObjectArray root constant");
+        let out = call_builtin(
+            &bk,
+            crate::runtime_names::shims::CAST_INSTANCE,
+            &[Some(s_ptr), Some(s_root)],
+            &no_kwds(),
+        )
+        .expect("CAST dest of *mut FixedObjectArray");
+        let SomeValue::List(cast_list) = out else {
+            panic!("CAST dest must be SomeList, got {out:?}");
+        };
+        assert!(
+            intern_list.listdef.same_as(&cast_list.listdef),
+            "CAST dest of FixedObjectArray must keep intern ListDef"
+        );
+        assert!(
+            !cast_list.listdef.same_as(&bk.getlistdef(None)),
+            "CAST dest must not rebind FixedObjectArray onto getlistdef"
+        );
+    }
+
     fn some_list_of_object(bk: &Rc<Bookkeeper>) -> SomeValue {
         let classdef = ClassDef::new_standalone("pyobject::PyObject", None);
         let s_item =
@@ -8908,6 +9447,101 @@ mod tests {
         )
         .expect("reflow projection");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn box_into_raw_returns_payload_instance() {
+        let bk = bk();
+        let inst = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+        let result = call_builtin(&bk, "Box.into_raw", &[Some(inst)], &no_kwds())
+            .expect("Box.into_raw annotates");
+        match result {
+            SomeValue::Instance(got) => {
+                assert!(got.classdef.is_none());
+                assert!(!got.can_be_none, "into_raw of a Box is non-null");
+            }
+            other => panic!("Box.into_raw of Instance is Instance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_possibly_shadowing_returns_bool() {
+        let bk = bk();
+        let origin = SomeValue::String(SomeString::new(false, false));
+        let result = call_builtin(&bk, "is_possibly_shadowing", &[Some(origin)], &no_kwds())
+            .expect("is_possibly_shadowing annotates");
+        assert!(
+            matches!(result, SomeValue::Bool(_)),
+            "is_possibly_shadowing is Bool, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn sys_exc_info_code_returns_pyobject_instance() {
+        let bk = bk();
+        let result = call_builtin(&bk, "sys_exc_info_code", &[], &no_kwds())
+            .expect("sys_exc_info_code annotates");
+        match result {
+            SomeValue::Instance(_) => {}
+            other => panic!("sys_exc_info_code is Instance(PyObject), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sys_exc_info_direct_fn_returns_fn_ptr() {
+        let bk = bk();
+        let result = call_builtin(&bk, "sys_exc_info_direct_fn", &[], &no_kwds())
+            .expect("sys_exc_info_direct_fn annotates");
+        match result {
+            SomeValue::Ptr(p) => match &p.ll_ptrtype.TO {
+                crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(_) => {}
+                other => panic!("sys_exc_info_direct_fn is FuncType Ptr, got {other:?}"),
+            },
+            other => panic!("sys_exc_info_direct_fn is SomePtr(FuncType), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dummy_family_returns_cell_family_pointer() {
+        let bk = bk();
+        let result =
+            call_builtin(&bk, "dummy_family", &[], &no_kwds()).expect("dummy_family annotates");
+        assert!(
+            matches!(result, SomeValue::Instance(_) | SomeValue::Ptr(_)),
+            "dummy_family is *const CellFamily, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn register_w_globals_stamped_code_returns_none() {
+        let bk = bk();
+        let obj = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
+        let result = call_builtin(
+            &bk,
+            "register_w_globals_stamped_code",
+            &[Some(obj)],
+            &no_kwds(),
+        )
+        .expect("register_w_globals_stamped_code annotates");
+        assert!(
+            matches!(result, SomeValue::None_(_)),
+            "register_w_globals_stamped_code is void, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn error_pin_returns_unsigned_slot() {
+        let bk = bk();
+        let cell = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
+        let roots = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
+        let result = call_builtin(&bk, "error.pin", &[Some(cell), Some(roots)], &no_kwds())
+            .expect("error.pin annotates");
+        match result {
+            SomeValue::Integer(i) => {
+                assert!(i.unsigned, "error.pin slot is unsigned usize, got {i:?}")
+            }
+            other => panic!("error.pin is unsigned Integer, got {other:?}"),
+        }
     }
 
     #[test]
@@ -9538,6 +10172,28 @@ mod tests {
         };
         assert_eq!(it.variant, vec!["enumerate".to_string()]);
         assert_eq!(it.enumerate_start, Some(ConstValue::Int(5)));
+    }
+
+    #[test]
+    fn builtin_enumerate_of_iterator_wraps_inner_container() {
+        // `builtin.py` `builtin_enumerate` wraps `s_obj`; `next` does
+        // `s_container.getanyitem` (`unaryop.py`). Peel `enumerate(iter)`
+        // to the tuple container.
+        let bk = bk();
+        let inner = SomeValue::Tuple(SomeTuple::new(vec![SomeValue::Integer(
+            SomeInteger::default(),
+        )]));
+        let s_iter = SomeValue::Iterator(SomeIterator::new(inner.clone(), vec![]));
+        let result = builtin_enumerate(&bk, &[Some(s_iter)], &no_kwds()).unwrap();
+        let SomeValue::Iterator(it) = result else {
+            panic!("expected SomeIterator, got {result:?}");
+        };
+        assert_eq!(it.variant, vec!["enumerate".to_string()]);
+        assert!(
+            matches!(&*it.s_container, SomeValue::Tuple(_)),
+            "enumerate(iter) peels to the container, got {:?}",
+            it.s_container
+        );
     }
 
     #[test]
