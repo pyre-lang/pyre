@@ -1070,6 +1070,19 @@ pub fn fill_user_function_args(
         }
     }
 
+    // [3.15-spec] `Python/ceval.c initialize_locals` raises
+    // `missing_arguments` for positionals before it reads
+    // `func_kwdefaults`. Same order as `_match_signature`: skip the
+    // kwonly fill when a positional is already missing so a colliding
+    // key's `__eq__` cannot preempt that TypeError.
+    let mut missing_pos = false;
+    for i in 0..nparams {
+        if roots.get(param_slots[i]).is_null() {
+            missing_pos = true;
+            break;
+        }
+    }
+
     // [3.15-spec] `PyDict_GetItemRef(func->func_kwdefaults, varname, &def)`
     // (Python/ceval.c `initialize_locals`, read at v3.15.0 and v3.15.2) ↔ pypy3
     // `space.finditem_str`.  Storage-level
@@ -1078,7 +1091,7 @@ pub fn fill_user_function_args(
     // from a colliding key's `__eq__` propagates.
     // argument.py `_match_signature`:
     // `w_def = self.space.finditem_str(w_kw_defs, name)`
-    if nkwonly > 0 && !roots.get(extra).is_null() {
+    if !missing_pos && nkwonly > 0 && !roots.get(extra).is_null() {
         let backing = crate::type_methods::resolve_dict_backing(roots.get(extra));
         let backing_slot = roots.pin_roots(&[backing]);
         if !roots.get(backing_slot).is_null() {

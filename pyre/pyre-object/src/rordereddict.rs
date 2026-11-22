@@ -1189,10 +1189,8 @@ impl<K, V, S> RDict<K, V, S> {
     }
 
     /// Overwrite `entries[slot].value`. The caller already proved `slot`.
-    /// Same shape as [`Self::slot_value`]: `d.entries[i].value = value`.
     pub fn set_slot_value(&mut self, slot: usize, value: V) {
-        self.barrier_entries();
-        unsafe { (*self.entry_ptr().add(slot)).value = value }
+        self.entry_at_mut(slot).value = value;
     }
 
     pub fn iter(&self) -> LiveIter<'_, K, V> {
