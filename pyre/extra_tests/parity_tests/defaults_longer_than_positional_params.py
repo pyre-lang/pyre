@@ -155,7 +155,10 @@ for i in range(N):
         h(a=i)
     except TypeError:
         pass
-assert eq_count == N, eq_count
+# The lookup count per call is not pinned: the 3.15.2 CI builds compare
+# once per call on macOS and Windows and twice on Linux.  Every call has to
+# reach `__eq__` at least once.
+assert eq_count >= N, eq_count
 
 # Missing positional is raised before a colliding __kwdefaults__ key's
 # `__eq__` is consulted.
