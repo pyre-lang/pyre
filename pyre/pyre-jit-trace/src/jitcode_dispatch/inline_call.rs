@@ -4580,7 +4580,6 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
     // `fbw_has_unjournaled_effect`).
     let exec_raised = match exec {
         ResidualExecOutcome::Executed(result) => result.is_err(),
-        ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         ResidualExecOutcome::Declined(cause) => {
             fbw_mark_unjournaled_effect(cause);
             false
@@ -5344,7 +5343,6 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
     }
     let exec_raised = match exec {
         ResidualExecOutcome::Executed(result) => result.is_err(),
-        ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         ResidualExecOutcome::Declined(cause) => {
             fbw_mark_unjournaled_effect(cause);
             false
@@ -5536,32 +5534,6 @@ pub(crate) fn record_walker_loop_callee_portal_call<Sym: WalkSym>(
     }))
 }
 
-pub(crate) fn residual_result_word<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    opref: OpRef,
-) -> i64 {
-    match ctx
-        .trace_ctx
-        .concrete_of_opref(opref)
-        .or_else(|| ctx.trace_ctx.box_value(opref))
-    {
-        Some(majit_ir::Value::Int(n)) => n,
-        Some(majit_ir::Value::Ref(r)) => r.0 as i64,
-        Some(majit_ir::Value::Float(f)) => f.to_bits() as i64,
-        _ => 0,
-    }
-}
-
-pub(crate) fn concrete_value_word(concrete: ConcreteValue) -> i64 {
-    match concrete {
-        ConcreteValue::Ref(ptr) => ptr as i64,
-        ConcreteValue::Int(n) => n,
-        ConcreteValue::Float(f) => f.to_bits() as i64,
-        ConcreteValue::Bool(flag) => i64::from(flag),
-        ConcreteValue::Null => 0,
-    }
-}
-
 fn aligned_ptr(ptr: usize) -> Option<usize> {
     if ptr != 0 && ptr % std::mem::align_of::<usize>() == 0 {
         Some(ptr)
@@ -5620,7 +5592,7 @@ fn consider_eval_frame(
     }
 }
 
-/// EvalFn / portal `inline_call` argument: a live `PyFrame` that is not
+/// Portal `recursive_call_*` / `inline_call` argument: a live `PyFrame` that is not
 /// the tracing portal virtualizable. Prefers a just-created frame
 /// (`last_instr < 0`).
 fn eval_frame_for_portal_inline<Sym: WalkSym>(
@@ -5761,46 +5733,6 @@ fn opref_live_value<Sym: WalkSym>(
         .or_else(|| ctx.trace_ctx.recover_ref_value(arg, 4))
 }
 
-/// The helper residual's red is `allboxes[1]`, the look-inside `deref_mut`
-/// result (`pyjitpl.py` `build_allboxes` = `[funcbox, ...permuted args]`).
-pub(crate) fn existing_eval_frame_arg<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    allboxes: &[OpRef],
-) -> Option<(OpRef, *mut pyre_interpreter::PyFrame)> {
-    let arg = *allboxes.get(1)?;
-    let ptr = opref_live_value(ctx, arg).and_then(value_as_ptr)?;
-    live_pyframe_ptr(ptr).map(|frame| (arg, frame))
-}
-
-/// After-call helper resume can number `NumberedHelperGuard::Frames`.
-///
-/// `numbered_helper_guard_resume` needs every helper `!helper_resume_reaches_blocker`
-/// from its resume marker and a complete Python parent chain. The EvalFn residual
-/// is gone, so the scan starts at the `-live-` past this call.
-fn helper_portal_call_numbers_frames<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-) -> bool {
-    let Some(jitcode_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
-        return false;
-    };
-    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
-        return false;
-    };
-    let Some(resume_pc) = super::resume_snapshot::inline_call_return_marker(&pjc, op_pc) else {
-        return false;
-    };
-    if helper_resume_reaches_blocker(jitcode_index, resume_pc, None) {
-        return false;
-    }
-    let session = ctx.session.borrow();
-    session
-        .framestack
-        .iter()
-        .filter(|frame| !frame.is_portal && !frame.is_helper_level())
-        .all(|frame| !frame.parents.is_empty())
-}
-
 /// Portal CALL image the orthodox helper descent captured at entry
 /// (`run_orthodox_helper_subwalk` `outer_active_boxes`). Converted portal-root
 /// helpers do not push `HelperLevel`s, so this is the outermost Python section
@@ -5844,756 +5776,6 @@ pub(crate) fn portal_parent_from_helper_outer<Sym: WalkSym>(
         }
         .with_caller_py_pc(jitcode_index, call_jit_pc),
     )
-}
-
-/// `do_recursive_call(..., assembler_call=True)` for a helper-yielded portal
-/// Python frame that reached its own loop header (`opimpl_jit_merge_point`).
-fn finish_portal_perform_call_assembler<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    blackhole_result: Option<(usize, char, usize)>,
-    frame_box: OpRef,
-    callee_ec: OpRef,
-    w_code: *const (),
-    is_being_profiled: bool,
-    token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
-    target_pc: usize,
-    portal_jd: Option<usize>,
-) -> Result<Option<ResidualExecOutcome>, DispatchError> {
-    if w_code.is_null() || !loop_callee_portal_call_can_record(ctx, frame_box, w_code, target_pc) {
-        record_deferred_portal_leave(portal_jd);
-        return Err(DispatchError::callee_inline_unsupported(op_pc));
-    }
-    if !matches!(
-        ctx.trace_ctx.concrete_of_opref(callee_ec),
-        Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
-    ) {
-        super::stamp_live_execution_context(ctx.trace_ctx, callee_ec);
-    }
-    // `get_assembler_token` (`warmstate.py`) hashes the Ref green
-    // (`get_uhash` → `id_or_identityhash`) and can collect. Pin the
-    // nursery `W_Code` and adopt the slot (`GreenRefPin::adopt`).
-    let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
-    let token = match token {
-        Some(token) => Some(token),
-        None => super::portal_assembler_token(pin.save(), target_pc, is_being_profiled),
-    };
-    let w_code = pin.get() as *const ();
-    let dst = blackhole_result.map(|(_, bank, color)| (bank, color));
-    let resume_pc = blackhole_result.map(|(next_pc, _, _)| next_pc);
-    match record_walker_loop_callee_portal_call(
-        ctx,
-        op_pc,
-        dst,
-        resume_pc,
-        frame_box,
-        callee_ec,
-        token,
-        target_pc,
-        w_code,
-        is_being_profiled,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ) {
-        Ok(Some(recorded)) => {
-            record_deferred_portal_leave(portal_jd);
-            if let Some((exc, exc_concrete)) = recorded.raised {
-                ctx.set_last_exc_value(exc, exc_concrete);
-                return Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                    result: Err(concrete_value_word(exc_concrete)),
-                }));
-            }
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Ok(residual_result_word(ctx, recorded.result)),
-            }))
-        }
-        Ok(None) => {
-            record_deferred_portal_leave(portal_jd);
-            Err(DispatchError::callee_inline_unsupported(op_pc))
-        }
-        Err(error) => {
-            record_deferred_portal_leave(portal_jd);
-            Err(error)
-        }
-    }
-}
-
-fn try_portal_call_assembler_from_helper<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    blackhole_result: Option<(usize, char, usize)>,
-    callee_frame: OpRef,
-    callee_ec: OpRef,
-    w_code: *const (),
-    is_being_profiled: bool,
-) -> Result<Option<ResidualExecOutcome>, DispatchError> {
-    if !helper_portal_call_numbers_frames(ctx, op_pc) {
-        return Ok(None);
-    }
-    let rewind = SubWalkRewind {
-        pre_fold_pos: ctx.trace_ctx.get_trace_position(),
-        effects_before: fbw_executed_effect_count(),
-        unjournaled_before: fbw_has_unjournaled_effect(),
-    };
-    let dst = blackhole_result.map(|(_, bank, color)| (bank, color));
-    let resume_pc = blackhole_result.map(|(next_pc, _, _)| next_pc);
-    match record_walker_loop_callee_portal_call(
-        ctx,
-        op_pc,
-        dst,
-        resume_pc,
-        callee_frame,
-        callee_ec,
-        None,
-        0,
-        w_code,
-        is_being_profiled,
-        false,
-        None,
-        None,
-        None,
-        None,
-    ) {
-        Ok(Some(recorded)) => {
-            if let Some((exc, exc_concrete)) = recorded.raised {
-                ctx.set_last_exc_value(exc, exc_concrete);
-                return Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                    result: Err(concrete_value_word(exc_concrete)),
-                }));
-            }
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Ok(residual_result_word(ctx, recorded.result)),
-            }))
-        }
-        Ok(None) => {
-            if rewind.nothing_applied() {
-                cut_declined_subwalk(ctx, rewind.pre_fold_pos);
-            }
-            Ok(None)
-        }
-        Err(DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) if rewind.nothing_applied() => {
-            cut_declined_subwalk(ctx, rewind.pre_fold_pos);
-            Ok(None)
-        }
-        Err(error) => {
-            if rewind.nothing_applied() {
-                cut_declined_subwalk(ctx, rewind.pre_fold_pos);
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        }
-    }
-}
-
-/// `MetaInterp.perform_call` of the portal from a helper residual whose const
-/// funcbox is the process evaluator (`call.py guess_call_kind` `'recursive'`
-/// via `jitdriver_sd_from_portal_runner_ptr`).
-///
-/// The red frame is the existing `PyFrame` the helper built (`new_frame`), not
-/// a second `new_for_call_*` allocation. Portal greens/reds come from that live
-/// frame (`recursive_call_allboxes` / `opimpl_jit_merge_point`: `next_instr`,
-/// `is_being_profiled`, `pycode`, `frame`, `ec`). The parent is the paused
-/// helper (`compute_paused_helper_caller_frame`). The callee walk is a Python
-/// level (`transparent_helper_subwalk: false`).
-/// Replay a portal Python frame the helper residual yielded onto the
-/// explicit driver (`MetaInterp.perform_call` / `_interpret`).
-fn portal_perform_call_from_subwalk_result<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    blackhole_result: Option<(usize, char, usize)>,
-    done: Result<DispatchOutcome, DispatchError>,
-    allboxes: &[OpRef],
-) -> Result<Option<ResidualExecOutcome>, DispatchError> {
-    let outcome = match done {
-        Ok(outcome) => outcome,
-        Err(error) => return Err(error),
-    };
-    match outcome {
-        DispatchOutcome::SubReturn { result } => {
-            let Some(result) = finish_inline_callee_return(ctx, result) else {
-                return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
-            };
-            if let Some((_, dst_bank, dst)) = blackhole_result {
-                write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, result)?;
-            }
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Ok(residual_result_word(ctx, result)),
-            }))
-        }
-        DispatchOutcome::SubRaise { exc, exc_concrete } => {
-            ctx.set_last_exc_value(exc, exc_concrete);
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Err(concrete_value_word(exc_concrete)),
-            }))
-        }
-        DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
-            let Some((frame_box, frame)) = existing_eval_frame_arg(ctx, allboxes) else {
-                return Err(DispatchError::callee_inline_unsupported(op_pc));
-            };
-            let w_code = unsafe { (*frame).pycode };
-            let is_being_profiled = unsafe { (*frame).get_is_being_profiled() };
-            let sym_ptr = ctx.fbw_mode.snapshot_sym;
-            if sym_ptr.is_null() {
-                return Err(DispatchError::callee_inline_unsupported(op_pc));
-            }
-            let callee_ec = unsafe { (*sym_ptr).execution_context() };
-            if callee_ec.is_none() {
-                return Err(DispatchError::callee_inline_unsupported(op_pc));
-            }
-            finish_portal_perform_call_assembler(
-                ctx,
-                op_pc,
-                blackhole_result,
-                frame_box,
-                callee_ec,
-                w_code,
-                is_being_profiled,
-                token,
-                target_pc,
-                None,
-            )
-        }
-        DispatchOutcome::Continue
-        | DispatchOutcome::Terminate { .. }
-        | DispatchOutcome::SwitchToBlackhole { .. }
-        | DispatchOutcome::CloseLoop { .. }
-        | DispatchOutcome::CompileTracePending { .. }
-        | DispatchOutcome::SegmentTrace { .. } => {
-            Err(DispatchError::callee_inline_unsupported(op_pc))
-        }
-    }
-}
-
-pub(crate) fn perform_portal_call_from_helper<'frame, 'a: 'frame, Sym: WalkSym>(
-    ctx: &mut WalkContext<'frame, 'a, Sym>,
-    allboxes: &[OpRef],
-    op_pc: usize,
-    blackhole_result: Option<(usize, char, usize)>,
-) -> Result<Option<ResidualExecOutcome>, DispatchError> {
-    if let Some(done) = take_completed_nested_subwalk(ctx, op_pc) {
-        return portal_perform_call_from_subwalk_result(
-            ctx,
-            op_pc,
-            blackhole_result,
-            done,
-            allboxes,
-        );
-    }
-    let Some((frame_box, frame)) = existing_eval_frame_arg(ctx, allboxes) else {
-        return Ok(None);
-    };
-    let w_code = unsafe { (*frame).pycode };
-    if w_code.is_null() {
-        return Ok(None);
-    }
-    let is_being_profiled = unsafe { (*frame).get_is_being_profiled() };
-    let w_globals = unsafe { (*frame).get_w_globals() };
-    let next_instr = unsafe { (*frame).next_instr() };
-    // Nursery-born `W_Code`: pin before `can_inline_callable` (`warmstate.py`).
-    // That lookup hashes the Ref green (`get_uhash` → `id_or_identityhash`)
-    // and can collect (`gctransform/shadowstack.py`).
-    let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
-    let mut green_key = crate::driver::make_green_key_typed(
-        pin.live() as usize as *const (),
-        next_instr,
-        is_being_profiled,
-    );
-    pin.reload(&mut green_key);
-    let callee_code_key = pin.get();
-    // Helpers on the framestack are not Python callees (`last_inline` would
-    // name one). Recursion is Python-level (`last_python_inline` /
-    // `python_inline_depth`).
-    let python_depth = ctx.session.borrow().python_inline_depth();
-    let same_python_callee = ctx
-        .session
-        .borrow()
-        .last_python_inline()
-        .is_some_and(|frame| frame.w_code == callee_code_key);
-    let max_unroll = crate::driver::try_driver_pair()
-        .map(|(driver, _)| driver.meta_interp().memory_manager.max_unroll_recursion() as usize)
-        .unwrap_or(FBW_DEFAULT_MAX_INLINE_RECURSION);
-    let can_inline = crate::driver::try_driver_pair()
-        .map(|(driver, _)| {
-            pin.reload(&mut green_key);
-            driver
-                .meta_interp_mut()
-                .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
-                .can_inline_callable_for_key(&pin, &green_key)
-        })
-        .unwrap_or(true);
-    let callee_code_key = pin.get();
-    if python_depth >= max_unroll
-        || (same_python_callee
-            && fbw_inline_recursion_count(ctx, callee_code_key, is_being_profiled) >= max_unroll)
-    {
-        if let Some((driver, _)) = crate::driver::try_driver_pair() {
-            pin.reload(&mut green_key);
-            driver
-                .meta_interp_mut()
-                .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
-                .disable_noninlinable_function_for_key(&pin, &mut green_key);
-        }
-    }
-    let callee_code_key = pin.get();
-    let not_inlinable = !can_inline
-        || python_depth >= max_unroll
-        || fbw_inline_recursion_count(ctx, callee_code_key, is_being_profiled) >= max_unroll
-        || super::ec_hook_installed();
-    // Each of these compiles (`jitcode_for` / `call.py` `get_jitcode`) and
-    // can collect. Re-read the nursery wrapper from the pin
-    // (`gctransform/shadowstack.py` `push_roots`).
-    let Some(body) = crate::state::sub_jitcode_body_for_code(pin.get() as *const ()) else {
-        return Ok(None);
-    };
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(pin.get() as *const ()) else {
-        return Ok(None);
-    };
-    if body_facts.has_abort_permanent {
-        return Ok(None);
-    }
-    let Some((callee_descr_refs, callee_perfn_descrs, callee_lookup)) =
-        crate::state::sub_jitcode_descr_pool_for_code(pin.get() as *const ())
-    else {
-        return Ok(None);
-    };
-    let Some(callee_jitcode_index) = crate::state::ensure_jitcode_index(pin.get() as *const ())
-    else {
-        return Ok(None);
-    };
-    let (frame_reg, ec_reg) = crate::state::portal_red_regs_at(callee_jitcode_index);
-    let (callee_regs_r, callee_regs_i, callee_regs_f, callee_concrete_r, mut callee_concrete_i) =
-        allocate_callee_register_banks(&body, ctx.trace_ctx);
-    if frame_reg == u16::MAX
-        || ec_reg == u16::MAX
-        || frame_reg as usize >= callee_regs_r.len()
-        || ec_reg as usize >= callee_regs_r.len()
-    {
-        return Ok(None);
-    }
-    let sym_ptr = ctx.fbw_mode.snapshot_sym;
-    if sym_ptr.is_null() {
-        return Ok(None);
-    }
-    let callee_ec = unsafe { (*sym_ptr).execution_context() };
-    if callee_ec.is_none() {
-        return Ok(None);
-    }
-    if !matches!(
-        ctx.trace_ctx.concrete_of_opref(callee_ec),
-        Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
-    ) {
-        super::stamp_live_execution_context(ctx.trace_ctx, callee_ec);
-    }
-    if not_inlinable || ctx.trace_ctx.is_too_long() {
-        return try_portal_call_assembler_from_helper(
-            ctx,
-            op_pc,
-            blackhole_result,
-            frame_box,
-            callee_ec,
-            pin.get() as *const (),
-            is_being_profiled,
-        );
-    }
-
-    let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = _roots.pin_roots(&[pin.get() as pyre_object::PyObjectRef, w_globals]);
-    let live_w_code = pyre_object::gc_roots::shadow_stack_get(root_base) as *const ();
-    let live_w_globals = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
-    let code_ptr =
-        unsafe { pyre_interpreter::w_code_get_ptr(live_w_code as pyre_object::PyObjectRef) };
-
-    let callee_regs_r = RegisterBank::with_constants(callee_regs_r, body.num_regs_r);
-    let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&callee_regs_r);
-    let current_exception_seed = ctx.frame_state.borrow().current_exception_seed;
-    let current_exception_seed_concrete = ctx.frame_state.borrow().current_exception_seed_concrete;
-    let outer_active_boxes = ctx.frame_state.borrow().outer_active_boxes.clone();
-    let callee_state = WalkFrameState::new(WalkFrameStateData {
-        concrete_registers_r: callee_concrete_r,
-        inline_w_globals: live_w_globals as usize,
-        inline_w_code: live_w_code as usize,
-        current_exception_seed,
-        current_exception_seed_concrete,
-        outer_active_boxes,
-        callee_shadow: Some(CalleeLocalsShadow {
-            code_ptr,
-            // `_nonstandard_virtualizable`: a helper-built frame is not
-            // the portal standard virtualizable (`jtransform.py
-            // is_virtualizable_getset`). LOAD_FAST records GETFIELD_GC
-            // of the locals pointer plus GETARRAYITEM_GC
-            // (`pyjitpl.py _opimpl_getarrayitem_vable`). `fold_frame_reg`
-            // stays `u16::MAX` so that path is taken.
-            frame_materialized: true,
-            frame_box,
-            concrete_frame: frame as usize,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let _setup_state_guard = crate::trace::InlineFrameStateGuard::enter(&callee_state);
-    ctx.trace_ctx.set_opref_concrete(
-        frame_box,
-        majit_ir::Value::Ref(majit_ir::GcRef(frame as usize)),
-    );
-    callee_regs_r.set(frame_reg as usize, frame_box);
-    callee_state.borrow_mut().concrete_registers_r[frame_reg as usize] =
-        ConcreteValue::Ref(frame as pyre_object::PyObjectRef);
-    callee_regs_r.set(ec_reg as usize, callee_ec);
-    let concrete_ec = unsafe { (*sym_ptr).concrete_execution_context() };
-    callee_state.borrow_mut().concrete_registers_r[ec_reg as usize] =
-        ConcreteValue::Ref(concrete_ec as pyre_object::PyObjectRef);
-
-    // `try_walker_inline_user_call` stores the immediate caller only
-    // (`pyjitpl.py` `perform_call` / `newframe`; `resume.py`
-    // `capture_resumedata` one section per jitcode header). Flattening
-    // `framestack[].parents` at enter omits this callee as a section of
-    // the next recursive same-`PyCode` frame. A helper EvalFn CALL that
-    // cannot pause the helper would bind `_setup_return_value_*` to the
-    // outer residual dest (`BINARY_SLICE`); decline to the residual
-    // EvalFn instead.
-    let parents = recursive_portal_inline_parents(ctx, op_pc);
-    if parents.is_empty()
-        && (ctx.fbw_mode.transparent_helper_subwalk
-            || ctx.fbw_mode.transparent_helper_jitcode_index.is_some())
-    {
-        return Ok(None);
-    }
-    let inline_consts = InlineCalleeConsts {
-        jitcode_index: callee_jitcode_index,
-    };
-    if subwalk_driver_is_active() {
-        // `MetaInterp.perform_call` pushes a portal Python MIFrame onto the
-        // same `_interpret` loop. Nested `walk()` cannot host that frame:
-        // the helper already owns the SubWalkDriver, and a nested helper
-        // yield (`run_sub_jitcode_walk`) is `SubWalkSuspended`.
-        let driver_pointer = SUBWALK_DRIVER.with(|slot| slot.get());
-        debug_assert!(!driver_pointer.is_null());
-        // SAFETY: `SubWalkDriverGuard` installs this exchange for the current
-        // `Sym` monomorphization; same cast as `run_sub_jitcode_walk_from`.
-        let exchange = unsafe { &mut *(driver_pointer as *mut SubWalkExchange<'a, Sym>) };
-        let frame_id = {
-            let id = exchange.next_frame_id;
-            exchange.next_frame_id += 1;
-            id
-        };
-        let registers_i = RegisterBank::with_constants(callee_regs_i, body.num_regs_i);
-        let registers_f = RegisterBank::with_constants(callee_regs_f, body.num_regs_f);
-        super::vable_ops::push_helper_live(
-            ctx.session,
-            &callee_regs_r,
-            &registers_i,
-            &registers_f,
-            &callee_state,
-        );
-        let callee_entry_trace_index = ctx.trace_ctx.get_trace_position()._index;
-        let inline_frame = InlineFrameGuard::enter(
-            ctx.session,
-            live_w_code as usize,
-            is_being_profiled,
-            true,
-            parents,
-            callee_entry_trace_index,
-        );
-        let portal_frame = SubWalkFrame {
-            _helper_live: HelperLiveGuard {
-                session: ctx.session,
-            },
-            _inline_frame: Some(inline_frame),
-            _inline_concrete: Some(InlineConcreteFrameGuard::enter(frame)),
-            iter_checkpoint_at_call: None,
-            send_ex_caller: None,
-            pending_generator_bind: None,
-            // `portal_leave` below closes this frame at its pop.
-            portal_jd_no: None,
-            pending_raise: None,
-            _open_activation: None,
-            portal_leave: Some(PortalPerformLeave {
-                frame_box,
-                callee_ec,
-                frame,
-                concrete_ec: concrete_ec as *mut pyre_interpreter::PyExecutionContext,
-                entered: false,
-            }),
-            id: frame_id,
-            caller_pc: op_pc,
-            caller_exc_before: ctx.last_exc_value(),
-            pc: 0,
-            body: body.clone(),
-            // `perform_call` / `MIFrame.setup_call` is a fresh valuestack.
-            // Seeding from `ActiveResumeFrame` of the same `PyCode` overlays
-            // the outer frame's stack on the inner one (`fmt` calling `fmt`).
-            registers_r: callee_regs_r,
-            registers_i,
-            registers_f,
-            frame_state: callee_state,
-            concrete_registers_i: callee_concrete_i,
-            inline_callee_consts: Some(inline_consts),
-            fbw_mode: FbwWalkMode {
-                inline_subwalk: true,
-                inline_caller_py_pc: ctx.fbw_mode.inline_caller_py_pc,
-                immediate_inline_caller_py_pc: ctx.fbw_mode.immediate_inline_caller_py_pc,
-                transparent_helper_subwalk: false,
-                transparent_helper_jitcode_index: None,
-                transparent_helper_effects_at_entry: None,
-                transparent_helper_journal_at_entry: None,
-                ..ctx.fbw_mode.clone()
-            },
-            session: ctx.session,
-            descr_refs: ctx.descr_refs,
-            portal_descr_refs: Some(callee_descr_refs),
-            raw_descrs: RawDescrPool::PerFn(callee_perfn_descrs),
-            is_authoritative_executor: ctx.is_authoritative_executor,
-            sub_jitcode_lookup: callee_lookup,
-            entry_py_pc: ctx.entry_py_pc,
-            outer_resume_marker_jit_pc: ctx.outer_resume_marker_jit_pc,
-            outer_jitcode_index: ctx.outer_jitcode_index,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
-            pending_subreturn: None,
-            replay_log: Vec::new(),
-            suspend_trace_position: None,
-            effects_at_call: None,
-            heap_writing_at_call: None,
-        };
-        snapshot_residual_heap_before_suspend::<Sym>(&*ctx.trace_ctx.heap_cache());
-        assert!(exchange.pending.replace(portal_frame).is_none());
-        return Err(DispatchError::SubWalkSuspended { pc: op_pc });
-    }
-    let rewind = SubWalkRewind {
-        pre_fold_pos: ctx.trace_ctx.get_trace_position(),
-        effects_before: fbw_executed_effect_count(),
-        unjournaled_before: fbw_has_unjournaled_effect(),
-    };
-    let concrete_ec_ptr = concrete_ec as *mut pyre_interpreter::PyExecutionContext;
-    let entered_ec = if !frame.is_null() && !concrete_ec_ptr.is_null() {
-        walker_ec_enter(ctx.trace_ctx, frame_box, callee_ec, frame, concrete_ec_ptr);
-        Some(OpenInlineActivation::open(ctx.session))
-    } else {
-        None
-    };
-    let exc_before = ctx.last_exc_value();
-    // `perform_call(portal_code, allboxes, greenkey)`: greens then reds
-    // (`interp_jit.py` `['next_instr', 'is_being_profiled', 'pycode']` +
-    // `['frame', 'ec']`). Capture the caller's walk jitcode and next-pc
-    // before `sub_wc` takes `ctx.trace_ctx`.
-    let walk_jc_index = ctx.walk_jitcode_index();
-    let caller_resume_pc = blackhole_result.map(|(next_pc, _, _)| next_pc).unwrap_or(0);
-    let next_instr_box = ctx.trace_ctx.const_int(next_instr as i64);
-    let profiled_box = ctx.trace_ctx.const_int(is_being_profiled as i64);
-    let pycode_box = ctx.trace_ctx.const_ref(live_w_code as i64);
-    let frame_bits = match ctx.trace_ctx.concrete_of_opref(frame_box) {
-        Some(majit_ir::Value::Ref(g)) => g.0 as i64,
-        _ => 0,
-    };
-    let ec_bits = match ctx.trace_ctx.concrete_of_opref(callee_ec) {
-        Some(majit_ir::Value::Ref(g)) => g.0 as i64,
-        _ => 0,
-    };
-    let argboxes = [
-        (
-            majit_metainterp::JitArgKind::Int,
-            next_instr_box,
-            next_instr as i64,
-        ),
-        (
-            majit_metainterp::JitArgKind::Int,
-            profiled_box,
-            is_being_profiled as i64,
-        ),
-        (
-            majit_metainterp::JitArgKind::Ref,
-            pycode_box,
-            live_w_code as i64,
-        ),
-        (majit_metainterp::JitArgKind::Ref, frame_box, frame_bits),
-        (majit_metainterp::JitArgKind::Ref, callee_ec, ec_bits),
-    ];
-    let (callee_outcome, class_of_last_exc_is_const, deferred_portal_leave) = {
-        let registers_i = RegisterBank::with_constants(callee_regs_i, body.num_regs_i);
-        let registers_f = RegisterBank::with_constants(callee_regs_f, body.num_regs_f);
-        let callee_entry_trace_index = ctx.trace_ctx.get_trace_position()._index;
-        let mut sub_wc = WalkContext {
-            frame_state: callee_state,
-            inline_callee_consts: Some(inline_consts),
-            fbw_mode: FbwWalkMode {
-                inline_subwalk: true,
-                inline_caller_py_pc: ctx.fbw_mode.inline_caller_py_pc,
-                immediate_inline_caller_py_pc: ctx.fbw_mode.immediate_inline_caller_py_pc,
-                transparent_helper_subwalk: false,
-                transparent_helper_jitcode_index: None,
-                transparent_helper_effects_at_entry: None,
-                transparent_helper_journal_at_entry: None,
-                ..ctx.fbw_mode.clone()
-            },
-            session: ctx.session,
-            registers_r: &callee_regs_r,
-            registers_i: &registers_i,
-            registers_f: &registers_f,
-            concrete_registers_i: &mut callee_concrete_i,
-            descr_refs: &callee_descr_refs,
-            raw_descrs: RawDescrPool::PerFn(callee_perfn_descrs),
-            is_authoritative_executor: ctx.is_authoritative_executor,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
-            trace_ctx: ctx.trace_ctx,
-            is_top_level: false,
-            sub_jitcode_lookup: callee_lookup,
-            entry_py_pc: ctx.entry_py_pc,
-            outer_resume_marker_jit_pc: ctx.outer_resume_marker_jit_pc,
-            outer_jitcode_index: ctx.outer_jitcode_index,
-        };
-        let _inline_frame = InlineFrameGuard::enter(
-            sub_wc.session,
-            live_w_code as usize,
-            is_being_profiled,
-            true,
-            parents,
-            callee_entry_trace_index,
-        );
-        let _inline_concrete_frame = InlineConcreteFrameGuard::enter(frame);
-        let subwalk_jd = crate::state::note_inline_subwalk_start(
-            (green_key.get_uhash(), green_key.clone()),
-            None,
-            &argboxes,
-            walk_jc_index,
-            caller_resume_pc,
-        );
-        if sub_wc.trace_ctx.is_too_long() {
-            if entered_ec.is_some() {
-                abandon_entered_frame(sub_wc.trace_ctx, frame, concrete_ec_ptr);
-            }
-            if subwalk_jd.is_some() {
-                crate::state::note_inline_subwalk_end();
-            }
-            let ops = sub_wc.trace_ctx.num_recorded_ops();
-            return Err(DispatchError::TraceTooLong { pc: op_pc, ops });
-        }
-        let result = {
-            let _callee_bank_guard =
-                crate::trace::InlineRegisterBankGuard::enter(sub_wc.registers_r);
-            walk(body.code, 0, &mut sub_wc)
-        };
-        if let Err(error @ DispatchError::TraceTooLong { .. }) = result {
-            if entered_ec.is_some() {
-                abandon_entered_frame(sub_wc.trace_ctx, frame, concrete_ec_ptr);
-            }
-            if subwalk_jd.is_some() {
-                crate::state::note_inline_subwalk_end();
-            }
-            return Err(error);
-        }
-        // `opimpl_jit_merge_point` (`portal_call_depth != 0`):
-        // `finishframe(None, leave_portal_frame=False)` pops the
-        // inlined portal without `LEAVE_PORTAL_FRAME`. `do_recursive_call`
-        // is recorded next, and `leave_portal_frame` follows that call.
-        let deferred_portal_leave = if let Some(jd_no) = subwalk_jd {
-            if matches!(
-                result,
-                Ok((DispatchOutcome::SubLoopCalleeCallAssembler { .. }, _))
-            ) {
-                if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                    let meta = driver.meta_interp_mut();
-                    assert!(
-                        meta.framestack.frames.len() >= 2,
-                        "opimpl_jit_merge_point: recursive portal call needs a caller frame"
-                    );
-                    let _ = meta.finishframe(None, false);
-                }
-                sub_wc.clear_last_exc_value();
-                Some(jd_no)
-            } else {
-                crate::state::note_inline_subwalk_end();
-                None
-            }
-        } else {
-            None
-        };
-        let class_of_last_exc_is_const = sub_wc.fbw_mode.class_of_last_exc_is_const;
-        (result, class_of_last_exc_is_const, deferred_portal_leave)
-    };
-    if let Some(open_activation) = entered_ec {
-        let got_exception = matches!(callee_outcome, Ok((DispatchOutcome::SubRaise { .. }, _)));
-        walker_ec_leave(
-            ctx.trace_ctx,
-            frame_box,
-            callee_ec,
-            frame,
-            concrete_ec_ptr,
-            got_exception,
-        );
-        drop(open_activation);
-    }
-    ctx.fbw_mode.class_of_last_exc_is_const = class_of_last_exc_is_const;
-    let (outcome, _) = match callee_outcome {
-        Ok(v) => v,
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
-        Err(error) => {
-            // `effects_before` is taken at callee-walk start, so helper
-            // stores already recorded are not this cut. When the portal
-            // inline added no new effects, cut the callee IR and decline:
-            // the may-force gate then returns
-            // `OrthodoxSubWalkTraceUnsupported` and RANGE residualizes.
-            // Do not `CALL_ASSEMBLER` a failed inline.
-            if rewind.no_new_effects() {
-                cut_declined_subwalk(ctx, rewind.pre_fold_pos);
-                return Ok(None);
-            }
-            return Err(error);
-        }
-    };
-    let outcome = promote_published_null_return_since(ctx, outcome, op_pc, exc_before)?;
-    match outcome {
-        DispatchOutcome::SubReturn { result } => {
-            let Some(result) = finish_inline_callee_return(ctx, result) else {
-                return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
-            };
-            if let Some((_, dst_bank, dst)) = blackhole_result {
-                write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, result)?;
-            }
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Ok(residual_result_word(ctx, result)),
-            }))
-        }
-        DispatchOutcome::SubRaise { exc, exc_concrete } => {
-            ctx.set_last_exc_value(exc, exc_concrete);
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Err(concrete_value_word(exc_concrete)),
-            }))
-        }
-        DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
-            finish_portal_perform_call_assembler(
-                ctx,
-                op_pc,
-                blackhole_result,
-                frame_box,
-                callee_ec,
-                live_w_code,
-                is_being_profiled,
-                token,
-                target_pc,
-                deferred_portal_leave,
-            )
-        }
-        DispatchOutcome::Continue
-        | DispatchOutcome::Terminate { .. }
-        | DispatchOutcome::SwitchToBlackhole { .. }
-        | DispatchOutcome::CloseLoop { .. }
-        | DispatchOutcome::CompileTracePending { .. }
-        | DispatchOutcome::SegmentTrace { .. } => {
-            if rewind.no_new_effects() {
-                cut_declined_subwalk(ctx, rewind.pre_fold_pos);
-                Ok(None)
-            } else {
-                Err(DispatchError::callee_inline_unsupported(op_pc))
-            }
-        }
-    }
 }
 
 /// Fold a keyword call's `kwnames`->parameter permutation at trace time so a
@@ -9816,10 +8998,14 @@ fn capture_builtin_wrapper_call_site<Sym: WalkSym>(
     })
 }
 
-/// Live `PyObjectRef`s for a wrapper `&[PyObjectRef]`. `Null` is `PY_NULL`.
-/// A missing shadow declines the executed allocation and leaves the array
-/// virtual, which is enough for a body that only `getarrayitem`s.
-fn wrapper_args_item_pointers<Sym: WalkSym>(
+/// Live `PyObjectRef`s for a wrapper `&[PyObjectRef]`.
+///
+/// `ConcreteValue::Null` is the walker's unknown sentinel (`state.rs`),
+/// not an executed NULL: decline so `emit_wrapper_args_array` leaves the
+/// array virtual. A known pointer, including `PY_NULL`, is `Ref`.
+/// `execute_and_record_varargs` (`pyjitpl.py`) executes with the actual
+/// argument-box values.
+pub(crate) fn wrapper_args_item_pointers<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     wrapper_items: &[OpRef],
     wrapper_item_concretes: &[ConcreteValue],
@@ -9834,8 +9020,7 @@ fn wrapper_args_item_pointers<Sym: WalkSym>(
             continue;
         }
         match *concrete {
-            ConcreteValue::Ref(value) if !value.is_null() => items.push(value),
-            ConcreteValue::Null => items.push(pyre_object::PY_NULL),
+            ConcreteValue::Ref(value) => items.push(value),
             _ => return None,
         }
     }
@@ -13069,7 +12254,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // (`Unavail::Nested/NoJitcodeIndex`). Pause the helper at this CALL
     // (`pyjitpl.py` `MIFrame.perform_call` / `newframe`; `opencoder.py`
     // `capture_resumedata`; `blackhole.py` `_setup_return_value_*`), the
-    // same parent list a helper-reached EvalFn uses
+    // same parent list a helper-reached `recursive_call_*` uses
     // (`recursive_portal_inline_parents`).
     let in_helper = ctx.fbw_mode.transparent_helper_subwalk
         || ctx.fbw_mode.transparent_helper_jitcode_index.is_some()
@@ -15001,6 +14186,10 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 },
                 _inline_frame: None,
                 _inline_concrete: None,
+                // `resolved_tail` owns the activation and the leave.
+                _open_activation: None,
+                portal_leave: None,
+                portal_descr_refs: None,
                 id: frame_id,
                 caller_pc: op.pc,
                 caller_exc_before: ctx.last_exc_value(),
@@ -15937,6 +15126,11 @@ pub(crate) fn try_walker_inline_object_new<Sym: WalkSym>(
         instance,
         ConcreteValue::Ref(concrete_instance),
     )?;
+    // `finishframe` / `make_result_of_lastop` (`pyjitpl.py`): dest is the
+    // new instance and parent pc is already past the CALL. Stamp dest so a
+    // later opcode abort (`ForceQuasiImmutable` in STORE_GLOBAL) does not
+    // rewind to this CALL (`note_residual_dest_populated`).
+    residual_call::note_residual_dest_populated(ctx, true);
     Ok(Some((DispatchOutcome::Continue, op.next_pc)))
 }
 
@@ -20074,8 +19268,6 @@ fn descend_generatorentry<Sym: WalkSym>(
     let (concrete, raised) = match exec {
         ResidualExecOutcome::Executed(Ok(result)) => (result, 0),
         ResidualExecOutcome::Executed(Err(exc)) => (0, exc),
-        ResidualExecOutcome::PortalPerformCall { result: Ok(result) } => (result, 0),
-        ResidualExecOutcome::PortalPerformCall { result: Err(exc) } => (0, exc),
         ResidualExecOutcome::Declined(cause) => {
             fbw_mark_unjournaled_effect(cause);
             gen_resume_decline("several_yields_exec_declined");
@@ -24499,7 +23691,6 @@ fn residualize_inline_call_via_fnaddr<Sym: WalkSym>(
     }
     let resid_raised = match resid {
         super::ResidualExecOutcome::Executed(result) => result.is_err(),
-        super::ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         super::ResidualExecOutcome::Declined(_) => {
             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
                 pc,
@@ -24782,10 +23973,13 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     /// receive its own earlier result again rather than walk the callee a
     /// second time; `finishframe` hands each result to the call that made it.
     replay_log: Vec<CompletedSubWalk>,
-    /// Trace position of the CALL step this frame suspended at, before the
-    /// callee recorded anything.  A callee that fails is cut back to it
-    /// before the step replays, so the replayed step's decline arms see the
-    /// trace their recursive form saw.
+    /// Trace position of the CALL step this frame suspended at, after this
+    /// step's own recordings (`keep_residual_recordings_across_suspend`
+    /// preamble) and before the callee recorded anything.  A callee that
+    /// fails is cut back to it before the step replays, so the replayed
+    /// step's decline arms see the trace their recursive form saw.
+    /// `history.py` `History.cut` / `pyjitpl.py` `MetaInterp.cut_trace_from`
+    /// never drop a box a live `MIFrame` register still holds.
     suspend_trace_position: Option<majit_metainterp::recorder::TracePosition>,
     /// `fbw_executed_effect_count` at the CALL that pushed a child. Child
     /// steps overwrite `SubWalkExchange.step_effect_count`, so the parent
@@ -25892,7 +25086,17 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             .last_mut()
                             .expect("sub-walk driver lost its root frame");
                         frame.pc = pc;
-                        frame.suspend_trace_position = self.exchange.step_trace_position;
+                        // Opcode start (`step_trace_position`) sits before
+                        // `emit_wrapper_args_array` / orthodox-append pins that
+                        // `keep_residual_recordings_across_suspend` left live.
+                        // Cutting a failed callee to that start would kill
+                        // those boxes while the replayed CALL still names them.
+                        // `history.py` `History.cut` / `pyjitpl.py`
+                        // `MetaInterp.cut_trace_from` restore live `MIFrame`
+                        // registers with the cut; the cut point is therefore
+                        // now, after the optional yield-cut, before the
+                        // callee records.
+                        frame.suspend_trace_position = Some(trace_ctx.get_trace_position());
                         // Child steps overwrite `exchange.step_effect_count`.
                         // Keep the CALL-entry odometer so a later Err can
                         // refuse replay after an effect this step applied.
@@ -26552,6 +25756,90 @@ pub(crate) fn maybe_test_helper_before_walk_bump(jitcode_index: Option<usize>) {
 }
 
 #[cfg(test)]
+struct KeepResidualNestedAbortArm {
+    parent_index: usize,
+    grandchild: SubJitCodeBody,
+    preamble: OpRef,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KEEP_RESIDUAL_NESTED_ABORT: std::cell::RefCell<Option<KeepResidualNestedAbortArm>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_keep_residual_nested_abort() {
+    TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| slot.replace(None));
+}
+
+/// Residual-step preamble + nested helper that then fails.
+///
+/// `keep_residual_recordings_across_suspend` leaves the Int recorded after
+/// `note_subwalk_driver_step`; a child Err that cut to `step_trace_position`
+/// (opcode start) killed that box, and the replayed step encoded it.
+#[cfg(test)]
+pub(crate) fn arm_test_keep_residual_nested_abort(parent_index: usize, grandchild: SubJitCodeBody) {
+    TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        slot.replace(Some(KeepResidualNestedAbortArm {
+            parent_index,
+            grandchild,
+            preamble: OpRef::NONE,
+        }));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pc: usize,
+    next_pc: usize,
+) -> Option<Result<(DispatchOutcome, usize), DispatchError>> {
+    let Some(parent_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
+        return None;
+    };
+    let (grandchild, preamble) = TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        let arm = slot.borrow();
+        let Some(arm) = arm.as_ref() else {
+            return (None, OpRef::NONE);
+        };
+        if arm.parent_index != parent_index {
+            return (None, OpRef::NONE);
+        }
+        (Some(arm.grandchild.clone()), arm.preamble)
+    });
+    let Some(grandchild) = grandchild else {
+        return None;
+    };
+    if let Some(result) = take_completed_nested_subwalk(ctx, pc) {
+        if !preamble.is_none() {
+            let one = ctx.trace_ctx.const_int(1);
+            let _ = ctx
+                .trace_ctx
+                .record_op(majit_ir::OpCode::IntAdd, &[preamble, one]);
+        }
+        return Some(match result {
+            Ok(outcome) => Ok((outcome, next_pc)),
+            Err(error) => Err(error),
+        });
+    }
+    let zero = ctx.trace_ctx.const_int(0);
+    let new_preamble = ctx
+        .trace_ctx
+        .record_op(majit_ir::OpCode::IntAdd, &[zero, zero]);
+    TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        if let Some(arm) = slot.borrow_mut().as_mut() {
+            arm.preamble = new_preamble;
+        }
+    });
+    keep_residual_recordings_across_suspend::<Sym>();
+    Some(
+        run_sub_jitcode_walk(ctx, pc, &grandchild, &[], &[], &[], &[], &[])
+            .map(|outcome| (outcome, next_pc)),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn maybe_test_helper_step_abort(
     jitcode_index: Option<usize>,
     pc: usize,
@@ -26692,11 +25980,21 @@ pub(crate) fn insert_paused_driver_helper_parents<Sym: WalkSym>(
     parents: &mut Vec<InlineParentFrame>,
 ) {
     let extras = collect_paused_driver_helper_parents(ctx);
+    merge_paused_driver_helper_parents(parents, extras);
+}
+
+/// Merge parked driver helper sections by `WalkFrameState::ptr_eq`.
+///
+/// `_ensure_parent_resumedata` (`opencoder.py`) / `newframe` (`pyjitpl.py`)
+/// keep every framestack `MIFrame`. Two extras that share a helper jitcode
+/// are recursive activations; a copy of one activation already listed is
+/// the parked prefix `recursive_portal_inline_parents` also recorded.
+pub(crate) fn merge_paused_driver_helper_parents(
+    parents: &mut Vec<InlineParentFrame>,
+    extras: Vec<InlineParentFrame>,
+) {
     for extra in extras.into_iter().rev() {
-        if parents
-            .iter()
-            .any(|parent| parent.jitcode_index == extra.jitcode_index)
-        {
+        if parents.iter().any(|parent| parent.same_activation(&extra)) {
             continue;
         }
         let insert_at = parents
@@ -28242,7 +27540,7 @@ pub(crate) fn run_sub_jitcode_walk<'frame, 'a: 'frame, Sym: WalkSym>(
 /// Parents of a recursive portal (`try_walker_inline_user_call`
 /// `parents: vec![parent_frame]` for Python-to-Python).
 ///
-/// A helper EvalFn CALL (`perform_portal_call_from_helper`) pauses that
+/// A helper-reached `recursive_call_*` pauses that
 /// helper at the CALL (`pyjitpl.py` `perform_call` / `newframe`;
 /// `resume.py` `capture_resumedata` one section per jitcode header;
 /// `blackhole.py` `_setup_return_value_*`). Converted portal-root helpers
@@ -28252,7 +27550,7 @@ pub(crate) fn run_sub_jitcode_walk<'frame, 'a: 'frame, Sym: WalkSym>(
 /// `CodeObject` for `rebuild_from_resumedata`); the helper is the
 /// immediate parent. Using the Python CALL as the only parent binds the
 /// portal return to the helper residual dest (`BINARY_SLICE` /
-/// `range(...)`) instead of the EvalFn dest.
+/// `range(...)`) instead of the `recursive_call_*` dest.
 ///
 /// Python-to-Python still stores the immediate caller only. Flattening
 /// `framestack[].parents` at enter omits this callee itself, so a
@@ -28281,8 +27579,11 @@ fn recursive_portal_inline_parents<Sym: WalkSym>(
             }
         }
         insert_paused_driver_helper_parents(ctx, &mut parents);
-        let helper_index = helper.jitcode_index;
-        parents.retain(|parent| parent.jitcode_index != helper_index);
+        // The current helper is a new `MIFrame` (`pyjitpl.py` `newframe` /
+        // `perform_call`). Drop only a second listing of this activation,
+        // not an outer recursive frame that happens to share the jitcode
+        // (`opencoder.py` `_ensure_parent_resumedata`).
+        parents.retain(|parent| !parent.same_activation(&helper));
         parents.push(helper);
         return parents;
     }
@@ -28602,8 +27903,7 @@ fn recursive_portal_frame_seed(
 /// seeds live locals from `extra_ref_seeds` via pcdep.
 /// `_opimpl_recursive_call` seeds only the portal frame/ec reds; those
 /// are not locals, so the pcdep loop does not run. `fold_frame_reg`
-/// stays `u16::MAX` as in `perform_portal_call_from_helper`
-/// (`_nonstandard_virtualizable`).
+/// stays `u16::MAX` (`_nonstandard_virtualizable`).
 fn python_portal_callee_shadow<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     inline_w_code: usize,
@@ -28895,8 +28195,8 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
     } else {
         None
     };
-    // `pyframe.py get_w_globals` of this portal MIFrame. The helper door
-    // (`perform_portal_call_from_helper`) already stores it on
+    // `pyframe.py get_w_globals` of this portal MIFrame. The
+    // `recursive_call_*` enter stores it on
     // `WalkFrameStateData.inline_w_globals`; without it,
     // `guard_current_frame_globals_identity` sees 0 and declines the
     // LOAD_GLOBAL cell fold, and
@@ -28920,7 +28220,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         inline_w_globals,
         ..Default::default()
     });
-    // Same setup root as `perform_portal_call_from_helper`:
+    // Same setup root as `recursive_call_*` enter:
     // `inline_w_globals` / `callee_shadow.concrete_frame` are live until
     // `SubWalkDriver::push_frame` enters its own `InlineFrameStateGuard`.
     let _setup_state_guard = crate::trace::InlineFrameStateGuard::enter(&frame_state);

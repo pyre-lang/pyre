@@ -6168,12 +6168,12 @@ fn run_perfn_walk<Sym: WalkSym>(
         // CURRENT boxes; `raise_continue_running_normally` unpacks those live
         // boxes into ContinueRunningNormally.  The interpreter continues from
         // the tracer's frame and never rolls already-executed work back to
-        // replay it.  A residual recorded symbolically (`int_pow_nomod`) has
-        // still run concretely during the walk, so the end frame is
-        // authoritative even when `fbw_has_unjournaled_effect()` is set.
-        // Always attempt `flush_walk_loop_end_state_to_frame`; the helper's
-        // all-or-nothing slot/depth refusal is the remaining gate.  A `false`
-        // return keeps the legacy replay.
+        // replay it.  `execute_and_record_varargs` / `do_residual_call`
+        // (`pyjitpl.py`) run the residual before recording it. A
+        // `ResidualExecOutcome::Declined` call is recorded symbolically
+        // (`fbw_mark_unjournaled_effect`) and has not executed, so the
+        // unjournaled veto stays; the flush's all-or-nothing slot/depth
+        // refusal is the other gate.  A `false` return keeps the legacy replay.
         //
         // After `close_loop_args_at` (whose jump-arg derivation reads the
         // pre-walk frame) is the one safe commit point.  The store-journal
@@ -6205,7 +6205,18 @@ fn run_perfn_walk<Sym: WalkSym>(
                          symbolic={symbolic}"
                     );
                 }
-                if crate::state::flush_walk_loop_end_state_to_frame(ctx, cf_addr_now(), header_pc) {
+                if !crate::jitcode_dispatch::loop_end_may_commit_walk_frame() {
+                    if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
+                        eprintln!(
+                            "[fbw-end-flush] declined at header_pc={header_pc} \
+                             (unjournaled effect) — legacy replay kept"
+                        );
+                    }
+                } else if crate::state::flush_walk_loop_end_state_to_frame(
+                    ctx,
+                    cf_addr_now(),
+                    header_pc,
+                ) {
                     if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
                         eprintln!(
                             "[fbw-end-flush] COMMIT header_pc={header_pc} bridge={} \
@@ -6215,8 +6226,9 @@ fn run_perfn_walk<Sym: WalkSym>(
                             crate::jitcode_dispatch::fbw_has_unjournaled_effect(),
                         );
                     }
-                    // The loop header IS where this walk ended; the flush's
-                    // all-or-nothing slot/depth refusal is the remaining gate.
+                    // The loop header IS where this walk ended; the sticky
+                    // unjournaled veto above plus this flush's all-or-nothing
+                    // slot/depth refusal are the gates.
                     let leg = if matches!(
                         outcome,
                         crate::jitcode_dispatch::DispatchOutcome::SegmentTrace { .. }

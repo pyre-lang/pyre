@@ -646,9 +646,8 @@ impl MirrorStackImage {
 /// One FBW abort frame: jitcode/pc on the MIFrame, typed `setarg_*` words
 /// on the banks. `_copy_data_from_miframe` (`blackhole.py`) reads
 /// `box.getint()` / `getref_base()` / `getfloatstorage()`; these banks
-/// are those raw words when a colour has a concrete. A virtual/symbolic
-/// box stays in the MIFrame register and is materialized when the
-/// blackhole/resume image is built.
+/// are those raw words. A colour with a box but no recoverable concrete
+/// refuses the image: an unstamped FrontendOp's `getint` is 0.
 pub(crate) struct AbortHandoffFrame {
     pub(crate) miframe: majit_metainterp::MIFrame,
     pub(crate) banks: majit_metainterp::BlackholeAbortBanks,
@@ -852,11 +851,10 @@ pub(crate) fn publish_latched_abort_framestack(ctx: &mut majit_metainterp::Trace
         raising_exception: image.raising_exception,
     });
     for frame in image.framestack.frames.iter_mut() {
-        // A live colour with no bank word is the virtual box
-        // `fill_abort_miframe_register_banks` kept. Stamp `box_bits` onto
-        // Const boxes so `_copy_data_from_miframe` / `getref_base` read the
-        // word after the recorder is dropped, the same freeze
-        // `abort_trace` applies to a guard's resume image.
+        // Stamp `box_bits` onto Const boxes so `_copy_data_from_miframe` /
+        // `getref_base` (`blackhole.py`) read the word after the recorder
+        // is dropped, the same freeze `abort_trace` applies to a guard's
+        // resume image.
         frame.freeze_values_into_const_boxes(ctx);
     }
     ctx.aborted_framestack = Some(image.framestack);
@@ -1404,11 +1402,10 @@ fn build_paused_portal_miframe<Sym: WalkSym>(
         crate::state::pyjitcode_for_jitcode_index(index)
             .and_then(|pjc| parent_call_result_color(&pjc, pc))
     });
-    let mut miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_abort_miframe_register_banks(
         ctx.trace_ctx,
-        &mut miframe,
         &mut banks,
         &paused.registers_i,
         &paused.registers_r,
@@ -1471,11 +1468,10 @@ pub(crate) fn build_helper_parent_miframe(
     if !instruction_starts_at(&jitcode, resume_pc) {
         return None;
     }
-    let mut miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_abort_miframe_register_banks(
         trace_ctx,
-        &mut miframe,
         &mut banks,
         registers_i,
         registers_r,
@@ -2528,9 +2524,9 @@ pub(crate) fn build_trace_too_long_single_frame_miframe<Sym: WalkSym>(
         }
         return None;
     }
-    let mut miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
-    fill_trace_too_long_register_banks(ctx, &mut miframe, &mut banks)
+    fill_trace_too_long_register_banks(ctx, &mut banks)
         .then_some(AbortHandoffFrame { miframe, banks })
 }
 
@@ -2574,16 +2570,14 @@ fn instruction_starts_at(jitcode: &majit_metainterp::jitcode::JitCode, pc: usize
 /// colour with no box is not copied: that is how a dead colour kept an
 /// already-materialized `W_ListObject` in the slot `newlist_from_array`
 /// reads as an array length. A colour that has a box but no concrete
-/// keeps that box on the MIFrame; the blackhole/resume image materializes
-/// it the same way a guard's resume data carries virtuals.
+/// refuses the frame (`blackhole.py` `_copy_data_from_miframe` copies
+/// `box.getint()` / `getref_base()` / `getfloatstorage()`).
 fn fill_trace_too_long_register_banks<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
-    miframe: &mut majit_metainterp::MIFrame,
     banks: &mut majit_metainterp::BlackholeAbortBanks,
 ) -> bool {
     fill_abort_miframe_register_banks(
         ctx.trace_ctx,
-        miframe,
         banks,
         ctx.registers_i,
         ctx.registers_r,
@@ -2594,20 +2588,18 @@ fn fill_trace_too_long_register_banks<Sym: WalkSym>(
     )
 }
 
-/// Seed the abort MIFrame from the walker's boxes.
+/// Seed the abort banks from the walker's boxes.
 ///
 /// Walk `0..bank len` for every colour that still holds a box
 /// (`_copy_data_from_miframe` walks `range(num_regs_i/r/f())`).
 /// `skip_result` is the dest of a CALL this paused parent sits on:
 /// `_setup_return_value_*` writes that color when the callee finishes.
-/// A colour with a box but no concrete stays that box on the MIFrame;
-/// `freeze_values_into_const_boxes` / `copy_data_from_abort_banks`
-/// materialize `getint` / `getref_base` / `getfloatstorage` when the
-/// blackhole/resume image is built (`capture_resumedata` carries
-/// virtuals the same way).
-fn fill_abort_miframe_register_banks(
+/// A colour with a box but no recoverable concrete refuses the image:
+/// `_copy_data_from_miframe` (`blackhole.py`) copies `box.getint()` /
+/// `getref_base()` / `getfloatstorage()`, and an unstamped FrontendOp
+/// reads as 0 / NULL / 0.0.
+pub(crate) fn fill_abort_miframe_register_banks(
     trace_ctx: &TraceCtx,
-    miframe: &mut majit_metainterp::MIFrame,
     banks: &mut majit_metainterp::BlackholeAbortBanks,
     registers_i: &RegisterBank,
     registers_r: &RegisterBank,
@@ -2623,13 +2615,6 @@ fn fill_abort_miframe_register_banks(
         ($($a:tt)*) => {
             if fbw_debug_abort_enabled() {
                 eprintln!("[s2-fill-decline] {}", format!($($a)*));
-            }
-        };
-    }
-    macro_rules! s2keep {
-        ($($a:tt)*) => {
-            if fbw_debug_abort_enabled() {
-                eprintln!("[s2-fill-virtual] {}", format!($($a)*));
             }
         };
     }
@@ -2656,18 +2641,11 @@ fn fill_abort_miframe_register_banks(
             banks.registers_i[color] = Some(value);
             continue;
         }
-        if let Some(majit_ir::Value::Int(value)) = trace_ctx.concrete_of_opref(opref) {
-            banks.registers_i[color] = Some(value);
-            continue;
-        }
-        s2keep!(
-            "int color={color} opref={opref:?} opcode={:?}",
-            trace_ctx.opcode_of(opref)
-        );
-        if !keep_virtual_abort_box(&mut miframe.int_regs, color, opref) {
-            s2dbg!("int color={color} opref={opref:?} virtual slot missing");
+        let Some(majit_ir::Value::Int(value)) = trace_ctx.concrete_of_opref(opref) else {
+            s2dbg!("int color={color} opref={opref:?} has no concrete");
             return false;
-        }
+        };
+        banks.registers_i[color] = Some(value);
     }
 
     for color in 0..banks.registers_r.len() {
@@ -2708,14 +2686,8 @@ fn fill_abort_miframe_register_banks(
             let live = pin.as_ref().map_or(value as usize, |p| p.get().0);
             banks.registers_r[color] = Some(live as i64);
         } else {
-            s2keep!(
-                "ref color={color} opref={opref:?} opcode={:?}",
-                trace_ctx.opcode_of(opref)
-            );
-            if !keep_virtual_abort_box(&mut miframe.ref_regs, color, opref) {
-                s2dbg!("ref color={color} opref={opref:?} virtual slot missing");
-                return false;
-            }
+            s2dbg!("ref color={color} opref={opref:?} has no concrete");
+            return false;
         }
     }
 
@@ -2732,31 +2704,12 @@ fn fill_abort_miframe_register_banks(
         if opref == OpRef::NONE {
             continue;
         }
-        if let Some(majit_ir::Value::Float(value)) = trace_ctx.concrete_of_opref(opref) {
-            banks.registers_f[color] = Some(value.to_bits() as i64);
-            continue;
-        }
-        s2keep!(
-            "float color={color} opref={opref:?} opcode={:?}",
-            trace_ctx.opcode_of(opref)
-        );
-        if !keep_virtual_abort_box(&mut miframe.float_regs, color, opref) {
-            s2dbg!("float color={color} opref={opref:?} virtual slot missing");
+        let Some(majit_ir::Value::Float(value)) = trace_ctx.concrete_of_opref(opref) else {
+            s2dbg!("float color={color} opref={opref:?} has no concrete");
             return false;
-        }
+        };
+        banks.registers_f[color] = Some(value.to_bits() as i64);
     }
-    true
-}
-
-/// Park a virtual/symbolic box on the abort MIFrame.
-///
-/// `_copy_data_from_miframe` copies every non-None box; `getint` /
-/// `getref_base` / `getfloatstorage` on an unstamped FrontendOp is 0.
-fn keep_virtual_abort_box(regs: &mut [Option<OpRef>], color: usize, opref: OpRef) -> bool {
-    let Some(slot) = regs.get_mut(color) else {
-        return false;
-    };
-    *slot = Some(opref);
     true
 }
 
@@ -3469,11 +3422,10 @@ fn build_parent_miframe_from_live_banks<Sym: WalkSym>(
     let result = parent
         .call_jitcode_pc
         .and_then(|pc| parent_call_result_color(pjc, pc));
-    let mut miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
+    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     if !fill_abort_miframe_register_banks(
         ctx.trace_ctx,
-        &mut miframe,
         &mut banks,
         registers_i,
         registers_r,
@@ -5574,164 +5526,6 @@ fn may_force_needs_helper_frame_resume<Sym: WalkSym>(
         && call_descr.get_extra_info().oopspecindex != majit_ir::OopSpecIndex::LibffiCall
 }
 
-/// `call.py guess_call_kind` `'recursive'` via
-/// `jitdriver_sd_from_portal_runner_ptr`: true iff `addr` is the process
-/// evaluator `EVAL_OVERRIDE` (`current_eval_fn_addr`), which
-/// `register_eval_override` sets to the JIT portal entry — the same role
-/// `jd.portal_runner_adr` plays for `ll_portal_runner_shim`. A forced-plain
-/// evaluator (`plain_eval_fn_addr`) is not a portal entry.
-pub(crate) fn portal_entry_for_funcptr(addr: i64) -> bool {
-    addr != 0 && addr == pyre_interpreter::call::current_eval_fn_addr() as i64
-}
-
-/// Process-evaluator identity of a residual funcbox (`current_eval_fn_addr`).
-///
-/// Regular-indirect `int_guard_value` may skip when the CallPure result of
-/// `current_eval_fn_addr` is a known Int that is not yet a Const
-/// (`guard_value_record` reads `concrete_registers_i`, which can be Null
-/// while `box_value` already holds the address). Identify by the live
-/// bits (`Int` or `Ref`) so the walker never `execute_varargs`s EvalFn.
-fn process_evaluator_addr_of<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    funcbox: OpRef,
-) -> Option<i64> {
-    let bits = ctx.trace_ctx.box_bits(funcbox)?;
-    portal_entry_for_funcptr(bits).then_some(bits)
-}
-
-/// Regular-indirect promote: `GUARD_VALUE` then `replace_box` to ConstInt.
-fn promote_process_evaluator_funcbox<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    funcbox: OpRef,
-    addr: i64,
-    op_pc: usize,
-) -> Result<OpRef, DispatchError> {
-    if funcbox.is_constant() {
-        return Ok(funcbox);
-    }
-    let expected = ctx.trace_ctx.const_int(addr);
-    ctx.trace_ctx
-        .record_guard(OpCode::GuardValue, &[funcbox, expected]);
-    walker_capture_snapshot_for_last_guard(ctx, op_pc)?;
-    super::vable_ops::walker_replace_box(ctx, funcbox, expected);
-    Ok(expected)
-}
-
-/// Rebuild portal greens/reds from the helper-ABI EvalFn residual and
-/// enter `_opimpl_recursive_call` / `do_recursive_call`.
-///
-/// ICT on the origportal stub can miss (`blackhole_result` absent, or
-/// `bytecode_for_address` empty for this walk). `get_eval_fn()(frame, None)`
-/// is still not the portal runner: `execute_varargs` of that pointer under
-/// `residual_call_r_r` returns the frame. Force the virtualizable, take
-/// `allboxes[1]` as the live `PyFrame`, and record `CALL_ASSEMBLER` /
-/// inline of `jd.portal_runner_adr` with portal ABI.
-fn try_eval_fn_residual_as_recursive_call<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    allboxes: &[OpRef],
-    op_pc: usize,
-    blackhole_result: Option<(usize, char, usize)>,
-) -> Result<Option<ResidualExecOutcome>, DispatchError> {
-    let Some((frame_box, frame)) = super::inline_call::existing_eval_frame_arg(ctx, allboxes)
-    else {
-        return Ok(None);
-    };
-    let w_code = unsafe { (*frame).pycode };
-    if w_code.is_null() {
-        return Ok(None);
-    }
-    // Nursery `W_Code`: pin before `const_ptr` intern (`history.py`
-    // `ConstPtr` / `id_or_identityhash`; `gctransform/shadowstack.py`
-    // `push_roots`).
-    let pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
-    let w_code = pin.get() as *const ();
-    let is_being_profiled = unsafe { (*frame).get_is_being_profiled() };
-    let next_instr = unsafe { (*frame).next_instr() };
-    let next_instr_box = ctx.trace_ctx.const_int(next_instr as i64);
-    let profiled_box = ctx.trace_ctx.const_int(i64::from(is_being_profiled));
-    let pycode_box = OpRef::const_ptr(majit_ir::GcRef(pin.get()));
-    ctx.trace_ctx.set_opref_concrete(
-        frame_box,
-        majit_ir::Value::Ref(majit_ir::GcRef(frame as usize)),
-    );
-    let mut callee_ec = {
-        let sym_ptr = ctx.fbw_mode.snapshot_sym;
-        if sym_ptr.is_null() {
-            OpRef::NONE
-        } else {
-            unsafe { (*sym_ptr).execution_context() }
-        }
-    };
-    if callee_ec.is_none() {
-        callee_ec = crate::helpers::emit_current_execution_context(
-            ctx.trace_ctx,
-            "ExecutionContext::EvalFnResidual",
-        );
-    }
-    if !matches!(
-        ctx.trace_ctx.concrete_of_opref(callee_ec),
-        Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
-    ) {
-        super::stamp_live_execution_context(ctx.trace_ctx, callee_ec);
-    }
-    let greens_i = [next_instr_box, profiled_box];
-    let greens_r = [pycode_box];
-    let greens_f: [OpRef; 0] = [];
-    let reds_i: [OpRef; 0] = [];
-    let reds_r = [frame_box, callee_ec];
-    let reds_f: [OpRef; 0] = [];
-    let next_pc = blackhole_result.map(|(n, _, _)| n).unwrap_or(op_pc);
-    let dst_bank = blackhole_result.map(|(_, b, _)| b).unwrap_or('r');
-    let dst = blackhole_result.map(|(_, _, d)| d).unwrap_or(0);
-    let op = crate::jitcode_runtime::DecodedOp {
-        key: "recursive_call_r",
-        opname: "recursive_call_r",
-        argcodes: "",
-        pc: op_pc,
-        next_pc,
-    };
-    let (outcome, _) = super::recursive_call_from_green_red_boxes(
-        ctx,
-        &op,
-        crate::state::PyreJitState::PYPYJIT_JD_INDEX,
-        dst_bank,
-        dst,
-        &greens_i,
-        &greens_r,
-        &greens_f,
-        &reds_i,
-        &reds_r,
-        &reds_f,
-    )?;
-    match outcome {
-        DispatchOutcome::Continue | DispatchOutcome::SubReturn { .. } => {
-            let word = if let Some((_, bank, color)) = blackhole_result {
-                let opref = match bank {
-                    'r' => ctx.registers_r.get(color),
-                    'i' => ctx.registers_i.get(color),
-                    'f' => ctx.registers_f.get(color),
-                    _ => None,
-                };
-                opref
-                    .map(|box_ref| super::inline_call::residual_result_word(ctx, box_ref))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Ok(word),
-            }))
-        }
-        DispatchOutcome::SubRaise { exc, exc_concrete } => {
-            ctx.set_last_exc_value(exc, exc_concrete);
-            Ok(Some(ResidualExecOutcome::PortalPerformCall {
-                result: Err(super::inline_call::concrete_value_word(exc_concrete)),
-            }))
-        }
-        _ => Err(DispatchError::callee_inline_unsupported(op_pc)),
-    }
-}
-
 /// `executor.execute_varargs` for one residual, then the caller's
 /// `record_after_execute` hook.
 ///
@@ -5901,93 +5695,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         Some((pc, bank, color)) => (pc, (bank != 'v').then_some((bank, color))),
         None => (usize::MAX, None),
     };
-    if let Some(addr) = allboxes
-        .first()
-        .copied()
-        .and_then(|funcbox| process_evaluator_addr_of(ctx, funcbox))
-    {
-        let mut boxed = allboxes.to_vec();
-        boxed[0] = promote_process_evaluator_funcbox(ctx, boxed[0], addr, op_pc)?;
-        let allboxes = boxed.as_slice();
-        maybe_walker_vable_and_vrefs_before_residual_call(ctx, op_pc);
-        // ICT: `bytecode_for_address(EvalFn)` is the origportal stub
-        // (`recursive_call_*`). Promote first so a non-Const funcbox
-        // can hit. A miss still rebuilds greens/reds from the helper
-        // ABI (`try_eval_fn_residual_as_recursive_call`); never
-        // `execute_varargs` EvalFn.
-        if let Some((next_pc, dst_bank, dst)) = blackhole_result {
-            let mut i_args = Vec::new();
-            let mut r_args = Vec::new();
-            let mut f_args = Vec::new();
-            for (arg, ty) in allboxes.iter().skip(1).zip(call_descr.arg_types()) {
-                match *ty {
-                    majit_ir::Type::Int => i_args.push(*arg),
-                    majit_ir::Type::Ref => r_args.push(*arg),
-                    majit_ir::Type::Float => f_args.push(*arg),
-                    majit_ir::Type::Void => {}
-                }
-            }
-            match try_do_residual_or_indirect_call(
-                ctx,
-                op_pc,
-                next_pc,
-                allboxes[0],
-                &i_args,
-                &r_args,
-                &f_args,
-                dst,
-                dst_bank,
-            ) {
-                Ok(Some((outcome, _))) => {
-                    let word = match dst_bank {
-                        'r' => ctx.registers_r.get(dst),
-                        'i' => ctx.registers_i.get(dst),
-                        'f' => ctx.registers_f.get(dst),
-                        _ => None,
-                    }
-                    .map(|box_ref| super::inline_call::residual_result_word(ctx, box_ref))
-                    .unwrap_or(0);
-                    match outcome {
-                        DispatchOutcome::Continue | DispatchOutcome::SubReturn { .. } => {
-                            return Ok(ResidualExecOutcome::PortalPerformCall { result: Ok(word) });
-                        }
-                        DispatchOutcome::SubRaise { exc, exc_concrete } => {
-                            ctx.set_last_exc_value(exc, exc_concrete);
-                            return Ok(ResidualExecOutcome::PortalPerformCall {
-                                result: Err(super::inline_call::concrete_value_word(exc_concrete)),
-                            });
-                        }
-                        _ => return Err(DispatchError::callee_inline_unsupported(op_pc)),
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        match super::inline_call::perform_portal_call_from_helper(
-            ctx,
-            allboxes,
-            op_pc,
-            blackhole_result,
-        ) {
-            Ok(Some(outcome)) => return Ok(outcome),
-            Ok(None) => {}
-            Err(error) => return Err(error),
-        }
-        match try_eval_fn_residual_as_recursive_call(ctx, allboxes, op_pc, blackhole_result) {
-            Ok(Some(outcome)) => return Ok(outcome),
-            Ok(None) => {
-                if fbw_debug_abort_enabled() {
-                    eprintln!(
-                        "[eval-fn-residual] pc={op_pc} no live PyFrame after vable_and_vrefs nboxes={}",
-                        allboxes.len()
-                    );
-                }
-                return Err(DispatchError::callee_inline_unsupported(op_pc));
-            }
-            Err(error) => return Err(error),
-        }
-    }
     let unsupported_funcbox = residual_call_refused_up_front(
         ctx,
         call_opcode,
@@ -6007,10 +5714,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                 .into_iter()
                 .find(|(_, registered)| *registered == addr)
                 .map(|(p, _)| p);
-            let current = pyre_interpreter::call::current_eval_fn_addr();
             eprintln!(
-                "[subwalk-unsupported] pc={op_pc} {reason}={addr:#x} path={path:?} live={live:?} current_eval={current:#x} portal={}",
-                portal_entry_for_funcptr(addr)
+                "[subwalk-unsupported] pc={op_pc} {reason}={addr:#x} path={path:?} live={live:?}"
             );
         }
         return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
@@ -6108,14 +5813,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // whose 48-bit VA maps code at 0xaaab…/0xffff…).
     if func_ptr == 0 || majit_jitcode::codewriter::call::is_symbolic_fnaddr(func_ptr) {
         return Ok(decline_symbolic_or_pure(cannot_raise_pure, call_opcode));
-    }
-    // `get_eval_fn()(frame, None)` is not the portal-runner ABI. The
-    // intercept above promotes, retries ICT on the origportal stub, then
-    // `perform_portal_call_from_helper`. Reaching here with that pointer
-    // would `execute_varargs` EvalFn and return the frame as the result
-    // word. `box_bits` can miss a ConstInt that `box_value` still sees.
-    if portal_entry_for_funcptr(func_ptr) {
-        return Err(DispatchError::callee_inline_unsupported(op_pc));
     }
     // Same unsound-argument set the inline-subwalk gate consults above.
     // Top-level FBW (bridge retrace after a compiled-loop guard) used to
@@ -6369,6 +6066,18 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         } else {
             None
         };
+    // `execute_residual_call` and the `last_instr` publish ahead of it can
+    // minor-collect (`gctransform/shadowstack.py` `push_roots` / `pop_roots`).
+    // The copies in `inplace_list_journal` / `list_append_journal` are not
+    // roots; these owner roots are. The Ok arm re-reads from them before
+    // `fbw_list_journal_push_append`, the way the result slot is re-read
+    // from `residual_result_scope`.
+    let inplace_list_root = inplace_list_journal
+        .as_ref()
+        .and_then(|(lhs, _)| owner_root_if_gc(*lhs as usize));
+    let list_append_root = list_append_journal
+        .as_ref()
+        .and_then(|(list, _)| owner_root_if_gc(*list as usize));
     // `do_residual_call` (pyjitpl.py for CALL_MAY_FORCE_N /
     // CALL_LOOPINVARIANT_N / CALL_N) runs `executor.execute_varargs` for a void
     // call exactly like the value-returning shapes, applying the side effect
@@ -7767,12 +7476,24 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     match exec_result {
         Ok(mut result_i64) => {
             fbw_count_executed_residual(is_void, is_may_force);
+            // `residual_locals_roots` is already closed. Re-read the slot
+            // reserved above that bracket. The `i64` taken at `set` is
+            // not a root across a minor inside that close. The in-place
+            // list identity check below compares this live word to the
+            // receiver re-read from `inplace_list_root`.
+            if call_descr.result_type() == majit_ir::Type::Ref
+                && let (Some(scope), Some(index)) =
+                    (residual_result_scope.as_ref(), residual_result_index)
+            {
+                result_i64 = scope.get(index) as i64;
+            }
             // #57 (Finding #1): the in-place int-list extend committed; journal
             // its pre-extend length so an aborting walk's rollback rewinds it and
             // the deliver re-applies it exactly once.  `result_i64 == lhs`
             // confirms the in-place mutation (list `__iadd__`/`__imul__` return
             // self) rather than a fresh-object op that merely shared the slot.
             if let Some((lhs, len_before)) = inplace_list_journal {
+                let lhs = fbw_list_journal_live_receiver(lhs, &inplace_list_root);
                 if result_i64 as usize == lhs as usize {
                     fbw_list_journal_push_append(lhs, len_before);
                 }
@@ -7782,17 +7503,12 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             // the abort rollback rewinds it and the deliver re-applies exactly
             // once.  The append always mutates its receiver (void `0` result),
             // so no in-place `result == lhs` re-check is needed.
+            // Re-read the receiver from the owner root taken at capture:
+            // `execute_residual_call` is the realloc that can collect, and
+            // the copy is from-space (`gctransform/shadowstack.py`
+            // `push_roots` / `pop_roots`).
             if let Some((list, len_before)) = list_append_journal {
-                fbw_list_journal_push_append(list, len_before);
-            }
-            // `residual_locals_roots` is already closed. Re-read the slot
-            // reserved above that bracket. The `i64` taken at `set` is
-            // not a root across a minor inside that close.
-            if call_descr.result_type() == majit_ir::Type::Ref
-                && let (Some(scope), Some(index)) =
-                    (residual_result_scope.as_ref(), residual_result_index)
-            {
-                result_i64 = scope.get(index) as i64;
+                fbw_list_journal_push_append_from_root(list, len_before, &list_append_root);
             }
             // `result_box.value = result`. The hook births the op with this
             // value (`history.record_nospec` / `execute_and_record_varargs`).
@@ -8073,9 +7789,11 @@ pub(crate) fn do_not_in_trace_call_result<Sym: WalkSym>(
 /// through to the may-force residual, which is the non-standard vref path
 /// `optimize_jit_force_virtual` later folds when the box is a trace Virtual.
 ///
-/// A NULL / `vref_None` argument is `virtualref.py force_virtual_if_necessary`'s
-/// `if not inst: return inst`: the result is a known-null box, not a residual
-/// whose reconstruct later compiled `GUARD_CLASS`.
+/// A NULL / `vref_None` argument is not a recording-time fold:
+/// `_do_jit_force_virtual` still `PTR_EQ`s against `standard_box` and
+/// `implement_guard_value`s that result. `virtualref.py`
+/// `force_virtual_if_necessary` tests `if not inst: return inst` at
+/// execution of the residual helper.
 ///
 /// Missing concrete pointers for the `PTR_EQ` still fail loud: recording
 /// `CALL_MAY_FORCE_*` while PyPy would have returned `standard_box` is
@@ -8134,16 +7852,6 @@ pub(crate) fn walker_do_jit_force_virtual<Sym: WalkSym>(
         .trace_ctx
         .box_bits(vref_box)
         .filter(|&bits| !unresolved(bits));
-    // `virtualref.py force_virtual_if_necessary`: `if not inst: return inst`.
-    // `_do_jit_force_virtual` still PTR_EQ's a non-null non-standard box.
-    // A NULL / `vref_None` argument is that first line: the result is a
-    // known-null box so a later `GUARD_CLASS` does not compile a class
-    // load through the residual's reconstruct of this oopspec.
-    if vref_concrete == Some(0) {
-        let null = ctx.trace_ctx.const_null();
-        write_residual_call_result_to_dst(ctx, pc, dst, dst_bank, null)?;
-        return Ok(Some(DispatchOutcome::Continue));
-    }
     let standard_concrete = ctx
         .trace_ctx
         .box_bits(standard_box)
@@ -9203,19 +8911,6 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         args,
         false,
     )?;
-    if recorded_residual.portal_perform_call {
-        if recorded_residual.raised {
-            let Some(exc) = ctx.last_exc_value() else {
-                return Err(DispatchError::callee_inline_unsupported(op.pc));
-            };
-            let exc_concrete = ctx.last_exc_value_concrete();
-            return Ok(OperatorTailResidual::Raised((
-                DispatchOutcome::SubRaise { exc, exc_concrete },
-                op.next_pc,
-            )));
-        }
-        return Ok(OperatorTailResidual::Returned(recorded_residual.recorded));
-    }
     ctx.live_after_jit_pc = op.next_pc;
     if emit_guard_not_forced {
         ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
@@ -10451,7 +10146,7 @@ fn try_perform_call<Sym: WalkSym>(
     if jitcode.jitdriver_sd().is_some() {
         // Portal jitcode. `pyjitpl.py` `newframe` increments
         // `portal_call_depth`; this helper walk cannot host that frame.
-        // The EvalFn residual rebuilds greens/reds through
+        // `recursive_call_*` rebuilds greens/reds through
         // `_opimpl_recursive_call`.
         return Ok(None);
     }
@@ -10514,7 +10209,6 @@ struct RecordedResidual {
     is_list_wb: bool,
     raised: bool,
     can_raise: bool,
-    portal_perform_call: bool,
 }
 
 struct ResidualHookState {
@@ -10897,15 +10591,6 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
             }
         }
     };
-    if let ResidualExecOutcome::PortalPerformCall { result } = resid_exec {
-        return Ok(RecordedResidual {
-            recorded: OpRef::NONE,
-            is_list_wb: false,
-            raised: result.is_err(),
-            can_raise,
-            portal_perform_call: true,
-        });
-    }
     let (recorded, is_list_wb, posted) = if hook_state.ran {
         (hook_state.recorded, hook_state.is_list_wb, true)
     } else {
@@ -10933,7 +10618,6 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
     let can_raise = can_raise && recorded.inline_const_to_value().is_none();
     let raised = match resid_exec {
         ResidualExecOutcome::Executed(result) => result.is_err(),
-        ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         ResidualExecOutcome::Declined(cause) => {
             // The call op is recorded. A symbolic fnaddr must not stay in
             // it: the backend would emit a call to the hash. Cut back to
@@ -10994,7 +10678,6 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
         is_list_wb,
         raised,
         can_raise,
-        portal_perform_call: false,
     })
 }
 
@@ -12221,16 +11904,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         let is_list_wb = recorded_residual.is_list_wb;
         let resid_raised = recorded_residual.raised;
         let can_raise = recorded_residual.can_raise;
-        if recorded_residual.portal_perform_call {
-            if resid_raised {
-                let Some(exc) = ctx.last_exc_value() else {
-                    return Err(DispatchError::callee_inline_unsupported(op.pc));
-                };
-                let exc_concrete = ctx.last_exc_value_concrete();
-                return Ok((DispatchOutcome::SubRaise { exc, exc_concrete }, op.next_pc));
-            }
-            return Ok((DispatchOutcome::Continue, op.next_pc));
-        }
         // pyjitpl.py `metainterp.generate_guard(rop.GUARD_NOT_FORCED)`
         // — unconditionally on the forces-virtual-or-virtualizable branch.
         // The walker omits the `vable_after_residual_call(funcbox)`
@@ -13672,16 +13345,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         let is_list_wb = recorded_residual.is_list_wb;
         let resid_raised = recorded_residual.raised;
         let can_raise = recorded_residual.can_raise;
-        if recorded_residual.portal_perform_call {
-            if resid_raised {
-                let Some(exc) = ctx.last_exc_value() else {
-                    return Err(DispatchError::callee_inline_unsupported(op.pc));
-                };
-                let exc_concrete = ctx.last_exc_value_concrete();
-                return Ok((DispatchOutcome::SubRaise { exc, exc_concrete }, op.next_pc));
-            }
-            return Ok((DispatchOutcome::Continue, op.next_pc));
-        }
         if emit_guard_not_forced {
             ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
             walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
@@ -13894,16 +13557,6 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
         let is_list_wb = recorded_residual.is_list_wb;
         let resid_raised = recorded_residual.raised;
         let can_raise = recorded_residual.can_raise;
-        if recorded_residual.portal_perform_call {
-            if resid_raised {
-                let Some(exc) = ctx.last_exc_value() else {
-                    return Err(DispatchError::callee_inline_unsupported(op.pc));
-                };
-                let exc_concrete = ctx.last_exc_value_concrete();
-                return Ok((DispatchOutcome::SubRaise { exc, exc_concrete }, op.next_pc));
-            }
-            return Ok((DispatchOutcome::Continue, op.next_pc));
-        }
         if emit_guard_not_forced {
             ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
             walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
@@ -14515,7 +14168,7 @@ mod tests {
             "the fixture needs a live colour and a dead colour"
         );
 
-        let mut miframe = majit_metainterp::MIFrame::new(jitcode, 0);
+        let miframe = majit_metainterp::MIFrame::new(jitcode, 0);
         let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
         let live_box = OpRef::input_arg_ref(0);
         let live_ptr = pyre_object::w_none() as usize;
@@ -14534,7 +14187,6 @@ mod tests {
         assert!(
             fill_abort_miframe_register_banks(
                 &tc,
-                &mut miframe,
                 &mut banks,
                 &regs_i,
                 &regs_r,
@@ -14551,24 +14203,20 @@ mod tests {
             banks.registers_r[1].is_none(),
             "a non-live Ref colour with a stale concrete must stay unset"
         );
-        assert!(
-            miframe.ref_regs[0].is_none(),
-            "a concrete colour lives on the bank, not as a virtual MIFrame box"
-        );
     }
 
-    /// A live colour whose box has no concrete stays that box on the
-    /// MIFrame. `_copy_data_from_miframe` copies every non-None box;
-    /// declining the whole frame is not a missing-concrete path.
+    /// A live colour whose box has no recoverable concrete refuses the
+    /// image. `_copy_data_from_miframe` (`blackhole.py`) copies
+    /// `box.getref_base()`; an unstamped FrontendOp reads as NULL.
     #[test]
-    fn fill_abort_miframe_keeps_a_virtual_ref_box() {
+    fn fill_abort_miframe_refuses_a_virtual_ref_box() {
         pyre_interpreter::module::thread::ensure_runtime_thread();
         let mut builder = majit_metainterp::JitCodeBuilder::new();
         builder.load_const_r_value(0, 0);
         let jitcode = std::sync::Arc::new(builder.finish());
         assert!(jitcode.num_regs_r() >= 1, "the fixture needs a live colour");
 
-        let mut miframe = majit_metainterp::MIFrame::new(jitcode, 0);
+        let miframe = majit_metainterp::MIFrame::new(jitcode, 0);
         let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
         let live_box = OpRef::input_arg_ref(0);
         let regs_r = RegisterBank::new([live_box]);
@@ -14577,9 +14225,8 @@ mod tests {
         let tc = TraceCtx::for_test_types(&[Type::Ref]);
         let frame_state = WalkFrameState::new(WalkFrameStateData::default());
         assert!(
-            fill_abort_miframe_register_banks(
+            !fill_abort_miframe_register_banks(
                 &tc,
-                &mut miframe,
                 &mut banks,
                 &regs_i,
                 &regs_r,
@@ -14588,16 +14235,11 @@ mod tests {
                 &frame_state,
                 None,
             ),
-            "a virtual live colour must still yield an image"
+            "a live colour with no recoverable concrete must refuse the image"
         );
         assert!(
             banks.registers_r[0].is_none(),
-            "a virtual colour has no concrete bank word"
-        );
-        assert_eq!(
-            miframe.ref_regs[0],
-            Some(live_box),
-            "the virtual box stays on the MIFrame"
+            "a refused colour must not leave a zeroed bank word"
         );
     }
 

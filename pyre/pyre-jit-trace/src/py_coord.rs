@@ -144,14 +144,46 @@ fn python_call_ending_at(jitcode_index: i32, pc: usize) -> Option<(usize, usize)
 ///
 /// The `forward_py_pc` twin names the CALL (or a cache word inside it).
 /// Interpreter hand-off uses `next_instr`-style lasti, so the coordinate is
-/// [`crate::pyjitpl::resume_py_pc_after_python_call`] of the CALL's
-/// containing Python pc — cache words skip forward, a CALL opcode
-/// fallthroughs, and a run already re-keyed onto the next opcode stays.
+/// [`crate::pyjitpl::resume_py_pc_after_python_call`] of the emitting
+/// opcode — a completed LOAD_ATTR / BINARY_OP / CALL fallthroughs.
+/// Skeleton metadata with an empty floor may still attribute the residual
+/// itself to a CALL's successor (`resume_py_pc_after_residual_live_uses_fallthrough_twin`);
+/// stay there so that successor is not skipped
+/// (`blackhole.py` `_copy_data_from_miframe`). Production re-keys only the
+/// trailing `-live-` (`flatten.rs` `pc_run_insn_pos`).
 fn after_call_resume_py_pc(jitcode_index: i32, pc: usize) -> Option<u32> {
     let pjc = crate::state::pyjitcode_for_jitcode_index(jitcode_index)?;
     let (_, call_py) = python_call_ending_at(jitcode_index, pc)?;
     let code = unsafe { &*pjc.code_ptr };
+    if pjc.metadata.py_floor_by_jit_pc.is_empty() {
+        return Some(resume_py_pc_after_python_call_empty_floor(code, call_py) as u32);
+    }
     Some(crate::pyjitpl::resume_py_pc_after_python_call(code, call_py) as u32)
+}
+
+/// Skeleton/fixture twin of [`crate::pyjitpl::resume_py_pc_after_python_call`]:
+/// a non-CALL owner stays put so a CALL residual whose `py_exact` was
+/// attributed to the successor is not skipped again.
+fn resume_py_pc_after_python_call_empty_floor(
+    code: &pyre_interpreter::CodeObject,
+    containing_py: usize,
+) -> usize {
+    use pyre_interpreter::bytecode::Instruction;
+    match pyre_interpreter::decode_instruction_at(code, containing_py) {
+        Some((
+            Instruction::ExtendedArg
+            | Instruction::Resume { .. }
+            | Instruction::Nop
+            | Instruction::Cache
+            | Instruction::NotTaken,
+            _,
+        )) => crate::jitcode_dispatch::skip_python_trivia_forward(code, containing_py),
+        Some((
+            Instruction::Call { .. } | Instruction::CallKw { .. } | Instruction::CallFunctionEx,
+            _,
+        )) => crate::pyjitpl::semantic_fallthrough_pc(code, containing_py),
+        _ => containing_py,
+    }
 }
 
 /// Containing Python pc of the CALL a resume word sits immediately after.
@@ -171,8 +203,8 @@ pub(crate) fn call_site_py_pc_for_resume_word(jitcode_index: i32, pc_word: i32) 
 ///
 /// A word that is the byte after a Python-call jitcode op is the caller's
 /// `in_a_call` / `after_residual_call` resume (`MIFrame.pc`). That maps to
-/// the CALL's semantic fallthrough, not the containing CALL / cache word
-/// the `forward_py_pc` twin reports.
+/// the emitting opcode's semantic fallthrough, not the containing CALL /
+/// LOAD_ATTR / cache word the `forward_py_pc` twin reports.
 ///
 /// Every other word reads the codewriter-built `forward_py_pc` twin first.
 /// Empty-twin JitCodes and negative sentinel words resolve through the

@@ -33,13 +33,14 @@ pub fn semantic_fallthrough_pc(code: &CodeObject, pc: usize) -> usize {
     }
 }
 
-/// Interpreter lasti after a Python-call jitcode op.
+/// Interpreter lasti after a completed jitcode call.
 ///
-/// `semantic_fallthrough_pc` always advances one word first. When the
-/// containing Python pc is already the next real opcode (the residual's
-/// `py_exact` run was re-keyed onto the fallthrough), that extra step
-/// skips the first instruction after the CALL. Cache words inside the
-/// CALL still need a trivia skip; a CALL opcode still needs fallthrough.
+/// `blackhole.py` `_copy_data_from_miframe` and `resume.py`
+/// `blackhole_from_resumedata` resume at the jitcode pc past the call.
+/// Mapping that word onto the Python opcode that emitted the call would
+/// re-run an already-executed LOAD_ATTR / BINARY_OP / CALL against a
+/// consumed stack. Trivia inside a CALL still skips forward; every other
+/// real opcode fallthroughs the same way a CALL does.
 pub fn resume_py_pc_after_python_call(code: &CodeObject, containing_py: usize) -> usize {
     match pyre_interpreter::decode_instruction_at(code, containing_py) {
         Some((
@@ -50,10 +51,51 @@ pub fn resume_py_pc_after_python_call(code: &CodeObject, containing_py: usize) -
             | Instruction::NotTaken,
             _,
         )) => crate::jitcode_dispatch::skip_python_trivia_forward(code, containing_py),
-        Some((
-            Instruction::Call { .. } | Instruction::CallKw { .. } | Instruction::CallFunctionEx,
-            _,
-        )) => semantic_fallthrough_pc(code, containing_py),
-        _ => containing_py,
+        Some(_) => semantic_fallthrough_pc(code, containing_py),
+        None => containing_py,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyre_interpreter::bytecode::Instruction;
+
+    fn first_pc(code: &CodeObject, pred: impl Fn(&Instruction) -> bool) -> usize {
+        for pc in 0..code.instructions.len() {
+            if let Some((ins, _)) = pyre_interpreter::decode_instruction_at(code, pc) {
+                if pred(&ins) {
+                    return pc;
+                }
+            }
+        }
+        panic!("opcode not found");
+    }
+
+    /// A completed LOAD_ATTR / BINARY_OP helper must hand the interpreter
+    /// the successor (`blackhole.py` `_copy_data_from_miframe` /
+    /// `resume.py` `blackhole_from_resumedata`). Staying on the opcode
+    /// re-runs it against a consumed stack.
+    #[test]
+    fn resume_py_pc_after_python_call_fallthroughs_completed_non_call() {
+        pyre_interpreter::module::thread::ensure_runtime_thread();
+
+        let code = pyre_interpreter::compile_exec("x.a").expect("x.a should compile");
+        let load_attr = first_pc(&code, |i| matches!(i, Instruction::LoadAttr { .. }));
+        let want = semantic_fallthrough_pc(&code, load_attr);
+        assert_ne!(
+            want, load_attr,
+            "LOAD_ATTR at {load_attr} must have a distinct fallthrough"
+        );
+        assert_eq!(resume_py_pc_after_python_call(&code, load_attr), want);
+
+        let code = pyre_interpreter::compile_exec("a + b").expect("a + b should compile");
+        let binop = first_pc(&code, |i| matches!(i, Instruction::BinaryOp { .. }));
+        let want = semantic_fallthrough_pc(&code, binop);
+        assert_ne!(
+            want, binop,
+            "BINARY_OP at {binop} must have a distinct fallthrough"
+        );
+        assert_eq!(resume_py_pc_after_python_call(&code, binop), want);
     }
 }

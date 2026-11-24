@@ -15772,7 +15772,8 @@ mod tests {
                     pc: live_pc,
                     values: helper_values,
                 },
-            ],
+            ]
+            .into(),
             // [vable, last_instr, pycode, valuestackdepth, debugdata]
             virtualizable_boxes: vec![
                 RebuiltValue::Const(majit_ir::Const::from_gcref(majit_ir::GcRef(frame_ptr))),
@@ -15782,11 +15783,12 @@ mod tests {
                 ))),
                 RebuiltValue::Const(majit_ir::Const::Int(2)),
                 RebuiltValue::Const(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL)),
-            ],
-            virtualref_values: Vec::new(),
+            ]
+            .into(),
+            virtualref_values: Vec::new().into(),
             storage: None,
             num_failargs: 0,
-            fail_arg_types: Vec::new(),
+            fail_arg_types: Vec::new().into(),
         };
 
         let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);
@@ -15979,7 +15981,8 @@ mod tests {
                     pc: live_pc,
                     values: helper_values,
                 },
-            ],
+            ]
+            .into(),
             virtualizable_boxes: vec![
                 RebuiltValue::Const(majit_ir::Const::from_gcref(majit_ir::GcRef(frame_ptr))),
                 RebuiltValue::Const(majit_ir::Const::Int(0)),
@@ -15988,11 +15991,12 @@ mod tests {
                 ))),
                 RebuiltValue::Const(majit_ir::Const::Int(2)),
                 RebuiltValue::Const(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL)),
-            ],
-            virtualref_values: Vec::new(),
+            ]
+            .into(),
+            virtualref_values: Vec::new().into(),
             storage: None,
             num_failargs: 0,
-            fail_arg_types: Vec::new(),
+            fail_arg_types: Vec::new().into(),
         };
 
         let mut reader = BridgeVirtualCache::new(4, crate::descr::make_array_descr);

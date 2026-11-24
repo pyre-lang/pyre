@@ -7147,12 +7147,14 @@ impl CallControl {
         // / `rffi.sizeof(ARRAY.OF)` on the target. A spelling round-trip
         // through `get_type_flag("usize")` uses the pointer word, which
         // is 4 on wasm32, while `rffi.sizeof(Unsigned)` is
-        // `target_signed_size()` (8).
-        if !is_struct
-            && let Some(arr) = arr
-            && let Some(sz) = array_item_size_of_lltype(&arr.OF)
-        {
-            item_size = sz;
+        // `target_signed_size()` (8). That sizeof is the GC-array stride
+        // of Python ints (`GcArray(Unsigned)`). A raw nolength `CArray`
+        // of the same OF is a `Vec` item buffer (`rrustvec.rs`
+        // `rust_vec_lltype` / `jtransform.rs` `rust_vec_item_array`):
+        // items are one pointer word (`VecItemKind::size_align`,
+        // `rvec.rs` `ITEM_SIZE_{I,R}`).
+        if !is_struct {
+            item_size = arraydescr_item_size(arr, item_size);
         }
         // descr.py — `concrete_type='f'` when the element OF is
         // Float or SingleFloat.  A SingleFloat (`f32`) array element is
@@ -18535,6 +18537,31 @@ pub(crate) fn array_item_size_of_lltype(
     }
 }
 
+/// Item stride of `cpu.arraydescrof(ARRAY)` after `get_type_flag` has
+/// answered `spelling_size`.
+///
+/// `descr.py get_array_descr` uses `symbolic.get_array_token` =
+/// `rffi.sizeof(ARRAY.OF)` for a GC ARRAY. On wasm32 that sizeof for
+/// `Unsigned` is `target_signed_size()` (Python `lltype.Unsigned`),
+/// while a pointer word is 4. A raw `CArray` is the `Vec` item buffer
+/// (`rlist.py` resizable items / `rrustvec.rs`): keep the spelling
+/// size (`get_type_flag("usize")`, `VecItemKind::size_align`).
+pub(crate) fn arraydescr_item_size(
+    array: Option<&crate::translator::rtyper::lltypesystem::lltype::Array>,
+    spelling_size: usize,
+) -> usize {
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+    match array {
+        Some(arr)
+            if arr._gckind == GcKind::Gc
+                && let Some(sz) = array_item_size_of_lltype(&arr.OF) =>
+        {
+            sz
+        }
+        _ => spelling_size,
+    }
+}
+
 /// Owner spelling of an rtyper tuple GcStruct: `tuple{n}<s0,s1,…>`,
 /// each `s_i` the `try_array_item_spelling` of that item lltype.
 /// `None` when `s` is not a `tuple_struct_items` match, or any item has
@@ -20568,6 +20595,50 @@ mod tests {
         );
         assert_eq!(ad.base_size(), array_items_base(word, item));
         assert!(!ad.is_item_signed());
+    }
+
+    /// A raw `CArray(Unsigned)` is a `Vec` item buffer
+    /// (`jtransform.rs` `rust_vec_item_array`). Its stride is the pointer
+    /// word (`get_type_flag("usize")` / `VecItemKind::size_align`), not
+    /// `rffi.sizeof(Unsigned)` (`target_signed_size()` on wasm32).
+    #[test]
+    fn arraydescrof_carray_unsigned_strides_by_the_pointer_word() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let cc = CallControl::new();
+        let arr = rffi::CArray(LowLevelType::Unsigned);
+        let descr = cc.arraydescrof_array(&arr);
+        let ad = descr
+            .as_array_descr()
+            .expect("arraydescrof_array must answer an ArrayDescr");
+        let word = crate::layout::target_word_size();
+        assert_eq!(ad.item_size(), word);
+        assert_eq!(
+            ad.item_size(),
+            get_type_flag("usize", &HashSet::new()).2,
+            "raw Vec items follow get_type_flag(\"usize\"), not sizeof(Unsigned)"
+        );
+        assert_eq!(ad.base_size(), 0);
+        assert!(!ad.is_item_signed());
+    }
+
+    /// wasm32: `get_type_flag("usize")` is 4 and `sizeof(Unsigned)` is 8.
+    /// `arraydescr_item_size` must keep the spelling size on a raw CArray
+    /// and the sizeof on a GcArray, or `setarrayitem_raw` writes past a
+    /// `Vec<GCREF>` buffer (`rvec.rs` `ll_vec_setitem_fast_r`).
+    #[test]
+    fn arraydescr_item_size_raw_carray_keeps_spelling_when_sizeof_unsigned_is_wider() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let raw = rffi::CArray(LowLevelType::Unsigned);
+        let gc = Array::gc(LowLevelType::Unsigned);
+        let spelling = 4;
+        assert_eq!(arraydescr_item_size(Some(&raw), spelling), spelling);
+        assert_eq!(
+            arraydescr_item_size(Some(&gc), spelling),
+            array_item_size_of_lltype(&LowLevelType::Unsigned).expect("sizeof Unsigned")
+        );
+        assert_eq!(arraydescr_item_size(None, spelling), spelling);
     }
 
     /// `descr.py get_array_descr` over `GcArray(SingleFloat)`: the item is

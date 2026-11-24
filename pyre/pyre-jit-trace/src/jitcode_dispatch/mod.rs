@@ -3634,9 +3634,7 @@ pub enum DispatchError {
     /// Internal yield from one heap-owned sub-walk frame to the explicit
     /// sub-walk driver.  [`SubWalkDriver::drive`] consumes it by pushing the
     /// pending callee and continuing the same `_interpret` loop.  Nested
-    /// helpers yield from [`run_sub_jitcode_walk`]; a helper residual that
-    /// `MetaInterp.perform_call`s a portal Python frame yields from
-    /// [`perform_portal_call_from_helper`].  RPython's `_interpret` gets the
+    /// helpers yield from [`run_sub_jitcode_walk`].  RPython's `_interpret` gets the
     /// same transition by changing `framestack[-1]` in its single driver loop.
     SubWalkSuspended { pc: usize },
     /// `inline_call_r_r/dR>r`'s callee surfaced
@@ -5061,8 +5059,6 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     let raised = match exec {
         ResidualExecOutcome::Executed(Ok(_)) => 0i64,
         ResidualExecOutcome::Executed(Err(exc)) => exc,
-        ResidualExecOutcome::PortalPerformCall { result: Ok(_) } => 0i64,
-        ResidualExecOutcome::PortalPerformCall { result: Err(exc) } => exc,
         ResidualExecOutcome::Declined(cause) => {
             fbw_state::fbw_mark_unjournaled_effect(cause);
             let recorded =
@@ -5568,9 +5564,8 @@ fn dispatch_recursive_call<Sym: WalkSym>(
 }
 
 /// `_opimpl_recursive_call` / `do_recursive_call` after greens and reds
-/// are already boxes. The EvalFn residual rebuilds those boxes from the
-/// live helper-ABI frame and enters here so it never `execute_varargs`s
-/// the process evaluator.
+/// are already boxes. `dispatch_recursive_call` reads those boxes from the
+/// `recursive_call_*` op (`call.py guess_call_kind` `'recursive'`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recursive_call_from_green_red_boxes<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -5701,7 +5696,6 @@ pub(super) fn recursive_call_from_green_red_boxes<Sym: WalkSym>(
     }
     let raised = match exec {
         ResidualExecOutcome::Executed(result) => result.is_err(),
-        ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         ResidualExecOutcome::Declined(cause) => {
             fbw_state::fbw_mark_unjournaled_effect(cause);
             false
@@ -5754,6 +5748,10 @@ pub fn step<Sym: WalkSym>(
         &mut ctx.live_after_jit_pc,
     ) {
         return Err(error);
+    }
+    #[cfg(test)]
+    if let Some(result) = inline_call::maybe_test_keep_residual_nested_abort(ctx, pc, op.next_pc) {
+        return result;
     }
     if ctx.is_top_level {
         ctx.session.borrow_mut().recording_opcode_position = op.pc;
@@ -8663,12 +8661,6 @@ pub(crate) enum ResidualDecline {
 pub(crate) enum ResidualExecOutcome {
     Executed(Result<i64, i64>),
     Declined(ResidualDecline),
-    /// `MetaInterp.perform_call` of the portal from a helper EvalFn residual.
-    /// The callee walk already recorded the body (or CALL_ASSEMBLER); do not
-    /// also record the EvalFn `CallMayForce`.
-    PortalPerformCall {
-        result: Result<i64, i64>,
-    },
 }
 
 /// `pyjitpl.py _get_list_of_active_boxes` parity for the
@@ -9570,6 +9562,20 @@ impl InlineParentFrame {
         self.registers_f = Some(registers_f.clone());
         self.frame_state = Some(frame_state.clone());
         self
+    }
+
+    /// Same paused `MIFrame` image (`WalkFrameState::ptr_eq`).
+    ///
+    /// `helper_activation_already_on_framestack` / `attach_live_caller`
+    /// clone this Rc when the caller pauses (`MetaInterp.newframe`).
+    /// `_ensure_parent_resumedata` (`opencoder.py`) numbers each framestack
+    /// level once, so a helper that recurses through itself (or A inlines B
+    /// inlines A) keeps both activations.
+    fn same_activation(&self, other: &Self) -> bool {
+        match (self.frame_state.as_ref(), other.frame_state.as_ref()) {
+            (Some(left), Some(right)) => left.ptr_eq(right),
+            _ => false,
+        }
     }
 
     fn with_caller_py_pc(mut self, jitcode_index: u32, call_jit_pc: usize) -> Self {
@@ -11612,7 +11618,6 @@ fn direct_libffi_call<Sym: WalkSym>(
     }
     let resid_raised = match resid_exec {
         ResidualExecOutcome::Executed(result) => result.is_err(),
-        ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         ResidualExecOutcome::Declined(cause) => {
             fbw_abort_nested_unjournaled_residual(ctx, pc, Some(cause))?;
             fbw_mark_unjournaled_effect(cause);
@@ -11887,7 +11892,6 @@ fn direct_call_release_gil<Sym: WalkSym>(
     // the walk-end no-replay commit must stay off for this trace.
     let resid_raised = match resid_exec {
         ResidualExecOutcome::Executed(result) => result.is_err(),
-        ResidualExecOutcome::PortalPerformCall { result } => result.is_err(),
         ResidualExecOutcome::Declined(cause) => {
             fbw_abort_nested_unjournaled_residual(ctx, pc, Some(cause))?;
             fbw_mark_unjournaled_effect(cause);

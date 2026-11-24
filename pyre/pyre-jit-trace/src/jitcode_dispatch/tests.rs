@@ -2234,6 +2234,82 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     );
 }
 
+/// `descroperation.py _make_binop_impl` / `call.py get_jitcode` store
+/// `getfunctionptr` so `blackhole.py bhimpl_inline_call_r_r` native-calls
+/// the helper. The not-taken arm of `sub`'s `is_not_implemented`
+/// `goto_if_not` is `sub_impl`; remaining from that live marker must not
+/// fold `sub_impl`'s body blockers.
+#[test]
+fn sub_not_implemented_resume_does_not_reach_a_blocker() {
+    fn assert_callable(name: &str) {
+        let jc = crate::jitcode_runtime::named_jitcode(name)
+            .unwrap_or_else(|| panic!("{name} must be a discovered jitcode"));
+        assert!(
+            majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr),
+            "{name} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
+        );
+    }
+    assert_callable("sub");
+    assert_callable("sub_impl");
+    assert_callable("add");
+    assert_callable("add_impl");
+    assert_callable("floordiv");
+
+    let sub = crate::jitcode_runtime::named_jitcode("sub").expect("sub");
+    let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
+    let not_impl = ops
+        .iter()
+        .find(|op| inline_call_callee_name(&sub.code, op) == Some("is_not_implemented"))
+        .expect("sub inline_call of is_not_implemented");
+    let resume_pc = ops
+        .iter()
+        .find(|op| op.opname == "live" && op.pc > not_impl.pc)
+        .map(|op| op.pc)
+        .expect("live marker after is_not_implemented");
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(sub.index(), resume_pc, None),
+        "sub resume at the live marker after is_not_implemented must not reach a blocker"
+    );
+
+    let crl = crate::jitcode_runtime::named_jitcode("compute_range_length")
+        .or_else(|| {
+            crate::jitcode_runtime::pathed_jitcode(
+                "pyre_interpreter::builtins::compute_range_length",
+            )
+        })
+        .expect("compute_range_length");
+    let crl_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&crl.code).collect();
+    let first_sub = crl_ops
+        .iter()
+        .find(|op| inline_call_callee_name(&crl.code, op) == Some("sub"))
+        .expect("compute_range_length inline_call of sub");
+    let after_sub = crl_ops
+        .iter()
+        .find(|op| op.opname == "live" && op.pc > first_sub.pc)
+        .map(|op| op.pc)
+        .expect("live marker after first sub");
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(crl.index(), after_sub, None),
+        "compute_range_length remaining after sub must not reach a blocker"
+    );
+
+    let add = crate::jitcode_runtime::named_jitcode("add").expect("add");
+    let add_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&add.code).collect();
+    let shortcut_add = add_ops
+        .iter()
+        .find(|op| inline_call_callee_name(&add.code, op) == Some("shortcut_add"))
+        .expect("add inline_call of shortcut_add");
+    let after_shortcut = add_ops
+        .iter()
+        .find(|op| op.opname == "live" && op.pc > shortcut_add.pc)
+        .map(|op| op.pc)
+        .expect("live marker after shortcut_add");
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(add.index(), after_shortcut, None),
+        "add remaining after shortcut_add must not fold add_impl body blockers"
+    );
+}
+
 /// Resume does not treat a residual whose funcbox register is a runtime-only
 /// unknown as a blocker: `ResumeDataDirectReader.consume_one_section`
 /// restores it. Whole-body admission already agreed.
@@ -2623,6 +2699,169 @@ fn plain_guard_resume_keeps_jump_live_instead_of_opcode_start() {
         super::resume_snapshot::plain_guard_resume_jitcode_pc(&pyjit, 9),
         6,
         "a capture at the goto itself still walks back one `-live-`",
+    );
+}
+
+/// A `GUARD_VALUE` recorded at a helper residual before `execute_varargs`
+/// belongs to the CALL (`pyjitpl.py` `generate_guard(resumepc=orgpc)` /
+/// `capture_resumedata`). The trailing `-live-` is the
+/// `after_residual_call=True` coordinate; adopting it would skip the
+/// unexecuted call (`blackhole.py` `_copy_data_from_miframe`).
+#[test]
+fn helper_plain_guard_resume_pc_does_not_use_trailing_live() {
+    let live = crate::state::op_live();
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in the insns table");
+    let residual = [residual_byte, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+
+    // [preceding -live-][residual_call][trailing -live-]
+    let mut code = vec![live, 0, 0];
+    let call_pc = code.len();
+    code.extend_from_slice(&residual);
+    let trailing_pc = code.len();
+    code.extend_from_slice(&[live, 0, 0]);
+    let preceding_pc = 0usize;
+
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("helper_plain_guard_preceding_live");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([preceding_pc, call_pc, trailing_pc].into_iter().collect()),
+        c_num_regs_i: 1,
+        c_num_regs_r: 1,
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+
+    assert_eq!(
+        super::helper_call_trailing_live(&pyjit, call_pc),
+        Some(trailing_pc),
+        "after_residual_call=True coordinate is the trailing -live-",
+    );
+    let plain = super::helper_plain_guard_resume_pc(&pyjit, call_pc);
+    assert_ne!(
+        plain,
+        Some(trailing_pc),
+        "generate_guard(resumepc=orgpc) must not adopt the post-call -live-",
+    );
+    assert!(
+        plain.is_some_and(|pc| pc <= call_pc),
+        "plain guard resumes at or before the unexecuted call, got {plain:?}"
+    );
+
+    // Residual with no preceding -live-: refuse rather than skip the call.
+    let mut code = residual.to_vec();
+    let call_pc = 0usize;
+    let trailing_pc = code.len();
+    code.extend_from_slice(&[live, 0, 0]);
+    let runtime_jc =
+        majit_metainterp::jitcode::JitCode::new("helper_plain_guard_no_preceding_live");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([call_pc, trailing_pc].into_iter().collect()),
+        c_num_regs_i: 1,
+        c_num_regs_r: 1,
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+
+    assert_eq!(
+        super::helper_call_trailing_live(&pyjit, call_pc),
+        Some(trailing_pc),
+    );
+    assert_eq!(
+        super::helper_plain_guard_resume_pc(&pyjit, call_pc),
+        None,
+        "a missing pre-call -live- must not fall back to the trailing marker",
+    );
+
+    // Live, then a non-live op, then the CALL: `get_live_vars_info` at the
+    // CALL `_missing_liveness`s (`jitcode.py`). The last `-live-` at or
+    // before the CALL is the Python-path `live_before_jit_pc`; the trailing
+    // marker would skip the unexecuted call.
+    let int_copy_byte = *insns_opname_to_byte()
+        .get("int_copy/i>i")
+        .expect("`int_copy/i>i` must be in the insns table");
+    let mut code = vec![live, 0, 0, int_copy_byte, 0, 0];
+    let preceding_pc = 0usize;
+    let copy_pc = 3usize;
+    let call_pc = code.len();
+    code.extend_from_slice(&residual);
+    let trailing_pc = code.len();
+    code.extend_from_slice(&[live, 0, 0]);
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("helper_plain_guard_distant_live");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some(
+            [preceding_pc, copy_pc, call_pc, trailing_pc]
+                .into_iter()
+                .collect(),
+        ),
+        c_num_regs_i: 1,
+        c_num_regs_r: 1,
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+
+    assert_eq!(
+        super::helper_call_trailing_live(&pyjit, call_pc),
+        Some(trailing_pc),
+    );
+    assert_eq!(
+        super::helper_plain_guard_resume_pc(&pyjit, call_pc),
+        Some(preceding_pc),
+        "a non-adjacent pre-call -live- is live_before, not the trailing marker",
+    );
+}
+
+/// `try_walker_inline_object_new` dest-writes through `write_ref_reg`.
+/// `make_result_of_lastop` (`pyjitpl.py`) still populated dest, so the next
+/// opcode's abort (`ForceQuasiImmutable` in STORE_GLOBAL of the instance)
+/// must not rewind to the CALL (`_get_opimpl_method` already advanced
+/// `MIFrame.pc`). Without the stamp, dest occupies the callable colour and
+/// blackhole re-enters the CALL.
+#[test]
+fn abort_latch_does_not_rerun_object_new_after_dest_write() {
+    const CALL_PC: usize = 497;
+    const NEXT_PC: usize = 506;
+    const STORE_GLOBAL_PC: usize = 556;
+
+    let state = WalkFrameState::default();
+    state.borrow_mut().residual_call_next_pc = Some(NEXT_PC);
+    state.borrow_mut().residual_call_pc = Some(CALL_PC);
+    {
+        let mut data = state.borrow_mut();
+        if let Some(pc) = data.residual_call_pc.take() {
+            data.unpopulated_residual_call_pc = Some(pc);
+        }
+        data.residual_call_next_pc = None;
+        data.residual_dest_written = false;
+    }
+    assert_eq!(
+        abort_latch_resume_pc_from_state(&state.borrow(), STORE_GLOBAL_PC),
+        CALL_PC,
+        "unstamped object.__new__ dest must rewind to the CALL"
+    );
+
+    let state = WalkFrameState::default();
+    state.borrow_mut().residual_call_next_pc = Some(NEXT_PC);
+    state.borrow_mut().residual_call_pc = Some(CALL_PC);
+    note_residual_dest_populated_in_state(&mut state.borrow_mut(), true);
+    {
+        let mut data = state.borrow_mut();
+        if let Some(pc) = data.residual_call_pc.take() {
+            data.unpopulated_residual_call_pc = Some(pc);
+        }
+        data.residual_call_next_pc = None;
+        data.residual_dest_written = false;
+    }
+    assert_eq!(
+        abort_latch_resume_pc_from_state(&state.borrow(), STORE_GLOBAL_PC),
+        STORE_GLOBAL_PC,
+        "stamped object.__new__ dest must resume at STORE_GLOBAL, not the CALL"
     );
 }
 
@@ -4865,26 +5104,6 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
         "constructor CALL_ASSEMBLER numbers the Python caller then descr_call's resume stand-in"
     );
     let _ = frame;
-}
-
-/// `portal_entry_for_funcptr` is `guess_call_kind` / `jitdriver_sd_from_portal_runner_ptr`:
-/// the live `EVAL_OVERRIDE` word is the portal entry. `OnceLock` cannot
-/// register a second evaluator, so this compares against the process word.
-#[test]
-fn portal_entry_for_funcptr_matches_live_eval_override() {
-    let current = pyre_interpreter::call::current_eval_fn_addr() as i64;
-    assert!(
-        super::residual_call::portal_entry_for_funcptr(current),
-        "the live evaluator word is the portal entry"
-    );
-    assert!(!super::residual_call::portal_entry_for_funcptr(0));
-    let plain = pyre_interpreter::call::plain_eval_fn_addr() as i64;
-    if plain != current {
-        assert!(
-            !super::residual_call::portal_entry_for_funcptr(plain),
-            "a forced-plain evaluator is not a portal entry"
-        );
-    }
 }
 
 /// The globals guard reads a frame's namespace override with a plain
@@ -8827,6 +9046,53 @@ fn setarrayitem_raw_i_records_the_store_and_performs_it() {
         [array, index, value],
         "a raw array store leaves every register untouched"
     );
+}
+
+#[test]
+fn setarrayitem_raw_i_pointer_word_stride_does_not_clobber_the_next_slot() {
+    // `rvec.rs` `ll_vec_setitem_fast_r` / `ITEM_SIZE_R`: a raw `Vec` of
+    // untraced words stores one pointer per slot. wasm32's pointer is 4
+    // bytes (`layout::target_word_size`) while `lltype.Unsigned` is 8
+    // (`target_signed_size`). `bhimpl_setarrayitem_raw_i` writes
+    // `arraydescr.itemsize` bytes (`llmodel.py` `bh_setarrayitem_gc_i`);
+    // a descr of 8 would smash the next slot.
+    let byte = *insns_opname_to_byte()
+        .get("setarrayitem_raw_i/iiid")
+        .expect("`setarrayitem_raw_i/iiid` must be in insns table");
+    let code = [byte, 0x00, 0x01, 0x02, 0x00, 0x00];
+    let descr_pool = vec![crate::descr::raw_carray_descr(
+        majit_ir::Type::Int,
+        4,
+        false,
+    )];
+    let mut cell = [0u8; 8];
+    let addr = cell.as_mut_ptr() as i64;
+    let mut tc = fresh_trace_ctx();
+    let array = tc.const_int(addr);
+    let index = tc.const_int(0);
+    let value = tc.const_int(0x01ec_c8b8);
+    let mut regs_i = [array, index, value];
+    let mut concrete_i = [
+        ConcreteValue::Int(addr),
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0x01ec_c8b8),
+    ];
+    let (outcome, _) = run_hint_step_full(
+        &code,
+        &mut tc,
+        &mut [],
+        &mut [],
+        &mut regs_i,
+        &mut concrete_i,
+        &mut [],
+        &descr_pool,
+    )
+    .expect("`setarrayitem_raw_i/iiid` must dispatch");
+    assert_eq!(outcome, DispatchOutcome::Continue);
+    let stored = u32::from_le_bytes(cell[0..4].try_into().expect("4-byte slot"));
+    let next = u32::from_le_bytes(cell[4..8].try_into().expect("next 4-byte slot"));
+    assert_eq!(stored, 0x01ec_c8b8, "the walk stores one pointer word");
+    assert_eq!(next, 0, "a 4-byte item must not write the next slot");
 }
 
 #[test]
@@ -12838,6 +13104,75 @@ fn resume_py_pc_after_residual_live_uses_fallthrough_twin() {
     );
 }
 
+/// Production `py_floor_by_jit_pc` is nonempty. A residual whose emitting
+/// opcode is LOAD_ATTR (not CALL) still fallthroughs at the trailing
+/// `-live-` (`blackhole.py` `_copy_data_from_miframe`).
+#[test]
+fn resume_py_pc_after_residual_live_fallthroughs_completed_load_attr() {
+    use pyre_interpreter::bytecode::Instruction;
+    use pyre_interpreter::{compile_exec, w_code_new};
+
+    pyre_interpreter::module::thread::ensure_runtime_thread();
+    let (code, call_pc, live_pc) = for_iter_residual_then_live();
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("after_load_attr_fallthrough_py");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([call_pc, live_pc].into_iter().collect()),
+        c_num_regs_i: 1,
+        c_num_regs_r: 1,
+        ..Default::default()
+    });
+    let py_code = compile_exec("x.a").expect("test code should compile");
+    let mut load_attr_py = None;
+    for pc in 0..py_code.instructions.len() {
+        if matches!(
+            pyre_interpreter::decode_instruction_at(&py_code, pc),
+            Some((Instruction::LoadAttr { .. }, _))
+        ) {
+            load_attr_py = Some(pc);
+            break;
+        }
+    }
+    let load_attr_py = load_attr_py.expect("x.a compiles a LOAD_ATTR");
+    let want = crate::pyjitpl::semantic_fallthrough_pc(&py_code, load_attr_py);
+    assert_ne!(
+        want, load_attr_py,
+        "LOAD_ATTR at {load_attr_py} must have a distinct fallthrough"
+    );
+    let n_py = py_code.instructions.len() as u32;
+    let raw_ptr = Box::into_raw(Box::new(py_code));
+    let w_code = w_code_new(raw_ptr as *const ()).unwrap() as *const ();
+    let mut pyjit = crate::PyJitCode::skeleton(raw_ptr);
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.n_py_instrs = n_py;
+    pyjit.metadata.py_exact_by_jit_pc = vec![(0, load_attr_py as u32)];
+    pyjit.metadata.py_floor_by_jit_pc = vec![(0, load_attr_py as u32)];
+    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![
+        (call_pc, load_attr_py as u32),
+        (live_pc, load_attr_py as u32),
+    ];
+    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![
+        (call_pc, load_attr_py as u32),
+        (live_pc, load_attr_py as u32),
+    ];
+    pyjit.stamp_w_code(w_code);
+    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    let jitcode_index = unsafe { (*installed).index };
+
+    assert_eq!(
+        crate::py_coord::resume_py_pc_for_jitcode_word(jitcode_index, live_pc as i32),
+        want as i32,
+        "after-call -live- of a completed LOAD_ATTR resumes at its fallthrough"
+    );
+    assert_eq!(
+        crate::py_coord::resume_py_pc_for_jitcode_word(jitcode_index, call_pc as i32),
+        load_attr_py as i32,
+        "the residual's own offset still names LOAD_ATTR"
+    );
+}
+
 /// Root `zip_two_tuple_next` is `HelperReturn::CallResult`: the helper
 /// is a numbered section, the FOR_ITER dest is `CallResultSlot::At`,
 /// and Converted at the same call still collapses to no level.
@@ -13519,6 +13854,40 @@ fn append_journal_rollback_rewinds_length() {
     // no-op (does not shrink further).
     super::fbw_store_journal_rollback();
     assert_eq!(unsafe { w_list_len(list) }, len_before + 1);
+}
+
+/// Residual `ListAppendValue` copied `args[0]` before `execute_residual_call`
+/// and used to push that copy after the call. A minor inside the realloc
+/// leaves the copy as from-space; the extra-area walker then treats a reused
+/// nursery word as an object start (`extra_area=fbw_store_journal`,
+/// `type_id=65537` in CharList extra). `gctransform/shadowstack.py`
+/// `push_roots` / `pop_roots`: re-read from the owner root taken at capture.
+#[test]
+fn list_append_journal_push_re_reads_owner_root_after_forward() {
+    super::fbw_store_journal_reset();
+    let captured = 0x5000 as pyre_object::PyObjectRef;
+    let root = Some(majit_gc::shadow_stack::OwnerRootGuard::new(
+        majit_ir::GcRef(captured as usize),
+    ));
+    root.as_ref().unwrap().set(majit_ir::GcRef(0x5080));
+    super::fbw_list_journal_push_append_from_root(captured, 0, &root);
+    let mut seen = Vec::new();
+    unsafe {
+        super::fbw_store_journal_root_walker_area(
+            super::capture_fbw_store_journal_root_area(),
+            &mut |slot| {
+                if slot.as_usize() == 0x5000 || slot.as_usize() == 0x5080 {
+                    seen.push(slot.as_usize());
+                }
+            },
+        );
+    }
+    assert_eq!(
+        seen,
+        vec![0x5080],
+        "journal extra-area slot must hold the forwarded receiver, not the pre-collection copy"
+    );
+    super::fbw_store_journal_reset();
 }
 
 #[test]
@@ -21327,11 +21696,12 @@ fn jit_force_virtual_known_nonstandard_records_no_ptr_eq() {
 }
 
 #[test]
-fn jit_force_virtual_null_non_vref_returns_the_null_box() {
-    // `virtualref.py force_virtual_if_necessary`: a non-vref (NULL /
-    // `vref_None`) is returned unchanged. `_do_jit_force_virtual` answers
-    // with that known-null box so a later `GUARD_CLASS` does not compile
-    // a class load through a residual reconstruct.
+fn jit_force_virtual_const_null_falls_through_to_residual() {
+    // `pyjitpl.py _do_jit_force_virtual`: a NULL / `vref_None` argument is
+    // not the standard virtualizable, so the recording path still
+    // `PTR_EQ`s against `standard_box` and returns None. The residual
+    // helper `virtualref.py force_virtual_if_necessary` tests
+    // `if not inst: return inst` at execution.
     let mut tc = fresh_trace_ctx();
     let mut vable_buf = vec![0u8; 65536];
     bind_fake_vable(&mut tc, &mut vable_buf);
@@ -21382,18 +21752,188 @@ fn jit_force_virtual_null_non_vref_returns_the_null_box() {
         .expect("call descr")
         .get_extra_info();
     let allboxes = vec![func, vref];
+    let outcome = walker_do_jit_force_virtual(&mut wc, ei, &allboxes, 0, 'r', 0)
+        .expect("NULL non-standard is a fall-through, not an error");
+    assert_eq!(
+        outcome, None,
+        "const NULL is not standard_box; residual force_virtual_if_necessary runs"
+    );
+}
+
+#[test]
+fn jit_force_virtual_live_null_does_not_fold_to_const_null() {
+    // A live box whose current concrete is zero is not a Const. Folding
+    // it to `const_null()` without `PTR_EQ` / `implement_guard_value`
+    // (`pyjitpl.py` `_do_jit_force_virtual`) would compile an
+    // unconditional NULL. The residual helper tests NULL at execution
+    // (`virtualref.py` `force_virtual_if_necessary`).
+    let mut tc = fresh_trace_ctx();
+    let mut vable_buf = vec![0u8; 65536];
+    bind_fake_vable(&mut tc, &mut vable_buf);
+    let standard = tc
+        .standard_virtualizable_box()
+        .expect("bind_fake_vable seeds virtualizable_boxes[-1]");
+    let func = tc.const_int(0);
+    let vref = OpRef::input_arg_ref(0);
+    tc.set_opref_concrete(vref, majit_ir::Value::Ref(majit_ir::GcRef(0)));
+    assert!(!vref.is_constant());
+    assert_ne!(vref, standard);
+    let regs_r = [vref, tc.const_null(), tc.const_null(), tc.const_null()];
+    let regs_i = [func];
+    let force_virtual_descr = call_descr_with_oopspec(
+        42,
+        majit_ir::ExtraEffect::ForcesVirtualOrVirtualizable,
+        majit_ir::OopSpecIndex::JitForceVirtual,
+    );
+    let descr_pool = vec![force_virtual_descr.clone()];
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let ei = force_virtual_descr
+        .as_call_descr()
+        .expect("call descr")
+        .get_extra_info();
+    let allboxes = vec![func, vref];
     let ops_before = wc.trace_ctx.num_ops();
     let outcome = walker_do_jit_force_virtual(&mut wc, ei, &allboxes, 0, 'r', 0)
-        .expect("NULL non-vref is the force_virtual identity, not an error");
-    assert_eq!(outcome, Some(DispatchOutcome::Continue));
+        .expect("live NULL is a fall-through, not an error");
     assert_eq!(
-        wc.trace_ctx.num_ops(),
-        ops_before,
-        "must not record PTR_EQ for a NULL non-vref"
+        outcome, None,
+        "a live zero-concrete box must not become const_null without a guard"
     );
-    let got = wc.registers_r.get(0);
-    let null = wc.trace_ctx.const_null();
-    assert_eq!(got, Some(null));
+    assert_eq!(
+        wc.registers_r.get(0),
+        Some(vref),
+        "dst must stay the live box; the residual writes it"
+    );
+    assert!(
+        wc.trace_ctx.num_ops() > ops_before,
+        "PTR_EQ against standard_box must be recorded for a live operand"
+    );
+}
+
+#[test]
+fn fill_abort_miframe_refuses_an_unresolved_ref_box() {
+    // `_copy_data_from_miframe` (`blackhole.py`) copies `box.getref_base()`.
+    // An unstamped FrontendOp reads as NULL, so a live colour with no
+    // recoverable concrete must refuse the image rather than keep the OpRef.
+    pyre_interpreter::module::thread::ensure_runtime_thread();
+    let mut builder = majit_metainterp::JitCodeBuilder::new();
+    builder.load_const_r_value(0, 0);
+    let jitcode = std::sync::Arc::new(builder.finish());
+    assert!(jitcode.num_regs_r() >= 1, "the fixture needs a live colour");
+
+    let miframe = majit_metainterp::MIFrame::new(jitcode, 0);
+    let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
+    let live_box = OpRef::input_arg_ref(0);
+    let regs_r = RegisterBank::new([live_box]);
+    let regs_i = RegisterBank::default();
+    let regs_f = RegisterBank::default();
+    let tc = TraceCtx::for_test_types(&[Type::Ref]);
+    let frame_state = WalkFrameState::new(WalkFrameStateData::default());
+    assert!(
+        !fill_abort_miframe_register_banks(
+            &tc,
+            &mut banks,
+            &regs_i,
+            &regs_r,
+            &regs_f,
+            &[],
+            &frame_state,
+            None,
+        ),
+        "a live colour with no recoverable concrete must refuse the image"
+    );
+    assert!(
+        banks.registers_r[0].is_none(),
+        "a refused colour must not leave a zeroed bank word"
+    );
+}
+
+#[test]
+fn wrapper_args_item_pointers_declines_unknown_null() {
+    // `ConcreteValue::Null` is the walker's unknown sentinel, not an
+    // executed NULL. `execute_and_record_varargs` (`pyjitpl.py`) runs
+    // with the actual argument-box values; unknown must not become PY_NULL.
+    pyre_interpreter::module::thread::ensure_runtime_thread();
+    let mut tc = fresh_trace_ctx();
+    let item = OpRef::input_arg_ref(0);
+    let regs_r = [item, tc.const_null(), tc.const_null(), tc.const_null()];
+    let regs_i = [tc.const_int(0)];
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    assert!(
+        wrapper_args_item_pointers(&mut wc, &[item], &[ConcreteValue::Null]).is_none(),
+        "unknown must decline, not execute as PY_NULL"
+    );
+    let known_null = wrapper_args_item_pointers(
+        &mut wc,
+        &[item],
+        &[ConcreteValue::Ref(pyre_object::PY_NULL)],
+    );
+    assert_eq!(
+        known_null,
+        Some(vec![pyre_object::PY_NULL]),
+        "a known NULL pointer is Ref(PY_NULL) and is executed as that pointer"
+    );
+    let none = pyre_object::w_none();
+    let known_obj = wrapper_args_item_pointers(&mut wc, &[item], &[ConcreteValue::Ref(none)]);
+    assert_eq!(
+        known_obj,
+        Some(vec![none]),
+        "a known object pointer is executed as that object"
+    );
 }
 
 #[test]
@@ -25147,6 +25687,145 @@ fn probe_nested_helper_later_abort(
     (result, latched, replay_before, replay_after)
 }
 
+struct ClearKeepResidualNestedAbort;
+
+impl Drop for ClearKeepResidualNestedAbort {
+    fn drop(&mut self) {
+        super::inline_call::clear_test_keep_residual_nested_abort();
+    }
+}
+
+/// `keep_residual_recordings_across_suspend` leaves a box recorded after the
+/// residual opcode start. A nested helper Err must cut only that helper's IR
+/// (`history.py` `History.cut` / `pyjitpl.py` `MetaInterp.cut_trace_from`):
+/// cutting to `step_trace_position` kills the preamble, and the replayed
+/// step encodes the dead box (`Trace::position_of_parts`).
+#[test]
+fn keep_residual_preamble_survives_nested_child_err() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let parent_code: &'static [u8] = Box::leak(Box::new([void_ret]));
+    let grandchild_code: &'static [u8] = Box::leak(Box::new([]));
+    let parent_index = install_named_helper_jitcode(
+        "keep_residual_preamble_parent",
+        parent_code.to_vec(),
+        [0_usize],
+        3,
+        1,
+    );
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 3,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let grandchild_body = SubJitCodeBody {
+        code: grandchild_code,
+        num_regs_r: 0,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: None,
+    };
+    super::inline_call::arm_test_keep_residual_nested_abort(parent_index, grandchild_body);
+    let lookup = {
+        let parent_body = parent_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+    ];
+    let regs_i = [a, b, a];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let result = walk(&caller_code, 0, &mut wc);
+    let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    assert!(
+        matches!(
+            result,
+            Err(DispatchError::UndecodableOpcode { pc: 0 })
+                | Err(DispatchError::OrthodoxSubWalkTraceUnsupported { .. })
+                | Ok(_)
+        ),
+        "nested child Err must not encode the keep_residual preamble: {result:?}"
+    );
+    assert!(
+        replay_after > replay_before,
+        "the nested child Err must residual-replay the parent step so the \
+         preamble box is encoded after the cut"
+    );
+}
+
 /// Journaled GC stores are undone by the cut, so residualizing the CALL is
 /// `do_residual_call`. Convert would abort the portal walk.
 #[test]
@@ -26754,6 +27433,69 @@ fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
     );
     let missing = WalkFrameState::new(WalkFrameStateData::default());
     assert!(!helper_activation_already_on_framestack(&walk, &missing));
+}
+
+/// `_ensure_parent_resumedata` (`opencoder.py`) snapshots every framestack
+/// `MIFrame`, including two activations of one helper jitcode (`newframe` /
+/// `perform_call` in `pyjitpl.py`). Concatenating `InlineFrame.parents` and
+/// merging parked driver extras identify those copies by
+/// `WalkFrameState::ptr_eq`, so the inner activation survives.
+#[test]
+fn resume_parent_chain_keeps_two_activations_of_one_helper_jitcode() {
+    let _ = test_outer_resume_jitcode_index();
+    let helper_index = install_live_only_helper_jitcode();
+    assert!(
+        crate::state::jitcode_is_transparent_helper(helper_index as i32),
+        "installed helper must be a transparent helper jitcode"
+    );
+    let outer_state = WalkFrameState::new(WalkFrameStateData::default());
+    let inner_state = WalkFrameState::new(WalkFrameStateData::default());
+    assert!(
+        !outer_state.ptr_eq(&inner_state),
+        "recursive activations keep distinct WalkFrameState Rcs"
+    );
+    let outer = paused_helper_parent_for_activation(helper_index, 10, outer_state);
+    let inner = paused_helper_parent_for_activation(helper_index, 20, inner_state);
+    assert!(
+        !outer.same_activation(&inner),
+        "two activations of one helper jitcode keep distinct WalkFrameState Rcs"
+    );
+
+    let chain = framestack_resume_parent_frames(&[
+        python_level(vec![outer.clone()]),
+        python_level(vec![inner.clone()]),
+    ]);
+    assert_eq!(
+        chain.len(),
+        2,
+        "helper A inlined through itself keeps both parent sections"
+    );
+    assert!(chain[0].same_activation(&outer));
+    assert!(chain[1].same_activation(&inner));
+    assert_eq!(chain[0].jitcode_index, helper_index);
+    assert_eq!(chain[1].jitcode_index, helper_index);
+
+    let cloned_prefix = framestack_resume_parent_frames(&[
+        python_level(vec![outer.clone()]),
+        python_level(vec![outer.clone(), inner.clone()]),
+    ]);
+    assert_eq!(
+        cloned_prefix.len(),
+        2,
+        "a copied listing of the outer activation still numbers it once"
+    );
+    assert!(cloned_prefix[0].same_activation(&outer));
+    assert!(cloned_prefix[1].same_activation(&inner));
+
+    let mut merged = Vec::new();
+    merge_paused_driver_helper_parents(&mut merged, vec![outer.clone(), inner.clone()]);
+    assert_eq!(
+        merged.len(),
+        2,
+        "driver extras of one helper jitcode keep both activations"
+    );
+    assert!(merged[0].same_activation(&outer));
+    assert!(merged[1].same_activation(&inner));
 }
 
 /// Latched parents plus driver ancestors for the same activations stay

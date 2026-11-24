@@ -377,10 +377,13 @@ impl Drop for CaptureScratch<'_> {
 /// chain this level recorded at enter: Python-to-Python stores the
 /// immediate caller, a helper-reached portal copies the parked driver
 /// helpers (`recursive_portal_inline_parents`). Concatenating every list
-/// duplicates that helper prefix, so a guard inside `__index__` from
-/// `range(...)` rebuilt `w_range_new_stop` / `range_index_bound` /
-/// `space_index` twice (`blackhole.py` `convert_and_run_from_pyjitpl`).
-fn framestack_resume_parent_frames(framestack: &[InlineFrame]) -> Vec<InlineParentFrame> {
+/// lists those parked helpers twice; identity is the live `WalkFrameState`
+/// Rc (`InlineParentFrame::same_activation` / `MetaInterp.newframe`), so a
+/// helper that recurses through itself still occupies two sections
+/// (`blackhole.py` `convert_and_run_from_pyjitpl`).
+pub(crate) fn framestack_resume_parent_frames(
+    framestack: &[InlineFrame],
+) -> Vec<InlineParentFrame> {
     let mut chain = Vec::new();
     for frame in framestack {
         extend_resume_parent_chain(&mut chain, &frame.parents);
@@ -389,35 +392,12 @@ fn framestack_resume_parent_frames(framestack: &[InlineFrame]) -> Vec<InlinePare
 }
 
 fn extend_resume_parent_chain(chain: &mut Vec<InlineParentFrame>, parents: &[InlineParentFrame]) {
-    if parents.is_empty() {
-        return;
-    }
-    let mut overlap = 0;
-    let max = chain.len().min(parents.len());
-    for candidate in (1..=max).rev() {
-        if chain[chain.len() - candidate..]
-            .iter()
-            .zip(&parents[..candidate])
-            .all(|(a, b)| same_paused_helper_parent(a, b))
-        {
-            overlap = candidate;
-            break;
+    for parent in parents {
+        if chain.iter().any(|listed| listed.same_activation(parent)) {
+            continue;
         }
+        chain.push(parent.clone());
     }
-    chain.extend(parents[overlap..].iter().cloned());
-}
-
-/// Cloned helper prefix, not a second Python `MIFrame`.
-///
-/// A helper-reached portal copies the parked driver helpers
-/// (`recursive_portal_inline_parents`); concatenating every
-/// `InlineFrame.parents` list duplicates that prefix. Those clones share a
-/// helper jitcode. Python frames of the same jitcode are distinct recursive
-/// `MIFrame`s (`pyjitpl.py` `newframe` / `perform_call`);
-/// `_ensure_parent_resumedata` (`opencoder.py`) numbers each once.
-fn same_paused_helper_parent(a: &InlineParentFrame, b: &InlineParentFrame) -> bool {
-    a.jitcode_index == b.jitcode_index
-        && crate::state::jitcode_is_transparent_helper(a.jitcode_index as i32)
 }
 
 fn fill_vable_vref_into(
@@ -4447,16 +4427,14 @@ pub(crate) fn helper_may_force_resumes_in_frame<Sym: WalkSym>(
 /// Trailing `-live-` after a helper CALL.
 ///
 /// `jtransform.py` `handle_regular_call` / `handle_residual_call` emit
-/// `[inline_call|residual_call, -live-]`. `jitcode.py` `get_live_vars_info`
-/// decodes a `-live-` at `pc` or the `OFFSET_SIZE+1` byte immediately
-/// before it; a CALL has the marker after it, so
-/// `plain_guard_resume_jitcode_pc` cannot. After `_get_opimpl_method`
+/// `[inline_call|residual_call, -live-]`. After `_get_opimpl_method`
 /// decodes the CALL, `MIFrame.pc` sits on that trailing marker
-/// (`pyjitpl.py` `MIFrame.perform_call`). Helpers have no Python `pc_map`
-/// for the fallback `can_decode_live_vars` documents. Same coordinate
-/// `compute_paused_helper_caller_frame` already uses
-/// (`inline_call_return_marker`; `blackhole.py` `_setup_return_value_*`).
-fn helper_call_trailing_live(payload: &crate::PyJitCode, op_pc: usize) -> Option<usize> {
+/// (`pyjitpl.py` `MIFrame.perform_call`). That is the
+/// `after_residual_call=True` coordinate (`get_list_of_active_boxes`
+/// `pc = self.pc`). A plain guard must not adopt it
+/// ([`helper_plain_guard_resume_pc`]).
+#[cfg(test)]
+pub(crate) fn helper_call_trailing_live(payload: &crate::PyJitCode, op_pc: usize) -> Option<usize> {
     let call = crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), op_pc)?;
     if !crate::jitcode_runtime::is_python_call_jit_op(call.opname) {
         return None;
@@ -4470,12 +4448,43 @@ fn helper_call_trailing_live(payload: &crate::PyJitCode, op_pc: usize) -> Option
         })
 }
 
+/// Resume pc for a plain (`after_residual_call=false`) guard inside a helper.
+///
+/// `generate_guard(resumepc=orgpc)` / `capture_resumedata` (`pyjitpl.py`)
+/// keep the guard on the op it belongs to. `get_list_of_active_boxes`
+/// then reads the `-live-` immediately before that op
+/// (`pc = self.pc - SIZE_LIVE_OP`). A CALL often has ops between the last
+/// `-live-` and the CALL (`new_array_clear` / `setarrayitem_gc` then
+/// `inline_call` in `get_and_call_function`); `jitcode.py`
+/// `get_live_vars_info` would `_missing_liveness` at the CALL itself.
+/// The last `-live-` at or before the CALL is the same sticky
+/// `live_before_jit_pc` the Python path already publishes for `GuardValue`
+/// (`walker_capture_snapshot_for_last_guard_impl`). Blackhole starts there
+/// and runs forward through the still-unexecuted CALL (`blackhole.py`
+/// `_copy_data_from_miframe`). The CALL's trailing `-live-` is the
+/// `after_residual_call=True` coordinate; using it would skip the
+/// unexecuted call (`pyjitpl.py` `generate_guard(resumepc=orgpc)`).
+pub(crate) fn helper_plain_guard_resume_pc(
+    payload: &crate::PyJitCode,
+    op_pc: usize,
+) -> Option<usize> {
+    let op_live = crate::state::op_live();
+    let adjacent = plain_guard_resume_jitcode_pc(payload, op_pc);
+    if adjacent >= 0 {
+        let pc = adjacent as usize;
+        if pc <= op_pc && payload.jitcode.can_decode_live_vars(pc, op_live) {
+            return Some(pc);
+        }
+    }
+    live_marker_at_or_before(payload, op_pc)
+        .filter(|&pc| pc <= op_pc && payload.jitcode.can_decode_live_vars(pc, op_live))
+}
+
 /// Innermost helper section at the guard's own jitcode coordinate.
 ///
 /// Same coordinate rule as the Python path: `carried_resume_jit_pc`, else
 /// `after_residual_guard_marker` / `live_after_jit_pc`, else
-/// `plain_guard_resume_jitcode_pc`, else the CALL's trailing `-live-`
-/// ([`helper_call_trailing_live`]). Box count must equal
+/// [`helper_plain_guard_resume_pc`]. Box count must equal
 /// `frame_value_count_at`, minus the pending result slot when the
 /// admission probe omits it.
 fn helper_innermost_resume_frame<Sym: WalkSym>(
@@ -4508,20 +4517,8 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
             })
             .ok_or(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?
     } else {
-        let pc = plain_guard_resume_jitcode_pc(&pjc, op_pc);
-        if pc < 0 {
-            return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
-        }
-        let pc = pc as usize;
-        if pjc
-            .jitcode
-            .can_decode_live_vars(pc, crate::state::op_live())
-        {
-            pc
-        } else {
-            helper_call_trailing_live(&pjc, op_pc)
-                .ok_or(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?
-        }
+        helper_plain_guard_resume_pc(&pjc, op_pc)
+            .ok_or(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?
     };
     if !pjc
         .jitcode
