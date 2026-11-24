@@ -391,13 +391,13 @@ pub(crate) fn asynchronous_memory_error() -> crate::PyError {
 /// `OperationError(w_MemoryError, w_None)` (`pyopcode.py
 /// handle_asynchronous_error`). Recognising the singleton is the raise, so
 /// the owed breaker is consumed there. Any other pending exception is
-/// returned as is (`from_exc_object`).
+/// returned through the dual-domain exception-cell reader (`from_exc_cell`).
 #[inline]
 pub fn pyerror_from_rpyexc_value(value: PyObjectRef) -> crate::PyError {
     if rpyexc_fetched_is_memory_error_singleton(value) {
         asynchronous_memory_error()
     } else {
-        unsafe { crate::PyError::from_exc_object(value) }
+        unsafe { crate::PyError::from_exc_cell(value) }
     }
 }
 

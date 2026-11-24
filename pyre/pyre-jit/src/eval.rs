@@ -9152,7 +9152,7 @@ fn drive_portal_metatrace(
             // table). A hit jumped to the except landing; this leftover is
             // uncaught in this frame (`warmspot.py handle_jitexception`).
             Some(LoopResult::Done(Err(unsafe {
-                pyre_interpreter::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
+                pyre_interpreter::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
             })))
         }
         other => panic!("incomplete portal blackhole continuation: {other:?}"),
@@ -9902,7 +9902,7 @@ fn genentry_result_from_blackhole(outcome: majit_metainterp::jitexc::JitExceptio
             GenentryStep::Done(Ok(value.0 as pyre_object::PyObjectRef))
         }
         JitException::ExitFrameWithExceptionRef(value) => GenentryStep::Done(Err(unsafe {
-            pyre_interpreter::error::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
+            pyre_interpreter::error::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
         })),
         JitException::ContinueRunningNormally(args) => {
             assert!(
@@ -10003,7 +10003,7 @@ fn portal_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyErro
         return None;
     }
     Some(unsafe {
-        pyre_interpreter::error::PyError::from_exc_object(exc as pyre_object::PyObjectRef)
+        pyre_interpreter::error::PyError::from_exc_cell(exc as pyre_object::PyObjectRef)
     })
 }
 
@@ -10845,9 +10845,7 @@ fn tuple_hash_result_from_blackhole(
         ),
         JitException::ExitFrameWithExceptionRef(value) => Box::new(
             pyre_interpreter::call::TupleHashJitExit::Done(Err(unsafe {
-                pyre_interpreter::error::PyError::from_exc_object(
-                    value.0 as pyre_object::PyObjectRef,
-                )
+                pyre_interpreter::error::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
             })),
         ),
         JitException::ContinueRunningNormally(args) => {
@@ -11273,9 +11271,8 @@ fn drain_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyError
     if exc == 0 {
         return None;
     }
-    let err = unsafe {
-        pyre_interpreter::error::PyError::from_exc_object(exc as pyre_object::PyObjectRef)
-    };
+    let err =
+        unsafe { pyre_interpreter::error::PyError::from_exc_cell(exc as pyre_object::PyObjectRef) };
     let (stop, err) = err.matches_stop_iteration_keep();
     (!stop).then_some(err)
 }
@@ -14734,7 +14731,7 @@ fn finish_concrete_raise_error(value: pyre_jit_trace::state::ConcreteValue) -> P
     debug_assert!(!exc_ref.is_null());
     // blackhole.py _exit_frame_with_exception constructs ExitFrameWithExceptionRef directly
     // from the uncaught exception object and leaves the exception latches as-is.
-    unsafe { PyError::from_exc_object(exc_ref) }
+    unsafe { PyError::from_exc_cell(exc_ref) }
 }
 
 /// compile.py: handle_fail NEVER returns in RPython — it raises
@@ -15474,7 +15471,7 @@ fn execute_assembler(
                         )));
                     }
                 };
-                let err = unsafe { pyre_interpreter::PyError::from_exc_object(exc_ref) };
+                let err = unsafe { pyre_interpreter::PyError::from_exc_cell(exc_ref) };
                 // warmspot.py:998-1005 — hand the compiled-code exception to
                 // this frame's exception table before propagating it out, so a
                 // same-frame `try`/`except` (e.g. around an allocating loop that
@@ -16648,7 +16645,7 @@ fn handle_jit_outcome(
                         )));
                     }
                 };
-                let err = unsafe { pyre_interpreter::PyError::from_exc_object(exc_ref) };
+                let err = unsafe { pyre_interpreter::PyError::from_exc_cell(exc_ref) };
                 // warmspot.py:998-1005 — deliver to this frame's exception table
                 // (resume at the handler on a match) rather than propagating
                 // straight out, so a same-frame try/except catches a

@@ -531,6 +531,11 @@ pub static HOST_EXCEPTION_TYPE: pyre_object::PyType =
 /// Class word of [`PyErrorObject`]. Subclasses [`HOST_EXCEPTION_TYPE`].
 pub static PYERROR_TYPE: pyre_object::PyType = pyre_object::pyobject::new_pytype("OperationError");
 
+/// Whether `obj` is a [`PyErrorObject`] carrier.
+pub fn is_pyerror_object(obj: pyre_object::PyObjectRef) -> bool {
+    !obj.is_null() && unsafe { (*obj).ob_type == &PYERROR_TYPE }
+}
+
 /// Runtime GC tid. `build_gc` stamps this after the module classes so no
 /// earlier id moves.
 pub static PYERROR_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
@@ -3846,6 +3851,22 @@ fn kind_to_exc_kind(kind: PyErrorKind) -> ExcKind {
 }
 
 impl PyError {
+    /// Build a JIT exception-cell word as a carrier.
+    ///
+    /// A word that already names a [`PyErrorObject`] keeps that carrier;
+    /// application-level exception words retain the existing rebuild path.
+    ///
+    /// # Safety
+    /// `value` must name either a live `PyErrorObject` or `W_BaseException`.
+    #[inline]
+    pub unsafe fn from_exc_cell(value: pyre_object::PyObjectRef) -> PyError {
+        if is_pyerror_object(value) {
+            PyError::from_raw(value)
+        } else {
+            unsafe { PyError::from_exc_object(value) }
+        }
+    }
+
     /// Create a PyError from a W_BaseException.
     ///
     /// The conversion body is [`pyerror_from_exc_object`]: catching
@@ -6947,6 +6968,23 @@ pub fn wrap_oserror(
 #[cfg(test)]
 mod tests {
     use super::{PyError, PyErrorKind, write_exception};
+
+    #[test]
+    fn from_exc_cell_preserves_carriers_and_wraps_exception_objects() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+
+        let mut err = PyError::new(PyErrorKind::ValueError, "x");
+        err.set_context_recorded(true);
+        let carrier = unsafe { PyError::from_exc_cell(err.as_raw() as pyre_object::PyObjectRef) };
+        assert_eq!(carrier.as_raw(), err.as_raw());
+        assert!(carrier.context_recorded);
+
+        let w_value = err.to_exc_object();
+        let rebuilt = unsafe { PyError::from_exc_cell(w_value) };
+        assert_ne!(rebuilt.as_raw(), err.as_raw());
+        assert_eq!(rebuilt.exc_object, w_value);
+    }
 
     #[test]
     fn render_exception_omits_empty_message_separator() {

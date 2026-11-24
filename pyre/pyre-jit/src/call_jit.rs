@@ -768,12 +768,12 @@ extern "C" fn jit_exc_fetch_shim() -> i64 {
 pub(crate) fn publish_residual_call_exception(obj: PyObjectRef) {
     // Every residual raise enters the two exception channels here, so this is
     // the one place that can hold the line on what they may carry — and the
-    // one place where the producer is still on the stack.  Both consumers
-    // (`GUARD_NO_EXCEPTION` in compiled code, `_exit_frame_with_exception` in
-    // the blackhole) end up reading the value's `ExcKind` tag through a match
-    // with no wildcard arm; see `exit_frame_exception_ref`.
+    // one place where the producer is still on the stack. During the carrier
+    // migration the channels carry either a `W_BaseException` or a
+    // `PyErrorObject`; see `exit_frame_exception_ref`.
     if !obj.is_null()
         && unsafe { pyre_object::interp_exceptions::w_exception_kind_checked(obj) }.is_none()
+        && !pyre_interpreter::error::is_pyerror_object(obj)
     {
         reject_non_exception_channel_value(obj, "publish_residual_call_exception", String::new);
     }
@@ -2895,10 +2895,12 @@ fn exit_frame_exception_ref(
     context: impl FnOnce() -> String,
 ) -> pyre_interpreter::PyError {
     let obj = exc_value as PyObjectRef;
-    if unsafe { pyre_object::interp_exceptions::w_exception_kind_checked(obj) }.is_some() {
+    if pyre_interpreter::error::is_pyerror_object(obj)
+        || unsafe { pyre_object::interp_exceptions::w_exception_kind_checked(obj) }.is_some()
+    {
         // `pyopcode.py handle_asynchronous_error`: the low-level
         // MemoryError singleton becomes `OperationError(w_MemoryError,
-        // w_None)`. Other exception objects keep `from_exc_object`.
+        // w_None)`. Other exception-cell words keep their carrier domain.
         return pyre_interpreter::pyerror_from_rpyexc_value(obj);
     }
     if obj.is_null() {
