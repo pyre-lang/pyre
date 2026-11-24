@@ -285,9 +285,13 @@ fn value_has_typevar(llbc: &Llbc, v: &Value, depth: u8) -> bool {
         Value::Array(arr) => arr
             .iter()
             .any(|item| value_has_typevar(llbc, item, depth + 1)),
-        Value::Object(map) => map
-            .values()
-            .any(|val| value_has_typevar(llbc, val, depth + 1)),
+        Value::Object(map) => map.iter().any(|(key, val)| {
+            // Layout substitution reads `generics.types` (`adt_type_args`).
+            // Instantiated `Cow<str>` still names `TypeVar(0)` under
+            // `generics.trait_refs[0].skip_binder` (Charon
+            // nightly-2026.11.25 ToOwned bound) while `types` is `str`.
+            key != "trait_refs" && value_has_typevar(llbc, val, depth + 1)
+        }),
         _ => false,
     }
 }
