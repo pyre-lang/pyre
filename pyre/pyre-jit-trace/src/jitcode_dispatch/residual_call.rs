@@ -5983,16 +5983,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         };
         args.push(v);
     }
-    // A cannot-raise `CALL_PURE` declines every NULL Ref, sentinels included.
-    // The fold that used to run this call refused all of them, so executing a
-    // sentinel here would run a helper the trace previously left recorded.
-    if cannot_raise_pure {
-        for (i, &arg) in args.iter().enumerate() {
-            if arg == 0 && matches!(call_descr.arg_types().get(i), Some(majit_ir::Type::Ref)) {
-                return Ok(ResidualExecOutcome::Declined(ResidualDecline::PureUnfolded));
-            }
-        }
-    }
     let helper = call_descr.get_extra_info().runtime_helper;
     // `bh_load_method_self_fn` dereferences `attr` (`is_method`) before it
     // looks at `obj`. A null or unaligned word is not a PyObject — a
