@@ -12256,47 +12256,6 @@ impl JitState for PyreJitState {
             resume_data.virtualref_values.len(),
             "consume_vref_and_vable_boxes decoded the virtualref stream"
         );
-        // `ExecutionContext.topframeref` is a live heap field, so unlike the
-        // RPython locals `rebuild_state_after_failure` reconstructs, whatever
-        // the dead trace last stored there is still in it.  A trace that
-        // abandoned an inlined callee level at this guard left that level's
-        // vref published — and a compiled-trace vref carries a live FORCE_TOKEN
-        // with a null `forced` (`virtualize.py optimize_VIRTUAL_REF`), naming a
-        // JIT frame that has now exited.  Forcing it reaches `cpu.force` with
-        // no armed `jf_force_descr`.
-        //
-        // The resume data says what the slot should hold: the innermost scope
-        // the guard still had open, whose vref the reconnection
-        // `start_bridge_tracing` ran before `setup_bridge_sym` has just
-        // repaired, or — with no scope open — the resumed frame itself.
-        // Rewrite only when the slot holds some *other* vref; an
-        // already-correct slot (every non-abandoning exit) is left alone.
-        let restored_top = ctx
-            .last_virtualref_ptr()
-            .unwrap_or(resume_decoded_vable_addr(boxes));
-        let live_ec = sym.concrete_execution_context as *mut pyre_interpreter::PyExecutionContext;
-        if !live_ec.is_null() && restored_top != 0 {
-            let published = unsafe { (*live_ec).topframeref() };
-            // A scope the guard still had open must be republished whatever the
-            // slot currently holds: `execute_assembler` restores `topframeref`
-            // to the frame it saved before the run, so after an inlined-callee
-            // guard the slot names the portal frame — not a vref — and leaving
-            // it there would expose the portal to a residual `sys._getframe()`
-            // and close the wrong concrete chain on leave.  With no scope open
-            // `restored_top` is the resumed frame itself, and only a stale vref
-            // in the slot is worth overwriting.
-            let stale_scope = ctx.virtualref_boxes_len() != 0
-                || unsafe {
-                    majit_metainterp::virtualref::ptr_is_virtual_ref(
-                        published as majit_gc::header::GCREF,
-                    )
-                };
-            if published as usize != restored_top && stale_scope {
-                unsafe {
-                    (*live_ec).set_topframeref(restored_top as *mut pyre_interpreter::PyFrame);
-                }
-            }
-        }
 
         // `sync_virtualizable_after_guard_failure` runs before bridge setup,
         // but on the multi-frame inlined-callee path its resume-decoded array

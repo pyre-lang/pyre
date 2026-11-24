@@ -1943,10 +1943,10 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
     let root_ec = sym.concrete_execution_context();
     let root_ec_box = sym.execution_context();
     let root_frame_box = sym.frame();
-    // The scope the guard left open, as `setup_bridge_sym` published it.  The
-    // sub-walk enters and leaves frames on the live `topframeref`, so a drain
-    // that hands the guard back to the blackhole restores this first: the
-    // blackhole resumes the innermost frame with its scope still open.
+    // Live `ec.topframeref` at drain entry.  The sub-walk enters and leaves
+    // frames on that slot, so a drain that hands the guard back to the
+    // blackhole restores this first: the blackhole resumes the innermost
+    // frame with its scope still open.
     let _entry_topframeref_roots = pyre_object::gc_roots::push_roots();
     let entry_topframeref_slot = (!root_ec.is_null()).then(|| {
         let slot = pyre_object::gc_roots::shadow_stack_len();
