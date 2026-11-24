@@ -90,9 +90,37 @@ def report(label, fn):
     print(label, fn(N), calls[0], seen[0] % 1000003)
 
 
+def _age_out_of_nursery():
+    # Promote live W_Code (GUARD_VALUE / make_a_counter_per_value, keyed by
+    # address) out of the nursery before the measured loops. A minor that
+    # moves a young object inside the failure burst splits the count, and
+    # `decay_all_counters` (counter.py invoke_after_minor_collection) then
+    # decides whether a TY_NONE guard's second `must_compile` compiles a
+    # bridge. cranelift core has no gc; 600 discarded ~16 KB tuples (below
+    # large_object_threshold) exceed an 8 MB nursery without compiling
+    # (loop threshold 1039).
+    try:
+        import gc as _gc
+        # Eight minors: one leaves a 1 MB run's `run_rec` compile on a
+        # 32-minor decay boundary (`invoke_after_minor_collection`). Eight
+        # shifts that remainder off 0.
+        i = 0
+        while i < 8:
+            _gc.collect(0)
+            i += 1
+        return
+    except ImportError:
+        pass
+    i = 0
+    while i < 600:
+        dropped = (None,) * 2000
+        i += 1
+
+
 def main():
     # `gen` first: with `rec` ahead of it no recording of `run_gen` meets the
     # force.
+    _age_out_of_nursery()
     report('gen', run_gen)
     report('rec', run_rec)
     # A second pass enters the loops and bridges the first one compiled.
