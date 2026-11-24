@@ -490,6 +490,40 @@ pub(crate) extern "C" fn object_dict_getitem_str_hashed_word(
     }
 }
 
+/// Word-ABI residual for `KwargsDictStrategy.getitem_str`.
+#[inline(never)]
+pub(crate) extern "C" fn kwargs_dict_getitem_str_word(
+    _strategy: i64,
+    w_dict: i64,
+    key: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::kwargs_dict_getitem_str_word");
+    let w_dict = w_dict as usize as pyre_object::PyObjectRef;
+    let key = unsafe { str_from_rstr_word(key) };
+    use pyre_object::dictmultiobject::DictStrategy;
+    unsafe {
+        pyre_object::kwargsdict::KWARGS_DICT_STRATEGY.getitem_str(w_dict, key) as usize as i64
+    }
+}
+
+/// Word-ABI residual for `KwargsDictStrategy.getitem_str_hashed`.
+#[inline(never)]
+pub(crate) extern "C" fn kwargs_dict_getitem_str_hashed_word(
+    _strategy: i64,
+    w_dict: i64,
+    key: i64,
+    hash: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::kwargs_dict_getitem_str_hashed_word");
+    let w_dict = w_dict as usize as pyre_object::PyObjectRef;
+    let key = unsafe { str_from_rstr_word(key) };
+    use pyre_object::dictmultiobject::DictStrategy;
+    unsafe {
+        pyre_object::kwargsdict::KWARGS_DICT_STRATEGY.getitem_str_hashed(w_dict, key, hash) as usize
+            as i64
+    }
+}
+
 /// One-word residual ABI for `PyFrame.load_global_value`
 /// (`pyopcode.py _load_global`); `llmodel.py bh_call_r` passes the `&str`
 /// as one rstr STR word.
@@ -5817,6 +5851,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str_hashed",
         object_dict_getitem_str_hashed_word,
     );
+    cp3!(
+        &mut entries,
+        "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str",
+        kwargs_dict_getitem_str_word,
+    );
+    cp4!(
+        &mut entries,
+        "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str_hashed",
+        kwargs_dict_getitem_str_hashed_word,
+    );
     // Residual calls read one pointer word (`llmodel.py bh_call_r`).
     // The bridge maps None to NULL; the Option body stays for a traced call.
     pa2!(
@@ -5904,14 +5948,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::dict_entries_slot_count",
         pyre_object::dictmultiobject::dict_entries_slot_count,
     );
-    upa3!(
+    // Native `&str` is two words; residual `bh_call_r` passes one rstr STR.
+    // Bind the word-ABI adapters, matching `dict_entries_probe_str_trampoline`.
+    cpa4!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_setitem_lookup_done",
         "pyre_object::dict_entries_setitem_lookup_done",
-        pyre_object::dictmultiobject::dict_entries_setitem_lookup_done,
+        pyre_object::dictmultiobject::__majit_call_target_dict_entries_setitem_lookup_done,
     );
     // getfunctionptr of the trampoline graph; the dispatch wrapper residual-calls this.
-    cpa3!(
+    cpa4!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_setitem_lookup_done_trampoline",
         "pyre_object::dict_entries_setitem_lookup_done_trampoline",
@@ -6029,6 +6075,15 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::kwargsdict::kwargs_getitem_correct_indirection_trampoline",
         "pyre_object::kwargs_getitem_correct_indirection_trampoline",
         pyre_object::kwargsdict::__majit_call_target_kwargs_getitem_correct_indirection_trampoline,
+    );
+    // `KwargsDictStrategy.getitem_str` look_inside_iff trampoline. Orig
+    // adapter is auto-published; the trampoline is not
+    // (`emit_helper_call_target_fn` `register_fnaddr=false`).
+    cpa2!(
+        &mut entries,
+        "pyre_object::kwargsdict::kwargs_getitem_str_trampoline",
+        "pyre_object::kwargs_getitem_str_trampoline",
+        pyre_object::kwargsdict::__majit_call_target_kwargs_getitem_str_trampoline,
     );
     pa1!(
         &mut entries,
@@ -8353,6 +8408,7 @@ mod tests {
         is_abi_unsound_result_residual, is_exact_type_word, is_list_write_barrier,
         is_plain_int1_word, is_pyframe_operand_stack_accessor, is_rerunnable_bookkeeping_residual,
         jit_static_pytype_addrs, jit_static_ref_addrs, jit_trace_fnaddrs,
+        kwargs_dict_getitem_str_hashed_word, kwargs_dict_getitem_str_word,
         ll_list_ascii_resize_ge_word, ll_list_float_resize_ge_word, ll_list_int_resize_ge_word,
         ll_list_obj_resize_ge_word, majit_stringbuilder_append_jit_abi,
         majit_stringbuilder_build_jit_abi, module_dict_getdictvalue_no_unwrapping_pure_word,
@@ -8563,6 +8619,9 @@ mod tests {
         assert!(!is_abi_unsound_result_residual(
             bindings["pyre_object::kwargsdict::kwargs_getitem_correct_indirection_trampoline"]
                 as usize
+        ));
+        assert!(!is_abi_unsound_result_residual(
+            bindings["pyre_object::kwargsdict::kwargs_getitem_str_trampoline"] as usize
         ));
     }
 
@@ -9199,6 +9258,14 @@ mod tests {
             (
                 "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str_hashed",
                 object_dict_getitem_str_hashed_word as *const () as usize as i64,
+            ),
+            (
+                "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str",
+                kwargs_dict_getitem_str_word as *const () as usize as i64,
+            ),
+            (
+                "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str_hashed",
+                kwargs_dict_getitem_str_hashed_word as *const () as usize as i64,
             ),
         ] {
             assert_eq!(bindings.get(path), Some(&expected), "missing {path}");
