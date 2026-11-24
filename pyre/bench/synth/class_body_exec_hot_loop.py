@@ -1,11 +1,12 @@
-# pyre-check: jitstats-band=guard_failures=64
-# The `<module>` GUARD_VALUE on `FrameDebugData.w_locals` has one counter per
+# The exec loop's GUARD_VALUE on `FrameDebugData.w_locals` has one counter per
 # failing value (`compile.py` `AbstractResumeGuardDescr.make_a_counter_per_value`
-# / `must_compile` hash the failing Ref), and every repeat execs a fresh
-# namespace. Its failures are the cold count of one namespace address plus 200
-# for the next: 0+200, 8+200 or 64+200 with the GC schedule (412, 420 and 476
-# in total at the same 8 loops / 2 bridges; cranelift read 509 on CI).
-# `decay=0` does not change the reading.
+# / `must_compile` hash the failing Ref). The dict subclass and the OrderedDict
+# are the two owners of that loop: each failing address compiles one bridge at
+# trace_eagerness=200, and the two plus 12 cold failures read guard_failures=412
+# at 8 loops / 2 bridges on dynasm, cranelift and wasm. Those two namespace
+# objects are reused across repeats so the counters stay keyed on the same
+# addresses; a fresh exec namespace per repeat made the same two bridges follow
+# GC address reuse (412 / 467 / 490).
 # A class body and an `exec(code, ns)` body are the two frames that receive
 # their namespace through `setdictscope`, and both route a hot loop through the
 # JIT portal.
@@ -15,7 +16,7 @@
 # OrderedDict below are both legal, and neither carries the raw `W_DictObject`
 # layout that the tracer read namespace lengths and callee globals through.
 # Reading them that way faulted, and this workload segfaults without the
-# guards.  A fresh namespace per repeat also has the recorded trace looked up
+# guards.  A fresh class namespace per repeat has the recorded trace looked up
 # again against a length that cannot be read.
 #
 # These frames also read a Ref static virtualizable field for LOAD_NAME /
@@ -30,8 +31,9 @@
 # pyre-jit's `gc_stress` test binary.
 #
 # The lowered threshold lets each 200-iteration body compile in one entry.
-# Every repeat still uses fresh namespace objects, so compiled code rechecks
-# the class namespace, dict subclass and OrderedDict owners.
+# Every repeat still uses a fresh class namespace, so compiled code rechecks
+# that owner; the exec owners stay the same two objects so the per-value
+# counters do not follow the GC.
 import collections
 
 try:
@@ -84,11 +86,13 @@ def exec_into(ns):
 
 def main():
     checksum = 0
+    ns = NS()
+    od = collections.OrderedDict()
     for _ in range(REPEAT):
         checksum += class_body_while()
         checksum += class_body_for()
-        checksum += exec_into(NS())
-        checksum += exec_into(collections.OrderedDict())
+        checksum += exec_into(ns)
+        checksum += exec_into(od)
     print(checksum)
 
 
