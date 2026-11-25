@@ -2062,6 +2062,35 @@ mod call_descriptor_intern_tests {
     }
 }
 
+/// Physical residual-call result ABI stored on the callee graph.
+fn graph_result_abi_layout(graph: &FunctionGraph) -> Option<(usize, bool)> {
+    graph.return_result_layout.or_else(|| {
+        graph
+            .return_type
+            .as_deref()
+            .map(|d| crate::front::typestr::transparent_result_ok_type(d).unwrap_or(d))
+            .and_then(declared_int_result_layout)
+            .map(|(signed, size)| (size, signed))
+    })
+}
+
+/// Indirect family: every resolvable member must agree, else keep the
+/// default word layout (`get_call_descr` of a mixed FUNC.RESULT family).
+fn family_result_abi_layout<'a>(
+    graphs: impl IntoIterator<Item = &'a FunctionGraph>,
+) -> Option<(usize, bool)> {
+    let mut agreed: Option<Option<(usize, bool)>> = None;
+    for graph in graphs {
+        let layout = graph_result_abi_layout(graph);
+        match agreed {
+            None => agreed = Some(layout),
+            Some(prev) if prev == layout => {}
+            Some(_) => return None,
+        }
+    }
+    agreed.flatten()
+}
+
 /// Call classification — RPython `guess_call_kind()` return values.
 ///
 /// RPython: the string literals `'regular'`, `'residual'`, `'builtin'`,
@@ -3199,6 +3228,7 @@ pub struct GraphTransform {
     pub return_type: Option<String>,
     pub return_class_root: Option<String>,
     pub return_can_be_none: bool,
+    pub return_result_layout: Option<(usize, bool)>,
     pub hints: Vec<String>,
 }
 
@@ -3211,6 +3241,14 @@ impl GraphTransform {
             if let Some(rt) = &self.return_type {
                 graph.return_type = Some(rt.clone());
             }
+        }
+        if let Some(layout) = self.return_result_layout {
+            graph.return_result_layout = Some(layout);
+        } else if graph.return_result_layout.is_none() {
+            graph.return_result_layout = self
+                .return_type
+                .as_deref()
+                .and_then(FunctionGraph::result_layout_from_return_token);
         }
         if let Some(root) = &self.return_class_root {
             graph.return_class_root = Some(root.clone());
@@ -3231,6 +3269,7 @@ struct FuncObjAttrs {
     return_type: Option<String>,
     return_class_root: Option<String>,
     return_can_be_none: bool,
+    return_result_layout: Option<(usize, bool)>,
 }
 
 /// A `func` attribute a decorator sets (`rlib/jit.py` `@elidable`,
@@ -3422,6 +3461,13 @@ impl FuncObjAttrs {
         if self.return_can_be_none {
             graph.return_can_be_none = true;
         }
+        if graph.return_result_layout.is_none() {
+            graph.return_result_layout = self.return_result_layout.or_else(|| {
+                self.return_type
+                    .as_deref()
+                    .and_then(FunctionGraph::result_layout_from_return_token)
+            });
+        }
     }
 }
 
@@ -3569,6 +3615,9 @@ impl<'a> AttrsMut<'a> {
                 if other.return_can_be_none {
                     attrs.return_can_be_none = true;
                 }
+                if attrs.return_result_layout.is_none() {
+                    attrs.return_result_layout = other.return_result_layout;
+                }
             }
         }
     }
@@ -3652,6 +3701,7 @@ impl StoreCore {
                     attrs.return_type = transform.return_type;
                     attrs.return_class_root = transform.return_class_root;
                     attrs.return_can_be_none = transform.return_can_be_none;
+                    attrs.return_result_layout = transform.return_result_layout;
                     std::rc::Rc::make_mut(slot).attrs_mut().fold(&attrs);
                 }
             }
@@ -3846,6 +3896,9 @@ impl StoreCore {
                 if graph.return_can_be_none {
                     existing.return_can_be_none = true;
                 }
+                if existing.return_result_layout.is_none() {
+                    existing.return_result_layout = graph.return_result_layout;
+                }
                 if existing.fun_decl_id.is_none() {
                     existing.fun_decl_id = graph.fun_decl_id;
                 }
@@ -3899,6 +3952,7 @@ impl StoreCore {
                     return_type: transform.return_type,
                     return_class_root: transform.return_class_root,
                     return_can_be_none: transform.return_can_be_none,
+                    return_result_layout: transform.return_result_layout,
                 };
                 slot.attrs_mut().fold(&attrs);
             }
@@ -15259,14 +15313,8 @@ impl CallControl {
                             "operation calling {target}: calling a function with signature {expected_result:?}, but the actual return type is {result_type:?}",
                         );
                     }
-                    declared_result_layout = graph
-                        .return_type
-                        .as_deref()
-                        .map(|declared| {
-                            crate::front::typestr::transparent_result_ok_type(declared)
-                                .unwrap_or(declared)
-                        })
-                        .and_then(declared_int_result_layout);
+                    declared_result_layout =
+                        graph_result_abi_layout(&graph).map(|(size, signed)| (signed, size));
                 }
             }
             CallShape::Indirect(graphs) => {
@@ -15304,15 +15352,15 @@ impl CallControl {
                                  is {result_type:?}",
                         );
                     }
-                    declared_result_layout = witness_graph
-                        .return_type
-                        .as_deref()
-                        .map(|declared| {
-                            crate::front::typestr::transparent_result_ok_type(declared)
-                                .unwrap_or(declared)
-                        })
-                        .and_then(declared_int_result_layout);
                 }
+                let members: Vec<_> = graphs
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| self.function_graphs.get(path))
+                    .collect();
+                declared_result_layout =
+                    family_result_abi_layout(members.iter().map(|g| g.as_ref()))
+                        .map(|(size, signed)| (signed, size));
             }
         }
 
@@ -28062,6 +28110,94 @@ mod tests {
             &mut cache,
             None,
         );
+    }
+
+    /// `descr.py get_call_descr`: `Bool` is size 1 unsigned.
+    #[test]
+    fn getcalldescr_bool_result_is_one_byte_unsigned() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["returns_bool"]);
+        cc.register_function_graph(path, simple_graph("returns_bool").with_return_type("bool"));
+        cc.find_all_graphs_for_tests();
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["returns_bool"])),
+            Vec::new(),
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(descr.result_type, 'i');
+        assert_eq!(descr.result_size, 1);
+        assert!(!descr.result_signed);
+        assert_eq!(
+            descr.result_erased,
+            CallResultErasedKey::from_ir_layout(Type::Int, false, 1)
+        );
+    }
+
+    /// A fieldless enum residual token is `"i64"`; the Charon tag width
+    /// lives on `return_result_layout` (`StrategyKind` is 1 unsigned).
+    #[test]
+    fn getcalldescr_fieldless_enum_result_is_one_byte_unsigned() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["strategy_kind"]);
+        cc.register_function_graph(
+            path,
+            simple_graph("strategy_kind")
+                .with_return_type("i64")
+                .with_return_result_layout(1, false),
+        );
+        cc.find_all_graphs_for_tests();
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["strategy_kind"])),
+            Vec::new(),
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(descr.result_type, 'i');
+        assert_eq!(descr.result_size, 1);
+        assert!(!descr.result_signed);
+    }
+
+    /// An indirect family whose members disagree on result width keeps
+    /// the default 8-byte signed layout.
+    #[test]
+    fn getcalldescr_indirect_family_disagreement_keeps_word_layout() {
+        let mut cc = CallControl::new();
+        cc.register_trait_method(
+            "kind",
+            Some("S"),
+            "NarrowImpl",
+            simple_graph("NarrowImpl::kind").with_return_type("bool"),
+        );
+        cc.register_trait_method(
+            "kind",
+            Some("S"),
+            "WideImpl",
+            simple_graph("WideImpl::kind").with_return_type("i64"),
+        );
+        cc.find_all_graphs_for_tests();
+        let family = cc.all_impls_for_indirect("S", "kind");
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &indirect_call_op(Some(family)),
+            Vec::new(),
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(descr.result_type, 'i');
+        assert_eq!(descr.result_size, 8);
+        assert!(descr.result_signed);
     }
 
     #[test]
