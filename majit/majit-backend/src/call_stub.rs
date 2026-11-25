@@ -1544,6 +1544,32 @@ mod tests {
         ));
     }
 
+    /// Native `call_i` returns the raw register; the stub then zero-extends
+    /// a 1-byte unsigned descr (`create_call_stub`).
+    #[test]
+    fn call_stub_zero_extends_narrow_unsigned_result() {
+        let _hook_test = hold_hook_test_lock();
+        extern "C" fn dirty_u8_bits() -> i64 {
+            0xFFFFFFFFFFFFFF04u64 as i64
+        }
+        let mut descr = BhCallDescr::from_signature(
+            String::new(),
+            majit_ir::value::Type::Int,
+            majit_ir::descr::EffectInfo::MOST_GENERAL,
+        );
+        descr.result_size = 1;
+        descr.result_signed = false;
+        descr.result_erased = majit_jitcode::jitcode::CallResultErasedKey::from_ir_layout(
+            majit_ir::value::Type::Int,
+            false,
+            1,
+        );
+        let got = unsafe {
+            bh_call_i_with_descr(dirty_u8_bits as *const () as usize, &[], &[], &[], &descr)
+        };
+        assert_eq!(got, 4);
+    }
+
     /// The installed hook runs before stub lookup and its `Some` result is the call's result.
     #[test]
     fn installed_host_hook_runs_before_the_stub_table() {
