@@ -7539,7 +7539,7 @@ pub fn dict_init_or_update(
         .collect::<Vec<_>>();
     require_receiver(&rooted_args, "update")?;
     let rest = &rooted_args[1..];
-    let arguments = crate::argument::Arguments::positional_only(rest);
+    let arguments = crate::argument::Arguments::positional_only(rest)?;
     dict_init_or_update_args(
         pyre_object::gc_roots::shadow_stack_get(root_base),
         &arguments,
