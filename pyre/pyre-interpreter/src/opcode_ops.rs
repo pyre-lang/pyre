@@ -1880,7 +1880,9 @@ pub extern "C" fn bh_lookup_exc_class_for_kind(kind_disc: i64) -> i64 {
 /// forwards the pointer; a raw pointer parameter would be `i32` while
 /// `call_indirect` supplies a word.
 pub extern "C" fn bh_w_exception_get_kind(evalue: i64) -> i64 {
-    pyre_object::interp_exceptions::exc_kind_discriminant(evalue as usize as PyObjectRef)
+    pyre_object::interp_exceptions::exc_kind_discriminant(crate::error::exc_cell_w_value(
+        evalue as usize as PyObjectRef,
+    ))
 }
 
 /// C-ABI residual bridge for `exception_object_matches_stop_iteration`: the

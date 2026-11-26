@@ -27,6 +27,9 @@ pub(crate) struct ExceptionNormalization {
 /// absence forever.
 #[majit_macros::dont_look_inside]
 pub fn exception_object_matches_stop_iteration(exc_object: PyObjectRef) -> bool {
+    if is_pyerror_object(exc_object) {
+        return PyError::from_raw(exc_object).matches_stop_iteration();
+    }
     static STOP_ITERATION_CLASS: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
     let stop_iteration = match STOP_ITERATION_CLASS.get() {
@@ -534,6 +537,17 @@ pub static PYERROR_TYPE: pyre_object::PyType = pyre_object::pyobject::new_pytype
 /// Whether `obj` is a [`PyErrorObject`] carrier.
 pub fn is_pyerror_object(obj: pyre_object::PyObjectRef) -> bool {
     !obj.is_null() && unsafe { (*obj).ob_type == &PYERROR_TYPE }
+}
+
+/// The application-level exception object of a JIT exception-cell word.
+/// A carrier yields its memoised `get_w_value` (`error.py OperationError.get_w_value`);
+/// any other word is already that object.
+pub fn exc_cell_w_value(word: PyObjectRef) -> PyObjectRef {
+    if is_pyerror_object(word) {
+        PyError::from_raw(word).to_exc_object()
+    } else {
+        word
+    }
 }
 
 /// Runtime GC tid. `build_gc` stamps this after the module classes so no
@@ -1142,9 +1156,12 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyError) -> *mut pyre_object::PyOb
 /// and cannot see through a reference or the `PyObjectRef` alias.
 ///
 /// # Safety
-/// `obj` must point to a live `W_BaseException`.
+/// `obj` must point to a live `PyErrorObject` or `W_BaseException`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn pyerror_from_exc_object(obj: *mut pyre_object::PyObject) -> *mut PyErrorObject {
+    if is_pyerror_object(obj) {
+        return obj as *mut PyErrorObject;
+    }
     unsafe {
         let kind = pyre_object::interp_exceptions::w_exception_get_kind(obj);
         // The display string is derived lazily from `exc_object`
@@ -6967,7 +6984,7 @@ pub fn wrap_oserror(
 
 #[cfg(test)]
 mod tests {
-    use super::{PyError, PyErrorKind, write_exception};
+    use super::{PyError, PyErrorKind, exc_cell_w_value, write_exception};
 
     #[test]
     fn from_exc_cell_preserves_carriers_and_wraps_exception_objects() {
@@ -6984,6 +7001,27 @@ mod tests {
         let rebuilt = unsafe { PyError::from_exc_cell(w_value) };
         assert_ne!(rebuilt.as_raw(), err.as_raw());
         assert_eq!(rebuilt.exc_object, w_value);
+    }
+
+    #[test]
+    fn exc_cell_w_value_memoises_carriers_and_preserves_exception_objects() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+
+        let err = PyError::new(PyErrorKind::ValueError, "x");
+        let roots = pyre_object::gc_roots::push_roots();
+        let carrier_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(err.as_raw() as pyre_object::PyObjectRef);
+        let first = exc_cell_w_value(roots.get(carrier_slot));
+        let second = exc_cell_w_value(roots.get(carrier_slot));
+        let mut carrier = PyError::from_raw(roots.get(carrier_slot));
+        assert_eq!(first, second);
+        assert_eq!(first, carrier.to_exc_object());
+
+        let w_value = pyre_object::interp_exceptions::w_exception_new_empty(
+            pyre_object::interp_exceptions::ExcKind::ValueError,
+        );
+        assert_eq!(exc_cell_w_value(w_value), w_value);
     }
 
     #[test]

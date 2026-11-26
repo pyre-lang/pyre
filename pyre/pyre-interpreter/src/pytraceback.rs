@@ -531,9 +531,8 @@ pub unsafe fn w_pytraceback_for_frame(
 /// (`pyframe.rs`).
 ///
 /// # Safety
-/// `w_exc_object` must point to a valid `W_BaseException` (or
-/// `PY_NULL`, in which case the call is a no-op).  `frame` must be a
-/// valid live `PyFrame`.
+/// `w_exc_object` must point to a valid JIT exception-cell word (or `PY_NULL`,
+/// in which case the call is a no-op). `frame` must be a valid live `PyFrame`.
 pub unsafe fn record_application_traceback(
     w_exc_object: PyObjectRef,
     frame: *mut crate::pyframe::PyFrame,
@@ -542,10 +541,19 @@ pub unsafe fn record_application_traceback(
     if w_exc_object.is_null() || frame.is_null() {
         return true;
     }
+    let roots = pyre_object::gc_roots::push_roots();
+    let cell_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_exc_object);
+    let frame_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(frame as PyObjectRef);
+    let w_exc_object = crate::error::exc_cell_w_value(roots.get(cell_slot));
+    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_exc_object);
     unsafe {
         // `pycode.py self.hidden_applevel` — pyre's
         // `PyCode.hidden_applevel` flag (`pycode.rs`) skips
         // gateway / app_main bridge frames from the traceback.
+        let frame = roots.get(frame_slot) as *mut crate::pyframe::PyFrame;
         let pycode_ptr = (*frame).pycode as *const crate::pycode::PyCode;
         if !pycode_ptr.is_null() && (*pycode_ptr).hidden_applevel {
             return true;
@@ -557,11 +565,6 @@ pub unsafe fn record_application_traceback(
         // writes the operror, a GC object. The instance here is a native
         // copy; pin it (and the frame the node stores) and write the
         // forwarded address.
-        let roots = pyre_object::gc_roots::push_roots();
-        let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(w_exc_object);
-        let frame_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(frame as PyObjectRef);
         // Keep the exception now being propagated GC-reachable: until a frame
         // catches it, it lives only in the in-flight Rust `PyError`, so a
         // safepoint would otherwise miss the nursery exception (and the

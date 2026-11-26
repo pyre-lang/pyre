@@ -1955,9 +1955,13 @@ pub(crate) fn fbw_sys_exc_journal_push(displaced: pyre_object::PyObjectRef) {
 pub(crate) fn fbw_traceback_journal_head(
     exception: pyre_object::PyObjectRef,
 ) -> Option<pyre_object::PyObjectRef> {
-    if exception.is_null() || unsafe { !pyre_object::is_exception(exception) } {
+    if exception.is_null()
+        || !(unsafe { pyre_object::is_exception(exception) }
+            || pyre_interpreter::error::is_pyerror_object(exception))
+    {
         return None;
     }
+    let exception = pyre_interpreter::error::exc_cell_w_value(exception);
     Some(unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(exception) })
 }
 
@@ -1970,6 +1974,7 @@ pub(crate) fn fbw_traceback_journal_push_if_attached(
     let Some(previous_head) = previous_head else {
         return;
     };
+    let exception = pyre_interpreter::error::exc_cell_w_value(exception);
     let node = unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(exception) };
     if node == previous_head {
         return;

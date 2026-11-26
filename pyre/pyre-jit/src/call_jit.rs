@@ -1061,6 +1061,8 @@ fn try_record_caught_blackhole_traceback(
     if frame_ptr.is_null() || exc_value == 0 {
         return true;
     }
+    let frame_anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame_ptr) };
+    let exc_value = pyre_interpreter::error::exc_cell_w_value(exc_value as PyObjectRef) as i64;
     // `pyopcode.py` `handle_operation_error` records a traceback for an
     // `OperationError`. The forwards path and the attach below read
     // `W_BaseException` slots, so a raised value that is not an exception
@@ -1075,7 +1077,6 @@ fn try_record_caught_blackhole_traceback(
     // these argument copies; a wasm local is invisible to `walk_roots`, and
     // an inlined-callee `PyFrame` is a nursery object. Pin the pair before
     // any work that can collect (`decode_instruction_at`, traceback attach).
-    let frame_anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame_ptr) };
     let _roots = pyre_object::gc_roots::push_roots();
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(exc_value as pyre_object::PyObjectRef);
@@ -1313,9 +1314,11 @@ pub(crate) extern "C" fn record_inline_traceback_for_recording(
     if exc_value == 0 || w_code_value == 0 {
         return;
     }
-    // Same instance check as `record_caught_blackhole_traceback`: the
-    // attach reads `W_BaseException` slots.
-    if unsafe { !pyre_object::is_exception(exc_value as PyObjectRef) } {
+    // Same cell-domain check as `record_caught_blackhole_traceback`; the
+    // traceback leaf materialises a carrier before reading exception slots.
+    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
+        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
+    {
         return;
     }
     let Some(last_instruction) = pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
@@ -1398,9 +1401,11 @@ pub(crate) extern "C" fn record_discarded_level_traceback(
     if exc_value == 0 || w_code_value == 0 || py_pc < 0 {
         return;
     }
-    // Same instance check as `record_caught_blackhole_traceback`: the
-    // attach reads `W_BaseException` slots.
-    if unsafe { !pyre_object::is_exception(exc_value as PyObjectRef) } {
+    // Same cell-domain check as `record_caught_blackhole_traceback`; the
+    // traceback leaf materialises a carrier before reading exception slots.
+    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
+        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
+    {
         return;
     }
     let last_instruction = py_pc.saturating_sub(1);
