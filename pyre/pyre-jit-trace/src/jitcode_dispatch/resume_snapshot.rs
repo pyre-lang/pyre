@@ -2582,8 +2582,16 @@ fn assemble_call_stack_overrides<Sym: WalkSym>(
     if depth == 0 {
         return Ok(Vec::new());
     }
-    let operand_slots = caller_operand_slots(caller_sym, call_jitcode_pc, stack_end)
-        .ok_or(AssembleFail::NoShape)?;
+    // A synthetic inline call consumes no Python opcode operands; its
+    // continuation is resolved below once the stack overrides are collected.
+    let inline_continuation = unsafe { &(*caller_sym.jitcode()).payload }
+        .metadata
+        .inline_call_continuation(call_jitcode_pc);
+    let operand_slots = if inline_continuation.is_some() {
+        CallerOperandSlots::Empty
+    } else {
+        caller_operand_slots(caller_sym, call_jitcode_pc, stack_end).ok_or(AssembleFail::NoShape)?
+    };
     let (sentinel_slots, proof_slot): ([Option<usize>; 2], Option<usize>) = match operand_slots {
         CallerOperandSlots::Call {
             null_or_self,
@@ -2708,6 +2716,16 @@ fn assemble_call_stack_overrides<Sym: WalkSym>(
     // immediately below it to prove that reconstruction reached the operand
     // region.  Every other resume shape synthesizes nothing and proves itself
     // with the deepest operand it consumes.
+    // Synthetic inline calls carry the paused caller's complete stack in the
+    // jitcode-PC metadata (`pyjitpl.py capture_resumedata`). They consume no
+    // Python opcode operands. The result is pending until the callee returns.
+    if let Some(result_slot) = inline_continuation {
+        if let Some(slot) = result_slot {
+            overrides.retain(|&(present, _)| present != slot as usize);
+            overrides.push((slot as usize, std::ptr::null_mut()));
+        }
+        return Ok(overrides);
+    }
     for sentinel_slot in sentinel_slots.into_iter().flatten() {
         if sentinel_slot >= nlocals
             && !overrides
@@ -4228,7 +4246,17 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
     // A void call leaves no pending result, so every operand slot is a
     // sibling (`get_list_of_active_boxes` clears only the `_result_argcode`
     // bank's register).
-    let result_slots = usize::from(!call_is_void);
+    let pending_result = pjc
+        .metadata
+        .inline_call_continuation(call_jit_pc)
+        .map(|slot| slot.map(usize::from))
+        .unwrap_or_else(|| {
+            (!call_is_void && depth > 0).then(|| {
+                let code = unsafe { &*pjc.code_ptr };
+                code.varnames.len() + pyre_interpreter::pyframe::ncells(code) + depth - 1
+            })
+        });
+    let result_slots = usize::from(pending_result.is_some());
     if resume_marker_jit_pc.is_some() {
         if caller_liveness_word != majit_ir::resumedata::NO_JITCODE_PC && depth > result_slots {
             let (frame_reg, _) = crate::state::portal_red_regs_at(jitcode_index as i32);
@@ -4251,7 +4279,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
                 let nlocals = code.varnames.len() + pyre_interpreter::pyframe::ncells(code);
                 // `depth` is the operand-stack depth at the CALL return point;
                 // a call with a result leaves it pending in the top slot.
-                let pending_top_slot = (!call_is_void).then(|| nlocals + depth - 1);
+                let pending_top_slot = pending_result;
                 // No Python coordinate here. This slot used to carry
                 // `resume_marker_jit_pc`, which `inline_call_return_marker`
                 // mints as `decode_op_at(..).next_pc` — a JitCode byte offset,

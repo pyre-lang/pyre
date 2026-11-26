@@ -756,6 +756,9 @@ static LOAD_SUPER_ATTR_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::
 /// Generated `bytecode_only_trace__AccessDirect_None` body. Leaf name is
 /// unique (`FunctionDesc.cachedgraph` alt_name).
 static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+/// Generated `error.py OperationError.get_w_value` landing conversion.
+/// Leaf name is unique in the translated helper closure.
+static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Generated Regular `executioncontext.py call_trace` graph.
 static CALL_TRACE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Translated `gil_ready_word` body (`gil.py` `gil_ready?` quasi-immut).
@@ -987,6 +990,13 @@ pub fn load_super_attr_value_jitcode() -> Option<Arc<JitCode>> {
 pub fn bytecode_only_trace_access_directly_jitcode_index() -> Option<usize> {
     *BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX
         .get_or_init(|| compute_named_jitcode_index("bytecode_only_trace__AccessDirect_None"))
+}
+
+/// `pyopcode.py handle_operation_error`'s `operr.normalize_exception(space)`
+/// value half: turn the exception-cell `OperationError` into the application
+/// exception pushed on the bytecode value stack.
+pub fn exc_cell_w_value_jitcode_index() -> Option<usize> {
+    *EXC_CELL_W_VALUE_JITCODE_INDEX.get_or_init(|| compute_named_jitcode_index("exc_cell_w_value"))
 }
 
 /// Regular `executioncontext.py call_trace` (`pyframe.py execute_frame`

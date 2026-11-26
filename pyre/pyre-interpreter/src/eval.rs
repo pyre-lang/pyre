@@ -597,6 +597,17 @@ pub unsafe fn walk_raw_exception_roots(
         if value.is_null() {
             return;
         }
+        // An exception-cell word may be a `PyErrorObject` carrier
+        // (`error.py OperationError`). Its descriptor reaches `exc_object`,
+        // but a `malloc_typed` W value behind it is outside the moving heap
+        // and its children are reached only from here.
+        if crate::error::is_pyerror_object(value) {
+            let w_value = (*(value as *const crate::error::PyErrorObject)).exc_object;
+            if !crate::error::is_pyerror_object(w_value) {
+                walk_raw_exception_roots(w_value, visitor);
+            }
+            return;
+        }
         // Positive predicate (see `walk_raw_getset_roots`): `!is_exception`
         // over a cross-crate bool is `UnaryNotUnknownOperand` to the annotator.
         if pyre_object::interp_exceptions::is_exception(value) {

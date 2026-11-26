@@ -5737,6 +5737,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::PyError::key_error_with_key",
         crate::error::key_error_with_key_jit_abi,
     );
+    // `pyopcode.py handle_operation_error`: handler landings look through the
+    // OperationError cell before pushing its application-level exception.
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::exc_cell_w_value",
+        "pyre_interpreter::exc_cell_w_value",
+        crate::error::exc_cell_w_value_jit_abi,
+    );
     // The same materialisation with the `type_error` constructor folded in, so
     // the raise site carries neither body. The typed local spells the
     // trampoline's signature at the call site; `cpa1` checks the same thing
@@ -9563,6 +9571,10 @@ mod tests {
             (
                 "pyre_interpreter::builtins::try_hash_value",
                 crate::opcode_ops::jit_builtins_try_hash_value as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::error::exc_cell_w_value",
+                crate::error::exc_cell_w_value_jit_abi as *const () as usize as i64,
             ),
         ] {
             assert_eq!(bindings.get(path), Some(&expected), "missing {path}");

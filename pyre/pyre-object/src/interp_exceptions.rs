@@ -2856,6 +2856,19 @@ pub fn register_residual_exc_publisher(f: ResidualExcPublisher) {
     let _ = RESIDUAL_EXC_PUBLISHER.set(f);
 }
 
+/// Convert an exception-cell word into the application-level exception value
+/// returned by [`rpyexc_fetch`].  The interpreter installs
+/// `error::exc_cell_w_value`; this lower object-space crate cannot name the
+/// `PyErrorObject` carrier directly.
+type ResidualExcValueConverter = extern "C" fn(PyObjectRef) -> PyObjectRef;
+majit_gc::oncelock_fn_static!(
+    static RESIDUAL_EXC_VALUE_CONVERTER: std::sync::OnceLock<ResidualExcValueConverter>
+);
+
+pub fn register_residual_exc_value_converter(f: ResidualExcValueConverter) {
+    let _ = RESIDUAL_EXC_VALUE_CONVERTER.set(f);
+}
+
 /// Non-destructive read of the residual-call exception word
 /// (`llmodel.py` `pos_exc_value` / `rpyexc_occurred`). The compiled
 /// `GUARD_NO_EXCEPTION` path resets the backend cell
@@ -2950,9 +2963,13 @@ pub extern "C" fn rpyexc_occurred() -> bool {
 #[majit_macros::dont_look_inside]
 pub extern "C" fn rpyexc_fetch() -> PyObjectRef {
     std::hint::black_box(9u32);
-    match load_residual_exc_word_fn(&RESIDUAL_EXC_FETCH) {
+    let value = match load_residual_exc_word_fn(&RESIDUAL_EXC_FETCH) {
         Some(fetch) => fetch() as PyObjectRef,
         None => std::ptr::null_mut(),
+    };
+    match RESIDUAL_EXC_VALUE_CONVERTER.get() {
+        Some(convert) if !value.is_null() => convert(value),
+        _ => value,
     }
 }
 

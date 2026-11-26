@@ -241,6 +241,11 @@ majit_gc::oncelock_fn_static!(static JIT_EXC_RAISER: OnceLock<JitExcRaiser>);
 pub fn register_jit_exc_raiser(raiser: JitExcRaiser) {
     let _ = JIT_EXC_RAISER.set(raiser);
     pyre_object::interp_exceptions::register_residual_exc_publisher(object_residual_raise);
+    pyre_object::interp_exceptions::register_residual_exc_value_converter(object_exc_cell_w_value);
+}
+
+extern "C" fn object_exc_cell_w_value(value: PyObjectRef) -> PyObjectRef {
+    crate::error::exc_cell_w_value(value)
 }
 
 /// Dual-write the residual-call exception pair so pyre-object helpers can
@@ -267,6 +272,7 @@ extern "C" fn rpyexc_fetch_bh() -> i64 {
 /// `GUARD_NO_EXCEPTION` resets; skip the write when that already ran.
 pub fn register_interpreter_rpyexc_fallback() {
     pyre_object::interp_exceptions::register_residual_exc_publisher(object_residual_raise);
+    pyre_object::interp_exceptions::register_residual_exc_value_converter(object_exc_cell_w_value);
     pyre_object::interp_exceptions::register_residual_exc_peek_if_unset(rpyexc_peek_bh);
     pyre_object::interp_exceptions::register_residual_exc_fetch_if_unset(rpyexc_fetch_bh);
 }
@@ -438,9 +444,23 @@ pub(crate) fn jit_publish_exception(exc_obj: PyObjectRef) {
 #[inline]
 #[majit_macros::dont_look_inside]
 pub fn jit_publish_residual_error(mut error: PyError) -> i64 {
-    let exc_obj = error.to_exc_object();
-    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(exc_obj as i64));
-    jit_publish_exception(exc_obj);
+    // Materialise the application-level exception into the carrier's memo
+    // before publishing, so the handler landing's traced
+    // `OperationError.get_w_value` reads the memoised value instead of
+    // tracing its constructor path.  The carrier is pinned across the
+    // allocation.
+    {
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = error.pin(&roots);
+        let _ = error.to_exc_object();
+        error.reload(&roots, slot);
+    }
+    let carrier = error.as_raw() as PyObjectRef;
+    // Both cells are precise-GC roots.  Publish the carrier to the blackhole
+    // cell before calling the backend hook, so it stays live if that hook
+    // reaches a collection point.
+    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(carrier as i64));
+    jit_publish_exception(carrier);
     0
 }
 

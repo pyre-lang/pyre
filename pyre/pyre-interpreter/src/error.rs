@@ -543,11 +543,20 @@ pub fn is_pyerror_object(obj: pyre_object::PyObjectRef) -> bool {
 /// A carrier yields its memoised `get_w_value` (`error.py OperationError.get_w_value`);
 /// any other word is already that object.
 pub fn exc_cell_w_value(word: PyObjectRef) -> PyObjectRef {
-    if is_pyerror_object(word) {
+    // Keep the test in this generated jitcode's own body.  Besides matching
+    // `is_pyerror_object`, this lets the look-inside handler landing trace the
+    // class-word branch and its Ref result without an extra helper boundary.
+    if !word.is_null() && std::ptr::eq(unsafe { (*word).ob_type }, &PYERROR_TYPE) {
         PyError::from_raw(word).to_exc_object()
     } else {
         word
     }
+}
+
+/// Native-call ABI for the generated [`exc_cell_w_value`] jitcode.
+pub extern "C" fn exc_cell_w_value_jit_abi(word: PyObjectRef) -> PyObjectRef {
+    majit_ir::icf_identity!("error::exc_cell_w_value_jit_abi");
+    exc_cell_w_value(word)
 }
 
 /// Runtime GC tid. `build_gc` stamps this after the module classes so no

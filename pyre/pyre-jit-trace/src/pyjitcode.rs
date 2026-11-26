@@ -59,6 +59,11 @@ use std::ops::{Deref, DerefMut};
 /// translation maps live here instead of polluting either upstream's
 /// canonical `JitCode` or pyre's eventual single-store replacement.
 pub struct PyJitCodeMetadata {
+    /// Inline calls emitted between Python opcodes. Their jitcode-PC stack
+    /// maps describe the paused caller directly (`pyjitpl.py capture_resumedata`),
+    /// rather than the operands of a Python CALL. The optional slot is the
+    /// Python value-stack position receiving the result.
+    pub inline_call_continuations: Vec<(usize, Option<u16>)>,
     /// Codewrite-time forward Python-PC twin for resume data.  The exact
     /// block-head and predecessor-op-start tiers mirror
     /// `containing_py_pc_for_jitcode_pc` and already include the forward trivia
@@ -1728,6 +1733,12 @@ impl PyJitCodeMetadata {
             .collect()
     }
 
+    pub fn inline_call_continuation(&self, jit_pc: usize) -> Option<Option<u16>> {
+        self.inline_call_continuations
+            .binary_search_by_key(&jit_pc, |&(pc, _)| pc)
+            .ok()
+            .map(|i| self.inline_call_continuations[i].1)
+    }
     /// The identity/empty metadata: all `*_by_jit_pc` translation tables empty,
     /// `portal_frame_reg`/`portal_ec_reg` at the `u16::MAX` sentinel (a real `0`
     /// would alias locals-bank color 0), every scalar zero/false.  Shared by
@@ -1769,6 +1780,7 @@ impl PyJitCodeMetadata {
             depth_after_residual_pred_by_jit_pc: Vec::new(),
             after_residual_fallthrough_py_pc_marker_by_jit_pc: Vec::new(),
             after_residual_fallthrough_py_pc_pred_by_jit_pc: Vec::new(),
+            inline_call_continuations: Vec::new(),
             // Encoder/decoder readers in `get_list_of_active_boxes`,
             // `regalloc::external/input_indices`, and
             // `setup_bridge_sym::portal_red_regs_at` sentinel-skip both values
