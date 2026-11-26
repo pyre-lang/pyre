@@ -693,7 +693,7 @@ pub enum SpaceCacheClass {
 impl SpaceCacheClass {
     /// Every fromcache key the PREBUILT space can intern
     /// (`baseobjspace.py fromcache` / `Cache.getorbuild`).
-    pub const ALL: [Self; 2] = [Self::ClassDictStrategy, Self::SysState];
+    pub const ALL: [Self; 3] = [Self::ClassDictStrategy, Self::SysState, Self::AppReCache];
 
     /// Crate-stripped type path used as the refs-row name
     /// (`jit_static_ref_addrs`, `static_key_matches`).
@@ -701,6 +701,7 @@ impl SpaceCacheClass {
         match self {
             Self::ClassDictStrategy => "objspace::std::classdict::ClassDictStrategy",
             Self::SysState => "module::sys::state::SysState",
+            Self::AppReCache => "module::_sre::interp_sre::AppReCache",
         }
     }
 
@@ -784,6 +785,7 @@ impl SpaceCacheInstance {
         match self {
             Self::ClassDictStrategy(cache) => cache.as_ptr() as i64,
             Self::SysState(cache) => cache.as_ptr() as i64,
+            Self::AppReCache(cache) => cache.as_ptr() as i64,
         }
     }
 
@@ -795,6 +797,10 @@ impl SpaceCacheInstance {
                 vec![("holder", cache.strategy_ref() as *const _ as i64)]
             }
             Self::SysState(_) => Vec::new(),
+            Self::AppReCache(cache) => vec![
+                ("space", cache.space_addr()),
+                ("w_re", cache.w_re_slot_addr()),
+            ],
         }
     }
 

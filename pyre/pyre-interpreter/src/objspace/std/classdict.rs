@@ -48,7 +48,7 @@ impl ClassDictStrategy {
 fn class_dict_strategy_from_space(space: &ObjSpace) -> RetainedSpaceCache<ClassDictStrategy> {
     match space.fromcache(SpaceCacheClass::ClassDictStrategy) {
         SpaceCacheInstance::ClassDictStrategy(strategy) => strategy,
-        SpaceCacheInstance::SysState(_) => {
+        SpaceCacheInstance::SysState(_) | SpaceCacheInstance::AppReCache(_) => {
             unreachable!("ClassDictStrategy fromcache")
         }
     }

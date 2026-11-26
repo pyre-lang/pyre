@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use crate::annotator::annrpython::apply_renaming;
-use crate::annotator::bookkeeper::{Bookkeeper, peel_ref_instance_root};
+use crate::annotator::bookkeeper::{Bookkeeper, peel_one_pointer, peel_ref_instance_root};
 use crate::annotator::classdesc::ClassDef;
 use crate::annotator::description::DescEntry;
 use crate::annotator::model::{
@@ -329,6 +329,20 @@ fn shell_for(ty: &ValueType, bookkeeper: Option<&Rc<Bookkeeper>>) -> Option<Some
             // join with `String::new()`.
             Some(crate::annotator::model::s_str())
         }
+        ValueType::Ref(Some(root)) if leftover_input_is_payload_noneify_adt(root) => {
+            // `Option<String>` noneifies to the payload string
+            // (`model.py` `SomeObject.noneify`). Intern ClassDef of
+            // the Option ADT is `unwrap_or_default` ∪ Str.
+            if let Some(inner) = leftover_option_value_payload(root) {
+                let inner_ty = if crate::front::mir::is_str_family_class_root(inner) {
+                    ValueType::Str
+                } else {
+                    ValueType::Ref(Some(inner.to_string()))
+                };
+                return shell_for(&inner_ty, bookkeeper);
+            }
+            valuetype_to_someshell(ty)
+        }
         ValueType::Ref(Some(root)) => {
             // `Box<T>` / `Option<Box<T>>` are `Ptr` to T
             // (`llannotation.py` `lltype_to_annotation`). `Option`
@@ -384,6 +398,17 @@ fn declared_ref_valuetype(ty: ValueType, bookkeeper: Option<&Rc<Bookkeeper>>) ->
     match &ty {
         ValueType::Ref(Some(root)) if crate::front::mir::is_str_family_class_root(root) => {
             ValueType::Str
+        }
+        ValueType::Ref(Some(root)) if leftover_input_is_payload_noneify_adt(root) => {
+            if let Some(inner) = leftover_option_value_payload(root) {
+                let inner_ty = if crate::front::mir::is_str_family_class_root(inner) {
+                    ValueType::Str
+                } else {
+                    ValueType::Ref(Some(inner.to_string()))
+                };
+                return declared_ref_valuetype(inner_ty, bookkeeper);
+            }
+            ty
         }
         ValueType::Ref(Some(root)) => {
             let (peeled, _) = peel_ref_instance_root(root);
@@ -833,6 +858,7 @@ fn type_someobject_incoming(kind: &OpKind) -> Option<Incoming> {
 fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> Option<Incoming> {
     let bk = bookkeeper?;
     let OpKind::Input {
+        name,
         ty: ValueType::Ref(ref_root),
         class_root,
         ..
@@ -841,13 +867,97 @@ fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> 
         return None;
     };
     let root = class_root.as_deref().or(ref_root.as_deref())?;
+    // `llannotation.py` `lltype_to_annotation` / `model.py` noneify:
+    // `Option<Box<T>>` is T can_be_None; `Option<String>` is the
+    // payload string, not SomeInstance of the Option ADT.
+    if leftover_input_is_payload_noneify_adt(root) {
+        return None;
+    }
+    let pointer_word = peel_one_pointer(root).is_some();
+    let can_be_none = pointer_word || peel_ref_instance_root(root).1;
     let cd = bk.getuniqueclassdef_for_struct_root(root).ok()?;
-    match bk.unique_interned_prebuilt(&cd) {
+    // MixLevel freeze `self` unique-interns FrozenPBC Void (`annlowlevel.py`
+    // `MixLevelHelperAnnotator` / `rpbc.py` `getFrozenPBCRepr`), even
+    // when MIR spells `*const T` (`force_all_frames`). A live argument
+    // of the same class (`eval_loop_jit_portal` EC, `dunder_import_slow`
+    // `execution_context`) is SomeInstance (`llannotation.py`
+    // `lltype_to_annotation`). Unique intern of a freeze class must not
+    // stamp that live Input: leftover then unions PBC ∪ Instance.
+    let mixlevel_self = name == "self";
+    if !mixlevel_self {
+        let s = SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
+        return getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)));
+    }
+    // Harvest intern's the class (`ExecutionContext`); MixLevel `self`
+    // unique-intern is that ClassDef, not the `*mut T` intern key.
+    let intern_cd = if pointer_word {
+        peel_one_pointer(root)
+            .and_then(|peeled| bk.getuniqueclassdef_for_struct_root(&peeled).ok())
+            .unwrap_or_else(|| cd.clone())
+    } else {
+        cd.clone()
+    };
+    match bk.unique_interned_prebuilt(&intern_cd) {
         Ok(Some(s)) if getattr_matches_legacy_kind(&s, kind) => {
             Some(Incoming::Annotation(Rc::new(s)))
         }
+        _ if !bk.classdef_is_freeze(&cd) => {
+            let s =
+                SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
+            getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)))
+        }
         _ => None,
     }
+}
+
+/// `call.py` `getcalldescr` FUNC.ARGS: leftover MixLevel `self` unique
+/// intern FrozenPBC is Void (`rpbc.py` `getFrozenPBCRepr`) even when
+/// leftover rtyped cells were never committed on this graph object.
+pub(crate) fn leftover_input_is_unique_intern_void(
+    bookkeeper: Option<&Rc<Bookkeeper>>,
+    kind: &OpKind,
+) -> bool {
+    matches!(
+        freeze_input_incoming(bookkeeper, kind),
+        Some(Incoming::Annotation(sv)) if matches!(sv.as_ref(), SomeValue::PBC(_))
+    )
+}
+
+/// `Option<String>` / `Result<T, E>` value ADTs leftover noneifies to
+/// the payload (`model.py` `SomeObject.noneify`). Intern still has a
+/// ClassDef for the enum (`__discriminant`); stamping that Instance on
+/// Input unions against the payload (`unwrap_or_default` Str).
+/// `Option<Box<T>>` peels to T and is not this case (`peel_one_pointer`).
+fn leftover_input_is_payload_noneify_adt(root: &str) -> bool {
+    if peel_one_pointer(root).is_some() {
+        return false;
+    }
+    let t = root.trim();
+    let Some((head, rest)) = t.split_once('<') else {
+        return false;
+    };
+    if !rest.ends_with('>') {
+        return false;
+    }
+    let leaf = head.trim().rsplit("::").next().unwrap_or(head.trim());
+    matches!(leaf, "Option" | "Result" | "ControlFlow")
+}
+
+/// Payload of a value-`Option<T>` (`Option<String>`), not `Option<Box<T>>`.
+fn leftover_option_value_payload(root: &str) -> Option<&str> {
+    if peel_one_pointer(root).is_some() {
+        return None;
+    }
+    let t = root.trim();
+    let (head, rest) = t.split_once('<')?;
+    if !rest.ends_with('>') {
+        return None;
+    }
+    let leaf = head.trim().rsplit("::").next().unwrap_or(head.trim());
+    if leaf != "Option" {
+        return None;
+    }
+    Some(rest[..rest.len() - 1].trim())
 }
 
 /// FieldRead of a FrozenPBC SomePBC receiver (`unaryop.py` SomePBC.getattr
@@ -2690,6 +2800,291 @@ mod tests {
             other => panic!("expected unique interned SomePBC, got {other:?}"),
         }
         assert_eq!(read_binding(&self_var), ValueType::Void);
+    }
+
+    #[test]
+    fn classed_non_freeze_input_is_instance_not_void() {
+        // `*const ExecutionContext` is a classed pointer, not a freeze
+        // PBC. Leftover Input must carry the ClassDef so rtype is GcRef
+        // (`rclass.py` InstanceRepr), matching two-phase, not Void.
+        use crate::front::StructFieldRegistry;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2ExecCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let _ = bk.getuniqueclassdef(&interned).expect("classdef");
+
+        let mut graph = FunctionGraph::new("classed_non_freeze_input");
+        let entry = graph.startblock;
+        let ctx_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "execution_context".into(),
+                    ty: ValueType::Ref(Some("Q2ExecCtx".into())),
+                    class_root: Some("Q2ExecCtx".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(ctx_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&ctx_var).as_deref() {
+            Some(SomeValue::Instance(inst)) => {
+                assert!(inst.classdef.is_some(), "classed Input must keep ClassDef");
+            }
+            other => panic!("expected classed SomeInstance, got {other:?}"),
+        }
+        assert_eq!(
+            read_binding(&ctx_var),
+            ValueType::Ref(Some("Q2ExecCtx".into()))
+        );
+    }
+
+    #[test]
+    fn raw_const_ptr_input_is_instance_not_void() {
+        // `*const ExecutionContext` Input spelling is the intern key
+        // (`dunder_import_slow`). Harvest lists ExecutionContext as
+        // freeze (`_freeze_` raises if an instance is interned);
+        // unique-intern of that PBC is Void. The pointer word is
+        // SomeInstance (`llannotation.py` `lltype_to_annotation`).
+        use crate::front::StructFieldRegistry;
+        use std::collections::HashSet;
+
+        let bk = Rc::new(Bookkeeper::new());
+        // Harvest freeze-lists the class (`ExecutionContext`); intern
+        // fill's Input key is the pointer word (`*const ExecutionContext`).
+        let interned = bk.intern_class_by_qualname("*const Q2ExecCtx");
+        let mut names = HashSet::new();
+        names.insert("Q2ExecCtx".to_string());
+        bk.set_freeze_classes(names);
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "*const Q2ExecCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        bk.intern_prebuilt_instance(0x4000, &classdef)
+            .expect("unique intern of pointer-word ClassDef");
+
+        let mut graph = FunctionGraph::new("raw_const_ptr_input");
+        let entry = graph.startblock;
+        let ctx_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "execution_context".into(),
+                    ty: ValueType::Ref(Some("*const Q2ExecCtx".into())),
+                    class_root: Some("*const Q2ExecCtx".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(ctx_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&ctx_var).as_deref() {
+            Some(SomeValue::Instance(inst)) => {
+                assert!(inst.classdef.is_some(), "*const Input must keep ClassDef");
+            }
+            other => panic!("expected classed SomeInstance, got {other:?}"),
+        }
+        assert_ne!(read_binding(&ctx_var), ValueType::Void);
+    }
+
+    #[test]
+    fn classed_freeze_live_input_is_instance_not_pbc() {
+        // Harvest freeze-lists ExecutionContext; unique intern of that
+        // PBC is MixLevel `self` only. A live class-spelling Input
+        // (`eval_loop_jit_portal`) is SomeInstance so leftover does not
+        // union PBC ∪ Instance (`getFrozenPBCRepr`).
+        use crate::front::StructFieldRegistry;
+        use std::collections::HashSet;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
+        let mut names = HashSet::new();
+        names.insert("Q2ExecCtx".to_string());
+        bk.set_freeze_classes(names);
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2ExecCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        bk.intern_prebuilt_instance(0x4000, &classdef)
+            .expect("unique intern of freeze class");
+
+        let mut graph = FunctionGraph::new("eval_loop_jit_portal");
+        let entry = graph.startblock;
+        let ctx_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "ec".into(),
+                    ty: ValueType::Ref(Some("Q2ExecCtx".into())),
+                    class_root: Some("Q2ExecCtx".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(ctx_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&ctx_var).as_deref() {
+            Some(SomeValue::Instance(inst)) => {
+                assert!(
+                    inst.classdef.is_some(),
+                    "live freeze-class Input keeps ClassDef"
+                );
+            }
+            other => panic!("expected live SomeInstance, got {other:?}"),
+        }
+        assert_ne!(read_binding(&ctx_var), ValueType::Void);
+    }
+
+    #[test]
+    fn mixlevel_self_pointer_word_unique_intern_is_void() {
+        // MixLevel freeze `self` spelled `*const T` still unique-interns
+        // Void (`rpbc.py` `getFrozenPBCRepr` / `force_all_frames`).
+        use crate::annotator::model::SomeObjectTrait;
+        use crate::front::StructFieldRegistry;
+        use std::collections::HashSet;
+
+        let bk = Rc::new(Bookkeeper::new());
+        // Unique intern is the freeze class, not the `*const T` intern key.
+        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
+        let _ptr = bk.intern_class_by_qualname("*const Q2ExecCtx");
+        let mut names = HashSet::new();
+        names.insert("Q2ExecCtx".to_string());
+        bk.set_freeze_classes(names);
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2ExecCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        bk.intern_prebuilt_instance(0x4000, &classdef)
+            .expect("unique intern of freeze class");
+
+        let mut graph = FunctionGraph::new("mixlevel_self_ptr");
+        let entry = graph.startblock;
+        let self_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("*const Q2ExecCtx".into())),
+                    class_root: Some("*const Q2ExecCtx".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(self_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&self_var).as_deref() {
+            Some(SomeValue::PBC(pbc)) => {
+                assert!(pbc.is_constant());
+                assert_eq!(pbc.descriptions.len(), 1);
+            }
+            other => panic!("expected MixLevel unique interned SomePBC, got {other:?}"),
+        }
+        assert_eq!(read_binding(&self_var), ValueType::Void);
+    }
+
+    #[test]
+    fn option_string_input_is_not_option_instance() {
+        // Intern has a ClassDef for `option::Option<String>`
+        // (`__discriminant`). Leftover Input noneifies to the payload
+        // (`model.py` `SomeObject.noneify`); SomeInstance(Option) ∪ Str
+        // is `unwrap_or_default` UnionError.
+        use crate::front::StructFieldRegistry;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let interned = bk.intern_class_by_qualname("option::Option<String>");
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "option::Option<String>".to_string(),
+            vec![
+                ("__discriminant".to_string(), "u32".to_string()),
+                ("__pos_0".to_string(), "String".to_string()),
+            ],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let _ = bk.getuniqueclassdef(&interned).expect("option classdef");
+
+        let mut graph = FunctionGraph::new("option_string_input");
+        let entry = graph.startblock;
+        let opt_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("option::Option<String>".into())),
+                    class_root: Some("option::Option<String>".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(opt_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&opt_var).as_deref() {
+            Some(SomeValue::String(_)) => {}
+            other => panic!("expected SomeString noneify, got {other:?}"),
+        }
+        assert_eq!(read_binding(&opt_var), ValueType::Str);
+    }
+
+    #[test]
+    fn option_box_input_peels_to_pointee_instance() {
+        // `Option<Box<T>>` is T can_be_None (`llannotation.py`
+        // `lltype_to_annotation` / `model.py` noneify).
+        use crate::front::StructFieldRegistry;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let ctx = bk.intern_class_by_qualname("Q2BoxCtx");
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2BoxCtx".to_string(),
+            vec![("previous".to_string(), "Option<Box<Q2BoxCtx>>".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let _ = bk.getuniqueclassdef(&ctx).expect("ctx classdef");
+
+        let mut graph = FunctionGraph::new("option_box_input");
+        let entry = graph.startblock;
+        let ctx_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "ctx".into(),
+                    ty: ValueType::Ref(Some("Option<Box<Q2BoxCtx>>".into())),
+                    class_root: Some("Option<Box<Q2BoxCtx>>".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(ctx_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&ctx_var).as_deref() {
+            Some(SomeValue::Instance(inst)) => {
+                assert!(inst.classdef.is_some(), "peeled T must keep ClassDef");
+                assert!(inst.can_be_none, "Option<Box<T>> is can_be_None");
+            }
+            other => panic!("expected SomeInstance(Q2BoxCtx) can_be_None, got {other:?}"),
+        }
     }
 
     #[test]

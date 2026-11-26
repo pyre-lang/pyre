@@ -2607,6 +2607,19 @@ impl AppReCache {
         self.w_re.walk(forward);
         self.w_compile_template.walk(forward);
     }
+
+    /// Live `ObjSpace` address intern lists for
+    /// `InstanceSource.all_instance_attributes`.
+    pub fn space_addr(&self) -> i64 {
+        let space = self.space.get();
+        std::ptr::from_ref(&*space) as i64
+    }
+
+    /// `w_re` SpaceAttr slot intern lists for
+    /// `InstanceSource.all_instance_attributes`.
+    pub fn w_re_slot_addr(&self) -> i64 {
+        std::ptr::from_ref(&self.w_re) as i64
+    }
 }
 
 /// `space.fromcache(AppReCache).get_compile_template()`.
