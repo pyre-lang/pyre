@@ -4153,15 +4153,17 @@ pub fn const_fn_def_regular_id(llbc: &crate::Llbc, value: &Value) -> Option<u64>
 
 // Terminators
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(from = "RawTermKind")]
+#[derive(Debug, Clone)]
 pub enum TermKind {
     Return,
     UnwindResume,
     Abort(JsonVal),
-    /// Charon `TerminatorKind::Panic`.
+    /// Charon `TerminatorKind::Panic`: current Charon retains the whole
+    /// panic call; older snapshots retained only its name. Neither payload
+    /// changes the implicit exception edge emitted by the lowering.
     Panic {
-        name: JsonVal,
+        name: Option<JsonVal>,
+        call: Option<JsonVal>,
         on_unwind: u64,
     },
     Goto {
@@ -4194,7 +4196,6 @@ pub enum TermKind {
     UnwindTerminate,
     /// Charon `TerminatorKind::UndefinedBehavior`.
     UndefinedBehavior,
-    #[serde(other)]
     Unknown,
 }
 
@@ -4337,13 +4338,47 @@ struct RawCallPayload {
     args: Vec<Operand>,
 }
 
+// Charon's TerminatorKind::UnwindTerminate now carries a reason and
+// FunDeclRef. Accept the old unit string without buffering every terminator
+// into serde's untagged Content tree.
+impl<'de> Deserialize<'de> for TermKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TermVisitor;
+        impl<'de> serde::de::Visitor<'de> for TermVisitor {
+            type Value = TermKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Charon terminator")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == "UnwindTerminate" {
+                    return Ok(TermKind::UnwindTerminate);
+                }
+                RawTermKind::deserialize(serde::de::value::StrDeserializer::<E>::new(value))
+                    .map(Into::into)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                RawTermKind::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(Into::into)
+            }
+        }
+        deserializer.deserialize_any(TermVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 enum RawTermKind {
     Return,
     UnwindResume,
     Abort(Value),
     Panic {
-        name: Value,
+        name: Option<Value>,
+        call: Option<Value>,
         on_unwind: u64,
     },
     Goto {
@@ -4370,7 +4405,7 @@ enum RawTermKind {
         target: u64,
         on_unwind: u64,
     },
-    UnwindTerminate,
+    UnwindTerminate(serde::de::IgnoredAny),
     UndefinedBehavior,
     #[serde(other)]
     Unknown,
@@ -4382,8 +4417,13 @@ impl From<RawTermKind> for TermKind {
             RawTermKind::Return => TermKind::Return,
             RawTermKind::UnwindResume => TermKind::UnwindResume,
             RawTermKind::Abort(v) => TermKind::Abort(v.into()),
-            RawTermKind::Panic { name, on_unwind } => TermKind::Panic {
-                name: name.into(),
+            RawTermKind::Panic {
+                name,
+                call,
+                on_unwind,
+            } => TermKind::Panic {
+                name: name.map(Into::into),
+                call: call.map(Into::into),
                 on_unwind,
             },
             RawTermKind::Goto { target } => TermKind::Goto { target },
@@ -4422,7 +4462,7 @@ impl From<RawTermKind> for TermKind {
                 target,
                 on_unwind,
             },
-            RawTermKind::UnwindTerminate => TermKind::UnwindTerminate,
+            RawTermKind::UnwindTerminate(_) => TermKind::UnwindTerminate,
             RawTermKind::UndefinedBehavior => TermKind::UndefinedBehavior,
             RawTermKind::Unknown => TermKind::Unknown,
         }
@@ -5965,10 +6005,15 @@ mod tests {
     fn panic_terminator_matches_charon_json() {
         let kind: TermKind = serde_json::from_value(panic_term(5)).expect("Panic JSON decodes");
         match kind {
-            TermKind::Panic { name, on_unwind } => {
+            TermKind::Panic {
+                name,
+                call,
+                on_unwind,
+            } => {
+                assert!(call.is_none());
                 assert_eq!(on_unwind, 5);
                 assert_eq!(
-                    name,
+                    name.expect("legacy name"),
                     serde_json::json!([
                         {"Ident": ["core", 0]},
                         {"Ident": ["panicking", 0]},
@@ -5978,6 +6023,64 @@ mod tests {
             }
             other => panic!("expected Panic, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn panic_call_terminator_matches_charon_325_json() {
+        // charon::ullbc_ast::TerminatorKind::Panic retains the Call, not
+        // only the panic function's name (reconstruct_panic_calls::Transform).
+        let call = serde_json::json!({
+            "func": {"Regular": {"kind": {"Fun": 9}, "generics": {
+                "regions": [], "types": [], "const_generics": [], "trait_refs": []
+            }}},
+            "args": [{"Move": {"kind": {"Local": 4}, "ty": {"Deduplicated": 11}}}],
+            "safety": "Inherit"
+        });
+        let decl = fun_decl_from_blocks(vec![
+            bb(
+                serde_json::json!({"Panic": {"call": call, "on_unwind": 2}}),
+                false,
+                0,
+            ),
+            bb(serde_json::json!("Return"), false, 0),
+            bb(serde_json::json!("UnwindResume"), true, 0),
+        ]);
+        let llbc = crate::Llbc::from_slice(
+            br#"{"charon_version":"0.1.325","has_errors":false,
+                "translated":{"crate_name":"c","fun_decls":[]}}"#,
+        )
+        .unwrap();
+        let body = strip_cleanup_blocks(decl.unstructured().expect("Unstructured body"));
+        match body.body()[0].term(&llbc).expect("Panic call decodes") {
+            TermKind::Panic {
+                name,
+                call: decoded,
+                on_unwind,
+            } => {
+                assert!(name.is_none());
+                assert_eq!(decoded.expect("panic Call"), call);
+                assert_eq!(on_unwind, 2);
+            }
+            other => panic!("expected Panic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unwind_terminate_reads_current_and_legacy_shapes() {
+        // charon::ullbc_ast::TerminatorKind::UnwindTerminate now carries
+        // UnwindTerminateReason and FunDeclRef. Lowering needs only the exit.
+        for reason in ["Abi", "InCleanup"] {
+            let term: TermKind = serde_json::from_value(serde_json::json!({
+                "UnwindTerminate": [reason, {"id": 10, "generics": {
+                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
+                }}]
+            }))
+            .expect("current terminating unwind decodes");
+            assert!(matches!(term, TermKind::UnwindTerminate));
+        }
+        let term: TermKind =
+            serde_json::from_str("\"UnwindTerminate\"").expect("legacy terminating unwind decodes");
+        assert!(matches!(term, TermKind::UnwindTerminate));
     }
 
     #[test]

@@ -213,6 +213,12 @@ fn a_panic_terminator_raises_implicitly_like_abort() {
                 fun(0, "abort_raise", serde_json::json!({"Abort": {"Panic": panic_name.clone()}})),
                 fun(1, "panic_raise", serde_json::json!({
                     "Panic": {"name": panic_name, "on_unwind": 0}
+                })),
+                fun(2, "panic_call_raise", serde_json::json!({
+                    "Panic": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 0}, "generics": {}}},
+                        "args": [], "safety": "Inherit"
+                    }, "on_unwind": 0}
                 }))
             ],
             "global_decls": [],
@@ -252,6 +258,11 @@ fn a_panic_terminator_raises_implicitly_like_abort() {
     };
     assert_eq!(implicit_raises(&abort_graph), 1);
     assert_eq!(implicit_raises(&panic_graph), 1);
+    // Charon's reconstruct_panic_calls::Transform now retains the Call.
+    // This is still the same implicit exception edge, not a residual call.
+    let panic_call_graph = lower_fun_decl(&context, llbc.fn_by_id(2).expect("panic_call_raise"))
+        .expect("lower current Panic Call");
+    assert_eq!(implicit_raises(&panic_call_graph), 1);
 }
 
 /// A generic two-variant enum `SwitchInt` with one 0 arm and a panic-abort

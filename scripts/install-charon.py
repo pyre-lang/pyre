@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 
-CHARON_VERSION_DEFAULT = "nightly-2026.11.09"
+CHARON_VERSION_DEFAULT = "nightly-2026.11.25"
 
 
 def default_charon_dest(shared: Path, platform_key: str, version: str) -> Path:

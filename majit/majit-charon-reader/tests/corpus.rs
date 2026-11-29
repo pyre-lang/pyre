@@ -119,7 +119,7 @@ fn loads_fixture_corpus() {
     // `option_raw_struct_from_int`. `SomeRawStruct` is a type, so it
     // contributes no body.
     //
-    // Measured on Charon 0.1.315 (nightly-2026.11.09) with
+    // Measured on Charon 0.1.325 (nightly-2026.11.25) with
     // `--reconstruct-panic-calls --inline-anon-consts`: drop glue is no
     // longer its own local item, and this artefact holds 105.
     assert_eq!(local_count, 105, "105 local fns expected");
@@ -131,7 +131,12 @@ fn every_corpus_function_decodes() {
 
     for fd in llbc.iter_local_fns() {
         let name = fd.item_meta.name_path_str();
-        let Some(u) = fd.unstructured() else { continue };
+        let u = fd.unstructured();
+        assert!(
+            !fd.has_unstructured_body() || u.is_some(),
+            "Unstructured body must decode in {name}",
+        );
+        let Some(u) = u else { continue };
 
         for (bb_idx, bb) in u.body().iter().enumerate() {
             for (s_idx, st) in bb.statements.iter().enumerate() {
