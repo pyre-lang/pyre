@@ -3678,7 +3678,6 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             "mov rsi, 0x2222222222222222",
             "mov r12, 0x3333333333333333",
             "mov rcx, r13",
-            "xor edx, edx",
             "sub rsp, 32",
             "call r14",
             "add rsp, 32",
@@ -3697,6 +3696,7 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             in("r13") head_addr,
             in("r14") entry,
             in("r15") slots_ptr,
+            inout("rdx") threadlocal_addr() => _,
             clobber_abi("win64"),
         );
         #[cfg(not(target_os = "windows"))]
@@ -3708,7 +3708,6 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             "mov rbx, 0x1111111111111111",
             "mov r12, 0x3333333333333333",
             "mov rdi, r13",
-            "xor esi, esi",
             "call r14",
             "mov rax, rbx",
             "mov [r15 + 24], rax",
@@ -3721,6 +3720,7 @@ fn call_entry_check_spills(token: &JitCellToken, depth: usize, input: i64) {
             in("r13") head_addr,
             in("r14") entry,
             in("r15") slots_ptr,
+            inout("rsi") threadlocal_addr() => _,
             clobber_abi("sysv64"),
         );
     }
@@ -3786,6 +3786,14 @@ fn bridge_frame_depth_skips_when_deep() {
         "jl is not taken when the entry frame is already deep enough"
     );
     call_entry_check_spills(&token, loop_depth as usize, 7);
+}
+
+/// The second argument `execute_token` passes to compiled code
+/// (`jit_threadlocalref_base`). The `_call_header` shadow-stack push reads
+/// the JIT root-stack top through it.
+fn threadlocal_addr() -> usize {
+    majit_gc::shadow_stack::get_root_stack_top_addr();
+    majit_rlib::rthread::threadlocalref_addr() as usize
 }
 
 /// Enter a finish loop from inline asm and check every callee-saved GPR
@@ -3878,7 +3886,6 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             "mov r14, 0x7777777777777777",
             "mov r15, 0x8888888888888888",
             "mov rcx, [rsp + 32]",
-            "xor edx, edx",
             "mov rax, [rsp + 40]",
             "call rax",
             "mov r11, [rsp + 48]",
@@ -3911,6 +3918,7 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             in("r13") head_addr,
             in("r14") entry,
             in("r15") got_ptr,
+            inout("rdx") threadlocal_addr() => _,
             clobber_abi("win64"),
         );
         #[cfg(not(target_os = "windows"))]
@@ -3938,7 +3946,6 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             "mov r14, 0x7777777777777777",
             "mov r15, 0x8888888888888888",
             "mov rdi, [rsp + 32]",
-            "xor esi, esi",
             "mov rax, [rsp + 40]",
             "call rax",
             "mov r11, [rsp + 48]",
@@ -3965,6 +3972,7 @@ fn call_finish_preserves_callee_saves(token: &JitCellToken, depth: usize, input:
             in("r13") head_addr,
             in("r14") entry,
             in("r15") got_ptr,
+            inout("rsi") threadlocal_addr() => _,
             clobber_abi("sysv64"),
         );
     }
@@ -4020,8 +4028,9 @@ fn compile_input_finish(backend: &mut DynasmBackend, arena: &CompileArena) -> Ji
 }
 
 /// `_call_header_shadowstack` pushes through `ebx`; `_call_footer` does
-/// `MOV eax, ebp` and then `_call_footer_shadowstack`, which is
-/// `SUB_ji8(rst, 16)` or `MOV ebx, rst; SUB [ebx], 16`.
+/// `MOV eax, ebp` and then `_call_footer_shadowstack`. The root-stack top
+/// is a `pypy_threadlocal_s` word, so the footer is
+/// `MOV ebx, [esp + THREADLOCAL_OFS]; SUB [ebx + tlfield], 16`.
 #[test]
 fn shadowstack_header_and_footer_go_through_ebx() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
@@ -4036,18 +4045,30 @@ fn shadowstack_header_and_footer_go_through_ebx() {
     ]
     .concat();
     assert_has(code, &header, "MOV [ebx], 1; MOV [ebx+8], ebp; ADD ebx, 16");
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
+    let tl_ofs = majit_backend_dynasm::arch::THREADLOCAL_OFS as i32;
+    let top_ofs = majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32;
+    // MOV rax, rbp
     let mut footer = vec![0x48, 0x89, 0xE8];
-    if i32::try_from(rst).is_ok() {
-        footer.extend_from_slice(&[0x48, 0x83, 0x2C, 0x25]);
-        footer.extend_from_slice(&(rst as i32).to_le_bytes());
-        footer.push(0x10);
+    // MOV rbx, [rsp + THREADLOCAL_OFS]
+    if let Ok(disp) = i8::try_from(tl_ofs) {
+        footer.extend_from_slice(&[0x48, 0x8B, 0x5C, 0x24, disp as u8]);
     } else {
-        footer.extend_from_slice(&[0x48, 0xBB]);
-        footer.extend_from_slice(&rst.to_le_bytes());
-        footer.extend_from_slice(&[0x48, 0x83, 0x2B, 0x10]);
+        footer.extend_from_slice(&[0x48, 0x8B, 0x9C, 0x24]);
+        footer.extend_from_slice(&tl_ofs.to_le_bytes());
     }
-    assert_has(code, &footer, "MOV eax, ebp; then SUB [rootstacktop], 16");
+    // SUB qword [rbx + TLFIELD_JF_ROOT_STACK_TOP_OFS], 16
+    if let Ok(disp) = i8::try_from(top_ofs) {
+        footer.extend_from_slice(&[0x48, 0x83, 0x6B, disp as u8]);
+    } else {
+        footer.extend_from_slice(&[0x48, 0x83, 0xAB]);
+        footer.extend_from_slice(&top_ofs.to_le_bytes());
+    }
+    footer.push(0x10);
+    assert_has(
+        code,
+        &footer,
+        "MOV eax, ebp; MOV ebx, [esp + THREADLOCAL_OFS]; SUB [ebx + root_stack_top], 16",
+    );
 }
 
 fn count_bytes(code: &[u8], needle: &[u8]) -> usize {
