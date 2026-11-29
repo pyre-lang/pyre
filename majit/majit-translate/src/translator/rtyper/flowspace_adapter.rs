@@ -9261,6 +9261,34 @@ mod tests {
     }
 
     #[test]
+    fn derive_subject_inputcells_seeds_fn_def_ref_input_as_impossible() {
+        let mut graph = LegacyGraph::new("takes_fn_item");
+        let entry = graph.startblock;
+        let f_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "f".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some("fn".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, f_var);
+
+        let cells = derive_subject_inputcells(&graph, None)
+            .expect("FnDef Ref Input must project to a definite SomeValue cell");
+        assert_eq!(cells.len(), 1);
+        assert!(
+            matches!(cells[0], SomeValue::Impossible),
+            "Ref + class_root fn must seed Impossible, got {:?}",
+            cells[0],
+        );
+    }
+
+    #[test]
     fn derive_subject_inputcells_seeds_ccharp_unsigned_input_as_someptr() {
         let mut graph = LegacyGraph::new("takes_window");
         let entry = graph.startblock;

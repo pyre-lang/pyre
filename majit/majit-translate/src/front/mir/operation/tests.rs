@@ -911,3 +911,108 @@ fn gc_class_instance_nested_field0_parent_read_emits_two_upcasts() {
         graph.dump()
     );
 }
+
+/// Copy/Move of a `FnDef`-typed local is the function constant a `FnDef`
+/// Const operand already emits (`bookkeeper.py` `immutablevalue` of a
+/// function, `description.py` `FunctionDesc`). rustc MIR can Move the
+/// zero-sized item without an assignment.
+fn fn_item_move_vs_const_llbc() -> majit_charon_reader::Llbc {
+    use crate::front::mir::tests::{
+        empty_generics, interior_assign, interior_bb, interior_caller, interior_local,
+        interior_opaque, interior_place, interior_return, llbc_with_types,
+    };
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 1},
+            "generics": empty_generics()
+        }
+    });
+    let item = interior_opaque(1, &["fixture", "item"], vec![], unit.clone());
+    let from_const = interior_caller(
+        "from_const",
+        0,
+        vec![],
+        fn_ty.clone(),
+        vec![interior_local(0, None, &fn_ty)],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_ty),
+                serde_json::json!({"Use": [{"Const": [{
+                    "FnDef": {
+                        "kind": {"Fun": 1},
+                        "generics": empty_generics()
+                    }
+                }, fn_ty.clone()]}, "No"]}),
+            )],
+            interior_return(),
+        )],
+    );
+    let mut from_move = interior_caller(
+        "from_move",
+        0,
+        vec![],
+        fn_ty.clone(),
+        vec![
+            interior_local(0, None, &fn_ty),
+            interior_local(1, Some("item"), &fn_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_ty),
+                serde_json::json!({"Use": [
+                    {"Move": interior_place(1, &fn_ty)},
+                    "No"
+                ]}),
+            )],
+            interior_return(),
+        )],
+    );
+    from_move["def_id"] = serde_json::json!(3);
+    llbc_with_types("fixture", vec![], vec![from_const, item, from_move])
+}
+
+fn fn_const_define(graph: &FunctionGraph) -> (Vec<String>, Option<crate::parse::CallPath>) {
+    let found: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } => crate::model::fn_const_segments(target)
+                .map(|segs| (segs.to_vec(), crate::model::fn_const_resolved_path(target))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "expected one __fn_const, graph={}",
+        graph.dump()
+    );
+    found.into_iter().next().expect("one __fn_const")
+}
+
+#[test]
+fn fn_item_move_of_unassigned_local_emits_the_same_fn_const_as_const_operand() {
+    let llbc = fn_item_move_vs_const_llbc();
+    let from_const = crate::test_support::lower_function(&llbc, "from_const")
+        .expect("lower from_const FnDef Const");
+    let from_move = crate::test_support::lower_function(&llbc, "from_move")
+        .expect("lower Move of unassigned FnDef local");
+    let (const_segs, const_resolved) = fn_const_define(&from_const);
+    let (move_segs, move_resolved) = fn_const_define(&from_move);
+    assert_eq!(
+        move_segs, const_segs,
+        "Move of a FnDef local must name the same function as Const"
+    );
+    assert_eq!(
+        move_resolved, const_resolved,
+        "Move of a FnDef local must resolve to the same FunDecl as Const"
+    );
+    assert!(
+        const_segs.iter().any(|s| s == "item"),
+        "fn-item constant must keep the FunDecl leaf; segments={const_segs:?}"
+    );
+}

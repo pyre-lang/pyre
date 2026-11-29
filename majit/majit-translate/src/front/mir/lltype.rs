@@ -8812,6 +8812,9 @@ pub(in crate::front::mir) fn tyref_ref_param_class_root(
     generics: Option<&FunGenerics>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
+    if let Some(root) = tyref_fn_def_input_class_root(ty, llbc) {
+        return Some(root);
+    }
     let spelling = tyref_to_ast_string(ty, llbc);
     if majit_ir::descr::is_list_container_spelling(&spelling) {
         return Some(spelling);
@@ -12929,6 +12932,31 @@ pub(in crate::front::mir) fn tyref_option_payload_is_fn_ptr(ty: &TyRef, llbc: &L
     majit_ir::descr::is_option_of_fn_ptr_spelling(&tyref_to_ast_string(ty, llbc))
 }
 
+/// `class_root` of a function-item (`FnDef`) parameter.
+///
+/// A function item is a zero-sized constant (`bookkeeper.py`
+/// `immutablevalue` of a function, `description.py` `FunctionDesc`).
+/// `tyref_to_value_type` paints it `Ref(None)`, and a classdef-less
+/// `SomeInstance` cannot union a function PBC. Carry `"fn"` so
+/// `derive_subject_inputcells` seeds `Impossible` and callers'
+/// `pycall` unions the family (`description.py` `FunctionDesc.pycall`),
+/// the same seed a bare `fn` pointer uses. A closure ADT is not this:
+/// it keeps its env class (`tyref_keeps_callable_identity`).
+pub(in crate::front::mir) fn tyref_fn_def_input_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<String> {
+    let node = tyref_node(ty, llbc)?;
+    if type_node_fn_def_fun_id(node, llbc).is_some()
+        || strip_ty_wrappers(node, llbc)
+            .is_some_and(|peeled| type_node_fn_def_fun_id(peeled, llbc).is_some())
+    {
+        Some("fn".to_string())
+    } else {
+        None
+    }
+}
+
 /// `class_root` of an `Int`-banked function-pointer parameter. `history.getkind`
 /// of `Ptr(FuncType)` is `int`; `derive_subject_inputcells` reads this
 /// spelling to seed `SomePtr` (`fn_ptr_somevalue_for_spelling`) instead of
@@ -13073,7 +13101,8 @@ pub(in crate::front::mir) fn operand_fn_item_decl<'l>(
 /// The function item a combinator's argument names, spelled as the
 /// [`RegularCall`] a direct call to it would carry — Fun id and the
 /// instantiation `generics` on the `FnDef`.  Same operand shapes as
-/// [`operand_fn_item_decl`]: a `FnDef` constant, or a Copy/Move of a
+/// [`operand_fn_item_decl`]: a `FnDef` constant, a Const whose type is a
+/// function item (zero-sized dummy kind), or a Copy/Move of a
 /// `FnDef`-typed local.  `None` when that node cannot be read as a
 /// `RegularCall`.
 pub(in crate::front::mir) fn operand_fn_item_call(
@@ -13081,7 +13110,9 @@ pub(in crate::front::mir) fn operand_fn_item_call(
     op: Option<&Operand>,
 ) -> Option<RegularCall> {
     match op? {
-        Operand::Const(value) => fn_def_of_const(llbc, value),
+        Operand::Const(value) => fn_def_of_const(llbc, value).or_else(|| {
+            regular_call_from_fn_def(type_node_fn_def(llbc.const_expr_ty(value)?, llbc)?)
+        }),
         Operand::Copy(p) | Operand::Move(p) => {
             regular_call_from_fn_def(type_node_fn_def(tyref_node(&p.ty, llbc)?, llbc)?)
         }

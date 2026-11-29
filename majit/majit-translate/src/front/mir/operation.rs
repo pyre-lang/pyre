@@ -6917,6 +6917,15 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         op: Operand,
     ) -> Result<Variable, LowerError> {
+        // A function item is a zero-sized constant (`bookkeeper.py`
+        // `immutablevalue` of a function, `description.py` `FunctionDesc`).
+        // Copy/Move of a `FnDef`-typed local is that same value; resolving
+        // the place would bind an unspelled Input (`valuetype_to_someshell`
+        // of `Ref(None)`), which cannot union a function PBC.
+        if let Some(decoded) = self.operand_fn_item_decoded(&op) {
+            let bb_id = self.emit_bb(mir_bb);
+            return Ok(self.emit_decoded_const(bb_id, decoded));
+        }
         match op {
             Operand::Copy(place) => self.resolve_place(mir_bb, place),
             Operand::Move(place) => {
@@ -8287,6 +8296,26 @@ impl<'a> Lowering<'a> {
         let fd = self.llbc.fn_by_id(*id)?;
         let segments = self.enqueue_spec(fd, &reg.generics)?;
         Some(decoded_fn_item_const(self.llbc, fd, segments))
+    }
+
+    /// Function constant named by a `FnDef` Const or a Copy/Move of a
+    /// `FnDef`-typed place. `enqueue_spec` matches
+    /// [`Self::fn_item_const_segments`] when the item is generic
+    /// (`description.py` `FunctionDesc.cachedgraph` /
+    /// `getuniquegraph`); otherwise harvest (`fundecl_fn_item_segments`).
+    pub(in crate::front::mir) fn operand_fn_item_decoded(
+        &self,
+        op: &Operand,
+    ) -> Option<DecodedConst> {
+        let reg = operand_fn_item_call(self.llbc, Some(op))?;
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return None;
+        };
+        let fd = self.llbc.fn_by_id(*id)?;
+        let segments = self
+            .enqueue_spec(fd, &reg.generics)
+            .unwrap_or_else(|| fundecl_fn_item_segments(self.llbc, fd));
+        (!segments.is_empty()).then(|| decoded_fn_item_const(self.llbc, fd, segments))
     }
 
     /// Emit `decoded` onto `bb_id`. A Unicode scalar is
