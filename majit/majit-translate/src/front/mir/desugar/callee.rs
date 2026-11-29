@@ -2249,10 +2249,10 @@ pub(in crate::front::mir) fn compute_body_assigned_parameters(
 /// of the local itself, is as the root of a place whose first projection
 /// is `Deref` (`*q`, `*q = v`, `(*q).f`). Multiply assigned locals are
 /// excluded. [`is_parameter_local`] locals are excluded, so a later body
-/// assign cannot reinterpret the incoming value. Construction records the
-/// new representations only for a dest in this set (`is_field_interior_local`
-/// / `scalar_address_locals`); any other use keeps the value read at the
-/// borrow (`InteriorPtrRepr` / `callparse`). `Return` uses `_0`.
+/// assign cannot reinterpret the incoming value. ScalarAddress
+/// (`cast_ptr_to_adr`) still installs only for a dest in this set.
+/// Field-only interiors are stamped from the defining rvalue
+/// (`InteriorPtrRepr.__init__`), not this use-scan. `Return` uses `_0`.
 /// `StorageLive` / `StorageDead` / `PlaceMention` / `Drop` are ignored,
 /// as in [`dest_deref_census`].
 pub(in crate::front::mir) fn compute_deref_only_locals(
