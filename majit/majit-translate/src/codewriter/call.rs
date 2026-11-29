@@ -10167,28 +10167,12 @@ impl CallControl {
     /// argument carries the flag and `_jit_look_inside_` is not false;
     /// otherwise the regular cache key. The AccessDirect arm then
     /// `cachedgraph`s a distinct copy; this method only chooses the key.
-    ///
-    /// A call whose target is a registered `portal_runner` stays Regular.
-    /// `warmspot.py rewrite_jit_merge_point` injects
-    /// `direct_call(Constant(jd.portal_runner_ptr), *args)` after rtyping;
-    /// `helper_func` types that helper from FUNCTYPE via
-    /// `lltype_to_annotation` (`MixLevelHelperAnnotator.getgraph`), so the
-    /// injected site is never `FunctionDesc.specialize` /
-    /// `default_specialize`d as AccessDirect. Keeping the registered
-    /// CallPath lets `guess_call_kind` stay `recursive`
-    /// (`call.py jitdriver_sd_from_portal_runner_ptr`).
     fn call_specialization(
         &self,
         kind: &OpKind,
         hinted: &HashSet<u64>,
         callee: &FunctionGraph,
     ) -> Specialization {
-        if let OpKind::Call { target, .. } = kind
-            && let Some(path) = self.target_to_path(target)
-            && self.is_portal_recursive_call(&path)
-        {
-            return Specialization::Regular;
-        }
         if Self::op_passes_access_directly(kind, hinted)
             && callee.func.jit_look_inside != Some(false)
         {
@@ -28102,9 +28086,10 @@ mod tests {
     }
 
     /// `warmspot.py rewrite_jit_merge_point` injects
-    /// `direct_call(portal_runner_ptr)` after rtyping. A flagged red
-    /// actual must not retarget that call onto
-    /// `{runner}__AccessDirect_None`; `guess_call_kind` stays recursive.
+    /// `direct_call(portal_runner_ptr)` after rtyping. Annotate the
+    /// unrewritten origportal, then inject; a flagged red actual must
+    /// not mint `{runner}__AccessDirect_None`. `guess_call_kind` stays
+    /// recursive.
     #[test]
     fn portal_runner_call_with_access_directly_red_stays_recursive() {
         let mut cc = CallControl::new();
@@ -28150,8 +28135,9 @@ mod tests {
         graph.block_mut(start).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::Call {
-                target: CallTarget::function_path(runner.segments.iter().map(String::as_str)),
+                target: CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into())),
                 args: crate::model::call_args(vec![
+                    hinted.clone(),
                     next_instr,
                     is_being_profiled,
                     pycode,
@@ -28165,6 +28151,15 @@ mod tests {
         cc.register_function_graph(original.clone(), graph);
 
         cc.annotate_access_directly(&[original.clone()]);
+        crate::codewriter::support::rewrite_jit_merge_point(
+            cc.function_graphs_mut()
+                .get_mut(&original)
+                .expect("orig portal"),
+            &runner,
+            3,
+            2,
+            &GraphTransformConfig::default().jitdriver_receiver_roots,
+        );
 
         let stored = cc.function_graphs().get(&original).expect("orig portal");
         let runner_op = stored
@@ -28176,7 +28171,7 @@ mod tests {
         assert_eq!(
             call_op_target_path(runner_op).as_ref(),
             Some(&runner),
-            "rewritten portal_runner call must stay Regular"
+            "injected after annotate: no AccessDirect copy; guess_call_kind is recursive"
         );
         assert!(
             cc.function_graphs()

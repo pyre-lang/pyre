@@ -3665,8 +3665,8 @@ fn register_configured_jitdrivers(
         // `support.autodetect_jit_markers_redvars(graph)` on the original
         // (`op.args.extend(reds_v)`), then `split_graph_and_record_jitdriver`
         // copies it so original and portal share greens + autodetected reds.
-        // `rewrite_jit_merge_point` then turns origportalgraph's marker into
-        // `return portal_runner(*greens, *reds)` with that `jd.numreds`.
+        // `rewrite_jit_merge_points` later turns origportalgraph's marker
+        // into `return portal_runner(*greens, *reds)` with that `jd.numreds`.
         let mut numreds = spec.reds.len();
         let mut extra_declared: Vec<crate::model::ValueType> = Vec::new();
         let portal_path = if !spec.split_portal {
@@ -3830,6 +3830,20 @@ fn register_configured_jitdrivers(
                 Some(split_start),
                 "registered portal path aliased away from the split graph body"
             );
+            // `warmspot.py split_graph_and_record_jitdriver` sets
+            // `graph.func._dont_inline_ = True` and
+            // `graph.func._jit_unroll_safe_ = True` on the copy, whose
+            // `func` is the same function object as the original. pyre's
+            // `copygraph` clones `FuncEffects`, so stamp the original too
+            // unless it already carries those flags. `find_all_graphs`
+            // then sees the unrewritten origportal loop as an
+            // `unroll_safe` candidate.
+            if let Some(original) = call_control.function_graphs_mut().get_mut(&spec.portal) {
+                original.func.dont_inline = true;
+                if !original.func.unroll_safe {
+                    original.push_hint("unroll_safe");
+                }
+            }
             portal_path
         };
         call_control.setup_jitdriver(
@@ -3844,54 +3858,38 @@ fn register_configured_jitdrivers(
             spec.portal.clone(),
         );
         call_control.set_jitdriver_portal_runner(index, spec.portal_runner.clone());
-        // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_point` runs on
-        // `_jit_merge_point_in`, the graph callers still name, after
-        // `split_graph_and_record_jitdriver` has copied the loop into
-        // `portal_graph`. The original already carries greens plus
-        // autodetected reds (`find_portals` /
-        // `support.py autodetect_jit_markers_redvars`), so decode uses
-        // that `numreds`. `guess_call_kind` classifies a direct call to
-        // `portal_runner_ptr` as recursive.
-        // The runner identity is the canonical spelling
-        // `set_jitdriver_portal_runner` stored.
-        let runner = call_control
-            .jitdriver_sd_from_jitdriver(index)
-            .and_then(|jd| jd.portal_runner.clone());
+        // `jitdriver.numreds` after `autodetect_jit_markers_redvars`
+        // (`jitdriver_sd_from_jitdriver_mut`). `rewrite_jit_merge_points`
+        // reads it after rtyping.
         if spec.split_portal
-            && let Some(runner) = runner
-            && let Some(original) = call_control.function_graphs_mut().get_mut(&spec.portal)
+            && spec.autoreds
+            && let Some(jd) = call_control.jitdriver_sd_from_jitdriver_mut(index)
         {
-            crate::codewriter::support::rewrite_jit_merge_point(
-                original,
-                &runner,
-                spec.greens.len(),
-                numreds,
-                driver_roots,
-            );
+            jd.numreds = Some(numreds);
         }
     }
-    // `warmspot.py` origportal mutation applied to the EvalFn graph
-    // callers invoke: `direct_call(portal_runner_ptr, greens + reds)`.
-    crate::codewriter::support::rewrite_eval_override_graphs(call_control, specs);
-    // `interp_jit.py class __extend__(PyFrame)` replaces the interpreter
-    // function with the portal. `warmspot.py rewrite_jit_merge_point`
-    // leaves the origportal as `return portal_runner(*args)`, and every
-    // caller of the extended function must see that stub so
-    // `pyjitpl.py do_recursive_call` inlines or records CALL_ASSEMBLER.
-    // Autoreds drivers already ran `autodetect_jit_markers_redvars` and
-    // the rewrite above, so the stub's `portal_runner` call carries
-    // greens plus those reds; the alias is the same graph share.
-    // Specs whose graphs are absent no-op.
+    // EvalFn override paths are helper-seeded here so
+    // `grab_initial_jitcodes` allocates their shells; bodies are filled
+    // by `rewrite_jit_merge_points` after rtyping.
+    for path in call_control.eval_override_graphs().to_vec() {
+        call_control.register_helper_graph(path);
+    }
+    // `interp_jit.py class __extend__(PyFrame)` replaces `dispatch`
+    // before annotation. `GraphStore::share_path` binds every `extends`
+    // spelling onto the origportal GraphKey (`bind_path` keeps
+    // `existing`'s key), so a later `rewrite_jit_merge_point` mutation
+    // of that stored graph is visible through the alias.
     alias_extended_functions_to_origportal(call_control, specs);
 }
 
-/// Share every spelling of a spec's `extends` function with the rewritten
-/// origportal. `interp_jit.py class __extend__(PyFrame)` replaces the
-/// interpreter function with the portal definition, so every caller of
-/// that function sees the graph `warmspot.py rewrite_jit_merge_point`
-/// left as `return portal_runner(*args)`. The runtime function keeps its
-/// body; only the tracing graph is the stub. Specs whose portal or
-/// extended graphs are absent no-op.
+/// Share every spelling of a spec's `extends` function with the origportal.
+/// `interp_jit.py class __extend__(PyFrame)` replaces the interpreter
+/// function with the portal definition before annotation.
+/// `GraphStore::share_path` binds those spellings onto the origportal
+/// GraphKey, so `rewrite_jit_merge_point` later mutating that stored
+/// graph is visible as `return portal_runner(*args)`. The runtime
+/// function keeps its body; only the tracing graph is the stub. Specs
+/// whose portal or extended graphs are absent no-op.
 fn alias_extended_functions_to_origportal(
     call_control: &mut call::CallControl,
     specs: &[pipeline::JitDriverSpec],
@@ -3993,6 +3991,15 @@ fn make_jitcodes(
     // `type_error`) is unioned across all its callers before being rtyped.
     codewriter.run_two_phase_prepass(call_control);
     prof.mark("  run_two_phase_prepass");
+    // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_points` after rtyping
+    // and before `codewriter.make_jitcodes`. The injected
+    // `direct_call(portal_runner_ptr)` is never seen by
+    // `call_specialization` / the two-phase annotator.
+    crate::codewriter::support::rewrite_jit_merge_points(
+        call_control,
+        &pipeline_config.transform.jitdriver_receiver_roots,
+    );
+    prof.mark("  rewrite_jit_merge_points");
     // RPython lowers indirect calls once on the translator's graphs,
     // before codewriter and the effect analyzers read them. The prepass
     // above still needed `family_key`; this consumes it.
@@ -4947,6 +4954,30 @@ mod portal_driver_tests {
             &config.transform.jitdriver_receiver_roots,
         );
         let split_portal = CallPath::from_segments(["fixture", "eval_loop_jit_portal"]);
+        assert_eq!(call_control.jitdrivers_sd()[0].portal_graph, split_portal);
+        assert_eq!(
+            call_control.jitdrivers_sd()[0].portal_runner,
+            Some(CallPath::from_segments(["fixture", "portal_runner"]))
+        );
+        let split_graph = call_control
+            .function_graphs()
+            .get(&split_portal)
+            .expect("split portal graph must be registered under its derived path");
+        assert_eq!(split_graph.name, "eval_loop_jit_portal");
+        assert!(split_graph.func.dont_inline);
+        assert!(split_graph.hints.iter().any(|hint| hint == "unroll_safe"));
+        assert_eq!(
+            split_graph.source_identity.as_deref(),
+            Some("pyre_jit::eval::eval_loop_jit#portal")
+        );
+        let split_reds = split_graph.block(split_graph.startblock).inputargs[3..5].to_vec();
+        drop(split_graph);
+        let mut policy = policy::DefaultJitPolicy::new();
+        call_control.find_all_graphs(&mut policy);
+        crate::codewriter::support::rewrite_jit_merge_points(
+            &mut call_control,
+            &config.transform.jitdriver_receiver_roots,
+        );
         let original_graph = call_control
             .function_graphs()
             .get(&portal)
@@ -4979,25 +5010,7 @@ mod portal_driver_tests {
             }),
             "original portal must not keep jit_merge_point after the rewrite"
         );
-        assert_eq!(call_control.jitdrivers_sd()[0].portal_graph, split_portal);
-        assert_eq!(
-            call_control.jitdrivers_sd()[0].portal_runner,
-            Some(CallPath::from_segments(["fixture", "portal_runner"]))
-        );
-        let split_graph = call_control
-            .function_graphs()
-            .get(&split_portal)
-            .expect("split portal graph must be registered under its derived path");
-        assert_eq!(split_graph.name, "eval_loop_jit_portal");
-        assert!(split_graph.func.dont_inline);
-        assert!(split_graph.hints.iter().any(|hint| hint == "unroll_safe"));
-        assert_eq!(
-            split_graph.source_identity.as_deref(),
-            Some("pyre_jit::eval::eval_loop_jit#portal")
-        );
-        let split_reds = split_graph.block(split_graph.startblock).inputargs[3..5].to_vec();
-        let mut policy = policy::DefaultJitPolicy::new();
-        call_control.find_all_graphs(&mut policy);
+        drop(original_graph);
 
         let (jitcodes, _, _, _, _, _) = make_jitcodes(
             &config,
@@ -5128,6 +5141,10 @@ mod portal_driver_tests {
         register_configured_jitdrivers(
             &mut call_control,
             &config.jit_drivers,
+            &config.transform.jitdriver_receiver_roots,
+        );
+        crate::codewriter::support::rewrite_jit_merge_points(
+            &mut call_control,
             &config.transform.jitdriver_receiver_roots,
         );
 
@@ -5352,6 +5369,10 @@ mod portal_driver_tests {
         register_configured_jitdrivers(
             &mut call_control,
             &config.jit_drivers,
+            &config.transform.jitdriver_receiver_roots,
+        );
+        crate::codewriter::support::rewrite_jit_merge_points(
+            &mut call_control,
             &config.transform.jitdriver_receiver_roots,
         );
 
@@ -5589,9 +5610,9 @@ mod portal_driver_tests {
             &config.jit_drivers,
             &config.transform.jitdriver_receiver_roots,
         );
-        crate::codewriter::support::rewrite_eval_override_graphs(
+        crate::codewriter::support::rewrite_jit_merge_points(
             &mut call_control,
-            &config.jit_drivers,
+            &config.transform.jitdriver_receiver_roots,
         );
         let eval_graph = call_control
             .function_graphs()
@@ -5854,6 +5875,10 @@ mod portal_driver_tests {
         );
         let mut policy = policy::DefaultJitPolicy::new();
         call_control.find_all_graphs(&mut policy);
+        crate::codewriter::support::rewrite_jit_merge_points(
+            &mut call_control,
+            &config.transform.jitdriver_receiver_roots,
+        );
 
         {
             let original_graph = call_control

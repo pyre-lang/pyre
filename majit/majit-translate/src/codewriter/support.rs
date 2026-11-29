@@ -253,15 +253,18 @@ pub(crate) fn rewrite_jit_merge_point(
     graph.block_mut(block).operations.truncate(index);
     // The ticker `continue` above `jit_merge_point` stays reachable, so
     // `look_inside_graph` would decline the stub (`loop-without-unroll_safe`)
-    // and `find_all_graphs` would never inline it. The portal copy already
-    // carries `unroll_safe` from `split_graph_and_record_jitdriver`.
+    // and `find_all_graphs` would never inline it. `split_graph_and_record_jitdriver`
+    // already stamped `unroll_safe` on the shared func; keep the stub marked
+    // if a fixture graph reached this rewrite without that stamp.
     if !graph.func.unroll_safe {
         graph.push_hint("unroll_safe");
     }
     // `warmspot.py rewrite_jit_merge_point`: `direct_call(Constant(
     // portal_runner_ptr), *args)` after rtyping. The CallPath is the
-    // registered `portal_runner`; `call_specialization` does not
-    // AccessDirect-specialize that site.
+    // registered `portal_runner`. This site is injected after annotate
+    // and rtype, so `default_specialize` / `call_specialization` never
+    // see it. `result_ty` and the green/red vars are the rtyped
+    // `PORTALFUNC` types (`returnblock` / marker args).
     graph.block_mut(block).operations.push(SpaceOperation {
         result: result.clone(),
         kind: OpKind::Call {
@@ -271,6 +274,49 @@ pub(crate) fn rewrite_jit_merge_point(
         },
     });
     graph.set_return(block, result);
+}
+
+/// `warmspot.py WarmRunnerDesc.rewrite_jit_merge_points`.
+///
+/// Per driver: `rewrite_jit_merge_point` on `_jit_merge_point_in`, then
+/// the EvalFn origportal transplant. Called after
+/// `CodeWriter::run_two_phase_prepass` and before `drain_pending_graphs`,
+/// matching `WarmRunnerDesc.__init__` (rewrite after rtyping, before
+/// `codewriter.make_jitcodes`). A graph already rewritten (no marker)
+/// is skipped so a test that rewrites then calls `make_jitcodes` is
+/// idempotent.
+pub(crate) fn rewrite_jit_merge_points(call_control: &mut CallControl, driver_roots: &[String]) {
+    let drivers: Vec<(
+        crate::parse::CallPath,
+        Option<crate::parse::CallPath>,
+        usize,
+        usize,
+    )> = call_control
+        .jitdrivers_sd()
+        .iter()
+        .filter(|jd| jd.portal_graph != jd.jit_merge_point_in)
+        .map(|jd| {
+            (
+                jd.jit_merge_point_in.clone(),
+                jd.portal_runner.clone(),
+                jd.greens.len(),
+                jd.numreds.unwrap_or(jd.reds.len()),
+            )
+        })
+        .collect();
+    for (orig, runner, numgreens, numreds) in drivers {
+        let Some(runner) = runner else {
+            continue;
+        };
+        let Some(original) = call_control.function_graphs_mut().get_mut(&orig) else {
+            continue;
+        };
+        if find_jit_merge_point(original, driver_roots).is_none() {
+            continue;
+        }
+        rewrite_jit_merge_point(original, &runner, numgreens, numreds, driver_roots);
+    }
+    rewrite_eval_override_graphs(call_control);
 }
 
 /// Origportal-for-EvalFn: rewrite the registered-override graph so a
@@ -292,33 +338,28 @@ pub(crate) fn rewrite_jit_merge_point(
 /// Look-inside Calls expand to that producer (started-frame `last_instr+1`
 /// for `next_instr`); cloning one lets the inliner walk a discriminant-only
 /// enum payload and panics `fielddescrof`.
-pub(crate) fn rewrite_eval_override_graphs(
-    call_control: &mut CallControl,
-    specs: &[crate::pipeline::JitDriverSpec],
-) {
+pub(crate) fn rewrite_eval_override_graphs(call_control: &mut CallControl) {
     let overrides = call_control.eval_override_graphs().to_vec();
     if overrides.is_empty() {
         return;
     }
-    let Some(spec) = specs.iter().find(|spec| {
-        spec.split_portal
-            && spec.portal_runner.is_some()
-            && spec.virtualizables.iter().any(|name| name == "frame")
-            && spec.reds.iter().any(|name| name == "frame")
+    // Process-eval driver: split origportal (`portal_graph !=
+    // _jit_merge_point_in`) with a portal_runner, a `"frame"` virtualizable,
+    // and a `"frame"` red (`JitDriverSpec` of `eval_loop_jit`).
+    let Some((portal, numgreens)) = call_control.jitdrivers_sd().iter().find_map(|jd| {
+        if jd.portal_graph != jd.jit_merge_point_in
+            && jd.portal_runner.is_some()
+            && jd.virtualizables.iter().any(|name| name == "frame")
+            && jd.reds.iter().any(|name| name == "frame")
+        {
+            Some((jd.jit_merge_point_in.clone(), jd.greens.len()))
+        } else {
+            None
+        }
     }) else {
         return;
     };
-    if call_control
-        .jitdrivers_sd()
-        .iter()
-        .find(|jd| jd.jit_merge_point_in == spec.portal)
-        .and_then(|jd| jd.portal_runner.as_ref())
-        .or(spec.portal_runner.as_ref())
-        .is_none()
-    {
-        return;
-    }
-    let Some(original) = call_control.function_graphs().get(&spec.portal) else {
+    let Some(original) = call_control.function_graphs().get(&portal) else {
         return;
     };
     let calls_runner = original.blocks.iter().any(|block| {
@@ -334,7 +375,7 @@ pub(crate) fn rewrite_eval_override_graphs(
     drop(original);
     let mut rewritten = Vec::new();
     for path in &overrides {
-        if path == &spec.portal {
+        if path == &portal {
             continue;
         }
         let Some(dest_graph) = call_control.function_graphs().get(path) else {
@@ -342,7 +383,7 @@ pub(crate) fn rewrite_eval_override_graphs(
         };
         let mut dest = crate::model::copygraph(&dest_graph);
         drop(dest_graph);
-        if !rewrite_eval_override_graph(&mut dest, &origportal, spec.greens.len(), call_control) {
+        if !rewrite_eval_override_graph(&mut dest, &origportal, numgreens, call_control) {
             continue;
         }
         if let Some(slot) = call_control.function_graphs_mut().get_mut(path) {

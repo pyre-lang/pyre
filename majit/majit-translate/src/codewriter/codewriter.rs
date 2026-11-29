@@ -1428,6 +1428,9 @@ impl CodeWriter {
         // path suffers. The per-graph `dual_gate_publish_concretetypes` then
         // reads the cached result.
         self.run_two_phase_prepass(callcontrol);
+        // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_points` after rtyping
+        // and before the drain. Same seam as `lib.rs` `make_jitcodes`.
+        super::support::rewrite_jit_merge_points(callcontrol, &config.jitdriver_receiver_roots);
         callcontrol.lower_registered_indirect_calls();
         self.make_jitcodes_pending(callcontrol, config)
     }
