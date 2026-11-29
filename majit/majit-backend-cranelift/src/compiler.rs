@@ -3056,31 +3056,39 @@ fn execute_registered_loop_target(target: &RegisteredLoopTarget, inputs: &[i64])
     } // end loop
 }
 
-/// RPython assembler_call_helper parity: handle guard failure from
-/// direct call_assembler path. Checks for bridge first, falls back
-/// to force_fn. Called from codegen's direct non-finish block.
-///
-/// This avoids the full shim → execute_registered_loop_target overhead
-/// while still supporting bridge dispatch.
-/// RPython assembler_call_helper parity: handle guard failure from
-/// assembler.py:1122-1128 _call_header_shadowstack — inline Cranelift IR.
-///
-/// Emits 5 inline instructions matching RPython's x86 sequence:
-///   MOV ebx, [root_stack_top_addr]     // load top pointer
-///   MOV [ebx], 1                       // is_minor marker
-///   MOV [ebx + WORD], ebp              // jf_ptr
-///   ADD ebx, 2*WORD                    // advance
-///   MOV [root_stack_top_addr], ebx     // store new top
+/// Resolve the current invocation's root-stack field from the compiled-body
+/// `threadlocal_addr` argument, following the nursery cursor (design §3.3).
+fn emit_root_stack_top_addr(builder: &mut FunctionBuilder) -> CValue {
+    let entry = builder
+        .func
+        .layout
+        .entry_block()
+        .expect("compiled entry block");
+    // PreserveAll conditional-call stubs receive (callee, threadlocal_addr,
+    // args...), while compiled bodies receive (jitframe, dispatch_key,
+    // threadlocal_addr, ...). Neither ABI embeds the compiling thread's TLS.
+    let tl_arg =
+        if builder.func.signature.call_conv == cranelift_codegen::isa::CallConv::PreserveAll {
+            1
+        } else {
+            2
+        };
+    let base = builder.block_params(entry)[tl_arg];
+    builder.ins().iadd_imm_s(
+        base,
+        majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i64,
+    )
+}
+
+/// assembler.py `_call_header_shadowstack`: push the minor marker and frame,
+/// then advance the top word in this invocation's thread container.
 fn emit_call_header_shadowstack(
     builder: &mut FunctionBuilder,
     ptr_type: cranelift_codegen::ir::Type,
     jf_ptr: CValue,
 ) {
     let word = std::mem::size_of::<usize>() as i64;
-    let rst_addr_val = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr_val = emit_root_stack_top_addr(builder);
     // MOV ebx, [root_stack_top_addr]
     let rst = builder
         .ins()
@@ -3116,10 +3124,7 @@ fn emit_call_footer_shadowstack(
     ptr_type: cranelift_codegen::ir::Type,
 ) {
     let word = std::mem::size_of::<usize>() as i64;
-    let rst_addr_val = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr_val = emit_root_stack_top_addr(builder);
     let rst = builder
         .ins()
         .load(ptr_type, MemFlagsData::trusted(), rst_addr_val, 0);
@@ -3221,10 +3226,7 @@ fn emit_shadowstack_retarget(
     jf_ptr: CValue,
 ) {
     let word = std::mem::size_of::<usize>() as i32;
-    let rst_addr_val = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr_val = emit_root_stack_top_addr(builder);
     let rst = builder
         .ins()
         .load(ptr_type, MemFlagsData::trusted(), rst_addr_val, 0);
@@ -7151,10 +7153,7 @@ fn emit_load_frame_from_shadow_stack(
 ) -> CValue {
     let word = std::mem::size_of::<usize>() as i32;
     // MOV ecx, [rootstacktop]
-    let rst_addr = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr = emit_root_stack_top_addr(builder);
     let rst = builder
         .ins()
         .load(ptr_type, MemFlagsData::trusted(), rst_addr, 0);
@@ -7759,7 +7758,7 @@ fn emit_cond_call_slowpath_call(
     per_call_gcmap: i64,
     stub_addr: usize,
 ) -> CValue {
-    let mut stub_args: Vec<CValue> = Vec::with_capacity(1 + arg_refs.len());
+    let mut stub_args: Vec<CValue> = Vec::with_capacity(2 + arg_refs.len());
     let func_ptr_raw = resolve_opref(builder, opref_vars, func_ref);
     let func_ptr = if ptr_type != cl_types::I64 {
         builder.ins().ireduce(ptr_type, func_ptr_raw)
@@ -7767,6 +7766,12 @@ fn emit_cond_call_slowpath_call(
         func_ptr_raw
     };
     stub_args.push(func_ptr);
+    let entry = builder
+        .func
+        .layout
+        .entry_block()
+        .expect("compiled entry block");
+    stub_args.push(builder.block_params(entry)[2]);
     for &arg_ref in arg_refs {
         let raw = resolve_opref(builder, opref_vars, arg_ref);
         stub_args.push(coerce_ty(builder, raw, cl_types::I64));
@@ -7785,6 +7790,7 @@ fn emit_cond_call_slowpath_call(
     emit_push_gcmap(builder, jf_ptr, per_call_gcmap);
 
     let mut stub_sig = Signature::new(cranelift_codegen::isa::CallConv::PreserveAll);
+    stub_sig.params.push(AbiParam::new(ptr_type));
     stub_sig.params.push(AbiParam::new(ptr_type));
     for _ in arg_refs {
         stub_sig.params.push(AbiParam::new(cl_types::I64));
@@ -10981,6 +10987,7 @@ fn run_compiled_code_inner(
     // llmodel.py:323: ll_frame = func(ll_frame, ll_threadlocal_addr)
     // The `trace_N_entry` wrapper also takes `dispatch_key` (the entry
     // `br_table` LABEL selector); 0 enters the preamble.
+    majit_gc::shadow_stack::get_root_stack_top_addr();
     let threadlocal_addr = majit_rlib::rthread::threadlocalref_addr() as usize;
     let func: unsafe extern "C" fn(*mut i64, i32, usize) -> *mut i64 =
         unsafe { std::mem::transmute(code_ptr) };
@@ -12148,6 +12155,7 @@ impl CraneliftBackend {
         let call_conv = frontend_config.default_call_conv;
         let mut sig = Signature::new(cranelift_codegen::isa::CallConv::PreserveAll);
         sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(ptr_type));
         for _ in 0..nargs {
             sig.params.push(AbiParam::new(cl_types::I64));
         }
@@ -12169,7 +12177,7 @@ impl CraneliftBackend {
             builder.seal_block(block);
             let params = builder.block_params(block).to_vec();
             let func_ptr = params[0];
-            let call_args = &params[1..];
+            let call_args = &params[2..];
             let mut callee_sig = Signature::new(call_conv);
             for _ in 0..nargs {
                 callee_sig.params.push(AbiParam::new(cl_types::I64));
@@ -21756,6 +21764,7 @@ impl CraneliftBackend {
             unsafe { std::mem::transmute(code_ptr) };
         // Raw entry does not set the runtime JIT flag; rlib/jit.py `_we_are_jitted` is 0 in residual helpers.
         // `llmodel.py` `make_execute_token`: `llop.threadlocalref_addr`.
+        majit_gc::shadow_stack::get_root_stack_top_addr();
         let threadlocal_addr = majit_rlib::rthread::threadlocalref_addr() as usize;
         let returned = unsafe { func(jf_ptr as *mut i64, 0, threadlocal_addr) as *mut JitFrame };
         // Host frames keep the descr load on the pointer the run returned
