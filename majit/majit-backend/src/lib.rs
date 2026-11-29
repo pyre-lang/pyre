@@ -1644,6 +1644,19 @@ impl DeadFrame {
         DeadFrame::Boxed(Box::new(data))
     }
 
+    /// `llmodel.py grab_exc_value(deadframe)`: `jf_guard_exc` off the live
+    /// frame. A Copy taken at `execute_token` return is from-space after
+    /// `must_compile` / `raw_exit_slots_from_deadframe`; this re-reads the
+    /// slot `jitframe_trace` forwards.
+    #[inline]
+    pub fn grab_exc_value(&self) -> GcRef {
+        match self {
+            DeadFrame::JitFrame(jf) => jf.grab_exc_value(),
+            DeadFrame::LibcJitFrame(jf) => jf.exc_value(),
+            DeadFrame::Boxed(_) => GcRef::NULL,
+        }
+    }
+
     /// The jitframe this deadframe reads through, if it has one.
     #[inline]
     pub fn as_jitframe(&self) -> Option<&deadframe::JitFrameDeadFrame> {
