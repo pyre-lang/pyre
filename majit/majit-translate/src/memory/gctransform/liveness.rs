@@ -3628,7 +3628,7 @@ fn collect_forward_calls(
     names: &HashMap<u64, String>,
 ) -> Vec<BodyCall> {
     let mut calls = Vec::new();
-    for (b, bb) in body.body.iter().enumerate() {
+    for (b, bb) in body.body().iter().enumerate() {
         if !is_forward(forward, b) {
             continue;
         }

@@ -794,6 +794,51 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_impl_matches_w_random_and_mmap_pattern_table_rows() {
+        let random = parse_impl(
+            "impl W_Random { fn __new__(cls: T, w_anything: T) { check_user_subclass(cls); } }",
+        );
+        let random_tokens = rewrite_impl(
+            random,
+            &[row(
+                "__new__",
+                Some("W_Random"),
+                "check_user_subclass",
+                0,
+                1,
+                &["cls", "w_anything"],
+            )],
+        )
+        .unwrap();
+        let random_norm = norm(random_tokens);
+        assert!(random_norm.contains("with_roots"), "{random_norm}");
+        assert!(random_norm.contains("check_user_subclass"), "{random_norm}");
+
+        let mmap = parse_impl(
+            "impl MmapPattern { unsafe fn acquire(obj: T) { acquire_readbuf(obj).map_err(f); } }",
+        );
+        let mmap_tokens = rewrite_impl(
+            mmap,
+            &[
+                row(
+                    "acquire",
+                    Some("MmapPattern"),
+                    "acquire_readbuf",
+                    0,
+                    1,
+                    &["obj"],
+                ),
+                row("acquire", Some("MmapPattern"), "map_err", 0, 1, &["obj"]),
+            ],
+        )
+        .unwrap();
+        let mmap_norm = norm(mmap_tokens);
+        assert!(mmap_norm.contains("with_roots"), "{mmap_norm}");
+        assert!(mmap_norm.contains("acquire_readbuf"), "{mmap_norm}");
+        assert!(mmap_norm.contains("map_err"), "{mmap_norm}");
+    }
+
+    #[test]
     fn extraction_marker_marks_each_impl_method() {
         let imp = parse_impl("impl Foo { fn f(a: T) { foo(a); } fn g() { bar(); } }");
         let bodies: Vec<String> = imp

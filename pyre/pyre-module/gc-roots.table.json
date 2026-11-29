@@ -14,7 +14,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 35,
+      "line": 36,
       "col": 18
     },
     {
@@ -29,7 +29,7 @@
       "live": [
         "w_res"
       ],
-      "line": 263,
+      "line": 264,
       "col": 19
     },
     {
@@ -44,7 +44,7 @@
       "live": [
         "w_res"
       ],
-      "line": 264,
+      "line": 265,
       "col": 18
     },
     {
@@ -59,7 +59,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 244,
+      "line": 251,
       "col": 15
     },
     {
@@ -74,7 +74,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 245,
+      "line": 252,
       "col": 14
     },
     {
@@ -89,7 +89,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 388,
+      "line": 390,
       "col": 14
     },
     {
@@ -104,7 +104,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 419,
+      "line": 422,
       "col": 14
     },
     {
@@ -119,7 +119,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 908,
+      "line": 927,
       "col": 13
     },
     {
@@ -134,7 +134,7 @@
       "live": [
         "w_self"
       ],
-      "line": 989,
+      "line": 1009,
       "col": 13
     },
     {
@@ -150,7 +150,7 @@
         "w_name",
         "w_self"
       ],
-      "line": 1047,
+      "line": 1074,
       "col": 13
     },
     {
@@ -165,7 +165,7 @@
       "live": [
         "w_other"
       ],
-      "line": 1085,
+      "line": 1113,
       "col": 23
     },
     {
@@ -180,7 +180,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 1497,
+      "line": 1526,
       "col": 13
     },
     {
@@ -195,7 +195,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 29,
+      "line": 30,
       "col": 15
     },
     {
@@ -210,7 +210,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 30,
+      "line": 31,
       "col": 17
     },
     {
@@ -225,7 +225,7 @@
       "live": [
         "w_dict"
       ],
-      "line": 85,
+      "line": 86,
       "col": 17
     },
     {
@@ -255,7 +255,7 @@
       "live": [
         "w_fargs"
       ],
-      "line": 380,
+      "line": 381,
       "col": 47
     },
     {
@@ -271,7 +271,7 @@
         "w_ctype",
         "w_ob"
       ],
-      "line": 636,
+      "line": 637,
       "col": 13
     },
     {
@@ -288,7 +288,7 @@
         "w_ctype",
         "w_init"
       ],
-      "line": 658,
+      "line": 660,
       "col": 13
     },
     {
@@ -303,7 +303,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 724,
+      "line": 727,
       "col": 13
     },
     {
@@ -318,7 +318,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 824,
+      "line": 828,
       "col": 13
     },
     {
@@ -334,7 +334,7 @@
         "w_ctype",
         "w_ob"
       ],
-      "line": 225,
+      "line": 226,
       "col": 13
     },
     {
@@ -350,7 +350,7 @@
         "w_ctype",
         "w_ob"
       ],
-      "line": 235,
+      "line": 237,
       "col": 13
     },
     {
@@ -365,7 +365,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 241,
+      "line": 243,
       "col": 34
     },
     {
@@ -380,7 +380,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 243,
+      "line": 245,
       "col": 34
     },
     {
@@ -395,7 +395,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 252,
+      "line": 254,
       "col": 13
     },
     {
@@ -410,7 +410,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 256,
+      "line": 258,
       "col": 13
     },
     {
@@ -426,7 +426,7 @@
         "w_ctype",
         "w_ob"
       ],
-      "line": 271,
+      "line": 274,
       "col": 13
     },
     {
@@ -442,7 +442,7 @@
         "w_ctype",
         "w_ob"
       ],
-      "line": 311,
+      "line": 315,
       "col": 13
     },
     {
@@ -457,7 +457,7 @@
       "live": [
         "w_ob"
       ],
-      "line": 188,
+      "line": 189,
       "col": 15
     },
     {
@@ -473,7 +473,7 @@
         "w_ctype",
         "w_ob"
       ],
-      "line": 269,
+      "line": 271,
       "col": 13
     },
     {
@@ -489,7 +489,7 @@
         "w_ctype",
         "w_init"
       ],
-      "line": 311,
+      "line": 314,
       "col": 13
     },
     {
@@ -505,7 +505,7 @@
         "w_ctype",
         "w_init"
       ],
-      "line": 312,
+      "line": 315,
       "col": 15
     },
     {
@@ -522,7 +522,7 @@
         "w_ctype",
         "w_init"
       ],
-      "line": 388,
+      "line": 392,
       "col": 13
     },
     {
@@ -537,7 +537,7 @@
       "live": [
         "w_value"
       ],
-      "line": 438,
+      "line": 443,
       "col": 23
     },
     {
@@ -552,7 +552,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 475,
+      "line": 481,
       "col": 13
     },
     {
@@ -567,7 +567,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 476,
+      "line": 482,
       "col": 15
     },
     {
@@ -582,7 +582,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 503,
+      "line": 510,
       "col": 15
     },
     {
@@ -597,7 +597,7 @@
       "live": [
         "w_init"
       ],
-      "line": 723,
+      "line": 731,
       "col": 15
     },
     {
@@ -612,7 +612,7 @@
       "live": [
         "w_init"
       ],
-      "line": 764,
+      "line": 772,
       "col": 14
     },
     {
@@ -627,7 +627,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 99,
+      "line": 100,
       "col": 23
     },
     {
@@ -642,7 +642,7 @@
       "live": [
         "w_ffitype"
       ],
-      "line": 136,
+      "line": 137,
       "col": 4
     },
     {
@@ -657,7 +657,7 @@
       "live": [
         "w_ffi"
       ],
-      "line": 385,
+      "line": 387,
       "col": 16
     },
     {
@@ -672,7 +672,7 @@
       "live": [
         "w_ffi"
       ],
-      "line": 441,
+      "line": 444,
       "col": 29
     },
     {
@@ -687,7 +687,7 @@
       "live": [
         "value"
       ],
-      "line": 1061,
+      "line": 1065,
       "col": 26
     },
     {
@@ -702,7 +702,7 @@
       "live": [
         "w_field_or_index"
       ],
-      "line": 216,
+      "line": 226,
       "col": 13
     },
     {
@@ -717,7 +717,7 @@
       "live": [
         "w_field_or_index"
       ],
-      "line": 223,
+      "line": 233,
       "col": 12
     },
     {
@@ -732,7 +732,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 460,
+      "line": 499,
       "col": 13
     },
     {
@@ -762,7 +762,7 @@
       "live": [
         "w_ob"
       ],
-      "line": 657,
+      "line": 658,
       "col": 11
     },
     {
@@ -777,7 +777,7 @@
       "live": [
         "w_filename"
       ],
-      "line": 766,
+      "line": 768,
       "col": 40
     },
     {
@@ -792,7 +792,7 @@
       "live": [
         "w_ctitem"
       ],
-      "line": 258,
+      "line": 259,
       "col": 17
     },
     {
@@ -807,7 +807,7 @@
       "live": [
         "w_ctitem"
       ],
-      "line": 286,
+      "line": 287,
       "col": 14
     },
     {
@@ -822,7 +822,7 @@
       "live": [
         "w_ctptr"
       ],
-      "line": 328,
+      "line": 330,
       "col": 16
     },
     {
@@ -837,7 +837,7 @@
       "live": [
         "w_ctptr"
       ],
-      "line": 334,
+      "line": 336,
       "col": 21
     },
     {
@@ -852,7 +852,7 @@
       "live": [
         "w_ctptr"
       ],
-      "line": 341,
+      "line": 343,
       "col": 17
     },
     {
@@ -867,7 +867,7 @@
       "live": [
         "w_ctptr"
       ],
-      "line": 359,
+      "line": 361,
       "col": 14
     },
     {
@@ -883,7 +883,7 @@
         "obj",
         "w_ctptr"
       ],
-      "line": 370,
+      "line": 372,
       "col": 16
     },
     {
@@ -899,13 +899,13 @@
         "w_ctype",
         "w_fields"
       ],
-      "line": 575,
+      "line": 578,
       "col": 13
     },
     {
       "file": "pyre/pyre-module/src/module/_cffi_backend/newtype.rs",
       "func": "pyre_module::module::_cffi_backend::newtype::function_type_matches::<Impl>::call_mut",
-      "func_key": "pyre_module::module::_cffi_backend::newtype::function_type_matches::<Impl>::call_mut@1077",
+      "func_key": "pyre_module::module::_cffi_backend::newtype::function_type_matches::<Impl>::call_mut@1080",
       "fn_ident": "call_mut",
       "impl_self": "closure",
       "segment": "w_tuple_getitem",
@@ -914,7 +914,7 @@
       "live": [
         "expected"
       ],
-      "line": 1078,
+      "line": 1081,
       "col": 18
     },
     {
@@ -930,7 +930,7 @@
         "w_ffi",
         "w_rawfunctype"
       ],
-      "line": 54,
+      "line": 55,
       "col": 16
     },
     {
@@ -946,7 +946,7 @@
         "w_ffi",
         "w_rawfunctype"
       ],
-      "line": 59,
+      "line": 60,
       "col": 12
     },
     {
@@ -967,7 +967,7 @@
         "w_skipinitialspace",
         "w_strict"
       ],
-      "line": 301,
+      "line": 302,
       "col": 20
     },
     {
@@ -986,7 +986,7 @@
         "w_skipinitialspace",
         "w_strict"
       ],
-      "line": 303,
+      "line": 304,
       "col": 21
     },
     {
@@ -1003,7 +1003,7 @@
         "w_skipinitialspace",
         "w_strict"
       ],
-      "line": 305,
+      "line": 306,
       "col": 22
     },
     {
@@ -1019,7 +1019,7 @@
         "w_skipinitialspace",
         "w_strict"
       ],
-      "line": 314,
+      "line": 315,
       "col": 20
     },
     {
@@ -1034,7 +1034,7 @@
       "live": [
         "cls"
       ],
-      "line": 370,
+      "line": 372,
       "col": 17
     },
     {
@@ -1049,7 +1049,7 @@
       "live": [
         "name"
       ],
-      "line": 478,
+      "line": 481,
       "col": 19
     },
     {
@@ -1065,7 +1065,7 @@
         "dialect_obj",
         "w_iter"
       ],
-      "line": 1259,
+      "line": 1262,
       "col": 20
     },
     {
@@ -1081,7 +1081,7 @@
         "dialect_obj",
         "w_write"
       ],
-      "line": 1299,
+      "line": 1302,
       "col": 20
     },
     {
@@ -1097,7 +1097,7 @@
         "dialect_obj",
         "name"
       ],
-      "line": 1330,
+      "line": 1333,
       "col": 27
     },
     {
@@ -1112,7 +1112,7 @@
       "live": [
         "name"
       ],
-      "line": 1337,
+      "line": 1340,
       "col": 27
     },
     {
@@ -1127,7 +1127,7 @@
       "live": [
         "at"
       ],
-      "line": 185,
+      "line": 186,
       "col": 26
     },
     {
@@ -1158,13 +1158,13 @@
         "cls",
         "obj"
       ],
-      "line": 240,
+      "line": 241,
       "col": 15
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/cdata.rs",
       "func": "pyre_module::module::_ctypes::cdata::simplecdata_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_ctypes::cdata::simplecdata_type::<Impl>::call_once@624",
+      "func_key": "pyre_module::module::_ctypes::cdata::simplecdata_type::<Impl>::call_once@625",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -1173,13 +1173,13 @@
       "live": [
         "tp"
       ],
-      "line": 631,
+      "line": 632,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/cdata.rs",
       "func": "pyre_module::module::_ctypes::cdata::init_simplecdata_type::<Impl>::call",
-      "func_key": "pyre_module::module::_ctypes::cdata::init_simplecdata_type::<Impl>::call@667",
+      "func_key": "pyre_module::module::_ctypes::cdata::init_simplecdata_type::<Impl>::call@668",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "is_simple_subclass",
@@ -1188,7 +1188,7 @@
       "live": [
         "obj"
       ],
-      "line": 669,
+      "line": 670,
       "col": 15
     },
     {
@@ -1204,7 +1204,7 @@
         "cls",
         "obj"
       ],
-      "line": 730,
+      "line": 732,
       "col": 20
     },
     {
@@ -1220,7 +1220,7 @@
         "cls",
         "obj"
       ],
-      "line": 740,
+      "line": 742,
       "col": 8
     },
     {
@@ -1236,7 +1236,7 @@
         "cls",
         "value"
       ],
-      "line": 776,
+      "line": 779,
       "col": 16
     },
     {
@@ -1252,7 +1252,7 @@
         "cls",
         "value"
       ],
-      "line": 780,
+      "line": 783,
       "col": 8
     },
     {
@@ -1267,7 +1267,7 @@
       "live": [
         "cls"
       ],
-      "line": 1288,
+      "line": 1292,
       "col": 33
     },
     {
@@ -1283,7 +1283,7 @@
         "cls",
         "field"
       ],
-      "line": 1306,
+      "line": 1310,
       "col": 39
     },
     {
@@ -1299,7 +1299,7 @@
         "cls",
         "name_obj"
       ],
-      "line": 1309,
+      "line": 1313,
       "col": 45
     },
     {
@@ -1315,7 +1315,7 @@
         "cls",
         "field_type"
       ],
-      "line": 1319,
+      "line": 1323,
       "col": 36
     },
     {
@@ -1360,7 +1360,7 @@
       "live": [
         "d"
       ],
-      "line": 1020,
+      "line": 1021,
       "col": 8
     },
     {
@@ -1375,7 +1375,7 @@
       "live": [
         "d"
       ],
-      "line": 1021,
+      "line": 1022,
       "col": 8
     },
     {
@@ -1390,7 +1390,7 @@
       "live": [
         "o"
       ],
-      "line": 1052,
+      "line": 1054,
       "col": 32
     },
     {
@@ -1405,7 +1405,7 @@
       "live": [
         "at"
       ],
-      "line": 1197,
+      "line": 1200,
       "col": 24
     },
     {
@@ -1420,7 +1420,7 @@
       "live": [
         "at"
       ],
-      "line": 1205,
+      "line": 1208,
       "col": 16
     },
     {
@@ -1435,7 +1435,7 @@
       "live": [
         "obj"
       ],
-      "line": 1807,
+      "line": 1811,
       "col": 12
     },
     {
@@ -1450,7 +1450,7 @@
       "live": [
         "at"
       ],
-      "line": 2625,
+      "line": 2630,
       "col": 19
     },
     {
@@ -1465,7 +1465,7 @@
       "live": [
         "obj"
       ],
-      "line": 2753,
+      "line": 2759,
       "col": 7
     },
     {
@@ -1480,7 +1480,7 @@
       "live": [
         "obj"
       ],
-      "line": 2756,
+      "line": 2762,
       "col": 7
     },
     {
@@ -1496,7 +1496,7 @@
         "cls",
         "obj"
       ],
-      "line": 2758,
+      "line": 2764,
       "col": 28
     },
     {
@@ -1511,7 +1511,7 @@
       "live": [
         "obj"
       ],
-      "line": 2766,
+      "line": 2772,
       "col": 11
     },
     {
@@ -1526,7 +1526,7 @@
       "live": [
         "w_readonly"
       ],
-      "line": 2969,
+      "line": 2976,
       "col": 8
     },
     {
@@ -1541,7 +1541,7 @@
       "live": [
         "at"
       ],
-      "line": 3203,
+      "line": 3211,
       "col": 19
     },
     {
@@ -1556,7 +1556,7 @@
       "live": [
         "at"
       ],
-      "line": 3217,
+      "line": 3225,
       "col": 15
     },
     {
@@ -1571,7 +1571,7 @@
       "live": [
         "t"
       ],
-      "line": 3300,
+      "line": 3309,
       "col": 19
     },
     {
@@ -1586,7 +1586,7 @@
       "live": [
         "ba"
       ],
-      "line": 3381,
+      "line": 3391,
       "col": 18
     },
     {
@@ -1601,7 +1601,7 @@
       "live": [
         "arg"
       ],
-      "line": 3438,
+      "line": 3449,
       "col": 7
     },
     {
@@ -1616,7 +1616,7 @@
       "live": [
         "arg"
       ],
-      "line": 3442,
+      "line": 3453,
       "col": 7
     },
     {
@@ -1631,7 +1631,7 @@
       "live": [
         "arg"
       ],
-      "line": 3444,
+      "line": 3455,
       "col": 17
     },
     {
@@ -1646,7 +1646,7 @@
       "live": [
         "arg"
       ],
-      "line": 3452,
+      "line": 3463,
       "col": 7
     },
     {
@@ -1661,7 +1661,7 @@
       "live": [
         "arg"
       ],
-      "line": 3517,
+      "line": 3529,
       "col": 28
     },
     {
@@ -1676,7 +1676,7 @@
       "live": [
         "arg"
       ],
-      "line": 3522,
+      "line": 3534,
       "col": 20
     },
     {
@@ -1691,7 +1691,7 @@
       "live": [
         "arg"
       ],
-      "line": 3540,
+      "line": 3553,
       "col": 7
     },
     {
@@ -1706,7 +1706,7 @@
       "live": [
         "arg"
       ],
-      "line": 3543,
+      "line": 3556,
       "col": 7
     },
     {
@@ -1721,7 +1721,7 @@
       "live": [
         "arg"
       ],
-      "line": 3549,
+      "line": 3562,
       "col": 7
     },
     {
@@ -1736,7 +1736,7 @@
       "live": [
         "obj"
       ],
-      "line": 969,
+      "line": 970,
       "col": 7
     },
     {
@@ -1751,7 +1751,7 @@
       "live": [
         "obj"
       ],
-      "line": 989,
+      "line": 991,
       "col": 14
     },
     {
@@ -1766,7 +1766,7 @@
       "live": [
         "target"
       ],
-      "line": 994,
+      "line": 996,
       "col": 24
     },
     {
@@ -1781,13 +1781,13 @@
       "live": [
         "obj"
       ],
-      "line": 1016,
+      "line": 1019,
       "col": 8
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/interp_ctypes.rs",
       "func": "pyre_module::module::_ctypes::interp_ctypes::carg_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_ctypes::interp_ctypes::carg_type::<Impl>::call_once@1115",
+      "func_key": "pyre_module::module::_ctypes::interp_ctypes::carg_type::<Impl>::call_once@1118",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -1796,7 +1796,7 @@
       "live": [
         "tp"
       ],
-      "line": 1133,
+      "line": 1136,
       "col": 17
     },
     {
@@ -1811,7 +1811,7 @@
       "live": [
         "obj"
       ],
-      "line": 1143,
+      "line": 1147,
       "col": 19
     },
     {
@@ -1902,7 +1902,7 @@
         "metaclass",
         "tp"
       ],
-      "line": 436,
+      "line": 437,
       "col": 8
     },
     {
@@ -1918,7 +1918,7 @@
         "metaclass",
         "tp"
       ],
-      "line": 450,
+      "line": 452,
       "col": 8
     },
     {
@@ -1933,7 +1933,7 @@
       "live": [
         "pointer_cls"
       ],
-      "line": 590,
+      "line": 593,
       "col": 24
     },
     {
@@ -1948,7 +1948,7 @@
       "live": [
         "cls"
       ],
-      "line": 625,
+      "line": 629,
       "col": 7
     },
     {
@@ -1963,7 +1963,7 @@
       "live": [
         "cls"
       ],
-      "line": 677,
+      "line": 682,
       "col": 25
     },
     {
@@ -1978,7 +1978,7 @@
       "live": [
         "cls"
       ],
-      "line": 706,
+      "line": 711,
       "col": 32
     },
     {
@@ -1993,7 +1993,7 @@
       "live": [
         "it"
       ],
-      "line": 935,
+      "line": 941,
       "col": 21
     },
     {
@@ -2009,7 +2009,7 @@
         "it",
         "name"
       ],
-      "line": 936,
+      "line": 942,
       "col": 30
     },
     {
@@ -2024,7 +2024,7 @@
       "live": [
         "ty"
       ],
-      "line": 952,
+      "line": 958,
       "col": 25
     },
     {
@@ -2040,7 +2040,7 @@
         "ty",
         "value"
       ],
-      "line": 960,
+      "line": 966,
       "col": 21
     },
     {
@@ -2055,7 +2055,7 @@
       "live": [
         "ty"
       ],
-      "line": 1012,
+      "line": 1019,
       "col": 10
     },
     {
@@ -2070,7 +2070,7 @@
       "live": [
         "cls"
       ],
-      "line": 1028,
+      "line": 1036,
       "col": 21
     },
     {
@@ -2086,7 +2086,7 @@
         "cls",
         "value"
       ],
-      "line": 1383,
+      "line": 1392,
       "col": 16
     },
     {
@@ -2102,7 +2102,7 @@
         "cls",
         "value"
       ],
-      "line": 1397,
+      "line": 1407,
       "col": 16
     },
     {
@@ -2119,7 +2119,7 @@
         "ob",
         "value"
       ],
-      "line": 1418,
+      "line": 1428,
       "col": 24
     },
     {
@@ -2135,7 +2135,7 @@
         "cls",
         "value"
       ],
-      "line": 1460,
+      "line": 1471,
       "col": 25
     },
     {
@@ -2152,7 +2152,7 @@
         "proto",
         "value"
       ],
-      "line": 1467,
+      "line": 1478,
       "col": 20
     },
     {
@@ -2169,7 +2169,7 @@
         "proto",
         "value"
       ],
-      "line": 1470,
+      "line": 1481,
       "col": 11
     },
     {
@@ -2186,7 +2186,7 @@
         "proto",
         "value"
       ],
-      "line": 1470,
+      "line": 1481,
       "col": 41
     },
     {
@@ -2201,7 +2201,7 @@
       "live": [
         "cls"
       ],
-      "line": 1508,
+      "line": 1520,
       "col": 21
     },
     {
@@ -2216,7 +2216,7 @@
       "live": [
         "cls"
       ],
-      "line": 1527,
+      "line": 1540,
       "col": 10
     },
     {
@@ -2232,7 +2232,7 @@
         "cls",
         "value"
       ],
-      "line": 1539,
+      "line": 1553,
       "col": 10
     },
     {
@@ -2248,7 +2248,7 @@
         "cls",
         "value"
       ],
-      "line": 1558,
+      "line": 1573,
       "col": 25
     },
     {
@@ -2263,7 +2263,7 @@
       "live": [
         "proto"
       ],
-      "line": 1582,
+      "line": 1598,
       "col": 15
     },
     {
@@ -2278,7 +2278,7 @@
       "live": [
         "proto"
       ],
-      "line": 1668,
+      "line": 1685,
       "col": 24
     },
     {
@@ -2293,7 +2293,7 @@
       "live": [
         "proto"
       ],
-      "line": 1685,
+      "line": 1703,
       "col": 13
     },
     {
@@ -2309,7 +2309,7 @@
         "cfield",
         "obj"
       ],
-      "line": 1697,
+      "line": 1716,
       "col": 8
     },
     {
@@ -2326,7 +2326,7 @@
         "obj",
         "proto"
       ],
-      "line": 1709,
+      "line": 1728,
       "col": 21
     },
     {
@@ -2341,7 +2341,7 @@
       "live": [
         "cfield"
       ],
-      "line": 1716,
+      "line": 1735,
       "col": 26
     },
     {
@@ -2358,7 +2358,7 @@
         "obj",
         "value"
       ],
-      "line": 1787,
+      "line": 1807,
       "col": 8
     },
     {
@@ -2376,7 +2376,7 @@
         "proto",
         "value"
       ],
-      "line": 1799,
+      "line": 1819,
       "col": 21
     },
     {
@@ -2392,7 +2392,7 @@
         "obj",
         "proto"
       ],
-      "line": 1819,
+      "line": 1839,
       "col": 19
     },
     {
@@ -2407,7 +2407,7 @@
       "live": [
         "obj"
       ],
-      "line": 1825,
+      "line": 1845,
       "col": 19
     },
     {
@@ -2424,7 +2424,7 @@
         "proto",
         "value"
       ],
-      "line": 1870,
+      "line": 1890,
       "col": 34
     },
     {
@@ -2442,7 +2442,7 @@
         "proto",
         "value"
       ],
-      "line": 1878,
+      "line": 1898,
       "col": 33
     },
     {
@@ -2457,7 +2457,7 @@
       "live": [
         "obj"
       ],
-      "line": 1921,
+      "line": 1941,
       "col": 33
     },
     {
@@ -2472,7 +2472,7 @@
       "live": [
         "obj"
       ],
-      "line": 1954,
+      "line": 1974,
       "col": 20
     },
     {
@@ -2489,7 +2489,7 @@
         "proto",
         "value"
       ],
-      "line": 1963,
+      "line": 1983,
       "col": 24
     },
     {
@@ -2505,7 +2505,7 @@
         "obj",
         "value"
       ],
-      "line": 1989,
+      "line": 2009,
       "col": 25
     },
     {
@@ -2520,7 +2520,7 @@
       "live": [
         "cls"
       ],
-      "line": 2157,
+      "line": 2178,
       "col": 16
     },
     {
@@ -2535,7 +2535,7 @@
       "live": [
         "cls"
       ],
-      "line": 2160,
+      "line": 2181,
       "col": 19
     },
     {
@@ -2550,7 +2550,7 @@
       "live": [
         "cls"
       ],
-      "line": 2356,
+      "line": 2378,
       "col": 23
     },
     {
@@ -2565,7 +2565,7 @@
       "live": [
         "cls"
       ],
-      "line": 2391,
+      "line": 2413,
       "col": 25
     },
     {
@@ -2581,7 +2581,7 @@
         "cls",
         "elem"
       ],
-      "line": 2426,
+      "line": 2448,
       "col": 22
     },
     {
@@ -2597,7 +2597,7 @@
         "cls",
         "elem"
       ],
-      "line": 2438,
+      "line": 2460,
       "col": 23
     },
     {
@@ -2612,7 +2612,7 @@
       "live": [
         "cls"
       ],
-      "line": 2444,
+      "line": 2466,
       "col": 10
     },
     {
@@ -2627,7 +2627,7 @@
       "live": [
         "cls"
       ],
-      "line": 2532,
+      "line": 2555,
       "col": 15
     },
     {
@@ -2642,7 +2642,7 @@
       "live": [
         "obj"
       ],
-      "line": 2599,
+      "line": 2623,
       "col": 18
     },
     {
@@ -2657,7 +2657,7 @@
       "live": [
         "obj"
       ],
-      "line": 2614,
+      "line": 2639,
       "col": 21
     },
     {
@@ -2673,7 +2673,7 @@
         "obj",
         "value"
       ],
-      "line": 2637,
+      "line": 2663,
       "col": 18
     },
     {
@@ -2689,7 +2689,7 @@
         "obj",
         "value"
       ],
-      "line": 2657,
+      "line": 2684,
       "col": 21
     },
     {
@@ -2705,7 +2705,7 @@
         "obj",
         "value"
       ],
-      "line": 2688,
+      "line": 2715,
       "col": 25
     },
     {
@@ -2720,7 +2720,7 @@
       "live": [
         "obj"
       ],
-      "line": 2733,
+      "line": 2761,
       "col": 13
     },
     {
@@ -2735,7 +2735,7 @@
       "live": [
         "obj"
       ],
-      "line": 2906,
+      "line": 2935,
       "col": 21
     },
     {
@@ -2750,7 +2750,7 @@
       "live": [
         "obj"
       ],
-      "line": 2972,
+      "line": 3002,
       "col": 4
     },
     {
@@ -2765,7 +2765,7 @@
       "live": [
         "cls"
       ],
-      "line": 2991,
+      "line": 3022,
       "col": 25
     },
     {
@@ -2782,7 +2782,7 @@
         "proto",
         "value"
       ],
-      "line": 3166,
+      "line": 3198,
       "col": 8
     },
     {
@@ -2799,7 +2799,7 @@
         "proto",
         "value"
       ],
-      "line": 3167,
+      "line": 3199,
       "col": 21
     },
     {
@@ -2815,7 +2815,7 @@
         "obj",
         "value"
       ],
-      "line": 3316,
+      "line": 3349,
       "col": 21
     },
     {
@@ -2830,7 +2830,7 @@
       "live": [
         "value"
       ],
-      "line": 3344,
+      "line": 3377,
       "col": 25
     },
     {
@@ -2845,7 +2845,7 @@
       "live": [
         "t"
       ],
-      "line": 285,
+      "line": 286,
       "col": 24
     },
     {
@@ -2860,7 +2860,7 @@
       "live": [
         "t"
       ],
-      "line": 295,
+      "line": 297,
       "col": 24
     },
     {
@@ -2875,7 +2875,7 @@
       "live": [
         "name_obj"
       ],
-      "line": 373,
+      "line": 374,
       "col": 17
     },
     {
@@ -2890,7 +2890,7 @@
       "live": [
         "b_obj"
       ],
-      "line": 985,
+      "line": 987,
       "col": 12
     },
     {
@@ -2905,7 +2905,7 @@
       "live": [
         "obj"
       ],
-      "line": 999,
+      "line": 1002,
       "col": 16
     },
     {
@@ -2937,7 +2937,7 @@
         "doc",
         "strict_obj"
       ],
-      "line": 55,
+      "line": 56,
       "col": 16
     },
     {
@@ -2953,7 +2953,7 @@
         "doc",
         "self_obj"
       ],
-      "line": 608,
+      "line": 610,
       "col": 4
     },
     {
@@ -2969,7 +2969,7 @@
         "obj",
         "self_obj"
       ],
-      "line": 876,
+      "line": 879,
       "col": 4
     },
     {
@@ -2985,38 +2985,6 @@
         "obj",
         "self_obj"
       ],
-      "line": 975,
-      "col": 18
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_json/mod.rs",
-      "func": "pyre_module::module::_json::encode_value",
-      "func_key": "pyre_module::module::_json::encode_value",
-      "fn_ident": "encode_value",
-      "impl_self": null,
-      "segment": "is_instance",
-      "ordinal": 1,
-      "segment_calls": 7,
-      "live": [
-        "obj",
-        "self_obj"
-      ],
-      "line": 977,
-      "col": 18
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_json/mod.rs",
-      "func": "pyre_module::module::_json::encode_value",
-      "func_key": "pyre_module::module::_json::encode_value",
-      "fn_ident": "encode_value",
-      "impl_self": null,
-      "segment": "is_instance",
-      "ordinal": 2,
-      "segment_calls": 7,
-      "live": [
-        "obj",
-        "self_obj"
-      ],
       "line": 979,
       "col": 18
     },
@@ -3027,7 +2995,7 @@
       "fn_ident": "encode_value",
       "impl_self": null,
       "segment": "is_instance",
-      "ordinal": 3,
+      "ordinal": 1,
       "segment_calls": 7,
       "live": [
         "obj",
@@ -3043,13 +3011,45 @@
       "fn_ident": "encode_value",
       "impl_self": null,
       "segment": "is_instance",
+      "ordinal": 2,
+      "segment_calls": 7,
+      "live": [
+        "obj",
+        "self_obj"
+      ],
+      "line": 983,
+      "col": 18
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_json/mod.rs",
+      "func": "pyre_module::module::_json::encode_value",
+      "func_key": "pyre_module::module::_json::encode_value",
+      "fn_ident": "encode_value",
+      "impl_self": null,
+      "segment": "is_instance",
+      "ordinal": 3,
+      "segment_calls": 7,
+      "live": [
+        "obj",
+        "self_obj"
+      ],
+      "line": 985,
+      "col": 18
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_json/mod.rs",
+      "func": "pyre_module::module::_json::encode_value",
+      "func_key": "pyre_module::module::_json::encode_value",
+      "fn_ident": "encode_value",
+      "impl_self": null,
+      "segment": "is_instance",
       "ordinal": 4,
       "segment_calls": 7,
       "live": [
         "obj",
         "self_obj"
       ],
-      "line": 982,
+      "line": 986,
       "col": 15
     },
     {
@@ -3065,7 +3065,7 @@
         "obj",
         "self_obj"
       ],
-      "line": 987,
+      "line": 991,
       "col": 18
     },
     {
@@ -3081,7 +3081,7 @@
         "obj",
         "self_obj"
       ],
-      "line": 988,
+      "line": 992,
       "col": 15
     },
     {
@@ -3097,7 +3097,7 @@
         "key",
         "self_obj"
       ],
-      "line": 1100,
+      "line": 1105,
       "col": 11
     },
     {
@@ -3113,7 +3113,7 @@
         "key",
         "self_obj"
       ],
-      "line": 1115,
+      "line": 1120,
       "col": 11
     },
     {
@@ -3129,7 +3129,7 @@
         "key",
         "self_obj"
       ],
-      "line": 1118,
+      "line": 1123,
       "col": 11
     },
     {
@@ -3152,7 +3152,7 @@
         "skipkeys",
         "sort_keys"
       ],
-      "line": 1302,
+      "line": 1308,
       "col": 53
     },
     {
@@ -3175,7 +3175,7 @@
         "skipkeys",
         "sort_keys"
       ],
-      "line": 1308,
+      "line": 1314,
       "col": 4
     },
     {
@@ -3198,7 +3198,7 @@
         "skipkeys",
         "sort_keys"
       ],
-      "line": 1309,
+      "line": 1315,
       "col": 4
     },
     {
@@ -3221,7 +3221,7 @@
         "skipkeys",
         "sort_keys"
       ],
-      "line": 1311,
+      "line": 1317,
       "col": 8
     },
     {
@@ -3236,7 +3236,7 @@
       "live": [
         "w_type"
       ],
-      "line": 394,
+      "line": 395,
       "col": 17
     },
     {
@@ -3252,7 +3252,7 @@
         "w_func",
         "w_type"
       ],
-      "line": 437,
+      "line": 439,
       "col": 22
     },
     {
@@ -3267,7 +3267,7 @@
       "live": [
         "w_arg"
       ],
-      "line": 440,
+      "line": 442,
       "col": 22
     },
     {
@@ -3282,13 +3282,13 @@
       "live": [
         "w_type"
       ],
-      "line": 445,
+      "line": 447,
       "col": 22
     },
     {
       "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
       "func": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@694",
+      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@697",
       "fn_ident": "__new__",
       "impl_self": "W_Profiler",
       "segment": "check_user_subclass",
@@ -3298,7 +3298,7 @@
         "cls",
         "w_callable"
       ],
-      "line": 701,
+      "line": 704,
       "col": 12
     },
     {
@@ -3313,7 +3313,7 @@
       "live": [
         "termname"
       ],
-      "line": 49,
+      "line": 50,
       "col": 22
     },
     {
@@ -3328,29 +3328,13 @@
       "live": [
         "w_subtype"
       ],
-      "line": 920,
+      "line": 921,
       "col": 16
     },
     {
       "file": "pyre/pyre-module/src/module/_pickle/pickler.rs",
-      "func": "pyre_module::module::_pickle::pickler::<Impl>::memo_get",
-      "func_key": "pyre_module::module::_pickle::pickler::<Impl>::memo_get@211",
-      "fn_ident": "memo_get",
-      "impl_self": "PickleCtx",
-      "segment": "w_list_getitem",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "list",
-        "w_obj"
-      ],
-      "line": 216,
-      "col": 25
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_pickle/pickler.rs",
       "func": "pyre_module::module::_pickle::pickler::<Impl>::__new__",
-      "func_key": "pyre_module::module::_pickle::pickler::<Impl>::__new__@484",
+      "func_key": "pyre_module::module::_pickle::pickler::<Impl>::__new__@497",
       "fn_ident": "__new__",
       "impl_self": "W_Pickler",
       "segment": "check_user_subclass",
@@ -3359,23 +3343,8 @@
       "live": [
         "cls"
       ],
-      "line": 493,
+      "line": 506,
       "col": 8
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_pickle/pickler.rs",
-      "func": "pyre_module::module::_pickle::pickler::save_object",
-      "func_key": "pyre_module::module::_pickle::pickler::save_object",
-      "fn_ident": "save_object",
-      "impl_self": null,
-      "segment": "or_else",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "w_obj"
-      ],
-      "line": 1349,
-      "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/_pickle/pickler.rs",
@@ -3389,13 +3358,13 @@
       "live": [
         "item"
       ],
-      "line": 2653,
+      "line": 2709,
       "col": 17
     },
     {
       "file": "pyre/pyre-module/src/module/_pickle/unpickler.rs",
       "func": "pyre_module::module::_pickle::unpickler::<Impl>::__new__",
-      "func_key": "pyre_module::module::_pickle::unpickler::<Impl>::__new__@112",
+      "func_key": "pyre_module::module::_pickle::unpickler::<Impl>::__new__@113",
       "fn_ident": "__new__",
       "impl_self": "W_Unpickler",
       "segment": "check_user_subclass",
@@ -3404,7 +3373,7 @@
       "live": [
         "cls"
       ],
-      "line": 123,
+      "line": 124,
       "col": 8
     },
     {
@@ -3419,23 +3388,8 @@
       "live": [
         "items"
       ],
-      "line": 1412,
+      "line": 1413,
       "col": 25
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_pickle/unpickler.rs",
-      "func": "pyre_module::module::_pickle::unpickler::dispatch",
-      "func_key": "pyre_module::module::_pickle::unpickler::dispatch",
-      "fn_ident": "dispatch",
-      "impl_self": null,
-      "segment": "w_list_getitem",
-      "ordinal": 2,
-      "segment_calls": 3,
-      "live": [
-        "args"
-      ],
-      "line": 1707,
-      "col": 37
     },
     {
       "file": "pyre/pyre-module/src/module/_posixshmem/mod.rs",
@@ -3451,7 +3405,7 @@
         "w_mode",
         "w_path"
       ],
-      "line": 79,
+      "line": 80,
       "col": 17
     },
     {
@@ -3466,13 +3420,13 @@
       "live": [
         "w_path"
       ],
-      "line": 119,
+      "line": 121,
       "col": 17
     },
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@223",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@224",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "check_user_subclass",
@@ -3481,13 +3435,13 @@
       "live": [
         "cls"
       ],
-      "line": 232,
+      "line": 233,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@223",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@224",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "allocate_stable",
@@ -3496,13 +3450,13 @@
       "live": [
         "cls"
       ],
-      "line": 233,
+      "line": 234,
       "col": 22
     },
     {
       "file": "pyre/pyre-module/src/module/_random/mod.rs",
       "func": "pyre_module::module::_random::<Impl>::__new__",
-      "func_key": "pyre_module::module::_random::<Impl>::__new__@166",
+      "func_key": "pyre_module::module::_random::<Impl>::__new__@167",
       "fn_ident": "__new__",
       "impl_self": "W_Random",
       "segment": "check_user_subclass",
@@ -3512,7 +3466,7 @@
         "cls",
         "w_anything"
       ],
-      "line": 176,
+      "line": 177,
       "col": 8
     },
     {
@@ -3527,7 +3481,7 @@
       "live": [
         "obj"
       ],
-      "line": 341,
+      "line": 342,
       "col": 17
     },
     {
@@ -3542,7 +3496,7 @@
       "live": [
         "obj"
       ],
-      "line": 353,
+      "line": 354,
       "col": 21
     },
     {
@@ -3558,7 +3512,7 @@
         "obj",
         "owner"
       ],
-      "line": 372,
+      "line": 373,
       "col": 27
     },
     {
@@ -3573,13 +3527,13 @@
       "live": [
         "owner"
       ],
-      "line": 373,
+      "line": 374,
       "col": 27
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::register_module::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::register_module::<Impl>::call@1487",
+      "func_key": "pyre_module::module::_socket::interp_socket::register_module::<Impl>::call@1488",
       "fn_ident": "call",
       "impl_self": "closure#13",
       "segment": "map_err",
@@ -3588,13 +3542,13 @@
       "live": [
         "w_proto"
       ],
-      "line": 1504,
+      "line": 1505,
       "col": 29
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2657",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "call",
@@ -3603,13 +3557,13 @@
       "live": [
         "host_obj"
       ],
-      "line": 2693,
+      "line": 2694,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2657",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "call",
@@ -3619,13 +3573,13 @@
         "host_obj",
         "port_obj"
       ],
-      "line": 2702,
+      "line": 2703,
       "col": 59
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2657",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "call",
@@ -3635,13 +3589,13 @@
         "host_obj",
         "port_obj"
       ],
-      "line": 2716,
+      "line": 2717,
       "col": 56
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call",
-      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2657",
+      "func_key": "pyre_module::module::_socket::interp_socket::init_socket_getaddrinfo::<Impl>::call@2658",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "map_err",
@@ -3651,13 +3605,13 @@
         "host_obj",
         "port_obj"
       ],
-      "line": 2721,
+      "line": 2722,
       "col": 20
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::socket_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_socket::interp_socket::socket_type::<Impl>::call_once@2798",
+      "func_key": "pyre_module::module::_socket::interp_socket::socket_type::<Impl>::call_once@2799",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -3666,7 +3620,7 @@
       "live": [
         "tp"
       ],
-      "line": 2804,
+      "line": 2805,
       "col": 17
     },
     {
@@ -3681,7 +3635,7 @@
       "live": [
         "w_timeout"
       ],
-      "line": 3548,
+      "line": 3550,
       "col": 23
     },
     {
@@ -3696,7 +3650,7 @@
       "live": [
         "addr"
       ],
-      "line": 4687,
+      "line": 4690,
       "col": 28
     },
     {
@@ -3711,13 +3665,29 @@
       "live": [
         "cls"
       ],
-      "line": 5457,
+      "line": 5463,
       "col": 4
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
+      "func": "pyre_module::module::_ssl::ssl_error_str",
+      "func_key": "pyre_module::module::_ssl::ssl_error_str",
+      "fn_ident": "ssl_error_str",
+      "impl_self": null,
+      "segment": "isinstance_str_w",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "exc",
+        "w_strerror"
+      ],
+      "line": 206,
+      "col": 20
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@737",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@741",
       "fn_ident": "__new__",
       "impl_self": "W_SSLContext",
       "segment": "check_user_subclass",
@@ -3727,13 +3697,13 @@
         "cls",
         "protocol"
       ],
-      "line": 741,
+      "line": 745,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@737",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@741",
       "fn_ident": "__new__",
       "impl_self": "W_SSLContext",
       "segment": "map_err",
@@ -3742,13 +3712,13 @@
       "live": [
         "cls"
       ],
-      "line": 744,
+      "line": 748,
       "col": 27
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@909",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@913",
       "fn_ident": "set_keylog_filename",
       "impl_self": "W_SSLContext",
       "segment": "isinstance_str_w",
@@ -3757,13 +3727,13 @@
       "live": [
         "value"
       ],
-      "line": 926,
+      "line": 930,
       "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1633",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1679",
       "fn_ident": "__new__",
       "impl_self": "W_MemoryBIO",
       "segment": "check_user_subclass",
@@ -3772,7 +3742,7 @@
       "live": [
         "cls"
       ],
-      "line": 1634,
+      "line": 1680,
       "col": 12
     },
     {
@@ -3787,7 +3757,7 @@
       "live": [
         "obj"
       ],
-      "line": 597,
+      "line": 598,
       "col": 4
     },
     {
@@ -3802,7 +3772,7 @@
       "live": [
         "obj"
       ],
-      "line": 1442,
+      "line": 1444,
       "col": 4
     },
     {
@@ -3817,7 +3787,7 @@
       "live": [
         "w_count"
       ],
-      "line": 1940,
+      "line": 1943,
       "col": 16
     },
     {
@@ -3832,7 +3802,7 @@
       "live": [
         "obj"
       ],
-      "line": 1984,
+      "line": 1987,
       "col": 4
     },
     {
@@ -3847,7 +3817,7 @@
       "live": [
         "obj"
       ],
-      "line": 2208,
+      "line": 2212,
       "col": 8
     },
     {
@@ -3862,7 +3832,7 @@
       "live": [
         "obj"
       ],
-      "line": 2251,
+      "line": 2255,
       "col": 12
     },
     {
@@ -3877,7 +3847,7 @@
       "live": [
         "obj"
       ],
-      "line": 2259,
+      "line": 2263,
       "col": 12
     },
     {
@@ -3892,7 +3862,7 @@
       "live": [
         "obj"
       ],
-      "line": 2293,
+      "line": 2297,
       "col": 12
     },
     {
@@ -3907,7 +3877,7 @@
       "live": [
         "obj"
       ],
-      "line": 2298,
+      "line": 2302,
       "col": 16
     },
     {
@@ -3922,7 +3892,7 @@
       "live": [
         "obj"
       ],
-      "line": 2300,
+      "line": 2304,
       "col": 16
     },
     {
@@ -3937,7 +3907,7 @@
       "live": [
         "obj"
       ],
-      "line": 83,
+      "line": 84,
       "col": 27
     },
     {
@@ -3952,7 +3922,7 @@
       "live": [
         "obj"
       ],
-      "line": 100,
+      "line": 102,
       "col": 4
     },
     {
@@ -3967,7 +3937,7 @@
       "live": [
         "obj"
       ],
-      "line": 101,
+      "line": 103,
       "col": 12
     },
     {
@@ -3982,7 +3952,7 @@
       "live": [
         "hexstr"
       ],
-      "line": 312,
+      "line": 314,
       "col": 22
     },
     {
@@ -3997,7 +3967,7 @@
       "live": [
         "hexstr"
       ],
-      "line": 321,
+      "line": 323,
       "col": 22
     },
     {
@@ -4012,7 +3982,7 @@
       "live": [
         "header"
       ],
-      "line": 330,
+      "line": 332,
       "col": 23
     },
     {
@@ -4027,7 +3997,7 @@
       "live": [
         "header"
       ],
-      "line": 330,
+      "line": 332,
       "col": 32
     },
     {
@@ -4044,7 +4014,7 @@
         "istext",
         "quotetabs"
       ],
-      "line": 340,
+      "line": 342,
       "col": 23
     },
     {
@@ -4061,7 +4031,7 @@
         "istext",
         "quotetabs"
       ],
-      "line": 340,
+      "line": 342,
       "col": 39
     },
     {
@@ -4079,7 +4049,7 @@
         "padded",
         "wrapcol"
       ],
-      "line": 408,
+      "line": 410,
       "col": 22
     },
     {
@@ -4094,7 +4064,7 @@
       "live": [
         "backtick"
       ],
-      "line": 435,
+      "line": 437,
       "col": 23
     },
     {
@@ -4109,7 +4079,7 @@
       "live": [
         "backtick"
       ],
-      "line": 435,
+      "line": 437,
       "col": 39
     },
     {
@@ -4126,7 +4096,7 @@
         "pad",
         "wrapcol"
       ],
-      "line": 530,
+      "line": 532,
       "col": 22
     },
     {
@@ -4143,7 +4113,7 @@
         "padded",
         "wrapcol"
       ],
-      "line": 583,
+      "line": 585,
       "col": 22
     },
     {
@@ -4159,7 +4129,7 @@
         "bytes_per_sep",
         "sep"
       ],
-      "line": 669,
+      "line": 672,
       "col": 15
     },
     {
@@ -4175,7 +4145,7 @@
         "bytes_per_sep",
         "sep"
       ],
-      "line": 669,
+      "line": 672,
       "col": 31
     },
     {
@@ -4190,7 +4160,7 @@
       "live": [
         "ignorechars"
       ],
-      "line": 682,
+      "line": 686,
       "col": 15
     },
     {
@@ -4205,7 +4175,7 @@
       "live": [
         "ignorechars"
       ],
-      "line": 682,
+      "line": 686,
       "col": 24
     },
     {
@@ -4220,13 +4190,13 @@
       "live": [
         "arg"
       ],
-      "line": 785,
+      "line": 786,
       "col": 13
     },
     {
       "file": "pyre/pyre-module/src/module/gc/hook.rs",
       "func": "pyre_module::module::gc::hook::gc_collect_step_stats_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::gc::hook::gc_collect_step_stats_type::<Impl>::call_once@622",
+      "func_key": "pyre_module::module::gc::hook::gc_collect_step_stats_type::<Impl>::call_once@691",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -4235,7 +4205,7 @@
       "live": [
         "tp"
       ],
-      "line": 683,
+      "line": 752,
       "col": 17
     },
     {
@@ -4250,7 +4220,7 @@
       "live": [
         "tp"
       ],
-      "line": 838,
+      "line": 908,
       "col": 13
     },
     {
@@ -4280,7 +4250,7 @@
       "live": [
         "iterable"
       ],
-      "line": 2164,
+      "line": 2182,
       "col": 16
     },
     {
@@ -4296,7 +4266,7 @@
         "name_obj",
         "obj"
       ],
-      "line": 661,
+      "line": 662,
       "col": 4
     },
     {
@@ -4311,13 +4281,13 @@
       "live": [
         "obj"
       ],
-      "line": 777,
+      "line": 779,
       "col": 7
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire",
-      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@849",
+      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@852",
       "fn_ident": "acquire",
       "impl_self": "MmapPattern",
       "segment": "map_err",
@@ -4326,13 +4296,13 @@
       "live": [
         "obj"
       ],
-      "line": 854,
+      "line": 857,
       "col": 8
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire",
-      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@849",
+      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@852",
       "fn_ident": "acquire",
       "impl_self": "MmapPattern",
       "segment": "acquire_readbuf",
@@ -4341,7 +4311,7 @@
       "live": [
         "obj"
       ],
-      "line": 854,
+      "line": 857,
       "col": 17
     },
     {
@@ -4356,7 +4326,7 @@
       "live": [
         "obj"
       ],
-      "line": 1108,
+      "line": 1112,
       "col": 9
     },
     {
@@ -4371,13 +4341,13 @@
       "live": [
         "m"
       ],
-      "line": 1147,
+      "line": 1152,
       "col": 17
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_iterator_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_iterator_type::<Impl>::call@1174",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_iterator_type::<Impl>::call@1179",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "mmap_ptr",
@@ -4386,13 +4356,13 @@
       "live": [
         "it"
       ],
-      "line": 1179,
+      "line": 1184,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1341",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1346",
       "fn_ident": "call",
       "impl_self": "closure#5",
       "segment": "mmap_ptr",
@@ -4401,13 +4371,13 @@
       "live": [
         "obj"
       ],
-      "line": 1368,
+      "line": 1373,
       "col": 27
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1390",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1395",
       "fn_ident": "call",
       "impl_self": "closure#6",
       "segment": "mmap_ptr",
@@ -4416,13 +4386,13 @@
       "live": [
         "obj"
       ],
-      "line": 1402,
+      "line": 1407,
       "col": 31
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1428",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1433",
       "fn_ident": "call",
       "impl_self": "closure#7",
       "segment": "mmap_ptr",
@@ -4431,13 +4401,13 @@
       "live": [
         "obj"
       ],
-      "line": 1430,
+      "line": 1435,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1456",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1461",
       "fn_ident": "call",
       "impl_self": "closure#8",
       "segment": "mmap_ptr",
@@ -4446,13 +4416,13 @@
       "live": [
         "obj"
       ],
-      "line": 1458,
+      "line": 1463,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1595",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1600",
       "fn_ident": "call",
       "impl_self": "closure#13",
       "segment": "mmap_check_valid",
@@ -4461,13 +4431,13 @@
       "live": [
         "obj"
       ],
-      "line": 1597,
+      "line": 1602,
       "col": 16
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1625",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1630",
       "fn_ident": "call",
       "impl_self": "closure#15",
       "segment": "mmap_check_valid",
@@ -4476,13 +4446,13 @@
       "live": [
         "obj"
       ],
-      "line": 1627,
+      "line": 1632,
       "col": 16
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1643",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1648",
       "fn_ident": "call",
       "impl_self": "closure#16",
       "segment": "mmap_ptr",
@@ -4492,7 +4462,7 @@
         "index",
         "obj"
       ],
-      "line": 1651,
+      "line": 1656,
       "col": 28
     },
     {
@@ -4507,7 +4477,7 @@
       "live": [
         "cls"
       ],
-      "line": 2394,
+      "line": 2400,
       "col": 16
     },
     {
@@ -4522,7 +4492,7 @@
       "live": [
         "cls"
       ],
-      "line": 2411,
+      "line": 2417,
       "col": 13
     },
     {
@@ -4537,7 +4507,7 @@
       "live": [
         "cls"
       ],
-      "line": 2459,
+      "line": 2465,
       "col": 21
     },
     {
@@ -4552,7 +4522,7 @@
       "live": [
         "parser"
       ],
-      "line": 2781,
+      "line": 2782,
       "col": 18
     },
     {
@@ -4568,7 +4538,7 @@
         "self_obj",
         "value"
       ],
-      "line": 3656,
+      "line": 3657,
       "col": 24
     },
     {
@@ -4583,7 +4553,7 @@
       "live": [
         "tp"
       ],
-      "line": 4023,
+      "line": 4025,
       "col": 13
     },
     {
@@ -4620,7 +4590,7 @@
     {
       "file": "pyre/pyre-module/src/module/select/interp_kevent.rs",
       "func": "pyre_module::module::select::interp_kevent::<Impl>::__init__",
-      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@130",
+      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@131",
       "fn_ident": "__init__",
       "impl_self": "W_Kevent",
       "segment": "uint_w",
@@ -4633,13 +4603,13 @@
         "w_flags",
         "w_udata"
       ],
-      "line": 140,
+      "line": 141,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/select/interp_kevent.rs",
       "func": "pyre_module::module::select::interp_kevent::<Impl>::__init__",
-      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@130",
+      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@131",
       "fn_ident": "__init__",
       "impl_self": "W_Kevent",
       "segment": "c_uint_w",
@@ -4650,13 +4620,13 @@
         "w_fflags",
         "w_udata"
       ],
-      "line": 146,
+      "line": 147,
       "col": 20
     },
     {
       "file": "pyre/pyre-module/src/module/select/interp_kevent.rs",
       "func": "pyre_module::module::select::interp_kevent::<Impl>::__init__",
-      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@130",
+      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@131",
       "fn_ident": "__init__",
       "impl_self": "W_Kevent",
       "segment": "c_uint_w",
@@ -4666,7 +4636,7 @@
         "w_data",
         "w_udata"
       ],
-      "line": 147,
+      "line": 148,
       "col": 21
     },
     {
@@ -4681,7 +4651,7 @@
       "live": [
         "cls"
       ],
-      "line": 537,
+      "line": 538,
       "col": 12
     },
     {
@@ -4696,7 +4666,7 @@
       "live": [
         "cls"
       ],
-      "line": 837,
+      "line": 839,
       "col": 12
     },
     {
@@ -4711,7 +4681,7 @@
       "live": [
         "w_cls"
       ],
-      "line": 940,
+      "line": 943,
       "col": 12
     }
   ]

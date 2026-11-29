@@ -268,6 +268,40 @@ class GateTests(unittest.TestCase):
         self.assertEqual(seen["env"]["GC_JOIN_WITH"], "donor.ullbc")
         self.assertEqual(seen["env"]["GC_WORKSPACE_CRATES"], "crate_a,crate_b")
 
+    def test_table_row_impl_method_keeps_fn_ident_and_impl_self(self) -> None:
+        row = CHECKER.table_row(
+            {
+                "file": "pyre/pyre-module/src/module/_random/mod.rs",
+                "func": "pyre_module::module::_random::<Impl>::__new__",
+                "func_key": "pyre_module::module::_random::<Impl>::__new__@167",
+                "impl_self": "W_Random",
+                "callee": "pyre_interpreter::typedef::check_user_subclass",
+                "callee_ordinal": 0,
+                "segment_calls": 1,
+                "live_non_arg": ["cls", "w_anything"],
+                "line": 177,
+                "col": 8,
+            }
+        )
+        self.assertEqual(row["fn_ident"], "__new__")
+        self.assertEqual(row["impl_self"], "W_Random")
+        mmap_row = CHECKER.table_row(
+            {
+                "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
+                "func": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire",
+                "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@852",
+                "impl_self": "MmapPattern",
+                "callee": "pyre_interpreter::builtins::acquire_readbuf",
+                "callee_ordinal": 0,
+                "segment_calls": 1,
+                "live_non_arg": ["obj"],
+                "line": 857,
+                "col": 8,
+            }
+        )
+        self.assertEqual(mmap_row["fn_ident"], "acquire")
+        self.assertEqual(mmap_row["impl_self"], "MmapPattern")
+
     def test_run_one_passes_gc_roots_table_for_known_subject(self) -> None:
         seen: dict = {}
 
