@@ -2408,16 +2408,18 @@ fn init_somestring_overrides(
         },
     );
     // unaryop.py — getslice: check_negative_slice + basestringclass(no_nul).
+    // `class SomeChar(SomeString)` (`model.py`) inherits this handler
+    // through MRO (`SomeValueTag::Char` → `String`); `self.basestringclass`
+    // returns SomeString for both.
     register(
         reg,
         OpKind::GetSlice,
         SomeValueTag::String,
         Specialization {
             apply: pure(|ann, hl| {
-                let s_self = match ann.annotation(&hl.args[0]) {
-                    Some(SomeValue::String(s)) => s,
-                    _ => panic!("string.getslice: arg 0 not SomeString"),
-                };
+                let s_self = ann
+                    .annotation(&hl.args[0])
+                    .expect("string.getslice: self unbound");
                 let s_start = ann
                     .annotation(&hl.args[1])
                     .expect("string.getslice: start unbound");
@@ -2425,7 +2427,7 @@ fn init_somestring_overrides(
                     .annotation(&hl.args[2])
                     .expect("string.getslice: stop unbound");
                 check_negative_slice(&s_start, &s_stop, "slicing");
-                SomeValue::String(SomeString::new(false, s_self.inner.no_nul))
+                basestring_of(&s_self, stringish_no_nul(&s_self))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2508,16 +2510,17 @@ fn init_someunicodestring_overrides(
         },
     );
     // unaryop.py — getslice on SomeUnicodeString (basestringclass=SomeUnicodeString).
+    // `SomeUnicodeCodePoint(SomeUnicodeString)` (`model.py`) inherits this
+    // handler through MRO (`UnicodeCodePoint` → `UnicodeString`).
     register(
         reg,
         OpKind::GetSlice,
         SomeValueTag::UnicodeString,
         Specialization {
             apply: pure(|ann, hl| {
-                let s_self = match ann.annotation(&hl.args[0]) {
-                    Some(SomeValue::UnicodeString(s)) => s,
-                    _ => panic!("unicode.getslice: arg 0 not SomeUnicodeString"),
-                };
+                let s_self = ann
+                    .annotation(&hl.args[0])
+                    .expect("unicode.getslice: self unbound");
                 let s_start = ann
                     .annotation(&hl.args[1])
                     .expect("unicode.getslice: start unbound");
@@ -2525,7 +2528,7 @@ fn init_someunicodestring_overrides(
                     .annotation(&hl.args[2])
                     .expect("unicode.getslice: stop unbound");
                 check_negative_slice(&s_start, &s_stop, "slicing");
-                SomeValue::UnicodeString(SomeUnicodeString::new(false, s_self.inner.no_nul))
+                basestring_of(&s_self, stringish_no_nul(&s_self))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -5846,11 +5849,10 @@ mod tests {
     }
 
     #[test]
-    fn consider_getattr_dictentry_value_gcref_is_pyobject_instance() {
+    fn consider_getattr_dictentry_value_gcref_stays_low_level() {
         // Overlay of `*mut PyObject` is GCREF (`field_row_lltype`).
-        // Leftover FieldRead dest Ref is Instance(PyObject).
-        // `SomePtr.getattr` of `value` must match that Instance so
-        // `RDict::get_slot` newtuple setattr unions with intern.
+        // `SomePtr.getattr` returns `ll_to_annotation` of the field type,
+        // so `value` stays the low-level annotation of GCREF.
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::{
             GCREF, GcKind, LowLevelType, Ptr, SomePtr, Struct,
@@ -5893,35 +5895,10 @@ mod tests {
             ],
         );
         let s = hl.consider(&ann).expect("DICTENTRY.value getattr").unwrap();
-        let SomeValue::Instance(inst) = s else {
-            panic!("DICTENTRY.value getattr is Instance(PyObject), got {s:?}");
-        };
-        let name = inst
-            .classdef
-            .as_ref()
-            .expect("classed PyObject")
-            .borrow()
-            .name
-            .clone();
-        let leaf = name.rsplit("::").next().unwrap_or(&name);
-        assert_eq!(leaf, "PyObject", "got {name}");
-
-        // `RDict::mark_deleted` / `set_slot_value` setattr of that
-        // Instance onto the GCREF overlay field. `annotation_to_lltype`
-        // has no SomeInstance case; the store is the pointer word
-        // (`carray_item_struct_field_accepts` / `SomePtr.call`).
-        let mut val = Variable::named("val");
-        ann.setbinding(&mut val, SomeValue::Instance(inst));
-        let set = HLOperation::new(
-            OpKind::SetAttr,
-            vec![
-                Hlvalue::Variable(v),
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str("value"))),
-                Hlvalue::Variable(val),
-            ],
+        assert_eq!(
+            s,
+            crate::translator::rtyper::llannotation::lltype_to_annotation((*GCREF).clone())
         );
-        set.consider(&ann)
-            .expect("DICTENTRY.value setattr of Instance(PyObject)");
     }
 
     #[test]
@@ -6993,6 +6970,39 @@ mod tests {
                 assert_eq!(c.value, ConstValue::Int(3));
             }
             other => panic!("got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn consider_somechar_getslice_returns_somestring() {
+        // unaryop.py SomeString.getslice uses `self.basestringclass`.
+        // `class SomeChar(SomeString)` (`model.py`) inherits the handler
+        // (`SomeValueTag::mro` Char → String).
+        let ann = mk_ann();
+        let mut v_self = Variable::named("ch");
+        let mut v_start = Variable::named("start");
+        let mut v_stop = Variable::named("stop");
+        ann.setbinding(
+            &mut v_self,
+            SomeValue::Char(super::super::model::SomeChar::new(true)),
+        );
+        ann.setbinding(
+            &mut v_start,
+            SomeValue::Integer(SomeInteger::new(true, true)),
+        );
+        ann.setbinding(&mut v_stop, s_none());
+        let hl = HLOperation::new(
+            OpKind::GetSlice,
+            vec![
+                Hlvalue::Variable(v_self),
+                Hlvalue::Variable(v_start),
+                Hlvalue::Variable(v_stop),
+            ],
+        );
+        let r = hl.consider(&ann).unwrap().unwrap();
+        match r {
+            SomeValue::String(s) => assert!(s.inner.no_nul),
+            other => panic!("expected SomeString from SomeChar.getslice, got {other:?}"),
         }
     }
 

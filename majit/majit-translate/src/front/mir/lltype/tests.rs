@@ -6055,6 +6055,32 @@ fn decode_context_pos_delta_is_one_ptr_word() {
     }
 }
 
+#[test]
+fn harvest_freeze_classes_skips_raising_freeze_guard() {
+    // `bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`.
+    // `executioncontext.py` `ExecutionContext._freeze_` raises.
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let rlib = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+    );
+    let freeze = match rlib {
+        Some(rlib) => super::harvest_freeze_classes_from_llbcs(&[llbc, rlib]),
+        None => super::harvest_freeze_classes_from_llbcs(&[llbc]),
+    };
+    assert!(
+        freeze.iter().all(|name| !name.contains("ExecutionContext")),
+        "ExecutionContext._freeze_ returns unit / raises; harvest is bool True: {freeze:?}"
+    );
+    assert!(
+        freeze.iter().any(|name| name.contains("ObjSpace")),
+        "ObjSpace._freeze_ returns True: {freeze:?}"
+    );
+}
+
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
 /// (`engine::Request<Utf8Drive>`). Derive publishes the TypeVar template;
 /// `adt_node_class_root_identity` paints a suffixed ClassDef

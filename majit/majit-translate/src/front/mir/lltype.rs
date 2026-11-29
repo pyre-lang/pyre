@@ -126,13 +126,18 @@ pub(crate) fn impl_method_owner_for_fundecl(llbc: &Llbc, fd: &FunDecl) -> Option
 }
 
 /// Classes whose inherent `_freeze_` returns True
-/// (`bookkeeper.py` `immutablevalue` `hasattr(x, '_freeze_')`).
+/// (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
 ///
 /// The owner is [`impl_method_owner_for_fundecl`] of each FunDecl whose
-/// impl leaf is `_freeze_` (`Cache._freeze_`, `ObjSpace._freeze_`,
-/// `InternalSpaceCache._freeze_`). Both the crate-stripped owner path
-/// and its leaf are inserted so intern-key lookup matches either
-/// spelling (`lookup_immutable_fields_entries`).
+/// impl leaf is `_freeze_` and whose signature output is `bool`
+/// (`Cache._freeze_`, `ObjSpace._freeze_`, `InternalSpaceCache._freeze_`).
+/// A `_freeze_` that returns `()` is the translation-time guard
+/// (`executioncontext.py` `ExecutionContext._freeze_` raises); that
+/// class is an ordinary instance (`llannotation.py`
+/// `lltype_to_annotation`), not FrozenDesc (`rpbc.py`
+/// `getFrozenPBCRepr`). Both the crate-stripped owner path and its leaf
+/// are inserted so intern-key lookup matches either spelling
+/// (`lookup_immutable_fields_entries`).
 pub(crate) fn harvest_freeze_classes_from_llbcs<L: std::borrow::Borrow<Llbc>>(
     llbcs: &[L],
 ) -> std::collections::HashSet<String> {
@@ -146,6 +151,9 @@ pub(crate) fn harvest_freeze_classes_from_llbcs<L: std::borrow::Borrow<Llbc>>(
             if leaf != "_freeze_" || owner.is_empty() {
                 continue;
             }
+            if !freeze_method_returns_bool(llbc, fd) {
+                continue;
+            }
             if let Some((_, ty_leaf)) = owner.rsplit_once("::") {
                 out.insert(ty_leaf.to_string());
             }
@@ -153,6 +161,21 @@ pub(crate) fn harvest_freeze_classes_from_llbcs<L: std::borrow::Borrow<Llbc>>(
         }
     }
     out
+}
+
+/// `bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`:
+/// only a `bool` result is FrozenDesc. Unit is the raise-guard shape.
+fn freeze_method_returns_bool(llbc: &Llbc, fd: &FunDecl) -> bool {
+    let Some(node) =
+        tyref_node(&fd.signature.output, llbc).and_then(|n| strip_ty_indirections(n, llbc))
+    else {
+        return false;
+    };
+    match node.get("Scalar") {
+        Some(serde_json::Value::String(s)) => s == "Bool",
+        Some(serde_json::Value::Object(map)) => map.contains_key("Bool"),
+        _ => false,
+    }
 }
 
 /// The call path of a provided trait method (`src: {"TraitDefault": ..}`)

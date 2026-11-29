@@ -6563,8 +6563,9 @@ pub(crate) fn derive_subject_inputcells(
             // MixLevel freeze `self` unique-interns FrozenPBC
             // (`annlowlevel.py` `MixLevelHelperAnnotator`) before
             // `gc_struct_ptr_annotation` of a declared-Gc class. Leftover
-            // `freeze_input_incoming` is Void (`rpbc.py` `getFrozenPBCRepr`);
-            // intern of `&ExecutionContext` must match.
+            // `freeze_input_incoming` is Void (`rpbc.py` `getFrozenPBCRepr`)
+            // for a genuine freeze class (`cache.py` `Cache`). A live
+            // per-thread instance is SomeInstance.
             if name == "self"
                 && let Some(bk) = bookkeeper
             {
@@ -6575,7 +6576,10 @@ pub(crate) fn derive_subject_inputcells(
                 if let Some(root) = root {
                     let intern_root = crate::annotator::bookkeeper::peel_one_pointer(root)
                         .unwrap_or_else(|| root.to_string());
-                    if let Ok(intern_cd) = bk.getuniqueclassdef_for_struct_root(&intern_root)
+                    // RPython's `Bookkeeper.getuniqueclassdef` receives a
+                    // real class object here. Do not manufacture one merely
+                    // by probing nonsplit generic template rows.
+                    if let Some(intern_cd) = bk.classdef_for_known_struct_root(&intern_root)
                         && let Ok(Some(s)) = bk.unique_interned_prebuilt(&intern_cd)
                     {
                         cells.push(s);
@@ -6721,13 +6725,14 @@ pub(crate) fn derive_subject_inputcells(
             // peeled `pyobject::PyObject` Input is a non-null instance.
             // MixLevel freeze `self` unique-interns FrozenPBC
             // (`annlowlevel.py` `MixLevelHelperAnnotator` / leftover
-            // `freeze_input_incoming`) even when MIR spells `*mut T`.
+            // `freeze_input_incoming`) even when MIR spells `*mut T`
+            // (`cache.py` `Cache`).
             if let (Some(bk), Some(root)) = (bookkeeper, class_root.as_deref())
                 && bk.raw_ptr_declared_owner_pointee(root).is_some()
             {
                 if name == "self"
                     && let Some(peeled) = crate::annotator::bookkeeper::peel_one_pointer(root)
-                    && let Ok(intern_cd) = bk.getuniqueclassdef_for_struct_root(&peeled)
+                    && let Some(intern_cd) = bk.classdef_for_known_struct_root(&peeled)
                     && let Ok(Some(s)) = bk.unique_interned_prebuilt(&intern_cd)
                 {
                     cells.push(s);

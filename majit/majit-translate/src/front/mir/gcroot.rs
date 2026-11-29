@@ -1096,8 +1096,15 @@ impl<'a> Lowering<'a> {
         // local crate is an import of a graph that crate's artefact
         // carries; one of this artefact's own crate has no graph
         // (`extfunc.py`).
-        if !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
-            && fun_decl_has_body_in_loaded_crate(fd, self.struct_fields, self.llbc)
+        // `rbuiltin.py` `BuiltinFunctionRepr.rtype_simple_call` lowers modeled calls
+        // over their translated arguments. Only a harvested native boundary
+        // (`jtransform.py` `rewrite_call`) requires the Rust borrow address;
+        // translator residualization alone does not impose that ABI.
+        if !crate::front::llbc_hints::fun_decl_has_harvested_hint(
+            self.llbc,
+            fd,
+            self.dont_look_inside,
+        ) && fun_decl_has_body_in_loaded_crate(fd, self.struct_fields, self.llbc)
         {
             return Ok(());
         }

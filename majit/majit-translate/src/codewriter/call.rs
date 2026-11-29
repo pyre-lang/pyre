@@ -27244,12 +27244,12 @@ mod tests {
 
     #[test]
     fn getcalldescr_drops_unique_intern_void_when_leftover_rtyped_unknown() {
-        // Production MixLevel `force_all_frames` self is class spelling
-        // (`executioncontext::ExecutionContext`). leftover_resolve of the
-        // callee has not committed Void on this stored graph
-        // (`concretetype` Unknown, annotation already cleared).
-        // `call.py` `getcalldescr` FUNC.ARGS still drops unique intern
-        // FrozenPBC (`rpbc.py` `getFrozenPBCRepr`).
+        // MixLevel freeze-class `self` unique-interns FrozenPBC Void
+        // (`annlowlevel.py` `MixLevelHelperAnnotator` / `rpbc.py`
+        // `getFrozenPBCRepr`). leftover_resolve of the callee has not
+        // committed Void on this stored graph (`concretetype` Unknown,
+        // annotation already cleared). `call.py` `getcalldescr`
+        // FUNC.ARGS still drops that unique intern.
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::front::StructFieldRegistry;
         use std::rc::Rc;

@@ -581,7 +581,7 @@ pub struct Bookkeeper {
     /// intern stamps that list onto matching hosts.
     immutable_fields_structs: RefCell<HashMap<String, Vec<(String, crate::model::ImmutableRank)>>>,
     /// Classes whose inherent `_freeze_` returns True
-    /// (`bookkeeper.py` `immutablevalue` `hasattr(x, '_freeze_')`).
+    /// (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
     freeze_classes: RefCell<HashSet<String>>,
     /// Prebuilt instances interned by live address and class intern key
     /// (`bookkeeper.py` `descs` keyed by `Constant(pyobj)`). The parent
@@ -1312,7 +1312,7 @@ fn somevalue_is_object_key_ptr(s: &SomeValue) -> bool {
 /// `Result<Option<*mut PyObject>>::Ok.__pos_0` writes SomePtr
 /// (`llmemory.GCREF`); `unaryop.py` `SomeInstance.setattr` recasts
 /// that word onto this Instance.
-fn somevalue_is_pyobject_instance(s: &SomeValue) -> bool {
+fn somevalue_is_w_root_instance(s: &SomeValue) -> bool {
     let SomeValue::Instance(inst) = s else {
         return false;
     };
@@ -1383,7 +1383,7 @@ pub(crate) fn recast_setattr_to_intern_kind(intern: &SomeValue, s_obj: SomeValue
 }
 
 fn setattr_ptr_matches_intern_instance(intern: &SomeValue, s_obj: &SomeValue) -> bool {
-    if somevalue_is_pyobject_instance(intern) {
+    if somevalue_is_w_root_instance(intern) {
         return somevalue_is_gcref_ptr(s_obj);
     }
     if somevalue_is_owner_root_guard_instance(intern) {
@@ -1423,7 +1423,7 @@ fn somevalue_is_char_array_ptr(s: &SomeValue) -> bool {
 
 fn setattr_instance_matches_intern_ptr(intern: &SomeValue, s_obj: &SomeValue) -> bool {
     if somevalue_is_gcref_ptr(intern) {
-        return somevalue_is_pyobject_instance(s_obj)
+        return somevalue_is_w_root_instance(s_obj)
             || somevalue_is_owner_root_guard_instance(s_obj);
     }
     somevalue_is_object_key_ptr(intern) && somevalue_is_object_key_instance(s_obj)
@@ -2529,7 +2529,7 @@ impl Bookkeeper {
     }
 
     /// Thread harvested `_freeze_` classes and stamp already interned hosts
-    /// (`bookkeeper.py` `immutablevalue` `hasattr(x, '_freeze_')`).
+    /// (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
     pub fn set_freeze_classes(&self, names: HashSet<String>) {
         *self.freeze_classes.borrow_mut() = names;
         let hosts: Vec<(String, HostObject)> = self
@@ -2632,10 +2632,19 @@ impl Bookkeeper {
 
     pub(crate) fn classdef_is_freeze(&self, classdef: &Rc<RefCell<ClassDef>>) -> bool {
         let cd = classdef.borrow();
-        if cd.classdesc.borrow().pyobj.class_has("_freeze_") {
+        if self.freeze_spelling_matches(&cd.name) {
             return true;
         }
-        self.freeze_spelling_matches(&cd.name)
+        // `hasattr(x, '_freeze_')` is not freeze. A UserFunction
+        // `_freeze_` on the class host is the raise-guard
+        // (`executioncontext.py` `ExecutionContext._freeze_`). FrozenDesc
+        // is a host-executable `_freeze_` that returns True
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True` /
+        // `rpbc.py` `getFrozenPBCRepr`).
+        match cd.classdesc.borrow().pyobj.class_get("_freeze_") {
+            Some(ConstValue::HostObject(h)) => h.is_host_executable(),
+            _ => false,
+        }
     }
 
     /// True when `dest` and `src` name one freeze class under intern
@@ -11752,6 +11761,28 @@ mod tests {
         assert!(
             method.is_host_executable(),
             "restamp must replace UserFunction with NativeCallable"
+        );
+    }
+
+    #[test]
+    fn userfunction_freeze_without_harvest_is_not_freeze_class() {
+        // `executioncontext.py` `ExecutionContext._freeze_` raises.
+        // `hasattr` of a UserFunction `_freeze_` is not FrozenDesc
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+        let bk = bk();
+        let class = bk.intern_class_by_qualname("Q2LiveCtx");
+        let globals = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            indexmap::IndexMap::new(),
+        )));
+        let gf = GraphFunc::new("Q2LiveCtx._freeze_", globals);
+        class.class_set(
+            "_freeze_",
+            ConstValue::HostObject(HostObject::new_user_function(gf)),
+        );
+        let classdef = bk.getuniqueclassdef(&class).expect("classdef");
+        assert!(
+            !bk.classdef_is_freeze(&classdef),
+            "raise-guard _freeze_ must not classify the class as freeze"
         );
     }
 
@@ -24993,7 +25024,7 @@ mod tests {
     }
 
     #[test]
-    fn struct_root_pass2_result_ok_option_mut_pyobject_interns_instance() {
+    fn struct_root_pass2_result_ok_option_mut_w_root_interns_instance() {
         // `w_dict_lookup` instantiate of
         // `Result<Option<*mut PyObject>, DictKeyError>::Ok` setattr of
         // SomePtr (`llmemory.GCREF`) onto intern Instance(PyObject)
@@ -25025,7 +25056,7 @@ mod tests {
 
         let intern_opt = bk.by_value_payload_annotation(payload_ty);
         assert!(
-            somevalue_is_pyobject_instance(&intern_opt),
+            somevalue_is_w_root_instance(&intern_opt),
             "Option<*mut PyObject> intern is Instance(PyObject), got {intern_opt:?}"
         );
 
@@ -25048,7 +25079,7 @@ mod tests {
             .s_value
             .clone();
         assert!(
-            somevalue_is_pyobject_instance(&payload),
+            somevalue_is_w_root_instance(&payload),
             "Result::Ok.__pos_0 of Option<*mut PyObject> intern is Instance(PyObject), got {payload:?}"
         );
         let s_inst = recast_setattr_to_intern_kind(
@@ -25060,7 +25091,7 @@ mod tests {
     }
 
     #[test]
-    fn recast_setattr_tuple_gcref_item_onto_intern_pyobject_instance() {
+    fn recast_setattr_tuple_gcref_item_onto_intern_w_root_instance() {
         // `RDict::get_slot` newtuple(getattr key, getattr value) setattr
         // onto intern Tuple of (String, Instance). Item-wise
         // `SomeTuple.union` is GCREF ∪ Instance without recast.
@@ -25103,7 +25134,7 @@ mod tests {
         assert!(
             t.items
                 .iter()
-                .any(|item| somevalue_is_pyobject_instance(item)),
+                .any(|item| somevalue_is_w_root_instance(item)),
             "value item intern is Instance(PyObject), got {:?}",
             t.items
         );

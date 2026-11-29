@@ -240,6 +240,12 @@ fn rewire_one_slice_index_site(
 ) -> Result<(), String> {
     let name = graph.name.clone();
     let range = range_result.clone();
+    let is_index_call = |kind: &OpKind| match bounds {
+        SliceIndexBounds::RangeFrom { .. } => is_slice_rangefrom_index_call(kind),
+        SliceIndexBounds::Range { .. }
+        | SliceIndexBounds::MinusOne { .. }
+        | SliceIndexBounds::RangeTo { .. } => is_slice_range_index_call(kind),
+    };
 
     // 1. Locate the residual `slice::index` call consuming the `RangeFrom`
     //    value as its `range` operand (args[1]). Capture its `slice` operand
@@ -250,7 +256,7 @@ fn rewire_one_slice_index_site(
         .iter()
         .find_map(|b| {
             b.operations.iter().find_map(|op| {
-                if !is_slice_range_index_call(&op.kind) {
+                if !is_index_call(&op.kind) {
                     return None;
                 }
                 let OpKind::Call { args, .. } = &op.kind else {
@@ -370,9 +376,7 @@ fn rewire_one_slice_index_site(
         .find_map(|(bi, b)| {
             b.operations
                 .iter()
-                .position(|op| {
-                    op.result.as_ref() == Some(&index_result) && is_slice_range_index_call(&op.kind)
-                })
+                .position(|op| op.result.as_ref() == Some(&index_result) && is_index_call(&op.kind))
                 .map(|oi| (bi, oi))
         })
         .ok_or_else(|| format!("{name}: slice::index op vanished before rewrite"))?;
@@ -653,6 +657,20 @@ fn is_slice_range_index_call(kind: &OpKind) -> bool {
     )
 }
 
+/// The RangeFrom rewrite also admits mutable Rust indexing spellings. Both
+/// lower to RPython's ordinary slice copy through
+/// `AbstractBaseListRepr.rtype_getslice` (`rpython/rtyper/rlist.py`), while
+/// RangeTo retains the immutable-only [`slice_index_segments_match`] contract.
+fn is_slice_rangefrom_index_call(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if slice_index_rangefrom_segments_match(segments)
+    )
+}
+
 /// The residual callee spelling for `<[T]>::index` with a range index.
 /// Charon runs `monomorphize:false`, so the callee keeps the inherent-impl
 /// path `core::slice::index::<Impl>::index`. A `Vec` indexed by a range is
@@ -660,6 +678,17 @@ fn is_slice_range_index_call(kind: &OpKind) -> bool {
 /// as the slice spelling: Rust `Vec` is the rtyper raw list repr and a slice
 /// is the raw `{ptr,len}` view, so the rewrite keeps the list receiver.
 fn slice_index_segments_match(segments: &[String]) -> bool {
+    slice_index_owner_segments_match(segments, "index")
+}
+
+/// RangeFrom also admits mutable indexing through the same
+/// `AbstractBaseListRepr.rtype_getslice` operation (`rpython/rtyper/rlist.py`).
+fn slice_index_rangefrom_segments_match(segments: &[String]) -> bool {
+    slice_index_owner_segments_match(segments, "index")
+        || slice_index_owner_segments_match(segments, "index_mut")
+}
+
+fn slice_index_owner_segments_match(segments: &[String], leaf: &str) -> bool {
     // `Wtf8` is the frontend's RPython `SomeString` spelling (mir.rs maps
     // Wtf8/Wtf8Buf/String/str to ValueType::Str). Its Index<Range*> impl is
     // therefore the same `str[start:stop]` operation as the slice spelling,
@@ -676,7 +705,7 @@ fn slice_index_segments_match(segments: &[String]) -> bool {
         .map(String::as_str)
         .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
         .collect();
-    if segs == ["Wtf8", "index"] || segs == ["rustpython_wtf8", "Wtf8", "index"] {
+    if leaf == "index" && (segs == ["Wtf8", leaf] || segs == ["rustpython_wtf8", "Wtf8", leaf]) {
         return true;
     }
     // Scalar `Vec::index` is intercepted in `lower_call` (`is_vec_index_call`)
@@ -686,23 +715,18 @@ fn slice_index_segments_match(segments: &[String]) -> bool {
     // A trait-impl identity segment is stripped so
     // `["vec","Vec","<impl Index<…>>","index"]` is the same owner/leaf
     // (`rlist.py` `AbstractBaseListRepr.rtype_getslice`).
-    if vec_inherent_index_from_leafs(&segs, "index")
-        || vec_inherent_index_from_leafs(&segs, "index_mut")
-    {
+    if vec_inherent_index_from_leafs(&segs, leaf) {
         return true;
     }
     let n = segs.len();
-    let leaf_ok = segs.last() == Some(&"index") || segs.last() == Some(&"index_mut");
-    if !leaf_ok || n < 3 {
+    if segs.last() != Some(&leaf) || n < 3 {
         return false;
     }
     // `core::slice::index::<Impl>::index` (n >= 5 with the `core` prefix).
     let slice_trait_impl =
         n >= 4 && segs[n - 4] == "slice" && segs[n - 3] == "index" && segs[n - 2] == "<Impl>";
-    // Inherent `[T]::index` / `index_mut`, with or without `core`
-    // (`core_array_index_segments` / `translate_op` VecIndex). A
-    // RangeFrom consumer of `index_mut` (`debugdata[k..]`) is
-    // `rtype_getslice` (`rlist.py` `AbstractBaseListRepr.rtype_getslice`).
+    // Inherent `[T]::index`, with or without `core`
+    // (`core_array_index_segments` / `translate_op` VecIndex).
     let slice_inherent = segs[n - 3] == "slice" && segs[n - 2] == "<Impl>";
     let array_impl = segs[n - 3] == "array" && segs[n - 2] == "<Impl>";
     slice_trait_impl || slice_inherent || array_impl
