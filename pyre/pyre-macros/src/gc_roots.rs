@@ -76,7 +76,6 @@ fn is_marker_doc(attr: &syn::Attribute) -> bool {
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct TableRow {
     pub file: String,
-    pub func: String,
     pub func_key: String,
     pub fn_ident: String,
     pub impl_self: Option<String>,
@@ -85,7 +84,6 @@ pub struct TableRow {
     pub segment_calls: usize,
     pub live: Vec<String>,
     pub line: u32,
-    pub col: u32,
 }
 
 pub(crate) fn expand_item(item: Item) -> syn::Result<TokenStream> {
@@ -250,14 +248,10 @@ fn apply_body(
     let calls = collector.finish();
     let mut wraps: Vec<Option<Vec<String>>> = vec![None; calls.len()];
     let mut mut_targets: Vec<Binding> = Vec::new();
-    let report = std::env::var("PYRE_GC_ROOTS_REPORT").ok().as_deref() == Some("1");
     let mut err: Option<syn::Error> = None;
     for row in rows {
         match decide_row(row, &calls) {
             RowDecision::Apply { visit_index, live } => {
-                if report {
-                    eprintln!("{}", format_report(row, "applied"));
-                }
                 if let Some(slot) = wraps.get_mut(visit_index) {
                     *slot = Some(live);
                 }
@@ -270,9 +264,6 @@ fn apply_body(
                 }
             }
             RowDecision::Unapplied(reason) => {
-                if report {
-                    eprintln!("{}", format_report(row, &format!("unapplied({reason})")));
-                }
                 let this = syn::Error::new(
                     err_span,
                     format!(
@@ -351,23 +342,6 @@ fn nearest_binding(name: &str, call: &CollectedCall, bindings: &[Binding]) -> Op
         })
         .max_by_key(|binding| (binding.line, binding.col))
         .cloned()
-}
-
-fn format_report(row: &TableRow, status: &str) -> String {
-    let impl_self = row.impl_self.as_deref().unwrap_or("null");
-    let live = row.live.join(",");
-    format!(
-        "gc_roots: {status} file={} func={} func_key={} fn_ident={} impl_self={impl_self} segment={} ordinal={} segment_calls={} live={live} line={} col={}",
-        row.file,
-        row.func,
-        row.func_key,
-        row.fn_ident,
-        row.segment,
-        row.ordinal,
-        row.segment_calls,
-        row.line,
-        row.col
-    )
 }
 
 #[derive(Clone, Debug)]
@@ -687,7 +661,6 @@ mod tests {
     ) -> TableRow {
         TableRow {
             file: String::new(),
-            func: fn_ident.to_string(),
             func_key: fn_ident.to_string(),
             fn_ident: fn_ident.to_string(),
             impl_self: impl_self.map(str::to_string),
@@ -696,7 +669,6 @@ mod tests {
             segment_calls,
             live: live.iter().map(|name| (*name).to_string()).collect(),
             line: 1,
-            col: 0,
         }
     }
 
