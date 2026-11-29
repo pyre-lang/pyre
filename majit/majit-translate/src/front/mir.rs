@@ -1670,6 +1670,7 @@ fn register_ref_enum_instantiation_rows(
     struct_ids: &mut std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     exception_class_hints: &[crate::front::llbc_hints::ExceptionClassHint],
+    tombstoned: &std::collections::HashSet<String>,
 ) {
     for inst in insts {
         let Some(td) = llbc.type_by_id(inst.def_id) else {
@@ -1725,6 +1726,7 @@ fn register_ref_enum_instantiation_rows(
                         &std::collections::HashSet::<String>::new(),
                     ),
                     struct_fields,
+                    tombstoned,
                 );
                 let trimmed = concrete.trim();
                 // A sole pair-slice payload is its pointer and length words,
@@ -1787,7 +1789,7 @@ fn register_ref_enum_instantiation_rows(
                 continue;
             }
             for row in &rows {
-                intern_opaque_payload_spelling(llbc, &row.ty, struct_fields);
+                intern_opaque_payload_spelling(llbc, &row.ty, struct_fields, tombstoned);
             }
             // Mirror the unsuffixed dual-publish so the suffixed variant path
             // the narrowing builds — `canonical_struct_name("{base}{suffix}")
@@ -1854,8 +1856,9 @@ fn register_ref_enum_instantiation_rows(
         for arg in &inst.args {
             intern_opaque_payload_spelling(
                 llbc,
-                &intern_payload_registry_spelling(llbc, arg, struct_fields),
+                &intern_payload_registry_spelling(llbc, arg, struct_fields, tombstoned),
                 struct_fields,
+                tombstoned,
             );
         }
     }
@@ -1885,16 +1888,17 @@ fn intern_projection_payload_spelling(
 /// duplicate last-segment. A leaf still present in this crate's
 /// `struct_fields` can vanish from the merged registry; `project_struct_field_type`
 /// of that spelling is then Impossible and getattr of the interned
-/// variant's `__pos_0` blocks. Map a TypeDecl leaf onto the unique
-/// declaration whose crate-stripped path or full `name_path` is already
-/// registered, even while the leaf alias still exists. Two TypeDecls
-/// sharing the leaf keep the original spelling (fail-closed). The intern
-/// `<…>` class suffix is unchanged: CAST owner_root still uses the leaf
-/// render.
+/// variant's `__pos_0` blocks. Map a unique TypeDecl leaf onto
+/// [`class_identity_spelling`] of that declaration — the same intern
+/// key a parameter class_root uses (`adt_node_class_root_identity`) —
+/// whether or not a harvested row exists yet. Two TypeDecls sharing the
+/// leaf keep the original spelling (fail-closed). The intern `<…>` class
+/// suffix is unchanged: CAST owner_root still uses the leaf render.
 fn intern_payload_registry_spelling(
     llbc: &Llbc,
     spelling: &str,
     struct_fields: &crate::front::semantic::StructFieldRegistry,
+    tombstoned: &std::collections::HashSet<String>,
 ) -> String {
     let spelling = spelling.trim();
     if spelling.is_empty()
@@ -1949,6 +1953,7 @@ fn intern_payload_registry_spelling(
             continue;
         }
         let canon = strip_crate_prefix(&name);
+        let identity = class_identity_spelling(&name, tombstoned);
         // Foreign `Opaque` std path / `newtype_oparg!` wrappers have no
         // harvested field row. Remap the unique TypeDecl leaf onto the
         // crate-stripped path so intern is `path::PathBuf` /
@@ -1962,10 +1967,17 @@ fn intern_payload_registry_spelling(
             }
             continue;
         }
+        // `listdef.py` `ListDef`: intern stays the CAST leaf so
+        // `project_struct_field_type` still hits `SomeList`.
+        if crate::front::semantic::is_list_family_spelling(&identity) {
+            continue;
+        }
         let key = if !canon.is_empty() && struct_fields.fields.contains_key(&canon) {
             canon
         } else if struct_fields.fields.contains_key(&name) {
             name
+        } else if !identity.is_empty() {
+            identity
         } else {
             continue;
         };
@@ -2005,10 +2017,14 @@ fn opaque_leaf_interns_as_str0_or_oparg(llbc: &Llbc, leaf: &str) -> bool {
 /// or-inserts for interned variant payload spellings that run later.
 /// An empty registry entry is the same registered-struct arm a Struct
 /// TypeDecl already takes; the payload stays one GC word (`InstanceRepr`).
+/// Intern identity is [`class_identity_spelling`]: CAST unique leaf and
+/// crate-stripped intern key intern as one ClassDef (`bookkeeper.py`
+/// `getuniqueclassdef`).
 fn intern_opaque_payload_spelling(
     llbc: &Llbc,
     spelling: &str,
     struct_fields: &mut crate::front::semantic::StructFieldRegistry,
+    tombstoned: &std::collections::HashSet<String>,
 ) {
     let spelling = spelling.trim();
     if spelling.is_empty()
@@ -2029,7 +2045,12 @@ fn intern_opaque_payload_spelling(
         let name = td.item_meta.name_path_str();
         let leaf = name.rsplit("::").next().unwrap_or(name);
         let canon = strip_crate_prefix(&name);
-        if spelling != name && spelling != leaf && spelling != canon {
+        let identity = class_identity_spelling(&name, tombstoned);
+        if spelling != name
+            && spelling != leaf
+            && spelling != canon
+            && spelling != identity.as_str()
+        {
             continue;
         }
         // `rpath.py` `_posix_rnormpath` `s_Str0` / `newtype_oparg!`
@@ -2040,7 +2061,13 @@ fn intern_opaque_payload_spelling(
         if decl_is_str0_or_oparg(&name) {
             return;
         }
-        for key in [name, canon.as_str(), leaf] {
+        // `listdef.py` `ListDef`: intern stays the CAST leaf.
+        if crate::front::semantic::is_list_family_spelling(&identity) {
+            return;
+        }
+        let sid = majit_ir::descr::StructId::from_canonical(&identity);
+        let layout_kind = type_decl_layout_kind(td, llbc, &[]);
+        for key in [name, canon.as_str(), identity.as_str(), leaf] {
             if key.is_empty() {
                 continue;
             }
@@ -2048,6 +2075,16 @@ fn intern_opaque_payload_spelling(
                 .fields
                 .entry(key.to_string())
                 .or_insert_with(Vec::new);
+            struct_fields
+                .class_identity
+                .entry(key.to_string())
+                .or_insert_with(|| {
+                    Some(crate::front::semantic::ClassIdentity {
+                        id: sid,
+                        spelling: identity.clone(),
+                        layout_kind,
+                    })
+                });
         }
         return;
     }
@@ -3820,6 +3857,7 @@ impl CrateLoweringState {
             &mut struct_ids,
             gc_struct_ids,
             program_exception_class_hints,
+            &tombstoned_leaves,
         );
         // Concrete `Entry<K,V>` rows and `repr(C)` layouts. The generic
         // decl's `key` is a type variable; `get_ll_dict` mints one

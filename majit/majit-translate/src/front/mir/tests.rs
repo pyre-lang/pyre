@@ -25185,6 +25185,44 @@ fn intern_tagged_option_of_opaque_payload_spells_declared_leaf() {
     );
 }
 
+/// Unique Opaque intern identity is crate-stripped `module::Type`
+/// (`class_identity_spelling`). CAST unique leaf and intern identity
+/// intern as one ClassDef (`bookkeeper.py` `getuniqueclassdef`): a
+/// tagged-pair Err payload and a closure parameter class_root share
+/// that object.
+#[test]
+fn intern_unique_opaque_payload_unifies_cast_leaf_with_class_identity() {
+    use std::rc::Rc;
+
+    let err = opaque_type(1, &["core", "num", "error", "UniqueOpaque"]);
+    let llbc = intern_result_from_unwrap_call_llbc(vec![interior_i64(), adt_node(1)], vec![err]);
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for interned Result of unique Opaque");
+    let identity = super::class_identity_spelling(
+        "core::num::error::UniqueOpaque",
+        super::tombstoned_leaves_of(&llbc),
+    );
+    assert_eq!(identity, "num::error::UniqueOpaque");
+    assert_eq!(
+        field_row_ty(
+            &program.struct_fields,
+            "result::Result<i64,UniqueOpaque>::Err",
+            "__pos_0"
+        ),
+        Some("&num::error::UniqueOpaque"),
+        "intern ROW is class_identity; CAST suffix stays <i64,UniqueOpaque>; keys={:?}",
+        program.struct_fields.fields.keys().collect::<Vec<_>>()
+    );
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(program.struct_fields));
+    let leaf_host = bk.intern_class_by_qualname("UniqueOpaque");
+    let identity_host = bk.intern_class_by_qualname(&identity);
+    assert_eq!(
+        leaf_host, identity_host,
+        "CAST leaf and intern identity intern as one class"
+    );
+}
+
 /// `Option<Opaque>` is the noneable payload, not an Option ClassDef.
 /// getattr of that field is the named Instance, not lattice bottom.
 #[test]
