@@ -8825,10 +8825,11 @@ impl<'a> Lowering<'a> {
                 });
         }
         // Capture `Map::collect` at the construction site, where the
-        // closure env is a concrete ADT.  The adapter body is
-        // polymorphic (Charon does not monomorphise per closure); the
-        // caller is not.  A miss — non-Map receiver, non-Vec dest, or
-        // env that does not resolve to an ADT — leaves the residual.
+        // callable is a concrete closure ADT or a function item.  The
+        // adapter body is polymorphic (Charon does not monomorphise per
+        // closure); the caller is not.  A miss — non-Map receiver,
+        // non-Vec dest, or a callable that is neither a closure ADT nor
+        // a `FnDef` — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 1
             && crate::front::iter_adapter::is_map_collect_target(target)
@@ -8839,13 +8840,24 @@ impl<'a> Lowering<'a> {
                 .is_some_and(crate::front::iter_adapter::is_map_adapter_path)
             && let Some(i_ty) = self.tyref_adt_type_arg(recv_ty, 0)
             && let Some(f_ty) = self.tyref_adt_type_arg(recv_ty, 1)
-            && let Some(env_def_id) = self
+        {
+            let call_once_owner = self
                 .tyref_adt_def_id(&f_ty)
                 .or_else(|| self.tyref_ref_adt_def_id(&f_ty))
-            && let Some(env_td) = self.llbc.type_by_id(env_def_id)
-        {
-            let call_once_owner = closure_env_call_once_owner(env_td);
-            if !call_once_owner.is_empty() {
+                .and_then(|id| self.llbc.type_by_id(id))
+                .map(closure_env_call_once_owner)
+                .filter(|owner| !owner.is_empty())
+                .unwrap_or_default();
+            let fn_item_segments = if call_once_owner.is_empty() {
+                self.tyref_fn_item_segments(&f_ty).or_else(|| {
+                    self.tyref_peel_ref_to_pointee(&f_ty)
+                        .as_ref()
+                        .and_then(|ty| self.tyref_fn_item_segments(ty))
+                })
+            } else {
+                None
+            };
+            if !call_once_owner.is_empty() || fn_item_segments.is_some() {
                 let iter_ty = match self.tyref_peel_ref_to_pointee(&i_ty) {
                     Some(ty) => ty,
                     None => i_ty,
@@ -8868,6 +8880,7 @@ impl<'a> Lowering<'a> {
                     .push(crate::front::iter_adapter::MapCollectSite {
                         result_var: result_var.clone(),
                         call_once_owner,
+                        fn_item_segments,
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
                         args_tuple_suffix,

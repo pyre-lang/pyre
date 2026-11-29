@@ -23229,6 +23229,151 @@ fn non_reflexive_from_fn_item_const_is_not_identity_spec() {
     );
 }
 
+/// `Map<I, add::<i64>>::collect` into `Vec`: F is a `FnDef` TYPE carrying
+/// the instantiation generics. Capture must enqueue `FunctionDesc.cachedgraph`
+/// (`description.py` `specialize`) rather than harvest the unspecialized
+/// `add` path (`tyref_fn_def_call_segments`).
+fn generic_fn_item_map_collect_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 1},
+            "generics": {
+                "regions": [],
+                "types": [i64_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let map_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty.clone(), fn_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let add = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["fixture", "add"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [type_var.clone()],
+            "output": type_var.clone()
+        },
+        "generics": {"types": [{"index": 0}], "const_generics": [], "trait_clauses": []},
+        "body": {
+            "Unstructured": {
+                "span": interior_span(),
+                "locals": {"arg_count": 1, "locals": [
+                    interior_local(0, None, &type_var),
+                    interior_local(1, Some("x"), &type_var)
+                ]},
+                "body": [interior_bb(
+                    vec![interior_assign(
+                        interior_place(0, &type_var),
+                        interior_use(interior_place(1, &type_var))
+                    )],
+                    interior_return()
+                )]
+            }
+        }
+    });
+    let collect = interior_opaque(
+        2,
+        &["core", "iter", "adapters", "map", "<Impl>", "collect"],
+        vec![map_ty.clone()],
+        vec_ty.clone(),
+    );
+    let caller = interior_caller(
+        "collect_mapped",
+        1,
+        vec![map_ty.clone()],
+        vec_ty.clone(),
+        vec![
+            interior_local(0, None, &vec_ty),
+            interior_local(1, Some("mapped"), &map_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(1, &map_ty))],
+                    interior_place(0, &vec_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    llbc_with_types(
+        "fixture",
+        vec![
+            opaque_type(0, &["core", "iter", "adapters", "map", "Map"]),
+            opaque_type(1, &["alloc", "vec", "Vec"]),
+        ],
+        vec![caller, add, collect],
+    )
+}
+
+fn call_path_leafs(graph: &FunctionGraph) -> Vec<String> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn map_collect_generic_fn_item_resolves_spec_or_declines() {
+    let llbc = generic_fn_item_map_collect_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for generic fn-item Map::collect");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let caller = program
+        .functions
+        .iter()
+        .find(|f| f.name == "collect_mapped")
+        .unwrap_or_else(|| panic!("expected collect_mapped, functions={names:?}"));
+    let leafs = call_path_leafs(caller.graph());
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "add"),
+        "generic add must not be named unspecialized; leafs={leafs:?} functions={names:?}"
+    );
+    let has_spec = names.iter().any(|name| name.starts_with("add__spec_"));
+    let collect_residual = leafs.iter().any(|leaf| leaf == "collect");
+    assert!(
+        has_spec || collect_residual,
+        "generic FnDef F must enqueue add__spec_ or decline to residual collect; functions={names:?} leafs={leafs:?}"
+    );
+}
+
 /// `opt.map(str::to_string)` shape: a `FnDef` constant of the blanket
 /// `impl<T: Display> ToString for T`. Direct calls lower to
 /// `UnaryOp "str"` (`unaryop.py` `SomeObject.str`, `rmodel.py`

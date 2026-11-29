@@ -8312,10 +8312,42 @@ impl<'a> Lowering<'a> {
             return None;
         };
         let fd = self.llbc.fn_by_id(*id)?;
-        let segments = self
-            .enqueue_spec(fd, &reg.generics)
-            .unwrap_or_else(|| fundecl_fn_item_segments(self.llbc, fd));
-        (!segments.is_empty()).then(|| decoded_fn_item_const(self.llbc, fd, segments))
+        let segments = self.fn_item_segments_from_instantiation(fd, &reg.generics)?;
+        Some(decoded_fn_item_const(self.llbc, fd, segments))
+    }
+
+    /// Direct-call segments of a function item given its FunDecl and the
+    /// instantiation `generics` on the `FnDef` / call. Generic items name
+    /// `FunctionDesc.cachedgraph` (`description.py` `specialize` /
+    /// `getuniquegraph`); a miss — unreadable args, no spec queue, an
+    /// Opaque template — is `None`, never the unspecialized harvest.
+    /// Non-generic items harvest (`fundecl_fn_item_segments`).
+    pub(in crate::front::mir) fn fn_item_segments_from_instantiation(
+        &self,
+        fd: &FunDecl,
+        generics: &serde_json::Value,
+    ) -> Option<Vec<String>> {
+        if crate::front::clause_spec::decl_is_generic(fd) {
+            self.enqueue_spec(fd, generics)
+        } else {
+            let segments = fundecl_fn_item_segments(self.llbc, fd);
+            (!segments.is_empty()).then_some(segments)
+        }
+    }
+
+    /// [`Self::fn_item_segments_from_instantiation`] of a `FnDef` TYPE:
+    /// FunDecl id and the generic arguments on the type node
+    /// (`regular_call_from_fn_def`). `None` when that node cannot be read
+    /// as a `RegularCall` — the map-adapter capture then declines rather
+    /// than naming the unspecialized template.
+    pub(in crate::front::mir) fn tyref_fn_item_segments(&self, ty: &TyRef) -> Option<Vec<String>> {
+        let fn_def = type_node_fn_def(tyref_node(ty, self.llbc)?, self.llbc)?;
+        let reg = regular_call_from_fn_def(fn_def)?;
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return None;
+        };
+        let fd = self.llbc.fn_by_id(*id)?;
+        self.fn_item_segments_from_instantiation(fd, &reg.generics)
     }
 
     /// Emit `decoded` onto `bb_id`. A Unicode scalar is

@@ -10777,20 +10777,22 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         let toint_map_err_fused = fused_toint_map_err.len();
 
         // `map(it, f).collect()` denotes a loop. Rewrite it at the
-        // construction site — where `f` is a concrete closure ADT —
-        // into `Vec::new` + `next` + `call_mut` + `push` BEFORE the extra
+        // construction site — where `f` is a concrete closure ADT or a
+        // function item — into `Vec::new` + `next` + (`call_mut` or a
+        // direct `Call(FunctionPath)`) + `push` BEFORE the extra
         // simplify and `result_exc`. A Result-of-carrier call in the same
         // body (`c_call_trace`) turns that extra simplify on; it collapses
         // empty blocks and `result_exc` then hangs `LastException` on the
         // collect block, so the collect-site gate fails and
         // `ops::range::Range::map` stays an unregistered FunctionPath
         // (phaseA never records the graph as a prepass subject). Fail-safe:
-        // a site whose closure env is not a concrete ADT, or whose inner
-        // iterator is not a list `iter` / exclusive Range, is left as the
-        // residual `collect`. The synthesized `next` is recorded after
-        // this extra-simplify gate so a map-collect-only graph does not
-        // grow a simplify it did not previously run; Result-of-carrier
-        // graphs still simplify because their own sites already trip it.
+        // a site whose callable is neither a closure ADT nor a `FnDef`, or
+        // whose inner iterator is not a list `iter` / `Vec` `into_iter` /
+        // exclusive Range, is left as the residual `collect`. The
+        // synthesized `next` is recorded after this extra-simplify gate so
+        // a map-collect-only graph does not grow a simplify it did not
+        // previously run; Result-of-carrier graphs still simplify because
+        // their own sites already trip it.
         let map_collect_synthesized = if !lo.map_collect_sites.is_empty() {
             crate::front::iter_adapter::rewire_map_collect_sites(
                 &mut lo.graph,
