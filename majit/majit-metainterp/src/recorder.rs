@@ -2519,10 +2519,7 @@ impl Trace {
                         arg.walk_const_ptr_refs(visitor);
                     }
                 }
-                if let Some(Value::Ref(mut gcref)) = op.get_value() {
-                    visitor(&mut gcref);
-                    op.set_value(Value::Ref(gcref));
-                }
+                op.walk_stamp_ref(visitor);
                 if let Some(descr) = op.getdescr()
                     && let Some(qd) = descr.as_quasi_immut_descr()
                 {

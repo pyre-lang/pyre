@@ -8241,6 +8241,10 @@ impl<M: Clone> MetaInterp<M> {
             )
             .expect("MetaInterp.interpret requires an active trace");
         self.last_exc_box = last_exc_box;
+        // `pyjitpl.py` `self.last_exc_value` is a GC field
+        // (`walk_last_exc_refs`). Unwind refreshed the machine field from
+        // `last_exception_box`; copy that word onto this owner. Do not
+        // consult other cells.
         self.last_exc_value = last_exc_value;
         // pyjitpl.py `_interpret`:
         //
@@ -18055,12 +18059,17 @@ impl<M: Clone> MetaInterp<M> {
         argboxes: &[(crate::jitcode::JitArgKind, OpRef, i64)],
         greenkey: Option<PortalGreenKey>,
     ) -> Result<(), ChangeFrame> {
+        // The i64 Ref bits are a Copy; `newframe` can collect. Pin them the
+        // way `history.py` `*FrontendOp.value` is a traced field, then reload
+        // (`framework.py` `pop_roots`) before `setup_call` / `stamp_argboxes`.
+        let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(argboxes);
         // pyjitpl.py: f = self.newframe(jitcode, greenkey)
         let _ = self.newframe(jitcode, greenkey);
+        let argboxes = crate::trace_ctx::TraceCtx::refresh_argbox_ref_bits(argboxes, &pins);
         // pyjitpl.py: f.setup_call(boxes)
-        self.framestack.current_mut().setup_call(argboxes);
+        self.framestack.current_mut().setup_call(&argboxes);
         if let Some(ctx) = self.tracing.as_mut() {
-            ctx.stamp_argboxes(argboxes);
+            ctx.stamp_argboxes(&argboxes);
         }
         // pyjitpl.py: raise ChangeFrame
         Err(ChangeFrame)
@@ -18816,8 +18825,10 @@ impl<M: Clone> MetaInterp<M> {
     pub fn finishframe_exception(&mut self) -> Result<(), FinishframeExceptionSignal> {
         const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
 
-        // pyjitpl.py:2507: excvalue = self.last_exc_value
-        let excvalue = self.last_exc_value;
+        // `pyjitpl.py finishframe_exception`: `excvalue = self.last_exc_value`
+        // then `raise ExitFrameWithExceptionRef(excvalue)`. Upstream's local
+        // is GC-traced; here the owner is the walked field
+        // (`walk_last_exc_refs`).
 
         while !self.framestack.is_empty() {
             let mut handled = false;
@@ -18883,7 +18894,7 @@ impl<M: Clone> MetaInterp<M> {
             {
                 let vable = self.unwrap_standard_virtualizable();
                 let frame = self.framestack.current_mut();
-                record_application_traceback(excvalue, vable, frame);
+                record_application_traceback(self.last_exc_value, vable, frame);
             }
             self.popframe(true);
         }
@@ -18895,11 +18906,16 @@ impl<M: Clone> MetaInterp<M> {
         //   raise jitexc.ExitFrameWithExceptionRef(
         //       lltype.cast_opaque_ptr(GCREF, excvalue))
         let valuebox = self.last_exc_box;
+        // Close the residual-call channel across compile. The owner is
+        // `self.last_exc_value` (`pyjitpl.py finishframe_exception`
+        // `excvalue = self.last_exc_value`), already walked by
+        // `walk_last_exc_refs`. Do not consult other cells.
+        crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
         if let Err(stb) = self.compile_exit_frame_with_exception(valuebox) {
             self.aborted_tracing(stb.reason);
         }
         Err(FinishframeExceptionSignal::ExitFrameWithExceptionRef(
-            majit_ir::GcRef(excvalue as usize),
+            majit_ir::GcRef(self.last_exc_value as usize),
         ))
     }
 
@@ -19070,12 +19086,15 @@ impl<M: Clone> MetaInterp<M> {
         self.framestack = crate::pyjitpl::MIFrameStack::empty();
         self.call_ids.clear();
         self.current_call_id = 0;
+        let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(original_boxes);
         // pyjitpl.py: f = self.newframe(self.jitdriver_sd.mainjitcode)
         let _ = self.newframe(mainjitcode, None);
+        let original_boxes =
+            crate::trace_ctx::TraceCtx::refresh_argbox_ref_bits(original_boxes, &pins);
         // pyjitpl.py: f.setup_call(original_boxes)
-        self.framestack.current_mut().setup_call(original_boxes);
+        self.framestack.current_mut().setup_call(&original_boxes);
         if let Some(ctx) = self.tracing.as_mut() {
-            ctx.stamp_argboxes(original_boxes);
+            ctx.stamp_argboxes(&original_boxes);
         }
         // pyjitpl.py `initialize_state_from_start`: assert self.portal_call_depth == 0
         debug_assert_eq!(self.portal_call_depth, 0);

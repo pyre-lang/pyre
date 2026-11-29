@@ -3285,7 +3285,12 @@ impl Clone for Op {
     fn clone(&self) -> Self {
         let stamp = self.descr.stamp_word();
         let descr = DescrSlot::from_parts(self.descr.borrow(), self.descr.extra_clone_box());
-        if stamp != 0 {
+        if stamp & 3 == STAMP_WIDE {
+            // a wide stamp is a slot of its own (`history.py` FrontendOp `_res*` is per instance), so a copy re-mints it rather than sharing it.
+            if let Some(v) = unpack_stamp(stamp) {
+                descr.set_stamp_word(pack_stamp(v));
+            }
+        } else if stamp != 0 {
             descr.set_stamp_word(stamp);
         }
         let (args, arg_len) = ArgSlot::new(self.args.clone_vec(self.arg_len_value()));
@@ -3544,7 +3549,28 @@ impl Op {
     /// Stamp the concrete runtime value on this op identity
     /// (`history.py *FrontendOp(pos, value)`).
     pub fn set_value(&self, v: crate::value::Value) {
+        let s = self.descr.stamp_word();
+        if s & 3 == STAMP_WIDE {
+            crate::operand::store_wide_at(s >> 2, v);
+            return;
+        }
         self.descr.set_stamp_word(pack_stamp(v));
+    }
+
+    /// Forward `_resref` in place (`history.py` `RefFrontendOp._resref`).
+    ///
+    /// A Ref stamp is a [`crate::const_ptr_table`] index (`pack_stamp` /
+    /// `WideStored::Ref`). The collector updates that slot; minting a
+    /// new wide identity (`set_value` / `fresh_wide`) on every walk
+    /// exhausts the slab and intern's a Copy the previous walk already
+    /// forwarded.
+    pub fn walk_stamp_ref(&self, visitor: &mut dyn FnMut(&mut crate::value::GcRef)) {
+        let s = self.descr.stamp_word();
+        if s & 3 == STAMP_WIDE
+            && let Some(index) = crate::operand::wide_ref_index((s >> 2) as u64)
+        {
+            crate::const_ptr_table::trace_index(index, visitor);
+        }
     }
 
     /// Drop the stamped `_res*` (`history.py` `RefFrontendOp._resref = None`
@@ -3613,7 +3639,12 @@ impl Op {
         };
         let stamp = self.descr.stamp_word();
         let descr = DescrSlot::from_parts(new_descr, self.descr.extra_clone_box());
-        if stamp != 0 {
+        if stamp & 3 == STAMP_WIDE {
+            // a wide stamp is a slot of its own (`history.py` FrontendOp `_res*` is per instance), so a copy re-mints it rather than sharing it.
+            if let Some(v) = unpack_stamp(stamp) {
+                descr.set_stamp_word(pack_stamp(v));
+            }
+        } else if stamp != 0 {
             descr.set_stamp_word(stamp);
         }
         let (args, new_len) = ArgSlot::new(new_args);
@@ -6069,6 +6100,27 @@ mod tests {
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(42)));
         op.set_value(crate::value::Value::Int(-7));
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(-7)));
+    }
+
+    #[test]
+    fn clone_and_copy_and_change_remint_wide_stamp() {
+        let original = Op::new(OpCode::IntAdd, &[]);
+        let wide = crate::value::Value::Int(1 << 40);
+        original.set_value(wide);
+        assert_eq!(original.get_value(), Some(wide));
+        assert_eq!(
+            original.descr.stamp_word() & 3,
+            STAMP_WIDE,
+            "1<<40 is outside pack_stamp's thin Int range (-2^29..2^29)"
+        );
+
+        let cloned = original.clone();
+        cloned.set_value(crate::value::Value::Int(1 << 41));
+        assert_eq!(original.get_value(), Some(wide));
+
+        let changed = original.copy_and_change(original.opcode, None, None);
+        changed.set_value(crate::value::Value::Int(1 << 42));
+        assert_eq!(original.get_value(), Some(wide));
     }
 
     #[test]

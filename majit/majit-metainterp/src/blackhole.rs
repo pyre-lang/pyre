@@ -314,7 +314,7 @@ pub struct BlackholeInterpreter {
     /// Whether `acquire_interp` registered this interpreter's traced fields
     /// with `shadow_stack::register_bh_interp` for its whole life (the
     /// pooled, boxed case). `run()` roots an unregistered one per call.
-    rooted: bool,
+    pub(crate) rooted: bool,
     /// Free-list link owned by `BlackholeInterpBuilder.blackholeinterps`.
     /// This is distinct from `nextblackholeinterp`, exactly as upstream's
     /// `back` pool link is distinct from the live caller-frame chain.
@@ -3811,6 +3811,9 @@ fn handle_jitexception<P: BlackholeInterpPool>(
                 if let Some(terminal_out) = terminal_out {
                     *terminal_out = None;
                 }
+                // `r.0` is the root slot (`root_jitexception_payload`);
+                // `on_leave_level` already forwarded it in place.
+                // `warmspot.py handle_jitexception` raises that same GCREF.
                 drop(exc_roots);
                 return Err(exc);
             }
@@ -3838,6 +3841,8 @@ fn handle_jitexception<P: BlackholeInterpPool>(
             }
         }
         builder.release_interp(bh);
+        // `release_interp` ran while `exc_roots` still walked `r.0`.
+        // `warmspot.py handle_jitexception` then raises that GCREF.
         drop(exc_roots);
         return Err(exc);
     }
@@ -3866,6 +3871,10 @@ fn handle_jitexception<P: BlackholeInterpPool>(
         ) -> Result<(BhReturnType, i64), PortalRunnerFailure>
     });
     let caller = bh.nextblackholeinterp.as_mut().unwrap();
+    // `r.0` was walked in place. `handle_jitexception_dispatch` for
+    // `ExitFrameWithExceptionRef` does not collect (`warmspot.py
+    // handle_jitexception` raises the value). Drop after `on_leave_level`
+    // / `release_interp`; do not park the payload in `BH_LAST_EXC_VALUE`.
     drop(exc_roots);
     let portal_outcome =
         handle_jitexception_in_portal(caller, exc, own_runner.or(portal_runner), result_kind);

@@ -155,6 +155,13 @@ pub(crate) fn fresh_wide(value: Value) -> u64 {
     fresh_wide_stored(store_wide(value))
 }
 
+/// Overwrite an existing wide identity (`history.py` the Box stays,
+/// `value` is a field). `set_value` uses this so a GC walk does not
+/// mint a new token per collection.
+pub(crate) fn store_wide_at(id: u32, value: Value) {
+    wide_slot(id).set(store_wide(value));
+}
+
 fn fresh_wide_stored(stored: WideStored) -> u64 {
     let id = NEXT_WIDE_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
