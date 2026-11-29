@@ -591,6 +591,7 @@ impl<'a> Lowering<'a> {
                 Operand::Const(_) => None,
             })
             .collect();
+        self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
         let arg_operands = call.args.clone();

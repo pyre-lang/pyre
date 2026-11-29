@@ -2481,7 +2481,7 @@ impl<'a> Lowering<'a> {
             MemSlot::Place(place) => self.value_type_of(&place.ty),
             MemSlot::Index(local) => self.index_elem_alias.get(local)?.item_ty.clone(),
             MemSlot::FieldInterior(local) => {
-                self.value_type_of(&self.atomic_ref_place.get(local)?.ty)
+                self.value_type_of(&self.field_interior_place(*local)?.ty)
             }
         };
         let bb_id = self.emit_bb(mir_bb);

@@ -46650,13 +46650,10 @@ fn deref_read_through_field_borrow_temp_in_later_block() {
     );
 }
 
-/// A residual call taking `&mut obj.field` must not receive the GC owner.
-/// `p` is a call argument, so it is not deref-only. A non-deref-only
-/// local keeps main's existing value representation. Preserving the
-/// field pointer through the call is out of scope for this PR (needs an
-/// owner+offset interior representation).
+/// Residual `fn(&mut i64)` of a field interior is `ann_cast_ptr_to_adr`
+/// of `SomeInteriorPtr`. The residual ABI cannot take an interior.
 #[test]
-fn residual_call_of_field_borrow_temp_receives_field_value() {
+fn residual_call_of_field_borrow_temp_is_unsupported() {
     let i64_ty = interior_i64();
     let obj_ty = interior_adt(0);
     let mut_obj = serde_json::json!({"Ref": [null, obj_ty.clone(), "Mut"]});
@@ -46707,31 +46704,74 @@ fn residual_call_of_field_borrow_temp_receives_field_value() {
     );
     let touch = interior_opaque(1, &["fixture", "touch"], vec![mut_i64], i64_ty);
     let llbc = llbc_with_types("fixture", vec![obj_decl], vec![caller, touch]);
-    let graph = crate::test_support::lower_function(&llbc, "call_touch")
-        .expect("lower residual touch(&mut obj.field)");
-    let ops = graph_ops(&graph);
-    let call_args = ops.iter().find_map(|op| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if segments.last().map(String::as_str) == Some("touch") => Some(args.as_slice()),
-        _ => None,
-    });
-    let call_args = call_args.unwrap_or_else(|| panic!("touch call missing; ops={ops:?}"));
-    let arg0 = match call_args.first() {
-        Some(LinkArg::Value(v)) => v,
-        other => panic!("touch arg0 {other:?}; ops={ops:?}"),
-    };
-    let obj = graph
-        .block(graph.startblock)
-        .inputargs
-        .first()
-        .expect("obj is the first inputarg");
-    assert_ne!(
-        arg0, obj,
-        "residual must not leak the GC owner; ops={ops:?}"
+    let err = crate::test_support::lower_function(&llbc, "call_touch")
+        .expect_err("residual touch(&mut obj.field) must be Unsupported");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("ann_cast_ptr_to_adr"),
+                "expected ann_cast_ptr_to_adr refusal, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// Residual `fn(*mut i64)` of a field interior is the same forbidden
+/// `ann_cast_ptr_to_adr` of `SomeInteriorPtr`.
+#[test]
+fn residual_raw_mut_ptr_of_field_borrow_temp_is_unsupported() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let raw_mut_i64 = interior_raw_mut(i64_ty.clone());
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "call_touch_raw",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(
+                    interior_place(2, &mut_i64),
+                    field_place,
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &mut_i64))],
+                    interior_place(0, &i64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
     );
+    let touch = interior_opaque(1, &["fixture", "touch_raw"], vec![raw_mut_i64], i64_ty);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_i64_field_decl()],
+        vec![caller, touch],
+    );
+    let err = crate::test_support::lower_function(&llbc, "call_touch_raw")
+        .expect_err("residual touch_raw(*mut obj.field) must be Unsupported");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("ann_cast_ptr_to_adr"),
+                "expected ann_cast_ptr_to_adr refusal, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
 }
 
 /// `let p = &obj.field; Env { p }` of a GC scalar field. `p` is an

@@ -7505,7 +7505,7 @@ pub(in crate::front::mir) fn deref_write_base_local(place: &Place) -> Option<usi
 /// A place `mem::replace` can read and write. `Index` is an `index_mut`
 /// result: the element value is already the local, and the write is the
 /// `Deref` arm of [`Lowering::emit_projection_write`]. `FieldInterior` is
-/// a field-only `InteriorPtrRepr` temp: getfield/setfield of the owner
+/// a field-only `InteriorPtrRepr` local: getfield/setfield of the owner
 /// Variable at the use.
 pub(in crate::front::mir) enum MemSlot {
     Place(Place),
