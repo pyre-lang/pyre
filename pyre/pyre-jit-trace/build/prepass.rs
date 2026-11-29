@@ -1502,6 +1502,16 @@ fn real_main() {
                     "dictmultiobject",
                     "newdict_empty",
                 ]),
+                // The handler landing's `inline_call` target
+                // (`codewriter.rs emit_exc_cell_w_value_inline_call`): the
+                // landing's `operr.normalize_exception(space)` push in
+                // `pyopcode.py handle_operation_error`.  The landing is
+                // emitted by the codewriter, so no portal graph names it.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "error",
+                    "exc_cell_w_value",
+                ]),
             ],
             // `support.py` `builtin_func_for_spec` / `inline_calls_to`
             // look the helper up under the single-segment impl name.

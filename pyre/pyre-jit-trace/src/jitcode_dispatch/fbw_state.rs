@@ -1961,8 +1961,9 @@ pub(crate) fn fbw_traceback_journal_head(
     {
         return None;
     }
-    let exception = pyre_interpreter::error::exc_cell_w_value(exception);
-    Some(unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(exception) })
+    Some(pyre_interpreter::error::exc_cell_application_traceback(
+        exception,
+    ))
 }
 
 /// Journal the node a bridge-entry recording helper concretely prepended.
@@ -1974,8 +1975,7 @@ pub(crate) fn fbw_traceback_journal_push_if_attached(
     let Some(previous_head) = previous_head else {
         return;
     };
-    let exception = pyre_interpreter::error::exc_cell_w_value(exception);
-    let node = unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(exception) };
+    let node = pyre_interpreter::error::exc_cell_application_traceback(exception);
     if node == previous_head {
         return;
     }
@@ -3799,12 +3799,9 @@ pub(crate) fn fbw_store_journal_rollback() {
         let mut entries = j.borrow_mut();
         while let Some((exception, node)) = entries.pop() {
             let next = unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_w_next(node) };
-            let head =
-                unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(exception) };
+            let head = pyre_interpreter::error::exc_cell_application_traceback(exception);
             if head == node {
-                unsafe {
-                    pyre_object::interp_exceptions::w_exception_set_traceback(exception, next);
-                }
+                pyre_interpreter::error::set_exc_cell_application_traceback(exception, next);
                 continue;
             }
             let mut prev = head;

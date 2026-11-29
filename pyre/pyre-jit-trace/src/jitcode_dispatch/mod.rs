@@ -1281,10 +1281,9 @@ fn journaled_concrete_traceback_attach(
     *exc_ptr = pyre_object::gc_roots::shadow_stack_get(slot);
 }
 
-/// Materialise the application exception object of a carrier-backed cell for
-/// walker field operations. The recorded call mirrors `error.py
-/// OperationError.get_w_value`; callers keep the original carrier box in the
-/// standing exception cell.
+/// The application exception object of a carrier-backed cell, for walker
+/// field operations: `error.py OperationError.get_w_value`.  Callers keep the
+/// original carrier box in the standing exception cell.
 fn exc_cell_w_value_for_recording(
     ctx: &mut TraceCtx,
     exc: OpRef,
@@ -1298,6 +1297,28 @@ fn exc_cell_w_value_for_recording(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
+    // `error.py OperationError.get_w_value` returns the memoised `_w_value`
+    // without normalizing.  Every carrier the JIT exception cells receive is
+    // published with that memo already set (`runtime_ops.rs
+    // jit_publish_residual_error`, `PyError::from_exc_object`), so the
+    // recording reads the field.  The residual conversion below is only for a
+    // carrier that reached the cell without a memo.
+    let memoised =
+        unsafe { (*(live_carrier as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
+    if !memoised.is_null() {
+        let w_value_box =
+            crate::state::opimpl_getfield_gc_r(ctx, exc, crate::descr::pyerror_exc_object_descr());
+        // Recording can collect (see `intern_live_exc`); reread the field
+        // through the rooted carrier rather than publish the pre-record copy.
+        let live_carrier = carrier_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(live_carrier);
+        let memoised =
+            unsafe { (*(live_carrier as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
+        ctx.set_opref_concrete(w_value_box, Value::Ref(majit_ir::GcRef(memoised as usize)));
+        return (w_value_box, memoised);
+    }
     let w_value = pyre_interpreter::error::exc_cell_w_value(live_carrier);
     let w_value_pin = residual_call::owner_root_if_gc(w_value as usize);
     let helper = crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(
@@ -1461,6 +1482,7 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
     if fbw_context_chained_contains(exc) {
         return;
     }
+    let carrier = pyre_interpreter::error::is_pyerror_object(exc_ptr);
     let (w_exc, exc_ptr) = exc_cell_w_value_for_recording(ctx, exc, exc_ptr);
     // Do not consult recording-time `chain_context_would_write` here.
     // `handle_bytecode` / `handle_exception_with_context` already ran
@@ -1502,6 +1524,23 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
         ctx.record_op_with_descr(OpCode::SetfieldGc, &[w_exc, w_context], context_descr);
         ctx.heapcache_setfield_cached(w_exc, context_idx, w_context);
     }
+    if carrier {
+        let live_carrier = pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(from_holder);
+        record_carrier_context_latch(ctx, exc, live_carrier);
+    }
+}
+
+fn record_carrier_context_latch(ctx: &mut TraceCtx, exc: OpRef, carrier: pyre_object::PyObjectRef) {
+    // The concrete write goes first: recording below can grow GC-backed
+    // trace buffers and move `carrier`.
+    pyre_interpreter::error::set_exc_cell_context_recorded(carrier, true);
+    let one = ctx.const_int(1);
+    let descr = crate::descr::pyerror_context_recorded_descr();
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[exc, one], descr.clone());
+    ctx.heapcache_setfield_cached(exc, descr.index(), one);
 }
 
 fn record_top_level_application_traceback<Sym: WalkSym>(
@@ -1664,8 +1703,7 @@ fn stamp_traceback_node_concrete<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
         .unwrap_or(frame_ptr);
-    let w_exc = pyre_interpreter::error::exc_cell_w_value(exc_ptr);
-    let head = unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(w_exc) };
+    let head = pyre_interpreter::error::exc_cell_application_traceback(exc_ptr);
     if head.is_null()
         || unsafe { !pyre_interpreter::pytraceback::is_pytraceback(head) }
         || unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) } != frame_ptr
@@ -2088,8 +2126,7 @@ fn traceback_node_site<Sym: WalkSym>(
 fn emit_traceback_node<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     exc: OpRef,
-    kind: pyre_object::interp_exceptions::ExcKind,
-    user: bool,
+    traceback_descr: DescrRef,
     site: &TracebackNodeSite,
     w_next: OpRef,
     opcode_position: usize,
@@ -2179,7 +2216,6 @@ fn emit_traceback_node<Sym: WalkSym>(
     })?;
     let _ = write;
 
-    let traceback_descr = crate::descr::w_exception_traceback_descr_for(kind, user);
     ctx.trace_ctx.record_op_with_descr(
         OpCode::SetfieldGc,
         &[exc, traceback],
@@ -2268,19 +2304,22 @@ fn record_prepend_application_traceback<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
-    let (w_exc, exc_ptr) = exc_cell_w_value_for_recording(ctx.trace_ctx, exc, exc_ptr);
-    let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-    let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
     // `tb = operror.get_traceback()`.  MUST precede the node's own store, or
     // the heapcache answers with the node being built and `w_next` self-links.
-    let traceback_descr = crate::descr::w_exception_traceback_descr_for(kind, user);
-    let w_next = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, w_exc, traceback_descr);
+    let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
+        crate::descr::pyerror_application_traceback_descr()
+    } else {
+        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
+        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
+        crate::descr::w_exception_traceback_descr_for(kind, user)
+    };
+    let w_next = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, exc, traceback_descr.clone());
     // `record_application_traceback` reads the chain through
     // `operror.get_traceback()`, which marks the node's frame escaped
     // (error.py `OperationError.get_traceback`). The concrete attach that
     // follows this emission performs that write, so the trace records it.
     emit_previous_traceback_frame_escape(ctx, w_next);
-    let node = emit_traceback_node(ctx, w_exc, kind, user, &site, w_next, opcode_position)?;
+    let node = emit_traceback_node(ctx, exc, traceback_descr, &site, w_next, opcode_position)?;
     Ok(Some(node))
 }
 
@@ -2375,11 +2414,15 @@ fn record_fresh_application_traceback<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
-    let (w_exc, exc_ptr) = exc_cell_w_value_for_recording(ctx.trace_ctx, exc, exc_ptr);
-    let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-    let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
+    let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
+        crate::descr::pyerror_application_traceback_descr()
+    } else {
+        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
+        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
+        crate::descr::w_exception_traceback_descr_for(kind, user)
+    };
     let w_next = ctx.trace_ctx.const_ref(0);
-    let node = emit_traceback_node(ctx, w_exc, kind, user, &site, w_next, opcode_position)?;
+    let node = emit_traceback_node(ctx, exc, traceback_descr, &site, w_next, opcode_position)?;
     Ok(Some(node))
 }
 

@@ -1062,14 +1062,15 @@ fn try_record_caught_blackhole_traceback(
         return true;
     }
     let frame_anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame_ptr) };
-    let exc_value = pyre_interpreter::error::exc_cell_w_value(exc_value as PyObjectRef) as i64;
     // `pyopcode.py` `handle_operation_error` records a traceback for an
     // `OperationError`. The forwards path and the attach below read
     // `W_BaseException` slots, so a raised value that is not an exception
     // instance returns before either read. `false` is only an allocation
     // failure (`PyTraceback.__init__`); this skip must not replace the
     // value in flight.
-    if unsafe { !pyre_object::is_exception(exc_value as PyObjectRef) } {
+    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
+        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
+    {
         return true;
     }
     // Both operands are raw i64 copies of GC refs. The blackhole roots the
@@ -1116,7 +1117,7 @@ fn try_record_caught_blackhole_traceback(
         let frame_ptr = frame_anchor.live();
         let (owns_head, head_lasti) = unsafe {
             let head =
-                pyre_object::interp_exceptions::w_exception_get_traceback(exc_value as PyObjectRef);
+                pyre_interpreter::error::exc_cell_application_traceback(exc_value as PyObjectRef);
             let owns = !head.is_null()
                 && pyre_interpreter::pytraceback::is_pytraceback(head)
                 && pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) == frame_ptr;
@@ -1177,7 +1178,7 @@ fn try_record_caught_blackhole_traceback(
     // failed `PyTraceback.__init__` does not count as a recorded node.
     unsafe {
         let head =
-            pyre_object::interp_exceptions::w_exception_get_traceback(exc_value as PyObjectRef);
+            pyre_interpreter::error::exc_cell_application_traceback(exc_value as PyObjectRef);
         if !head.is_null()
             && pyre_interpreter::pytraceback::is_pytraceback(head)
             && pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) == frame_ptr
@@ -1315,7 +1316,7 @@ pub(crate) extern "C" fn record_inline_traceback_for_recording(
         return;
     }
     // Same cell-domain check as `record_caught_blackhole_traceback`; the
-    // traceback leaf materialises a carrier before reading exception slots.
+    // traceback leaf reads the carrier's `_application_traceback` directly.
     if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
         || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
     {
@@ -1402,7 +1403,7 @@ pub(crate) extern "C" fn record_discarded_level_traceback(
         return;
     }
     // Same cell-domain check as `record_caught_blackhole_traceback`; the
-    // traceback leaf materialises a carrier before reading exception slots.
+    // traceback leaf reads the carrier's `_application_traceback` directly.
     if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
         || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
     {

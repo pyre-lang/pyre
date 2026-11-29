@@ -396,8 +396,10 @@ mod frame_replacement_tests {
             emit_traceback_node(
                 &mut ctx,
                 middle,
-                kind,
-                pyre_object::interp_exceptions::exc_kind_canonical_is_user_layout(kind),
+                crate::descr::w_exception_traceback_descr_for(
+                    kind,
+                    pyre_object::interp_exceptions::exc_kind_canonical_is_user_layout(kind),
+                ),
                 &site,
                 tail,
                 0,
