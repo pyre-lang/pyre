@@ -429,16 +429,36 @@ fn pyre_object_gc_identity_hash_trampoline(addr: usize) -> usize {
     majit_gc::gc_id_or_identityhash(addr)
 }
 
+/// The GC-traced `Ref` field owned by one stored JIT green.
+///
+/// `warmstate.py` `make_jitcell_subclass` stores green arguments directly on
+/// the process-global `BaseBaseJitCell`.  A shadow-stack owner-root handle is
+/// thread-local and therefore cannot stand in for that field once another
+/// GIL-holding thread can look the cell up.  This stationary slot is the
+/// corresponding cell-owned field; the collector rewrites it in place.
+struct RetainedGreenRef {
+    value: majit_ir::GcRef,
+    registered: bool,
+}
+
 fn retain_green_ref(value: i64) -> usize {
-    majit_gc::shadow_stack::acquire_owner_root(majit_ir::GcRef(value as usize))
+    let mut retained = Box::new(RetainedGreenRef {
+        value: majit_ir::GcRef(value as usize),
+        registered: false,
+    });
+    retained.registered = unsafe { majit_gc::gc_add_root(&mut retained.value) };
+    Box::into_raw(retained) as usize
 }
 
 fn current_green_ref(handle: usize) -> i64 {
-    majit_gc::shadow_stack::get_owner_root(handle).0 as i64
+    unsafe { (*(handle as *const RetainedGreenRef)).value.0 as i64 }
 }
 
 fn release_green_ref(handle: usize) {
-    majit_gc::shadow_stack::release_owner_root(handle);
+    let mut retained = unsafe { Box::from_raw(handle as *mut RetainedGreenRef) };
+    if retained.registered {
+        majit_gc::gc_remove_root(&mut retained.value);
+    }
 }
 
 fn pyre_object_gc_write_barrier_trampoline(obj: majit_gc::GCREF) {

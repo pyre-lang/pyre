@@ -41,8 +41,8 @@ const WORD: usize = std::mem::size_of::<usize>();
 // `raw_malloc`s a larger buffer and copies the used portion
 // (rpython/memory/gctransform/shadowstack.py). Pyre mirrors this
 // with one heap-allocated `Box<[usize]>` per OS thread. Compiled JIT code
-// reads/writes that thread's `root_stack_top` cell (a stable TLS address)
-// and dereferences it just like RPython.
+// reads/writes that thread's `root_stack_top` container word through the saved
+// `threadlocal_addr` (design §3.3), then dereferences it just like RPython.
 //
 // Each entry is [is_minor_marker: WORD, jf_ptr: WORD] = 2*WORD bytes.
 // root_stack_top points past the last entry (next free slot).
@@ -62,12 +62,10 @@ struct JitFrameShadowStack {
     /// first use. The buffer is owned by `owner`, so this address remains
     /// valid until the next grow.
     base: usize,
-    /// Current top pointer. Compiled code embeds the address of this cell and
-    /// mutates its inner usize directly with inline loads/stores.
-    top: Cell<usize>,
-    /// One-past-the-end address of the current backing buffer. Compiled code
-    /// embeds this cell's address, never its value: `grow()` replaces `owner`.
-    limit: Cell<usize>,
+    /// The one top/limit storage location, in this owner's thread container.
+    /// Compiled code reaches these words through its saved `threadlocal_addr`.
+    top: &'static Cell<usize>,
+    limit: &'static Cell<usize>,
     /// Current capacity in entries (each entry is two usize words).
     capacity: usize,
     owner: Option<Box<[usize]>>,
@@ -75,10 +73,20 @@ struct JitFrameShadowStack {
 
 impl JitFrameShadowStack {
     fn new() -> Self {
+        let base = crate::threadlocal::threadlocalref_addr();
         Self {
             base: 0,
-            top: Cell::new(0),
-            limit: Cell::new(0),
+            // THREADLOCALS has no destructor and outlives this thread's stack.
+            top: unsafe {
+                &*base
+                    .byte_add(crate::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS)
+                    .cast()
+            },
+            limit: unsafe {
+                &*base
+                    .byte_add(crate::threadlocal::TLFIELD_JF_ROOT_STACK_LIMIT_OFS)
+                    .cast()
+            },
             capacity: 0,
             owner: None,
         }
@@ -269,7 +277,8 @@ pub fn trace_libc_jitframe(obj_addr: usize, update: &mut dyn FnMut(*mut GcRef)) 
 
 /// gc.py get_root_stack_top_addr()
 /// Returns the ADDRESS of the current thread's root_stack_top variable
-/// (not its value). Compiled code uses this to emit inline loads/stores.
+/// (not its value). Host entry callers use this to initialize their backing
+/// stack; compiled code reaches the same word through `threadlocal_addr`.
 pub fn get_root_stack_top_addr() -> usize {
     JF_ROOT_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
@@ -280,9 +289,9 @@ pub fn get_root_stack_top_addr() -> usize {
 
 /// Address of this thread's grow-synchronised root-stack limit cell.
 ///
-/// Compiled code loads the value for every inline push. `grow()` updates it
-/// after replacing the backing buffer, while the cell address itself remains
-/// stable for the lifetime of the thread-local shadow-stack object.
+/// `grow()` updates this word after replacing the backing buffer. Its address
+/// stays fixed in the thread container, alongside the top used by compiled
+/// pushes, for the lifetime of the shadow-stack object.
 pub fn get_root_stack_limit_addr() -> usize {
     JF_ROOT_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
@@ -3422,6 +3431,13 @@ mod tests {
         let base_before = jf_root_stack_base_for_test();
         let capacity_before = jf_root_stack_capacity_for_test();
         let limit_addr = get_root_stack_limit_addr();
+        let tls = crate::threadlocal::threadlocalref_addr();
+        assert_eq!(limit_addr, unsafe {
+            tls.byte_add(crate::threadlocal::TLFIELD_JF_ROOT_STACK_LIMIT_OFS) as usize
+        });
+        assert_eq!(get_root_stack_top_addr(), unsafe {
+            tls.byte_add(crate::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS) as usize
+        });
         let limit_before = unsafe { *(limit_addr as *const usize) };
         assert_eq!(capacity_before, DEFAULT_SHADOW_STACK_DEPTH);
 
