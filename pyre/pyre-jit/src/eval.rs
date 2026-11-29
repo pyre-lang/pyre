@@ -5365,6 +5365,7 @@ fn build_gc() -> Box<MiniMarkGC> {
                         pyre_interpreter::error::PYERROR_W_TYPE_OFFSET,
                         pyre_interpreter::error::PYERROR_MESSAGE_OFFSET,
                         pyre_interpreter::error::PYERROR_EXC_OBJECT_OFFSET,
+                        pyre_interpreter::error::PYERROR_APPLICATION_TRACEBACK_OFFSET,
                         pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
                         pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
                         pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
@@ -13519,10 +13520,10 @@ fn report_exit_frame_delivery(site: &str, frame: &PyFrame, refused: bool) {
 /// legitimately gives one frame two adjacent nodes through the raises
 /// themselves.
 fn screen_frame_already_recorded(frame: *const PyFrame, err: &mut pyre_interpreter::PyError) {
-    if err.exc_object.is_null() || frame.is_null() {
+    if frame.is_null() {
         return;
     }
-    let head = unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(err.exc_object) };
+    let head = err.application_traceback();
     let owns_head = !head.is_null()
         && unsafe { pyre_interpreter::pytraceback::is_pytraceback(head) }
         && unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) }

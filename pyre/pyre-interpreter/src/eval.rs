@@ -2250,7 +2250,7 @@ pub fn handle_exception_with_context(
         pyre_object::gc_roots::shadow_stack_set(exc_slot, err.exc_object);
         // `pyopcode.py pytraceback.record_application_traceback`
         // — prepends a `PyTraceback` wrapping the current frame onto
-        // the exception's `w_traceback` chain.
+        // `OperationError._application_traceback`.
         // `w_pytraceback_new` copies this pointer into the node it allocates,
         // so it has to be the address the frame has now.
         let frame = unsafe { &mut *frame_anchor.live() };
@@ -2270,7 +2270,7 @@ pub fn handle_exception_with_context(
         };
         let recorded = unsafe {
             crate::pytraceback::record_application_traceback(
-                pyre_object::gc_roots::shadow_stack_get(exc_slot),
+                pyre_object::gc_roots::shadow_stack_get(err_slot),
                 frame as *mut PyFrame,
                 last_instruction,
             )
@@ -2389,7 +2389,7 @@ pub fn handle_exception_with_context(
         // here so a re-thrown PyError does not double-consume.
         err.set_reraise_lasti(-1);
         err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        let exc_obj = err.to_exc_object();
+        let exc_obj = crate::error::exc_cell_w_value(err.as_raw() as pyre_object::PyObjectRef);
         // Same shape as `opcode_build_list`: materialise, then push. The push
         // has to land on the frame the materialisation left live.
         let frame = unsafe { &mut *frame_anchor.live() };

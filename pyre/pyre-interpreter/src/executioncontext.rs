@@ -4116,12 +4116,11 @@ impl UserDelAction {
                 // CPython 3.14 `_PyGen_Finalize` reports close failures with
                 // `PyErr_FormatUnraisable`, whose hook object is None and
                 // whose message names the generator itself.
-                let w_exc = error.to_exc_object();
                 let frame = crate::eval::current_frame();
                 if !frame.is_null() {
                     let recorded = unsafe {
                         crate::pytraceback::record_application_traceback(
-                            w_exc,
+                            pyre_object::gc_roots::shadow_stack_get(err_slot),
                             frame,
                             (*frame).last_instr as i64,
                         )
