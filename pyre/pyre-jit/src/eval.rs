@@ -9153,7 +9153,7 @@ fn drive_portal_metatrace(
         TraceAction::Finish {
             finish_args,
             exit_with_exception,
-            exc_value: _,
+            exc_value,
             ..
         } => {
             {
@@ -9161,11 +9161,24 @@ fn drive_portal_metatrace(
                 ctx.synchronize_virtualizable_after_guard_failure();
             }
             if exit_with_exception {
-                // interpret copy-back already published the machine field
-                // onto `MetaInterp.last_exc_value` (`walk_last_exc_refs`).
+                // Same owner as genentry Finish: `last_exc_box` via
+                // `concrete_of_opref` (`history.py` interned `ConstPtr`).
+                // The `TraceAction::exc_value` copy is from-space after
+                // a collection inside the walk (`walk_last_exc_refs`).
+                let from_box = finish_args
+                    .first()
+                    .and_then(|op| meta.trace_ctx()?.concrete_of_opref(*op));
+                let word = match from_box {
+                    Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => ptr as i64,
+                    _ if exc_value != 0 => exc_value,
+                    _ => meta.last_exc_value,
+                };
+                if word != 0 {
+                    meta.last_exc_value = word;
+                }
                 // Pin before `finish_trace_live`, which may collect
                 // (`warmspot.py handle_jitexception` still holds the GCREF).
-                let err = portal_error_from_exc_ref(meta.last_exc_value)
+                let err = portal_error_from_exc_ref(word)
                     .expect("ExitFrameWithExceptionRef carries a live exception");
                 meta.finish_trace_live();
                 return Some(LoopResult::Done(Err(err)));
@@ -14855,9 +14868,40 @@ fn finish_concrete_raise_error(value: pyre_jit_trace::state::ConcreteValue) -> P
         unreachable!("FinishConcrete::Raise must hold a concrete Ref")
     };
     debug_assert!(!exc_ref.is_null());
-    // blackhole.py _exit_frame_with_exception constructs ExitFrameWithExceptionRef directly
-    // from the uncaught exception object and leaves the exception latches as-is.
-    unsafe { PyError::from_exc_cell(exc_ref) }
+    // `ConcreteValue` is a Copy of a walked holder. `from_exc_cell`
+    // allocates (`error.rs` carrier construction); pin the live address
+    // (`shadowstack.py` `push_roots`, `portal_error_from_exc_ref`).
+    // Prefer `FBW_FINISH_CONCRETE` (the walk's rooted Raise); otherwise
+    // the carried exception. `GUARD_EXC_VALUE` is the guard's grab and
+    // can name an exception that a resumed except-body already replaced
+    // (`blackhole.py _exit_frame_with_exception` raises the escaping
+    // exception), so it is not consulted here. Do not consult
+    // `BH_LAST_EXC_VALUE` (it may name a different pending raise).
+    let from_fbw = match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_peek() {
+        Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Raise(
+            pyre_jit_trace::state::ConcreteValue::Ref(ptr),
+        )) if !ptr.is_null() => Some(ptr),
+        _ => None,
+    };
+    let live = from_fbw.unwrap_or(exc_ref);
+    let _roots = pyre_object::gc_roots::push_roots();
+    let pinned = pyre_object::gc_roots::pin_root(live);
+    let err = unsafe { PyError::from_exc_cell(pinned) };
+    if from_fbw.is_some() {
+        pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
+    }
+    err
+}
+
+/// `llmodel.py grab_exc_value(deadframe)` after the CompileResult copy.
+/// `must_compile` / `raw_exit_slots_from_deadframe` allocate; the copy is
+/// from-space. The deadframe IS the jitframe (`jitframe.py` `jf_guard_exc`).
+fn grab_live_guard_exc(deadframe: &Option<majit_backend::DeadFrame>, copied: i64) -> i64 {
+    deadframe
+        .as_ref()
+        .map(|frame| frame.grab_exc_value().0 as i64)
+        .filter(|&exc| exc != 0)
+        .unwrap_or(copied)
 }
 
 /// compile.py: handle_fail NEVER returns in RPython — it raises
@@ -15668,8 +15712,13 @@ fn execute_assembler(
             ref mut raw_values,
             guard_exc,
             savedata,
-            deadframe: _,
+            ref deadframe,
         } => {
+            // Keep the deadframe through `handle_fail` (`compile.py
+            // handle_fail(self, deadframe)`). Re-read `jf_guard_exc`
+            // (`llmodel.py grab_exc_value`); the CompileResult copy is
+            // from-space after `must_compile`.
+            let guard_exc = grab_live_guard_exc(deadframe, guard_exc);
             match dispatch_handle_fail(
                 &mut frame_root,
                 green_key,
@@ -16176,13 +16225,14 @@ fn compile_and_run_once(
 
     if tracing_finished {
         deliver_inflight_foriter_item(frame_root.frame());
-        match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_take() {
+        match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_peek() {
             Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Return(cv)) => {
                 // The synchronous walker consumed the lowered `*_return` and
                 // hands its concrete value directly to the portal. The
                 // `frame_finished_execution` bit was applied on that live
                 // frame at the `*_return` boundary. A yield exit uses this
                 // same `FinishConcrete::Return` cell and does not set the bit.
+                let _ = pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_take();
                 let result = match cv {
                     pyre_jit_trace::state::ConcreteValue::Null => w_none(),
                     other => other.to_pyobj(),
@@ -16610,9 +16660,14 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
             ref mut raw_values,
             guard_exc,
             savedata,
-            deadframe: _,
+            ref deadframe,
         } = outcome
         {
+            // Keep the deadframe through `handle_fail` (`compile.py
+            // handle_fail(self, deadframe)`). Re-read `jf_guard_exc`
+            // (`llmodel.py grab_exc_value`); the CompileResult copy is
+            // from-space after `must_compile`.
+            let guard_exc = grab_live_guard_exc(deadframe, guard_exc);
             match dispatch_handle_fail(
                 &mut frame_root,
                 green_key,

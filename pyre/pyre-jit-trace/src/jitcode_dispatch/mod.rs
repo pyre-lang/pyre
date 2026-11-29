@@ -1369,17 +1369,31 @@ fn pin_exc_from_holder<Sym: WalkSym>(
     Option<majit_gc::shadow_stack::OwnerRootGuard>,
     pyre_object::PyObjectRef,
 ) {
-    let from_holder = walker_concrete_ref_object(ctx, exc)
-        .or_else(|| match ctx.last_exc_value_concrete() {
-            ConcreteValue::Ref(ptr) if !ptr.is_null() => Some(ptr),
-            _ => None,
-        })
-        .unwrap_or(copied);
-    let pin = residual_call::owner_root_if_gc(from_holder as usize);
+    let from_box = walker_concrete_ref_object(ctx, exc);
+    let from_session = match ctx.last_exc_value_concrete() {
+        ConcreteValue::Ref(ptr) if !ptr.is_null() => Some(ptr),
+        _ => None,
+    };
+    // `owner_root_if_gc` refuses a from-space word (`gc_owns_object`).
+    // Choosing the box address first and then pinning that one word
+    // dropped the walked session when the box copy was already dead.
+    // An unpinnable box word is not a live OBJECTPTR. `const_ref` interned
+    // for SSA identity (`history.py ConstPtr` of a test sentinel) is not
+    // `opimpl_raise`'s `exc_value_box.getref`; `finishframe_exception`
+    // does not load `typeptr`. The register / session word is that object:
+    // `push_roots` it (`shadowstack.py`) before `generate_guard` /
+    // `capture_resumedata` append to `opencoder.py Trace._ops`. Leaving
+    // the Copy unrooted stores a from-space address into `jf_frame`
+    // (`jitframe.py` `jitframe_trace`).
+    let pin = from_box
+        .and_then(|ptr| residual_call::owner_root_if_gc(ptr as usize))
+        .or_else(|| from_session.and_then(|ptr| residual_call::owner_root_if_gc(ptr as usize)))
+        .or_else(|| residual_call::owner_root_if_gc(copied as usize));
     let live = pin
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(from_holder);
+        .or(from_session)
+        .unwrap_or(copied);
     (pin, live)
 }
 
@@ -11783,7 +11797,7 @@ pub(crate) fn walker_record_guard_exception_scoped<Sym: WalkSym>(
     pc: usize,
     scope: GuardCaptureScope,
 ) -> Result<(), DispatchError> {
-    let exc_obj = match ctx.last_exc_value_concrete() {
+    let copied = match ctx.last_exc_value_concrete() {
         ConcreteValue::Ref(p) if !p.is_null() => p,
         _ => {
             ctx.trace_ctx.record_guard(OpCode::GuardNoException, &[]);
@@ -11798,24 +11812,21 @@ pub(crate) fn walker_record_guard_exception_scoped<Sym: WalkSym>(
     // `ob_header.ob_type` is the layout vtable `allocate_instance` stamps.
     // `_getusercls` shares one vtable across every `_new_exception` class of
     // a realbase, so the guard pins the layout, not the Python class.
-    let exc_pin = residual_call::owner_root_if_gc(exc_obj as usize);
-    let exc_obj = exc_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(exc_obj);
+    // `owner_root_if_gc` refuses a from-space word; pin the box then the
+    // walked session (`pin_exc_from_holder` / `history.py *FrontendOp.value`).
+    let exc_op = ctx.last_exc_value().unwrap_or(OpRef::NONE);
+    let (exc_pin, mut exc_obj) = pin_exc_from_holder(ctx, exc_op, copied);
     let exc_type_ptr = unsafe { (*exc_obj).ob_type as i64 };
     let exc_type_const = ctx.trace_ctx.const_int(exc_type_ptr);
     // The guard and its snapshot append to `opencoder.py Trace._ops` and can
     // minor-collect; stamp the forwarded exception.
-    let exc_pin = residual_call::owner_root_if_gc(exc_obj as usize);
     let guard_op = ctx
         .trace_ctx
         .record_guard(OpCode::GuardException, &[exc_type_const]);
     walker_capture_snapshot_for_last_guard_scoped(ctx, pc, scope)?;
-    let exc_obj = exc_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(exc_obj);
+    if let Some(pin) = &exc_pin {
+        exc_obj = pin.get().0 as pyre_object::PyObjectRef;
+    }
     ctx.set_last_exc_value_concrete(ConcreteValue::Ref(exc_obj));
     // `op.setref_base(val)` supplies the recording-time shadow without
     // changing the guard result's live replay identity.
@@ -11824,7 +11835,9 @@ pub(crate) fn walker_record_guard_exception_scoped<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(exc_obj as usize)),
     );
     let exc_box = if class_of_last_exc_is_const {
-        ctx.trace_ctx.const_ref(exc_obj as usize as i64)
+        let (op, concrete) = intern_live_exc(ctx.trace_ctx, exc_obj as usize);
+        ctx.set_last_exc_value_concrete(concrete);
+        op
     } else {
         guard_op
     };
@@ -18401,6 +18414,25 @@ fn handle<Sym: WalkSym>(
                     concrete_exc = ConcreteValue::Ref(ptr);
                 }
             }
+            // `concrete_exc` is a native copy of `concrete_registers_r`.
+            // `generate_guard` / `capture_resumedata` append to
+            // `opencoder.py Trace._ops` and can minor-collect; pin a live
+            // OBJECTPTR through the box / session holders
+            // (`history.py *FrontendOp.value`). A Null concrete is not one:
+            // `generate_guard` returns on Const (`pyjitpl.py`), and
+            // `finishframe_exception` does not load `typeptr`.
+            let copied = match concrete_exc {
+                ConcreteValue::Ref(p) => p,
+                _ => pyre_object::PY_NULL,
+            };
+            let (exc_pin, live) = if copied.is_null() {
+                (None, copied)
+            } else {
+                pin_exc_from_holder(ctx, exc, copied)
+            };
+            if !live.is_null() {
+                concrete_exc = ConcreteValue::Ref(live);
+            }
             // `pyjitpl.py opimpl_raise` calls
             // `generate_guard(GUARD_CLASS, exc_value_box, clsbox,
             // resumepc=orgpc)`; the first line of `generate_guard`
@@ -18413,11 +18445,20 @@ fn handle<Sym: WalkSym>(
             if !exc.is_constant() {
                 if let ConcreteValue::Ref(exc_ptr) = concrete_exc {
                     if !exc_ptr.is_null() && !ctx.trace_ctx.heap_cache().is_class_known(exc) {
+                        let exc_ptr = exc_pin
+                            .as_ref()
+                            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+                            .unwrap_or(exc_ptr);
                         let exc_class_ptr = unsafe { (*exc_ptr).ob_type };
                         let cls_const = ctx.trace_ctx.const_int(exc_class_ptr as usize as i64);
                         ctx.trace_ctx
                             .record_guard(OpCode::GuardClass, &[exc, cls_const]);
                         walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+                        concrete_exc = if let Some(pin) = &exc_pin {
+                            ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef)
+                        } else {
+                            live_box_concrete(ctx.trace_ctx, exc, concrete_exc)
+                        };
                         ctx.trace_ctx.heap_cache_mut().class_now_known(exc);
                     }
                 }

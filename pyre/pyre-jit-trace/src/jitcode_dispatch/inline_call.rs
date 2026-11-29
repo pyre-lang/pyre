@@ -6005,7 +6005,8 @@ fn opref_live_value<Sym: WalkSym>(
 pub(crate) fn portal_parent_from_helper_outer<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<InlineParentFrame> {
-    if let Some(parent) = ctx.session.borrow().helper_outer_call_parent.clone() {
+    let parent = ctx.session.borrow().helper_outer_call_parent.clone();
+    if let Some(parent) = parent {
         return Some(parent);
     }
     let boxes = ctx.frame_state.borrow().outer_active_boxes.clone();
@@ -11922,6 +11923,7 @@ struct ResolvedCallTailState<'sess> {
 fn pin_dispatch_result_gc(
     trace_ctx: &TraceCtx,
     result: &Result<(DispatchOutcome, usize), DispatchError>,
+    last_exc_concrete: ConcreteValue,
 ) -> Option<majit_gc::shadow_stack::OwnerRootGuard> {
     match result {
         Ok((DispatchOutcome::SubReturn { result: Some(op) }, _)) => {
@@ -11932,13 +11934,26 @@ fn pin_dispatch_result_gc(
                 _ => None,
             }
         }
-        Ok((
-            DispatchOutcome::SubRaise {
-                exc_concrete: ConcreteValue::Ref(ptr),
-                ..
-            },
-            _,
-        )) => residual_call::owner_root_if_gc(*ptr as usize),
+        Ok((DispatchOutcome::SubRaise { exc, .. }, _)) => {
+            // `SubRaise.exc_concrete` is a Copy. Pin the box /
+            // `WalkSession.last_exc_value_concrete` holders
+            // (`pin_exc_from_holder` / `history.py *FrontendOp.value`).
+            // `owner_root_if_gc` refuses a from-space word; try the
+            // walked session if the box copy is already dead.
+            let from_box = match trace_ctx.concrete_of_opref(*exc) {
+                Some(majit_ir::Value::Ref(g)) if g.0 != 0 && g != majit_ir::GcRef::NO_CONCRETE => {
+                    Some(g.0)
+                }
+                _ => None,
+            };
+            let from_session = match last_exc_concrete {
+                ConcreteValue::Ref(ptr) if !ptr.is_null() => Some(ptr as usize),
+                _ => None,
+            };
+            from_box
+                .and_then(residual_call::owner_root_if_gc)
+                .or_else(|| from_session.and_then(residual_call::owner_root_if_gc))
+        }
         _ => None,
     }
 }
@@ -11957,6 +11972,14 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
     walk_result: Result<(DispatchOutcome, usize), DispatchError>,
     intermediate_result: Option<&mut Option<(OpRef, ConcreteValue)>>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if let Some(pin) = &state.constructor_pin
+        && let Some((_, concrete)) = &mut state.constructor_result
+    {
+        *concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
+    }
+    if let Some(pin) = &state.w_code_pin {
+        state.w_code = pin.get().0 as *const ();
+    }
     // `blackhole_if_trace_too_long` raises out of `_interpret`. `popframe`
     // and `ExecutionContext.leave` are after that point and must not run.
     let result = match walk_result {
@@ -12338,17 +12361,19 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
         let got_exception = matches!(callee_outcome, Ok((DispatchOutcome::SubRaise { .. }, _)));
         // `SubRaise`'s concrete word is a Rust copy. `leave` forces the
         // frame vref (`force_vref`). `registers_r` is not a root. Publish
-        // the copy for the leave and write the forwarded address back
+        // the live holder for the leave and write the forwarded address back
         // before `record_prepend_application_traceback` reads it.
-        let raised_ptr = if let Ok((
-            DispatchOutcome::SubRaise {
-                exc_concrete: ConcreteValue::Ref(exc_ptr),
-                ..
-            },
-            _,
-        )) = &callee_outcome
-        {
-            (!exc_ptr.is_null()).then_some(*exc_ptr)
+        let raised_ptr = if matches!(callee_outcome, Ok((DispatchOutcome::SubRaise { .. }, _))) {
+            let from_pin = state
+                .return_pin
+                .as_ref()
+                .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+                .filter(|ptr| !ptr.is_null());
+            let from_session = match ctx.last_exc_value_concrete() {
+                ConcreteValue::Ref(ptr) if !ptr.is_null() => Some(ptr),
+                _ => None,
+            };
+            from_pin.or(from_session)
         } else {
             None
         };
@@ -12401,6 +12426,14 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                 _ => {}
             }
         }
+    }
+    if let Some(pin) = &state.constructor_pin
+        && let Some((_, concrete)) = &mut state.constructor_result
+    {
+        *concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
+    }
+    if let Some(pin) = &state.w_code_pin {
+        state.w_code = pin.get().0 as *const ();
     }
     // `walker_ec_leave` records and can minor-collect. The clone came from
     // the session after the dunder; it is unrooted once `_inline_frame` drops.
@@ -16199,6 +16232,24 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 );
             }
         }
+        // Pin from live holders before `walk` / parking. A Copy taken
+        // before the callee body is from-space after any collection
+        // inside it (`gctransform/shadowstack.py` push_roots).
+        let constructor_pin = constructor_result.as_ref().and_then(|(instance_op, _)| {
+            walker_concrete_ref_object(ctx, *instance_op)
+                .and_then(|live| residual_call::owner_root_if_gc(live as usize))
+        });
+        if let Some(pin) = &constructor_pin
+            && let Some((_, concrete)) = &mut constructor_result
+        {
+            *concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
+        }
+        let w_code_pin = residual_call::owner_root_if_gc(pyre_object::gc_roots::shadow_stack_get(
+            inline_code_slot,
+        ) as usize);
+        if let Some(pin) = &w_code_pin {
+            w_code = pin.get().0 as *const ();
+        }
         // `perform_call` / `newframe` / `ChangeFrame`: any inlined user
         // call under an active driver is a framestack frame, including a
         // constructor called from a parked protocol dunder. A nested
@@ -16249,16 +16300,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 exchange.next_frame_id += 1;
                 id
             };
-            let constructor_pin =
-                constructor_result
-                    .as_ref()
-                    .and_then(|(_, concrete)| match concrete {
-                        ConcreteValue::Ref(ptr) if !ptr.is_null() => {
-                            residual_call::owner_root_if_gc(*ptr as usize)
-                        }
-                        _ => None,
-                    });
-            let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
             let resolved_tail = ResolvedCallTailState {
                 dst_bank,
                 dst,
@@ -16493,19 +16534,18 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             let _callee_bank_guard =
                 crate::trace::InlineRegisterBankGuard::enter(sub_wc.registers_r);
             let result = walk(body.code, inline_merge_pc.unwrap_or(0), &mut sub_wc);
-            let return_pin = pin_dispatch_result_gc(sub_wc.trace_ctx, &result);
+            let return_pin =
+                pin_dispatch_result_gc(sub_wc.trace_ctx, &result, sub_wc.last_exc_value_concrete());
             (result, return_pin)
         };
-        let constructor_pin =
-            constructor_result
-                .as_ref()
-                .and_then(|(_, concrete)| match concrete {
-                    ConcreteValue::Ref(ptr) if !ptr.is_null() => {
-                        residual_call::owner_root_if_gc(*ptr as usize)
-                    }
-                    _ => None,
-                });
-        let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
+        if let Some(pin) = &constructor_pin
+            && let Some((_, concrete)) = &mut constructor_result
+        {
+            *concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
+        }
+        if let Some(pin) = &w_code_pin {
+            w_code = pin.get().0 as *const ();
+        }
         let state = ResolvedCallTailState {
             dst_bank,
             dst,
@@ -27807,7 +27847,12 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // Pin before `pop_frame`: the callee register-bank root
                     // drops there, and `leave` can minor-collect before
                     // `make_result_of_lastop` dest-writes the box.
-                    let return_pin = pin_dispatch_result_gc(trace_ctx, &result);
+                    let last_exc_concrete = self
+                        .frames
+                        .last()
+                        .map(|frame| frame.session.borrow().last_exc_value_concrete)
+                        .unwrap_or(ConcreteValue::Null);
+                    let return_pin = pin_dispatch_result_gc(trace_ctx, &result, last_exc_concrete);
                     let mut frame = self.pop_frame();
                     if frame.resolved_tail.is_some() {
                         // Nested `BinopRewindCommitRefused` is
@@ -27851,7 +27896,13 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                     return Err(error);
                                 }
                             };
-                            return_pin = pin_dispatch_result_gc(trace_ctx, &walk_result);
+                            let last_exc_concrete = self
+                                .frames
+                                .last()
+                                .map(|frame| frame.session.borrow().last_exc_value_concrete)
+                                .unwrap_or(ConcreteValue::Null);
+                            return_pin =
+                                pin_dispatch_result_gc(trace_ctx, &walk_result, last_exc_concrete);
                             frame = self.pop_frame();
                         }
                         continue;
@@ -30741,13 +30792,19 @@ fn recursive_portal_inline_parents<Sym: WalkSym>(
     // A helper on top has `w_code == 0`; `compute_inline_caller_frame`
     // would `ensure_jitcode_index` slot 0. Capture the Python caller
     // (`last_python_inline`) at the CALL (`pyjitpl.py` `newframe`).
-    let mut parent = if let Some(code) = ctx
+    // Copy the code pointer first: `if let` keeps the `WalkSession`
+    // `RefCell` borrow for the whole arm, and
+    // `compute_nested_inline_caller_frame` records GETFIELD / SETARRAYITEM
+    // (`opencoder.py` `Trace._double_ops` collects). `shadowstack.py`
+    // `push_roots` / `pop_roots`; same copy-out as
+    // `compute_inline_caller_frame`.
+    let caller_code = ctx
         .session
         .borrow()
         .last_python_inline()
         .map(|frame| frame.w_code)
-        .filter(|&code| code != 0)
-    {
+        .filter(|&code| code != 0);
+    let mut parent = if let Some(code) = caller_code {
         super::resume_snapshot::compute_nested_inline_caller_frame(ctx, caller_pc, code).ok()
     } else {
         None

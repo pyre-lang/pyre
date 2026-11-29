@@ -8371,6 +8371,14 @@ impl<S: JitState> JitDriver<S> {
         // `_prepare_resume_from_failure(deadframe)` seeds a pending
         // exception only when the deadframe holds one. A zero cell is
         // not parked: `GuardExcRoot::park` would still touch the TLS.
+        // `AllVirtuals.show` allocates; re-read `jf_guard_exc`
+        // (`llmodel.py grab_exc_value`).
+        let guard_exc = result
+            .deadframe
+            .as_ref()
+            .map(|frame| frame.grab_exc_value().0 as i64)
+            .filter(|&exc| exc != 0)
+            .unwrap_or(guard_exc);
         let _guard_exc_root =
             (guard_exc != 0).then(|| crate::blackhole::GuardExcRoot::park(guard_exc));
 
@@ -10613,6 +10621,13 @@ impl<S: JitState> JitDriver<S> {
         // this portal entry's local (`warmstate.py maybe_compile_and_run`
         // `*args`) and must not outlive the door.
         self.restore_trace_vable_ptr(saved_vable_ptr);
+        // `must_compile` / `raw_exit_slots_from_deadframe` allocate;
+        // re-read `jf_guard_exc` (`llmodel.py grab_exc_value`).
+        let guard_exc = deadframe
+            .as_ref()
+            .map(|frame| frame.grab_exc_value().0 as i64)
+            .filter(|&exc| exc != 0)
+            .unwrap_or(guard_exc);
         DetailedDriverRunOutcome::GuardFailure {
             descr_arc,
             should_bridge,
