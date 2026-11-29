@@ -86,29 +86,10 @@ pub(in crate::front::mir) enum InteriorHeader {
 /// Kind of deref-only representation a definition installs.
 /// `Rvalue::Ref` only (`ann_cast_ptr_to_adr` refuses an interior
 /// pointer as an address); a `RawPtr` dest keeps main's recorded
-/// place (`direct_fieldptr`). Field-only interiors are stamped from
-/// the defining rvalue ([`FieldInteriorRepr`]), not this use-scan.
+/// place (`direct_fieldptr`). Field-only interiors are stamped on the
+/// binding ([`LocalValue::FieldInterior`]), not this use-scan.
 enum DerefOnlyRepresentation {
     ScalarAddress,
-}
-
-/// Compact `InteriorPtrRepr` dict key (`interior_ptr_repr_dict_key` /
-/// `same_interior_ptr_dict_convert_from_to`). Field-only offsets are
-/// compile-time: parent class root plus the field name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::front::mir) struct FieldInteriorDictKey {
-    pub(in crate::front::mir) parent_root: String,
-    pub(in crate::front::mir) field_name: String,
-}
-
-/// Field-only `InteriorPtrRepr` on a MIR local (`rptr.py
-/// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
-/// (`lowleveltype = parentptrtype`); `place` is the Field path
-/// getattr/setattr use (`rtype_getattr` / `rtype_setattr`).
-#[derive(Clone)]
-pub(in crate::front::mir) struct FieldInteriorRepr {
-    pub(in crate::front::mir) dict_key: FieldInteriorDictKey,
-    pub(in crate::front::mir) place: Place,
 }
 
 /// A `ptr::add` whose result is used only as `(*dest).field`. The field
@@ -243,11 +224,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Static class of each MIR local the atomic arms care about
     /// (`rptr.py InteriorPtrRepr`). Indexed by MIR local.
     pub(in crate::front::mir) atomic_class: Vec<AtomicClass>,
-    /// Field-only `InteriorPtrRepr` stamped from the defining rvalue
-    /// (`InteriorPtrRepr.__init__`). Indexed by MIR local, same shape as
-    /// [`Self::atomic_class`]. The variable holds the parent GC pointer;
-    /// offsets live on this Repr (`interior_ptr_repr_dict_key`).
-    pub(in crate::front::mir) field_interior_repr: Vec<Option<FieldInteriorRepr>>,
     /// Representative interior template of each `Interior` local, cloned
     /// from a contributing borrow (`rptr.py rtype_getattr` appends).
     pub(in crate::front::mir) atomic_template: Vec<Option<Place>>,
@@ -519,8 +495,8 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Locals whose every body use is a `Deref` of that local
     /// ([`compute_deref_only_locals`]). ScalarAddress (`Rvalue::Ref`
     /// raw-reborrow) still installs only for a dest in this set.
-    /// Field-only interiors are stamped from the defining rvalue
-    /// ([`Self::field_interior_repr`]), not this use-scan.
+    /// Field-only interiors are stamped on the binding
+    /// ([`LocalValue::FieldInterior`]), not this use-scan.
     pub(in crate::front::mir) deref_only_locals: std::collections::HashSet<usize>,
     /// Locals whose unique `Ref` / `RawPtr` definition records a place
     /// alias. Construction only: one forward-reachable scan of unique
@@ -2285,7 +2261,8 @@ impl<'a> Lowering<'a> {
         let mut block_entry_local_var = vec![
             PackedLocalRow {
                 len: n_slots,
-                bound: Vec::new()
+                bound: Vec::new(),
+                interiors: Vec::new(),
             };
             nrows
         ];
@@ -2364,7 +2341,7 @@ impl<'a> Lowering<'a> {
             });
         }
         if !block_entry_local_var.is_empty() {
-            block_entry_local_var[0] = PackedLocalRow::pack(&link_words_of(&local_var));
+            block_entry_local_var[0] = PackedLocalRow::pack_bindings(&local_var);
         }
         for (mir_bb, bid) in block_id.iter_lowered() {
             if mir_bb == 0 {
@@ -2423,7 +2400,6 @@ impl<'a> Lowering<'a> {
             owner_shadow,
             atomic_shadow,
             atomic_class,
-            field_interior_repr: vec![None; n_locals],
             atomic_template,
             atomic_unbound_defaults: Vec::new(),
             ret_len_slot_local,
@@ -2582,7 +2558,6 @@ impl<'a> Lowering<'a> {
         };
         lowering.install_recorded_alias_locals();
         lowering.install_deref_only_representations();
-        lowering.install_field_interior_reprs();
         Ok(lowering)
     }
 
@@ -2828,6 +2803,17 @@ impl<'a> Lowering<'a> {
         out
     }
 
+    /// Rebuild [`Self::local_var`] from a packed block-entry row, restoring
+    /// the Repr annotation with the link words (`FrameState.setstate`).
+    pub(in crate::front::mir) fn hydrate_row(
+        &self,
+        row: &PackedLocalRow,
+    ) -> Vec<Option<LocalValue>> {
+        let mut out = self.hydrate_words(row.unpack());
+        overlay_interiors(&mut out, &row.interiors);
+        out
+    }
+
     pub(in crate::front::mir) fn getstate(&self) -> FrameState {
         FrameState {
             entries: self.link_words(),
@@ -2849,6 +2835,14 @@ impl<'a> Lowering<'a> {
         self.local_var = self.hydrate_words(words);
     }
 
+    /// Restore Variables and their field-only Repr from a packed
+    /// [`FrameState`] (`setstate` plus the annotation `Variable.copy`
+    /// keeps).
+    pub(in crate::front::mir) fn restore_packed(&mut self, packed: &PackedFrameState) {
+        self.setstate(&packed.unpack());
+        overlay_interiors(&mut self.local_var, &packed.interiors);
+    }
+
     /// `Ptr(STR)` on every bound one-word local whose declared type is a
     /// raw pointer to rstr `STR`. Same helper as [`pygraph_initial_block`].
     fn stamp_bound_rstr_str_ptrs(&self) {
@@ -2857,7 +2851,11 @@ impl<'a> Lowering<'a> {
                 continue;
             };
             let var = match slot {
-                Some(LocalValue::One(var) | LocalValue::ItemAddr(var)) => var,
+                Some(
+                    LocalValue::One(var)
+                    | LocalValue::FieldInterior(var, _)
+                    | LocalValue::ItemAddr(var),
+                ) => var,
                 _ => continue,
             };
             stamp_rstr_str_ptr_from_pointee(var, &local.ty, self.llbc);
@@ -3197,7 +3195,10 @@ impl<'a> Lowering<'a> {
         let mut entry_state: Vec<Option<PackedFrameState>> = vec![None; nrows];
         let mut exit_state: Vec<Option<PackedFrameState>> = vec![None; nrows];
         // bb0 enters with the parameter bindings established in `new`.
-        entry_state[0] = Some(PackedFrameState::pack(self.getstate()));
+        entry_state[0] = Some(PackedFrameState::pack_exit(
+            self.getstate(),
+            &self.local_var,
+        ));
 
         // Pass 0 (cyclic only) — pre-seed each loop header's entry
         // framestate with the live-in phis `new` pre-bound for it
@@ -3212,7 +3213,7 @@ impl<'a> Lowering<'a> {
         for (h, &is_header) in loop_headers.iter().enumerate().take(n) {
             if is_header && h != 0 && self.block_id.is_lowered(h) {
                 let row = self.block_id.row(h);
-                entry_state[row] = Some(PackedFrameState::pack(FrameState {
+                entry_state[row] = Some(PackedFrameState::pack_seed(FrameState {
                     entries: self.block_entry_local_var[row].unpack(),
                     ..Default::default()
                 }));
@@ -3222,7 +3223,7 @@ impl<'a> Lowering<'a> {
         // Pass 1 — RPO walk: setstate, inputargs, lower, snapshot, union.
         for &bb in &rpo {
             let row = self.block_id.row(bb);
-            let st = match entry_state[row].as_ref().map(PackedFrameState::unpack) {
+            let packed_st = match entry_state[row].as_ref() {
                 Some(st) => st,
                 None => {
                     // No live predecessor edge reached this block.  RPO
@@ -3245,7 +3246,8 @@ impl<'a> Lowering<'a> {
                     continue;
                 }
             };
-            self.setstate(&st);
+            let st = packed_st.unpack();
+            self.restore_packed(packed_st);
             let bb_id = self.block_id[bb];
             // The startblock keeps its parameter inputargs + Input ops;
             // it is never a merge target in an acyclic body.
@@ -3267,11 +3269,11 @@ impl<'a> Lowering<'a> {
                 // Variables defined as neither an inputarg nor an op
                 // result, so `perform_register_allocation` assigns them
                 // no colour and `assembler::lookup_coloring` aborts.
-                // `self.local_var` here is exactly `setstate(&st)`'s
+                // `self.local_var` here is exactly `restore_packed`'s
                 // positional projection of the framestate entries, whose
                 // Variable cells are the same identities `getvariables`
-                // threaded into `inputargs`.
-                self.block_entry_local_var[row] = PackedLocalRow::pack(&self.link_words());
+                // threaded into `inputargs`. The Repr rides the same pack.
+                self.block_entry_local_var[row] = PackedLocalRow::pack_bindings(&self.local_var);
             }
             self.lower_block(bb)?;
             // A bounds fork or whole-enum move closes this MIR block's
@@ -3303,7 +3305,8 @@ impl<'a> Lowering<'a> {
                     *slot = None;
                 }
             }
-            exit_state[row] = Some(PackedFrameState::pack(ex.clone()));
+            let packed_ex = PackedFrameState::pack_exit(ex.clone(), &self.local_var);
+            exit_state[row] = Some(packed_ex.clone());
             // Union this exit into each model successor's entry state.
             // Successors are the just-closed exits, plus the MIR arms an
             // exception-class cascade reaches: those blocks are not MIR
@@ -3315,20 +3318,24 @@ impl<'a> Lowering<'a> {
             // as `usize::MAX`).
             let mir_succs = self.framestate_mir_successors(bb_id, &block_to_mir);
             for tmir in mir_succs {
-                // A loop-header successor keeps its pre-seeded entry
+                let trow = self.block_id.row(tmir);
+                // A loop-header successor keeps its pre-seeded Variables
                 // (Pass 0): its live-in phis are fixed, and this
                 // predecessor threads into them in pass 2.  Unioning the
                 // exit in would re-mint the phi Variables on the forward
                 // edge and lose the seed the latch must thread into.
+                // The Repr still unions (`FrameState.union` of the
+                // annotation): equal interiors keep the interior,
+                // interior vs non-interior is convert_from_to.
                 if loop_headers.get(tmir).copied().unwrap_or(false) {
+                    if let Some(header) = entry_state[trow].as_mut() {
+                        header
+                            .merge_reprs_from(&packed_ex)
+                            .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                    }
                     continue;
                 }
-                let trow = self.block_id.row(tmir);
-                let merged = match entry_state[trow]
-                    .take()
-                    .as_ref()
-                    .map(PackedFrameState::unpack)
-                {
+                let merged = match entry_state[trow].take() {
                     // First edge to reach `tmir` — `flowcontext.py`
                     // `make_next_block`, whose whole body is `newstate =
                     // state.copy()` before `SpamBlock(newstate)`.
@@ -3352,19 +3359,26 @@ impl<'a> Lowering<'a> {
                     None => {
                         let copied = ex.copy(&mut self.graph);
                         self.note_copied_block_inputs(&ex, &copied);
-                        copied
+                        packed_ex.with_copied_reprs(copied)
                     }
                     Some(prev) => {
-                        let merged = prev.union(&ex, &mut self.graph).ok_or_else(|| {
+                        let prev_fs = prev.unpack();
+                        let merged = prev_fs.union(&ex, &mut self.graph).ok_or_else(|| {
                             LowerError::Unsupported(format!(
                                 "framestate: union of predecessors failed at bb{tmir}"
                             ))
                         })?;
-                        copy_agreed_concretetypes(&prev, &ex, &merged);
-                        merged
+                        copy_agreed_concretetypes(&prev_fs, &ex, &merged);
+                        let interiors =
+                            prev.union_reprs_for_entries(&packed_ex, &merged.entries)
+                                .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let mut packed = PackedFrameState::pack(merged);
+                        packed.interiors = interiors;
+                        packed.reprs_complete = true;
+                        packed
                     }
                 };
-                entry_state[trow] = Some(PackedFrameState::pack(merged));
+                entry_state[trow] = Some(merged);
             }
         }
 
@@ -3558,7 +3572,7 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn lower_block(&mut self, mir_bb: usize) -> Result<(), LowerError> {
         let bb: &BasicBlock = &self.body.body()[mir_bb];
         let row = self.block_id.row(mir_bb);
-        self.local_var = self.hydrate_words(self.block_entry_local_var[row].unpack());
+        self.local_var = self.hydrate_row(&self.block_entry_local_var[row]);
         // `FrameState.copy` mints a fresh Variable per slot
         // (`framestate.py` `_copy` / `Variable(v)`) and leaves
         // `concretetype` unset. Stamp `Ptr(STR)` from the local's
@@ -3681,7 +3695,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// Whether `local` holds the field-only interior owner
-    /// (`InteriorPtrRepr`). Stamped from the defining rvalue
+    /// (`InteriorPtrRepr`). Stamped on the current binding
     /// (`InteriorPtrRepr.__init__`), not from [`Self::deref_only_locals`].
     pub(in crate::front::mir) fn is_field_interior_local(&self, local: usize) -> bool {
         self.field_interior_place(local).is_some()
@@ -3689,34 +3703,44 @@ impl<'a> Lowering<'a> {
 
     /// Field path stamped on `local` (`InteriorPtrRepr` offsets).
     pub(in crate::front::mir) fn field_interior_place(&self, local: usize) -> Option<&Place> {
-        self.field_interior_repr
+        self.local_var
             .get(local)
             .and_then(Option::as_ref)
+            .and_then(LocalValue::field_interior)
             .map(|repr| &repr.place)
     }
 
     /// `interior_ptr_repr_dict_key` of a scalar GC field place, or `None`
     /// when [`Self::scalar_gc_field_interior_parts`] rejects it.
+    /// Identity is `owner_id` + field + field type
+    /// (`InteriorPtrRepr.__init__` / `convert_from_to` `__dict__`).
     fn field_interior_dict_key(&self, place: &Place) -> Option<FieldInteriorDictKey> {
         let (inner, payload) = self.scalar_gc_field_interior_parts(place)?;
-        let (parent_root, field_name) = if let Some((owner, name, _, _, _)) =
-            self.resolve_adt_field(&inner.ty, payload)
-        {
-            let parent_root = tyref_class_root_with(&inner.ty, self.llbc, self.tombstoned_leaves)
-                .unwrap_or(owner);
-            (parent_root, name)
+        if let Some((owner, name, ty, owner_id, _)) = self.resolve_adt_field(&inner.ty, payload) {
+            Some(FieldInteriorDictKey {
+                owner_id,
+                owner_fallback: owner,
+                field_name: name,
+                field_ty: tyref_to_ast_string(&ty, self.llbc),
+            })
         } else if let Some((owner, name, _, _)) =
             self.opaque_scalar_field(&inner.ty, &place.ty, payload)
         {
-            (owner, name)
+            Some(FieldInteriorDictKey {
+                owner_id: None,
+                owner_fallback: owner,
+                field_name: name,
+                field_ty: tyref_to_ast_string(&place.ty, self.llbc),
+            })
         } else {
             let (_, field_idx) = indexed_field_parts(payload)?;
-            (format!("opaque#{field_idx}"), format!("__pos_{field_idx}"))
-        };
-        Some(FieldInteriorDictKey {
-            parent_root,
-            field_name,
-        })
+            Some(FieldInteriorDictKey {
+                owner_id: None,
+                owner_fallback: format!("opaque#{field_idx}"),
+                field_name: format!("__pos_{field_idx}"),
+                field_ty: tyref_to_ast_string(&place.ty, self.llbc),
+            })
+        }
     }
 
     fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<FieldInteriorRepr> {
@@ -3740,128 +3764,40 @@ impl<'a> Lowering<'a> {
         ))
     }
 
-    /// Stamp `InteriorPtrRepr` from the defining rvalue (`rtype_getattr`
-    /// interior result is the parent). A copy inherits the Repr and
-    /// returns the parent Variable so the caller can skip `resolve_operand`
-    /// (that path getfields for today's scalar escape ABI). Different dict
-    /// keys are `convert_from_to` `NotImplemented`.
+    /// Stamp `InteriorPtrRepr` on the dest binding (`STORE_FAST`). The
+    /// interior result is the parent (`rtype_getattr`). A copy inherits
+    /// the Repr. Sequential reuse overwrites; conversion happens only at
+    /// joins (`FrameState.union` / `convert_from_to`).
     fn apply_field_interior_rvalue(
         &mut self,
         mir_bb: usize,
         dest: usize,
         rvalue: &Rvalue,
-    ) -> Result<Option<Variable>, LowerError> {
-        if dest >= self.field_interior_repr.len() {
-            return Ok(None);
+    ) -> Result<bool, LowerError> {
+        if dest >= self.local_var.len() {
+            return Ok(false);
         }
-        let incoming = self.field_interior_repr[dest]
-            .as_ref()
-            .map(|repr| repr.dict_key.clone());
         if let Some(repr) = self.field_interior_repr_from_ref(rvalue) {
-            if let Some(existing) = incoming.as_ref()
-                && existing != &repr.dict_key
-            {
-                return Err(self.interior_convert_from_to_error(mir_bb, dest));
-            }
-            self.field_interior_repr[dest] = Some(repr);
-            return Ok(None);
+            let Rvalue::Ref { place, .. } = rvalue else {
+                return Ok(false);
+            };
+            let (inner, _) = self.scalar_gc_field_interior_parts(place).ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: field-interior local {dest} lost its owner"
+                ))
+            })?;
+            let owner = self.resolve_place(mir_bb, clone_place(inner))?;
+            self.local_var[dest] = Some(LocalValue::FieldInterior(owner, repr));
+            return Ok(true);
         }
         if let Some(src) = whole_local_copy_source(rvalue)
-            && let Some(src_repr) = self
-                .field_interior_repr
-                .get(src)
-                .and_then(Option::as_ref)
-                .cloned()
+            && let Some(LocalValue::FieldInterior(parent, repr)) =
+                self.local_var.get(src).cloned().flatten()
         {
-            if let Some(existing) = incoming.as_ref()
-                && existing != &src_repr.dict_key
-            {
-                return Err(self.interior_convert_from_to_error(mir_bb, dest));
-            }
-            self.field_interior_repr[dest] = Some(src_repr);
-            let parent = self.defined_local(mir_bb, src)?;
-            return Ok(Some(parent));
+            self.local_var[dest] = Some(LocalValue::FieldInterior(parent, repr));
+            return Ok(true);
         }
-        if incoming.is_some() {
-            return Err(self.interior_convert_from_to_error(mir_bb, dest));
-        }
-        Ok(None)
-    }
-
-    /// Prefill [`Self::field_interior_repr`] from defining rvalues so a
-    /// use lowered before its Assign still getfields (`InteriorPtrRepr`
-    /// on the local, not a use-scan). Parameters keep the incoming
-    /// `STORE_FAST` word until the body Assign stamps them
-    /// ([`is_parameter_local`]).
-    fn install_field_interior_reprs(&mut self) {
-        let n = self.body.locals.locals.len();
-        if n == 0 {
-            return;
-        }
-        let forward_blocks = forward_reachable_mask(self.llbc, self.body);
-        for (bb_idx, bb) in self.body.body().iter().enumerate() {
-            if !forward_blocks[bb_idx] {
-                continue;
-            }
-            for stmt in &bb.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let PlaceKind::Local(dest) = place.kind else {
-                    continue;
-                };
-                let dest = dest as usize;
-                if dest >= n || is_parameter_local(self.body, dest) {
-                    continue;
-                }
-                if let Some(repr) = self.field_interior_repr_from_ref(rvalue) {
-                    match &self.field_interior_repr[dest] {
-                        Some(existing) if existing.dict_key != repr.dict_key => {}
-                        _ => self.field_interior_repr[dest] = Some(repr),
-                    }
-                }
-            }
-        }
-        let mut progress = true;
-        while progress {
-            progress = false;
-            for (bb_idx, bb) in self.body.body().iter().enumerate() {
-                if !forward_blocks[bb_idx] {
-                    continue;
-                }
-                for stmt in &bb.statements {
-                    let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                        continue;
-                    };
-                    let PlaceKind::Local(dest) = place.kind else {
-                        continue;
-                    };
-                    let dest = dest as usize;
-                    if dest >= n || is_parameter_local(self.body, dest) {
-                        continue;
-                    }
-                    let Some(src) = whole_local_copy_source(rvalue) else {
-                        continue;
-                    };
-                    let Some(src_repr) = self
-                        .field_interior_repr
-                        .get(src)
-                        .and_then(Option::as_ref)
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    match &self.field_interior_repr[dest] {
-                        None => {
-                            self.field_interior_repr[dest] = Some(src_repr);
-                            progress = true;
-                        }
-                        Some(existing) if existing.dict_key == src_repr.dict_key => {}
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
+        Ok(false)
     }
 
     /// Whether this Assign dest gets a deref-only representation.
@@ -4038,7 +3974,7 @@ impl<'a> Lowering<'a> {
     /// that built [`Self::deref_only_locals`]. A deref-only `Rvalue::Ref`
     /// of `*p` for a raw primitive pointer enters
     /// [`Self::scalar_address_locals`] (`cast_ptr_to_adr`). Field-only
-    /// interiors are stamped by [`Self::install_field_interior_reprs`].
+    /// interiors are stamped on the binding ([`LocalValue::FieldInterior`]).
     fn install_deref_only_representations(&mut self) {
         let forward_blocks = forward_reachable_mask(self.llbc, self.body);
         for (bb_idx, bb) in self.body.body().iter().enumerate() {
@@ -4488,10 +4424,7 @@ impl<'a> Lowering<'a> {
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
-                if let Some(parent) =
-                    self.apply_field_interior_rvalue(mir_bb, dest_local, &rvalue)?
-                {
-                    self.local_var[dest_local] = Some(LocalValue::One(parent));
+                if self.apply_field_interior_rvalue(mir_bb, dest_local, &rvalue)? {
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
@@ -5611,6 +5544,12 @@ impl<'a> Lowering<'a> {
                 self.local_holds_str_view(local_idx),
             );
             self.merge_list_view_state(target_bb, local_idx, self.local_holds_list_view(local_idx));
+            let incoming =
+                local_interior_merge(self.local_var.get(local_idx).and_then(|slot| slot.as_ref()));
+            let trow = self.block_id.row(target_bb);
+            self.block_entry_local_var[trow]
+                .merge_interior(local_idx, incoming)
+                .map_err(|_| self.interior_convert_from_to_error(from_bb, local_idx))?;
             args.push(var);
         }
         Ok(args)

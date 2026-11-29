@@ -41544,12 +41544,16 @@ fn interior_u8() -> serde_json::Value {
 }
 
 pub(in crate::front::mir) fn interior_adt(id: u64) -> serde_json::Value {
+    interior_adt_with(id, vec![])
+}
+
+fn interior_adt_with(id: u64, type_args: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({
         "Adt": {
             "id": id,
             "generics": {
                 "regions": [],
-                "types": [],
+                "types": type_args,
                 "const_generics": [],
                 "trait_refs": []
             }
@@ -41953,6 +41957,14 @@ pub(in crate::front::mir) fn interior_bb(
 
 pub(in crate::front::mir) fn interior_return() -> serde_json::Value {
     serde_json::json!({"span": interior_span(), "kind": "Return"})
+}
+
+/// Empty `Return` block. A `*p` join must `Goto` here rather than be
+/// `Return` itself: `FunDecl::unstructured` runs `duplicate_return`,
+/// which copies a `Return` block onto every predecessor `Goto` and
+/// would erase the join (`FrameState.union` / `convert_from_to`).
+fn interior_trailing_return() -> serde_json::Value {
+    interior_bb(vec![], interior_return())
 }
 
 fn interior_unwind() -> serde_json::Value {
@@ -47260,8 +47272,9 @@ fn phi_of_same_field_of_two_parents_getfields_join() {
                     interior_place(0, &i64_ty),
                     interior_use(interior_deref(4, &mut_i64, &i64_ty)),
                 )],
-                interior_return(),
+                interior_goto(4),
             ),
+            interior_trailing_return(),
         ],
     );
     let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
@@ -47339,8 +47352,9 @@ fn phi_of_two_different_fields_is_unsupported() {
                     interior_place(0, &i64_ty),
                     interior_use(interior_deref(3, &mut_i64, &i64_ty)),
                 )],
-                interior_return(),
+                interior_goto(4),
             ),
+            interior_trailing_return(),
         ],
     );
     let llbc = llbc_with_types("fixture", vec![gc_obj_xy_decl()], vec![caller]);
@@ -47355,6 +47369,351 @@ fn phi_of_two_different_fields_is_unsupported() {
         }
         other => panic!("expected Unsupported, got {other:?}"),
     }
+}
+
+fn assert_interior_convert_from_to(err: super::LowerError) {
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("convert_from_to"),
+                "expected convert_from_to, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// Monotonic [`Lowering::lower`] in a chosen block order (`BlockOrder`).
+fn lower_unstructured_order(
+    llbc: &Llbc,
+    name: &str,
+    order: super::BlockOrder,
+) -> Result<FunctionGraph, super::LowerError> {
+    let fd = llbc
+        .local_fn(name)
+        .ok_or_else(|| super::LowerError::FunctionNotFound(name.to_string()))?;
+    let body = fd
+        .unstructured()
+        .ok_or_else(|| super::LowerError::Unsupported("no unstructured body".to_string()))?;
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let root_state = super::RootStackState::new(llbc);
+    let root_stack = super::RootStackAnalyzer::new(llbc, &root_state);
+    let mut lowering = super::Lowering::new(
+        llbc,
+        name.into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        fd.generics.as_ref(),
+        &dont_look_inside,
+        &tombstoned,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &root_stack,
+        false,
+        false,
+    )?;
+    lowering.lower(order)?;
+    Ok(lowering.graph)
+}
+
+/// `p = &obj.x; a = *p; p = &obj.y; b = *p`. Sequential `STORE_FAST`
+/// overwrites the binding (`flowcontext.py` `STORE_FAST`); each deref
+/// getfields its own field. No conversion.
+#[test]
+fn sequential_reuse_of_one_local_for_two_fields() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_x = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let field_y = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 1);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "seq_two_fields",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("a"), &i64_ty),
+            interior_local(4, Some("b"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_field_borrow(p_place.clone(), field_x),
+                interior_assign(
+                    interior_place(3, &i64_ty),
+                    interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                ),
+                assign_mut_field_borrow(p_place, field_y),
+                interior_assign(
+                    interior_place(4, &i64_ty),
+                    interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    serde_json::json!({"BinaryOp": [
+                        "Add",
+                        interior_copy(interior_place(3, &i64_ty)),
+                        interior_copy(interior_place(4, &i64_ty))
+                    ]}),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_xy_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "seq_two_fields")
+        .expect("sequential p = &obj.x; *p; p = &obj.y; *p");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let x_reads = field_reads_named(&ops, "x");
+    let y_reads = field_reads_named(&ops, "y");
+    assert_eq!(x_reads.len(), 1, "first *p must getfield x; ops={ops:?}");
+    assert_eq!(y_reads.len(), 1, "second *p must getfield y; ops={ops:?}");
+    let x_base = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { field, base, .. } if field.name == "x" => Some(base),
+        _ => None,
+    });
+    let y_base = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { field, base, .. } if field.name == "y" => Some(base),
+        _ => None,
+    });
+    assert_eq!(
+        x_base,
+        Some(obj),
+        "first *p must getfield obj.x; ops={ops:?}"
+    );
+    assert_eq!(
+        y_base,
+        Some(obj),
+        "second *p must getfield obj.y; ops={ops:?}"
+    );
+    let add_uses_both = ops.iter().any(|op| match &op.kind {
+        OpKind::BinOp { lhs, rhs, .. } => {
+            (lhs == x_reads[0] && rhs == y_reads[0]) || (lhs == y_reads[0] && rhs == x_reads[0])
+        }
+        _ => false,
+    });
+    assert!(
+        add_uses_both,
+        "return must add the two field values; ops={ops:?}"
+    );
+}
+
+/// `p = get_ref(); old = *p; p = &obj.field; old + *p`. The call dest is
+/// a later field borrow (`STORE_FAST`); the call itself is the callee's
+/// result (`FunctionsPBCRepr.call`), not convert_from_to.
+#[test]
+fn call_dest_later_reused_for_field_borrow_is_accepted() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "call_then_borrow",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("old"), &i64_ty),
+        ],
+        vec![
+            interior_bb(vec![], interior_call(1, vec![], p_place.clone(), 2, 1)),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &i64_ty),
+                        interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                    ),
+                    assign_mut_field_borrow(p_place, field_place),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        serde_json::json!({"BinaryOp": [
+                            "Add",
+                            interior_copy(interior_place(3, &i64_ty)),
+                            interior_copy(interior_deref(2, &mut_i64, &i64_ty))
+                        ]}),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let get_ref = interior_opaque(1, &["fixture", "get_ref"], vec![], mut_i64);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_i64_field_decl()],
+        vec![caller, get_ref],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_then_borrow")
+        .expect("call dest later reused as &obj.field");
+    let ops = graph_ops(&graph);
+    let reads = field_reads_named(&ops, "field");
+    assert_eq!(
+        reads.len(),
+        1,
+        "only the post-assign *p getfields obj.field; ops={ops:?}"
+    );
+    let field_base = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { field, base, .. } if field.name == "field" => Some(base),
+        _ => None,
+    });
+    assert!(
+        field_base.is_some_and(|base| {
+            graph
+                .blocks
+                .iter()
+                .any(|block| block.inputargs.iter().any(|ia| ia == base))
+        }),
+        "post-assign *p must getfield the parent; ops={ops:?}"
+    );
+}
+
+fn param_vs_interior_join_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let obj_ty = interior_adt(0);
+    let shared_i64 = shared_ref(&i64_ty);
+    let shared_obj = shared_ref(&obj_ty);
+    let field_place = interior_field(3, &shared_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &shared_i64);
+    let caller = interior_caller(
+        "param_vs_interior",
+        3,
+        vec![bool_ty.clone(), shared_i64.clone(), shared_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("p"), &shared_i64),
+            interior_local(3, Some("obj"), &shared_obj),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 2, 1),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(2, &shared_i64, &i64_ty)),
+                )],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![assign_shared_field_borrow(p_place, field_place)],
+                interior_goto(1),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller])
+}
+
+/// `if cond { p = &obj.field }; *p` with `p` a parameter. The join of the
+/// incoming parameter and the interior is `convert_from_to` (`FrameState.union`).
+#[test]
+fn param_vs_interior_join_is_unsupported() {
+    let llbc = param_vs_interior_join_llbc();
+    let err = crate::test_support::lower_function(&llbc, "param_vs_interior")
+        .expect_err("join of parameter and interior must be convert_from_to");
+    assert_interior_convert_from_to(err);
+    for order in [
+        super::BlockOrder::Linear,
+        super::BlockOrder::ReversePostorder,
+    ] {
+        let err = lower_unstructured_order(&llbc, "param_vs_interior", order)
+            .expect_err("monotonic join of parameter and interior must be convert_from_to");
+        assert_interior_convert_from_to(err);
+    }
+}
+
+/// Same class root + field name, different `owner_id` (`resolve_adt_field`).
+/// `Holder<i64>` vs `Holder<f64>` of unused `T` share the field type; the
+/// join is still `convert_from_to` (`InteriorPtrRepr.__init__` identity).
+#[test]
+fn same_root_and_field_name_different_layouts_are_unequal_keys() {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let holder_i64 = interior_adt_with(0, vec![interior_i64()]);
+    let holder_f64 = interior_adt_with(0, vec![interior_f64()]);
+    let shared_i64_holder = shared_ref(&holder_i64);
+    let shared_f64_holder = shared_ref(&holder_f64);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_a = interior_field(2, &shared_i64_holder, &holder_i64, &i64_ty, 0);
+    let field_b = interior_field(3, &shared_f64_holder, &holder_f64, &i64_ty, 0);
+    let p_place = interior_place(4, &mut_i64);
+    let caller = interior_caller(
+        "phi_holder_layouts",
+        3,
+        vec![
+            bool_ty.clone(),
+            shared_i64_holder.clone(),
+            shared_f64_holder.clone(),
+        ],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("a"), &shared_i64_holder),
+            interior_local(3, Some("b"), &shared_f64_holder),
+            interior_local(4, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 1, 2),
+            ),
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_a)],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place, field_b)],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(4, &mut_i64, &i64_ty)),
+                )],
+                interior_goto(4),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let holder = interior_struct(
+        0,
+        &["fixture", "Holder"],
+        &[("field", i64_ty)],
+        8,
+        &[0],
+        false,
+    );
+    let llbc = llbc_with_types("fixture", vec![holder], vec![caller]);
+    let err = crate::test_support::lower_function(&llbc, "phi_holder_layouts")
+        .expect_err("Holder<i64>.field vs Holder<f64>.field must be convert_from_to");
+    assert_interior_convert_from_to(err);
 }
 
 /// `p = &block.capacity; return *p` of a declared two-field GcArray

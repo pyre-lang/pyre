@@ -11614,7 +11614,7 @@ fn reject_rust_heap_string_attr_call(lo: &Lowering<'_>) -> Result<(), LowerError
 
 /// Order in which [`Lowering::lower`] walks the MIR basic blocks.
 #[derive(Clone, Copy)]
-enum BlockOrder {
+pub(in crate::front::mir) enum BlockOrder {
     /// Plain MIR index order (`0..len`) — the default.
     Linear,
     /// Reverse-postorder of the CFG — the fallback used only for bodies

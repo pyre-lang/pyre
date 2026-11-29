@@ -1,4 +1,45 @@
+use super::FieldInteriorDictKey;
 use crate::front::mir::tests::fixture_llbc;
+
+/// `pairtype(InteriorPtrRepr, InteriorPtrRepr).convert_from_to` compares
+/// the full Repr (`InteriorPtrRepr.__init__`: `_ptrtype`, `parentptrtype`,
+/// `resulttype`, offsets). `owner_id` is the concrete layout
+/// (`resolve_adt_field`); class root + name alone is not the key.
+#[test]
+fn field_interior_dict_key_uses_owner_id_field_and_type() {
+    let i64_id = majit_ir::descr::StructId::from_canonical_spelling("fixture::Holder<i64>");
+    let f64_id = majit_ir::descr::StructId::from_canonical_spelling("fixture::Holder<f64>");
+    assert_ne!(
+        i64_id, f64_id,
+        "Holder<i64> and Holder<f64> must mint distinct layout ids"
+    );
+    let key = |owner_id: Option<majit_ir::descr::StructId>| FieldInteriorDictKey {
+        owner_id,
+        owner_fallback: "fixture::Holder".to_string(),
+        field_name: "field".to_string(),
+        field_ty: "i64".to_string(),
+    };
+    let same_layout = key(Some(i64_id));
+    assert_eq!(same_layout, key(Some(i64_id)));
+    assert_ne!(
+        key(Some(i64_id)),
+        key(Some(f64_id)),
+        "same root + field name + field type, different owner_id"
+    );
+    assert_ne!(
+        key(Some(i64_id)),
+        key(None),
+        "a concrete layout is not the opaque fallback"
+    );
+    assert_eq!(key(None), key(None));
+    let other_ty = FieldInteriorDictKey {
+        owner_id: Some(i64_id),
+        owner_fallback: "fixture::Holder".to_string(),
+        field_name: "field".to_string(),
+        field_ty: "f64".to_string(),
+    };
+    assert_ne!(key(Some(i64_id)), other_ty);
+}
 
 #[test]
 fn liveness_marks_loop_carried_index_local_as_live_in() {

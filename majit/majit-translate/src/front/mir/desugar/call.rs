@@ -87,9 +87,6 @@ impl<'a> Lowering<'a> {
                 )));
             }
         };
-        if self.is_field_interior_local(dest_local) {
-            return Err(self.interior_convert_from_to_error(mir_bb, dest_local));
-        }
         self.clear_atomic_slots(dest_local);
         // A declared-Never callee (`assert_failed`, `panic_fmt`, a
         // `-> !` helper) is a Rust abort. Upstream that is `ll_assert`
