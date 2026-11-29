@@ -1334,23 +1334,10 @@ impl RPythonTyper {
         hop: &HighLevelOp,
         varmapping: &mut HashMap<Variable, Hlvalue>,
     ) -> Result<(), TyperError> {
-        // rtyper.py `translate_hl_to_ll` always `hop.dispatch()` first.
-        // Void analysers bind Impossible (`consider_op` of None); the
-        // call typer still emits `direct_call` and then returns None
-        // (`rpbc.py` FunctionReprBase.call, `r_result is
-        // impossible_repr`). Skipping dispatch here dropped those
-        // calls, so look-inside callees were never pending graphs.
-        // Dead Result::Err CASTs are also Impossible; they are
-        // `simple_call` of `__cast_instance_intrinsic` and
-        // `rtype_cast_instance_intrinsic` returns None. Other
-        // Impossible ops (getattr of an unfollowed arm) have no
-        // side effects — skip dispatch, then `translate_no_return_value`.
-        if matches!(hop.s_result.borrow().as_ref(), Some(SomeValue::Impossible))
-            && !matches!(hop.spaceop.opname.as_str(), "simple_call" | "call_args")
-        {
-            hop.exception_cannot_occur()?;
-            return self.translate_no_return_value(hop);
-        }
+        // RPython `RPythonTyper.translate_hl_to_ll` dispatches every
+        // operation before interpreting a `None` result as no return value.
+        // Impossible is also the annotation of a successful void operation,
+        // so dispatch must retain its stores and exception bookkeeping.
         let resultvar = hop.dispatch()?;
 
         // rtyper.py:437-441 exception-catch audit.
@@ -8589,9 +8576,10 @@ mod tests {
     }
 
     #[test]
-    fn translate_hl_to_ll_impossible_getattr_skips_dispatch() {
-        // getattr of an unfollowed arm is Impossible and has no side
-        // effects: skip dispatch, then `translate_no_return_value`.
+    fn translate_hl_to_ll_impossible_getattr_reaches_dispatch() {
+        // RPython `RPythonTyper.translate_hl_to_ll` dispatches first even
+        // when the result annotation is Impossible. An empty getattr has no
+        // rtype binding, so reaching dispatch is observable as an error.
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = Rc::new(RPythonTyper::new(&ann));
         rtyper.initialize_exceptiondata().unwrap();
@@ -8599,16 +8587,18 @@ mod tests {
         result_var
             .annotation
             .replace(Some(Rc::new(SomeValue::Impossible)));
-        let observer = result_var.clone();
         let spaceop =
             SpaceOperation::new("getattr".to_string(), vec![], Hlvalue::Variable(result_var));
         let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
         *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
-        rtyper
+        let err = rtyper
             .translate_hl_to_ll(&hop, &mut HashMap::new())
-            .unwrap();
-        assert_eq!(observer.concretetype(), Some(LowLevelType::Void));
+            .expect_err("empty getattr must dispatch");
+        assert!(
+            err.to_string().contains("getattr"),
+            "error message did not mention opname: {err}"
+        );
     }
 
     #[test]

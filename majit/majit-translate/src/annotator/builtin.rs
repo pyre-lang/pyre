@@ -59,7 +59,7 @@ use super::model::{
     SomeUnicodeCodePoint, SomeUnicodeString, SomeValue, SomeWeakRef, s_impossible_value, s_none,
     union, unionof,
 };
-use crate::flowspace::model::{ConstValue, Hlvalue};
+use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
@@ -2282,51 +2282,6 @@ fn path_parent_leaf(path: &str) -> String {
         .next()
         .unwrap_or(stripped.as_ref())
         .to_string()
-}
-
-/// rustc/Charon emit every match-arm downcast in one block, then
-/// switch. `try_wrap_constant_enum_cast` of a constant onto the wrong
-/// variant is Impossible; `consider_op` raises `BlockedInference`
-/// (`annrpython.py`). Swallowing that SimpleCall (`HarmlesslySwallowed`)
-/// skips the block's remaining live ops and exits, so the return var
-/// stays unannotated (`force_return_var_annotation` seeds Impossible).
-/// Binding Impossible and continuing lets the live arm rtype.
-/// `Result::Ok` of a success payload stays live (`try_wrap`). Dest must
-/// be a harvested enum variant or rustc `Result`/`Option` so a struct
-/// recast is not classified dead. Keyed on dest variant identity, not
-/// `getorbuild` / `fromcache` names.
-pub(crate) fn simple_call_is_dead_enum_variant_cast(
-    bk: &Bookkeeper,
-    args: &[Hlvalue],
-    operand: &SomeValue,
-) -> bool {
-    if args.len() != 3 {
-        return false;
-    }
-    let dest = match &args[2] {
-        Hlvalue::Constant(c) => match c.value.as_pystr() {
-            Some(s) => s,
-            None => return false,
-        },
-        _ => return false,
-    };
-    let Some((parent, dest_leaf)) = dest_enum_variant(dest) else {
-        return false;
-    };
-    if !operand.is_constant() {
-        return false;
-    }
-    let variant_name = format!("{parent}::{dest_leaf}");
-    if bk.discriminant_of_variant_name(&variant_name).is_none() {
-        return false;
-    }
-    if path_parent_leaf(parent) == "Result" && dest_leaf == "Ok" {
-        return false;
-    }
-    match operand_type_leaf(operand) {
-        Some(op_leaf) => op_leaf != dest_leaf,
-        None => path_parent_leaf(parent) == "Result" && dest_leaf == "Err",
-    }
 }
 
 fn operand_class_name(operand: &SomeValue) -> Option<String> {
@@ -5389,84 +5344,24 @@ mod tests {
         );
     }
 
+    /// The former dead-variant classifier turned this Impossible result
+    /// into permission for `flowin` to continue. RPython
+    /// `RPythonAnnotator.flowin` instead stops on the BlockedInference;
+    /// keep the cast result Impossible and let that control flow stand.
     #[test]
-    fn simple_call_is_dead_enum_variant_cast_of_constant_ok() {
-        use crate::flowspace::model::{ConstValue, Constant, Hlvalue, Variable};
-        use std::collections::HashMap;
-
+    fn dead_result_variant_cast_remains_impossible() {
         let bk = bk();
-        let fn_ = Hlvalue::Constant(Constant::new(ConstValue::Int(0)));
-        let operand = Hlvalue::Variable(Variable::named("ok"));
-        let dest_err = Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-            "core::result::Result<SpaceCacheInstance,CacheError<Never>>::Err",
-        )));
-        let args_err = vec![fn_.clone(), operand.clone(), dest_err];
-        let mut s_ok = SomeValue::Integer(SomeInteger::new(true, false));
-        s_ok.set_const_box(Constant::new(ConstValue::Int(7)));
-        assert!(
-            simple_call_is_dead_enum_variant_cast(&bk, &args_err, &s_ok),
-            "constant payload CAST to Result::Err is the dead downcast"
-        );
-
-        let dest_ok = Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-            "core::result::Result<SpaceCacheInstance,CacheError<Never>>::Ok",
-        )));
-        let args_ok = vec![fn_.clone(), operand.clone(), dest_ok];
-        assert!(
-            !simple_call_is_dead_enum_variant_cast(&bk, &args_ok, &s_ok),
-            "CAST to Result::Ok is the live downcast"
-        );
-
-        let s_nonconst = SomeValue::Integer(SomeInteger::new(true, false));
-        assert!(
-            !simple_call_is_dead_enum_variant_cast(&bk, &args_err, &s_nonconst),
-            "non-constant operand is not the dead wrap"
-        );
-
-        let mut by_disc = HashMap::new();
-        by_disc.insert(0, "ClassDictStrategy".to_string());
-        by_disc.insert(1, "SysState".to_string());
-        let mut enum_map = HashMap::new();
-        enum_map.insert("SpaceCacheInstance".to_string(), by_disc);
-        bk.set_enum_variant_by_discriminant(Rc::new(enum_map));
-        let cdef = Some(ClassDef::new_standalone(
-            "objspace::std::classdict::ClassDictStrategy",
-            None,
+        let mut payload = SomeValue::Integer(SomeInteger::new(true, false));
+        payload.set_const_box(crate::flowspace::model::Constant::new(
+            crate::flowspace::model::ConstValue::Int(7),
         ));
-        let mut s_strategy = SomeValue::Instance(SomeInstance::new(
-            cdef,
-            false,
-            std::collections::BTreeMap::new(),
+        let mut err_dest = crate::annotator::model::s_str0();
+        err_dest.set_const_box(crate::flowspace::model::Constant::new(
+            crate::flowspace::model::ConstValue::byte_str("core::result::Result<i32, E>::Err"),
         ));
-        s_strategy.set_const_box(Constant::new(ConstValue::Int(1)));
-        let dest_sys = Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-            "baseobjspace::SpaceCacheInstance::SysState",
-        )));
-        let args_sys = vec![fn_.clone(), operand.clone(), dest_sys];
-        assert!(
-            simple_call_is_dead_enum_variant_cast(&bk, &args_sys, &s_strategy),
-            "constant ClassDictStrategy CAST to SysState is the dead downcast"
-        );
-        let dest_cls = Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-            "baseobjspace::SpaceCacheInstance::ClassDictStrategy",
-        )));
-        let args_cls = vec![fn_, operand, dest_cls];
-        assert!(
-            !simple_call_is_dead_enum_variant_cast(&bk, &args_cls, &s_strategy),
-            "CAST to SpaceCacheInstance::ClassDictStrategy is the live downcast"
-        );
-        let dest_struct = Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-            "baseobjspace::RetainedSpaceCache",
-        )));
-        let args_struct = vec![
-            Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
-            Hlvalue::Variable(Variable::named("ok")),
-            dest_struct,
-        ];
-        assert!(
-            !simple_call_is_dead_enum_variant_cast(&bk, &args_struct, &s_strategy),
-            "a struct recast is not a dead enum downcast"
-        );
+        let out = cast_instance_intrinsic(&bk, &[Some(payload), Some(err_dest)], &HashMap::new())
+            .expect("cast Result::Err");
+        assert!(matches!(out, SomeValue::Impossible), "got {out:?}");
     }
 
     /// `a::Result<i32,E>::Ok` and `b::Result::Ok` share `(Result, Ok)`
