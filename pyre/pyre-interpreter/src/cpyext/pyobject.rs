@@ -488,12 +488,15 @@ pub(super) fn as_pyobj_existing(w_obj: PyObjectRef) -> *mut CPyObject {
 /// that call.  The owned C reference keeps the lifeline reachable without
 /// keeping its referent alive.
 pub(super) fn remember_weakref_lifeline(w_obj: PyObjectRef, lifeline: PyObjectRef) {
-    let raw = as_pyobj(w_obj);
+    // `w_obj` / `lifeline` are livevars across `as_pyobj` (`framework.py`
+    // `push_roots` / `pop_roots`): realizing the referent's mirror may
+    // collect, and the C-stack copies would then be pre-move words.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_obj, lifeline]);
+    let raw = as_pyobj(pyre_object::gc_roots::shadow_stack_get(base));
     if raw.is_null() {
         return;
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[w_obj, lifeline]);
     let lifeline_raw = make_ref(pyre_object::gc_roots::shadow_stack_get(base + 1));
     let mut blocks = BLOCK_SIZES.lock();
     let Some(block) = blocks.get_mut(&(raw as usize)) else {

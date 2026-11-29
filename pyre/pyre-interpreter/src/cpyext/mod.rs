@@ -510,13 +510,16 @@ pub fn load_extension_module(
     spec: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _load_guard = extension_load_lock();
+    // `spec` is a livevar across `initialize` (`framework.py` `push_roots` /
+    // `pop_roots`): the first-load type mirrors and singletons may collect.
+    // The pin in `create_dynamic` does not cover this new local.
+    let spec_roots = pyre_object::gc_roots::push_roots();
+    let spec_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = spec_roots.pin_root(spec);
     ensure_linked();
     initialize();
     // `c_dlopen` / `c_dlsym` release the GIL. Reload `spec` from its slot
     // after each collecting call.
-    let spec_roots = pyre_object::gc_roots::push_roots();
-    let spec_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = spec_roots.pin_root(spec);
     // Resolve PyPy's path cache before a second `dlopen` of the same file.
     if let Some(handle) = cached_extension_handle(path) {
         // `create_extension_module` takes the CFFI branch before it reaches the

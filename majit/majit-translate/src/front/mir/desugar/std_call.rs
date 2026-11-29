@@ -7948,10 +7948,100 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Length word already in this frame for window data `data`, or a
+    /// FatLen sibling of the FatData / `cast_int_to_ptr` producer.
+    /// Window length is `rffi.get_nonmovingbuffer`'s integer
+    /// (`jtransform.py` `rewrite_op_getarraysize` is the GcArray rewrite).
+    fn window_len_of_data_word(&mut self, bb_id: BlockId, data: &Variable) -> Option<Variable> {
+        if let Some(len) = self.window_len_companion(data) {
+            return Some(len);
+        }
+        if let Some(len) = self.fat_component(bb_id, data, crate::model::VecFieldPart::FatLen) {
+            return Some(len);
+        }
+        if let Some(len) =
+            self.window_fat_component(bb_id, data, crate::model::VecFieldPart::FatLen)
+        {
+            return Some(len);
+        }
+        let owner = self.fat_owner_of_window_data(data)?;
+        if let Some(len) = self.window_len_companion(&owner) {
+            return Some(len);
+        }
+        let len = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(len.clone()),
+            kind: OpKind::FieldRead {
+                base: owner,
+                field: FieldDescriptor::new("len", None)
+                    .with_vec_part(crate::model::VecFieldPart::FatLen)
+                    .with_owner_declared_gc(Some(false)),
+                ty: ValueType::Int,
+                pure: false,
+            },
+        });
+        Some(len)
+    }
+
+    /// Fat SSA whose data word is `data` (a FatData read, or CCHARP from
+    /// `cast_int_to_ptr` of one).
+    fn fat_owner_of_window_data(&self, data: &Variable) -> Option<Variable> {
+        let mut current = data.clone();
+        let mut visited: Vec<u64> = Vec::new();
+        for _ in 0..8 {
+            if visited.contains(&current.id()) {
+                return None;
+            }
+            visited.push(current.id());
+            if let Some(orig) = self.cast_ptr_to_int_src.get(&current) {
+                current = orig.clone();
+                continue;
+            }
+            let (block_id, idx) = crate::front::mir::resolve_to_producer_op(&self.graph, &current)?;
+            let op = self
+                .graph
+                .blocks
+                .iter()
+                .find(|block| block.id == block_id)
+                .and_then(|block| block.operations.get(idx))?;
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => {
+                    current = operand.clone();
+                }
+                OpKind::FieldRead { base, field, .. }
+                    if field.vec_part == Some(crate::model::VecFieldPart::FatData) =>
+                {
+                    return Some(base.clone());
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_int_to_ptr")
+                    || segments.last().map(String::as_str) == Some("cast_ptr_to_int") =>
+                {
+                    let src = args
+                        .iter()
+                        .rev()
+                        .find_map(crate::model::LinkArg::as_variable)?;
+                    current = src.clone();
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Length of a slice that is not a fat `Box<[T]>` field. A string-byte
-    /// view is `__strlen`; a list view is `__len`; a declared virtualizable
-    /// array is `arraylen_vable` (the field read must be unmarked); every
-    /// other slice is `ArrayLen`.
+    /// view is `__strlen`; a list view is `__len`; a window data word is
+    /// the pair length (`rffi.get_nonmovingbuffer`); a declared
+    /// virtualizable array is `arraylen_vable` (the field read must be
+    /// unmarked); every other slice is `ArrayLen` (`jtransform.py`
+    /// `rewrite_op_getarraysize`).
     pub(in crate::front::mir) fn emit_slice_len(
         &mut self,
         bb_id: BlockId,
@@ -7961,6 +8051,14 @@ impl<'a> Lowering<'a> {
         array_type_id: Option<String>,
     ) -> Variable {
         self.release_declared_vable_array_address(base);
+        // Object-pointer slices keep `ArrayLen` of the `[PyObject]`
+        // GcArray (`slice_object_array_type_id`). A CCHARP / FatData
+        // receiver is the window data word.
+        if !is_string_byte_view && !is_list_view && array_type_id.is_none() {
+            if let Some(len) = self.window_len_of_data_word(bb_id, base) {
+                return len;
+            }
+        }
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);

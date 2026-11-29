@@ -263,6 +263,12 @@ CHARON_ARGS = [
     # reads.
     "--include",
     "rustpython_compiler_core::bytecode::_",
+    # `rustpython_sre_engine` is the regex engine `_sre` drives
+    # (`rsre_core.py`, which the JIT traces). Its items stay
+    # `opacity: Foreign` / `body: "Opaque"` unless included, so
+    # `interp_sre` cannot lift `Request::new` / `StrDrive` / `State`.
+    "--include",
+    "rustpython_sre_engine::_",
     # `rustpython_wtf8::CodePoint` items a crate reaches otherwise stay
     # `opacity: Foreign` / `kind: Opaque` / `body: "Opaque"`, so the
     # translator cannot read `value: u32` or the inherent methods

@@ -6412,6 +6412,27 @@ impl CallControl {
         field_name: &str,
     ) -> Option<crate::model::ImmutableRank> {
         let owner = owner_root?;
+        if let Some(rank) = self.rank_for_owner_spelling(owner, field_name) {
+            return Some(rank);
+        }
+        // `rclass.py _immutable_fields_` / `InstanceRepr._setup_repr`: the
+        // list is a class attribute. A Rust generic instantiation
+        // (`CodeObject<ConstantData>`) is that same class, so the template
+        // spelling carries the hints. `canonical_struct_name` reattaches
+        // `<…>`, so peel with `strip_generic_args` rather than looking the
+        // suffix up as its own class.
+        let stripped = majit_ir::descr::strip_generic_args(owner);
+        if stripped.as_ref() != owner {
+            return self.rank_for_owner_spelling(stripped.as_ref(), field_name);
+        }
+        None
+    }
+
+    fn rank_for_owner_spelling(
+        &self,
+        owner: &str,
+        field_name: &str,
+    ) -> Option<crate::model::ImmutableRank> {
         if let Some(rank) = self.rank_in(owner, field_name) {
             return Some(rank);
         }
@@ -19503,6 +19524,30 @@ mod tests {
             Some(ImmutableRank::Immutable)
         );
         assert_eq!(cc.field_immutability(Some("b::Foo"), "x"), None);
+    }
+
+    /// `rclass.py _immutable_fields_` lives on the class object. A suffixed
+    /// instantiation (`CodeObject<ConstantData>`) is that same STRUCT.
+    #[test]
+    fn field_immutability_falls_back_to_generic_template() {
+        use crate::model::ImmutableRank;
+        let mut cc = CallControl::new();
+        cc.immutable_fields_by_struct.insert(
+            "bytecode::CodeObject".to_string(),
+            vec![("varnames".to_string(), ImmutableRank::ImmutableArray)],
+        );
+        assert_eq!(
+            cc.field_immutability(Some("bytecode::CodeObject"), "varnames"),
+            Some(ImmutableRank::ImmutableArray)
+        );
+        assert_eq!(
+            cc.field_immutability(Some("bytecode::CodeObject<ConstantData>"), "varnames"),
+            Some(ImmutableRank::ImmutableArray)
+        );
+        assert_eq!(
+            cc.field_immutability(Some("other::CodeObject<ConstantData>"), "varnames"),
+            None
+        );
     }
     use crate::model::{
         BlockId, CallTarget, ExitSwitch, FunctionGraph, Link, LinkArg, ValueType,

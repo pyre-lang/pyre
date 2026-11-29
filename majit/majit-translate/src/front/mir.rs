@@ -3094,6 +3094,196 @@ fn register_ordereddict_entry_rows(
     }
 }
 
+struct ForeignStructInst {
+    def_id: u64,
+    suffix: String,
+    args: Vec<String>,
+}
+
+fn consider_foreign_struct_ty(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    found: &mut std::collections::BTreeSet<(u64, String, Vec<String>)>,
+) {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
+        return;
+    };
+    let Some(adt) = node.get("Adt").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let Some(def_id) = type_decl_ref_adt_id(adt) else {
+        return;
+    };
+    let Some(td) = llbc.type_by_id(def_id) else {
+        return;
+    };
+    let name = td.item_meta.name_path_str();
+    let Some(suffix) =
+        foreign_body_generic_struct_own_instantiation_suffix(name, adt, llbc, tombstoned)
+    else {
+        return;
+    };
+    let args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    if args
+        .iter()
+        .any(|a| a.starts_with("TypeVar") || a.starts_with("??"))
+    {
+        return;
+    }
+    found.insert((def_id, suffix, args));
+}
+
+fn collect_foreign_generic_struct_instantiations(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<ForeignStructInst> {
+    let mut found = std::collections::BTreeSet::new();
+    for td in llbc.iter_type_decls() {
+        match &td.kind {
+            TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => {
+                for f in fields {
+                    consider_foreign_struct_ty(&f.ty, llbc, tombstoned, &mut found);
+                }
+            }
+            TypeDeclKind::Enum(variants) => {
+                for v in variants {
+                    for f in &v.fields {
+                        consider_foreign_struct_ty(&f.ty, llbc, tombstoned, &mut found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut queue: Vec<(u64, Vec<Value>, Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut seen: std::collections::HashSet<(u64, String)> = std::collections::HashSet::new();
+    for fd in llbc.iter_fun_decls() {
+        for ty in fd
+            .signature
+            .inputs
+            .iter()
+            .chain(std::iter::once(&fd.signature.output))
+        {
+            consider_foreign_struct_ty(ty, llbc, tombstoned, &mut found);
+        }
+        if let Some(locals) = fd.unstructured_locals() {
+            for local in &locals.locals {
+                consider_foreign_struct_ty(&local.ty, llbc, tombstoned, &mut found);
+            }
+        }
+        let Some(u) = fd.unstructured() else {
+            continue;
+        };
+        intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+    }
+    while let Some((id, types, const_generics, trait_refs)) = queue.pop() {
+        let Some(callee) = llbc.fn_by_id(id) else {
+            continue;
+        };
+        let sig = crate::front::clause_spec::substituted_signature(
+            &callee.signature,
+            llbc,
+            &types,
+            &const_generics,
+        );
+        for ty in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
+            consider_foreign_struct_ty(ty, llbc, tombstoned, &mut found);
+        }
+        if let Some(u) = crate::front::clause_spec::substituted_unstructured(
+            callee,
+            llbc,
+            &trait_refs,
+            &types,
+            &const_generics,
+        ) {
+            for local in &u.locals.locals {
+                consider_foreign_struct_ty(&local.ty, llbc, tombstoned, &mut found);
+            }
+            intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+        }
+    }
+    found
+        .into_iter()
+        .map(|(def_id, suffix, args)| ForeignStructInst {
+            def_id,
+            suffix,
+            args,
+        })
+        .collect()
+}
+
+/// Per-instantiation STRUCT rows for a harvested-foreign generic struct
+/// (`engine::Request<Utf8Drive>`). Derive published the TypeVar template;
+/// `adt_node_class_root_identity` paints a suffixed ClassDef
+/// (`bookkeeper.py` `getuniqueclassdef`). `program_struct_layouts` keys
+/// by `struct_fields.fields`, so the instance sid must have its own rows
+/// (`rclass.py` `InstanceRepr._setup_repr`). Walk generic-callee
+/// substitutions (`collect_ref_enum_instantiations` /
+/// `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
+/// TypeDecl fields, signatures, or template locals.
+pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
+    llbc: &Llbc,
+    known_struct_names: &mut std::collections::HashSet<String>,
+    struct_fields: &mut crate::front::semantic::StructFieldRegistry,
+    struct_ids: &mut std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    tombstoned: &std::collections::HashSet<String>,
+) {
+    let insts = collect_foreign_generic_struct_instantiations(llbc, tombstoned);
+    for inst in insts {
+        let Some(td) = llbc.type_by_id(inst.def_id) else {
+            continue;
+        };
+        if td.published_struct_copy {
+            continue;
+        }
+        let TypeDeclKind::Struct(fields) = &td.kind else {
+            continue;
+        };
+        let rows = alias_instance_field_rows(
+            fields,
+            &inst.args,
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+        );
+        if rows.is_empty() || rows.iter().any(|r| r.ty.contains("??")) {
+            continue;
+        }
+        let path = td.item_meta.name_path();
+        let canonical = strip_crate_prefix(&path);
+        let identity = class_identity_spelling(&path, tombstoned);
+        let template_sid = majit_ir::descr::StructId::from_canonical(&canonical);
+        let sid = template_sid.instantiate(&inst.suffix);
+        // Full crate path (fielddescrof owner) and the class-root
+        // spelling (`adt_node_class_root_identity` /
+        // `class_identity_spelling`). Not the bare leaf: `Request`
+        // collides with `core::error::Request`.
+        for key in [
+            majit_ir::descr::with_instantiation_suffix(&path, &inst.suffix),
+            majit_ir::descr::with_instantiation_suffix(&identity, &inst.suffix),
+        ] {
+            if !key.contains("::") {
+                continue;
+            }
+            struct_fields
+                .fields
+                .entry(key.clone())
+                .or_insert_with(|| rows.clone());
+            known_struct_names.insert(key.clone());
+            record_struct_id(
+                struct_ids,
+                &mut struct_fields.class_identity,
+                key,
+                sid,
+                &format!("{}{}", canonical, inst.suffix),
+            );
+        }
+    }
+}
+
 pub fn build_semantic_program_from_llbc(
     llbc: &Llbc,
 ) -> Result<crate::front::semantic::SemanticProgram, LowerError> {
@@ -3553,6 +3743,25 @@ impl CrateLoweringState {
             &mut struct_ids,
             &mut exact_layouts,
             gc_struct_ids,
+            &tombstoned_leaves,
+        );
+        // Per-instantiation STRUCT rows for a harvested-foreign generic
+        // struct (`engine::Request<Utf8Drive>`). Derive published the
+        // TypeVar template; `adt_node_class_root_identity` paints a
+        // suffixed ClassDef (`bookkeeper.py` `getuniqueclassdef`).
+        // `program_struct_layouts` keys by `struct_fields.fields`, so the
+        // instance sid must have its own rows (`rclass.py`
+        // `InstanceRepr._setup_repr`). Walk generic-callee substitutions
+        // (`collect_ref_enum_instantiations` / `intern_enqueue_generic_calls`):
+        // `Request<Utf8Drive>` is not on TypeDecl fields, signatures, or
+        // template locals.
+        register_foreign_generic_struct_instantiation_rows(
+            llbc,
+            &mut known_struct_names,
+            &mut struct_fields,
+            &mut struct_ids,
+            gc_struct_ids,
+            &raw_alloc_flavor_structs,
             &tombstoned_leaves,
         );
 
@@ -5928,12 +6137,19 @@ fn record_struct_id(
     class_identity
         .entry(name)
         .and_modify(|slot| {
-            let same = match slot {
-                Some(ci) => ci.id == id,
-                None => false,
-            };
-            if !same {
-                *slot = None;
+            match slot {
+                Some(ci) if ci.id == id => {
+                    // Unique Instantiated fill of a harvested-foreign
+                    // template (`bytecode::CodeObject<ConstantData>`)
+                    // is the one class object (`bookkeeper.py`
+                    // `getuniqueclassdef`). A later Instantiated TypeDecl
+                    // copy must not downgrade that spelling.
+                    if identity_spelling.contains('<') && !ci.spelling.contains('<') {
+                        ci.spelling = identity_spelling.to_string();
+                    }
+                }
+                Some(_) => *slot = None,
+                None => {}
             }
         })
         .or_insert_with(|| {
@@ -7145,6 +7361,7 @@ fn register_exception_class_variant_fields(
 /// annotates those same slots against the completed registry.
 struct PendingStructFieldAttrs {
     canonical_name: String,
+    intern_spelling: String,
     owner_def_id: u64,
     layout_def_id: u64,
     handle_field_index: Option<usize>,
@@ -7253,7 +7470,7 @@ fn enum_variant_payload_attr_rows(
     vattrs
 }
 
-fn derive_program_metadata(
+pub(in crate::front::mir) fn derive_program_metadata(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     immutable_fields: &ImmutableFieldsTable,
@@ -7478,10 +7695,36 @@ fn derive_program_metadata(
                         }
                     }
                 }
+                // Intern of the template lookup (`bytecode::CodeObject`)
+                // is the unique Instantiated class root. Instantiated
+                // own-args (`Request<[u8]>`) stay on their own key;
+                // unique-fill is None when instantiations differ.
+                let intern_spelling = unique_foreign_generic_struct_instantiation_suffix(
+                    td.item_meta.name_path_str(),
+                    llbc,
+                    no_tombstoned_leaves(),
+                )
+                .map(|suffix| {
+                    majit_ir::descr::canonical_struct_name(&format!("{canonical_name}{suffix}"))
+                })
+                .filter(|root| root.contains('<'))
+                .unwrap_or_else(|| canonical_name.clone());
                 struct_fields.fields.insert(name.clone(), rows.clone());
                 struct_fields
                     .fields
                     .insert(canonical_name.clone(), rows.clone());
+                // Dual-register that Instantiated intern key onto this
+                // TypeDecl's StructId. Operand `class_root` can name a
+                // different type (`FrameAnchor` → `pyframe::PyFrame`)
+                // and must not share the key.
+                if intern_spelling != name
+                    && intern_spelling != canonical_name
+                    && intern_spelling != leaf
+                {
+                    struct_fields
+                        .fields
+                        .insert(intern_spelling.clone(), rows.clone());
+                }
                 struct_fields.fields.insert(leaf.clone(), rows);
                 // Object identity for this struct type, minted from the
                 // crate-stripped qualified path — the spelling the descr
@@ -7494,22 +7737,34 @@ fn derive_program_metadata(
                     &mut struct_fields.class_identity,
                     name.clone(),
                     sid,
-                    &canonical_name,
+                    &intern_spelling,
                 );
                 record_struct_id(
                     &mut struct_ids,
                     &mut struct_fields.class_identity,
                     canonical_name.clone(),
                     sid,
-                    &canonical_name,
+                    &intern_spelling,
                 );
                 record_struct_id(
                     &mut struct_ids,
                     &mut struct_fields.class_identity,
                     leaf.clone(),
                     sid,
-                    &canonical_name,
+                    &intern_spelling,
                 );
+                if intern_spelling != name
+                    && intern_spelling != canonical_name
+                    && intern_spelling != leaf
+                {
+                    record_struct_id(
+                        &mut struct_ids,
+                        &mut struct_fields.class_identity,
+                        intern_spelling.clone(),
+                        sid,
+                        &intern_spelling,
+                    );
+                }
                 // Exact field byte offsets from Charon's resolved layout
                 // (the true Rust layout, not the heuristic).  Field index
                 // `i` matches the declaration order Charon offsets by.
@@ -7554,9 +7809,12 @@ fn derive_program_metadata(
                 // `STRUCT_ORIGIN_REGISTRY`. Intern rows of every TypeDecl
                 // are in the registry first (`bookkeeper.py`
                 // `Bookkeeper.getuniqueclassdef`); attrs are filled after
-                // this loop (`ClassDesc._init_classdef`).
+                // this loop (`ClassDesc._init_classdef`). Instantiated intern
+                // (`bytecode::CodeObject<ConstantData>`) is the same class
+                // object (`rclass.py` `_immutable_fields_`).
                 pending_struct_attrs.push(PendingStructFieldAttrs {
                     canonical_name: canonical_name.clone(),
+                    intern_spelling: intern_spelling.clone(),
                     owner_def_id: td.def_id,
                     layout_def_id: layout_td.def_id,
                     handle_field_index,
@@ -7567,6 +7825,12 @@ fn derive_program_metadata(
                         .map(|(i, f)| (field_decl_name(i, f), f.ty.clone()))
                         .collect(),
                 });
+                if intern_spelling != name
+                    && intern_spelling != canonical_name
+                    && intern_spelling != leaf
+                {
+                    known_struct_names.insert(intern_spelling);
+                }
                 known_struct_names.insert(name);
                 known_struct_names.insert(canonical_name);
                 known_struct_names.insert(leaf);
@@ -8385,6 +8649,9 @@ fn derive_program_metadata(
             raw_alloc_flavor_structs,
             &struct_fields,
         );
+        if pending.intern_spelling != pending.canonical_name {
+            struct_field_attrs.insert(pending.intern_spelling, attr_rows.clone());
+        }
         struct_field_attrs.insert(pending.canonical_name, attr_rows);
     }
     for (variant_canon, enum_def_id, variant_index) in pending_enum_attrs {

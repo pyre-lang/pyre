@@ -777,6 +777,12 @@ impl<'a> Lowering<'a> {
             }
             _ => false,
         };
+        // Opaque `core::slice::<Impl>::len` / `is_empty` consume the
+        // in-frame length word (`rffi.get_nonmovingbuffer`).
+        let slice_len_or_is_empty = match &call.func {
+            CallFunc::Regular(reg) => self.is_slice_len(reg) || self.is_slice_is_empty(reg),
+            _ => false,
+        };
         let host_dict = match &call.func {
             CallFunc::Regular(reg) => is_rdict_host_rewritten_call(reg, self.llbc),
             _ => false,
@@ -807,7 +813,7 @@ impl<'a> Lowering<'a> {
                 }
                 let src_is_window =
                     operand_tyref(&op).is_some_and(|ty| tyref_is_u8_window(ty, self.llbc));
-                if decl_wants_pair || !src_is_window {
+                if decl_wants_pair || !src_is_window || slice_len_or_is_empty {
                     pair_lens.push((index, len));
                 }
                 let ptr = if src_is_window {
@@ -6343,6 +6349,7 @@ impl<'a> Lowering<'a> {
                     &reg.kind,
                     &segments,
                     &args,
+                    first_arg_ty.as_ref(),
                     dest_local,
                     &call.dest.ty,
                     target,

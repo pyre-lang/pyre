@@ -2240,6 +2240,29 @@ pub(in crate::front::mir) fn field_declared_immutable(
         .is_some_and(|fields| fields.iter().any(|(name, _)| name == field_name))
 }
 
+/// Harvest `_immutable_fields_` rows for a class-root spelling.
+///
+/// Exact owner, then the generic-args-stripped template (`rclass.py`
+/// `_immutable_fields_` is a class attribute; `InstanceRepr._setup_repr`
+/// is one STRUCT per class), then the harvest leaf the marker const
+/// registers (`_immutable_fields_CodeObject` → `CodeObject`).
+pub(in crate::front::mir) fn harvest_immutable_fields_for_owner_root<'a>(
+    owner_root: &str,
+    table: &'a ImmutableFieldsTable,
+) -> Option<&'a Vec<(String, crate::model::ImmutableRank)>> {
+    if let Some(rows) = table.get(owner_root) {
+        return Some(rows);
+    }
+    let stripped = majit_ir::descr::strip_generic_args(owner_root);
+    if stripped.as_ref() != owner_root
+        && let Some(rows) = table.get(stripped.as_ref())
+    {
+        return Some(rows);
+    }
+    let leaf = stripped.rsplit("::").next().unwrap_or(stripped.as_ref());
+    table.get(leaf)
+}
+
 /// Declared name of an Opaque scalar-word field, from the defining
 /// crate's harvest. `__pos_N` only when that owner has no row.
 pub(in crate::front::mir) fn opaque_struct_field_name(
@@ -3829,6 +3852,12 @@ pub(in crate::front::mir) struct LlbcDerived {
         std::sync::OnceLock<Vec<(String, String, String)>>,
     /// `(overrides, plain)` of the EvalFn family (`discover_eval_hook_families`).
     pub(in crate::front::mir) eval_hook_families: std::sync::OnceLock<(Vec<String>, Vec<String>)>,
+    /// `(ItemMeta::name_path, <…> suffix)` of a harvested-foreign generic
+    /// struct that has exactly one Instantiated TypeDecl copy and one
+    /// collected use-site instantiation. Empty-args TyRefs of that
+    /// template share this class object (`bookkeeper.py`
+    /// `getuniqueclassdef`).
+    unique_foreign_struct_instantiation: std::sync::OnceLock<Vec<(String, String)>>,
 }
 
 pub(in crate::front::mir) fn llbc_derived(llbc: &Llbc) -> &LlbcDerived {
@@ -7789,7 +7818,15 @@ pub(in crate::front::mir) fn struct_decls_by_owner(llbc: &Llbc) -> &StructDeclsB
 
 fn type_decl_by_owner_root<'l>(llbc: &'l Llbc, owner: &str) -> Option<&'l TypeDecl> {
     let index = struct_decls_by_owner(llbc);
-    decl_by_owner_keys(&index.exact, &index.leaf, llbc, owner)
+    decl_by_owner_keys(&index.exact, &index.leaf, llbc, owner).or_else(|| {
+        // Instantiation suffix is a class-root paint, not a TypeDecl.
+        // `Request<Utf8Drive>` shares the `Request` declaration
+        // (`inline_struct_field_leaves` / `heaptracker.all_fielddescrs`).
+        let stripped = majit_ir::descr::strip_generic_args(owner);
+        (stripped.as_ref() != owner)
+            .then(|| decl_by_owner_keys(&index.exact, &index.leaf, llbc, stripped.as_ref()))
+            .flatten()
+    })
 }
 
 fn decl_by_owner_keys<'l>(
@@ -10516,18 +10553,50 @@ pub(in crate::front::mir) fn llbc_harvested_foreign_body_crate_root(
 }
 
 /// `<T>` suffix for a generic struct in a harvested foreign-body crate.
-/// RPython has no generic classes: each monomorphization is its own
-/// class (`bookkeeper.py` `getuniqueclassdef`). Local-crate structs
-/// are not split (prepass4: seeding every suffixed root added closure
-/// failures).
 ///
-/// Scalar type args (`Slot<i64>` vs `<f64>`) change field layout and
-/// split. Named-ADT args (`CodeObject<ConstantData>`) are the
-/// omitted-default spelling of one class and stay unsuffixed.
+/// The core/std/alloc container family (`Rc`, `Arc`, `Cell`, `OnceLock`)
+/// is lltype (`Ptr` / Cell), never a ClassDef. Only a scalar arg that
+/// changes its field layout splits it (`Slot<i64>` vs `<f64>`). Every
+/// other harvested crate is one class per instantiation:
+/// `bookkeeper.py` `getuniqueclassdef` is one ClassDef per class object,
+/// and PyPy `_sre` copies matchers onto distinct context classes
+/// (`rsre_core.specializectx`). Local-crate structs are not split
+/// (prepass4: seeding every suffixed root added closure failures).
+///
 /// Harvested crate roots used to live in TLS (`is_foreign_body_crate_root`);
 /// they now live on `StructFieldRegistry`, and this site reconstructs
 /// the same FunDecl-body set from the artefact (`note_body_crate_root_into`).
+///
+/// An omitted-default TyRef names the generic template with empty
+/// use-site args. When that foreign struct has exactly one Instantiated
+/// TypeDecl copy and one collected use-site suffix, the template is that
+/// class object (`bookkeeper.py` `getuniqueclassdef`).
 pub(in crate::front::mir) fn foreign_body_generic_struct_instantiation_suffix(
+    name_path: &str,
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if let Some(suffix) =
+        foreign_body_generic_struct_own_instantiation_suffix(name_path, adt, llbc, tombstoned)
+    {
+        return Some(suffix);
+    }
+    let crate_root = name_path.split("::").next().unwrap_or(name_path);
+    if matches!(crate_root, "core" | "std" | "alloc") {
+        return None;
+    }
+    if !render_adt_type_args(adt, llbc, 0, tombstoned).is_empty() {
+        return None;
+    }
+    unique_foreign_generic_struct_instantiation_suffix(name_path, llbc, tombstoned)
+}
+
+/// `<T>` suffix from this ADT node's own type arguments. Does not
+/// recover an omitted-default unique Instantiated sibling.
+/// [`collect_foreign_generic_struct_instantiations`] uses this so unique
+/// fill can call collect without re-entering the OnceLock.
+pub(in crate::front::mir) fn foreign_body_generic_struct_own_instantiation_suffix(
     name_path: &str,
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &Llbc,
@@ -10542,15 +10611,100 @@ pub(in crate::front::mir) fn foreign_body_generic_struct_instantiation_suffix(
     if !matches!(td.kind, TypeDeclKind::Struct(_)) {
         return None;
     }
-    let type_args = render_adt_type_args(adt, llbc, 0, tombstoned);
-    if type_args.is_empty()
-        || !type_args
+    // The core/std/alloc container family (`Rc`, `Arc`, `Cell`,
+    // `OnceLock`) is lltype (`Ptr` / Cell), never a ClassDef. Only a
+    // scalar arg that changes its field layout splits it
+    // (`Slot<i64>` vs `<f64>`). Every other harvested crate is one
+    // class per instantiation.
+    if matches!(crate_root, "core" | "std" | "alloc") {
+        let type_args = render_adt_type_args(adt, llbc, 0, tombstoned);
+        if !type_args
             .iter()
             .any(|a| super::super::semantic::type_arg_is_scalar_layout(a))
-    {
-        return None;
+        {
+            return None;
+        }
     }
     split_struct_instantiation_suffix(adt, llbc, tombstoned)
+}
+
+pub(in crate::front::mir) fn unique_foreign_generic_struct_instantiation_suffix(
+    name_path: &str,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    llbc_derived(llbc)
+        .unique_foreign_struct_instantiation
+        .get_or_init(|| unique_foreign_generic_struct_instantiation_table(llbc, tombstoned))
+        .iter()
+        .find(|(path, _)| path == name_path)
+        .map(|(_, suffix)| suffix.clone())
+}
+
+/// Rows keyed by `ItemMeta::name_path` (Instantiated segments stripped)
+/// for harvested-foreign generic structs with exactly one suffix.
+fn unique_foreign_generic_struct_instantiation_table(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for td in llbc.iter_type_decls() {
+        if !matches!(td.kind, TypeDeclKind::Struct(_)) {
+            continue;
+        }
+        let path = td.item_meta.name_path_str();
+        let crate_root = path.split("::").next().unwrap_or(path);
+        if matches!(crate_root, "core" | "std" | "alloc") {
+            continue;
+        }
+        if !llbc_harvested_foreign_body_crate_root(llbc, crate_root) {
+            continue;
+        }
+        if td.item_meta.instantiation().is_none() {
+            continue;
+        }
+        let mut adt = serde_json::Map::new();
+        adt.insert("id".into(), serde_json::json!(td.def_id));
+        adt.insert(
+            "generics".into(),
+            serde_json::json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }),
+        );
+        let Some(suffix) = split_struct_instantiation_suffix(&adt, llbc, tombstoned) else {
+            continue;
+        };
+        rows.push((path.to_string(), suffix));
+    }
+    for inst in super::collect_foreign_generic_struct_instantiations(llbc, tombstoned) {
+        let Some(td) = llbc.type_by_id(inst.def_id) else {
+            continue;
+        };
+        let path = td.item_meta.name_path_str();
+        let crate_root = path.split("::").next().unwrap_or(path);
+        if matches!(crate_root, "core" | "std" | "alloc") {
+            continue;
+        }
+        rows.push((path.to_string(), inst.suffix));
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i + 1;
+        while j < rows.len() && rows[j].0 == rows[i].0 {
+            j += 1;
+        }
+        if j == i + 1 {
+            out.push(rows[i].clone());
+        }
+        i = j;
+    }
+    out
 }
 
 /// `<…>` suffix for a struct whose template field type names the split
@@ -16493,6 +16647,11 @@ fn intern_adt_type_decl_identity(
     if !type_args.is_empty() {
         return None;
     }
+    if let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc))
+        && let Some(root) = adt_node_class_root_identity(node, llbc, tombstoned)
+    {
+        return Some(root);
+    }
     let identity = class_identity_spelling(&name, tombstoned);
     if identity.is_empty() {
         Some(name)
@@ -17411,6 +17570,13 @@ pub(in crate::front::mir) fn field_row_struct_identity(
         let qualified = field_row_struct_identity(&pointee_ty, llbc, pointee_layout.trim())?;
         return Some(format!("{prefix}{qualified}"));
     }
+    if let Some((prefix, pointee_layout)) = ref_field_layout_parts(layout) {
+        let node = type_node_peel_aliases(tyref_node(ty, llbc)?, llbc)?;
+        let pointee = node.as_object()?.get("Ref")?.as_array()?.get(1)?;
+        let pointee_ty = TyRef::Other(pointee.clone().into());
+        let qualified = field_row_struct_identity(&pointee_ty, llbc, pointee_layout.trim())?;
+        return Some(format!("{prefix}{qualified}"));
+    }
     if let Some((item, len)) = shaped_array_parts(layout) {
         let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
         let elem = node.as_object()?.get("Array")?.as_array()?.first()?;
@@ -17471,18 +17637,44 @@ pub(in crate::front::mir) fn field_row_struct_identity(
     if crate::front::semantic::is_list_family_spelling(&name_path) {
         return None;
     }
-    let leaf = name_path.rsplit("::").next().unwrap_or(&name_path);
-    let layout_base = layout.split('<').next().unwrap_or(layout);
-    if layout_base != leaf {
-        return None;
-    }
     let identity = strip_crate_prefix(&name_path);
     if identity.is_empty() {
         return None;
     }
-    let suffix = layout.strip_prefix(leaf)?;
+    let leaf = name_path.rsplit("::").next().unwrap_or(&name_path);
+    let layout_base = layout.split('<').next().unwrap_or(layout);
+    // `charon_adt_to_ast_string` keeps the TypeDecl leaf when it is
+    // unique. A withdrawn duplicate (`harden_duplicate_leaf_metadata`)
+    // paints the crate-stripped path (`bytecode::CodeObject` beside a
+    // local `pyre_interpreter::bytecode::CodeObject`). Both name this
+    // TypeDecl; the Instantiated class root still has to intern.
+    if layout_base != leaf
+        && layout_base != identity
+        && layout_base != name_path
+        && !layout_base.ends_with(&format!("::{leaf}"))
+    {
+        return None;
+    }
+    let layout_suffix = layout
+        .strip_prefix(layout_base)
+        .or_else(|| layout.strip_prefix(leaf))?;
+    // Instantiated skip_binder args make `intern_adt_type_decl_identity`
+    // return None (that helper is the empty-args CAST intern). The
+    // harvest FieldRow still has to intern the same class root CAST
+    // uses (`adt_node_class_root_identity`). A TypeVar template keeps
+    // the layout suffix (`Entry<??TypeVar#0,??TypeVar#1>`); a unique
+    // Instantiated fill already contains `<` and is left alone.
+    if let Some(root) = adt_node_class_root_identity(node, llbc, no_tombstoned_leaves()) {
+        let canon = majit_ir::descr::canonical_struct_name(&root);
+        if canon.contains('<') {
+            return Some(canon);
+        }
+        return Some(majit_ir::descr::canonical_struct_name(&format!(
+            "{canon}{layout_suffix}"
+        )));
+    }
     Some(majit_ir::descr::canonical_struct_name(&format!(
-        "{identity}{suffix}"
+        "{identity}{layout_suffix}"
     )))
 }
 
@@ -17494,6 +17686,19 @@ fn raw_ptr_field_layout_parts(layout: &str) -> Option<(&str, &str)> {
         Some(("*const ", rest))
     } else if let Some(rest) = layout.strip_prefix("*mut ") {
         Some(("*mut ", rest))
+    } else {
+        None
+    }
+}
+
+/// `&T` / `&mut T` constructor and referent spelling of a field layout.
+/// `tyref_reference_layout_string_with` keeps the reference constructor;
+/// intern of the capture still has to name the Instantiated class root.
+fn ref_field_layout_parts(layout: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = layout.strip_prefix("&mut ") {
+        Some(("&mut ", rest))
+    } else if let Some(rest) = layout.strip_prefix('&') {
+        Some(("&", rest))
     } else {
         None
     }
@@ -17629,7 +17834,7 @@ pub(in crate::front::mir) fn instantiated_struct_item_spelling(
     let identity = class_identity_spelling(td.item_meta.name_path_str(), tombstoned);
     let args = render_adt_type_args(adt, llbc, 0, tombstoned);
     if args.is_empty() {
-        Some(identity)
+        adt_node_class_root_identity(struct_node, llbc, tombstoned).or(Some(identity))
     } else {
         Some(format!("{identity}<{}>", args.join(",")))
     }

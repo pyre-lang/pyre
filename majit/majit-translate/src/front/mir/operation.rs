@@ -11565,10 +11565,7 @@ impl<'a> Lowering<'a> {
         owner_root: &str,
         field_name: &str,
     ) -> bool {
-        let leaf = owner_root.rsplit("::").next().unwrap_or(owner_root);
-        self.immutable_fields
-            .get(owner_root)
-            .or_else(|| self.immutable_fields.get(leaf))
+        harvest_immutable_fields_for_owner_root(owner_root, self.immutable_fields)
             .is_some_and(|fields| fields.iter().any(|(name, _)| name == field_name))
     }
 

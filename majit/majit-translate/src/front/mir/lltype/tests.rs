@@ -107,6 +107,39 @@ fn crate_prefixed_utf8str_is_str_family() {
     assert!(!is_rstr_str_layout_declaration("dictmultiobject::BytesKey"));
 }
 
+/// Harvest `_immutable_fields_` is a class attribute (`rclass.py`). A
+/// suffixed instantiation shares the template's rows; the harvest leaf
+/// still matches a qualified template.
+#[test]
+fn harvest_immutable_fields_for_owner_root_strips_generic_args() {
+    use crate::model::ImmutableRank;
+    let mut table = super::ImmutableFieldsTable::new();
+    table.insert(
+        "CodeObject".to_string(),
+        vec![("varnames".to_string(), ImmutableRank::ImmutableArray)],
+    );
+    table.insert(
+        "bytecode::CodeObject".to_string(),
+        vec![("varnames".to_string(), ImmutableRank::ImmutableArray)],
+    );
+    let rows = super::harvest_immutable_fields_for_owner_root(
+        "bytecode::CodeObject<ConstantData>",
+        &table,
+    );
+    assert!(
+        rows.is_some_and(|fields| fields.iter().any(|(n, _)| n == "varnames")),
+        "suffixed CodeObject must see the template's varnames row"
+    );
+    assert!(
+        super::harvest_immutable_fields_for_owner_root("bytecode::CodeObject", &table)
+            .is_some_and(|fields| fields.iter().any(|(n, _)| n == "varnames"))
+    );
+    assert!(
+        super::harvest_immutable_fields_for_owner_root("CodeObject<ConstantData>", &table)
+            .is_some_and(|fields| fields.iter().any(|(n, _)| n == "varnames"))
+    );
+}
+
 #[test]
 fn host_rthread_threadlocalref_llop_matches_full_crate_paths() {
     // Get/store stay `majit_rlib::rthread::*`; addr is the majit-gc
@@ -4963,12 +4996,12 @@ fn borrowed_enum_with_gc_object_pointer_is_not_raw_address() {
     );
 }
 
-/// Named-ADT arguments stay the omitted-default spelling of one class
-/// (`struct_instantiation_suffix`). `raw_address_owner_root` must not
-/// append them: `CodeObject<ConstantData>` and `CodeObject` intern as
-/// two ClassDefs and `mergeinputargs` cannot unify them.
+/// A harvested-foreign generic struct with a named-ADT arg is one class
+/// per instantiation (`bookkeeper.py` `getuniqueclassdef`). Flavor-raw
+/// `tyref_to_value_type_with` must use that same spelling:
+/// `raw_address_owner_root` does not append a second suffix.
 #[test]
-fn flavor_raw_generic_named_arg_keeps_unsuffixed_class_root() {
+fn flavor_raw_generic_named_arg_matches_instantiation_class_root() {
     let span = fixture_span();
     let owner = struct_decl(
         0,
@@ -5064,9 +5097,9 @@ fn flavor_raw_generic_named_arg_keeps_unsuffixed_class_root() {
     let param_ty = &inspect_fd.signature.inputs[0];
     let class_root = super::tyref_class_root_with(param_ty, &llbc, super::no_tombstoned_leaves())
         .expect("pointee class root");
-    assert!(
-        !class_root.contains('<'),
-        "tyref_class_root_with stays unsuffixed for a named-ADT arg, got {class_root}"
+    assert_eq!(
+        class_root, "RawFlavorStruct<NamedArg>",
+        "harvested-foreign named-ADT arg splits the class root"
     );
     let vt = super::tyref_to_value_type_with(
         param_ty,
@@ -5082,12 +5115,8 @@ fn flavor_raw_generic_named_arg_keeps_unsuffixed_class_root() {
                 root, class_root,
                 "flavor-raw front Ref root must match tyref_class_root_with"
             );
-            assert!(
-                !root.contains('<'),
-                "flavor-raw pointer does not intern a suffixed ClassDef, got {root}"
-            );
         }
-        other => panic!("expected Ref(Some(unsuffixed root)), got {other:?}"),
+        other => panic!("expected Ref(Some(instantiation class root)), got {other:?}"),
     }
 }
 
@@ -5314,6 +5343,744 @@ fn foreign_generic_slot_instantiations_print_and_intern_distinct() {
     let cd_i = bk.getuniqueclassdef(&i64_host).expect("Slot<i64> classdef");
     let cd_f = bk.getuniqueclassdef(&f64_host).expect("Slot<f64> classdef");
     assert!(!std::rc::Rc::ptr_eq(&cd_i, &cd_f));
+}
+
+/// core/std/alloc keep the scalar-arg gate: `Cell<isize>` suffixes,
+/// a `Cell` with a named-ADT arg does not (`adt_node_class_root_identity`
+/// `is_core` container family).
+#[test]
+fn core_generic_struct_suffixes_only_scalar_args() {
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let cell = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["core", "cell", "Cell"], "", false),
+        "kind": {"Struct": [
+            {"name": "value", "ty": tvar, "attr_info": null}
+        ]}
+    });
+    let named_arg = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "NamedArg"], "", true),
+        "kind": {"Struct": []}
+    });
+    let body = serde_json::json!({
+        "Unstructured": {
+            "span": span_json(),
+            "locals": {
+                "arg_count": 0,
+                "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": {"Scalar": "Bool"}}
+                ]
+            },
+            "body": [{"statements": [], "terminator": {"span": span_json(), "kind": "Return"}}]
+        }
+    });
+    let getter = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["core", "cell", "get"], "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": {"Scalar": "Bool"}
+        },
+        "body": body
+    });
+    let llbc = llbc_with_types("fixture", vec![cell, named_arg], vec![getter]);
+    assert!(llbc.has_body_under_crate_root("core"));
+    let tomb = super::no_tombstoned_leaves();
+    let node_isize = generic_struct_adt(serde_json::json!(0), isize_ty);
+    let node_named = generic_struct_adt(serde_json::json!(0), named_adt(1, vec![]));
+    fn adt_of(node: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
+        node.get("Adt")
+            .and_then(serde_json::Value::as_object)
+            .expect("Adt")
+    }
+    let cell_path = "core::cell::Cell";
+    assert_eq!(
+        super::foreign_body_generic_struct_instantiation_suffix(
+            cell_path,
+            adt_of(&node_isize),
+            &llbc,
+            tomb,
+        )
+        .as_deref(),
+        Some("<isize>")
+    );
+    assert_eq!(
+        super::foreign_body_generic_struct_instantiation_suffix(
+            cell_path,
+            adt_of(&node_named),
+            &llbc,
+            tomb,
+        ),
+        None,
+        "core Cell with a named-ADT arg stays unsuffixed"
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&node_isize, &llbc, tomb).as_deref(),
+        Some("cell::Cell<isize>")
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&node_named, &llbc, tomb),
+        None,
+        "core Cell with a named-ADT arg is not a ClassDef"
+    );
+}
+
+/// Harvested-foreign generic struct with a named-ADT / slice type arg:
+/// one ClassDef per instantiation (`bookkeeper.py` `getuniqueclassdef`,
+/// `rsre_core.specializectx`). Local `CodeObject<ConstantData>` stays
+/// the unsuffixed leaf.
+#[test]
+fn foreign_generic_struct_with_adt_arg_splits_per_instantiation() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice_u8 = serde_json::json!({
+        "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
+    });
+    let request = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(
+            &["rustpython_sre_engine", "engine", "Request"],
+            "",
+            false
+        ),
+        "kind": {"Struct": [
+            {"name": "string", "ty": tvar.clone(), "attr_info": null}
+        ]}
+    });
+    let utf8_drive = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(
+            &["module", "_sre", "interp_sre", "Utf8Drive"],
+            "",
+            true
+        ),
+        "kind": {"Struct": [
+            {"name": "obj", "ty": {"Scalar": {"Integer": {"Unsigned": "U64"}}}, "attr_info": null}
+        ]}
+    });
+    let code_object = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(
+            &["pyre_interpreter", "bytecode", "CodeObject"],
+            "",
+            true
+        ),
+        "kind": {"Struct": [
+            {"name": "consts", "ty": tvar, "attr_info": null}
+        ]}
+    });
+    let constant_data = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(
+            &["pyre_interpreter", "bytecode", "ConstantData"],
+            "",
+            true
+        ),
+        "kind": {"Struct": []}
+    });
+    let body = serde_json::json!({
+        "Unstructured": {
+            "span": span_json(),
+            "locals": {
+                "arg_count": 0,
+                "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": {"Scalar": "Bool"}}
+                ]
+            },
+            "body": [{"statements": [], "terminator": {"span": span_json(), "kind": "Return"}}]
+        }
+    });
+    let engine_new = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(
+            &["rustpython_sre_engine", "engine", "new"],
+            "",
+            false
+        ),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": {"Scalar": "Bool"}
+        },
+        "body": body
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![request, utf8_drive, code_object, constant_data],
+        vec![engine_new],
+    );
+    assert!(llbc.has_body_under_crate_root("rustpython_sre_engine"));
+    assert!(!llbc.has_body_under_crate_root("pyre_interpreter"));
+    let node_u8 = generic_struct_adt(serde_json::json!(0), slice_u8);
+    let node_drive = generic_struct_adt(serde_json::json!(0), named_adt(1, vec![]));
+    let node_code = generic_struct_adt(serde_json::json!(2), named_adt(3, vec![]));
+    let tomb = super::no_tombstoned_leaves();
+    fn adt_of(node: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
+        node.get("Adt")
+            .and_then(serde_json::Value::as_object)
+            .expect("Adt")
+    }
+    let request_path = "rustpython_sre_engine::engine::Request";
+    let suffix_u8 = super::foreign_body_generic_struct_instantiation_suffix(
+        request_path,
+        adt_of(&node_u8),
+        &llbc,
+        tomb,
+    );
+    let suffix_drive = super::foreign_body_generic_struct_instantiation_suffix(
+        request_path,
+        adt_of(&node_drive),
+        &llbc,
+        tomb,
+    );
+    assert_eq!(suffix_u8.as_deref(), Some("<[u8]>"));
+    assert_eq!(suffix_drive.as_deref(), Some("<Utf8Drive>"));
+    assert_ne!(
+        suffix_u8, suffix_drive,
+        "Request<[u8]> and Request<Utf8Drive> must not share a suffix"
+    );
+    let root_u8 = super::adt_node_class_root_identity(&node_u8, &llbc, tomb);
+    let root_drive = super::adt_node_class_root_identity(&node_drive, &llbc, tomb);
+    assert_eq!(root_u8.as_deref(), Some("engine::Request<[u8]>"));
+    assert_eq!(root_drive.as_deref(), Some("engine::Request<Utf8Drive>"));
+    assert_ne!(root_u8, root_drive);
+    assert_ne!(root_u8.as_deref(), Some("engine::Request"));
+    assert_ne!(root_drive.as_deref(), Some("engine::Request"));
+    let ty_u8 = TyRef::Other(node_u8.clone().into());
+    let ty_drive = TyRef::Other(node_drive.clone().into());
+    assert_eq!(
+        super::tyref_class_root_with(&ty_u8, &llbc, tomb).as_deref(),
+        Some("engine::Request<[u8]>")
+    );
+    assert_eq!(
+        super::tyref_class_root_with(&ty_drive, &llbc, tomb).as_deref(),
+        Some("engine::Request<Utf8Drive>")
+    );
+    let code_path = "pyre_interpreter::bytecode::CodeObject";
+    assert_eq!(
+        super::foreign_body_generic_struct_instantiation_suffix(
+            code_path,
+            adt_of(&node_code),
+            &llbc,
+            tomb,
+        ),
+        None,
+        "local CodeObject<ConstantData> stays unsuffixed"
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&node_code, &llbc, tomb).as_deref(),
+        Some("bytecode::CodeObject")
+    );
+}
+
+fn empty_adt_node(def_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": def_id,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        }
+    })
+}
+
+fn push_instantiated_skip_binder(decl: &mut serde_json::Value, skip_binder: serde_json::Value) {
+    decl["item_meta"]["name"]
+        .as_array_mut()
+        .expect("name")
+        .push(serde_json::json!({
+            "Instantiated": {
+                "params": {},
+                "kind": "Other",
+                "skip_binder": skip_binder
+            }
+        }));
+}
+
+fn harvested_foreign_body(def_id: u64, path: &[&str]) -> serde_json::Value {
+    let body = serde_json::json!({
+        "Unstructured": {
+            "span": span_json(),
+            "locals": {
+                "arg_count": 0,
+                "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": {"Scalar": "Bool"}}
+                ]
+            },
+            "body": [{"statements": [], "terminator": {"span": span_json(), "kind": "Return"}}]
+        }
+    });
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": {"Scalar": "Bool"}
+        },
+        "body": body
+    })
+}
+
+/// Omitted use-site args on a harvested-foreign generic struct with one
+/// Instantiated TypeDecl copy intern as that instantiation
+/// (`bookkeeper.py` `getuniqueclassdef`).
+#[test]
+fn foreign_generic_struct_omitted_args_use_unique_instantiation() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let template = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(
+            &["rustpython_compiler_core", "bytecode", "CodeObject"],
+            "",
+            false
+        ),
+        "kind": {"Struct": [
+            {"name": "consts", "ty": tvar, "attr_info": null}
+        ]}
+    });
+    let constant_data = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(
+            &["rustpython_compiler_core", "bytecode", "ConstantData"],
+            "",
+            false
+        ),
+        "kind": {"Struct": []}
+    });
+    let mut instantiated = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(
+            &["rustpython_compiler_core", "bytecode", "CodeObject"],
+            "",
+            false
+        ),
+        "kind": {"Struct": [
+            {"name": "consts", "ty": named_adt(2, vec![]), "attr_info": null}
+        ]}
+    });
+    push_instantiated_skip_binder(
+        &mut instantiated,
+        serde_json::json!({
+            "regions": [],
+            "types": [named_adt(2, vec![])],
+            "const_generics": [],
+            "trait_refs": []
+        }),
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![template, instantiated, constant_data],
+        vec![harvested_foreign_body(
+            0,
+            &["rustpython_compiler_core", "bytecode", "dummy"],
+        )],
+    );
+    assert!(llbc.has_body_under_crate_root("rustpython_compiler_core"));
+    let tomb = super::no_tombstoned_leaves();
+    let empty = empty_adt_node(0);
+    let path = "rustpython_compiler_core::bytecode::CodeObject";
+    let adt = empty
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .expect("Adt");
+    assert_eq!(
+        super::foreign_body_generic_struct_instantiation_suffix(path, adt, &llbc, tomb).as_deref(),
+        Some("<ConstantData>")
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&empty, &llbc, tomb).as_deref(),
+        Some("bytecode::CodeObject<ConstantData>")
+    );
+    let ty = TyRef::Other(empty.clone().into());
+    assert_eq!(
+        super::intern_adt_type_decl_identity(&ty, &llbc, 0, tomb).as_deref(),
+        Some("bytecode::CodeObject<ConstantData>")
+    );
+    assert_eq!(
+        super::tyref_class_root_with(&ty, &llbc, tomb).as_deref(),
+        Some("bytecode::CodeObject<ConstantData>")
+    );
+    assert_eq!(
+        super::field_row_struct_identity(&ty, &llbc, "CodeObject").as_deref(),
+        Some("bytecode::CodeObject<ConstantData>"),
+        "harvest FieldRow of the omitted-args template intern the unique Instantiated class"
+    );
+    assert_eq!(
+        super::field_row_struct_identity(&ty, &llbc, "bytecode::CodeObject").as_deref(),
+        Some("bytecode::CodeObject<ConstantData>"),
+        "tombstoned-leaf harvest layout bytecode::CodeObject intern the Instantiated class"
+    );
+    let ref_ty = TyRef::Other(
+        serde_json::json!({
+            "Ref": [
+                "Erased",
+                empty_adt_node(0),
+                "Shared"
+            ]
+        })
+        .into(),
+    );
+    assert_eq!(
+        super::field_row_struct_identity(&ref_ty, &llbc, "&CodeObject").as_deref(),
+        Some("&bytecode::CodeObject<ConstantData>"),
+        "closure capture of &CodeObject intern the Instantiated class"
+    );
+    assert_eq!(
+        super::field_row_struct_identity(&ref_ty, &llbc, "&bytecode::CodeObject").as_deref(),
+        Some("&bytecode::CodeObject<ConstantData>"),
+        "tombstoned-leaf capture layout &bytecode::CodeObject intern the Instantiated class"
+    );
+    let instantiated_ty = TyRef::Other(empty_adt_node(1).into());
+    assert_eq!(
+        super::field_row_struct_identity(&instantiated_ty, &llbc, "CodeObject").as_deref(),
+        Some("bytecode::CodeObject<ConstantData>"),
+        "harvest FieldRow of the Instantiated TypeDecl intern the same class"
+    );
+
+    let gc = std::collections::HashSet::new();
+    let (_known, _traits, fields, _disc, _origins, _attrs, _exact, _ids) =
+        super::super::derive_program_metadata(
+            &llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    let intern_spelling = fields
+        .class_identity
+        .get("bytecode::CodeObject")
+        .and_then(|slot| slot.as_ref())
+        .map(|ci| ci.spelling.as_str());
+    assert_eq!(
+        intern_spelling,
+        Some("bytecode::CodeObject<ConstantData>"),
+        "harvest ClassIdentity of the template lookup is the Instantiated class root"
+    );
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(fields));
+    let template = bk.intern_class_by_qualname("bytecode::CodeObject");
+    let inst = bk.intern_class_by_qualname("bytecode::CodeObject<ConstantData>");
+    assert_eq!(
+        template, inst,
+        "template lookup intern's the Instantiated class object"
+    );
+    assert_eq!(
+        template.qualname(),
+        "bytecode::CodeObject<ConstantData>",
+        "intern producer yields the suffixed class root"
+    );
+}
+
+/// Two Instantiated copies of a harvested-foreign generic struct keep
+/// omitted-default TyRefs unsuffixed (`bookkeeper.py`
+/// `getuniqueclassdef` is one ClassDef per class object).
+#[test]
+fn foreign_generic_struct_omitted_args_stay_unsuffixed_when_instantiations_differ() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice_u8 = serde_json::json!({
+        "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
+    });
+    let request = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(
+            &["rustpython_sre_engine", "engine", "Request"],
+            "",
+            false
+        ),
+        "kind": {"Struct": [
+            {"name": "string", "ty": tvar, "attr_info": null}
+        ]}
+    });
+    let utf8_drive = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(
+            &["module", "_sre", "interp_sre", "Utf8Drive"],
+            "",
+            true
+        ),
+        "kind": {"Struct": [
+            {"name": "obj", "ty": {"Scalar": {"Integer": {"Unsigned": "U64"}}}, "attr_info": null}
+        ]}
+    });
+    let mut inst_u8 = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(
+            &["rustpython_sre_engine", "engine", "Request"],
+            "",
+            false
+        ),
+        "kind": {"Struct": [
+            {"name": "string", "ty": slice_u8.clone(), "attr_info": null}
+        ]}
+    });
+    push_instantiated_skip_binder(
+        &mut inst_u8,
+        serde_json::json!({
+            "regions": [],
+            "types": [slice_u8.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        }),
+    );
+    let mut inst_drive = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(
+            &["rustpython_sre_engine", "engine", "Request"],
+            "",
+            false
+        ),
+        "kind": {"Struct": [
+            {"name": "string", "ty": named_adt(1, vec![]), "attr_info": null}
+        ]}
+    });
+    push_instantiated_skip_binder(
+        &mut inst_drive,
+        serde_json::json!({
+            "regions": [],
+            "types": [named_adt(1, vec![])],
+            "const_generics": [],
+            "trait_refs": []
+        }),
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![request, utf8_drive, inst_u8, inst_drive],
+        vec![harvested_foreign_body(
+            0,
+            &["rustpython_sre_engine", "engine", "dummy"],
+        )],
+    );
+    let tomb = super::no_tombstoned_leaves();
+    let empty = empty_adt_node(0);
+    let path = "rustpython_sre_engine::engine::Request";
+    let adt = empty
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .expect("Adt");
+    assert_eq!(
+        super::foreign_body_generic_struct_instantiation_suffix(path, adt, &llbc, tomb),
+        None,
+        "Request with two Instantiated copies must not fill omitted args"
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&empty, &llbc, tomb).as_deref(),
+        Some("engine::Request")
+    );
+    let node_u8 = generic_struct_adt(serde_json::json!(0), slice_u8);
+    let node_drive = generic_struct_adt(serde_json::json!(0), named_adt(1, vec![]));
+    assert_eq!(
+        super::adt_node_class_root_identity(&node_u8, &llbc, tomb).as_deref(),
+        Some("engine::Request<[u8]>")
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&node_drive, &llbc, tomb).as_deref(),
+        Some("engine::Request<Utf8Drive>")
+    );
+    let gc = std::collections::HashSet::new();
+    let (_known, _traits, fields, _disc, _origins, _attrs, _exact, _ids) =
+        super::super::derive_program_metadata(
+            &llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    let intern_spelling = fields
+        .class_identity
+        .get("engine::Request")
+        .and_then(|slot| slot.as_ref())
+        .map(|ci| ci.spelling.as_str());
+    assert_eq!(
+        intern_spelling,
+        Some("engine::Request"),
+        "Request with two Instantiated copies keeps the template intern unsuffixed"
+    );
+}
+
+#[test]
+fn decode_context_pos_delta_is_one_ptr_word() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::no_tombstoned_leaves();
+    let gc = std::collections::HashSet::new();
+    let raw = super::no_raw_alloc_flavor();
+
+    let ctx = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("codec_engine::PyreDecodeContext")
+        })
+        .expect("PyreDecodeContext");
+    let TypeDeclKind::Struct(fields) = &ctx.kind else {
+        panic!("not a struct");
+    };
+    let layout: Vec<&str> = fields
+        .iter()
+        .map(|f| f.name.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(layout, ["encoding", "data", "pos", "pos_delta"]);
+
+    let pos_delta = fields
+        .iter()
+        .find(|f| f.name.as_deref() == Some("pos_delta"))
+        .expect("pos_delta");
+    let node = super::tyref_node(&pos_delta.ty, llbc)
+        .and_then(|n| super::strip_ty_wrappers(n, llbc))
+        .expect("Rc node");
+    let class = super::adt_node_class_root_identity(node, llbc, tomb);
+    let handle = super::tyref_one_word_handle_payload_field(&pos_delta.ty, llbc, tomb);
+    let owner = crate::front::mir::class_identity_spelling(ctx.item_meta.name_path_str(), tomb);
+    let expansion =
+        super::inline_struct_field_leaves(llbc, tomb, &gc, &owner, "pos_delta", raw, None);
+
+    // alloc::rc::Rc is not a ClassDef; pos_delta is one Ptr word.
+    assert_eq!(class, None, "alloc::rc::Rc is not a ClassDef");
+    assert!(
+        handle.is_some(),
+        "one_word_handle_payload_field keeps Rc as lltype.Ptr"
+    );
+    assert!(
+        expansion.is_none(),
+        "inline_struct_field_leaves must not flatten pos_delta"
+    );
+
+    // The panic shape, if classed:
+    //   CLASS_ROOT Some("rc::Rc<Cell<isize>>")
+    //   handle None, expansion Some(at0=false, leaves=[ptr])
+    //   nest_inline_leaf(pos_delta, at0=false, ptr) == "pos_delta.ptr"
+    if let Some(exp) = expansion {
+        let container = crate::model::FieldDescriptor::new("pos_delta", Some(owner.clone()));
+        let nested = crate::model::nest_inline_leaf(&container, exp.at_offset_zero, &exp.leaves[0]);
+        assert_eq!(nested.field.name, "pos_delta.ptr");
+        panic!("flatten/layout disagreement: getattr({owner}, pos_delta.ptr) vs {layout:?}");
+    }
+}
+
+/// Per-instantiation STRUCT rows for a harvested-foreign generic struct
+/// (`engine::Request<Utf8Drive>`). Derive publishes the TypeVar template;
+/// `adt_node_class_root_identity` paints a suffixed ClassDef
+/// (`bookkeeper.py` `getuniqueclassdef`). `program_struct_layouts` keys
+/// by `struct_fields.fields`, so the instance sid must have its own
+/// substituted rows (`rclass.py` `InstanceRepr._setup_repr`).
+#[test]
+fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    eprintln!(
+        "foreign_generic_struct_instantiation_publishes_substituted_layout loaded crate={}",
+        llbc.crate_name()
+    );
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+
+    let gc_facts = super::super::harvest_declared_gc_facts(llbc);
+    let gc_struct_ids = gc_facts.gc_struct_ids();
+    let tomb = super::no_tombstoned_leaves();
+    let raw = super::no_raw_alloc_flavor();
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, _exact, mut struct_ids) =
+        super::super::derive_program_metadata(
+            llbc,
+            &gc_struct_ids,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    super::register_std_cell_instantiation_rows(llbc, &mut fields, tomb);
+    super::super::register_foreign_generic_struct_instantiation_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &gc_struct_ids,
+        raw,
+        tomb,
+    );
+
+    fn published<'a>(
+        fields: &'a crate::front::semantic::StructFieldRegistry,
+        keys: &[&str],
+    ) -> Option<&'a [crate::front::semantic::FieldRow]> {
+        keys.iter()
+            .find_map(|k| fields.fields.get(*k).map(Vec::as_slice))
+    }
+    let drive = published(
+        &fields,
+        &[
+            "engine::Request<Utf8Drive>",
+            "rustpython_sre_engine::engine::Request<Utf8Drive>",
+        ],
+    );
+    assert!(
+        drive.is_some_and(|rows| !rows.is_empty()),
+        "Request<Utf8Drive> must have a published STRUCT layout, got keys {:?}",
+        fields
+            .fields
+            .keys()
+            .filter(|k| k.contains("Request"))
+            .collect::<Vec<_>>()
+    );
+    let drive = drive.unwrap();
+    assert!(drive.iter().any(|r| r.name == "locale"));
+    assert!(
+        drive
+            .iter()
+            .any(|r| r.name == "string" && r.ty.contains("Utf8Drive")),
+        "string must be substituted, not ??TypeVar; rows={:?}",
+        drive.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+    );
+
+    let bytes = published(
+        &fields,
+        &[
+            "engine::Request<[u8]>",
+            "rustpython_sre_engine::engine::Request<[u8]>",
+        ],
+    );
+    if let Some(rows) = bytes {
+        assert!(!rows.is_empty());
+        assert!(rows.iter().any(|r| r.name == "locale"));
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "string" && r.ty.contains("[u8]"))
+        );
+    }
+    assert!(
+        super::inline_struct_field_leaves(
+            llbc,
+            tomb,
+            &gc_struct_ids,
+            "engine::Request<Utf8Drive>",
+            "locale",
+            raw,
+            Some(&fields),
+        )
+        .is_some(),
+        "suffixed owner must find the Request TypeDecl so locale inlines"
+    );
+    let _ = (known, struct_ids);
 }
 
 #[test]
@@ -25434,5 +26201,230 @@ fn registered_transparent_scalar_stays_raw_storage() {
     assert!(
         adt_is_raw_storage(&llbc, 0, no_raw_alloc_flavor()),
         "registered transparent scalar stays the inner word"
+    );
+}
+
+/// Empty-generics TyRefs of the harvested-foreign `CodeObject` template
+/// intern as `bytecode::CodeObject<ConstantData>` — the same class root
+/// `adt_node_class_root_identity` gives the Instantiated copy.
+#[test]
+fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::tombstoned_leaves_of(llbc);
+    let mut seen = 0usize;
+    for td in llbc.iter_type_decls() {
+        let path = td.item_meta.name_path_str();
+        if path != "rustpython_compiler_core::bytecode::CodeObject" {
+            continue;
+        }
+        if !matches!(td.kind, TypeDeclKind::Struct(_)) {
+            continue;
+        }
+        let empty = empty_adt_node(td.def_id);
+        let root = super::adt_node_class_root_identity(&empty, llbc, tomb);
+        assert_eq!(
+            root.as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "empty-generics CodeObject TypeDecl id={} inst={:?} must share the Instantiated class root",
+            td.def_id,
+            td.item_meta.instantiation()
+        );
+        let ty = TyRef::Other(empty.clone().into());
+        if td.item_meta.instantiation().is_none() {
+            assert_eq!(
+                super::intern_adt_type_decl_identity(&ty, llbc, 0, tomb).as_deref(),
+                Some("bytecode::CodeObject<ConstantData>"),
+                "empty-args template CAST intern unique-fills the Instantiated class root"
+            );
+        }
+        assert_eq!(
+            super::tyref_class_root_with(&ty, llbc, tomb).as_deref(),
+            Some("bytecode::CodeObject<ConstantData>")
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ty, llbc, "CodeObject").as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "harvest FieldRow intern of TypeDecl id={} inst={:?} must share the Instantiated class root",
+            td.def_id,
+            td.item_meta.instantiation()
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ty, llbc, "bytecode::CodeObject").as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "tombstoned-leaf layout bytecode::CodeObject intern TypeDecl id={} as the Instantiated class",
+            td.def_id
+        );
+        let ref_ty = TyRef::Other(
+            serde_json::json!({
+                "Ref": [
+                    "Erased",
+                    empty,
+                    "Shared"
+                ]
+            })
+            .into(),
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ref_ty, llbc, "&CodeObject").as_deref(),
+            Some("&bytecode::CodeObject<ConstantData>"),
+            "closure-env capture layout &CodeObject intern the Instantiated class"
+        );
+        assert_eq!(
+            super::field_row_struct_identity(&ref_ty, llbc, "&bytecode::CodeObject").as_deref(),
+            Some("&bytecode::CodeObject<ConstantData>"),
+            "tombstoned-leaf capture layout &bytecode::CodeObject intern the Instantiated class"
+        );
+        let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+        let raw = std::collections::HashSet::<String>::new();
+        let produced =
+            super::tyref_to_field_layout_string_with(&ref_ty, llbc, &gc, &raw, tomb, None);
+        assert_eq!(
+            super::field_row_struct_identity(&ref_ty, llbc, &produced).as_deref(),
+            Some("&bytecode::CodeObject<ConstantData>"),
+            "harvest layout {produced:?} of &CodeObject intern the Instantiated class"
+        );
+        seen += 1;
+    }
+    assert!(
+        seen > 0,
+        "expected rustpython_compiler_core::bytecode::CodeObject TypeDecl"
+    );
+    if let Some(fd) = llbc.local_fn("class_scope_class_deref_is_name") {
+        let ty = fd
+            .signature
+            .inputs
+            .first()
+            .expect("class_scope_class_deref_is_name has a CodeObject argument");
+        assert_eq!(
+            super::tyref_class_root_with(ty, llbc, tomb).as_deref(),
+            Some("bytecode::CodeObject<ConstantData>"),
+            "omitted-default &CodeObject argument must intern the Instantiated class"
+        );
+    }
+}
+
+/// `FrameAnchor` operand class_root is `pyframe::PyFrame`. Harvest must
+/// keep that spelling as the frame's StructId so unique-impl of
+/// `NamespaceOpcodeHandler` still seeds `get_w_locals`.
+#[test]
+fn interpreter_pyframe_identity_survives_frame_anchor_class_root() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::no_tombstoned_leaves();
+    let mut saw_anchor = false;
+    let mut saw_frame = false;
+    for td in llbc.iter_type_decls() {
+        if !matches!(td.kind, TypeDeclKind::Struct(_)) {
+            continue;
+        }
+        let name = td.item_meta.name_path();
+        let ty = TyRef::Other(empty_adt_node(td.def_id).into());
+        let class_root = super::tyref_class_root_with(&ty, llbc, tomb);
+        if name == "pyre_interpreter::eval::FrameAnchor" {
+            assert_eq!(
+                class_root.as_deref(),
+                Some("pyframe::PyFrame"),
+                "operand class_root of FrameAnchor stays the frame"
+            );
+            saw_anchor = true;
+        }
+        if name == "pyre_interpreter::pyframe::PyFrame" {
+            assert_eq!(class_root.as_deref(), Some("pyframe::PyFrame"));
+            saw_frame = true;
+        }
+    }
+    assert!(saw_anchor, "interpreter ULLBC must declare FrameAnchor");
+    assert!(saw_frame, "interpreter ULLBC must declare PyFrame");
+
+    let gc = std::collections::HashSet::new();
+    let (_known, _traits, fields, _disc, _origins, _attrs, _exact, ids) =
+        super::super::derive_program_metadata(
+            llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    let frame_sid = ids
+        .get("pyre_interpreter::pyframe::PyFrame")
+        .copied()
+        .flatten();
+    assert!(
+        frame_sid.is_some(),
+        "crate-qualified PyFrame keeps a live StructId"
+    );
+    assert_eq!(
+        ids.get("pyframe::PyFrame").copied().flatten(),
+        frame_sid,
+        "canonical pyframe::PyFrame must share the frame StructId"
+    );
+    assert_eq!(
+        fields
+            .class_identity
+            .get("pyframe::PyFrame")
+            .and_then(|slot| slot.as_ref())
+            .map(|ci| ci.spelling.as_str()),
+        Some("pyframe::PyFrame"),
+        "canonical pyframe::PyFrame must keep class identity"
+    );
+    let anchor_sid = ids
+        .get("pyre_interpreter::eval::FrameAnchor")
+        .copied()
+        .flatten()
+        .or_else(|| ids.get("eval::FrameAnchor").copied().flatten());
+    assert!(anchor_sid.is_some(), "FrameAnchor keeps its own StructId");
+    assert_ne!(
+        anchor_sid, frame_sid,
+        "FrameAnchor and PyFrame are distinct class objects"
+    );
+
+    let mut program = crate::front::semantic::SemanticProgram::default();
+    program.struct_fields = fields.clone();
+    program.struct_ids = ids;
+    let mut owners = crate::TraitImplOwners::new();
+    owners
+        .entry("pyre_interpreter::pyopcode::NamespaceOpcodeHandler".to_string())
+        .or_default()
+        .insert("pyframe::PyFrame".to_string());
+    let unique = crate::unique_trait_impl_roots(&program, owners);
+    let owner = unique
+        .get("pyre_interpreter::pyopcode::NamespaceOpcodeHandler")
+        .expect("NamespaceOpcodeHandler unique-impl is the frame");
+    assert!(
+        owner.rsplit("::").next() == Some("PyFrame"),
+        "unique-impl owner must be PyFrame, got {owner:?}"
+    );
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(fields));
+    let host = bk.intern_class_by_qualname("pyframe::PyFrame");
+    assert_eq!(host.qualname(), "pyframe::PyFrame");
+    assert!(
+        bk.classdef_for_known_struct_root("pyframe::PyFrame")
+            .is_some(),
+        "intern of pyframe::PyFrame must yield a ClassDef"
     );
 }
