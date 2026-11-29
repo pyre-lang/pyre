@@ -30893,6 +30893,357 @@ fn publish_physical_capacity_lowers_usize_to_isize_try_from() {
     );
 }
 
+fn int_try_from_call_fixture(
+    caller_name: &str,
+    callee_path: &[&str],
+    src_ty: serde_json::Value,
+    dst_ty: serde_json::Value,
+) -> Llbc {
+    int_try_from_call_fixture_at_pointer_size(caller_name, callee_path, src_ty, dst_ty, 8)
+}
+
+fn int_try_from_call_fixture_at_pointer_size(
+    caller_name: &str,
+    callee_path: &[&str],
+    src_ty: serde_json::Value,
+    dst_ty: serde_json::Value,
+    pointer_size: u8,
+) -> Llbc {
+    let span = || {
+        serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        })
+    };
+    let item_meta = |path: &[&str], is_local: bool| {
+        serde_json::json!({
+            "name": path
+                .iter()
+                .map(|segment| {
+                    if *segment == "<Impl>" {
+                        serde_json::json!({"Impl": {"kind": "InherentImplBlock"}})
+                    } else {
+                        serde_json::json!({"Ident": [segment, 0]})
+                    }
+                })
+                .collect::<Vec<_>>(),
+            "span": span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": is_local
+        })
+    };
+    let result_ty = result_adt_node(0, dst_ty.clone(), adt_node(1));
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let locals = vec![
+        serde_json::json!({
+            "index": 0,
+            "name": null,
+            "span": span(),
+            "ty": result_ty.clone()
+        }),
+        serde_json::json!({
+            "index": 1,
+            "name": "arg0",
+            "span": span(),
+            "ty": src_ty.clone()
+        }),
+    ];
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["fixture", caller_name], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [src_ty.clone()],
+            "output": result_ty.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span(),
+                "locals": {"arg_count": 1, "locals": locals},
+                "body": [
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span(),
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Fun": 1},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": [{
+                                            "Read": {"kind": {"Local": 1}, "ty": src_ty.clone()}
+                                        }]}, "dest": {"kind": {"Local": 0}, "ty": result_ty.clone()},
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "UnwindResume"}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let callee = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(callee_path, false),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [src_ty.clone()],
+            "output": result_ty.clone()
+        },
+        "body": "Opaque"
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "target_information": [{
+                "key": "fixture-target",
+                "value": {
+                    "target_pointer_size": pointer_size,
+                    "is_little_endian": true
+                }
+            }],
+            "type_decls": [
+                result_enum(0),
+                opaque_type_decl(1, &["core", "num", "error", "TryFromIntError"])
+            ],
+            "fun_decls": [caller, callee],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("int try_from fixture Llbc parses")
+}
+
+fn try_from_residual_paths(graph: &FunctionGraph) -> Vec<String> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("try_from") => {
+                Some(segments.join("::"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `isize::try_from(i64)` on a 64-bit word is always `Ok(x)`: same signed
+/// word, no residual core call, no runtime range test.
+#[test]
+fn isize_try_from_i64_is_always_ok_result() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let llbc = int_try_from_call_fixture(
+        "isize_from_i64",
+        &[
+            "core",
+            "convert",
+            "num",
+            "ptr_try_from_impls",
+            "<Impl>",
+            "try_from",
+        ],
+        i64_ty,
+        isize_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "isize_from_i64")
+        .expect("lower isize::try_from(i64)");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "infallible same-word try_from must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "__discriminant"
+        )),
+        "always-Ok Result must write __discriminant; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        "always-Ok Result discriminant is ConstInt(0); ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::BinOp { op, .. } if matches!(op.as_str(), "ge" | "lt" | "gt")
+        )),
+        "infallible same-word try_from must not emit a range test; ops={ops:?}"
+    );
+}
+
+/// `i64::try_from(u64)` is the same-width signedness conversion:
+/// `intmask` then `int_lt(x, 0)` (`rarithmetic.py`).
+#[test]
+fn i64_try_from_u64_sign_checks_with_int_lt() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let llbc = int_try_from_call_fixture(
+        "i64_from_u64",
+        &["core", "convert", "num", "<Impl>", "try_from"],
+        u64_ty,
+        i64_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "i64_from_u64")
+        .expect("lower i64::try_from(u64)");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "same-width sign-check try_from must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "lt")),
+        "same-width signedness conversion is int_lt; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "__discriminant"
+        )),
+        "sign-check Result must write __discriminant; ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "intmask"),
+        "unsigned source retypes through rarithmetic.intmask; ops={ops:?}"
+    );
+}
+
+/// On a 32-bit pointer, `I64`/`U64` are `r_longlong`/`r_ulonglong`, not
+/// the machine word `intmask` / `r_uint` mask to. Decline the pair.
+#[test]
+fn i64_try_from_u64_declines_on_32bit_pointer() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let llbc = int_try_from_call_fixture_at_pointer_size(
+        "i64_from_u64",
+        &["core", "convert", "num", "<Impl>", "try_from"],
+        u64_ty,
+        i64_ty,
+        4,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "i64_from_u64")
+        .expect("lower i64::try_from(u64) on 32-bit");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        !residuals.is_empty(),
+        "32-bit (I64, U64) try_from must stay residual: graph={}",
+        graph.dump()
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| leaf == "intmask"),
+        "32-bit (I64, U64) must not lower through word intmask; ops={ops:?}"
+    );
+}
+
+/// `u32::try_from(i64)` on a 64-bit word is `0 <= x <= u32::MAX` then
+/// `r_uint` (`rarithmetic.py`).
+#[test]
+fn u32_try_from_i64_bounds_check_on_64bit_pointer() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let llbc = int_try_from_call_fixture(
+        "u32_from_i64",
+        &["core", "convert", "num", "<Impl>", "try_from"],
+        i64_ty,
+        u32_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "u32_from_i64")
+        .expect("lower u32::try_from(i64)");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "u32::try_from(i64) must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::from(u32::MAX))),
+        "u32 upper bound is ConstInt(u32::MAX); ops={ops:?}"
+    );
+    for expected in ["lt", "gt", "or"] {
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == expected)),
+            "u32::try_from(i64) missing {expected}; ops={ops:?}"
+        );
+    }
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "r_uint"),
+        "in-range u32 payload retypes through rarithmetic.r_uint; ops={ops:?}"
+    );
+}
+
+/// On a 32-bit pointer `u32::MAX` is not a positive Signed word, so the
+/// `->u32` arm declines.
+#[test]
+fn u32_try_from_i64_declines_on_32bit_pointer() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let llbc = int_try_from_call_fixture_at_pointer_size(
+        "u32_from_i64",
+        &["core", "convert", "num", "<Impl>", "try_from"],
+        i64_ty,
+        u32_ty,
+        4,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "u32_from_i64")
+        .expect("lower u32::try_from(i64) on 32-bit");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        !residuals.is_empty(),
+        "32-bit u32::try_from(i64) must stay residual: graph={}",
+        graph.dump()
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::from(u32::MAX))),
+        "32-bit u32::try_from(i64) must not emit Signed u32::MAX; ops={ops:?}"
+    );
+}
+
 /// `complex_val` returns the RPython spelling of an optional pair.  The
 /// arithmetic helpers call `unwrap` only after their numeric dispatch has
 /// established the value is present. The extracted core body is a regular
