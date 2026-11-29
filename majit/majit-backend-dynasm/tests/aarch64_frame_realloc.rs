@@ -107,6 +107,7 @@ fn bridge_with_live_ints(i0: OpRef, count: u32, arena: &CompileArena) -> Vec<Op>
 /// onto `_frame_realloc_slowpath`; the finish values survive the copy.
 #[test]
 fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (mut backend, token, inputargs, arena) = compile_guarded_loop();
     let (loop_depth, loop_size) = frame_info_words(&token);
     let i0 = inputargs[0].opref();

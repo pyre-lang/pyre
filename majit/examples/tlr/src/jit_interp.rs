@@ -226,6 +226,8 @@ mod tests {
 
     #[test]
     fn jit_wide_immediate_folds() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         const PASSES: i64 = 20;
 
         let narrow_bc = imm_loop_bytecode(false);
@@ -311,6 +313,8 @@ mod tests {
 
     #[test]
     fn jit_realloc_in_traced_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         const PASSES: i64 = 20;
 
         let control_bc = realloc_loop_bytecode(false);
@@ -410,6 +414,8 @@ mod tests {
     /// until the interpreter is entered.
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (got, counts) = compile_probe(&square_bytecode(), 100);
         let (compiles, ops_after) = (counts.loops_compiled, counts.last_ops_after);
         let shape = counts.last_loop_body_shape;
@@ -461,6 +467,8 @@ mod tests {
 
     #[test]
     fn jit_square() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = square_bytecode();
         let cases = [("5", 5, 25), ("100", 100, 10_000)];
         for (name, n, want) in cases {
@@ -470,6 +478,8 @@ mod tests {
 
     #[test]
     fn jit_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = square_bytecode();
         for a in [1, 2, 5, 10, 50, 100, 200] {
             let expected = interp::interpret(&bc, a);
@@ -480,6 +490,8 @@ mod tests {
 
     #[test]
     fn jit_no_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![SET_A, 42, RETURN_A];
         assert_eq!(run_jit(&prog, 0), 42);
     }
@@ -490,6 +502,8 @@ mod tests {
     /// verifying that fallback from compiled code produces correct results.
     #[test]
     fn jit_various_sizes() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = square_bytecode();
         for a in [1, 2, 3, 4, 5, 10, 20, 50, 100, 500, 1000] {
             let expected = interp::interpret(&bc, a);

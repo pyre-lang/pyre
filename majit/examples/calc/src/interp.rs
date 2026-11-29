@@ -111,6 +111,8 @@ mod tests {
 
     #[test]
     fn test_simple_add() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![
             ByteCode::LoadConst(3),
             ByteCode::LoadConst(4),
@@ -123,6 +125,8 @@ mod tests {
 
     #[test]
     fn test_comparison() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![
             ByteCode::LoadConst(5),
             ByteCode::LoadConst(3),
@@ -135,6 +139,8 @@ mod tests {
 
     #[test]
     fn test_loop_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // sum = 0; i = 10; while i > 0: sum += i; i -= 1
         // Exercises: Jump, JumpIfFalse, StoreVar, LoadVar, Sub, Add, Gt
         let _prog = vec![

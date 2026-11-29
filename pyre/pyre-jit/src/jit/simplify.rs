@@ -1101,6 +1101,7 @@ mod tests {
     /// be left untouched.
     #[test]
     fn remove_trivial_links_keeps_non_trivial() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(vec![]);
         let mut graph = FunctionGraph::new("f", start.clone(), None);
         let returnblock = graph.returnblock.clone();
@@ -1133,6 +1134,7 @@ mod tests {
     /// incoming link, so both phis collapse and `body` loses ≥1 inputarg.
     #[test]
     fn remove_identical_vars_ssa_dedupes_duplicate_phis() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v_a = Variable::new(VariableId(10), Kind::Int);
         let v_b = Variable::new(VariableId(11), Kind::Int);
         let body = Block::shared(vec![v_a.into(), v_b.into()]);
@@ -1164,6 +1166,7 @@ mod tests {
     /// (`exitcase == true`) exit; the false arm is dropped.
     #[test]
     fn constfold_exitswitch_picks_matching_exit() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(vec![]);
         let graph = FunctionGraph::new("f", start.clone(), None);
         let returnblock = graph.returnblock.clone();
@@ -1206,6 +1209,7 @@ mod tests {
     /// read, along with the matching incoming-link arg.
     #[test]
     fn transform_dead_op_vars_drops_unused_inputarg() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(vec![]);
         let graph = FunctionGraph::new("f", start.clone(), None);
         let returnblock = graph.returnblock.clone();
@@ -1232,6 +1236,7 @@ mod tests {
     /// trivial link, and passes `checkgraph` without panicking.
     #[test]
     fn simplify_graph_runs_all_passes_and_checkgraph() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(vec![]);
         let graph = FunctionGraph::new("f", start.clone(), None);
         let returnblock = graph.returnblock.clone();
@@ -1264,6 +1269,7 @@ mod tests {
     /// `remove_trivial_links` cannot (its incoming link has args).
     #[test]
     fn eliminate_empty_blocks_collapses_empty_forwarder_with_args() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // start -> empty(ve) -> next(vn);  empty has no operations and forwards
         // its inputarg.  start's link should retarget straight to `next`,
         // substituting the constant it passed into `empty`.
@@ -1313,6 +1319,7 @@ mod tests {
     /// invariant the assembler `patch_labels` backstop guards.
     #[test]
     fn wired_subset_leaves_no_reachable_link_to_unmarked_block() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(vec![]);
         let graph = FunctionGraph::new("f", start.clone(), None);
         let returnblock = graph.returnblock.clone();

@@ -224,6 +224,8 @@ mod tests {
 
     #[test]
     fn jit_matches_interp_dual_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // a[0]=10; loop 10x mutating both tapes. Runs hot enough to compile
         // the inner loop, then guard-fails on exit and reconstructs both tapes.
         check(b"++++++++++[->+<*}*{]");
@@ -231,12 +233,16 @@ mod tests {
 
     #[test]
     fn jit_matches_interp_only_tape_b_in_body() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Loop counts on tape a but the body only touches tape b.
         check(b"+++++++[-*}*{]");
     }
 
     #[test]
     fn jit_matches_interp_wider_elements() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Spread writes across several cells of each tape so more than one
         // element box per array is live across the loop header.
         check(b"++++++++[->+>+<<*}*}*{{]");
@@ -244,11 +250,15 @@ mod tests {
 
     #[test]
     fn jit_matches_interp_no_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         check(b"+++>+<*}*");
     }
 
     #[test]
     fn jit_matches_interp_zero_cell_bracket() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut program = vec![b'+'; 1001];
         program.extend_from_slice(b"[->[*]<]");
         // Absolute pin BESIDE the differential one. `check()` alone compares two
@@ -288,6 +298,8 @@ mod tests {
     /// plus an even/odd body count is exactly the shape an off-by-one hides in.
     #[test]
     fn trip_count_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [1001i64, 1002] {
             let mut program = vec![b'+'; n as usize];
             program.extend_from_slice(b"[-*}*{]");
@@ -307,6 +319,8 @@ mod tests {
 
     #[test]
     fn jit_tier_liveness_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock();
         COMPILES.store(0, Ordering::Relaxed);
         LAST_OPS_AFTER.store(0, Ordering::Relaxed);
@@ -336,6 +350,8 @@ mod tests {
     /// a stub, so these readings survive a tier that compiles nothing at all.
     #[test]
     fn jit_tier_degraded_arm_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock();
 
         let mut program = vec![b'+'; 1001];
@@ -362,6 +378,8 @@ mod tests {
 
     #[test]
     fn jit_tier_shape_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock();
         COMPILES.store(0, Ordering::Relaxed);
         LAST_OPS_AFTER.store(0, Ordering::Relaxed);

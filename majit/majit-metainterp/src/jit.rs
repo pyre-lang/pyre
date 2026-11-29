@@ -1074,38 +1074,45 @@ mod tests {
 
     #[test]
     fn test_promote_int() {
+        let _test_gil = crate::test_gil();
         assert_eq!(promote(42), 42);
     }
 
     #[test]
     fn test_promote_ref_copy() {
+        let _test_gil = crate::test_gil();
         let x: usize = 0xdead;
         assert_eq!(promote(x), 0xdead);
     }
 
     #[test]
     fn test_we_are_jitted_default() {
+        let _test_gil = crate::test_gil();
         assert!(!we_are_jitted());
     }
 
     #[test]
     fn test_isconstant_default() {
+        let _test_gil = crate::test_gil();
         assert!(!isconstant(&42));
     }
 
     #[test]
     fn test_isvirtual_default() {
+        let _test_gil = crate::test_gil();
         let v = vec![1, 2, 3];
         assert!(!isvirtual(&v));
     }
 
     #[test]
     fn test_current_trace_length_default() {
+        let _test_gil = crate::test_gil();
         assert_eq!(current_trace_length(), -1);
     }
 
     #[test]
     fn test_virtual_ref_lifecycle() {
+        let _test_gil = crate::test_gil();
         let val = 42i64;
         let mut vref = virtual_ref(&val);
         assert!(vref.virtual_());
@@ -1115,6 +1122,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_finish_invalidates() {
+        let _test_gil = crate::test_gil();
         let val = 42i64;
         let mut vref = virtual_ref(&val);
         virtual_ref_finish(&mut vref, &val);
@@ -1123,6 +1131,7 @@ mod tests {
 
     #[test]
     fn record_exact_class_accepts_matching_typeptr_header() {
+        let _test_gil = crate::test_gil();
         #[repr(C)]
         struct Obj {
             typeptr: usize,
@@ -1139,6 +1148,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "record_exact_class called with invalid arguments")]
     fn record_exact_class_rejects_mismatched_typeptr_header() {
+        let _test_gil = crate::test_gil();
         #[repr(C)]
         struct Obj {
             typeptr: usize,
@@ -1151,12 +1161,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "record_exact_class called with None argument")]
     fn record_exact_class_rejects_null_pointer() {
+        let _test_gil = crate::test_gil();
         let ptr: *const usize = std::ptr::null();
         record_exact_class(ptr, 1);
     }
 
     #[test]
     fn test_parameters_default() {
+        let _test_gil = crate::test_gil();
         assert_eq!(PARAMETERS.threshold, 1039);
         assert_eq!(PARAMETERS.function_threshold, 1619);
         assert_eq!(PARAMETERS.trace_eagerness, 200);
@@ -1165,6 +1177,7 @@ mod tests {
 
     #[test]
     fn test_set_user_param() {
+        let _test_gil = crate::test_gil();
         let mut p = PARAMETERS;
         set_user_param(&mut p, "threshold=100,trace_limit=3000").unwrap();
         assert_eq!(p.threshold, 100);
@@ -1174,6 +1187,7 @@ mod tests {
 
     #[test]
     fn test_set_user_param_off() {
+        let _test_gil = crate::test_gil();
         let mut p = PARAMETERS;
         set_user_param(&mut p, "off").unwrap();
         assert_eq!(p.threshold, u32::MAX);
@@ -1182,6 +1196,7 @@ mod tests {
 
     #[test]
     fn test_set_user_param_default() {
+        let _test_gil = crate::test_gil();
         let mut p = PARAMETERS;
         p.threshold = 999;
         p.enable_opts = EnableOpts::Custom(String::new());
@@ -1194,6 +1209,7 @@ mod tests {
 
     #[test]
     fn test_set_user_param_oracle_grammar_and_partial_application() {
+        let _test_gil = crate::test_gil();
         // Measured with pypy3 pypyjit.set_param; rlib/jit.py set_user_param.
         for text in [
             "",
@@ -1217,6 +1233,7 @@ mod tests {
 
     #[test]
     fn test_set_user_param_live_warmstate() {
+        let _test_gil = crate::test_gil();
         let mut ws = crate::warmstate::WarmEnterState::new(7);
         set_user_param(&mut ws, "enable_opts=,vec_all=1").unwrap();
         assert!(ws.get_enable_opts().is_empty());
@@ -1230,18 +1247,21 @@ mod tests {
 
     #[test]
     fn test_set_param_unknown_errors() {
+        let _test_gil = crate::test_gil();
         let mut p = PARAMETERS;
         assert!(set_param(&mut p, "nonexistent", 42).is_err());
     }
 
     #[test]
     fn test_set_user_param_unknown_errors() {
+        let _test_gil = crate::test_gil();
         let mut p = PARAMETERS;
         assert!(set_user_param(&mut p, "nonexistent=42").is_err());
     }
 
     #[test]
     fn test_conditional_call_elidable_int() {
+        let _test_gil = crate::test_gil();
         let result = conditional_call_elidable(42_i64, || 99_i64);
         assert_eq!(result, 42);
         let result = conditional_call_elidable(0_i64, || 99_i64);
@@ -1250,6 +1270,7 @@ mod tests {
 
     #[test]
     fn test_conditional_call_elidable_ptr() {
+        let _test_gil = crate::test_gil();
         let x: i64 = 42;
         let non_null: *const i64 = &x;
         let result = conditional_call_elidable(non_null, std::ptr::null::<i64>);
@@ -1263,6 +1284,7 @@ mod tests {
 
     #[test]
     fn test_conditional_call_elidable_option() {
+        let _test_gil = crate::test_gil();
         let some_val: Option<i64> = Some(42);
         let result = conditional_call_elidable(some_val, || Some(99_i64));
         assert_eq!(result, Some(42));
@@ -1273,6 +1295,7 @@ mod tests {
 
     #[test]
     fn test_loop_unrolling_heuristic() {
+        let _test_gil = crate::test_gil();
         let lst: &[i32] = &[];
         assert!(loop_unrolling_heuristic(lst, 0, 2));
         let lst = &[1, 2];
@@ -1282,6 +1305,7 @@ mod tests {
 
     #[test]
     fn test_enable_opts_all() {
+        let _test_gil = crate::test_gil();
         assert_eq!(PARAMETERS.enable_opts, EnableOpts::All);
         assert_eq!(
             ENABLE_ALL_OPTS,
@@ -1291,18 +1315,21 @@ mod tests {
 
     #[test]
     fn test_vref_none() {
+        let _test_gil = crate::test_gil();
         assert_eq!(VREF_NONE._x, std::ptr::null());
         assert_eq!(VREF_NONE._state, VRefState::NonForced);
     }
 
     #[test]
     fn test_trace_limit_too_high() {
+        let _test_gil = crate::test_gil();
         let e = TraceLimitTooHigh;
         assert_eq!(format!("{e}"), "TraceLimitTooHigh");
     }
 
     #[test]
     fn test_assert_green_failed() {
+        let _test_gil = crate::test_gil();
         let e = AssertGreenFailed;
         assert_eq!(format!("{e}"), "AssertGreenFailed");
     }

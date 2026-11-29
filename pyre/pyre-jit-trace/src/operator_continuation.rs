@@ -322,16 +322,21 @@ pub extern "C" fn bh_binop_last_tail(
     0
 }
 
-thread_local! {
-    static LEVELS: std::cell::RefCell<[Option<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()]> =
-        const { std::cell::RefCell::new([None; OperatorTail::ALL.len()]) };
+static LEVELS: majit_gc::rgil::GilCell<
+    std::cell::RefCell<[Option<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()]>,
+> = majit_gc::rgil::GilCell::new(std::cell::RefCell::new([None; OperatorTail::ALL.len()]));
+
+#[cfg(test)]
+pub(crate) fn prepare_test_levels() {
+    for tail in OperatorTail::ALL {
+        let _ = level(tail);
+    }
 }
 
 /// `(jitcode index, resume pc, after-call live pc)` of `tail`'s shared level,
 /// built on first use.
 ///
-/// Thread-local because `MetaInterpStaticData` is: the index it hands back
-/// names a slot in this thread's `jitcodes`. The third word is the residual's
+/// The third word is the residual's
 /// exception-guard `-live-` (empty live), the coordinate a raising
 /// `bh_len_tail` resumes at.
 fn level(tail: OperatorTail) -> Option<(i32, usize, usize)> {
@@ -492,6 +497,7 @@ mod tests {
     /// `_setup_return_value_r` can read `code[position-1]` as the dest.
     #[test]
     fn every_anchor_sits_behind_its_inline_call_return_tail() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for tail in OperatorTail::ALL {
             let Some((index, resume_pc, after_call_pc)) = level(tail) else {
                 continue;
@@ -552,6 +558,7 @@ mod tests {
     /// aborts the guard with `GuardResumeCoordinateUnavailable`.
     #[test]
     fn every_anchor_resolves_as_an_ordinary_parent_resume_coordinate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for tail in OperatorTail::ALL {
             let Some((index, resume_pc, after_call_pc)) = level(tail) else {
                 continue;
@@ -594,6 +601,7 @@ mod tests {
     /// in-dunder abort still fills r0 through `_setup_return_value_r`.
     #[test]
     fn every_resume_pc_liveness_names_the_dunder_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for tail in OperatorTail::ALL {
             let expected = crate::state::intern_liveness(&[], resume_live_r(tail), &[])
                 .expect("resume liveness interned") as usize;
@@ -617,6 +625,7 @@ mod tests {
     /// residual call.
     #[test]
     fn the_len_tail_applies_check_len_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         let answer = bh_len_tail(pyre_object::w_bool_from(true));
@@ -646,6 +655,7 @@ mod tests {
     /// the TypeError the Truth residual's exception guard reads.
     #[test]
     fn the_truth_bool_tail_requires_a_bool() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         assert_eq!(bh_truth_bool_tail(pyre_object::w_bool_from(true)), 1);
@@ -666,6 +676,7 @@ mod tests {
     /// TypeError the FORMAT_WITH_SPEC residual's exception guard reads.
     #[test]
     fn the_format_tail_requires_a_str() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
         cell.with(|c| c.set(0));
         let receiver = pyre_object::w_int_new(0);

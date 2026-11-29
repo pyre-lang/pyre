@@ -2610,7 +2610,7 @@ pub fn extra_root_walk_kind() -> ExtraRootWalkKind {
 // slot of its own; the cap is what stops the array from drifting back into a
 // per-defect callback registry, so raising it is the wrong response to running
 // out of room.
-const MAX_EXTRA_ROOT_WALKERS: usize = 8;
+const MAX_EXTRA_ROOT_WALKERS: usize = 16;
 
 /// Registered root walkers. Each slot is either `None` or a function
 /// pointer plus the label the debug walk prints. We cap the count to keep

@@ -139,6 +139,7 @@ fn install() -> JitCode {
 /// The fixture is only meaningful while the dispatch actually lowers.
 #[test]
 fn dispatch_lowers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install();
 }
 
@@ -153,6 +154,7 @@ fn dispatch_lowers() {
 /// would pass while testing nothing.
 #[test]
 fn a_halt_arm_does_not_run_the_post_loop_expression() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (threshold, n) in [(2u32, 3i64), (4, 5), (8, 9)] {
         let (got, compiles) = run(threshold, n);
         assert!(
@@ -177,6 +179,7 @@ fn a_halt_arm_does_not_run_the_post_loop_expression() {
 /// — so it also guards against a fix that traded one regime for the other.
 #[test]
 fn every_threshold_and_trip_count_answers_correctly() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for threshold in [2u32, 4, 8] {
         for n in 2i64..30 {
             let (got, _) = run(threshold, n);

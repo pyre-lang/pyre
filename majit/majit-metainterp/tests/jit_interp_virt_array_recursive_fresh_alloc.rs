@@ -95,6 +95,7 @@ fn mainloop(program: &Bytecode, limit: i64, threshold: u32) -> i64 {
 /// the generated interpreter it compiles is the one under test.
 #[test]
 fn a_block_backed_recursive_capable_machine_interprets_the_same_program() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = accumulate_program();
     assert_eq!(mainloop(&program, 5, u32::MAX), 5, "never-warm run");
     assert_eq!(mainloop(&program, 120, 3), 120, "warm run");
@@ -106,6 +107,7 @@ fn a_block_backed_recursive_capable_machine_interprets_the_same_program() {
 /// were spelled as a `Vec` the fixture would not compile.
 #[test]
 fn the_generated_fresh_allocator_sizes_a_block_backed_array() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::{JitCodeSym as _, JitState as _};
     let program = accumulate_program();
     let caller = Machine {
@@ -146,6 +148,7 @@ fn the_generated_fresh_allocator_sizes_a_block_backed_array() {
 /// at the capacity the caller's array carries.
 #[test]
 fn the_fresh_reds_path_reallocates_at_the_callers_capacity() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::{JitCodeSym as _, JitState as _};
     let program = accumulate_program();
     let caller = Machine {

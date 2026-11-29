@@ -156,6 +156,7 @@ fn install_canonical_for_test(asm: &mut Assembler, canonical: &[u8]) {
 
 #[test]
 fn prebuild_registers_more_than_canonical_entry() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Drive the macro-emitted prebuild against a fresh Assembler. With four
     // arms whose register layouts at the BC_LIVE marker differ, the prebuild
     // must register at least one per-marker triple distinct from the
@@ -181,6 +182,7 @@ fn prebuild_registers_more_than_canonical_entry() {
 
 #[test]
 fn factory_does_not_grow_asm_after_prebuild() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Mirror the runtime assertion at `codegen_trace.rs`'s `generate_trace_fn`: every
     // per-marker triple emitted by the dispatch JitCode builder (and its
     // per-arm sub-builders embedded via `BC_INLINE_CALL`) must already be
@@ -205,6 +207,7 @@ fn factory_does_not_grow_asm_after_prebuild() {
 
 #[test]
 fn distinct_arms_emit_distinct_bc_live_offsets() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The four Lowerable arms (OP_GUARD_A / OP_SUM_AB / OP_SUM_ABC /
     // OP_SUM_ABCD) are force-inlined into the dispatch JitCode
     // (`try_inline_dispatch_arm`). Survival and polymorphism therefore
@@ -252,6 +255,7 @@ fn distinct_arms_emit_distinct_bc_live_offsets() {
 
 #[test]
 fn install_canonical_liveness_registers_dispatch_jitcode_singleton() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut driver: JitDriver<Polymorphic4State> = JitDriver::new(100);
     let state = Polymorphic4State {
         a: 1,
@@ -291,6 +295,7 @@ fn install_canonical_liveness_registers_dispatch_jitcode_singleton() {
 /// argcode `j` resolves via `self.descrs[idx]` asserted to be a `JitCode`.
 #[test]
 fn dispatch_inline_call_descrs_have_jitcode_entries() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     let canonical: Vec<u8> = (0..4u8).collect();
     install_canonical_for_test(&mut asm, &canonical);

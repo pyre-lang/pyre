@@ -1954,12 +1954,8 @@ type JitDriverPair = (
 );
 
 thread_local! {
-    /// Per-thread flag: this thread has installed the backend GC handle into
-    /// the backend's per-thread TLS box and registered its root areas. The
-    /// majit_gc set_active_* fn-ptrs and pyre_object gc_hook cells are now
-    /// process-global (#396), so they are installed once (not gated by this
-    /// flag). The mutator registration itself belongs to pyre-interpreter's
-    /// thread entry.
+    /// Per-thread flag: this mutator has registered its genuine per-thread root
+    /// areas. The backend and its hooks are process-global.
     static GC_TLS_INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -6228,8 +6224,8 @@ fn build_gc() -> Box<MiniMarkGC> {
     Box::new(gc)
 }
 
-/// Store a zero-size `GcHandle` (routes through `gc_sync`) into the
-/// active backend's thread-local.
+/// Install the zero-size `GcHandle` hooks that route through `gc_sync` into the
+/// process-global active backend.
 #[cfg(target_arch = "wasm32")]
 fn install_gc_into_backend() {
     majit_backend_wasm::install_gc_standalone();
@@ -6533,12 +6529,36 @@ fn install_gc_root_walkers() {
         walk_immortal_store_roots,
         "immortal_store_roots",
     );
+    // Separate registrations name the population when root validation fails;
+    // code wrappers and constants have different producers and invariants.
+    majit_gc::shadow_stack::register_extra_root_walker(
+        jitcode_code_root_walker_area,
+        "jitcode_code_wrappers",
+    );
+    majit_gc::shadow_stack::register_extra_root_walker(
+        jitcode_constants_root_walker_area,
+        "jitcode_constants",
+    );
+    majit_gc::shadow_stack::register_extra_root_walker(rd_consts_root_walker_area, "rd_consts");
+    majit_gc::shadow_stack::register_extra_root_walker(
+        partial_trace_root_walker_area,
+        "partial_trace",
+    );
+    majit_gc::shadow_stack::register_extra_root_walker(
+        active_trace_root_walker_area,
+        "active_trace",
+    );
+    majit_gc::shadow_stack::register_extra_root_walker(
+        compile_snapshot_root_walker_area,
+        "compile_snapshot",
+    );
+    majit_gc::shadow_stack::register_young_owner_reconciler(settle_young_jit_driver_trace_refs);
+    majit_gc::shadow_stack::register_ephemeron_pruner(settle_jit_driver_trace_refs);
     majit_gc::shadow_stack::register_rescan_root_walker(walk_rescan_tls_exception_roots);
 }
 
 fn register_thread_root_areas() {
     let register = majit_gc::shadow_stack::register_mutator_extra_area;
-    let jit_driver = JIT_DRIVER.with(|cell| cell as *const _ as *const ());
     // SAFETY: every `data` pointer is this thread's own TLS / `'static` root
     // area, valid for the thread's registered lifetime, and every walk fn
     // dereferences addresses derived solely from its supplied `data` pointer.
@@ -6552,21 +6572,6 @@ fn register_thread_root_areas() {
             pyre_object_root_walker_area,
             pyre_object::gc_roots::capture_shadow_stack_area(),
             "pyre_object_shadow_stack",
-        );
-        // Two registrations over one `data`, not one walker over two
-        // populations: the areas are what the collector names when a root
-        // fails validation, and `code wrappers` and `constants_r` have
-        // separate invariants, separate producers and separate fixes.  Fused,
-        // the report named neither.
-        register(
-            jitcode_code_root_walker_area,
-            pyre_jit_trace::state::capture_jitcode_constants_root_area(),
-            "jitcode_code_wrappers",
-        );
-        register(
-            jitcode_constants_root_walker_area,
-            pyre_jit_trace::state::capture_jitcode_constants_root_area(),
-            "jitcode_constants",
         );
         register(
             fbw_store_journal_root_walker_area,
@@ -6592,22 +6597,6 @@ fn register_thread_root_areas() {
             jit_callee_frame_root_walker_area,
             crate::call_jit::capture_jit_callee_frame_root_area(),
             "jit_callee_frame",
-        );
-        register(rd_consts_root_walker_area, jit_driver, "rd_consts");
-        register(partial_trace_root_walker_area, jit_driver, "partial_trace");
-        register(active_trace_root_walker_area, jit_driver, "active_trace");
-        majit_gc::shadow_stack::register_mutator_young_reconciler(
-            settle_young_active_trace_concrete_refs,
-            jit_driver,
-        );
-        majit_gc::shadow_stack::register_mutator_pruner(
-            settle_active_trace_concrete_refs,
-            jit_driver,
-        );
-        register(
-            compile_snapshot_root_walker_area,
-            jit_driver,
-            "compile_snapshot",
         );
     }
 }
@@ -6743,16 +6732,12 @@ fn build_gc_global() {
 /// Phase 1 (process-global, once): build MiniMarkGC, type registry,
 /// subclass ranges, store in gc_sync singleton.
 /// Phase 2a (per-thread): register this thread with the gc_sync mutator
-/// registry and install the backend GC handle. `install_gc_into_backend`
-/// also registers the `majit_gc::set_active_*` fn-pointer cells (add_root,
-/// write_barrier, guard hooks, …). The backend still keeps a per-thread TLS
-/// box (removed by #396 R4), so this part stays per-thread.
-/// Phase 2b (process-global, once): install the pyre-object hook
+/// registry and install its per-thread root areas.
+/// Phase 2b (process-global, once): install the backend GC handle and the
+/// pyre-object hook
 /// trampolines. These are process-global fn-pointer cells (#396), so a
-/// single install is visible to every thread. They route pyre-object
-/// through the `set_active_*` cells from phase 2a, so phase 2a runs first —
-/// a thread never publishes the pyre-object hooks before its own backend
-/// `set_active_*` install.
+/// single install is visible to every thread. The backend `set_active_*`
+/// cells are installed before the pyre-object hooks that route through them.
 pub fn init_gc_subsystem() {
     build_gc_global();
     pyre_jit_trace::jitcode_runtime::install_collector_tid_register();
@@ -6766,9 +6751,9 @@ pub fn init_gc_subsystem() {
     pyre_interpreter::module::thread::ensure_runtime_thread();
     if !GC_TLS_INSTALLED.with(|c| c.get()) {
         register_thread_root_areas();
-        install_gc_into_backend();
         GC_TLS_INSTALLED.with(|c| c.set(true));
     }
+    ACTIVE_BACKEND_GC_INSTALLED.call_once(install_gc_into_backend);
     // `ensure_type_registry_closed` drains unresolved tids before
     // `freeze_types`, so a descr minted while the registry was open is
     // stamped whichever comes first — a rehydrate or a close.
@@ -6800,6 +6785,7 @@ pub fn init_gc_subsystem() {
 
 /// Guards the one-time install of the process-global pyre-object GC hooks.
 static PYRE_OBJECT_HOOKS_INSTALLED: std::sync::Once = std::sync::Once::new();
+static ACTIVE_BACKEND_GC_INSTALLED: std::sync::Once = std::sync::Once::new();
 
 /// Phase B of GC init: register root walkers that touch interpreter
 /// state (immortal dicts, parked exceptions).  Called from
@@ -6813,18 +6799,14 @@ pub fn init_gc_root_walkers() {
     INSTALL.call_once(install_gc_root_walkers);
 }
 
-thread_local! {
-    static JIT_DRIVER: UnsafeCell<Option<JitDriverPair>> = const { UnsafeCell::new(None) };
-}
+static JIT_DRIVER: majit_gc::rgil::GilCell<UnsafeCell<Option<JitDriverPair>>> =
+    majit_gc::rgil::GilCell::new(UnsafeCell::new(None));
 
 /// `jit_hooks.stats_asmmemmgr_{allocated,used}` parity.  The upstream stats
 /// object reads the assembler memory manager of the single CPU an RPython
-/// process owns, so its numbers cover all compiled code.  Pyre builds a
-/// backend per mutator thread (`JIT_DRIVER` is thread-local), and reading the
-/// caller's entry would report zero from a thread that never compiled and omit
-/// every block a worker's compiler owns.  Read the process-wide mirror the
-/// per-CPU managers feed instead; it also answers before any driver exists,
-/// so `gc.get_stats()` still creates none.
+/// process owns, so its numbers cover all compiled code. Read the process-wide
+/// mirror without constructing the driver, so `gc.get_stats()` still creates
+/// none.
 fn active_jit_backend_memory_stats() -> (usize, usize) {
     majit_backend::process_assembler_memory_stats()
 }
@@ -7446,14 +7428,12 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
     }
 }
 
-// dont_look_inside: JIT-driver global accessor (JIT_DRIVER TLS).
+// dont_look_inside: process-global JIT-driver accessor.
 #[majit_macros::dont_look_inside]
 pub fn driver_pair() -> &'static mut JitDriverPair {
     // `warmspot.py` builds the jitdriver once at translation time; reaching it
     // costs nothing afterwards. The driver is published below only after
-    // `init_gc_subsystem` has run on this thread, and none of that bootstrap's
-    // per-thread flags is ever cleared, so a thread that already owns its
-    // driver skips the bootstrap. `can_enter_jit` reaches this on every back
+    // `init_gc_subsystem` has run. `can_enter_jit` reaches this on every back
     // edge.
     if let Some(pair) = existing_driver_pair() {
         return pair;
@@ -7468,7 +7448,7 @@ pub fn driver_pair() -> &'static mut JitDriverPair {
     })
 }
 
-/// The thread-local driver when this thread has already built one.
+/// The process-global driver when it has already been built.
 ///
 /// `driver_pair` also runs `init_gc_subsystem` and constructs the driver
 /// on first use. `WarmRunnerDesc.add_finish` calls `profiler.finish` only
@@ -7476,6 +7456,10 @@ pub fn driver_pair() -> &'static mut JitDriverPair {
 /// build, so shutdown must not construct a driver just to read the flag.
 #[majit_macros::dont_look_inside]
 pub fn existing_driver_pair() -> Option<&'static mut JitDriverPair> {
+    // The JIT is off with the GIL disabled, so no driver exists.
+    if majit_gc::rgil::gil_disabled() {
+        return None;
+    }
     JIT_DRIVER.with(|cell| unsafe {
         let slot = &mut *cell.get();
         slot.as_mut().map(|pair| &mut *(pair as *mut JitDriverPair))
@@ -7486,16 +7470,12 @@ pub fn existing_driver_pair() -> Option<&'static mut JitDriverPair> {
 /// `storage.rd_consts` (`resume.py`) across every live compiled
 /// trace.
 ///
-/// Registered once during `JIT_DRIVER` init (see
-/// `register_thread_root_areas`). Routes into the thread-local
+/// Registered once by `install_gc_root_walkers`. Routes into the process-global
 /// `JitDriver`'s `walk_rd_consts_refs`, which visits Ref-typed
 /// entries in each fail descr's `rd_consts` pool
 /// (`ResumeGuardDescr.get_resumestorage`).
-unsafe fn rd_consts_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
-    if let Some(pair) = unsafe { jit_driver_pair_from_root_area(data) } {
+fn rd_consts_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    if let Some(pair) = unsafe { jit_driver_pair_from_root_area() } {
         pair.0.walk_rd_consts_refs(visitor);
     }
 }
@@ -7507,11 +7487,8 @@ unsafe fn rd_consts_root_walker_area(
 /// arg / fail-arg directly. Routes into
 /// `JitDriver::walk_partial_trace_refs`, which forwards to
 /// `MetaInterp::walk_partial_trace_refs`.
-unsafe fn partial_trace_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
-    if let Some(pair) = unsafe { jit_driver_pair_from_root_area(data) } {
+fn partial_trace_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    if let Some(pair) = unsafe { jit_driver_pair_from_root_area() } {
         pair.0.walk_partial_trace_refs(visitor);
     }
 }
@@ -7522,11 +7499,8 @@ unsafe fn partial_trace_root_walker_area(
 /// No-op when no trace is in progress. Routes into
 /// `JitDriver::walk_active_trace_refs`, which forwards to
 /// `MetaInterp::walk_active_trace_refs`.
-unsafe fn active_trace_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
-    if let Some(pair) = unsafe { jit_driver_pair_from_root_area(data) } {
+fn active_trace_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    if let Some(pair) = unsafe { jit_driver_pair_from_root_area() } {
         // A recorded ref is rooted here the way a compiled one is rooted through
         // the jitframe gcmap, so it owes the same forwarding of a
         // `malloc_typed`-immortal value's managed children — see
@@ -7539,29 +7513,26 @@ unsafe fn active_trace_root_walker_area(
     }
 }
 
-/// Settle the active recorder's young FrontendOp refs after a minor
-/// collection forwarded the live ones through
-/// [`active_trace_root_walker_area`]. Registered as the minor reconciler.
-unsafe fn settle_young_active_trace_concrete_refs(
-    data: *const (),
-    classify: &mut dyn FnMut(usize) -> Option<usize>,
-    in_nursery: &dyn Fn(usize) -> bool,
-) {
-    if let Some(pair) = unsafe { jit_driver_pair_from_root_area(data) } {
-        pair.0
-            .settle_young_active_trace_concrete_refs(classify, in_nursery);
-    }
+/// Settle the active recorder's young `RefFrontendOp` values after a minor
+/// collection forwarded its live boxes.
+fn settle_young_jit_driver_trace_refs(classify: &mut dyn FnMut(usize) -> Option<usize>) {
+    JIT_DRIVER.with(|cell| unsafe {
+        if let Some(pair) = (&mut *cell.get()).as_mut() {
+            pair.0
+                .settle_young_active_trace_concrete_refs(classify, &|addr| {
+                    majit_gc::gc_is_nursery_object(addr)
+                });
+        }
+    });
 }
 
-/// Settle every FrontendOp ref of the active recorder before a major
-/// collection sweeps. Registered as the major pruner.
-unsafe fn settle_active_trace_concrete_refs(
-    data: *const (),
-    classify: &mut dyn FnMut(usize) -> Option<usize>,
-) {
-    if let Some(pair) = unsafe { jit_driver_pair_from_root_area(data) } {
-        pair.0.settle_active_trace_concrete_refs(classify);
-    }
+/// Settle every active-recorder `RefFrontendOp` before a major sweep.
+fn settle_jit_driver_trace_refs(classify: &mut dyn FnMut(usize) -> Option<usize>) {
+    JIT_DRIVER.with(|cell| unsafe {
+        if let Some(pair) = (&mut *cell.get()).as_mut() {
+            pair.0.settle_active_trace_concrete_refs(classify);
+        }
+    });
 }
 
 /// Forward a recorded reference and the managed children of an immortal value.
@@ -7589,24 +7560,21 @@ unsafe fn walk_active_trace_ref(
 /// during compilation. history.py ConstPtr.value is traced through
 /// the Python object graph; pyre's SnapshotBox.opref slots in Rust Vecs
 /// need explicit walking. See `MetaInterp::walk_compile_snapshot_refs`.
-unsafe fn compile_snapshot_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
-    if let Some(pair) = unsafe { jit_driver_pair_from_root_area(data) } {
+fn compile_snapshot_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    if let Some(pair) = unsafe { jit_driver_pair_from_root_area() } {
         pair.0.walk_compile_snapshot_refs(visitor);
     }
 }
 
-/// Re-derives the thread-local `JitDriverPair` for a GC root walk from the
-/// registered `JIT_DRIVER` cell pointer.
+/// Re-derives the process-global `JitDriverPair` for a GC root walk from the
+/// `JIT_DRIVER` static cell.
 ///
 /// # Safety / aliasing
 ///
 /// This mints a second `&mut JitDriverPair` from the `JIT_DRIVER` cell. A
 /// collection triggered by an allocation under a live `driver_pair()` `&mut`
 /// arrives here on the *same* thread — the allocating thread becomes the
-/// collector and walks its own registered areas — so the outer borrow is a
+/// collector and walks the global registered areas — so the outer borrow is a
 /// suspended frame on this stack, not another thread's. Two live `&mut` to one
 /// cell is undefined under stacked/tree borrows.
 ///
@@ -7626,11 +7594,10 @@ unsafe fn compile_snapshot_root_walker_area(
 /// Wrapping the fields alone does NOT help: `UnsafeCell` only opts out of the
 /// immutability of `&T`, while a `&mut T` retag is `Unique` over the whole
 /// pointee, UnsafeCell bytes included. Nor does switching this walker to raw
-/// pointers: its `data` is captured at registration, so its tag sits below the
+/// pointers: a pointer derived before the allocation has a tag below the
 /// outer `&mut`'s on the borrow stack and even a read through it pops that tag.
-unsafe fn jit_driver_pair_from_root_area(data: *const ()) -> Option<&'static mut JitDriverPair> {
-    let cell = unsafe { &*(data as *const UnsafeCell<Option<JitDriverPair>>) };
-    unsafe { (&mut *cell.get()).as_mut() }
+unsafe fn jit_driver_pair_from_root_area() -> Option<&'static mut JitDriverPair> {
+    JIT_DRIVER.with(|cell| unsafe { (&mut *cell.get()).as_mut() })
 }
 
 unsafe fn pyre_object_root_walker_area(
@@ -7656,10 +7623,7 @@ unsafe fn pyframe_root_walker_area(data: *const (), visitor: &mut dyn FnMut(&mut
     unsafe { pyre_interpreter::eval::walk_pyframe_roots_area(data, visitor) };
 }
 
-unsafe fn jitcode_constants_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
+fn jitcode_constants_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     // `jitcode.py JitCode` is an ordinary GC object upstream and `constants_r`
     // an ordinary traced field of it. Major marking therefore walks every
     // live pool. A minor collection reaches only JitCodes recorded by the
@@ -7678,6 +7642,7 @@ unsafe fn jitcode_constants_root_walker_area(
     // by the old blanket minor bypass, it was neither kept alive nor forwarded,
     // and the next major seeded a corpse
     // (`GC BUG: invalid type_id ... site=jitcode_constants`).
+    let data = pyre_jit_trace::state::capture_jitcode_constants_root_area();
     unsafe { pyre_jit_trace::state::walk_jitcode_constants_refs_area(data, visitor) };
 }
 
@@ -7688,10 +7653,8 @@ unsafe fn jitcode_constants_root_walker_area(
 /// minor and marks it on majors: `PyCode` is a nursery `W_Root`
 /// (`malloc_typed_managed` / `malloc_fixedsize`). `JitCell` / `ConstPtr`
 /// GCREFs are walked separately.
-unsafe fn jitcode_code_root_walker_area(
-    data: *const (),
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
+fn jitcode_code_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    let data = pyre_jit_trace::state::capture_jitcode_constants_root_area();
     unsafe { pyre_jit_trace::state::walk_jitcode_code_roots_area(data, visitor) };
 }
 
@@ -11884,7 +11847,7 @@ fn install_build_time_liveness_before_trace(
     // `CallInfoCollection.add` overwrites, so a codewriter row replaces a
     // walker seed for the same oopspec.
     pyre_jit_trace::jitcode_runtime::add_codewriter_callinfo_rows(meta);
-    // `intern_liveness` publishes onto this thread's lock. Capture reads
+    // `intern_liveness` publishes onto the process-global lock. Capture reads
     // the clone of `staticdata` taken at trace start, so that field has to
     // be the same lock. The baked bytes above are its prefix.
     meta.adopt_published_liveness(pyre_jit_trace::state::liveness_handle());
@@ -12607,8 +12570,10 @@ fn ll_portal_runner(frame: &mut PyFrame) -> PyResult {
     // re-read after that collect (`framework.py` `gct_direct_call`).
     let mut frame_root = FrameRoot::new(frame);
     ensure_pyre_jit_process_setup();
-    // PYRE_JIT=0 disables JIT entirely, falling back to the plain interpreter.
-    if pyre_jit_env_disabled() {
+    // `warmstate.py maybe_compile_and_run` returns before touching the driver
+    // when its increment is zero. The GIL-disabled runtime uses that same JIT
+    // off switch, so it must decline before consulting process-global state.
+    if pyre_jit_env_disabled() || jit_is_off() {
         return pyre_interpreter::eval::eval_loop_plain(frame_root.frame());
     }
     if pyre_interpreter::call::is_force_plain_eval() {
@@ -19677,6 +19642,7 @@ mod tests {
 
     #[test]
     fn opcode_method_name_underscores_numeric_suffixes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(screaming_snake_opcode("LoadFast"), "LOAD_FAST");
         assert_eq!(screaming_snake_opcode("CallIntrinsic1"), "CALL_INTRINSIC_1");
         assert_eq!(screaming_snake_opcode("CallIntrinsic2"), "CALL_INTRINSIC_2");
@@ -19717,6 +19683,7 @@ mod tests {
 
     #[test]
     fn active_trace_root_walk_skips_unknown_concrete_values() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut unknown = majit_ir::GcRef::NO_CONCRETE;
         unsafe {
             walk_active_trace_ref(&mut unknown, &mut |_| {
@@ -19737,6 +19704,7 @@ mod tests {
     /// landed (`pyframe.py pushvalue` stores then bumps).
     #[test]
     fn force_pyframe_vref_already_forced_keeps_word_at_valuestackdepth() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         use pyre_object::intobject::w_int_new;
 
@@ -19773,6 +19741,7 @@ mod tests {
     /// map holding from-space. Re-read `concrete_roots` after the walk.
     #[test]
     fn direct_virtuals_cache_rereads_concrete_roots_after_collect() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut cache = DirectVirtualsCache::new(1);
         cache.insert(0, Value::Ref(majit_ir::GcRef(0x1000)));
         assert_eq!(cache.get(0), Some(Value::Ref(majit_ir::GcRef(0x1000))));
@@ -19799,6 +19768,7 @@ mod tests {
     /// collection forwards `typed[0]` (the frame) in place.
     #[test]
     fn decoded_value_refs_forward_across_simulated_minor() {
+        let _test_gil = crate::TestGilGuard::acquire();
         const FROM_SPACE: usize = 0x1000;
         const TO_SPACE: usize = 0x2000;
         let mut typed = Vec::with_capacity(2);
@@ -19819,6 +19789,7 @@ mod tests {
     /// `cpu.get_ref_value` clone.
     #[test]
     fn dead_frame_typed_refs_forward_across_simulated_minor() {
+        let _test_gil = crate::TestGilGuard::acquire();
         const FROM_SPACE: usize = 0x1000;
         const TO_SPACE: usize = 0x2000;
         let mut dead_frame = vec![Value::Ref(majit_ir::GcRef(FROM_SPACE)), Value::Int(3)];
@@ -19837,6 +19808,7 @@ mod tests {
 
     #[test]
     fn bridge_descr_storage_replays_pending_field_and_array_writes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `NumberingRef::from_bytes` allocates a `NUMBERING` once the
         // process-global numbering hook is installed (`resumecode.py`
         // `create_numbering`). Tests run in parallel, so another worker
@@ -19906,6 +19878,7 @@ mod tests {
     /// materialize (`getvirtual_ptr` / `abstract_virtual_struct_info_setfields`).
     #[test]
     fn replay_pending_fields_rereads_virtual_target_via_live_ptr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `NumberingRef::from_bytes` allocates a `NUMBERING`
         // (`resumecode.py` `create_numbering`) once the numbering hook
         // is installed; tests run in parallel so bootstrap the GIL here.
@@ -20037,6 +20010,7 @@ mod tests {
     /// the forwarded object (`getconst_ref_reuses_the_pool_slot_after_a_move`).
     #[test]
     fn replay_pending_fields_rereads_tagconst_target_via_rd_consts() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         #[repr(C)]
         struct FieldTarget {
@@ -20108,6 +20082,7 @@ mod tests {
     /// `ResumeDataDirectReader.decode_ref` TAGBOX (`cpu.get_ref_value`).
     #[test]
     fn replay_pending_fields_rereads_tagbox_target_after_value_alloc() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         #[repr(C)]
         struct FieldTarget {
@@ -20176,6 +20151,7 @@ mod tests {
     /// absent (the supported test-stub representation).
     #[test]
     fn pycode_green_keys_preserve_wrapper_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `w_code_new` is a GC allocation.  Tests run in parallel, so another
         // worker may already have installed the process-global object hooks;
         // enter this worker through the same per-thread runtime/GIL bootstrap
@@ -20197,6 +20173,7 @@ mod tests {
     /// dirties the prebuilt-root walk through the per-site helper.
     #[test]
     fn try_gc_write_barrier_prebuilt_on_non_owned_address_dirties_prebuilt_roots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         let obj = Box::leak(Box::new(0u8)) as *mut u8 as pyre_object::gc_hook::GCREF;
         assert!(!majit_gc::gc_owns_object(obj as usize));
@@ -20207,6 +20184,7 @@ mod tests {
 
     #[test]
     fn driver_finish_setup_installs_blackhole_control_opcodes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (driver, _) = driver_pair();
         install_build_time_liveness_before_trace(driver.meta_interp_mut());
         let staticdata = &driver.meta_interp().staticdata;
@@ -20257,6 +20235,7 @@ mod tests {
     /// fresh MetaInterp). A sibling start must restore the outer attempt.
     #[test]
     fn nested_trace_guard_restores_outer_after_sibling_door_start() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_metainterp::BackEdgeAction;
 
         // Tests run in parallel so bootstrap the GIL here.
@@ -20383,6 +20362,7 @@ mod tests {
     /// `vable_after_residual_call` reloads `load_fields_from_virtualizable`.
     #[test]
     fn nested_park_does_not_overwrite_residual_debugdata() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{GcRef, Value};
         use majit_metainterp::BackEdgeAction;
         use pyre_interpreter::{FrameDebugData, compile_exec, locals_w};
@@ -20539,6 +20519,7 @@ mod tests {
 
     #[test]
     fn for_iter_bare_list_append_comprehension_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec("def f(n):\n    return [i for i in range(n)]\n")
             .expect("test code should compile");
@@ -20548,6 +20529,7 @@ mod tests {
 
     #[test]
     fn for_iter_value_producing_list_append_comprehension_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A call-free LIST_APPEND body whose element is an Object-strategy value
         // or an empty nested container is admitted: an Object-strategy append's
         // only residual is the idempotent `list_write_barrier`, exempt from the
@@ -20578,6 +20560,7 @@ mod tests {
 
     #[test]
     fn for_iter_call_bearing_list_append_comprehension_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A per-element CALL no longer withholds LIST_APPEND. The element the
         // call produces is reachable from the compiled loop's exit state like
         // any other body-built value, and a mid-body abort recovers through the
@@ -20596,6 +20579,7 @@ mod tests {
 
     #[test]
     fn for_iter_body_updating_a_fresh_container_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `SET_UPDATE`, `DICT_UPDATE` and `DICT_MERGE` lower like `LIST_EXTEND`
         // -- one void accumulate residual over a container the same expression
         // just built. A set display that must yield a mutable set emits
@@ -20615,6 +20599,7 @@ mod tests {
 
     #[test]
     fn for_iter_body_defining_a_class_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec(
             "def f(n):\n    c = 0\n    for i in range(n):\n        class C:\n            v = i\n        c += C.v\n    return c\n",
@@ -20626,6 +20611,7 @@ mod tests {
 
     #[test]
     fn for_iter_flat_arithmetic_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec(
             "def f(n):\n    s = 0\n    for i in range(n):\n        s = (s + i * i + 3) % 1000000007\n    return s\n",
@@ -20637,6 +20623,7 @@ mod tests {
 
     #[test]
     fn for_iter_cached_import_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec("def f(n):\n    for _ in range(n):\n        import os\n")
             .expect("test code should compile");
@@ -20646,6 +20633,7 @@ mod tests {
 
     #[test]
     fn for_iter_nested_append_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Both loop bodies are scanned; the inner LOAD_ATTR+CALL is admitted now
         // that a mid-body method-call abort resumes exactly.
         use pyre_interpreter::compile_exec;
@@ -20659,6 +20647,7 @@ mod tests {
 
     #[test]
     fn for_iter_single_level_explicit_append_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // LOAD_ATTR followed by CALL is admitted now that a mid-body method-call
         // abort resumes exactly instead of dropping the remainder of the iteration.
         use pyre_interpreter::compile_exec;
@@ -20672,6 +20661,7 @@ mod tests {
 
     #[test]
     fn for_iter_subscr_load_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A subscript LOAD (`tbl[i]`) lowers to `BinaryOp(Subscr)`, a dispatching
         // op: `__getitem__` runs in a separate user frame and recovers on a walk
         // abort like any other `BinaryOp`, so the body is admitted. Only the
@@ -20687,6 +20677,7 @@ mod tests {
 
     #[test]
     fn nested_break_hazard_ignores_completed_comprehension_before_outer_backedge() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec(
             "def f(rows, pred, sink):\n    for p in rows:\n        for q in rows:\n            diffs = [x for x in q]\n            if pred(diffs):\n                sink(diffs)\n            elif pred(q):\n                sink(q)\n",
@@ -20699,6 +20690,7 @@ mod tests {
 
     #[test]
     fn nested_comprehension_calls_after_it_stays_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The inner comprehension owns its call-free LIST_APPEND. Calls after
         // that loop belong to the outer body and must not retroactively turn
         // the inner append into a call-bearing comprehension. This is the
@@ -20715,6 +20707,7 @@ mod tests {
 
     #[test]
     fn nested_break_hazard_ignores_single_level_loop_with_secondary_edge_guard() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // One loop, no nested one: the `or` emits a POP_JUMP_IF_TRUE and the
         // statement-result `sink(p)` emits the POP_TOP that precedes the
         // backedge. Naming the enclosing FOR_ITER as the inner header would
@@ -20731,6 +20724,7 @@ mod tests {
 
     #[test]
     fn nested_break_hazard_keeps_secondary_edge_inner_break() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec(
             "def f(n):\n    total = 0\n    for i in range(n):\n        for j in range(2, 4):\n            if not i % 3 != 0:\n                break\n            total += j\n    return total\n",
@@ -20743,6 +20737,7 @@ mod tests {
 
     #[test]
     fn for_iter_straight_line_store_subscr_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The direct STORE_SUBSCR is admitted; a later mid-body abort resumes
         // exactly, so the store commits once and the iteration tail is preserved.
         use pyre_interpreter::compile_exec;
@@ -20756,6 +20751,7 @@ mod tests {
 
     #[test]
     fn for_iter_store_subscr_with_branch_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Exact resume makes STORE_SUBSCR safe even in a body with a branch.
         use pyre_interpreter::compile_exec;
         let module = compile_exec(
@@ -20768,6 +20764,7 @@ mod tests {
 
     #[test]
     fn for_iter_store_subscr_with_call_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Exact resume preserves the committed store and the tail when the call
         // aborts the walk in a body containing both STORE_SUBSCR and append.
         use pyre_interpreter::compile_exec;
@@ -20781,6 +20778,7 @@ mod tests {
 
     #[test]
     fn for_iter_store_deref_with_branch_and_call_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::{Instruction, compile_exec};
         let module = compile_exec(
             "def outer(src, fn, acc):\n    n = -1\n    def read():\n        return n\n    for i in src:\n        if i & 1:\n            n = i * 17 + 3\n        n += fn(i)\n        acc.append((i, n))\n    return n, read()\n",
@@ -20799,6 +20797,7 @@ mod tests {
 
     #[test]
     fn for_iter_delete_subscr_with_branch_and_call_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Exact resume preserves a committed delete and the tail when a call
         // aborts the walk in a body that also contains a branch.
         use pyre_interpreter::compile_exec;
@@ -20812,6 +20811,7 @@ mod tests {
 
     #[test]
     fn for_iter_delete_attr_with_branch_and_call_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // DELETE_ATTR uses the same exact-resume path in a body containing a
         // branch, an aborting user call, and an append tail.
         use pyre_interpreter::compile_exec;
@@ -20825,6 +20825,7 @@ mod tests {
 
     #[test]
     fn for_iter_straight_line_store_attr_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The direct STORE_ATTR is admitted through the direct-store widening.
         use pyre_interpreter::compile_exec;
         let module =
@@ -20836,6 +20837,7 @@ mod tests {
 
     #[test]
     fn for_iter_load_attr_method_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
         let module = compile_exec(
             "def w(objs):\n    s = 0\n    for o in objs:\n        s += o.bump()\n    return s\n",
@@ -20847,6 +20849,7 @@ mod tests {
 
     #[test]
     fn for_iter_try_except_body_is_jit_safe() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A `for` loop whose body raises and catches in-frame: the exception
         // opcodes (RAISE_VARARGS / CHECK_EXC_MATCH / PUSH_EXC_INFO / POP_EXCEPT)
         // are allow-listed, so the frame is admitted for tracing. The FOR_ITER
@@ -20863,6 +20866,7 @@ mod tests {
 
     #[test]
     fn for_iter_frame_with_raising_named_handler_still_traces() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `except ValueError as e: raise e` reaches the cleanup tail. The
         // bridge seeds `last_exc_value` from the frame, so the loop stays
         // traceable (`can_enter_jit` is unconditional upstream).
@@ -20878,6 +20882,7 @@ mod tests {
 
     #[test]
     fn traceback_while_beside_raising_named_handler_still_traces() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `exception_reraise_tb_depth_hot`: both the `for` that re-raises
         // through `except as` and the traceback `while` are natural loops
         // `can_enter_jit` traces on their own back-edges.
@@ -20922,6 +20927,7 @@ mod tests {
 
     #[test]
     fn for_iter_module_raising_named_handler_still_traces() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Module-level `except E as e: raise e` binds with STORE_NAME and
         // clears with DELETE_NAME. The bridge seed covers that tail the same
         // way as the function-local spelling, so the module frame is traced.
@@ -20936,6 +20942,7 @@ mod tests {
 
     #[test]
     fn for_iter_frame_with_nonraising_named_handler_still_jits() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The same `as` binding, but the handler only reads the exception. Its
         // cleanup tail is never reached, so the frame keeps tracing. This is the
         // common `except E as e:` idiom and must not be caught by the decline
@@ -20952,6 +20959,7 @@ mod tests {
 
     #[test]
     fn for_iter_frame_with_raising_unbound_handler_still_jits() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `except ValueError:` binds no name, so there is no cleanup tail to
         // re-abort on even though the handler raises.
         use pyre_interpreter::compile_exec;
@@ -20966,6 +20974,7 @@ mod tests {
 
     #[test]
     fn with_block_frame_is_admitted() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A `with` block compiles to `WITH_EXCEPT_START` for its exception link,
         // lowered as a residual with the exception disposition preserved across
         // the guard-failure bridge. The frame is admitted for tracing.
@@ -21114,6 +21123,7 @@ mod tests {
 
     #[test]
     fn test_current_fail_args_flushes_header_with_compiled_trace_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{OpRef, Type};
         use majit_metainterp::TraceCtx;
         use pyre_interpreter::compile_exec;
@@ -21218,6 +21228,7 @@ mod tests {
 
     #[test]
     fn test_current_fail_args_materializes_symbolic_holes_with_compiled_trace_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{OpRef, Type};
         use majit_metainterp::TraceCtx;
         use pyre_interpreter::compile_exec;
@@ -21324,6 +21335,7 @@ mod tests {
 
     #[test]
     fn test_guard_class_uses_guard_nonnull_class_with_compiled_trace_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{OpCode, OpRef, Type};
         use majit_metainterp::TraceCtx;
         use pyre_interpreter::compile_exec;
@@ -21399,6 +21411,7 @@ mod tests {
     #[test]
     fn test_trace_guarded_int_payload_uses_guard_nonnull_class_and_pure_payload_with_compiled_trace_jitcode()
      {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{OpCode, OpRef, Type};
         use majit_metainterp::TraceCtx;
         use pyre_interpreter::compile_exec;
@@ -21507,6 +21520,7 @@ mod tests {
 
     #[test]
     fn test_branch_guard_preserves_pre_pop_stack_shape_with_compiled_trace_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{OpCode, OpRef, Type};
         use majit_metainterp::TraceCtx;
         use majit_metainterp::recorder::{Snapshot, SnapshotTagged};
@@ -21680,6 +21694,7 @@ mod tests {
 
     #[test]
     fn test_branch_truth_uses_concrete_parameter_with_compiled_trace_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{OpCode, OpRef, Type};
         use majit_metainterp::TraceCtx;
         use majit_metainterp::recorder::{Snapshot, SnapshotTagged};
@@ -21827,6 +21842,7 @@ mod tests {
     #[test]
     fn test_close_loop_args_at_target_pc_preserves_virtualizable_stack_with_compiled_trace_jitcode()
     {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::Type;
         use majit_metainterp::TraceCtx;
         use pyre_jit_trace::state::{self as trace_state, MIFrame, PyreSym, TestSymState};
@@ -21933,6 +21949,7 @@ mod tests {
     ///      `LIST_TYPE`) are disjoint.
     #[test]
     fn test_subclass_range_preorder_bounds() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Force JIT_DRIVER initialization so init_gc_subsystem runs and
         // installs the active subclass_range hook.
         let _ = driver_pair();
@@ -22089,6 +22106,7 @@ mod tests {
     /// subclass of that user layout.
     #[test]
     fn weakref_user_subclass_range_follows_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = driver_pair();
         unsafe {
             assert!(pyre_object::pyobject::ll_issubclass(
@@ -22104,6 +22122,7 @@ mod tests {
 
     #[test]
     fn test_gc_rebuild_verifies_published_subclass_ranges() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use std::sync::atomic::Ordering;
 
         let _ = driver_pair();
@@ -22162,6 +22181,7 @@ mod tests {
     /// as GC pointers.
     #[test]
     fn gc_object_items_array_traces_pointer_items() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let gc = build_gc();
         assert_eq!(
             pyre_object::object_array::gc_object_items_array_gc_type_id(),
@@ -22197,6 +22217,7 @@ mod tests {
     /// `mstrategy` reaches `ModuleDictStrategy` through the holder's type.
     #[test]
     fn dict_strategy_ref_gc_type_id_lists_owner_offset() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let gc = build_gc();
         let tid = pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id();
         let owner = std::mem::offset_of!(pyre_object::dictmultiobject::DictStrategyRef, owner);
@@ -22208,6 +22229,7 @@ mod tests {
 
     #[test]
     fn prebuilt_gateway_traces_its_code_reference() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = driver_pair();
         let code =
             pyre_interpreter::gateway::builtin_code_new(
@@ -22226,6 +22248,7 @@ mod tests {
 
     #[test]
     fn test_gc_subclass_range_mismatch_does_not_repair_the_vtable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use std::sync::atomic::Ordering;
 
         let tp = pyre_object::pyobject::new_pytype("publication_probe");
@@ -22269,6 +22292,7 @@ mod tests {
 
     #[test]
     fn build_resumed_frames_skips_helper_section_in_two_section_numbering() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_metainterp::jitcode::insns::BC_ABORT_RESULT_R;
         use pyre_interpreter::compile_exec;
 

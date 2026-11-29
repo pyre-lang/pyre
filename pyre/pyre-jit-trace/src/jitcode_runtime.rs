@@ -4374,6 +4374,7 @@ mod tests {
 
     #[test]
     fn fresh_gc_cache_stamps_at_mint_and_unresolved_drain_skips_stamped() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_gc::collector::MiniMarkGC;
         use majit_gc::trace::TypeInfo;
 
@@ -4495,6 +4496,7 @@ mod tests {
     /// the slot.
     #[test]
     fn kind0_size_and_materialize() {
+        let _test_gil = crate::TestGilGuard::acquire();
         {
             // kind0_size_with_fields_skips_the_parentless_slot
             let published = 0xF1E1_E201;
@@ -4609,6 +4611,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn materialize_stamps_descrs_minted_before_the_collector() {
+        let _test_gil = crate::TestGilGuard::acquire();
         run_stamp_test_in_child(
             "materialize_stamps_descrs_minted_before_the_collector",
             materialize_stamps_descrs_minted_before_the_collector_body,
@@ -4653,7 +4656,6 @@ mod tests {
             0,
             "decode Once must not stamp without a collector"
         );
-        majit_gc::rgil::acquire_maybe_in_new_thread();
         majit_gc::gc_sync::store_singleton(Box::new(MiniMarkGC::new()));
         majit_gc::gc_sync::gc_op(|gc| {
             let _ = gc.register_type(majit_gc::trace::TypeInfo::with_gc_ptrs(8, Vec::new()));
@@ -4670,6 +4672,7 @@ mod tests {
     /// slot is that packed row, not a bincode `BhDescr` enum.
     #[test]
     fn packed_size_slot_and_parent_layouts() {
+        let _test_gil = crate::TestGilGuard::acquire();
         {
             // packed_size_slot_decodes_without_bincode
             use majit_jitcode::jitcode::{BhFieldSpec, BhSizeSpec};
@@ -4757,6 +4760,7 @@ mod tests {
     /// `descr.rs pyframe_listed_descr_offsets_match_host_offset_of`.
     #[test]
     fn listed_object_descrs_match_rust_offsets_after_kind0() {
+        let _test_gil = crate::TestGilGuard::acquire();
         materialize_gccache_owned_descrs();
 
         let check_size = |label: &str, descr: majit_ir::DescrRef| {
@@ -4859,6 +4863,7 @@ mod tests {
 
     #[test]
     fn descr_index_kind_matches_each_serialized_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let index = descrs_index();
         assert_eq!(index.kinds.len(), descr_count());
         for (i, kind) in index.kinds.iter().copied().enumerate() {
@@ -4878,6 +4883,7 @@ mod tests {
 
     #[test]
     fn frozen_field_parents_decode_the_canonical_layout_value() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let index = descrs_index();
         let layout_count = descr_layout_offsets().len() - 1;
         assert_eq!(index.parent_layouts.len(), descr_count());
@@ -4925,6 +4931,7 @@ mod tests {
 
     #[test]
     fn effect_info_mint_index_bounds_each_serialized_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let offsets = ei_descr_mint_offsets();
         assert_eq!(offsets.len(), ei_descr_mint_count() + 1);
         for i in 0..ei_descr_mint_count() {
@@ -4940,6 +4947,7 @@ mod tests {
 
     #[test]
     fn effect_info_stamp_index_bounds_each_serialized_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let offsets = ei_descr_stamp_offsets();
         assert_eq!(offsets.len(), ei_descr_stamp_count() + 1);
         for i in 0..ei_descr_stamp_count() {
@@ -4951,6 +4959,7 @@ mod tests {
 
     #[test]
     fn rehydrate_effect_info_consumes_serialized_set_keys() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut effect_info = majit_ir::EffectInfo::default();
         assert!(effect_info.descr_set_keys.is_some());
 
@@ -5000,6 +5009,7 @@ mod tests {
     /// interned EffectInfo so extraeffect matches the assembler.
     #[test]
     fn load_runtime_descr_joins_translated_effect_info() {
+        let _test_gil = crate::TestGilGuard::acquire();
         rehydrate_build_descr_raw_sets();
         let mut joined = 0usize;
         let mut restored_non_random = 0usize;
@@ -5049,6 +5059,7 @@ mod tests {
     #[test]
     #[ignore = "measurement; run alone with --exact --nocapture"]
     fn descr_startup_rss_decomposition() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `ps` rather than `getrusage` because this crate has no libc
         // dependency and adding one would move its LLBC fingerprint. RSS only
         // grows across these stages, so the sample is the stage peak.
@@ -5167,6 +5178,7 @@ mod tests {
     #[test]
     #[ignore = "measurement; run alone with --exact --nocapture"]
     fn descr_rehydrate_phase_rss_decomposition() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fn rss_kb() -> i64 {
             let out = std::process::Command::new("ps")
                 .args(["-o", "rss=", "-p"])
@@ -5359,6 +5371,7 @@ mod tests {
     /// matches nothing at all rather than matching loosely.
     #[test]
     fn build_time_offset_matches_runtime_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for (owner, name, runtime) in [
             (
                 "pyobject::PyObject",
@@ -5396,6 +5409,7 @@ mod tests {
     /// allocator for transient codewriter helpers.
     #[test]
     fn pipeline_insns_canonical_keys_match_canonical_bytes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let observed = insns_opname_to_byte();
         let mut canonical: HashMap<String, u8> = majit_jitcode::insns::wellknown_bh_insns()
             .into_iter()
@@ -5432,6 +5446,7 @@ mod tests {
 
     #[test]
     fn index_queries_do_not_decode_jitcode_bodies() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let count = jitcode_count();
         assert!(compute_named_jitcode_index("__missing_jitcode_name__").is_none());
         assert_eq!(jitcode_count(), count);
@@ -5441,6 +5456,7 @@ mod tests {
 
     #[test]
     fn peek_jitcode_ref_does_not_decode_an_unpublished_cell() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some(index) = (0..jitcode_count())
             .rev()
             .find(|&i| peek_jitcode_ref_by_index(i).is_none())
@@ -5456,33 +5472,44 @@ mod tests {
 
     #[test]
     fn build_time_jitcode_identity_is_shared_across_threads() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let here = Arc::as_ptr(get_jitcode_ref_by_index(0).unwrap()) as usize;
-        let there =
-            std::thread::spawn(|| Arc::as_ptr(get_jitcode_ref_by_index(0).unwrap()) as usize)
-                .join()
-                .unwrap();
+        let blocked = majit_gc::gc_sync::before_external_block();
+        let there = std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
+            Arc::as_ptr(get_jitcode_ref_by_index(0).unwrap()) as usize
+        })
+        .join()
+        .unwrap();
+        drop(blocked);
         assert_eq!(there, here);
     }
 
     #[test]
     fn deserializes_jitcodes_without_error() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let jitcodes = all_jitcodes();
         assert!(!jitcodes.is_empty(), "expected at least one jitcode");
     }
 
     #[test]
     fn canonical_runtime_wrapper_identity_is_shared_across_threads() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let first = get_runtime_jitcode_by_index(0).expect("first canonical runtime JitCode");
+        let blocked = majit_gc::gc_sync::before_external_block();
         let second = std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             get_runtime_jitcode_by_index(0).expect("first canonical runtime JitCode on child")
         })
         .join()
         .unwrap();
+        drop(blocked);
         assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
     fn pathed_lookup_is_the_process_wide_callcontrol_dict() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let path = jitcode_index()
             .paths
             .iter()
@@ -5494,11 +5521,14 @@ mod tests {
         let first = pathed_runtime_jitcode_cached(&path).expect("canonical path");
         let again = pathed_runtime_jitcode_cached(&path).expect("same path again");
         let lookup = path.clone();
+        let blocked = majit_gc::gc_sync::before_external_block();
         let other = std::thread::spawn(move || {
+            let _test_gil = crate::TestGilGuard::acquire();
             pathed_runtime_jitcode_cached(&lookup).expect("canonical path on another thread")
         })
         .join()
         .unwrap();
+        drop(blocked);
         assert!(Arc::ptr_eq(&first, &again));
         assert!(Arc::ptr_eq(&first, &other));
         assert_eq!(
@@ -5515,6 +5545,7 @@ mod tests {
 
     #[test]
     fn pathed_index_resolves_graphstore_aliases_to_one_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let harvest = CallPath::from_segments(["mod", "f"]);
         let identity = CallPath::from_segments(["crate", "mod", "f"]);
         let index = build_pathed_jitcode_index(&[Some(harvest.clone())], &[vec![identity.clone()]]);
@@ -5531,6 +5562,7 @@ mod tests {
 
     #[test]
     fn call_trace_index_is_the_regular_execute_frame_helper() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let idx = call_trace_jitcode_index()
             .expect("generated `call_trace` jitcode must be in the build-time table");
         let path = jitcode_index().paths[idx]
@@ -5551,6 +5583,7 @@ mod tests {
     /// `look_inside_graph` allow.
     #[test]
     fn eval_frame_plain_with_resume_regular_inline_calls_call_trace() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let call_trace_idx = call_trace_jitcode_index()
             .expect("generated `call_trace` jitcode must be in the build-time table");
         let roots: Vec<usize> = jitcode_index()
@@ -5631,6 +5664,7 @@ mod tests {
     /// value it had before the body ran.
     #[test]
     fn eval_frame_plain_with_resume_leave_takes_cleared_got_exception() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::ConstIRelocKind;
         let idx = jitcode_index()
             .paths
@@ -5766,6 +5800,7 @@ mod tests {
 
     #[test]
     fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let regular_suffix = CallPath::from_segments(["owner", "f__AccessDirect_None"]);
         let mut access_direct = CallPath::from_segments(["owner", "f"]);
         access_direct.specialization = GraphSpecialization::AccessDirect;
@@ -5787,12 +5822,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "more than one jitcode")]
     fn pathed_index_panics_on_duplicate_regular_path() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let path = CallPath::from_segments(["owner", "f"]);
         let _ = build_pathed_jitcode_index(&[Some(path.clone()), Some(path)], &[]);
     }
 
     #[test]
     fn indirect_target_lookup_decodes_only_the_matched_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `codewriter.py setup_indirectcalltargets` / `pyjitpl.py
         // bytecode_for_address` key one address per jitcode (`jitcode.fnaddr`).
         // The runtime map also binds alias / vtable addresses
@@ -5832,6 +5869,7 @@ mod tests {
 
     #[test]
     fn ict_insert_fnaddr_declines_every_colliding_address() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let paths = [
             "crate::IntDictStrategy::length".to_string(),
             "crate::UnicodeDictStrategy::length".to_string(),
@@ -5941,6 +5979,7 @@ mod tests {
 
     #[test]
     fn ict_split_impl_identity_parses_plain_and_identity_paths() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(
             ict_split_impl_identity("crate::IntDictStrategy"),
             ("crate::IntDictStrategy", None)
@@ -5962,6 +6001,7 @@ mod tests {
 
     #[test]
     fn ict_map_keys_rustc_vtable_slot_for_int_dict_length() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let vtables = pyre_interpreter::dyn_impl_vtables();
         let int_impl = vtables
             .iter()
@@ -6106,6 +6146,7 @@ mod tests {
 
     #[test]
     fn portal_jitcode_resolves_to_unique_jitdriver_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Verify the portal accessor returns the build-time JitCode for the
         // unique driver carrying JitDriverStaticData index 0 (RPython
         // call.py `jd.mainjitcode = self.get_jitcode(jd.portal_graph)`).
@@ -6128,6 +6169,7 @@ mod tests {
 
     #[test]
     fn named_jitcode_resolves_charon_body() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cases = [
             ("list_append", list_append_jitcode(), "w_list_append_inner"),
             (
@@ -6153,6 +6195,7 @@ mod tests {
 
     #[test]
     fn array_empty_jitcodes_residualize_nullptr_as_ref_constant() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `IntArray::empty` / `FloatArray::empty` used to residualize
         // `emit_typed_nullptr` as `int_copy 0` + `cast_int_to_ptr/i>r`.
         // `blackhole.py bhimpl_cast_int_to_ptr` asserts odd, so a
@@ -6182,6 +6225,7 @@ mod tests {
 
     #[test]
     fn gil_ready_and_adapted_tick_helpers_are_in_the_production_prepass() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let ready_idx =
             gil_ready_word_jitcode_index().expect("production prepass must include gil_ready_word");
         let adapted_idx = adapted_tick_counter_jitcode_index()
@@ -6204,6 +6248,7 @@ mod tests {
 
     #[test]
     fn opname_round_trips_through_byte() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // RPython assembler.py keys are `opname/argcode` (the argcode is
         // appended during `write_insn`). `live/` — the canonical BC_LIVE
         // marker emitted by liveness insertion — is the stablest key to
@@ -6218,6 +6263,7 @@ mod tests {
 
     #[test]
     fn decode_live_skips_offset_size() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `live/` is special-cased: empty argcodes but +OFFSET_SIZE (2)
         // bytes per blackhole.py:1603-1605.
         let live_byte = *insns_opname_to_byte()
@@ -6237,6 +6283,7 @@ mod tests {
 
     #[test]
     fn decode_int_add_reads_ii_operands_and_one_result_byte() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `int_add/ii>i` — 1+1 operand bytes + 1 result byte = 3 bytes
         // after the opcode.
         let op_byte = *insns_opname_to_byte()
@@ -6251,6 +6298,7 @@ mod tests {
 
     #[test]
     fn reachable_starts_follow_labels_and_stop_at_block_ends() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let byte = |key: &str| {
             *insns_opname_to_byte()
                 .get(key)
@@ -6359,6 +6407,7 @@ mod tests {
 
     #[test]
     fn reachable_starts_from_follows_every_catch_label() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = catch_scan_fixture();
         assert_eq!(reachable_starts_from(&code, 11), Some(vec![11, 14, 18, 22]),);
         // A raising switch arm reaches its landing handler despite ending
@@ -6368,6 +6417,7 @@ mod tests {
 
     #[test]
     fn blackhole_resume_innermost_does_not_follow_unreachable_catch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = catch_scan_fixture();
         assert_eq!(
             blackhole_resume_reachable_starts(&code, 11, false, None),
@@ -6377,6 +6427,7 @@ mod tests {
 
     #[test]
     fn blackhole_resume_non_innermost_follows_landing_catch_when_callee_may_raise() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = catch_scan_fixture();
         assert_eq!(
             blackhole_resume_reachable_starts(&code, 11, true, None),
@@ -6386,6 +6437,7 @@ mod tests {
 
     #[test]
     fn blackhole_resume_non_innermost_skips_landing_catch_when_callee_cannot_raise() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = catch_scan_fixture();
         assert_eq!(
             blackhole_resume_reachable_starts(&code, 11, false, None),
@@ -6395,6 +6447,7 @@ mod tests {
 
     #[test]
     fn blackhole_resume_non_innermost_skips_landing_catch_when_callee_call_cannot_raise() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let byte = |key: &str| {
             *insns_opname_to_byte()
                 .get(key)
@@ -6428,6 +6481,7 @@ mod tests {
 
     #[test]
     fn call_op_extraeffect_reads_frame_jitcode_descr_before_global_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Global `descr_ref_table` and a runtime `exec.descrs` slot share a
         // numeric index but name different descrs (`JitCode::descr_at`).
         let idx = (0..descr_count())
@@ -6505,6 +6559,7 @@ mod tests {
 
     #[test]
     fn decode_portal_jitcode_walks_to_end() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Walking the configured portal with `decoded_ops`
         // must reach exactly code.len() if every byte decodes cleanly.
         let jc = portal_jitcode().expect("configured portal must resolve to a jitcode");
@@ -6526,6 +6581,7 @@ mod tests {
 
     #[test]
     fn decode_varlist_reads_length_byte_plus_items() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Synthetic: inline_call_ir_r/dIR>r — d(2) + I(1+N) + R(1+M) + r(1).
         let op_byte = *insns_opname_to_byte()
             .get("inline_call_ir_r/dIR>r")
@@ -6545,6 +6601,7 @@ mod tests {
 
     #[test]
     fn decode_unknown_opcode_returns_none() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte 0xFF should not be a valid opcode — 21 entries go 0..=20.
         let code = [0xFF];
         assert!(
@@ -6555,6 +6612,7 @@ mod tests {
 
     #[test]
     fn resolve_int_add_reads_both_register_values() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `int_add/ii>i`: canonical — both operands read from int-regs,
         // result written to int-reg. RPython
         // `blackhole.py:@arguments("i", "i", returns="i")`.
@@ -6581,6 +6639,7 @@ mod tests {
 
     #[test]
     fn resolve_live_yields_no_operands() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `live/`: empty argcodes, OFFSET_SIZE skipped; no operands, no
         // result.
         let live_byte = *insns_opname_to_byte()
@@ -6595,6 +6654,7 @@ mod tests {
 
     #[test]
     fn resolve_out_of_range_int_reg_returns_none() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // int_add/ii>i: opcode reads registers_i[5], but registers_i is
         // only 2 wide. Must surface as decode failure, not a silent 0.
         let op_byte = *insns_opname_to_byte()
@@ -6611,6 +6671,7 @@ mod tests {
 
     #[test]
     fn resolve_varlist_reads_each_member() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // inline_call_ir_r/dIR>r: d(2) + I(len+items) + R(len+items) + >r(1).
         let op_byte = *insns_opname_to_byte()
             .get("inline_call_ir_r/dIR>r")
@@ -6652,6 +6713,7 @@ mod tests {
     // blackhole aliases.
     #[test]
     fn build_default_bh_builder_matches_insns_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The runtime-side `BlackholeInterpBuilder` is reachable
         // from pyre-jit-trace. After `setup_insns + wire_bhimpl_handlers`
         // it must carry the same byte<->opname mapping as the build-time
@@ -6693,6 +6755,7 @@ mod tests {
 
     #[test]
     fn build_default_bh_builder_shares_descr_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (mut builder, _) = build_default_bh_builder_with_unwired_report();
         assert!(!builder.descrs.is_empty(), "shared table must not be empty");
         assert_eq!(builder.descrs.len(), descr_table().len());
@@ -6736,6 +6799,7 @@ mod tests {
     /// same state upstream is in — its `asm.insns` would not list them either.
     #[test]
     fn production_bh_builder_covers_every_build_emitted_opname() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let builder = build_pyre_production_bh_builder();
         let mut unregistered: Vec<String> = build_emitted_insns()
             .iter()
@@ -6848,6 +6912,7 @@ mod tests {
     /// base). `handler_record_quasiimmut_field` is the no-op step.
     #[test]
     fn production_bh_builder_overlay_only_gap_snapshot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let builder = build_pyre_production_bh_builder();
         let mut gap: Vec<String> = insns_opname_to_byte()
             .iter()
@@ -6898,6 +6963,7 @@ mod tests {
 
     #[test]
     fn default_bh_builder_unwired_set_matches_task_85_snapshot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Lock-in: every generated opname must be wired by
         // `wire_bhimpl_handlers`.  Any entry here means codewriter /
         // regalloc emitted a kind shape that no RPython blackhole handler
@@ -6934,6 +7000,7 @@ mod tests {
 
     #[test]
     fn default_bh_builder_handler_coverage_report() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Diagnostic: surface the opnames in the real insns table that
         // `wire_bhimpl_handlers` did NOT override.  These fall back to
         // the `setup_insns` placeholder and would panic on dispatch.
@@ -6971,6 +7038,7 @@ mod tests {
 
     #[test]
     fn portal_jitcode_is_complete_in_canonical_store() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // RPython parity target: the deserialized `ALL_JITCODES` entries
         // are themselves the canonical objects produced by
         // `CodeWriter.make_jitcodes()`. Avoid the transitional
@@ -7001,6 +7069,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_executes_int_add_via_real_insns_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Confirm the build-time `pipeline.insns` byte
         // assignments resolve to the real `wire_bhimpl_handlers`
         // dispatch entries — a hand-assembled bytecode using those
@@ -7063,6 +7132,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_chains_int_add_then_int_sub_via_real_insns_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Chain two binops + a label-free linear control
         // flow through `dispatch_loop`. Validates that the second
         // binop reads the register the first wrote (multi-step value
@@ -7131,6 +7201,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_executes_count_up_loop_via_real_insns_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Closed loop via `int_lt/ii>i` + `goto_if_not/iL`
         // + `goto/L` — exercises the dispatch_loop's absolute-target
         // label semantics on both backward and forward jumps.
@@ -7232,6 +7303,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_executes_float_add_via_real_insns_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Float register file + ff>f decode/encode +
         // void_return termination.
         //
@@ -7301,6 +7373,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_loads_constant_via_setposition_lifecycle() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Full RPython-shape lifecycle —
         // `acquire_interp` + `setposition` + `dispatch_loop`. Earlier
         // dispatch_loop tests bypassed `setposition` by hand-setting
@@ -7389,6 +7462,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_executes_ref_return_via_real_insns_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Ref register file + ref_return r-typed
         // termination — fills the third register-file dimension that
         // the earlier dispatch_loop tests did not touch.

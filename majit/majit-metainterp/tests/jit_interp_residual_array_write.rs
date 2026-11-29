@@ -141,6 +141,7 @@ fn element_read_descr() -> majit_ir::DescrRef {
 
 #[test]
 fn the_bracket_suffix_reaches_the_emitted_calls_effect_info() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     let dispatch_jc = build_dispatch_jitcode(&mut asm);
     let eis = all_call_effect_infos(&dispatch_jc);
@@ -214,6 +215,8 @@ mod without_the_bracket_suffix {
 
     #[test]
     fn a_field_declaration_leaves_the_element_cache_alone() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
         __prebuild_jitcode_liveness_field_only(&mut asm);
@@ -309,6 +312,8 @@ mod unsigned_elements {
 
     #[test]
     fn a_u8_declaration_reaches_the_unsigned_read_and_not_a_signed_one() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
         __prebuild_jitcode_liveness_byte_elements(&mut asm);

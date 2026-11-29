@@ -1176,6 +1176,7 @@ mod seeded_frame_op_tests {
 
     #[test]
     fn dispatch_loop_switch_matches_the_recorded_jitcode_pc() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let ops = [
             decoded_at("live", 0),
             decoded_at("jit_merge_point", 10),
@@ -1205,6 +1206,7 @@ mod seeded_frame_op_tests {
 
     #[test]
     fn seeded_frame_accepts_int_and_float_getfield_off_the_callee_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = [0u8, 3, 0, 0, 0];
         let frame = 3u16;
         assert!(inline_resolvable_seeded_frame_op(
@@ -1273,6 +1275,7 @@ mod seeded_frame_op_tests {
 
     #[test]
     fn fresh_frame_ops_drop_the_debugdata_null_goto_and_its_dead_arm() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let raise = insn("raise/r");
         let (code, descrs) = debugdata_null_goto_body(raise, 0);
         let ops = decoded_ops_on_fresh_frame(&code, &descrs).expect("body must decode");
@@ -1286,6 +1289,7 @@ mod seeded_frame_op_tests {
 
     #[test]
     fn fresh_frame_ops_non_null_debugdata_keeps_the_payload_arm() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let raise = insn("raise/r");
         let (code, descrs) = debugdata_null_goto_body(raise, 0);
         let ops = decoded_ops_on_fresh_frame_kind(&code, &descrs, FreshFrameDebugdata::NonNull)
@@ -1296,6 +1300,7 @@ mod seeded_frame_op_tests {
 
     #[test]
     fn fresh_frame_ops_do_not_fold_payload_field_ptr_goto_on_non_null_debugdata() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let getfield_vable = insn("getfield_vable_r/rd>r");
         let getfield_gc = insn("getfield_gc_r/rd>r");
         let live = insn("live/");
@@ -1370,6 +1375,7 @@ mod seeded_frame_op_tests {
 
     #[test]
     fn fresh_frame_ops_keep_a_non_debugdata_ptr_iszero_and_its_arm() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let raise = insn("raise/r");
         let getfield = insn("getfield_vable_r/rd>r");
         let goto_z = insn("goto_if_not_ptr_iszero/rL");
@@ -4354,7 +4360,7 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
         }
     }
     // The outer portal sym (the only materialized frame across sub-walks)
-    // via the FBW thread-local — the same read mechanism
+    // via this walk's FBW state — the same read mechanism
     // `walker_capture_snapshot_for_last_guard` uses.  Null outside a
     // production full-body walk (arm/shadow/diagnostic), in which case the
     // sym.frame / sym.execution_context reds are unavailable: bail.
@@ -8305,6 +8311,7 @@ mod portal_frame_chain_tests {
     /// `virtualref_boxes` balanced.
     #[test]
     fn the_recorded_enter_and_leave_bracket_a_virtual_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for got_exception in [false, true] {
             let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
             let frame = OpRef::input_arg_ref(0);
@@ -18850,6 +18857,7 @@ mod iter_dest_check_tests {
 
     #[test]
     fn the_iter_check_publishes_through_the_blackhole_exception_channel() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `lookup_where_with_method_cache` requires the GIL once a sibling
         // lib test has initialized it. `install_hash_hook` acquires via
         // `ensure_runtime_thread`.
@@ -19944,15 +19952,15 @@ const SEND_EX_PLACEHOLDER_CALLEE: u16 = 0;
 const GENERATOR_FRAME_IS_FINISHED_PATH: &str =
     "pyre_interpreter::baseobjspace::generator_frame_is_finished";
 
-thread_local! {
-    static SEND_EX_LEVEL: std::cell::OnceCell<Option<(i32, usize, usize)>> =
-        const { std::cell::OnceCell::new() };
+static SEND_EX_LEVEL: std::sync::OnceLock<Option<(i32, usize, usize)>> = std::sync::OnceLock::new();
+
+fn send_ex_continuation_full() -> Option<(i32, usize, usize)> {
+    *SEND_EX_LEVEL.get_or_init(build_send_ex_continuation)
 }
 
-/// Thread-local because `MetaInterpStaticData` is: the index it hands back
-/// names a slot in this thread's `jitcodes`. Same as `ctor_continuation`.
-fn send_ex_continuation_full() -> Option<(i32, usize, usize)> {
-    SEND_EX_LEVEL.with(|cell| *cell.get_or_init(build_send_ex_continuation))
+#[cfg(test)]
+pub(crate) fn prepare_send_ex_test_level() {
+    let _ = send_ex_continuation_full();
 }
 
 fn send_ex_continuation_level() -> Option<(i32, usize)> {
@@ -19966,8 +19974,7 @@ fn send_ex_after_teardown_pc() -> Option<usize> {
 
 /// Whether `index` names the send_ex tail, without building it.
 pub(crate) fn send_ex_continuation_is_installed_level(index: i32) -> bool {
-    SEND_EX_LEVEL
-        .with(|cell| matches!(cell.get(), Some(&Some((installed, _, _))) if installed == index))
+    matches!(SEND_EX_LEVEL.get(), Some(&Some((installed, _, _))) if installed == index)
 }
 
 /// `_send_ex` after `_invoke_execute_frame`: finished frame → null the way
@@ -20160,6 +20167,7 @@ mod send_ex_continuation_tests {
 
     #[test]
     fn resume_anchor_sits_behind_the_inline_call_return_tail() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, resume_pc)) = send_ex_continuation_level() else {
             return;
         };
@@ -20205,6 +20213,7 @@ mod send_ex_continuation_tests {
     /// `inline_call`, then the null load and `ref_return`.
     #[test]
     fn after_teardown_is_live_directly_after_the_teardown_inline_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, resume_pc, after_teardown)) = send_ex_continuation_full() else {
             return;
         };
@@ -20285,6 +20294,7 @@ mod send_ex_continuation_tests {
     /// parent aborts the guard with `GuardResumeCoordinateUnavailable`.
     #[test]
     fn the_anchor_resolves_as_an_ordinary_parent_resume_coordinate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, resume_pc)) = send_ex_continuation_level() else {
             return;
         };
@@ -20308,6 +20318,7 @@ mod send_ex_continuation_tests {
     /// the answer, so that marker's live refs are `[SEND_EX_RESULT_REG]`.
     #[test]
     fn residual_call_is_followed_by_a_live_naming_the_return_register() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let Some((index, _)) = send_ex_continuation_level() else {
             return;
         };
@@ -28671,6 +28682,7 @@ mod subwalk_checkpoint_tests {
 
     #[test]
     fn helper_parent_resume_pc_is_the_child_call_in_the_parent_body() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let inline_byte = *crate::jitcode_runtime::insns_opname_to_byte()
             .get("inline_call_ir_v/dIR")
             .expect("`inline_call_ir_v/dIR` must be in insns table");
@@ -28703,6 +28715,7 @@ mod subwalk_checkpoint_tests {
 
     #[test]
     fn only_calls_keep_a_heap_cache_replay_checkpoint() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut exchange = SubWalkExchange::<crate::state::PyreSym> {
             pending: None,
             completed: Vec::new(),
@@ -28765,6 +28778,7 @@ mod subwalk_checkpoint_tests {
     /// leaving the step spends the log.
     #[test]
     fn a_replayed_call_step_keeps_every_earlier_callee_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let entry = |caller_pc: usize, leaf_pc: usize| CompletedSubWalk {
             parent_id: 0,
             caller_pc,
@@ -28825,6 +28839,7 @@ mod subwalk_checkpoint_tests {
 
     #[test]
     fn parking_the_walk_clears_the_subwalk_driver() {
+        let _test_gil = crate::TestGilGuard::acquire();
         struct ClearOnDrop;
         impl Drop for ClearOnDrop {
             fn drop(&mut self) {
@@ -28879,6 +28894,7 @@ mod subwalk_checkpoint_tests {
 
     #[test]
     fn undecodable_call_site_has_no_result_dst() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The driver falls back to CALL replay when the paused pc is not a
         // call opcode.  Empty code is that miss, not a void-return shape.
         assert_eq!(call_opcode_result_dst(&[], 0), None);
@@ -28886,6 +28902,7 @@ mod subwalk_checkpoint_tests {
 
     #[test]
     fn take_protocol_cont_roundtrips_each_variant() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut exchange = SubWalkExchange::<crate::state::PyreSym> {
             pending: None,
             completed: Vec::new(),

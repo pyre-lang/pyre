@@ -2187,6 +2187,7 @@ mod tests {
     /// past `GC_TYPED_ARRAY_ITEMS_OFFSET` is the same split.
     #[test]
     fn interior_field_access_follows_descr_base_past_the_flat_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let items_base = pyre_object::GC_TYPED_ARRAY_ITEMS_OFFSET + 16;
         let array: Arc<dyn majit_ir::descr::ArrayDescr> =
             Arc::new(majit_ir::descr::SimpleArrayDescr::with_flag(
@@ -2211,6 +2212,7 @@ mod tests {
     /// when a collector is installed (`gc.py` `init_array_descr`).
     #[test]
     fn materialize_cleared_struct_gcarray_uses_the_published_tid() {
+        let _test_gil = crate::TestGilGuard::acquire();
         type K = i64;
         type V = pyre_object::PyObjectRef;
         let items_base = std::mem::offset_of!(pyre_object::rordereddict::GcEntries<K, V>, items);

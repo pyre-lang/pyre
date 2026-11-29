@@ -159,6 +159,7 @@ fn sum_program() -> Vec<u8> {
 
 #[test]
 fn mid_opcode_abort_preserves_virt_stack() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `mainloop` sets `trace_limit` to 2, so `TraceCtx::is_too_long` aborts
     // inside an opcode arm and the blackhole conversion finishes it.
     let program = sum_program();
