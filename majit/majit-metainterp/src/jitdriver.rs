@@ -2,6 +2,39 @@ use majit_backend::Backend;
 
 use crate::jitexc::{ContinueRunningNormallyArgs, PortalResume};
 
+/// Return-value spelling of `warmspot.py handle_jitexception`'s `raise`.
+///
+/// The blackhole path carries the original `JitException` and the still-owned
+/// bottom-frame image. `ResumeAt` is a compiled JUMP / tracing start / tick.
+/// `Legacy` is every assembler FINISH / Exit that never built an image
+/// (`consume_compiled_entry_result`) and every public-API `PortalResume`
+/// that `finish_portal_control` already consumed.
+pub enum PortalControl {
+    JitException {
+        exception: crate::jitexc::JitException,
+        terminal: Option<crate::blackhole::BlackholeTerminalImage>,
+    },
+    ResumeAt(usize),
+    Legacy(PortalResume),
+}
+
+impl PortalControl {
+    pub fn resume_pc(&self) -> Option<usize> {
+        match self {
+            Self::JitException {
+                exception: crate::jitexc::JitException::ContinueRunningNormally(args),
+                ..
+            } => {
+                let pc = args.portal_pc();
+                (pc != usize::MAX).then_some(pc)
+            }
+            Self::ResumeAt(pc) => (*pc != usize::MAX).then_some(*pc),
+            Self::Legacy(resume) => resume.resume_pc(),
+            Self::JitException { .. } => None,
+        }
+    }
+}
+
 /// Terminal state from a single-frame tracing-abort blackhole run.
 ///
 /// The register banks stay on the interpreter, which goes back to the pool
@@ -6150,6 +6183,55 @@ impl<S: JitState> JitDriver<S> {
         )
     }
 
+    /// `back_edge_structured_inner` plus `back_edge_greenargs` calling
+    /// `back_edge_internal_control` so the terminal image is still owned.
+    /// Generated `can_enter_jit!` matches the `PortalControl` itself
+    /// (`warmspot.py handle_jitexception` consuming the raised `JitException`).
+    pub fn back_edge_portal_control<G: majit_ir::GreenSpec>(
+        &mut self,
+        green_key_hash: u64,
+        green_values: &[i64],
+        green_spec: G,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        pre_run: impl FnOnce(),
+        caller_pin_save: Option<usize>,
+    ) -> Option<PortalControl> {
+        let _ = green_spec;
+        let pin = door_ref_pin(state, green_values, G::TYPES, caller_pin_save);
+        let mut live = majit_ir::GreenKey::from_greenargs(green_values, G::TYPES);
+        pin.reload(&mut live);
+        let greenargs = Some((green_values, G::TYPES));
+        let (key, carried) = match self.try_empty_chain_tick(
+            green_key_hash,
+            greenargs,
+            Some((&pin, &mut live)),
+            target_pc,
+            state,
+            env,
+        ) {
+            DoorLookup::Handled(handled) => {
+                return handled.map(PortalControl::ResumeAt);
+            }
+            DoorLookup::Enter { cell_key, token } => (cell_key, Some(token)),
+            DoorLookup::Occupied => (green_key_hash, None),
+        };
+        self.back_edge_internal_control(
+            key,
+            greenargs,
+            false,
+            carried.is_some(),
+            carried,
+            target_pc,
+            state,
+            env,
+            None,
+            pre_run,
+            Some((&pin, &mut live)),
+        )
+    }
+
     #[inline]
     fn back_edge_structured_inner<G: majit_ir::GreenSpec>(
         &mut self,
@@ -7191,7 +7273,7 @@ impl<S: JitState> JitDriver<S> {
         reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
     )]
     #[inline(never)]
-    fn back_edge_internal(
+    fn back_edge_internal_control(
         &mut self,
         green_key_hash: u64,
         greenargs: Option<(&[i64], &[GreenType])>,
@@ -7204,7 +7286,7 @@ impl<S: JitState> JitDriver<S> {
         direct_live_values: Option<Vec<Value>>,
         pre_run: impl FnOnce(),
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
-    ) -> Option<PortalResume> {
+    ) -> Option<PortalControl> {
         // **Resolve once, then carry.** The parameter is a raw bucket hash;
         // from here down `green_key` names ONE cell, not a celltable bucket —
         // the decision below, the token the runner executes and the
@@ -7397,11 +7479,11 @@ impl<S: JitState> JitDriver<S> {
                             self.meta.back_edge_finish = None;
                             self.meta.back_edge_finish_word = Some(value);
                             self.meta.single_pass_finish = true;
-                            Some(PortalResume::DoneWithThisFrame(None))
+                            Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)))
                         }
                         Err(frame) => {
                             let live_meta = state.build_meta(target_pc, env);
-                            self.dispatch_handle_fail(
+                            self.dispatch_handle_fail_control(
                                 green_key,
                                 target_pc,
                                 state,
@@ -7653,11 +7735,11 @@ impl<S: JitState> JitDriver<S> {
                     // `warmstate.py execute_assembler` `DoneWithThisFrameDescr*`
                     // returns the word. `handle_jitexception` does not read
                     // green banks on that path.
-                    return Some(PortalResume::DoneWithThisFrame(None));
+                    return Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)));
                 }
                 Err(frame) => {
                     self.entry_scratch_out(scratch);
-                    return self.dispatch_handle_fail(
+                    return self.dispatch_handle_fail_control(
                         green_key,
                         target_pc,
                         state,
@@ -7705,9 +7787,74 @@ impl<S: JitState> JitDriver<S> {
             None => self.maybe_start_tracing(green_key, greenargs, None, target_pc, state, env),
         };
         if started {
-            return Some(continue_at_pc(target_pc));
+            return Some(PortalControl::ResumeAt(target_pc));
         }
         None
+    }
+
+    #[inline(never)]
+    fn back_edge_internal(
+        &mut self,
+        green_key_hash: u64,
+        greenargs: Option<(&[i64], &[GreenType])>,
+        confirmed: bool,
+        door_checked: bool,
+        carried_procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        direct_live_values: Option<Vec<Value>>,
+        pre_run: impl FnOnce(),
+        pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
+    ) -> Option<PortalResume> {
+        let green_key = match &carried_procedure_token {
+            Some(_) => green_key_hash,
+            None => self.resolved_entry_cell_key(
+                green_key_hash,
+                live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs),
+            ),
+        };
+        let mut control = self.back_edge_internal_control(
+            green_key_hash,
+            greenargs,
+            confirmed,
+            door_checked,
+            carried_procedure_token,
+            target_pc,
+            state,
+            env,
+            direct_live_values,
+            pre_run,
+            pin_live,
+        )?;
+        // `warmspot.py handle_jitexception` keeps the exception and its
+        // lists traced while rebuilding portal arguments. A handwritten
+        // frontend's build_meta may collect; generated portals build their
+        // empty metadata directly and consume the lists themselves.
+        let compiled_meta_holder = match &mut control {
+            PortalControl::ResumeAt(pc) => return Some(continue_at_pc(*pc)),
+            PortalControl::Legacy(_) => {
+                let PortalControl::Legacy(resume) = control else {
+                    unreachable!()
+                };
+                return Some(resume);
+            }
+            PortalControl::JitException {
+                exception,
+                terminal,
+            } => {
+                let _roots = crate::blackhole::root_jitexception_payload(exception);
+                if let Some(image) = terminal.as_mut() {
+                    unsafe {
+                        majit_gc::shadow_stack::push_resume_ref_roots(
+                            image.registers_r.as_mut_slice(),
+                        );
+                    }
+                }
+                state.build_meta(target_pc, env)
+            }
+        };
+        self.finish_portal_control(control, state, &compiled_meta_holder, target_pc, green_key)
     }
 
     /// `warmstate.py execute_assembler` after `func_execute_token` returns a
@@ -7719,7 +7866,7 @@ impl<S: JitState> JitDriver<S> {
     /// without a `vable_token`) take the straight-line function; Forced /
     /// Exc / Copied / Finish / Propagate keep `consume_executed_frame` +
     /// [`Self::consume_compiled_entry_result`].
-    fn dispatch_handle_fail(
+    fn dispatch_handle_fail_control(
         &mut self,
         green_key: u64,
         target_pc: usize,
@@ -7731,7 +7878,7 @@ impl<S: JitState> JitDriver<S> {
         selected_dispatch_key: u32,
         portal_rca: bool,
         saved_vable_ptr: Option<&SavedTraceVablePtr>,
-    ) -> Option<PortalResume> {
+    ) -> Option<PortalControl> {
         // `compile.py handle_fail(self, deadframe, ...)` is a method on
         // the descr reached through `jf_descr`. Borrow it off the
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
@@ -7772,6 +7919,37 @@ impl<S: JitState> JitDriver<S> {
             portal_rca,
             saved_vable_ptr,
         )
+        .map(PortalControl::Legacy)
+    }
+
+    fn dispatch_handle_fail(
+        &mut self,
+        green_key: u64,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        frame: majit_backend::DeadFrame,
+        compiled_meta: &S::Meta,
+        vable: Option<&JitDriverVar>,
+        selected_dispatch_key: u32,
+        portal_rca: bool,
+        saved_vable_ptr: Option<&SavedTraceVablePtr>,
+    ) -> Option<PortalResume> {
+        self.dispatch_handle_fail_control(
+            green_key,
+            target_pc,
+            state,
+            env,
+            frame,
+            compiled_meta,
+            vable,
+            selected_dispatch_key,
+            portal_rca,
+            saved_vable_ptr,
+        )
+        .and_then(|control| {
+            self.finish_portal_control(control, state, compiled_meta, target_pc, green_key)
+        })
     }
 
     /// `debug_print` / `MAJIT_CALLEE_RCA` work for `handle_fail`.
@@ -7822,7 +8000,7 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
         compiled_meta: &S::Meta,
-    ) -> Option<PortalResume> {
+    ) -> Option<PortalControl> {
         crate::pyjitpl::MetaInterp::<S::Meta>::finish_compiled_run_io();
         let rgd = crate::compile::resume_guard_from_fail(
             self.meta.backend().get_latest_descr(&deadframe),
@@ -7883,19 +8061,11 @@ impl<S: JitState> JitDriver<S> {
                 green_key,
             )
         {
-            return Some(resume);
+            return Some(PortalControl::Legacy(resume));
         }
-        self.resume_in_blackhole(
-            fd,
-            Some(rgd),
-            Some(&deadframe),
-            None,
-            0,
-            green_key,
-            target_pc,
-            state,
-            env,
-            compiled_meta,
+        Some(
+            self.resume_in_blackhole_control(fd, Some(rgd), Some(&deadframe), None, 0, state, env)
+                .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state)),
         )
     }
 
@@ -8249,36 +8419,19 @@ impl<S: JitState> JitDriver<S> {
         None
     }
 
-    /// `blackhole.py` `resume_in_blackhole(metainterp_sd, jitdriver_sd,
-    /// resumedescr, deadframe, all_virtuals)` followed by the
-    /// `warmspot.py` `handle_jitexception` mapping of the raised exception
-    /// (`PortalResume` stands in for the raise).
-    fn resume_in_blackhole(
+    /// `blackhole.py resume_in_blackhole`: reconstruct the chain, then run
+    /// `_run_forever`. Propagate the original exception and its bottom-frame
+    /// image to the generated portal (`warmspot.py handle_jitexception`).
+    fn resume_in_blackhole_control(
         &mut self,
         fd: &dyn majit_ir::FailDescr,
         rgd: Option<&crate::compile::ResumeGuardDescr>,
         deadframe: Option<&majit_backend::DeadFrame>,
         all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
         guard_exc: i64,
-        green_key: u64,
-        target_pc: usize,
         state: &mut S,
         env: &S::Env,
-        compiled_meta: &S::Meta,
-    ) -> Option<PortalResume> {
-        // `blackhole.py` `resume_in_blackhole`
-        // compile.py `ResumeGuardDescr` storage — `rd_numb` /
-        // `rd_consts` / `rd_virtuals` / `rd_pendingfields` borrowed off
-        // the failing descr itself (`get_resumestorage(): return self`),
-        // so blackhole resume observes the guard-owned pool the GC
-        // walker updates, and nothing is built per failure to hold them.
-        //
-        // `handle_fail` is a method on the descr (`assert isinstance(self,
-        // ResumeGuardDescr)`); those `_attrs_` are fields. The plain
-        // path already holds `&ResumeGuardDescr`. Forced / Exc unwrap
-        // once here. `ResumeGuardCopiedDescr` has no inner descr
-        // (`get_resumestorage(): return prev`); its FailDescr vtable
-        // chases `prev`.
+    ) -> Option<PortalControl> {
         let rgd = rgd.or_else(|| crate::compile::resume_guard_from_fail(fd));
         let (rd_numb, rd_consts_slice, rd_virtuals_opt, fail_arg_types, rd_pendingfields, rd_locs) =
             if let Some(d) = rgd {
@@ -8300,191 +8453,261 @@ impl<S: JitState> JitDriver<S> {
                     fd.rd_locs(),
                 )
             };
-        if let Some(rd_numb) = rd_numb {
-            // `resume.py ResumeDataVirtualAdder._number_virtuals` stores
-            // `storage.rd_virtuals` once. Resume assigns that list
-            // (`AbstractResumeDataReader._prepare_virtuals`). An empty
-            // list skips the two `VirtualCache` vecs — and skips
-            // `guard_virtual_infos` (`shaped_virtuals_any` downcast) which
-            // has no counterpart on the empty `rd_virtuals is None` path.
-            let guard_virtuals = match rd_virtuals_opt {
-                Some(rds) if !rds.is_empty() => crate::resume::guard_virtual_infos(fd),
-                _ => None,
-            };
-            let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
-
-            // `resume.py` `blackhole_from_resumedata`: `jitcode = jitcodes[jitcode_pos];
-            // curbh.setposition(jitcode, pc)`.  Per-driver
-            // pyre layout: root frame resolves to the dispatch
-            // JitCode singleton (RPython's `metainterp_sd.jitcodes`
-            // for the portal jitdriver slot); sub-frames index into
-            // the parent's `descrs` array per `BC_INLINE_CALL`'s
-            // `j` argcode (`blackhole.py`).
-            //
-            // The snapshot's root `jitcode_index` is unused once
-            // the dispatch singleton is registered — the closure
-            // ignores it and clones `self.dispatch_jitcode`.
-            let _ = env;
-            // resume.py `jitcode = jitcodes[jitcode_pos]` —
-            // resolve every frame statelessly from the flat global
-            // registry by its self-describing absolute index (no root/sub
-            // branch, no parent-relative descrs walk, no last-frame state).
-            // `resume.py`'s `jitcode = jitcodes[jitcode_pos]` indexes the
-            // prebuilt list in place.  Borrowing it costs nothing; the
-            // `to_vec` that stood here cloned every `Arc` in the registry
-            // — two atomic RMWs per jitcode — on a path this fixture takes
-            // once per input character.
-            let jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>] = self.meta.jitcodes();
-
-            let fallback_alloc = crate::resume::NullAllocator;
-            let allocator: &dyn crate::resume::BlackholeAllocator = self
-                .blackhole_allocator
-                .as_deref()
-                .unwrap_or(&fallback_alloc);
-
-            // Inline-call-only builder so byte 17 (BC_INLINE_CALL) is
-            // wired to handler_inline_call_nested_ext when the
-            // multi-frame state-field-JIT chain reconstructs sub-frames
-            // via parent.descrs[idx].as_jitcode() above.  3
-            // retired the dispatch_one BC_INLINE_CALL legacy arm so an
-            // empty builder would now panic on byte 17.
-            // `convert_and_run_from_pyjitpl`: `metainterp_sd = metainterp.staticdata`
-            // then `metainterp_sd.blackholeinterpbuilder`.
-            // `BlackholeInterpBuilder.__init__` already copied cpu and
-            // control opcodes; `acquire_interp` copies them. Do not rebind.
-            // `resume.py ResumeDataDirectReader.decode_int` —
-            // `self.cpu.get_int_value(self.deadframe, num)`. A GC
-            // jitframe is re-read through `ShadowRoot`; an off-heap
-            // frame is read in place (`llmodel.py get_int_value`).
-            // Keep `result` alive so `jf_savedata` stays rooted.
-            let n_fail_args = fail_arg_types.len();
-            let mut fallback_raw = Vec::new();
-            let fail_args = match deadframe.and_then(|frame| {
-                majit_backend::fail_arg_source_from_frame_with_locs(frame, fd, rd_locs, n_fail_args)
-            }) {
-                Some(src) => src,
-                None => {
-                    if let Some(frame) = deadframe {
-                        fallback_raw = self.meta.raw_exit_slots_from_deadframe(frame, fd);
-                    }
-                    majit_backend::FailArgSource::Slice(&fallback_raw)
+        let Some(rd_numb) = rd_numb else {
+            return None;
+        };
+        let guard_virtuals = match rd_virtuals_opt {
+            Some(rds) if !rds.is_empty() => crate::resume::guard_virtual_infos(fd),
+            _ => None,
+        };
+        let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
+        let _ = env;
+        let jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>] = self.meta.jitcodes();
+        let fallback_alloc = crate::resume::NullAllocator;
+        let allocator: &dyn crate::resume::BlackholeAllocator = self
+            .blackhole_allocator
+            .as_deref()
+            .unwrap_or(&fallback_alloc);
+        let n_fail_args = fail_arg_types.len();
+        let mut fallback_raw = Vec::new();
+        let fail_args = match deadframe.and_then(|frame| {
+            majit_backend::fail_arg_source_from_frame_with_locs(frame, fd, rd_locs, n_fail_args)
+        }) {
+            Some(src) => src,
+            None => {
+                if let Some(frame) = deadframe {
+                    fallback_raw = self.meta.raw_exit_slots_from_deadframe(frame, fd);
                 }
-            };
-            // `pyjitpl.py` `MetaInterpStaticData.liveness_info` is a
-            // string field (`finish_setup` assigns
-            // `"".join(asm.all_liveness)`). `resume.py`
-            // `blackhole_from_resumedata` builds
-            // `ResumeDataDirectReader(metainterp_sd, ...)` and
-            // `_prepare_next_section` passes
-            // `self.metainterp_sd.liveness_info` to `enumerate_vars`
-            // in place. Snapshot the published `Arc<[u8]>` once and
-            // borrow `&[u8]` from it; the lock is not held across
-            // `blackhole_from_resumedata`. `borrow_mut` only for
-            // `setup_jitdrivers_sd` and the `blackhole_from_resumedata`
-            // acquire loop; drop it before `resume_mainloop` so a nested
-            // resume can acquire from this same builder (`blackhole.py`
-            // `BlackholeInterpBuilder.acquire_interp`).
-            if self.state_field_layout.total_live_values() == 0 {
-                self.state_field_layout = state.state_field_layout();
-                // `blackhole.py BlackholeInterpBuilder.__init__` fixes the
-                // builder's metadata once; the layout of a state type never
-                // changes, so it is handed over where it is first computed.
-                self.meta
-                    .staticdata
-                    .blackholeinterpbuilder
-                    .borrow_mut()
-                    .state_field_layout = self.state_field_layout.clone();
+                majit_backend::FailArgSource::Slice(&fallback_raw)
             }
-            let cpu = self.meta.blackhole_cpu();
-            let jitdrivers_sd = bh_jitdrivers_sd(&self.meta.staticdata);
+        };
+        if self.state_field_layout.total_live_values() == 0 {
+            self.state_field_layout = state.state_field_layout();
+            self.meta
+                .staticdata
+                .blackholeinterpbuilder
+                .borrow_mut()
+                .state_field_layout = self.state_field_layout.clone();
+        }
+        let cpu = self.meta.blackhole_cpu();
+        let jitdrivers_sd = bh_jitdrivers_sd(&self.meta.staticdata);
+        let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
+        let (mut bh, vable_ptr) = {
+            let mut bh_builder = self.meta.staticdata.blackholeinterpbuilder.borrow_mut();
+            bh_builder.debug_assert_cpu(cpu);
+            if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
+                bh_builder.setup_jitdrivers_sd(std::sync::Arc::clone(jitdrivers_sd));
+            }
+            crate::resume::blackhole_from_resumedata(
+                &mut bh_builder,
+                jitcodes,
+                rd_consts_slice,
+                all_liveness.as_ref(),
+                fail_args,
+                rd_virtuals_slice,
+                Some(rd_pendingfields),
+                Some(&self.meta.staticdata.virtualref_info as &dyn crate::resume::VRefInfo),
+                self.meta
+                    .virtualizable_info()
+                    .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
+                None,
+                all_virtuals,
+                allocator,
+                rd_numb,
+            )
+        };
+        {
+            let seed_vinfo_ptr = seed_deopt_vinfo_ptr(self.meta.virtualizable_info());
+            if !seed_vinfo_ptr.is_null() {
+                let mut current = Some(&mut *bh);
+                while let Some(frame) = current {
+                    frame.virtualizable_info = seed_vinfo_ptr;
+                    frame.virtualizable_ptr = vable_ptr;
+                    current = frame.nextblackholeinterp.as_deref_mut();
+                }
+            }
+        }
+        let mut terminal = self.meta.blackhole_terminal_scratch.take();
+        let exception = {
+            let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
+                &self.meta.staticdata.blackholeinterpbuilder,
+            );
+            crate::blackhole::resume_in_blackhole(
+                &mut pool,
+                bh,
+                guard_exc,
+                None,
+                None,
+                Some(&mut terminal),
+            )
+        };
+        if crate::majit_log_enabled() {
+            eprintln!("[bh] back_edge_internal: chain resume → {:?}", exception);
+        }
+        Some(PortalControl::JitException {
+            exception,
+            terminal,
+        })
+    }
+
+    pub fn recycle_merge_point_args(&mut self, args: Box<ContinueRunningNormallyArgs>) {
+        self.meta
+            .staticdata
+            .blackholeinterpbuilder
+            .borrow_mut()
+            .recycle_merge_point_args(args);
+    }
+
+    pub fn note_compiled_guard_crn(&self, target_pc: usize, args: &ContinueRunningNormallyArgs) {
+        let green_pc = args
+            .green_int
+            .first()
+            .copied()
+            .map(|pc| usize::try_from(pc).unwrap_or(usize::MAX));
+        if portal_rca_enabled() {
+            eprintln!(
+                "[portal-rca][crn] target_pc={} green_int={:?} selected_green_pc={:?}",
+                target_pc, args.green_int, green_pc,
+            );
+        }
+        if let Some(pc) = green_pc {
+            let _ = crate::handle_portal_crn_hook(target_pc, pc);
+        }
+    }
+
+    fn restore_crn_from_terminal(
+        &mut self,
+        state: &mut S,
+        compiled_meta: &S::Meta,
+        terminal: &crate::blackhole::BlackholeTerminalImage,
+    ) {
+        let layout = state.state_field_layout();
+        if crate::callee_rca_enabled() {
+            let int_base = layout.int_scalar_base.min(terminal.registers_i.len());
+            let ref_base = layout.ref_scalar_base.min(terminal.registers_r.len());
+            eprintln!(
+                "[callee-rca][crn-pre] layout={:?} int_base={} ref_base={}",
+                layout, int_base, ref_base,
+            );
+            if let Some(dump) = state.debug_state_fields(compiled_meta) {
+                eprintln!("[callee-rca][crn-state-before]\n{dump}");
+            }
+        }
+        if layout.num_vable_identity_slots == 0 {
+            restore_banked3_from_terminal(state, compiled_meta, terminal);
+        } else {
             let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
-            let (mut bh, vable_ptr) = {
-                let mut bh_builder = self.meta.staticdata.blackholeinterpbuilder.borrow_mut();
-                bh_builder.debug_assert_cpu(cpu);
-                // `blackhole_from_resumedata` below acquires one interpreter
-                // per resumed frame, and every frame that still has a caller
-                // takes `bhimpl_jit_merge_point`'s recursive-portal branch
-                // (blackhole.py), which indexes `jitdrivers_sd`
-                // directly. Seed the table from this staticdata; the builder
-                // is the one `finish_setup` installed.
-                if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
-                    bh_builder.setup_jitdrivers_sd(std::sync::Arc::clone(jitdrivers_sd));
+            let jc = std::sync::Arc::clone(&self.meta.jitcodes()[terminal.jitcode_index]);
+            writeback_live_state_scalars_from_blackhole(
+                state,
+                &layout,
+                &jc,
+                terminal.position,
+                terminal.op_live,
+                &terminal.registers_i,
+                &terminal.registers_r,
+                &terminal.registers_f,
+                all_liveness.as_ref(),
+            );
+        }
+    }
+
+    pub fn store_terminal_scratch(
+        &mut self,
+        terminal: Option<crate::blackhole::BlackholeTerminalImage>,
+    ) {
+        self.meta.blackhole_terminal_scratch = terminal;
+    }
+
+    fn fail_blackhole_resume(&mut self, green_key: u64, state: &mut S) -> ! {
+        state.recover_after_compiled_run();
+        self.invalidate_loop(green_key);
+        self.abort_entry_tracing(green_key);
+        panic!(
+            "compiled guard failure did not produce ContinueRunningNormally \
+             from the blackhole (blackhole.py resume_in_blackhole / \
+             bhimpl_jit_merge_point)"
+        );
+    }
+
+    /// Restore CRN banks into native `state`. Roots cover the image
+    /// (non-identity overlay can allocate) and the CRN ref banks
+    /// (`warmspot.py handle_jitexception` ContinueRunningNormally).
+    pub fn apply_portal_crn(
+        &mut self,
+        state: &mut S,
+        compiled_meta: &S::Meta,
+        args: &mut ContinueRunningNormallyArgs,
+        mut terminal: Option<&mut crate::blackhole::BlackholeTerminalImage>,
+        target_pc: usize,
+    ) {
+        let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        if let Some(image) = terminal.as_mut() {
+            unsafe {
+                majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
+            }
+        }
+        self.note_compiled_guard_crn(target_pc, args);
+        let args_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots_pair(
+                args.green_ref.as_mut_slice(),
+                args.red_ref.as_mut_slice(),
+            );
+        }
+        let layout = state.state_field_layout();
+        if layout.has_no_scalar_identity() || layout.crn_reds_are_identity(args) {
+            if crate::callee_rca_enabled() {
+                eprintln!(
+                    "[callee-rca][crn-pre] target_pc={} layout={:?} red_int={:?} red_ref={:?} red_float={:?}",
+                    target_pc, layout, args.red_int, args.red_ref, args.red_float,
+                );
+                if let Some(dump) = state.debug_state_fields(compiled_meta) {
+                    eprintln!("[callee-rca][crn-state-before]\n{dump}");
                 }
-                crate::resume::blackhole_from_resumedata(
-                    &mut bh_builder,
-                    jitcodes,
-                    rd_consts_slice,
-                    all_liveness.as_ref(),
-                    fail_args,
-                    rd_virtuals_slice,
-                    Some(rd_pendingfields), // rd_guard_pendingfields
-                    Some(&self.meta.staticdata.virtualref_info as &dyn crate::resume::VRefInfo),
-                    // Pass the registered vinfo so the vable section of the
-                    // resume stream is consumed (avoids a stream desync when
-                    // the trace carries virtualizable array boxes).
-                    self.meta
-                        .virtualizable_info()
-                        .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
-                    None, // ginfo
-                    all_virtuals,
-                    allocator,
-                    rd_numb,
-                )
-            };
-            {
-                // State-field layout is on the builder and copied onto the
-                // outermost interp in `blackhole_from_resumedata` (first
-                // acquire). Inlined sub-frames carry no state-field ops.
-                // Seed the reconstructed blackhole chain with the registered
-                // virtualizable info + identity pointer so a mid-body
-                // vable-array opcode (`getarrayitem_vable_*` /
-                // `setarrayitem_vable`) can resolve its vinfo during resume.
-                // Two sources:
-                //   * the portal-inline experiment (gated), OR
-                //   * a state-field machine (no `vable_token` field), whose
-                //     `bh_clear_vable_token` is inert (the `state` struct has
-                //     no heap token), so a non-null vinfo cannot corrupt it.
-                //     The overflow-guard deopt (`int_*_jump_if_ovf` on the
-                //     `[int; virt]` regs) is the first path to run a blackhole
-                //     vable-array op on such a machine.
-                // A heap virtualizable is seeded as well: a guard that fails
-                // before a later `getfield_vable_*` has to resolve that
-                // descr. `clear_vable_token` is a no-op while the token is
-                // zero. The identity pointer must be co-seeded because the GC-root
-                // walk (`resume_mainloop`) dereferences `virtualizable_ptr`
-                // whenever `virtualizable_info` is non-null.
-                let seed_vinfo_ptr = seed_deopt_vinfo_ptr(self.meta.virtualizable_info());
-                if !seed_vinfo_ptr.is_null() {
-                    let mut current = Some(&mut *bh);
-                    while let Some(frame) = current {
-                        frame.virtualizable_info = seed_vinfo_ptr;
-                        frame.virtualizable_ptr = vable_ptr;
-                        current = frame.nextblackholeinterp.as_deref_mut();
-                    }
-                }
-                // `blackhole.py` `resume_in_blackhole` then `_run_forever`.
-                // The acquire borrow above has already dropped, so a nested
-                // resume can pop another interpreter from this builder.
-                // `on_enter_level` / `on_leave_level` stay None: the compiled
-                // trace's own stores keep the frame chain right on this path.
-                let mut terminal = self.meta.blackhole_terminal_scratch.take();
-                let outcome = {
-                    let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
-                        &self.meta.staticdata.blackholeinterpbuilder,
-                    );
-                    crate::blackhole::resume_in_blackhole(
-                        &mut pool,
-                        bh,
-                        guard_exc,
-                        None,
-                        None,
-                        Some(&mut terminal),
-                    )
-                };
-                // `_run_forever` released the interpreter whose REF bank the
-                // image now owns, so nothing roots it. The arms below can
-                // allocate before they consume it (`restore_banked3` boxing a
-                // scalar), so keep it rooted until the image goes back.
+            }
+            state.restore_banked3(compiled_meta, &args.red_int, &args.red_ref, &args.red_float);
+        } else if let Some(terminal) = terminal.as_deref() {
+            self.restore_crn_from_terminal(state, compiled_meta, terminal);
+        }
+        state.recover_after_compiled_run();
+        if crate::callee_rca_enabled()
+            && let Some(dump) = state.debug_state_fields(compiled_meta)
+        {
+            eprintln!("[callee-rca][crn-state-after]\n{dump}");
+        }
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(args_root_depth);
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
+    }
+
+    pub fn consume_terminal_portal_control(
+        &mut self,
+        control: PortalControl,
+        state: &mut S,
+        compiled_meta: &S::Meta,
+        green_key: u64,
+    ) -> Option<PortalResume> {
+        match control {
+            PortalControl::ResumeAt(pc) => Some(continue_at_pc(pc)),
+            PortalControl::Legacy(resume) => Some(resume),
+            PortalControl::JitException {
+                exception: crate::jitexc::JitException::ContinueRunningNormally(_),
+                terminal,
+            } => {
+                self.store_terminal_scratch(terminal);
+                unreachable!(
+                    "ContinueRunningNormally must be consumed by the generated portal \
+                     or finish_portal_control, not consume_terminal_portal_control"
+                );
+            }
+            PortalControl::JitException {
+                exception:
+                    outcome @ (crate::jitexc::JitException::DoneWithThisFrameVoid
+                    | crate::jitexc::JitException::DoneWithThisFrameInt(_)
+                    | crate::jitexc::JitException::DoneWithThisFrameRef(_)
+                    | crate::jitexc::JitException::DoneWithThisFrameFloat(_)),
+                mut terminal,
+            } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
                 if let Some(image) = terminal.as_mut() {
                     unsafe {
@@ -8493,339 +8716,139 @@ impl<S: JitState> JitDriver<S> {
                         );
                     }
                 }
-                if crate::majit_log_enabled() {
-                    eprintln!("[bh] back_edge_internal: chain resume → {:?}", outcome);
-                }
-                // `warmspot.py handle_jitexception` reads
-                // `ContinueRunningNormally` in place and does not
-                // consult `jd.mainjitcode`. A DoneWithThisFrame /
-                // bail / exception Halt still needs the portal's
-                // merge-point green regs (`bhimpl_jit_merge_point`
-                // mapping), so the lookup stays in that arm.
-                // `compile.py` `resume_in_blackhole`. The walk runs the
-                // reconstructed chain to the next merge point (or out of
-                // the frame) and hands that pc back to the interpreter.
-                // It does not record a bridge: `handle_fail` already
-                // tried `_trace_and_compile_from_bridge` from the guard's
-                // own resumedescr, and a decline is the blackhole branch,
-                // not a second trace started at the merge point the walk
-                // stopped on.
-                let resume_pc = match outcome {
-                    // Next merge point reached (loop back-edge): flush the
-                    // register file into the live state and resume the
-                    // interpreter at the merge point's green pc.
-                    crate::jitexc::JitException::ContinueRunningNormally(mut args) => {
-                        // The six lists are the exception's own copies
-                        // (`warmspot.py handle_jitexception` reads them off the
-                        // traced exception object); root the reference ones
-                        // across the restore below, which can collect.
-                        let args_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                        unsafe {
-                            majit_gc::shadow_stack::push_resume_ref_roots_pair(
-                                args.green_ref.as_mut_slice(),
-                                args.red_ref.as_mut_slice(),
-                            );
-                        }
-                        // PyPy re-enters the portal with the CRN greens
-                        // (`warmspot.py` `handle_jitexception`
-                        // ContinueRunningNormally), so the interpreter
-                        // resumes at the pc the re-executed
-                        // jit_merge_point reported — every `greens`
-                        // declaration puts `pc` first (jit_merge_point
-                        // bucket order), so it is `green_int[0]`. The
-                        // blackhole may have crossed a non-back-edge
-                        // path (e.g. a branch fall-through that leaves
-                        // the loop), in which case the green pc differs
-                        // from the loop-header `target_pc`.
-                        // `as usize` wraps a negative green into a huge pc
-                        // and the interpreter resumes there. That is not a
-                        // position; end the dispatch loop instead of falling
-                        // back to the loop-header `target_pc`, which would
-                        // re-execute the opcodes the blackhole already ran.
-                        let green_pc = args
-                            .green_int
-                            .first()
-                            .copied()
-                            .map(|pc| usize::try_from(pc).unwrap_or(usize::MAX));
-                        if portal_rca_enabled() {
-                            eprintln!(
-                                "[portal-rca][crn] target_pc={} green_int={:?} \
-                                 selected_green_pc={:?}",
-                                target_pc, args.green_int, green_pc,
-                            );
-                        }
-                        if let Some(pc) = green_pc {
-                            let _ = crate::handle_portal_crn_hook(target_pc, pc);
-                        }
-                        // A `jitdriver_sd is None` walk publishes nothing
-                        // (`_handle_jitexception`); the CRN lists still live
-                        // on the exception.
-                        let layout = state.state_field_layout();
-                        if layout.has_no_scalar_identity() || layout.crn_reds_are_identity(&args) {
-                            if crate::callee_rca_enabled() {
-                                eprintln!(
-                                    "[callee-rca][crn-pre] green_pc={:?} target_pc={} \
-                                     layout={:?} red_int={:?} red_ref={:?} red_float={:?}",
-                                    green_pc,
-                                    target_pc,
-                                    layout,
-                                    args.red_int,
-                                    args.red_ref,
-                                    args.red_float,
-                                );
-                                if let Some(dump) = state.debug_state_fields(compiled_meta) {
-                                    eprintln!("[callee-rca][crn-state-before]\n{dump}");
-                                }
-                            }
-                            state.restore_banked3(
-                                compiled_meta,
-                                &args.red_int,
-                                &args.red_ref,
-                                &args.red_float,
-                            );
-                        } else if let Some(terminal) = terminal.as_ref() {
-                            // `restore_banked` consumes both banks densely
-                            // (int slot j at index j, ref scalar j at index
-                            // j); the register file holds them at
-                            // `scalar_slot(j) = int_scalar_base + j` /
-                            // `ref_scalar_slot(j) = ref_scalar_base + j`, so
-                            // slice off the dispatch JitCode's argument
-                            // prefix in each bank.
-                            let int_base = layout.int_scalar_base.min(terminal.registers_i.len());
-                            let ref_base = layout.ref_scalar_base.min(terminal.registers_r.len());
-                            if crate::callee_rca_enabled() {
-                                eprintln!(
-                                    "[callee-rca][crn-pre] green_pc={:?} target_pc={} \
-                                     layout={:?} int_base={} ref_base={}",
-                                    green_pc, target_pc, layout, int_base, ref_base,
-                                );
-                                eprintln!(
-                                    "[callee-rca][crn-pre] bh.registers_i(len={})={:?}",
-                                    terminal.registers_i.len(),
-                                    terminal.registers_i,
-                                );
-                                eprintln!(
-                                    "[callee-rca][crn-pre] bh.registers_r(len={})={:?}",
-                                    terminal.registers_r.len(),
-                                    terminal.registers_r,
-                                );
-                                eprintln!(
-                                    "[callee-rca][crn-pre] int_slice={:?}",
-                                    &terminal.registers_i[int_base..],
-                                );
-                                eprintln!(
-                                    "[callee-rca][crn-pre] ref_slice={:?}",
-                                    &terminal.registers_r[ref_base..],
-                                );
-                                if let Some(dump) = state.debug_state_fields(compiled_meta) {
-                                    eprintln!("[callee-rca][crn-state-before]\n{dump}");
-                                }
-                            }
-                            if layout.num_vable_identity_slots == 0 {
-                                restore_banked3_from_terminal(state, compiled_meta, terminal);
-                            } else {
-                                // Same string-field read as the decode above.
-                                let jc = std::sync::Arc::clone(
-                                    &self.meta.jitcodes()[terminal.jitcode_index],
-                                );
-                                writeback_live_state_scalars_from_blackhole(
-                                    state,
-                                    &layout,
-                                    &jc,
-                                    terminal.position,
-                                    terminal.op_live,
-                                    &terminal.registers_i,
-                                    &terminal.registers_r,
-                                    &terminal.registers_f,
-                                    all_liveness.as_ref(),
-                                );
-                            }
-                        }
-                        // The carried/delta-tracked reds in the deadframe
-                        // can lag the authoritative live storage (e.g. a
-                        // `stacksize` whose backing stack was popped by the
-                        // compiled body but whose red was captured stale).
-                        // Re-derive them from storage so the green recomputed
-                        // at the resumed `jit_merge_point` (here: `stackok =
-                        // req_size <= stacksize`) reflects reality instead of
-                        // the stale red, otherwise the interpreter re-enters
-                        // the same compiled loop and re-fails the same green
-                        // guard with zero forward progress.
-                        state.recover_after_compiled_run();
-                        if crate::callee_rca_enabled()
-                            && let Some(dump) = state.debug_state_fields(compiled_meta)
-                        {
-                            eprintln!("[callee-rca][crn-state-after]\n{dump}");
-                        }
-                        // The register file just flushed above is the state
-                        // AT the green pc — the blackhole ran the failing
-                        // opcode forward to the next merge point. Resuming
-                        // at the loop-header `target_pc` re-executes the
-                        // header..green opcodes on post-green state. A CRN
-                        // with no green pc has no position to resume at, so
-                        // end the dispatch loop the same way a negative
-                        // green does.
-                        // `warmspot.py handle_jitexception` reads
-                        // `ContinueRunningNormally` in place
-                        // (`getattr(e, attrname)[count]`).
-                        // `_handle_jitexception` `release_interp` then
-                        // `raise exc`: the six lists live on the
-                        // exception, not a second buffer.
-                        // Swap the recycled driver buffer with those
-                        // lists so the values are not cloned
-                        // (`copy_from_args`). The emptied lists go back to
-                        // the pooled frame that raised the exception
-                        // (`recycle_merge_point_args`), as before
-                        // `_run_forever` released it.
-                        majit_gc::shadow_stack::pop_resume_ref_roots_to(args_root_depth);
-                        let mut dest = self.meta.take_portal_resume_scratch();
-                        std::mem::swap(&mut dest, args.as_mut());
-                        self.meta
-                            .staticdata
-                            .blackholeinterpbuilder
-                            .borrow_mut()
-                            .recycle_merge_point_args(args);
-                        Some(continue_with_args(dest))
+                let mut finish_word: [i64; 1] = [0];
+                let finish = match &outcome {
+                    crate::jitexc::JitException::DoneWithThisFrameInt(v) => Some(*v),
+                    crate::jitexc::JitException::DoneWithThisFrameFloat(v) => {
+                        Some(v.to_bits() as i64)
                     }
-                    // The interpreted frame ran to completion inside the
-                    // blackhole: flush, then force the generated mainloop's
-                    // `while pc < len` guard to fail so it exits and
-                    // returns the value computed from the flushed state.
-                    outcome @ (crate::jitexc::JitException::DoneWithThisFrameVoid
-                    | crate::jitexc::JitException::DoneWithThisFrameInt(_)
-                    | crate::jitexc::JitException::DoneWithThisFrameRef(_)
-                    | crate::jitexc::JitException::DoneWithThisFrameFloat(_)) => {
-                        // `warmspot.py ll_portal_runner` returns
-                        // `_done_with_this_frame` / `DoneWithThisFrameDescr*`
-                        // `get_result` without re-entering the portal body.
-                        // `function_entry_runner` maps `Done(None)` to `Run`,
-                        // and that arm drains `back_edge_finish_word` first.
-                        // Leaving the latch empty re-enters the portal at the
-                        // function-entry pc with the virtualizable the residual
-                        // already mutated.
-                        // A Ref result is a bare word until it reaches
-                        // `back_edge_finish_word`; keep it rooted across the
-                        // restore, which can collect.
-                        let mut finish_word: [i64; 1] = [0];
-                        let finish = match &outcome {
-                            crate::jitexc::JitException::DoneWithThisFrameInt(v) => Some(*v),
-                            crate::jitexc::JitException::DoneWithThisFrameFloat(v) => {
-                                Some(v.to_bits() as i64)
-                            }
-                            crate::jitexc::JitException::DoneWithThisFrameRef(v) => {
-                                Some(v.as_usize() as i64)
-                            }
-                            _ => None,
-                        };
-                        let finish_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                        if let crate::jitexc::JitException::DoneWithThisFrameRef(_) = &outcome {
-                            finish_word[0] = finish.unwrap();
-                            unsafe {
-                                majit_gc::shadow_stack::push_resume_ref_roots(&mut finish_word);
-                            }
-                        }
-                        if let Some(terminal) = terminal.as_ref() {
-                            restore_banked3_from_terminal(state, compiled_meta, terminal);
-                        }
-                        majit_gc::shadow_stack::pop_resume_ref_roots_to(finish_root_depth);
-                        if let crate::jitexc::JitException::DoneWithThisFrameRef(_) = &outcome {
-                            self.meta.back_edge_finish_word = Some(finish_word[0]);
-                        } else if let Some(word) = finish {
-                            self.meta.back_edge_finish_word = Some(word);
-                        }
-                        Some(PortalResume::DoneWithThisFrame(Some(
-                            self.banks_from_published_terminal(terminal.as_ref()),
-                        )))
+                    crate::jitexc::JitException::DoneWithThisFrameRef(v) => {
+                        Some(v.as_usize() as i64)
                     }
-                    // blackhole.py `_exit_frame_with_exception` →
-                    // `warmspot.py` `handle_jitexception` exception arm:
-                    // the resumed chain raised an
-                    // exception that escaped every reconstructed frame
-                    // (`_run_forever` drove the multi-frame descent,
-                    // propagating the exc to the bottommost frame).
-                    // resume_in_blackhole has finished; hand the exception
-                    // to the interpreter's own machinery (parity: `eval.rs`
-                    // re-raises the stored Ref via `PyError::from_exc_object`)
-                    // instead of dropping back to re-execute from the guard
-                    // pc. Returns the interpreter's handler pc, or `None`
-                    // when it has no exception machinery — then the crude
-                    // fallback runs, but an exception-less interpreter never
-                    // reaches here.
-                    // See the twin arm in the tracing-abort adoption
-                    // above: a bail names a jitcode coordinate this
-                    // driver cannot resume at, and the chain has already
-                    // run, so ending the dispatch loop is the closest
-                    // non-replaying answer.  The banked state is restored
-                    // first because the blackhole registers hold what the
-                    // chain computed before it stopped.
-                    // A recursive portal's bail image is that portal's frame,
-                    // not this state's, so it is not restored; the
-                    // tracing-abort twin leaves the state alone for every
-                    // bail.
-                    crate::jitexc::JitException::BailToInterpreter => {
-                        if let Some(terminal) =
-                            terminal.as_ref().filter(|image| !image.inner_portal)
-                        {
-                            restore_banked3_from_terminal(state, compiled_meta, terminal);
-                        }
-                        Some(PortalResume::BailToInterpreter(Some(
-                            self.banks_from_published_terminal(terminal.as_ref()),
-                        )))
-                    }
-                    crate::jitexc::JitException::ExitFrameWithExceptionRef(exc_ref) => {
-                        let args = Some(self.banks_from_published_terminal(terminal.as_ref()));
-                        state
-                            .deliver_blackhole_exception(exc_ref)
-                            .map(|pc| PortalResume::ExitFrameWithException { pc, args })
-                    }
+                    _ => None,
                 };
-                // `_run_forever` already released the chain. Put the
-                // terminal image back so the next run can swap banks.
-                // Covering ContinueRunningNormally leaves `terminal` as
-                // None, so this stores an empty scratch rather than a
-                // leftover image.
+                let finish_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+                if let crate::jitexc::JitException::DoneWithThisFrameRef(_) = &outcome {
+                    finish_word[0] = finish.unwrap();
+                    unsafe {
+                        majit_gc::shadow_stack::push_resume_ref_roots(&mut finish_word);
+                    }
+                }
+                if let Some(terminal) = terminal.as_ref() {
+                    restore_banked3_from_terminal(state, compiled_meta, terminal);
+                }
+                majit_gc::shadow_stack::pop_resume_ref_roots_to(finish_root_depth);
+                if let crate::jitexc::JitException::DoneWithThisFrameRef(_) = &outcome {
+                    self.meta.back_edge_finish_word = Some(finish_word[0]);
+                } else if let Some(word) = finish {
+                    self.meta.back_edge_finish_word = Some(word);
+                }
+                let resume = PortalResume::DoneWithThisFrame(Some(
+                    self.banks_from_published_terminal(terminal.as_ref()),
+                ));
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
-                self.meta.blackhole_terminal_scratch = terminal;
-                if let Some(resume) = resume_pc {
-                    return Some(resume);
+                self.store_terminal_scratch(terminal);
+                Some(resume)
+            }
+            PortalControl::JitException {
+                exception: crate::jitexc::JitException::BailToInterpreter,
+                mut terminal,
+            } => {
+                let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+                if let Some(image) = terminal.as_mut() {
+                    unsafe {
+                        majit_gc::shadow_stack::push_resume_ref_roots(
+                            image.registers_r.as_mut_slice(),
+                        );
+                    }
+                }
+                if let Some(terminal) = terminal.as_ref().filter(|image| !image.inner_portal) {
+                    restore_banked3_from_terminal(state, compiled_meta, terminal);
+                }
+                let resume = PortalResume::BailToInterpreter(Some(
+                    self.banks_from_published_terminal(terminal.as_ref()),
+                ));
+                majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
+                self.store_terminal_scratch(terminal);
+                Some(resume)
+            }
+            PortalControl::JitException {
+                exception: crate::jitexc::JitException::ExitFrameWithExceptionRef(exc_ref),
+                mut terminal,
+            } => {
+                let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+                if let Some(image) = terminal.as_mut() {
+                    unsafe {
+                        majit_gc::shadow_stack::push_resume_ref_roots(
+                            image.registers_r.as_mut_slice(),
+                        );
+                    }
+                }
+                let args = Some(self.banks_from_published_terminal(terminal.as_ref()));
+                let resume = state
+                    .deliver_blackhole_exception(exc_ref)
+                    .map(|pc| PortalResume::ExitFrameWithException { pc, args });
+                majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
+                self.store_terminal_scratch(terminal);
+                match resume {
+                    Some(resume) => Some(resume),
+                    None => self.fail_blackhole_resume(green_key, state),
                 }
             }
         }
+    }
 
-        // The chain raised an exception and
-        // `deliver_blackhole_exception` returned `None` (the
-        // interpreter has no exception machinery — unreachable for an
-        // exception-less interpreter): fall back to crude state recovery and
-        // resume the interpreter at the guard pc.
-        //
-        // `AbstractResumeGuardDescr.handle_fail` parity: a guard failure
-        // that does not compile is answered by `resume_in_blackhole`, which
-        // rebuilds the frame chain and `setposition`s it at the pc the
-        // guard's own resume data encodes. The header pc of the guard's
-        // recovery frame is that position here. Resolved at the head of
-        // this block for two reasons. It sits inside the block because the
-        // block is the only reader — every other exit from the guard arm
-        // returns a pc the bridge or the blackhole reported — and it sits
-        // ahead of the retirement below because the index lookup is keyed on
-        // a compiled loop that `invalidate_loop` is about to drop:
-        // asking afterwards finds nothing and silently answers `target_pc`,
-        // which resumes at the loop entry against state the recovery has
-        // already rewound. The failing guard's own layout carries the same
-        // header pc, so reading it first also answers without a lookup.
-        // The pc is the one the guard's own `rd_numb` encodes for its
-        // outermost frame.
-        let guard_resume_pc = crate::compile::guard_resume_pc(fd)
-            .map(|pc| pc as usize)
-            .unwrap_or(target_pc);
-        state.recover_after_compiled_run();
-        self.invalidate_loop(green_key);
-        self.abort_entry_tracing(green_key);
-        let _ = guard_resume_pc;
-        panic!(
-            "compiled guard failure did not produce ContinueRunningNormally \
-             from the blackhole (blackhole.py resume_in_blackhole / \
-             bhimpl_jit_merge_point)"
-        );
+    fn finish_portal_control(
+        &mut self,
+        control: PortalControl,
+        state: &mut S,
+        compiled_meta: &S::Meta,
+        target_pc: usize,
+        green_key: u64,
+    ) -> Option<PortalResume> {
+        match control {
+            PortalControl::JitException {
+                exception: crate::jitexc::JitException::ContinueRunningNormally(mut args),
+                mut terminal,
+            } => {
+                self.apply_portal_crn(
+                    state,
+                    compiled_meta,
+                    args.as_mut(),
+                    terminal.as_mut(),
+                    target_pc,
+                );
+                let mut dest = self.meta.take_portal_resume_scratch();
+                std::mem::swap(&mut dest, args.as_mut());
+                self.recycle_merge_point_args(args);
+                self.store_terminal_scratch(terminal);
+                Some(continue_with_args(dest))
+            }
+            other => self.consume_terminal_portal_control(other, state, compiled_meta, green_key),
+        }
+    }
+
+    /// `blackhole.py` `resume_in_blackhole(metainterp_sd, jitdriver_sd,
+    /// resumedescr, deadframe, all_virtuals)` followed by the
+    /// `warmspot.py` `handle_jitexception` mapping of the raised exception
+    /// (`PortalResume` stands in for the raise).
+    fn resume_in_blackhole(
+        &mut self,
+        fd: &dyn majit_ir::FailDescr,
+        rgd: Option<&crate::compile::ResumeGuardDescr>,
+        deadframe: Option<&majit_backend::DeadFrame>,
+        all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
+        guard_exc: i64,
+        green_key: u64,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        compiled_meta: &S::Meta,
+    ) -> Option<PortalResume> {
+        let control = self
+            .resume_in_blackhole_control(fd, rgd, deadframe, all_virtuals, guard_exc, state, env)
+            .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state));
+        self.finish_portal_control(control, state, compiled_meta, target_pc, green_key)
     }
 
     fn banks_from_terminal(
@@ -14658,6 +14681,36 @@ mod tests {
         assert!(!driver.is_tracing());
         assert_eq!(state.build_meta_calls.get(), 0);
         assert_eq!(state.extract_live_values_calls.get(), 0);
+    }
+
+    /// `warmstate.py maybe_compile_and_run` starts a trace without then
+    /// running `warmspot.py handle_jitexception`: no exception was raised.
+    #[test]
+    fn starting_a_trace_does_not_rebuild_portal_metadata() {
+        let mut driver = JitDriver::<CountingDoorState>::new(1);
+        driver.meta.finish_setup_descrs_for_jitdrivers();
+        let key = gk(4299);
+        let mut state = CountingDoorState::default();
+        let resume = driver.back_edge_internal(
+            key.get_uhash(),
+            Some((&key.values, &key.types)),
+            false,
+            false,
+            None,
+            7,
+            &mut state,
+            &(),
+            None,
+            || {},
+            None,
+        );
+        assert!(driver.is_tracing(), "the trace-start path must be reached");
+        assert_eq!(resume.and_then(|resume| resume.resume_pc()), Some(7));
+        assert_eq!(
+            state.build_meta_calls.get(),
+            1,
+            "only trace setup builds metadata; ResumeAt carries no exception",
+        );
     }
 
     #[test]

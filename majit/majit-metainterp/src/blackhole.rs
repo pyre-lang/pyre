@@ -3665,7 +3665,9 @@ fn level_exit_after_resume(
     }
 }
 
-fn root_jitexception_payload(exc: &mut JitException) -> crate::resume::ResumeRefRootsScope {
+pub(crate) fn root_jitexception_payload(
+    exc: &mut JitException,
+) -> crate::resume::ResumeRefRootsScope {
     let scope = crate::resume::ResumeRefRootsScope::enter();
     match exc {
         JitException::DoneWithThisFrameRef(r) | JitException::ExitFrameWithExceptionRef(r) => unsafe {

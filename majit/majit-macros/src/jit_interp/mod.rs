@@ -4341,20 +4341,6 @@ fn rewrite_body(
                                 .as_ref()
                                 .map(|finish_return| finish_return.drain(driver_expr))
                                 .unwrap_or_default();
-                            let call: TokenStream = if let Some(green_key) =
-                                green_key_expr(target_expr, &pc_expr, &greens, &green_type_tags)
-                            {
-                                quote! {
-                                    {
-                                        let (__green_hash, __green_values, __green_spec, __green_pin) = #green_key;
-                                        #driver_expr.back_edge_structured(__green_hash, &__green_values, __green_spec, #target_expr, #state_expr, #env_expr, #pre_run_expr, Some(__green_pin.save()))
-                                    }
-                                }
-                            } else {
-                                quote! {
-                                    #driver_expr.back_edge(#target_expr, #state_expr, #env_expr, #pre_run_expr)
-                                }
-                            };
                             // The back edge's spelling of the
                             // `jit_merge_point!` hook's terminal-return exit. A
                             // guard that bridges enters the walk at the guard's
@@ -4396,44 +4382,110 @@ fn rewrite_body(
                             } else {
                                 TokenStream::new()
                             };
-                            let back_edge: TokenStream = quote! {
-                                {
-                                    let __back_edge_resume = #call;
-                                    let __had_resume = __back_edge_resume.is_some();
-                                    let __resume_pc = __back_edge_resume
-                                        .as_ref()
-                                        .and_then(|__crn_resume| __crn_resume.resume_pc());
-                                    if let Some(ref __crn_resume) = __back_edge_resume {
-                                        // `warmspot.py ll_portal_runner` writes
-                                        // every `jitexc.py ContinueRunningNormally`
-                                        // green back before the loop decides
-                                        // whether the frame is finished.
-                                        if let Some(__crn_args) = __crn_resume.args() {
+                            let portal_control_match = quote! {
+                                if let Some(__control) = __portal_control {
+                                    match __control {
+                                        majit_metainterp::PortalControl::JitException {
+                                            exception: majit_metainterp::JitException::ContinueRunningNormally(mut __args),
+                                            terminal: mut __terminal,
+                                        } => {
+                                            let __resume_pc = __args.portal_pc();
+                                            let __driver_meta = majit_metainterp::JitState::build_meta(
+                                                &*#state_expr,
+                                                #target_expr,
+                                                #env_expr,
+                                            );
+                                            #driver_expr.apply_portal_crn(
+                                                #state_expr,
+                                                &__driver_meta,
+                                                &mut __args,
+                                                __terminal.as_mut(),
+                                                #target_expr,
+                                            );
+                                            let __crn_args = &*__args;
                                             #green_assigns
+                                            #driver_expr.recycle_merge_point_args(__args);
+                                            #driver_expr.store_terminal_scratch(__terminal);
+                                            if __resume_pc == usize::MAX {
+                                                #single_pass_finish_exit
+                                                break;
+                                            }
+                                            #pc_expr = __resume_pc;
+                                            continue;
+                                        }
+                                        majit_metainterp::PortalControl::ResumeAt(__resume_pc) => {
+                                            #pc_expr = __resume_pc;
+                                            continue;
+                                        }
+                                        __other => {
+                                            let __driver_meta = majit_metainterp::JitState::build_meta(
+                                                &*#state_expr,
+                                                #target_expr,
+                                                #env_expr,
+                                            );
+                                            let __back_edge_resume = #driver_expr.consume_terminal_portal_control(
+                                                __other,
+                                                #state_expr,
+                                                &__driver_meta,
+                                                __green_hash,
+                                            );
+                                            let __had_resume = __back_edge_resume.is_some();
+                                            let __resume_pc = __back_edge_resume
+                                                .as_ref()
+                                                .and_then(|__crn_resume| __crn_resume.resume_pc());
+                                            if let Some(ref __crn_resume) = __back_edge_resume {
+                                                if let Some(__crn_args) = __crn_resume.args() {
+                                                    #green_assigns
+                                                }
+                                            }
+                                            if let Some(mut __crn_resume) = __back_edge_resume {
+                                                #driver_expr.recycle_portal_resume(&mut __crn_resume);
+                                            }
+                                            #finish_drain
+                                            if __had_resume {
+                                                #single_pass_finish_exit
+                                                let Some(__resume_pc) = __resume_pc else {
+                                                    break;
+                                                };
+                                                #pc_expr = __resume_pc;
+                                                continue;
+                                            }
                                         }
                                     }
-                                    if let Some(mut __crn_resume) = __back_edge_resume {
-                                        #driver_expr.recycle_portal_resume(&mut __crn_resume);
+                                }
+                            };
+                            let call: TokenStream = if let Some(green_key) =
+                                green_key_expr(target_expr, &pc_expr, &greens, &green_type_tags)
+                            {
+                                quote! {
+                                    {
+                                        let (__green_hash, __green_values, __green_spec, __green_pin) = #green_key;
+                                        let __portal_control = #driver_expr.back_edge_portal_control(
+                                            __green_hash,
+                                            &__green_values,
+                                            __green_spec,
+                                            #target_expr,
+                                            #state_expr,
+                                            #env_expr,
+                                            #pre_run_expr,
+                                            Some(__green_pin.save()),
+                                        );
+                                        #portal_control_match
                                     }
-                                    #finish_drain
-                                    if __had_resume {
-                                        #single_pass_finish_exit
-                                        // Same sentinel as the merge-point close.
-                                        // A compiled guard that ran the frame to
-                                        // completion reports no bytecode pc;
-                                        // storing it makes the next dispatch
-                                        // fail. Leaving the loop returns the
-                                        // status already written on `state`.
-                                        let Some(__resume_pc) = __resume_pc else {
-                                            break;
-                                        };
-                                        #pc_expr = __resume_pc;
-                                        continue;
+                                }
+                            } else {
+                                quote! {
+                                    {
+                                        let __green_hash = 0u64;
+                                        let __portal_control = #driver_expr
+                                            .back_edge(#target_expr, #state_expr, #env_expr, #pre_run_expr)
+                                            .map(majit_metainterp::PortalControl::Legacy);
+                                        #portal_control_match
                                     }
                                 }
                             };
                             let parsed: syn::Stmt =
-                                syn::parse2(back_edge).expect("failed to parse back_edge");
+                                syn::parse2(call).expect("failed to parse back_edge");
                             new_stmts.push(parsed);
                             i += 1;
                             continue;
@@ -5462,7 +5514,7 @@ mod tests {
                 .find(entry_call)
                 .unwrap_or_else(|| panic!("missing {entry_call}. Expansion was:\n{expanded}"));
             let back_edge_at = expanded[entry_at..]
-                .find("back_edge_structured")
+                .find("back_edge_portal_control")
                 .map(|at| entry_at + at)
                 .unwrap_or(expanded.len());
             let door = &expanded[entry_at..back_edge_at];
@@ -5711,5 +5763,39 @@ mod tests {
             "kind is assigned from the resume at the merge point and the back edge. \
              Expansion was:\n{expanded}"
         );
+    }
+
+    #[test]
+    fn generated_back_edge_consumes_crn_in_the_portal() {
+        let config: JitInterpConfig = syn::parse2(quote! {
+            state = S,
+            env = Bytecode,
+            greens = [pc, kind, program],
+            state_fields = { acc: int, cell: ref(u8), score: float },
+        })
+        .expect("fixture attribute must parse");
+        let func: ItemFn = parse_quote! {
+            fn mainloop(program: &Bytecode, threshold: u32) -> i64 {
+                let mut driver: majit_metainterp::JitDriver<S> =
+                    majit_metainterp::JitDriver::new(threshold);
+                let mut pc: usize = 0;
+                let mut state = S { acc: 0 };
+                let mut kind = 0usize;
+                while pc < program.len() {
+                    jit_merge_point!(driver, program, pc; state);
+                    can_enter_jit!(
+                        driver, pc, &mut state, program, || {}, pc, 0;
+                        pc, kind, program
+                    );
+                }
+                state.acc
+            }
+        };
+        let expanded = transform_jit_interp(config, func).to_string();
+        assert!(expanded.contains("back_edge_portal_control"));
+        assert!(expanded.contains("JitException :: ContinueRunningNormally"));
+        assert!(expanded.contains("apply_portal_crn"));
+        assert!(expanded.contains("recycle_merge_point_args"));
+        assert!(expanded.contains("store_terminal_scratch"));
     }
 }

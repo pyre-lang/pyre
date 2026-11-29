@@ -18,6 +18,7 @@ use majit_backend::llmodel::{
     done_int_slot0, done_ref_slot0, park_or_free_done_entry_frame, prepare_done_raw_entry_frame,
     raw_done_entry_use_general, take_or_alloc_parked_entry_frame,
 };
+use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{AsmInfo, Backend, BackendError, DeadFrame, JitCellToken};
 // `gc_sync` hands out the concrete collector; the trait must be in scope for
 // its methods to resolve on that type.
@@ -2237,6 +2238,8 @@ pub struct DynasmBackend {
     /// in [`Self::set_gc_allocator`]; [`JitframeDescrFacts::HOST`] when the
     /// descr has no `JITFRAME` type id.
     jitframe_facts: JitframeDescrFacts,
+    /// Cell pool reused by `LifetimeManager` across compilations.
+    lifetime_scratch: LifetimeScratch,
 }
 
 impl Default for DynasmBackend {
@@ -2333,6 +2336,7 @@ impl DynasmBackend {
             done_ref_cell: std::sync::atomic::AtomicUsize::new(0),
             arch_cpu_ext: ArchCpuExt::new(asm_memory_manager),
             jitframe_facts: jitframe_facts_at_cpu_init(),
+            lifetime_scratch: LifetimeScratch::default(),
         }
     }
 
@@ -3453,11 +3457,13 @@ impl Backend for DynasmBackend {
             inputargs,
             &prepared_ops,
         );
+        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch.0);
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
         asm.reserve_gcref_table(gcrefs.len());
         let compiled = asm.assemble_loop()?;
+        self.lifetime_scratch.0 = std::mem::take(&mut asm.lifetime_scratch);
         // `assembler.py patch_pending_failure_recoveries`'s
         // `clt.invalidate_positions.append(...)`, deferred to here because the
         // addresses are only absolute once the buffer is materialised.
@@ -3758,6 +3764,7 @@ impl Backend for DynasmBackend {
             inputargs,
             &prepared_ops,
         );
+        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch.0);
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());
@@ -3780,6 +3787,7 @@ impl Backend for DynasmBackend {
         // nothing at all (`RegisterManager.loc: box InputArgInt(1844) not
         // found`).
         let compiled = asm.assemble_bridge(fail_descr, &arglocs)?;
+        self.lifetime_scratch.0 = std::mem::take(&mut asm.lifetime_scratch);
         // `llsupport/assembler.py assemble_bridge` keeps `self.current_clt =
         // original_loop_token.compiled_loop_token` for the whole emission, so a
         // bridge's guards join the loop's list.  The list was emptied by any

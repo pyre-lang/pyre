@@ -10,10 +10,11 @@
 
 use crate::aarch64::registers;
 use crate::regalloc::{
-    RegAlloc, RegAllocAssembler, SAVE_ALL_REGS, SAVE_DEFAULT_REGS, SAVE_GCREF_REGS,
-    compute_vars_longevity, is_math_sqrt_call,
+    LifetimeManager, RegAlloc, RegAllocAssembler, SAVE_ALL_REGS, SAVE_DEFAULT_REGS,
+    SAVE_GCREF_REGS, is_math_sqrt_call,
 };
 use crate::regloc::{Loc, RegLoc};
+use majit_backend::regalloc::compute_vars_longevity_into;
 use majit_ir::operand::Operand;
 use majit_ir::{Op, OpRc, Type};
 use majit_ir::{OpCode, descr_identity};
@@ -298,7 +299,12 @@ impl<'a> RegAlloc<'a> {
 impl<'a> RegAlloc<'a> {
     /// x86/regalloc.py _prepare
     pub fn _prepare(&mut self) {
-        self.longevity = compute_vars_longevity(self.inputargs, self.operations);
+        let scratch = self.longevity.take_lifetime_scratch();
+        self.longevity = compute_vars_longevity_into(
+            self.inputargs,
+            self.operations,
+            LifetimeManager::with_lifetime_scratch(scratch),
+        );
         self.jump_target_descr = None;
         self.final_jump_args = None;
         self.final_jump_op_position = -1;

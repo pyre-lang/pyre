@@ -7,8 +7,8 @@
 //! `lib.rs`, so these methods only compile on x86_64.
 
 use crate::regalloc::{
-    RegAlloc, RegAllocAssembler, SAVE_ALL_REGS, SAVE_DEFAULT_REGS, SAVE_GCREF_REGS,
-    compute_vars_longevity, fits_in_32bits, is_math_sqrt_call,
+    LifetimeManager, RegAlloc, RegAllocAssembler, SAVE_ALL_REGS, SAVE_DEFAULT_REGS,
+    SAVE_GCREF_REGS, fits_in_32bits, is_math_sqrt_call,
 };
 use crate::regloc::{
     EAX, EBP, EBX, ECX, EDI, EDX, ESI, R8, R9, R10, R12, R14, R15, RegLoc, XMM0, XMM1, XMM2, XMM3,
@@ -18,6 +18,7 @@ use crate::regloc::{Loc, X86_64_XMM_SCRATCH_REG};
 #[cfg(not(target_os = "windows"))]
 use crate::regloc::{R13, XMM5, XMM6, XMM7, XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14};
 use crate::x86::reghint;
+use majit_backend::regalloc::compute_vars_longevity_into;
 use majit_ir::operand::Operand;
 use majit_ir::{Op, OpRc, Type};
 use majit_ir::{OpCode, descr_identity};
@@ -521,7 +522,12 @@ impl<'a> RegAlloc<'a> {
 impl<'a> RegAlloc<'a> {
     /// x86/regalloc.py _prepare
     pub fn _prepare(&mut self) {
-        self.longevity = compute_vars_longevity(self.inputargs, self.operations);
+        let scratch = self.longevity.take_lifetime_scratch();
+        self.longevity = compute_vars_longevity_into(
+            self.inputargs,
+            self.operations,
+            LifetimeManager::with_lifetime_scratch(scratch),
+        );
         self.jump_target_descr = None;
         self.final_jump_args = None;
         self.final_jump_op_position = -1;

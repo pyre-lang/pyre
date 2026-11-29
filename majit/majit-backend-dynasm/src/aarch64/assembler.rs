@@ -12,6 +12,7 @@
 use crate::regloc::ebp_loc_pat;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::Arc;
 
 // aarch64/assembler.py parity: aarch64-only backend.
@@ -37,7 +38,10 @@ use crate::jitframe::{
     JF_GUARD_EXC_OFS,
 };
 use crate::jump::RegallocMoves;
-use crate::regalloc::{RegAlloc, RegAllocAssembler, park_float_const, visit_boxes_with_frame_loc};
+use crate::regalloc::{
+    Lifetime, LifetimeManager, RegAlloc, RegAllocAssembler, park_float_const,
+    visit_boxes_with_frame_loc,
+};
 use crate::regloc::{Loc, RegLoc};
 use crate::runner::GuardGcTypeInfo;
 
@@ -996,6 +1000,8 @@ pub struct AssemblerARM64<'a> {
     /// (`VFPRegisterManager.convert_to_imm` → `ConstFloatLoc`), not in
     /// the instruction stream.
     datablockwrapper: MachineDataBlockWrapper,
+    /// Cell pool handed across compilations for `LifetimeManager::with_lifetime_scratch`.
+    pub(crate) lifetime_scratch: Vec<Rc<Lifetime>>,
 }
 
 /// `NOP` (`HINT #0`), the placeholder `_emit_guard` leaves at a
@@ -1180,6 +1186,7 @@ impl<'a> AssemblerARM64<'a> {
             wb_slowpath,
             frame_realloc_slowpath,
             datablockwrapper,
+            lifetime_scratch: Vec::new(),
         }
     }
 
@@ -2234,7 +2241,7 @@ impl<'a> AssemblerARM64<'a> {
     /// assembler.py:501 assemble_loop: compile a loop trace.
     ///
     /// Returns compiled code with fail descriptors and entry point.
-    pub fn assemble_loop(mut self) -> Result<CompiledCode, BackendError> {
+    pub fn assemble_loop(&mut self) -> Result<CompiledCode, BackendError> {
         self.input_types = self.inputargs.iter().map(|ia| ia.tp.get()).collect();
 
         // assembler.py:537 prepare_loop — set up regalloc
@@ -2264,7 +2271,8 @@ impl<'a> AssemblerARM64<'a> {
         // assembler.py:556 materialize_loop — finalize to executable memory
         let tokens = std::mem::take(&mut self.compiled_target_tokens);
         let frame_depth = self.frame_depth;
-        let mut buffer = codebuf::finalize_writable(self.mc, &self.asm_memory_manager)?;
+        let mc = std::mem::replace(&mut self.mc, Assembler::new(0));
+        let mut buffer = codebuf::finalize_writable(mc, &self.asm_memory_manager)?;
 
         // assembler.py:849 patch_pending_failure_recoveries
         let rawstart = codebuf::buffer_ptr(&buffer) as usize;
@@ -2290,9 +2298,9 @@ impl<'a> AssemblerARM64<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: std::sync::Arc::new(self.fail_descrs),
-            input_types: self.input_types,
-            cpu_attachments: self.cpu_handle,
+            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
+            input_types: std::mem::take(&mut self.input_types),
+            cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
             header_pc: self.header_pc,
             frame_depth: std::sync::atomic::AtomicUsize::new(self.frame_depth),
@@ -2370,7 +2378,7 @@ impl<'a> AssemblerARM64<'a> {
 
     /// assembler.py:623 assemble_bridge: compile a bridge trace.
     pub fn assemble_bridge(
-        mut self,
+        &mut self,
         _fail_descr: &dyn FailDescr,
         arglocs: &[Loc],
     ) -> Result<CompiledCode, BackendError> {
@@ -2401,7 +2409,8 @@ impl<'a> AssemblerARM64<'a> {
 
         let tokens = std::mem::take(&mut self.compiled_target_tokens);
         let frame_depth = self.frame_depth;
-        let mut buffer = codebuf::finalize_writable(self.mc, &self.asm_memory_manager)?;
+        let mc = std::mem::replace(&mut self.mc, Assembler::new(0));
+        let mut buffer = codebuf::finalize_writable(mc, &self.asm_memory_manager)?;
 
         let rawstart = codebuf::buffer_ptr(&buffer) as usize;
         Self::patch_pending_failure_recoveries(rawstart, &stub_offsets);
@@ -2444,9 +2453,9 @@ impl<'a> AssemblerARM64<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: std::sync::Arc::new(self.fail_descrs),
-            input_types: self.input_types,
-            cpu_attachments: self.cpu_handle,
+            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
+            input_types: std::mem::take(&mut self.input_types),
+            cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
             header_pc: self.header_pc,
             frame_depth: std::sync::atomic::AtomicUsize::new(self.frame_depth),
@@ -2488,6 +2497,8 @@ impl<'a> AssemblerARM64<'a> {
         // ── Run register allocator ──
         // assembler.py:537 prepare_loop / assembler.py:638 prepare_bridge
         let mut ra = RegAlloc::new(inputargs, ops);
+        ra.longevity =
+            LifetimeManager::with_lifetime_scratch(std::mem::take(&mut self.lifetime_scratch));
         if let Some(ref arglocs) = self.bridge_input_locs {
             ra.prepare_bridge(arglocs);
         } else {
@@ -2521,6 +2532,7 @@ impl<'a> AssemblerARM64<'a> {
         let walked = ra.walk_operations_with_datablockwrapper(&mut datablockwrapper, self);
         self.datablockwrapper = datablockwrapper;
         walked?;
+        self.lifetime_scratch = ra.longevity.take_lifetime_scratch();
         // ra.get_final_frame_depth() returns a USER-position count; convert
         // to absolute by adding JITFRAME_FIXED_SIZE before comparing.
         let frame_slot_depth =

@@ -72,6 +72,13 @@ pub fn get_lifetime(box_: &Operand) -> Option<Rc<Lifetime>> {
     box_.get_lifetime_info()
 }
 
+/// Translated size of one `regalloc.py Lifetime`: GC header, typeptr
+/// (`AbstractInfo` instance) and nine word fields (`definition_pos`,
+/// `last_usage`, `real_usages`, `fixed_positions`, `share_with`,
+/// `_definition_pos_shared`, `current_register_index`,
+/// `current_frame_loc`, `hint_frame_pos`).
+const LIFETIME_TRANSLATED_SIZE: usize = 8 + 8 + 9 * 8;
+
 /// regalloc.py `LifetimeManager` — owns `fixed_register_use` only.
 /// Per-box Lifetime lives on the box (`LifetimeManager.__setitem__` →
 /// `box.set_forwarded(lt)`; `__getitem__` → `get_lifetime`).
@@ -80,7 +87,22 @@ pub fn get_lifetime(box_: &Operand) -> Option<Rc<Lifetime>> {
 pub struct LifetimeManager<R = ()> {
     /// `LifetimeManager.fixed_register_use` — register → FixedRegisterPositions
     pub fixed_register_use: IndexMap<R, FixedRegisterPositions<R>, FxBuildHasher>,
+    /// Cells of earlier compilations, overwritten in `set` when no box still
+    /// holds them (`Rc::get_mut`). Stand-in for the nursery bump behind
+    /// `LifetimeManager.__setitem__`'s fresh `Lifetime`.
+    lifetime_scratch: Vec<Rc<Lifetime>>,
+    lifetime_cursor: usize,
 }
+
+/// Cell pool a backend keeps between compilations for
+/// [`LifetimeManager::with_lifetime_scratch`].
+#[derive(Default)]
+pub struct LifetimeScratch(pub Vec<Rc<Lifetime>>);
+
+// Safety: the cells are only touched by the thread compiling on this
+// backend, the same single-JIT-thread contract `JitCellToken` and
+// `RdPayload` rely on for their `Rc` fields.
+unsafe impl Send for LifetimeScratch {}
 
 impl<R> Default for LifetimeManager<R> {
     fn default() -> Self {
@@ -92,7 +114,25 @@ impl<R> LifetimeManager<R> {
     pub fn new() -> Self {
         LifetimeManager {
             fixed_register_use: IndexMap::with_hasher(FxBuildHasher),
+            lifetime_scratch: Vec::new(),
+            lifetime_cursor: 0,
         }
+    }
+
+    /// `new` seeded with the cells a previous manager handed back through
+    /// [`Self::take_lifetime_scratch`].
+    pub fn with_lifetime_scratch(lifetime_scratch: Vec<Rc<Lifetime>>) -> Self {
+        LifetimeManager {
+            fixed_register_use: IndexMap::with_hasher(FxBuildHasher),
+            lifetime_scratch,
+            lifetime_cursor: 0,
+        }
+    }
+
+    /// Hand the cell pool to the next compilation.
+    pub fn take_lifetime_scratch(&mut self) -> Vec<Rc<Lifetime>> {
+        self.lifetime_cursor = 0;
+        std::mem::take(&mut self.lifetime_scratch)
     }
 
     pub fn contains(&self, v: &Operand) -> bool {
@@ -108,7 +148,27 @@ impl<R> LifetimeManager<R> {
             get_lifetime(v).is_none() || v.is_temp_var(),
             "LifetimeManager.__setitem__: box already has a Lifetime"
         );
-        let rc = Rc::new(lifetime);
+        let rc = match self.lifetime_scratch.get_mut(self.lifetime_cursor) {
+            Some(cell) => {
+                match Rc::get_mut(cell) {
+                    Some(slot) => {
+                        *slot = lifetime;
+                        // `LifetimeManager.__setitem__` allocates a fresh
+                        // `Lifetime`; the reused cell charges its size.
+                        majit_gc::charge_translated_nursery(LIFETIME_TRANSLATED_SIZE);
+                    }
+                    // A box of an earlier compilation still holds this cell.
+                    None => *cell = Rc::new(lifetime),
+                }
+                Rc::clone(cell)
+            }
+            None => {
+                let cell = Rc::new(lifetime);
+                self.lifetime_scratch.push(Rc::clone(&cell));
+                cell
+            }
+        };
+        self.lifetime_cursor += 1;
         v.set_lifetime_info(rc.clone());
         rc
     }
@@ -261,6 +321,16 @@ pub fn compute_vars_longevity<R>(
     inputargs: &[InputArgRc],
     operations: &[OpRc],
 ) -> LifetimeManager<R> {
+    compute_vars_longevity_into(inputargs, operations, LifetimeManager::new())
+}
+
+/// [`compute_vars_longevity`] filling `longevity`, which may carry a cell
+/// pool from an earlier compilation.
+pub fn compute_vars_longevity_into<R>(
+    inputargs: &[InputArgRc],
+    operations: &[OpRc],
+    mut longevity: LifetimeManager<R>,
+) -> LifetimeManager<R> {
     // x86/regalloc.py `_prepare` asserts `arg.get_forwarded() is None` for
     // inputargs; `LifetimeManager.__setitem__` asserts the slot is empty.
     #[cfg(debug_assertions)]
@@ -278,7 +348,6 @@ pub fn compute_vars_longevity<R>(
             );
         }
     }
-    let mut longevity = LifetimeManager::new();
 
     // regalloc.py compute_vars_longevity: iterate operations in REVERSE
     for i in (0..operations.len()).rev() {
@@ -830,6 +899,105 @@ mod tests {
         let lt = longevity.get(&i1).unwrap();
         assert_eq!(lt.last_usage.get(), -1);
         assert_eq!(lt.definition_pos.get(), -1);
+    }
+
+    fn longevity_simple_trace() -> (Vec<InputArgRc>, Vec<OpRc>) {
+        let inputargs = vec![InputArg::from_type_rc(Type::Int, 100)];
+        let i0 = Operand::from_bound_inputarg(&inputargs[0]);
+        let add = Op::new(OpCode::IntAdd, &[i0.clone(), i0.clone()]);
+        add.pos().set(OpRef::int_op(0));
+        let add_rc = OpRc::new(add);
+        let i1 = Operand::from_bound_op(&add_rc);
+        let guard = Op::new(OpCode::GuardTrue, &[i1.clone()]);
+        guard.pos().set(OpRef::int_op(1));
+        guard.setfailargs(vec![i0.clone()].into());
+        let jump = Op::new(OpCode::Jump, &[i1.clone()]);
+        jump.pos().set(OpRef::int_op(2));
+        (inputargs, vec![add_rc, OpRc::new(guard), OpRc::new(jump)])
+    }
+
+    fn lifetimes_on(inputargs: &[InputArgRc], ops: &[OpRc]) -> Vec<Rc<Lifetime>> {
+        let mut out = Vec::new();
+        for ia in inputargs {
+            if let Some(lt) = get_lifetime(&Operand::from_bound_inputarg(ia)) {
+                out.push(lt);
+            }
+        }
+        for op in ops {
+            if let Some(lt) = get_lifetime(&Operand::from_bound_op(op)) {
+                out.push(lt);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn lifetime_scratch_reuses_free_cells_only() {
+        use majit_ir::forwarding::ForwardingHost;
+
+        let (inputargs, ops) = longevity_simple_trace();
+        let mut longevity =
+            compute_vars_longevity_into(&inputargs, &ops, LifetimeManager::<()>::new());
+        let n = lifetimes_on(&inputargs, &ops).len();
+        let scratch = longevity.take_lifetime_scratch();
+        assert_eq!(scratch.len(), n);
+
+        for ia in &inputargs {
+            ia.clear_forwarded();
+        }
+        for op in &ops {
+            op.clear_forwarded();
+        }
+
+        let (inputargs2, ops2) = longevity_simple_trace();
+        let (inputargs_exp, ops_exp) = longevity_simple_trace();
+        let expected: LifetimeManager = compute_vars_longevity(&inputargs_exp, &ops_exp);
+        let pool_ptrs: Vec<*const Lifetime> = scratch.iter().map(Rc::as_ptr).collect();
+        let mut longevity2 = compute_vars_longevity_into(
+            &inputargs2,
+            &ops2,
+            LifetimeManager::<()>::with_lifetime_scratch(scratch),
+        );
+        let second = lifetimes_on(&inputargs2, &ops2);
+        for lt in &second {
+            assert!(
+                pool_ptrs.iter().any(|&p| std::ptr::eq(Rc::as_ptr(lt), p)),
+                "second-trace lifetime reuses a pool cell"
+            );
+        }
+        for (ia, ia_exp) in inputargs2.iter().zip(&inputargs_exp) {
+            let lt = get_lifetime(&Operand::from_bound_inputarg(ia)).unwrap();
+            let exp = expected.get(&Operand::from_bound_inputarg(ia_exp)).unwrap();
+            assert_eq!(lt.definition_pos.get(), exp.definition_pos.get());
+            assert_eq!(lt.last_usage.get(), exp.last_usage.get());
+        }
+        for (op, op_exp) in ops2.iter().zip(&ops_exp) {
+            let box_ = Operand::from_bound_op(op);
+            let exp_box = Operand::from_bound_op(op_exp);
+            match (get_lifetime(&box_), expected.get(&exp_box)) {
+                (Some(lt), Some(exp)) => {
+                    assert_eq!(lt.definition_pos.get(), exp.definition_pos.get());
+                    assert_eq!(lt.last_usage.get(), exp.last_usage.get());
+                }
+                (None, None) => {}
+                other => panic!("lifetime presence mismatch: {other:?}"),
+            }
+        }
+
+        let scratch2 = longevity2.take_lifetime_scratch();
+        let held = lifetimes_on(&inputargs2, &ops2);
+        let (inputargs3, ops3) = longevity_simple_trace();
+        let _longevity3 = compute_vars_longevity_into(
+            &inputargs3,
+            &ops3,
+            LifetimeManager::<()>::with_lifetime_scratch(scratch2),
+        );
+        for lt in lifetimes_on(&inputargs3, &ops3) {
+            assert!(
+                held.iter().all(|h| !Rc::ptr_eq(&lt, h)),
+                "third-trace lifetime must not alias a cell still held by trace 2"
+            );
+        }
     }
 
     #[test]
