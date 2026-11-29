@@ -3571,17 +3571,16 @@ impl<'a> Lowering<'a> {
                     let v = self.resolve_place(mir_bb, inner)?;
                     return Ok((None, v));
                 }
-                // `&mut *p` of a raw pointer is `p` (`cast_ptr_to_adr`).
-                // Produce the address only when construction classified
-                // the dest as that address (`scalar_address_locals`);
-                // otherwise load the pointee (`rewrite_op_raw_load`).
-                // Construction refuses ScalarAddress when emission could
-                // see `p` recorded (`body_assigned_parameters`, multiply
-                // assigned, or `recorded_alias_locals`).
-                if dest_local.is_some_and(|local| self.scalar_address_locals.contains(&local))
-                    && let Some(inner) = self.raw_primitive_deref_inner(&place)
-                {
+                // `&mut *p` of a raw address is `p` (`cast_ptr_to_adr`).
+                // Decision is `p`'s current binding: a live ScalarAddress
+                // / raw primitive pointer copies the address; a later
+                // `*q` is `rewrite_op_raw_load`. A recorded slot alias
+                // (`atomic_ref_place`) is not an address.
+                if let Some(inner) = self.current_raw_address_reborrow_inner(&place) {
                     let v = self.resolve_place(mir_bb, inner)?;
+                    if let Some(local) = dest_local {
+                        self.remember_scalar_address_local(local);
+                    }
                     return Ok((None, v));
                 }
                 if let Some(address) = self.lower_inline_substruct_address(mir_bb, &place)? {
@@ -7151,8 +7150,8 @@ impl<'a> Lowering<'a> {
 
     /// Type-only inner of `&*p` / `&raw *p` when that deref would
     /// `RawLoad` a primitive (`cast_ptr_to_adr`). Does not consult
-    /// `atomic_ref_place`, so construction can classify a deref-only
-    /// `Rvalue::Ref` dest before lowering starts.
+    /// `atomic_ref_place`; [`Self::current_raw_address_reborrow_inner`]
+    /// adds the live-binding gate.
     pub(in crate::front::mir) fn raw_primitive_deref_inner(&self, place: &Place) -> Option<Place> {
         let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
             return None;
@@ -7298,6 +7297,42 @@ impl<'a> Lowering<'a> {
             return None;
         }
         Some(inner)
+    }
+
+    /// Inner of `q = &*p` when `p`'s current binding is a raw scalar
+    /// address (`cast_ptr_to_adr`). A live `atomic_ref_place` alias is
+    /// a slot, not an address. A typed-items accessor Deref is
+    /// `PtrRepr.rtype_getitem` (ArrayRead), not `rewrite_op_raw_load`.
+    pub(in crate::front::mir) fn current_raw_address_reborrow_inner(
+        &self,
+        place: &Place,
+    ) -> Option<Place> {
+        if let Some(inner) = self.raw_primitive_reborrow_inner(place) {
+            if let PlaceKind::Local(local) = inner.kind
+                && raw_ptr_typed_items_element(&inner.ty, self.llbc, self.struct_fields).is_some()
+                && base_traces_to_typed_items_block_accessor(self.body, local as usize, self.llbc)
+            {
+                return None;
+            }
+            return Some(inner);
+        }
+        let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
+            return None;
+        };
+        if name != "Deref" {
+            return None;
+        }
+        let PlaceKind::Local(local) = inner.kind else {
+            return None;
+        };
+        let local = local as usize;
+        if !self.scalar_address_locals.contains(&local)
+            || self.atomic_ref_place.contains_key(&local)
+            || function_local_primitive_cell_descr(&place.ty, self.llbc).is_none()
+        {
+            return None;
+        }
+        Some(clone_place(inner))
     }
 
     /// Whether `&<place>` / `&raw [mut] <place>` takes the address of a

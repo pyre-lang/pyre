@@ -83,15 +83,6 @@ pub(in crate::front::mir) enum InteriorHeader {
     },
 }
 
-/// Kind of deref-only representation a definition installs.
-/// `Rvalue::Ref` only (`ann_cast_ptr_to_adr` refuses an interior
-/// pointer as an address); a `RawPtr` dest keeps main's recorded
-/// place (`direct_fieldptr`). Field-only interiors are stamped on the
-/// binding ([`LocalValue::FieldInterior`]), not this use-scan.
-enum DerefOnlyRepresentation {
-    ScalarAddress,
-}
-
 /// A `ptr::add` whose result is used only as `(*dest).field`. The field
 /// itself is known at the use, so the add records the header and index
 /// and aliases the destination to the item pointer for every other consumer.
@@ -417,11 +408,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
     /// MIR locals whose value is the address of a primitive: a call that
     /// returns `&T` / `&mut T` (`MutexGuard::deref` → `&bool`), and a
-    /// deref-only `Rvalue::Ref` of `*p` for a raw primitive pointer
-    /// (`cast_ptr_to_adr`), recorded at construction. A copy or move of
-    /// one of these locals carries the same address. Only locals outside
-    /// [`Lowering::multi_assigned_locals`] enter, for the same reason as
-    /// [`Lowering::atomic_ref_place`].
+    /// `Rvalue::Ref` of `*p` when `p`'s current binding is that address
+    /// (`cast_ptr_to_adr`). A copy or move of one of these locals carries
+    /// the same address. Stamped from the binding at the reborrow, not
+    /// from a deref-only use-scan.
     pub(in crate::front::mir) scalar_address_locals: Vec<usize>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
@@ -482,30 +472,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// (statement assigns + call destinations).  Guard set for
     /// [`Lowering::const_discriminant_locals`].
     pub(in crate::front::mir) multi_assigned_locals: std::collections::HashSet<usize>,
-    /// [`is_parameter_local`] dests that a body Assign or Call names
-    /// ([`compute_body_assigned_parameters`]). Incoming
-    /// `FlowContext.STORE_FAST` plus this later definition means a use
-    /// can see a recorded alias; ScalarAddress refuses those inners.
-    pub(in crate::front::mir) body_assigned_parameters: std::collections::HashSet<usize>,
     /// Locals whose value the body can change through a mutable borrow of
     /// the local itself (`&mut l` / `&raw mut l`).  Whole-body set from
     /// [`compute_mutably_borrowed_locals`]; no `Assign` names the local
     /// for such a write, so these locals have no single definition.
     pub(in crate::front::mir) mutably_borrowed_locals: std::collections::HashSet<usize>,
-    /// Locals whose every body use is a `Deref` of that local
-    /// ([`compute_deref_only_locals`]). ScalarAddress (`Rvalue::Ref`
-    /// raw-reborrow) still installs only for a dest in this set.
-    /// Field-only interiors are stamped on the binding
-    /// ([`LocalValue::FieldInterior`]), not this use-scan.
-    pub(in crate::front::mir) deref_only_locals: std::collections::HashSet<usize>,
-    /// Locals whose unique `Ref` / `RawPtr` definition records a place
-    /// alias. Construction only: one forward-reachable scan of unique
-    /// borrow definitions, then the least fixpoint of the "inner
-    /// pointer is recorded" rule (every local starts unrecorded and is
-    /// added while the rule holds). A reborrow cycle stays unrecorded,
-    /// matching main's lowering of the first member (`cast_ptr_to_adr`).
-    /// Emission reads the live `atomic_ref_place`.
-    pub(in crate::front::mir) recorded_alias_locals: std::collections::HashSet<usize>,
     /// String variables whose Rust source obtained a `&[u8]` through
     /// `str`/`Wtf8::as_bytes`. RPython stores UTF-8/WTF-8 in a byte string,
     /// where `ord(s[i])` is the scalar byte read; the consumer gate below
@@ -2478,12 +2449,9 @@ impl<'a> Lowering<'a> {
             const_discriminant_locals: std::collections::HashMap::new(),
             const_struct_fields: vec![None; n_locals],
             multi_assigned_locals: compute_multi_assigned_locals(llbc, body),
-            body_assigned_parameters: compute_body_assigned_parameters(llbc, body),
             mutably_borrowed_locals: compute_mutably_borrowed_locals(llbc, body)
                 .into_iter()
                 .collect(),
-            deref_only_locals: compute_deref_only_locals(llbc, body),
-            recorded_alias_locals: std::collections::HashSet::new(),
             string_byte_view_locals: str_view_locals
                 .iter()
                 .enumerate()
@@ -2556,8 +2524,6 @@ impl<'a> Lowering<'a> {
             gc_root_effects: None,
             gc_root_only_dropped: None,
         };
-        lowering.install_recorded_alias_locals();
-        lowering.install_deref_only_representations();
         Ok(lowering)
     }
 
@@ -3696,7 +3662,7 @@ impl<'a> Lowering<'a> {
 
     /// Whether `local` holds the field-only interior owner
     /// (`InteriorPtrRepr`). Stamped on the current binding
-    /// (`InteriorPtrRepr.__init__`), not from [`Self::deref_only_locals`].
+    /// (`InteriorPtrRepr.__init__`).
     pub(in crate::front::mir) fn is_field_interior_local(&self, local: usize) -> bool {
         self.field_interior_place(local).is_some()
     }
@@ -3797,230 +3763,45 @@ impl<'a> Lowering<'a> {
             self.local_var[dest] = Some(LocalValue::FieldInterior(parent, repr));
             return Ok(true);
         }
+        // `q = &*p` / `q = &mut *p`: `InteriorPtrRepr` is the variable's
+        // representation; a reborrow is the same variable
+        // (`InteriorPtrRepr.__init__`). Decision is `p`'s current binding,
+        // not a body-wide use-scan.
+        if let Some(src) = atomic_pure_reborrow_source(rvalue)
+            && let Some(LocalValue::FieldInterior(parent, repr)) =
+                self.local_var.get(src).cloned().flatten()
+        {
+            self.local_var[dest] = Some(LocalValue::FieldInterior(parent, repr));
+            return Ok(true);
+        }
         Ok(false)
     }
 
-    /// Whether this Assign dest gets a deref-only representation.
-    /// Shared by construction install and [`Self::records_atomic_ref_place`]
-    /// so a RawPtr dest cannot lose the recorded place without receiving
-    /// a replacement (`cast_ptr_to_adr`). Field-only interiors are not
-    /// this set (`InteriorPtrRepr.__init__` stamps them from the rvalue).
-    fn deref_only_representation(
-        &self,
-        dest: usize,
-        rvalue: &Rvalue,
-    ) -> Option<DerefOnlyRepresentation> {
-        if !self.deref_only_locals.contains(&dest) {
-            return None;
-        }
-        let Rvalue::Ref {
-            place: referent, ..
-        } = rvalue
-        else {
-            return None;
-        };
-        let inner = self.raw_primitive_deref_inner(referent)?;
-        // Same gate `resolve_place` uses for `*p` of a typed-items
-        // accessor (`PtrRepr.rtype_getitem`): that Deref is ArrayRead,
-        // not `rewrite_op_raw_load`, so the reborrow is not an address.
-        if matches!(
-            &inner.kind,
-            PlaceKind::Local(local)
-                if raw_ptr_typed_items_element(&inner.ty, self.llbc, self.struct_fields).is_some()
-                    && base_traces_to_typed_items_block_accessor(
-                        self.body,
-                        *local as usize,
-                        self.llbc,
-                    )
-        ) {
-            return None;
-        }
-        // `q = &*p` is an address only when emission cannot see `p`
-        // recorded at the reborrow (`cast_ptr_to_adr` /
-        // `rewrite_op_raw_load`). Emission reads the live
-        // `atomic_ref_place`. A body-assigned parameter
-        // ([`Self::body_assigned_parameters`], `FlowContext.STORE_FAST`
-        // plus a later def), a multiply assigned local, or a member of
-        // [`Self::recorded_alias_locals`] can be recorded at a later
-        // use. Every other `p` has a single definition that dominates
-        // every use (an un-reassigned parameter's incoming value), so
-        // the static set is exact: ScalarAddress here means the
-        // dynamic check is unrecorded too.
-        if matches!(
-            &inner.kind,
-            PlaceKind::Local(local)
-                if self.body_assigned_parameters.contains(&(*local as usize))
-                    || self.multi_assigned_locals.contains(&(*local as usize))
-                    || self.recorded_alias_locals.contains(&(*local as usize))
-        ) {
-            return None;
-        }
-        Some(DerefOnlyRepresentation::ScalarAddress)
-    }
-
-    /// Unique forward-reachable `Ref` / `RawPtr` Assign of each local.
-    /// A second definition, a Call dest, a non-borrow Assign, or an
-    /// incoming parameter (`FlowContext.STORE_FAST`,
-    /// [`is_parameter_local`]) drops the local.
-    fn unique_borrow_places(&self) -> Vec<(usize, Place)> {
-        let n = self.body.locals.locals.len();
-        let mut found: Vec<Option<Place>> = vec![None; n];
-        let mut invalid = vec![false; n];
-        for (bb_idx, bb) in self.body.body().iter().enumerate() {
-            if !self.forward_reached.get(bb_idx).copied().unwrap_or(false) {
-                continue;
-            }
-            for stmt in &bb.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let PlaceKind::Local(i) = place.kind else {
-                    continue;
-                };
-                let i = i as usize;
-                if i >= n || invalid[i] {
-                    continue;
-                }
-                if is_parameter_local(self.body, i) || self.multi_assigned_locals.contains(&i) {
-                    invalid[i] = true;
-                    found[i] = None;
-                    continue;
-                }
-                let referent = match rvalue {
-                    Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
-                    _ => {
-                        invalid[i] = true;
-                        found[i] = None;
-                        continue;
-                    }
-                };
-                if found[i].is_some() {
-                    invalid[i] = true;
-                    found[i] = None;
-                    continue;
-                }
-                found[i] = Some(clone_place(referent));
-            }
-            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(self.llbc)
-                && let PlaceKind::Local(i) = call.dest.kind
-            {
-                let i = i as usize;
-                if i < n {
-                    invalid[i] = true;
-                    found[i] = None;
-                }
-            }
-        }
-        found
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, place)| {
-                if invalid[i] {
-                    None
-                } else {
-                    place.map(|p| (i, p))
-                }
-            })
-            .collect()
-    }
-
-    /// One forward-reachable scan of unique borrow definitions, then the
-    /// least fixpoint of [`Self::would_record_borrow`]: every local
-    /// starts unrecorded and is added while the rule holds. A reborrow
-    /// cycle stays unrecorded (main lowers the first member against an
-    /// empty `atomic_ref_place`).
-    fn install_recorded_alias_locals(&mut self) {
-        let unique = self.unique_borrow_places();
-        self.recorded_alias_locals.clear();
-        let mut progress = true;
-        while progress {
-            progress = false;
-            for (local, place) in &unique {
-                if self.recorded_alias_locals.contains(local) {
-                    continue;
-                }
-                if self.would_record_borrow(*local, place) {
-                    self.recorded_alias_locals.insert(*local);
-                    progress = true;
-                }
-            }
-        }
-    }
-
-    /// Filters of the construction fixpoint after the unique-borrow
-    /// scan. Records when the place is not a raw-primitive reborrow of
-    /// an unrecorded pointer, and `cell_reborrow || !multi`
-    /// (`PtrRepr.rtype_getattr`). The inner-pointer test reads
-    /// [`Self::recorded_alias_locals`]. Emission uses the live
-    /// `atomic_ref_place` (`raw_primitive_reborrow_inner`).
-    fn would_record_borrow(&self, dest_local: usize, place: &Place) -> bool {
-        if let Some(inner) = self.raw_primitive_deref_inner(place) {
-            let inner_recorded = match inner.kind {
-                PlaceKind::Local(p) => self.recorded_alias_locals.contains(&(p as usize)),
-                _ => false,
-            };
-            if !inner_recorded {
-                return false;
-            }
-        }
-        let cell_reborrow = self
-            .reborrow_cell_param(place)
-            .or_else(|| self.deref_cell_param_local(place))
-            .is_some();
-        cell_reborrow || !self.multi_assigned_locals.contains(&dest_local)
-    }
-
-    /// Prefill ScalarAddress from the same forward-reachable body scan
-    /// that built [`Self::deref_only_locals`]. A deref-only `Rvalue::Ref`
-    /// of `*p` for a raw primitive pointer enters
-    /// [`Self::scalar_address_locals`] (`cast_ptr_to_adr`). Field-only
-    /// interiors are stamped on the binding ([`LocalValue::FieldInterior`]).
-    fn install_deref_only_representations(&mut self) {
-        let forward_blocks = forward_reachable_mask(self.llbc, self.body);
-        for (bb_idx, bb) in self.body.body().iter().enumerate() {
-            if !forward_blocks[bb_idx] {
-                continue;
-            }
-            for stmt in &bb.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let PlaceKind::Local(dest) = &place.kind else {
-                    continue;
-                };
-                let dest = *dest as usize;
-                if let Some(DerefOnlyRepresentation::ScalarAddress) =
-                    self.deref_only_representation(dest, rvalue)
-                    && !self.scalar_address_locals.contains(&dest)
-                {
-                    self.scalar_address_locals.push(dest);
-                }
-            }
+    pub(in crate::front::mir) fn remember_scalar_address_local(&mut self, local: usize) {
+        if !self.scalar_address_locals.contains(&local) {
+            self.scalar_address_locals.push(local);
         }
     }
 
     /// Whether `_i = &place` / `&raw place` records `place` on
     /// [`Self::atomic_ref_place`] during [`Self::lower_assign`].
-    /// A dest that [`Self::deref_only_representation`] classifies is
-    /// recorded at construction. A field-only interior still records
-    /// the Field place so `q = &*p` peels (`concrete_borrow_place`);
-    /// Deref of the interior is getattr (`InteriorPtrRepr.rtype_getattr`).
-    /// A RawPtr field borrow keeps main's filters (`direct_fieldptr`).
-    /// An ordinary `&mut local` uses main's predicate: not a
-    /// raw-primitive reborrow of a currently unrecorded pointer
-    /// (`raw_primitive_reborrow_inner` / `atomic_ref_place`), and
-    /// `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
+    /// A raw-address reborrow of `p`'s current binding is `p`
+    /// (`cast_ptr_to_adr`); it is not a recorded place. A field-only
+    /// interior still records the Field place; Deref of the interior is
+    /// getattr (`InteriorPtrRepr.rtype_getattr`) and `q = &*p` inherits
+    /// the current binding. A RawPtr field borrow keeps main's filters
+    /// (`direct_fieldptr`). An ordinary `&mut local` uses main's
+    /// predicate: not a raw-primitive reborrow of a currently unrecorded
+    /// pointer (`current_raw_address_reborrow_inner` / `atomic_ref_place`),
+    /// and `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
     /// `rtype_setitem`).
     pub(in crate::front::mir) fn records_atomic_ref_place(
         &self,
         dest_local: usize,
-        rvalue: &Rvalue,
+        _rvalue: &Rvalue,
         place: &Place,
     ) -> bool {
-        if self.deref_only_representation(dest_local, rvalue).is_some() {
-            return false;
-        }
-        if self.raw_primitive_reborrow_inner(place).is_some() {
+        if self.current_raw_address_reborrow_inner(place).is_some() {
             return false;
         }
         let cell_reborrow = self
@@ -4263,10 +4044,12 @@ impl<'a> Lowering<'a> {
                 if let Some(place) = borrowed_place_referent(&rvalue) {
                     let local = i as usize;
                     // A field-only interior still records the Field place
-                    // so `q = &*p` peels (`concrete_borrow_place`). Deref
-                    // of the interior is getattr
-                    // (`InteriorPtrRepr.rtype_getattr`).
-                    // Ref raw-reborrow addresses stay ScalarAddress.
+                    // (Deref of the interior is getattr,
+                    // `InteriorPtrRepr.rtype_getattr`). `q = &*p` of an
+                    // interior inherits the current binding
+                    // (`apply_field_interior_rvalue`). A raw-address
+                    // reborrow of `p`'s current binding is `p`
+                    // (`cast_ptr_to_adr`); it is not recorded.
                     // Ordinary `&mut local` still records here
                     // (`PtrRepr.rtype_getattr`).
                     // Const byte-string STR: `&s` aliases the Constant
@@ -4278,16 +4061,15 @@ impl<'a> Lowering<'a> {
                         self.atomic_ref_place.insert(local, place);
                     }
                 }
-                if !self.multi_assigned_locals.contains(&(i as usize))
-                    && let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &rvalue
+                if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &rvalue
                     && let PlaceKind::Local(src_local) = src.kind
                     && self.scalar_address_locals.contains(&(src_local as usize))
-                    && !self.scalar_address_locals.contains(&(i as usize))
                 {
-                    // `_j = copy _i` where `_i` is a call's `&T`. The copy
-                    // is that same address (`Rvalue::Use` aliases the
-                    // Variable), so `*_j` still has to `RawLoad`.
-                    self.scalar_address_locals.push(i as usize);
+                    // `_j = copy _i` where `_i` is a call's `&T` or a
+                    // reborrow of a raw address. The copy is that same
+                    // address (`Rvalue::Use` aliases the Variable), so
+                    // `*_j` still has to `RawLoad` (`cast_ptr_to_adr`).
+                    self.remember_scalar_address_local(i as usize);
                 }
                 if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &rvalue
                     && let Some(alias) = self.fused_copy_struct_get_place_alias(src)

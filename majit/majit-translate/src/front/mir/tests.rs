@@ -45741,11 +45741,8 @@ fn parent_read_and_write_of_cell_backed_wrapper_field() {
 }
 
 /// `q = &raw mut *p` / `q = &mut *p` of `p: *mut Wrap(i64)`, then either
-/// return `q` or `*q`. A RawPtr dest is the address `p` by type. A Ref
-/// dest is that address only when `q` is deref-only (`*q`). Returning `q`
-/// is not deref-only: a non-deref-only local keeps main's existing value
-/// representation. Preserving the reference through return is out of
-/// scope for this PR (needs an owner+offset interior representation).
+/// return `q` or `*q`. The dest is `p` (`cast_ptr_to_adr`); `*q` is
+/// `rewrite_op_raw_load`.
 fn wrap_ptr_reborrow_graph(raw: bool, load_after: bool) -> crate::model::FunctionGraph {
     let i64_ty = interior_i64();
     let wrap_ty = interior_adt(0);
@@ -45855,24 +45852,12 @@ fn raw_mut_deref_reborrow_of_transparent_wrapper_ptr_is_address() {
     );
 }
 
-/// `&mut *p` of `p: *mut Wrap(i64)`: returning `q` copies `q`, so `q` is
-/// not deref-only. A non-deref-only local keeps main's existing value
-/// representation; preserving the reference through return is out of
-/// scope for this PR (needs an owner+offset interior representation).
-/// `*q` is deref-only and RawLoads through `p`.
+/// `&mut *p` of `p: *mut Wrap(i64)` is `p`; `*q` is a RawLoad.
 #[test]
 fn mut_deref_reborrow_of_transparent_wrapper_ptr_is_address() {
-    let graph = wrap_ptr_reborrow_graph(false, false);
-    let ops = graph_ops(&graph);
-    let p = graph
-        .block(graph.startblock)
-        .inputargs
-        .first()
-        .expect("p is the first inputarg");
-    let ret = returned_word(&graph).expect("startblock returns q");
-    assert_ne!(
-        ret, p,
-        "returned `&mut *p` must not leak the address representation; ops={ops:?}"
+    assert_reborrow_is_address(
+        &wrap_ptr_reborrow_graph(false, false),
+        "&mut *p of *mut Wrap(i64)",
     );
     assert_deref_after_reborrow_is_raw_load(
         &wrap_ptr_reborrow_graph(false, true),
@@ -47230,6 +47215,196 @@ fn copy_of_field_borrow_temp_write_then_read() {
     assert_ne!(ret, obj, "*p must not leak the GC owner; ops={ops:?}");
 }
 
+fn assign_mut_deref_reborrow(
+    dest: serde_json::Value,
+    deref_place: serde_json::Value,
+) -> serde_json::Value {
+    interior_assign(
+        dest,
+        serde_json::json!({
+            "Ref": {
+                "place": deref_place,
+                "kind": "Mut",
+                "ptr_metadata": null
+            }
+        }),
+    )
+}
+
+/// `p = &obj.field; q = &mut *p; *q = v; return *p`. The reborrow inherits
+/// `InteriorPtrRepr`; setattr then getattr both hit the live owner
+/// (`InteriorPtrRepr.rtype_setattr` / `rtype_getattr`).
+#[test]
+fn mut_deref_reborrow_of_field_interior_write_then_read() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "reborrow_write_then_read",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("q"), &mut_i64),
+            interior_local(4, Some("v"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_field_borrow(interior_place(2, &mut_i64), field_place),
+                assign_mut_deref_reborrow(
+                    interior_place(3, &mut_i64),
+                    interior_deref(2, &mut_i64, &i64_ty),
+                ),
+                interior_assign(
+                    interior_place(4, &i64_ty),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("7", &i64_ty), "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_deref(3, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(4, &i64_ty)}, "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "reborrow_write_then_read")
+        .expect("lower p = &obj.field; q = &mut *p; *q = v; *p");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let field_write_idx = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, base, .. } if field.name == "field" && base == obj
+        )
+    });
+    let field_write_idx =
+        field_write_idx.unwrap_or_else(|| panic!("*q = v must FieldWrite obj.field; ops={ops:?}"));
+    let post_write_read = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if field.name == "field" && base == obj && i > field_write_idx =>
+            {
+                op.result.as_ref()
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_else(|| panic!("*p after *q = v must FieldRead obj.field; ops={ops:?}"));
+    let ret = returned_word(&graph).expect("startblock returns *p");
+    assert_eq!(
+        ret, post_write_read,
+        "*p after *q = v must return the new field value; ops={ops:?}"
+    );
+    assert_ne!(ret, obj, "*p must not leak the GC owner; ops={ops:?}");
+}
+
+/// `p = &obj.field; q = &mut *p; *p = v; return *q`. Write through the
+/// interior, read through the reborrow (`InteriorPtrRepr.rtype_setattr` /
+/// `rtype_getattr`).
+#[test]
+fn mut_deref_reborrow_of_field_interior_read_after_parent_write() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "reborrow_read_after_parent_write",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("q"), &mut_i64),
+            interior_local(4, Some("v"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_field_borrow(interior_place(2, &mut_i64), field_place),
+                assign_mut_deref_reborrow(
+                    interior_place(3, &mut_i64),
+                    interior_deref(2, &mut_i64, &i64_ty),
+                ),
+                interior_assign(
+                    interior_place(4, &i64_ty),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("9", &i64_ty), "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_deref(2, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(4, &i64_ty)}, "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(3, &mut_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "reborrow_read_after_parent_write")
+        .expect("lower p = &obj.field; q = &mut *p; *p = v; *q");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let field_write_idx = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, base, .. } if field.name == "field" && base == obj
+        )
+    });
+    let field_write_idx =
+        field_write_idx.unwrap_or_else(|| panic!("*p = v must FieldWrite obj.field; ops={ops:?}"));
+    let post_write_read = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if field.name == "field" && base == obj && i > field_write_idx =>
+            {
+                op.result.as_ref()
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_else(|| panic!("*q after *p = v must FieldRead obj.field; ops={ops:?}"));
+    let ret = returned_word(&graph).expect("startblock returns *q");
+    assert_eq!(
+        ret, post_write_read,
+        "*q after *p = v must return the new field value; ops={ops:?}"
+    );
+    assert_ne!(ret, obj, "*q must not leak the GC owner; ops={ops:?}");
+}
+
 /// Same-field phi of two parents: `p = if cond { &a.field } else { &b.field };
 /// return *p`. `FrameState.union` phis the parents; getattr uses the join.
 #[test]
@@ -47644,6 +47819,72 @@ fn param_vs_interior_join_is_unsupported() {
     ] {
         let err = lower_unstructured_order(&llbc, "param_vs_interior", order)
             .expect_err("monotonic join of parameter and interior must be convert_from_to");
+        assert_interior_convert_from_to(err);
+    }
+}
+
+fn reborrow_vs_param_join_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let obj_ty = interior_adt(0);
+    let shared_i64 = shared_ref(&i64_ty);
+    let shared_obj = shared_ref(&obj_ty);
+    let field_place = interior_field(3, &shared_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(4, &shared_i64);
+    let q_place = interior_place(2, &shared_i64);
+    let caller = interior_caller(
+        "reborrow_vs_param",
+        3,
+        vec![bool_ty.clone(), shared_i64.clone(), shared_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("q"), &shared_i64),
+            interior_local(3, Some("obj"), &shared_obj),
+            interior_local(4, Some("p"), &shared_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 2, 1),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(2, &shared_i64, &i64_ty)),
+                )],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![
+                    assign_shared_field_borrow(p_place, field_place),
+                    assign_shared_deref_reborrow(q_place, interior_deref(4, &shared_i64, &i64_ty)),
+                ],
+                interior_goto(1),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller])
+}
+
+/// `if cond { p = &obj.field; q = &*p }; *q` with `q` a parameter. The
+/// reborrow inherits `InteriorPtrRepr`; the join with the incoming
+/// parameter is `convert_from_to` (`FrameState.union`).
+#[test]
+fn reborrow_of_interior_joined_with_param_is_unsupported() {
+    let llbc = reborrow_vs_param_join_llbc();
+    let err = crate::test_support::lower_function(&llbc, "reborrow_vs_param")
+        .expect_err("join of parameter and reborrowed interior must be convert_from_to");
+    assert_interior_convert_from_to(err);
+    for order in [
+        super::BlockOrder::Linear,
+        super::BlockOrder::ReversePostorder,
+    ] {
+        let err = lower_unstructured_order(&llbc, "reborrow_vs_param", order).expect_err(
+            "monotonic join of parameter and reborrowed interior must be convert_from_to",
+        );
         assert_interior_convert_from_to(err);
     }
 }
@@ -48105,11 +48346,8 @@ fn store_through_gcarray_header_borrow_is_unsupported() {
     }
 }
 
-/// `q = &*p` of `p: *mut i64` passed to a look-inside helper. `q` is a
-/// call argument, so it is not deref-only. A non-deref-only local keeps
-/// main's existing value representation. Preserving the reference
-/// through the call is out of scope for this PR (needs an owner+offset
-/// interior representation).
+/// `q = &*p` of `p: *mut i64` passed to a look-inside helper. The
+/// reborrow is `p` (`cast_ptr_to_adr`); the call argument is that address.
 #[test]
 fn look_inside_of_raw_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -48191,9 +48429,9 @@ fn look_inside_of_raw_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
-    assert_ne!(
+    assert_eq!(
         arg0, p,
-        "look-inside `&i64` must not leak the raw address; ops={ops:?}"
+        "look-inside `&i64` of `&*p` must receive the address; ops={ops:?}"
     );
 }
 
@@ -48317,11 +48555,8 @@ fn assign_raw_const_deref_reborrow(
     )
 }
 
-/// Residual `read(q)` of `q = &*p` (`p: *mut i64`). `q` is a call
-/// argument, so it is not deref-only. A non-deref-only local keeps
-/// main's existing value representation. Preserving the reference
-/// through the call is out of scope for this PR (needs an owner+offset
-/// interior representation).
+/// Residual `read(q)` of `q = &*p` (`p: *mut i64`). The reborrow is `p`
+/// (`cast_ptr_to_adr`); the residual argument is that address.
 #[test]
 fn residual_call_of_raw_ptr_reborrow_receives_the_address() {
     let i64_ty = interior_i64();
@@ -48379,17 +48614,21 @@ fn residual_call_of_raw_ptr_reborrow_receives_the_address() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("read arg0 {other:?}; ops={ops:?}"),
     };
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::RawStore { value, .. } => value == p,
+            _ => false,
+        }),
+        "residual cell must RawStore the address p; ops={ops:?}"
+    );
     assert_ne!(
         arg0, p,
-        "residual must not leak the raw address; ops={ops:?}"
+        "residual `&i64` still receives the function-scope cell; ops={ops:?}"
     );
 }
 
-/// `q = &*p; q = &*r; return *q`. `q` is multiply assigned, so it is
-/// not deref-only and the address representation is not recorded. A
-/// non-deref-only local keeps main's existing value representation.
-/// Preserving the reference through rebind is out of scope for this PR
-/// (needs an owner+offset interior representation).
+/// `q = &*p; q = &*r; return *q`. Each reborrow is the live address
+/// (`cast_ptr_to_adr`); `*q` is `rewrite_op_raw_load` from the last pointer.
 #[test]
 fn multiply_assigned_raw_reborrow_loads_the_pointee() {
     let i64_ty = interior_i64();
@@ -48424,11 +48663,91 @@ fn multiply_assigned_raw_reborrow_loads_the_pointee() {
         .expect("lower q = &*p; q = &*r; *q");
     let ops = graph_ops(&graph);
     let inputs = &graph.block(graph.startblock).inputargs;
-    let p = inputs.first().expect("p is the first inputarg");
     let r = inputs.get(1).expect("r is the second inputarg");
+    let loaded_r = ops.iter().find_map(|op| match &op.kind {
+        OpKind::RawLoad { base, .. } if base == r => op.result.clone(),
+        _ => None,
+    });
+    let loaded_r = loaded_r
+        .unwrap_or_else(|| panic!("*q of a multiply-assigned &*r must RawLoad r; ops={ops:?}"));
     let ret = returned_word(&graph).expect("startblock returns *q");
-    assert_ne!(ret, p, "*q must not leak the raw address p; ops={ops:?}");
-    assert_ne!(ret, r, "*q must not leak the raw address r; ops={ops:?}");
+    assert_eq!(
+        ret, &loaded_r,
+        "*q must be the RawLoad from the pointer r; ops={ops:?}"
+    );
+    assert_ne!(ret, r, "*q must not return the raw address r; ops={ops:?}");
+}
+
+/// `q = &*p; *p = v; return *q`. The reborrow copies the address
+/// (`cast_ptr_to_adr`); a later store through `p` is visible at `*q`
+/// (`rewrite_op_raw_store` then `rewrite_op_raw_load`).
+#[test]
+fn raw_ptr_reborrow_load_sees_store_after_reborrow() {
+    let i64_ty = interior_i64();
+    let ptr_ty = interior_raw_mut(i64_ty.clone());
+    let mut_i64 = mut_ref(&i64_ty);
+    let q_place = interior_place(2, &mut_i64);
+    let v_place = interior_place(3, &i64_ty);
+    let caller = interior_caller(
+        "store_then_reborrow_load",
+        1,
+        vec![ptr_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &ptr_ty),
+            interior_local(2, Some("q"), &mut_i64),
+            interior_local(3, Some("v"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_deref_reborrow(q_place, interior_deref(1, &ptr_ty, &i64_ty)),
+                interior_assign(
+                    v_place.clone(),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("7", &i64_ty), "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_deref(1, &ptr_ty, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": v_place}, "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "store_then_reborrow_load")
+        .expect("lower q = &mut *p; *p = v; *q");
+    let ops = graph_ops(&graph);
+    let p = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("p is the first inputarg");
+    let store_idx = ops
+        .iter()
+        .position(|op| matches!(&op.kind, OpKind::RawStore { base, .. } if base == p));
+    let store_idx =
+        store_idx.unwrap_or_else(|| panic!("*p = v must RawStore through p; ops={ops:?}"));
+    let loaded = ops.iter().enumerate().find_map(|(i, op)| match &op.kind {
+        OpKind::RawLoad { base, .. } if base == p && i > store_idx => op.result.as_ref(),
+        _ => None,
+    });
+    let loaded =
+        loaded.unwrap_or_else(|| panic!("*q after *p = v must RawLoad through p; ops={ops:?}"));
+    let ret = returned_word(&graph).expect("startblock returns *q");
+    assert_eq!(
+        ret, loaded,
+        "*q must be the RawLoad after the store through p; ops={ops:?}"
+    );
+    assert_ne!(ret, p, "*q must not return the raw address; ops={ops:?}");
 }
 
 /// `q = &raw mut *p; q = &raw mut *r; return *q`. `q: *mut i64` is an
@@ -48492,10 +48811,7 @@ fn multiply_assigned_raw_ptr_reborrow_loads_from_the_pointer() {
 }
 
 /// Trait call of `q = &*p` resolved to a look-inside impl
-/// (`trait_impl_method`). `q` is a call argument, so it is not
-/// deref-only. A non-deref-only local keeps main's existing value
-/// representation. Preserving the reference through the call is out of
-/// scope for this PR (needs an owner+offset interior representation).
+/// (`trait_impl_method`). The reborrow is `p` (`cast_ptr_to_adr`).
 #[test]
 fn look_inside_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -48595,9 +48911,9 @@ fn look_inside_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("trait impl arg0 {other:?}; ops={ops:?}"),
     };
-    assert_ne!(
+    assert_eq!(
         arg0, p,
-        "look-inside trait `&i64` must not leak the raw address; ops={ops:?}"
+        "look-inside trait `&i64` of `&*p` must receive the address; ops={ops:?}"
     );
 }
 
@@ -48661,11 +48977,8 @@ fn nested_deref_of_field_borrow_alias_getfields() {
     assert_ne!(ret, obj, "**q must not leak the GC owner; ops={ops:?}");
 }
 
-/// `q = &*p` of `p: *mut Wrap<i64>` passed to a look-inside helper. `q`
-/// is a call argument, so it is not deref-only. A non-deref-only local
-/// keeps main's existing value representation. Preserving the reference
-/// through the call is out of scope for this PR (needs an owner+offset
-/// interior representation).
+/// `q = &*p` of `p: *mut Wrap<i64>` passed to a look-inside helper. The
+/// reborrow is `p` (`cast_ptr_to_adr`).
 #[test]
 fn look_inside_of_wrap_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -48741,17 +49054,14 @@ fn look_inside_of_wrap_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_wrap arg0 {other:?}; ops={ops:?}"),
     };
-    assert_ne!(
+    assert_eq!(
         arg0, p,
-        "look-inside `&Wrap<i64>` must not leak the raw address; ops={ops:?}"
+        "look-inside `&Wrap<i64>` of `&*p` must receive the address; ops={ops:?}"
     );
 }
 
 /// Trait call of `q = &*p` resolved to a generic look-inside impl
-/// (`trait_impl_method`). `q` is a call argument, so it is not
-/// deref-only. A non-deref-only local keeps main's existing value
-/// representation. Preserving the reference through the call is out of
-/// scope for this PR (needs an owner+offset interior representation).
+/// (`trait_impl_method`). The reborrow is `p` (`cast_ptr_to_adr`).
 #[test]
 fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
     let i64_ty = interior_i64();
@@ -48854,9 +49164,9 @@ fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("generic trait impl arg0 {other:?}; ops={ops:?}"),
     };
-    assert_ne!(
+    assert_eq!(
         arg0, p,
-        "look-inside generic trait `&T` as `&i64` must not leak the raw address; ops={ops:?}"
+        "look-inside generic trait `&T` of `&*p` must receive the address; ops={ops:?}"
     );
 }
 
@@ -49006,11 +49316,9 @@ fn returned_field_borrow_is_the_field_value() {
     assert_ne!(ret, o, "return must not leak the GC owner; ops={ops:?}");
 }
 
-/// `a = &*p; b = &*r; q = a; q = b; return *q`. `a`/`b` are copied, so
-/// they are not deref-only. A non-deref-only local keeps main's existing
-/// value representation. Preserving the reference through copy/rebind is
-/// out of scope for this PR (needs an owner+offset interior
-/// representation).
+/// `a = &*p; b = &*r; q = a; q = b; return *q`. Copies inherit the
+/// address (`cast_ptr_to_adr`); `*q` is `rewrite_op_raw_load` from the
+/// last pointer.
 #[test]
 fn copy_of_raw_ptr_reborrow_into_multiply_assigned_dest_loads_the_pointee() {
     let i64_ty = interior_i64();
@@ -49051,18 +49359,23 @@ fn copy_of_raw_ptr_reborrow_into_multiply_assigned_dest_loads_the_pointee() {
         .expect("lower a = &*p; b = &*r; q = a; q = b; *q");
     let ops = graph_ops(&graph);
     let inputs = &graph.block(graph.startblock).inputargs;
-    let p = inputs.first().expect("p is the first inputarg");
     let r = inputs.get(1).expect("r is the second inputarg");
+    let loaded_r = ops.iter().find_map(|op| match &op.kind {
+        OpKind::RawLoad { base, .. } if base == r => op.result.clone(),
+        _ => None,
+    });
+    let loaded_r =
+        loaded_r.unwrap_or_else(|| panic!("*q of q = b = &*r must RawLoad r; ops={ops:?}"));
     let ret = returned_word(&graph).expect("startblock returns *q");
-    assert_ne!(ret, p, "*q must not leak the raw address p; ops={ops:?}");
-    assert_ne!(ret, r, "*q must not leak the raw address r; ops={ops:?}");
+    assert_eq!(
+        ret, &loaded_r,
+        "*q must be the RawLoad from the pointer r; ops={ops:?}"
+    );
+    assert_ne!(ret, r, "*q must not return the raw address r; ops={ops:?}");
 }
 
-/// `q = &*p; r = &q; f(r)` with look-inside `f(x: &&i64)`. `q` is
-/// borrowed, so it is not deref-only. A non-deref-only local keeps
-/// main's existing value representation. Preserving the reference
-/// through the nested borrow is out of scope for this PR (needs an
-/// owner+offset interior representation).
+/// `q = &*p; r = &q; f(r)` with look-inside `f(x: &&i64)`. `q` is the
+/// address (`cast_ptr_to_adr`); `&q` is a nested borrow of that local.
 #[test]
 fn nested_ref_of_raw_ptr_reborrow_look_inside_receives_the_word() {
     let i64_ty = interior_i64();
@@ -49150,17 +49463,14 @@ fn nested_ref_of_raw_ptr_reborrow_look_inside_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
-    assert_ne!(
+    assert_eq!(
         arg0, p,
-        "look-inside `&&i64` must not leak the raw address; ops={ops:?}"
+        "look-inside `&&i64` of `&q` of `&*p` must receive the address; ops={ops:?}"
     );
 }
 
-/// Move-closure capture of `q = &*p` (`p: *mut i64`). The env field is
-/// declared `&i64`; `q` is an aggregate operand, so it is not
-/// deref-only. A non-deref-only local keeps main's existing value
-/// representation. Preserving the reference through the capture is out
-/// of scope for this PR (needs an owner+offset interior representation).
+/// Move-closure capture of `q = &*p` (`p: *mut i64`). The reborrow is
+/// `p` (`cast_ptr_to_adr`); the env field stores that address.
 #[test]
 fn closure_capture_of_raw_ptr_reborrow_stores_the_word() {
     let i64_ty = interior_i64();
@@ -49206,15 +49516,15 @@ fn closure_capture_of_raw_ptr_reborrow_stores_the_word() {
         .first()
         .expect("p is the first inputarg");
     assert!(
-        ops.iter().all(|op| match &op.kind {
+        ops.iter().any(|op| match &op.kind {
             OpKind::FieldWrite {
                 field,
                 value: LinkArg::Value(v),
                 ..
-            } if field.name == "n" => v != p,
-            _ => true,
+            } if field.name == "n" => v == p,
+            _ => false,
         }),
-        "closure env field must not leak the raw address; ops={ops:?}"
+        "closure env field must store the address p; ops={ops:?}"
     );
 }
 
@@ -49320,10 +49630,8 @@ fn nested_ref_of_field_borrow_look_inside_receives_the_field_value() {
 }
 
 /// `a = &*raw; q = a; r = &q; load(r)` with look-inside `f(x: &&i64)`.
-/// `a` is copied, so it is not deref-only. A non-deref-only local keeps
-/// main's existing value representation. Preserving the reference
-/// through copy and nested borrow is out of scope for this PR (needs an
-/// owner+offset interior representation).
+/// The reborrow and copy are the address (`cast_ptr_to_adr`); `&q` is a
+/// nested borrow of that local.
 #[test]
 fn copy_then_nested_ref_of_raw_ptr_reborrow_look_inside_receives_the_word() {
     let i64_ty = interior_i64();
@@ -49416,9 +49724,9 @@ fn copy_then_nested_ref_of_raw_ptr_reborrow_look_inside_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
-    assert_ne!(
+    assert_eq!(
         arg0, raw,
-        "look-inside `&&i64` must not leak the raw address; ops={ops:?}"
+        "look-inside `&&i64` of `&q` of `q = a = &*raw` must receive the address; ops={ops:?}"
     );
 }
 
@@ -50462,9 +50770,8 @@ fn mut_borrow_of_ref_local_still_stores_through_the_slot() {
 
 /// `fn f(mut p: *const i64, x: i64) -> *const i64 { let q = &raw const *p;
 /// p = &raw const x; let _ = p; q }`. A parameter has an incoming
-/// definition (`FlowContext.STORE_FAST`); one later borrow assign must
-/// not put `p` in `recorded_alias_locals` for the whole function, so
-/// the first reborrow keeps incoming `p` (`cast_ptr_to_adr`).
+/// definition (`FlowContext.STORE_FAST`); the first reborrow reads `p`'s
+/// current binding (`cast_ptr_to_adr`) and keeps incoming `p`.
 #[test]
 fn parameter_reassigned_raw_ptr_keeps_incoming_reborrow_address() {
     let i64_ty = interior_i64();
@@ -50631,7 +50938,8 @@ fn parameter_reassigned_raw_ptr_reborrow_after_assign_returns_the_slot() {
     );
 }
 
-/// Same body with the deref-only `q = &*p` (`cast_ptr_to_adr`).
+/// Same body with `q = &*p`. After `p = &raw const x` the live recorded
+/// slot is `x` (`PtrRepr.rtype_getitem` / `FlowContext.STORE_FAST`).
 #[test]
 fn parameter_reassigned_raw_ptr_shared_reborrow_after_assign_returns_the_slot() {
     let i64_ty = interior_i64();
