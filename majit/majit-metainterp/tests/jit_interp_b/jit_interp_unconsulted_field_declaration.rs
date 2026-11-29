@@ -131,6 +131,7 @@ fn keys() -> Vec<String> {
 /// declaration is unused.
 #[test]
 fn a_declaration_no_access_site_consults_is_reported() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let keys = keys();
     assert!(
         keys.iter().any(|key| key == "Unreached::count"),
@@ -154,6 +155,7 @@ fn a_declaration_no_access_site_consults_is_reported() {
 /// still needed.
 #[test]
 fn the_gate_reports_the_declaration_and_the_degraded_arms_together() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     install();
 
     let failure = std::panic::catch_unwind(|| {
@@ -207,6 +209,7 @@ fn bump_cell(cell: usize) {
 
 #[test]
 fn an_inline_helpers_own_declaration_is_reported_under_the_helper() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
     let _ = __majit_inline_jitcode_bump_cell_with_asm(&mut asm);

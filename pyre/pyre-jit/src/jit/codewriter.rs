@@ -8443,10 +8443,10 @@ impl CodeWriter {
 }
 
 fn with_codewriter_slot<R>(f: impl FnOnce(&std::cell::OnceCell<CodeWriter>) -> R) -> R {
-    thread_local! {
-        static INSTANCE: std::cell::OnceCell<CodeWriter> = const { std::cell::OnceCell::new() };
-    }
-    INSTANCE.with(f)
+    static INSTANCE: majit_gc::rgil::GilCell<std::cell::OnceCell<CodeWriter>> =
+        majit_gc::rgil::GilCell::new(std::cell::OnceCell::new());
+    // SAFETY: `GilCell::get` verifies the GIL ownership contract.
+    f(unsafe { &*INSTANCE.get() })
 }
 
 /// Upper bound on the constant-pool slots one code-object constant can
@@ -18194,7 +18194,7 @@ impl CodeWriter {
         // `codewriter.py` `self.assembler.assemble(ssarepr, jitcode, num_regs)`
         // parity: borrow the CodeWriter's single Assembler so
         // `all_liveness` / `num_liveness_ops` continue to accumulate
-        // across every jitcode compiled on this thread.
+        // across every jitcode compiled in this process.
         // Translate the per-PC `pc_map` insn indices AND the sparse
         // after-residual-call insn indices to JitCode byte offsets in a
         // single `finish_with_positions_from` pass: append the `Some`
@@ -19960,6 +19960,7 @@ mod tests {
 
     #[test]
     fn list_append_void_stub_uses_void_abi() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let mut effect_info = super::super::flatten::effect_info_for_call_flavor(CallFlavor::Plain);
         effect_info.runtime_helper = majit_ir::RuntimeHelperKind::ListAppendValue;
@@ -19974,6 +19975,7 @@ mod tests {
 
     #[test]
     fn frame_layout_slot_places_operand_stack_after_non_argument_deref_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A free var or pure cell occupies one physical slot between the three
         // fast locals and the operand stack.
         assert_eq!(frame_layout_slot(0, 3, 4), 0);
@@ -20025,6 +20027,7 @@ mod tests {
 
     #[test]
     fn chunked_read_if_join_keeps_buf_prefix() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::bytecode::Instruction;
         use pyre_jit_trace::jitcode_runtime::{decode_op_at, decoded_ops};
 
@@ -20320,6 +20323,7 @@ mod tests {
 
     #[test]
     fn drained_callee_jump_backward_emits_loop_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `interp_jit.py` `jump_absolute` / `can_enter_jit` is on every
         // `PyFrame`, so a drained callee jitcode that already carries
         // dispatch `jit_merge_point` also emits `loop_header` at
@@ -20342,6 +20346,7 @@ mod tests {
 
     #[test]
     fn generator_kw_call_between_handlers_flattens() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // FOR_ITER's StopIteration landing names the registered class.
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let code = nested_function_code_named(
@@ -20358,6 +20363,7 @@ mod tests {
 
     #[test]
     fn dispatch_loop_maps_noop_instruction_greens_to_head() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `interp_jit.py PyFrame.dispatch`: one loop head. A no-op
         // instruction-start green (`NOT_TAKEN`) still reaches that
         // `jit_merge_point`.
@@ -20400,6 +20406,7 @@ mod tests {
 
     #[test]
     fn non_portal_frame_loads_keep_their_receiver_after_lowering() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::bytecode::{CodeUnit, CodeUnits, OpArgByte};
         for instruction in [Instruction::LoadLocals, Instruction::LoadBuildClass] {
             let mut code = first_nested_function_code("def f():\n    return None\n");
@@ -20438,6 +20445,7 @@ mod tests {
 
     #[test]
     fn push_exc_info_prev_save_runs_before_the_caught_exc_pop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pyopcode.py PUSH_EXC_INFO` keeps `w_exc` live at
         // `if prev_operr is not None`.  The runtime pop must follow
         // `current_exception_or_none` so that guard's `-live-` still
@@ -20595,6 +20603,7 @@ mod tests {
 
     #[test]
     fn pop_except_restores_the_slot_it_reads_before_the_clear() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pyopcode.py POP_EXCEPT`: `popvalue_maybe_none` reads
         // `locals_cells_stack_w[depth - 1]` before clearing it, then
         // `_restore_exc_info`s that value.  The RestoreExcInfo residual's
@@ -20679,6 +20688,7 @@ mod tests {
 
     #[test]
     fn function_entry_at_handler_pc_does_not_decode_last_exc_value_first() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pyframe.py` `execute_frame` runs `handle_operation_error` before
         // `dispatch`, so a FunctionEntry at a handler pc already has the
         // exception on the valuestack. The generic `last_exc_value` landing
@@ -20730,6 +20740,7 @@ mod tests {
 
     #[test]
     fn non_portal_load_global_residual_reads_this_graph_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f():\n    return x\n");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
         let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
@@ -20757,6 +20768,7 @@ mod tests {
 
     #[test]
     fn make_function_reads_globals_from_this_graph_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             first_nested_function_code("def f():\n    def g():\n        pass\n    return g\n");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
@@ -20781,6 +20793,7 @@ mod tests {
 
     #[test]
     fn for_iter_jitcode_emits_stop_iteration_catch_arm() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let code = first_nested_function_code(
             "def f(it):\n    count = 0\n    for _ in it:\n        count += 1\n    return count\n",
@@ -20890,6 +20903,7 @@ mod tests {
 
     #[test]
     fn for_iter_inside_try_keeps_bool_landing_exitswitch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let code = first_nested_function_code(
             "def f(n):\n    total = 0\n    try:\n        for value in range(n):\n            total += value\n    except ValueError:\n        return -1\n    return total\n",
@@ -20967,6 +20981,7 @@ mod tests {
 
     #[test]
     fn explicit_raise_inside_try_emits_adjacent_catch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(i):\n    try:\n        if i == 0:\n            raise ValueError(\"v\")\n        return 1\n    except ValueError:\n        return 2\n",
         );
@@ -21059,6 +21074,7 @@ mod tests {
 
     #[test]
     fn exceptblock_link_args_uses_framestate_exception_pair() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let exc_type = Variable::new(VariableId(10), Kind::Ref);
         let exc_value = Variable::new(VariableId(11), Kind::Ref);
         let state = FrameState::new(
@@ -21078,12 +21094,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceptblock edge requires materialized exception pair")]
     fn exceptblock_link_args_rejects_missing_exception_pair() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state = sample_framestate();
         let _ = exceptblock_link_args(&state);
     }
 
     #[test]
     fn explicit_raise_state_records_type_of_raised_value() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f(a):\n    return a\n");
         let mut graph = new_shadow_graph(&code);
         let block = graph.startblock.clone();
@@ -21119,6 +21137,7 @@ mod tests {
 
     #[test]
     fn duplicate_shadow_tos_clones_existing_top_value() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("dup_shadow_tos", start, None);
         let top = Variable::new(VariableId(9), Kind::Ref);
@@ -21132,6 +21151,7 @@ mod tests {
 
     #[test]
     fn duplicate_shadow_tos_falls_back_to_fresh_ref_when_stack_is_empty() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("dup_shadow_tos_empty", start, None);
         let mut state = FrameState::new(Vec::new(), Vec::new(), None, Vec::new(), 0);
@@ -21147,6 +21167,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_neg_records_flowspace_style_unary_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("neg", start.clone(), None);
         let operand = Variable::new(VariableId(12), Kind::Ref);
@@ -21162,6 +21183,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_newslice_records_three_ref_operands() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("newslice", start.clone(), None);
         let w_start = Variable::new(VariableId(22), Kind::Ref);
@@ -21187,6 +21209,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_newlist_records_all_items() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("newlist", start.clone(), None);
         let item0 = Variable::new(VariableId(20), Kind::Ref);
@@ -21210,6 +21233,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_newtuple_records_all_items() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("newtuple", start.clone(), None);
         let item0 = Variable::new(VariableId(20), Kind::Ref);
@@ -21233,6 +21257,7 @@ mod tests {
 
     #[test]
     fn lower_frontend_collection_ops_expands_newlist_to_array_build() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("newlist_lower", start.clone(), None);
         let item0 = Variable::new(VariableId(30), Kind::Ref);
@@ -21287,6 +21312,7 @@ mod tests {
 
     #[test]
     fn lower_frontend_collection_ops_expands_newtuple_with_newtuple_tail() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("newtuple_lower", start.clone(), None);
         let item0 = Variable::new(VariableId(30), Kind::Ref);
@@ -21313,6 +21339,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_buildslice_shadow_graph_two_arg_synthesizes_none_step() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::bytecode::BuildSliceArgCount;
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("build_slice_two", start.clone(), None);
@@ -21348,6 +21375,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_buildslice_shadow_graph_three_arg_preserves_step() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::bytecode::BuildSliceArgCount;
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("build_slice_three", start.clone(), None);
@@ -21375,6 +21403,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_setitem_records_flowspace_style_store_subscr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("setitem", start.clone(), None);
         let obj = Variable::new(VariableId(30), Kind::Ref);
@@ -21399,6 +21428,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_setattr_records_flowspace_style_store_attr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("setattr", start.clone(), None);
         let obj = Variable::new(VariableId(32), Kind::Ref);
@@ -21427,6 +21457,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_getattr_records_flowspace_style_load_attr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("getattr", start.clone(), None);
         let obj = Variable::new(VariableId(34), Kind::Ref);
@@ -21466,6 +21497,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_binary_uses_flowspace_operator_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("binary", start.clone(), None);
         let lhs = Variable::new(VariableId(40), Kind::Ref);
@@ -21489,6 +21521,7 @@ mod tests {
 
     #[test]
     fn pop_slot_colors_name_get_dest_not_opcode_entry_color() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Opcode-entry acc is var 10 at color 7 (later the += dest).
         // `emit_popvalue_ref` GET dest is var 20 at color 3.
         let mut coloring = crate::jit::regalloc::Coloring::default();
@@ -21505,6 +21538,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_compare_uses_flowspace_compare_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("compare", start.clone(), None);
         let lhs = Variable::new(VariableId(50), Kind::Ref);
@@ -21528,6 +21562,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_bool_records_flowspace_truth_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("bool", start.clone(), None);
         let operand = Variable::new(VariableId(52), Kind::Ref);
@@ -21544,6 +21579,7 @@ mod tests {
 
     #[test]
     fn set_last_bool_exitcase_updates_latest_link() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let target = Block::shared(Vec::new());
         let link = Link::new(Vec::new(), Some(target), None).into_ref();
@@ -21558,6 +21594,7 @@ mod tests {
 
     #[test]
     fn frontend_load_common_constant_none_is_interned_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let first = frontend_load_common_constant_flow_value(
             pyre_interpreter::bytecode::CommonConstant::None,
         );
@@ -21581,6 +21618,7 @@ mod tests {
 
     #[test]
     fn frontend_load_common_constant_all_stays_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert!(
             frontend_load_common_constant_flow_value(
                 pyre_interpreter::bytecode::CommonConstant::BuiltinAll,
@@ -21597,6 +21635,7 @@ mod tests {
 
     #[test]
     fn frontend_load_small_int_flow_value_is_interned_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let first = frontend_load_small_int_flow_value(1);
         let second = frontend_load_small_int_flow_value(1);
         match (first, second) {
@@ -21616,6 +21655,7 @@ mod tests {
 
     #[test]
     fn frontend_load_const_flow_value_returns_ref_constant() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = compile_exec("x = 'hello'\n").expect("compile failed");
         let idx = code
             .constants
@@ -21638,6 +21678,7 @@ mod tests {
 
     #[test]
     fn frontend_load_const_flow_value_shares_co_consts_w_code_wrapper() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A top-level code constant must resolve to the enclosing code's
         // `co_consts_w` wrapper (not a fresh box) so the graph shadow shares
         // the interpreter's `PyCode` and `__code__` identity is stable.
@@ -21671,6 +21712,7 @@ mod tests {
 
     #[test]
     fn frontend_load_const_flow_value_shares_co_consts_w_large_integer() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             compile_exec("x = 123456789012345678901234567890123456789012345678901234567890\n")
                 .expect("compile failed");
@@ -21701,6 +21743,7 @@ mod tests {
 
     #[test]
     fn emit_frontend_simple_call_records_callable_null_or_self_then_args() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
         let mut graph = FunctionGraph::new("simple_call", start.clone(), None);
         let callable = Variable::new(VariableId(60), Kind::Ref);
@@ -21738,6 +21781,7 @@ mod tests {
     /// FlowValues.  Mirrors `framestate.py` `mergeable()` layout.
     #[test]
     fn mergeable_index_of_finds_variables_across_locals_stack_and_last_exc() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v_local = Variable::new(VariableId(0), Kind::Ref);
         let v_stack = Variable::new(VariableId(1), Kind::Int);
         let v_exc_type = Variable::new(VariableId(2), Kind::Int);
@@ -21767,6 +21811,7 @@ mod tests {
     /// range and returns `None` for the `last_exception` pair.
     #[test]
     fn mergeable_index_to_slot_is_identity_in_regular_range() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v_local = Variable::new(VariableId(0), Kind::Ref);
         let v_stack = Variable::new(VariableId(1), Kind::Int);
         let v_exc_type = Variable::new(VariableId(2), Kind::Int);
@@ -21796,6 +21841,7 @@ mod tests {
     /// `mergeable()`.
     #[test]
     fn variable_slot_resolves_locals_and_stack_but_not_last_exc() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v_local = Variable::new(VariableId(0), Kind::Ref);
         let v_stack = Variable::new(VariableId(1), Kind::Int);
         let v_exc_type = Variable::new(VariableId(2), Kind::Int);
@@ -21825,6 +21871,7 @@ mod tests {
     /// predicate, not look for a following `catch_exception`.
     #[test]
     fn after_call_anchor_includes_canraise_call_without_catch_exception() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ssarepr = SSARepr::new("canraise_without_catch");
         ssarepr.pc_first_insn_pos.push((0, 0));
         ssarepr
@@ -21854,6 +21901,7 @@ mod tests {
     /// reads the register unbound.
     #[test]
     fn filter_liveness_keeps_ssa_live_ref_color_with_no_frame_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = pyre_interpreter::compile_exec("x = 1\n").expect("source must compile");
         let live_vars = pyre_jit_trace::state::liveness_for(&code as *const _);
         let reachable_pc = (0..code.instructions.len())
@@ -21926,6 +21974,7 @@ mod tests {
     /// PC's marker.
     #[test]
     fn catch_target_extra_ref_colors_widens_an_orphaned_catch_site() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             pyre_interpreter::compile_exec("try:\n    x = 1\nexcept Exception:\n    x = 2\n")
                 .expect("source must compile");
@@ -21985,6 +22034,7 @@ mod tests {
     /// pre-merge positions instead of the caller's post-merge remap.
     #[test]
     fn catch_target_extra_ref_colors_uses_post_merge_owner_positions() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             pyre_interpreter::compile_exec("try:\n    x = 1\nexcept Exception:\n    x = 2\n")
                 .expect("source must compile");
@@ -22100,6 +22150,7 @@ mod tests {
 
     #[test]
     fn filter_liveness_keeps_int_float_banks_under_splice() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Mirror of `filter_liveness_keeps_ssa_live_ref_color_with_no_frame_slot`
         // but with `splice_path = true`.  Upstream `liveness.py compute_liveness`
         // keeps every live int/float register in `-live-`; `pyjitpl.py`
@@ -22177,6 +22228,7 @@ mod tests {
     /// names the result and the portal reds stay force-alive.
     #[test]
     fn filter_liveness_after_residual_omits_opcode_start_frame_colors() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = pyre_interpreter::compile_exec("x = 1\n").expect("source must compile");
         let live_vars = pyre_jit_trace::state::liveness_for(&code as *const _);
         let reachable_pc = (0..code.instructions.len())
@@ -22247,6 +22299,7 @@ mod tests {
 
     #[test]
     fn publish_indirectcalltargets_updates_trace_staticdata() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let j100 = make_runtime_jitcode_with_fnaddr(0x100);
         let j200 = make_runtime_jitcode_with_fnaddr(0x200);
@@ -22274,6 +22327,7 @@ mod tests {
 
     #[test]
     fn get_jitcode_queues_canonical_raw_graph_only() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 1\n").expect("source must compile");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
@@ -22294,6 +22348,7 @@ mod tests {
 
     #[test]
     fn get_jitcode_returns_cached_arc_without_rebuild() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // call.py get_jitcode `if graph in self.jitcodes: return self.jitcodes[graph]`
         // has no rebuild branch: a portal's jitcode skeleton is built once.
         // A repeat get_jitcode for the same graph returns the cached Arc
@@ -22328,6 +22383,7 @@ mod tests {
 
     #[test]
     fn drain_unfinished_graphs_preserves_unique_pyjitcode_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 1\n").expect("source must compile");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
@@ -22476,6 +22532,7 @@ mod tests {
 
     #[test]
     fn entry_arg_slots_counts_kwonly_varargs_and_varkeywords() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             first_nested_function_code("def f(a, b, *args, c, d, **kw):\n    return a + b\n");
 
@@ -22484,6 +22541,7 @@ mod tests {
 
     #[test]
     fn new_shadow_graph_uses_entry_inputargs_as_startblock_shape() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             first_nested_function_code("def f(a, b, *args, c, d, **kw):\n    return a + b\n");
 
@@ -22517,6 +22575,7 @@ mod tests {
 
     #[test]
     fn graph_entry_inputargs_append_portal_frame_and_ec() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );
@@ -22542,6 +22601,7 @@ mod tests {
 
     #[test]
     fn portal_shadow_graph_reserves_return_var_after_frame_and_ec() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );
@@ -22568,6 +22628,7 @@ mod tests {
 
     #[test]
     fn portal_jit_merge_point_graph_args_match_upstream_shape() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );
@@ -22657,6 +22718,7 @@ mod tests {
 
     #[test]
     fn portal_jit_merge_point_promotes_is_being_profiled_from_debugdata() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );
@@ -22723,6 +22785,7 @@ mod tests {
 
     #[test]
     fn jump_absolute_reads_getcode_and_is_being_profiled_before_loop_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );
@@ -22908,6 +22971,7 @@ mod tests {
 
     #[test]
     fn portal_dispatch_promotes_the_live_stack_depth_after_each_merge() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(n):\n    while n > 0:\n        n -= 1\n    return n\n",
         );
@@ -23103,6 +23167,7 @@ mod tests {
 
     #[test]
     fn jump_absolute_back_edge_charges_the_action_ticker_before_the_breaker() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _flag = pyre_interpreter::executioncontext::SpaceActionFlag::new();
         majit_ir::eval_breaker_word::publish_addr();
         let ticker_addr = majit_ir::eval_breaker_word::action_ticker_addr();
@@ -23272,6 +23337,7 @@ mod tests {
 
     #[test]
     fn true_portal_merge_entry_covers_instruction_start_greens() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // interp_jit.py PyFrame.dispatch: one loop-head jit_merge_point.
         // warmstate.py maybe_compile_and_run keys the cell by next_instr,
         // so a mid-function portal entry is a real green.
@@ -23319,6 +23385,7 @@ mod tests {
 
     #[test]
     fn first_loop_header_merge_point_is_the_loop_header_not_the_first_insn() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // interp_jit.py PyFrame.dispatch: every instruction start is a
         // merge green. first_loop_header_merge_point must still key off
         // find_loop_header_pcs (PyFrame.jump_absolute / can_enter_jit).
@@ -23379,6 +23446,7 @@ mod tests {
 
     #[test]
     fn portal_with_many_instruction_pcs_still_assembles() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Per-instruction merge greens used to pool each PC as a
         // `constants_i` slot. A body with more than 256 unique PCs then
         // failed `try_finish` and latched ConstEncodingOverflow, so the
@@ -23404,6 +23472,7 @@ mod tests {
 
     #[test]
     fn generator_body_maps_first_resume_green_to_dispatch_head() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `interp_jit.py PyFrame.dispatch`: every instruction-start green
         // maps to the dispatch-loop head, generator bodies included.
         // `warmstate.py maybe_compile_and_run` keys the cell on
@@ -23465,6 +23534,7 @@ mod tests {
 
     #[test]
     fn yield_value_lowers_as_force_virtualizable_return() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::bytecode::Instruction;
 
         let code = first_nested_function_code(
@@ -23533,6 +23603,7 @@ mod tests {
 
     #[test]
     fn entry_frame_state_matches_pygraph_locals_shape() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code =
             first_nested_function_code("def f(a, b, *args, c, d, **kw):\n    return a + b\n");
         let state = entry_frame_state(&code, FrameInputs::None);
@@ -23545,6 +23616,7 @@ mod tests {
 
     #[test]
     fn frame_blocks_follow_exception_table_ranges() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(a):\n    try:\n        return a\n    except Exception:\n        return 0\n",
         );
@@ -23568,6 +23640,7 @@ mod tests {
 
     #[test]
     fn handler_rejoin_backward_jump_is_not_a_loop_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Nested try/except inside a `while`: each handler ends in a backward
         // jump that rejoins the loop body after the protected region.  Its
         // target does not dominate the jump (the handler is entered from the
@@ -23611,6 +23684,7 @@ mod tests {
 
     #[test]
     fn loop_with_try_except_body_keeps_its_loop_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A `while`/`for` whose body contains a try/except still registers its
         // backedge target as a loop header.  The loop backedge sits after the
         // handler block, so its target dominates the jump even though a handler
@@ -23636,6 +23710,7 @@ mod tests {
 
     #[test]
     fn framestate_copy_refreshes_variables() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state = sample_framestate();
         let mut fresh = fresh_variable_factory(10);
         let copied = state.copy(&mut fresh);
@@ -23648,6 +23723,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn framestate_matches_asserts_on_different_next_offset() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let left = sample_framestate();
         let right = FrameState::new(
             left.locals_w.clone(),
@@ -23662,6 +23738,7 @@ mod tests {
 
     #[test]
     fn framestate_union_generalizes_different_constants() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state1 = sample_framestate();
         let state2 = FrameState::new(
             vec![
@@ -23686,6 +23763,7 @@ mod tests {
 
     #[test]
     fn framestate_union_matches_more_general_variable_state() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state1 = sample_framestate();
         let state2 = FrameState::new(
             vec![
@@ -23707,6 +23785,7 @@ mod tests {
 
     #[test]
     fn framestate_getoutputargs_follows_target_variables() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state1 = sample_framestate();
         let state2 = FrameState::new(
             vec![
@@ -23730,6 +23809,7 @@ mod tests {
 
     #[test]
     fn callcontrol_compiled_lookup_ignores_skeleton_pyjitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 1\n").expect("source must compile");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
@@ -23760,6 +23840,7 @@ mod tests {
 
     #[test]
     fn grab_initial_jitcodes_binds_mainjitcode_immediately() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 4\n").expect("source must compile");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
@@ -23791,6 +23872,7 @@ mod tests {
 
     #[test]
     fn walker_fallthrough_into_joinpoint_pc_appends_edge_no_orphan() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // gh#389 with-narrow regression: a hot loop whose body has two
         // `with` blocks — one routing an exception through `__exit__`/
         // WITH_EXCEPT_START — produces a normal-flow join PC (the `else:`
@@ -23851,6 +23933,7 @@ def run(iters):
 
     #[test]
     fn walker_conditional_delete_closes_merge_and_nested_catch_landings() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let source = "\
 def f(n):
@@ -23891,6 +23974,7 @@ def f(n):
 
     #[test]
     fn walker_delete_before_break_closes_unbound_load_bailout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let source = "\
 def f(n):
@@ -23941,6 +24025,7 @@ def f(n):
 
     #[test]
     fn walker_conditional_delete_reads_unbound_union_from_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f():
     i = 0
@@ -23977,6 +24062,7 @@ def f():
 
     #[test]
     fn walker_load_fast_check_guards_unbound_union_from_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f(n):
     acc = 0
@@ -24019,6 +24105,7 @@ def f(n):
 
     #[test]
     fn walker_load_fast_check_after_with_null_tests_the_frame_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f(n):
     i = 0
@@ -24070,6 +24157,7 @@ def f(n):
 
     #[test]
     fn named_handler_cleanup_with_sibling_clause_emits_delete_fast_path() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f(i):
     try:
@@ -24110,6 +24198,7 @@ def f(i):
 
     #[test]
     fn armed_dispatch_try_finally_keeps_handler_catch_and_merge_green() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `dispatch_bytecode` jitted arm: `inline_call_r_r` of
         // `bytecode_only_trace` can raise (`jtransform.py handle_regular_call`).
         // `Block.raising_op` is the last op of a canraise block
@@ -24170,6 +24259,7 @@ def f(g):
 
     #[test]
     fn armed_trace_hook_raise_inside_try_keeps_catch_on_the_arm() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f(x):
     try:
@@ -24248,6 +24338,7 @@ def f(x):
 
     #[test]
     fn armed_trace_hook_catch_covers_extended_arg_prefix() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `fset_f_lineno` stores `last_instr` at an instruction's first
         // EXTENDED_ARG; `handle_operation_error` looks that key up.
         // One local plus a jump whose offset needs a prefix: 256 locals
@@ -24337,6 +24428,7 @@ def f(x):
 
     #[test]
     fn prefixed_dispatch_case_restamps_opcode_pc() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_jit_trace::jitcode_runtime::{decode_op_at, decoded_ops};
 
         let mut source = String::from("def f(x):\n    try:\n        if x:\n");
@@ -24470,6 +24562,7 @@ def f(x):
 
     #[test]
     fn armed_trace_hook_without_exception_table_has_no_arm_catch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f(x):
     return x + 1
@@ -24515,6 +24608,7 @@ def f(x):
 
     #[test]
     fn generator_try_finally_yield_lowers_exception_table_handler() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `flowcontext.py build_flow pendingblocks` drains a handler after
         // `closeblock` / `StopFlowing`. `pyopcode.py handle_operation_error`
         // reaches the table target. YieldValue is not can-raise, so the
@@ -24551,6 +24645,7 @@ def f(x):
 
     #[test]
     fn function_entry_for_declines_unlowered_non_trivia_pc() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Guard: an unlowered instruction start must not trivia-forward
         // onto a later body's offset (`handle_operation_error` target).
         let code = first_nested_function_code(
@@ -24589,6 +24684,7 @@ def f(x):
 
     #[test]
     fn make_jitcodes_fills_mainjitcode_payload_in_place() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 5\n").expect("source must compile");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
@@ -24647,6 +24743,7 @@ def f(x):
 
     #[test]
     fn portal_without_merge_point_hint_still_allocates_portal_inputs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 1\nwhile x:\n    x = 0\n")
             .expect("source must compile");
@@ -24677,6 +24774,7 @@ def f(x):
 
     #[test]
     fn attach_catch_exception_edge_marks_block_as_canraise() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f():\n    return 1\n");
         let mut graph = new_shadow_graph(&code);
         let catch_block = graph.new_block(Vec::new());
@@ -24713,6 +24811,7 @@ def f(x):
 
     #[test]
     fn attach_catch_exception_edge_materializes_exception_state_and_extravars() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f(a):\n    return a\n");
         let mut graph = new_shadow_graph(&code);
         let catch_block = graph.new_block(Vec::new());
@@ -24751,6 +24850,7 @@ def f(x):
 
     #[test]
     fn attach_catch_exception_edge_populates_target_inputargs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f(a):\n    return a\n");
         let mut graph = new_shadow_graph(&code);
         let catch_block = graph.new_block(Vec::new());
@@ -24812,6 +24912,7 @@ def f(x):
 
     #[test]
     fn mergeblock_reuses_matching_joinpoint() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f(a):\n    return a\n");
         let mut graph = new_shadow_graph(&code);
         let current_state = FrameState::new(
@@ -24876,6 +24977,7 @@ def f(x):
 
     #[test]
     fn residual_successor_freshens_inputargs_and_threads_the_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `framestate.py FrameState.copy` / `flowcontext.py make_next_block`:
         // the successor's inputargs are fresh Variables; `getoutputargs`
         // maps the predecessor's values onto them.  The residual is an
@@ -24943,6 +25045,7 @@ def f(x):
 
     #[test]
     fn mergeblock_generalizes_existing_joinpoint() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code("def f(a):\n    return a\n");
         let mut graph = new_shadow_graph(&code);
         let source_state = FrameState::new(
@@ -25023,6 +25126,7 @@ def f(x):
 
     #[test]
     fn setup_jitdriver_dedups_by_runtime_code_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let writer = CodeWriter::new();
         let code = pyre_interpreter::compile_exec("x = 1\n").expect("source must compile");
         let w_code = pyre_interpreter::box_code_constant(&code).unwrap();

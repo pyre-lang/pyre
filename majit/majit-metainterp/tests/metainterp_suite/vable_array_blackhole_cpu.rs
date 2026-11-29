@@ -56,6 +56,7 @@ fn bh_builder() -> BlackholeInterpBuilder {
 
 #[test]
 fn getarrayitem_vable_i_reads_a_block_through_the_cpu_chain() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cpu = TestBackend::new();
     let mut builder = bh_builder();
     builder.set_cpu(&cpu);
@@ -82,6 +83,7 @@ fn getarrayitem_vable_i_reads_a_block_through_the_cpu_chain() {
 
 #[test]
 fn setarrayitem_vable_i_then_arraylen_vable_use_the_cpu_chain() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cpu = TestBackend::new();
     let mut builder = bh_builder();
     builder.set_cpu(&cpu);

@@ -173,6 +173,7 @@ fn expected() -> i64 {
 
 #[test]
 fn a_macro_initialiser_is_refused_rather_than_spliced() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (name, cold, warm) in [
         (
             "PreState",

@@ -359,6 +359,7 @@ mod tests {
     /// predecessor's var straight through, so all three land in one family.
     #[test]
     fn data_flow_family_builder_unifies_linear_chain() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v_in = Variable::new(VariableId(20), Kind::Int);
         let v_mid = Variable::new(VariableId(21), Kind::Int);
         let start = Block::shared(vec![v_in.into()]);
@@ -383,6 +384,7 @@ mod tests {
     /// intervening block's inputargs and the connecting links.
     #[test]
     fn ssa_to_ssi_threads_value_through_block() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // start() -> middle() -> return(); `middle` uses `c` (created in
         // start) in its link to the returnblock, so SSA_to_SSI must add `c`
         // to middle.inputargs and the start->middle link.

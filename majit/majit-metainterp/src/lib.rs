@@ -43,6 +43,16 @@
 //!   around canonical translate-side `jitcode.py` / `opencoder.py`
 //!   ports; their module docs describe the remaining migration path.
 
+/// Hold the GIL across a unit test that enters process-global JIT state.
+#[cfg(test)]
+pub(crate) fn test_gil() -> Option<majit_gc::rgil::GilGuard> {
+    if majit_gc::rgil::am_i_holding_the_gil() {
+        None
+    } else {
+        Some(majit_gc::rgil::GilGuard::acquire())
+    }
+}
+
 extern crate self as majit_metainterp;
 
 use majit_ir::{GcRef, OpRef, Type};
@@ -661,10 +671,8 @@ pub fn diag_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("MAJIT_DIAG").is_some())
 }
 
-thread_local! {
-    static PORTAL_CRN_HOOK: std::cell::Cell<Option<fn(usize, usize) -> bool>> =
-        const { std::cell::Cell::new(None) };
-}
+static PORTAL_CRN_HOOK: majit_gc::rgil::GilCell<std::cell::Cell<Option<fn(usize, usize) -> bool>>> =
+    majit_gc::rgil::GilCell::new(std::cell::Cell::new(None));
 
 /// Handle to the MetaInterp whose recorder owns `history.py RefFrontendOp._resref`.
 ///
@@ -723,13 +731,13 @@ impl FrontendResrefOwner {
     }
 }
 
-/// Count of threads with an active `PORTAL_CRN_HOOK`. When 0 (all normal
-/// runs), [`handle_portal_crn_hook`] returns `false` on one relaxed load
-/// without touching thread-local storage.
+/// 1 while a `PORTAL_CRN_HOOK` is installed. When 0 (all normal runs),
+/// [`handle_portal_crn_hook`] returns `false` on one relaxed load without
+/// reaching the GIL-guarded hook cell.
 static PORTAL_CRN_HOOK_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Install a thread-local hook called when blackhole resume reaches
+/// Install the process-global hook called when blackhole resume reaches
 /// `ContinueRunningNormally`. The hook receives `(target_pc, green_pc)` and
 /// returns true if the portal host handled the CRN itself.
 pub fn set_portal_crn_hook(hook: Option<fn(usize, usize) -> bool>) {
@@ -2338,6 +2346,7 @@ mod tests {
 
     #[test]
     fn green_key_hash_deterministic() {
+        let _test_gil = crate::test_gil();
         let a = green_key_hash(&[10, 20]);
         let b = green_key_hash(&[10, 20]);
         assert_eq!(a, b);
@@ -2345,6 +2354,7 @@ mod tests {
 
     #[test]
     fn green_key_hash_different_values() {
+        let _test_gil = crate::test_gil();
         let a = green_key_hash(&[10, 20]);
         let b = green_key_hash(&[10, 21]);
         assert_ne!(a, b);
@@ -2352,6 +2362,7 @@ mod tests {
 
     #[test]
     fn green_key_hash_matches_green_key() {
+        let _test_gil = crate::test_gil();
         let hash = green_key_hash(&[42, 7]);
         let gk = majit_ir::GreenKey::new(vec![42, 7]);
         assert_eq!(hash, gk.hash_u64());
@@ -2359,6 +2370,7 @@ mod tests {
 
     #[test]
     fn green_key_hash_typed_diverges_from_all_int_for_float_greens() {
+        let _test_gil = crate::test_gil();
         let bits = (3.14f64).to_bits() as i64;
         let untyped = green_key_hash(&[bits]);
         let typed = green_key_hash_typed(&[bits], &[majit_ir::GreenType::Float]);
@@ -2372,6 +2384,7 @@ mod tests {
 
     #[test]
     fn green_key_hash_typed_matches_with_types() {
+        let _test_gil = crate::test_gil();
         let bits = (3.14f64).to_bits() as i64;
         let hash = green_key_hash_typed(
             &[bits, 42],
@@ -2396,6 +2409,7 @@ mod tests {
     /// construction, mirroring `GreenKey::get_uhash`.
     #[test]
     fn green_key_hash_typed_equals_the_greenkey_form_across_arities_and_types() {
+        let _test_gil = crate::test_gil();
         use majit_ir::GreenType;
         let palette = [GreenType::Int, GreenType::Float, GreenType::Ref];
         let values: [i64; 6] = [0, 1, -1, i64::MAX, i64::MIN, (2.5f64).to_bits() as i64];
@@ -2427,6 +2441,7 @@ mod tests {
     /// one that has to name two facts.
     #[test]
     fn why_not_names_every_false_term() {
+        let _test_gil = crate::test_gil();
         let shape = |has_jump, has_always_fails| LoopBodyShape {
             has_jump,
             has_always_fails,
@@ -2463,6 +2478,7 @@ mod tests {
     /// opcodes must set both — the census that feeds every gate.
     #[test]
     fn shape_of_reads_both_opcodes() {
+        let _test_gil = crate::test_gil();
         use majit_ir::OpCode;
 
         assert_eq!(LoopBodyShape::of(&[]), LoopBodyShape::default());
@@ -2515,6 +2531,7 @@ mod struct_type_id_spellings {
 
     #[test]
     fn crate_self_super_use_and_reexport_share_one_id() {
+        let _test_gil = crate::test_gil();
         for gc in [true, false] {
             let id = super::__majit_struct_type_id::<crate::a::X>(gc);
             assert_eq!(id, super::a::id_self(gc), "self::X gc={gc}");

@@ -158,6 +158,7 @@ fn has_vable_int_ops(code: &[u8]) -> bool {
 
 #[test]
 fn split_dispatch_identity_sits_after_the_ref_green() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let info = <ScalarAcc as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("split_dispatch scalars take the state-as-vable path");
     assert_eq!(
@@ -169,6 +170,7 @@ fn split_dispatch_identity_sits_after_the_ref_green() {
 
 #[test]
 fn split_dispatch_with_ref_green_emits_vable_ops() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_split_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("ScalarAcc");
     assert!(
@@ -189,6 +191,7 @@ fn split_dispatch_with_ref_green_emits_vable_ops() {
 
 #[test]
 fn split_dispatch_ref_green_compiled_loop_matches_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let extra = 0x1000usize;
     let cold = split_ref_green(&program(), extra, u32::MAX, N);
     assert_eq!(cold, ADD_BY * N);
@@ -205,6 +208,7 @@ fn split_dispatch_ref_green_compiled_loop_matches_interpreter() {
 
 #[test]
 fn virt_array_identity_sits_after_the_ref_green() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let info = <VirtAcc as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("[.. ; virt] takes the state-as-vable path");
     assert_eq!(
@@ -216,6 +220,7 @@ fn virt_array_identity_sits_after_the_ref_green() {
 
 #[test]
 fn virt_array_ref_green_compiled_loop_matches_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let extra = 0x1000usize;
     let cold = virt_ref_green(&program(), extra, u32::MAX, N);
     assert_eq!(cold, ADD_BY * N);

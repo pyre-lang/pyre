@@ -462,6 +462,8 @@ mod tests {
 
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // 500 * 501 / 2. `sum` is a weaker trip-count oracle than
         // `trip_count_bytecode` (its terminal pass adds a counter of 0, so a
         // duplicated final iteration leaves the sum unchanged), but it is a
@@ -550,6 +552,8 @@ mod tests {
 
     #[test]
     fn jit_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = sum_bytecode();
         let cases = [("5", 5, 15), ("100", 100, 5050)];
         for (name, n, want) in cases {
@@ -559,6 +563,8 @@ mod tests {
 
     #[test]
     fn jit_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = sum_bytecode();
         for a in [1, 2, 5, 10, 50, 100, 200] {
             let expected = interp::interpret(&bc, a);
@@ -607,6 +613,8 @@ mod tests {
 
     #[test]
     fn jit_residual_not_double_executed() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = roll_loop_bytecode();
         // Two trip counts of different parity: an off-by-one that only shows on
         // one parity cannot hide behind the other.
@@ -633,6 +641,8 @@ mod tests {
     /// missing post-call virtualizable reload in the trace.
     #[test]
     fn jit_residual_result_is_visible_to_following_ops() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = vec![
             PUSH, 1, PUSHARG, PICK, 0, BR_COND, 2, POP, RETURN, ROLL, 2, PICK, 0, ADD, ROLL, 254,
             PUSH, 1, SUB, PUSH, 1, BR_COND, 236,
@@ -676,6 +686,8 @@ mod tests {
 
     #[test]
     fn jit_trip_count_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = trip_count_bytecode();
         for n in [1001i64, 1002] {
             let got = run_jit(&bc, n);
@@ -706,6 +718,8 @@ mod tests {
 
     #[test]
     fn jit_no_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![PUSH, 42, RETURN];
         assert_eq!(run_jit(&prog, 0), 42);
     }
@@ -816,6 +830,8 @@ mod tests {
     /// edge, and it is what makes this probe worth re-measuring.
     #[test]
     fn jit_portal_call_in_loop_body_blocks_tracing() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let (control_got, control, ..) = compile_probe(&sum_bytecode(), 500);
         assert_eq!(control_got, 125250, "control still sums 1..=500");
         assert!(
@@ -852,6 +868,8 @@ mod tests {
 
     #[test]
     fn jit_recursive_call_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = call_loop_bytecode();
         // Sanity: the interpreter computes 3 * N.
         assert_eq!(interp::interpret(&bc, 4), 12);
@@ -864,6 +882,8 @@ mod tests {
 
     #[test]
     fn recursive_fresh_entry_reds_layout() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::{JitCodeSym as _, JitState as _};
         let program = sum_bytecode();
         let caller = TlState {
@@ -904,6 +924,8 @@ mod tests {
 
     #[test]
     fn recursive_fresh_alloc_free_roundtrip() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::{JitCodeSym as _, JitState as _};
         let program = sum_bytecode();
         let caller = TlState {
@@ -948,6 +970,8 @@ mod tests {
 
     #[test]
     fn jit_various_sizes() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = sum_bytecode();
         for a in [1, 2, 3, 4, 5, 10, 20, 50, 100, 500, 1000] {
             let expected = interp::interpret(&bc, a);
@@ -958,6 +982,8 @@ mod tests {
 
     #[test]
     fn jit_bridge_exercise() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = sum_bytecode();
         for a in [3, 5, 10, 20, 50, 100] {
             let expected = interp::interpret(&bc, a);
@@ -1006,6 +1032,8 @@ mod tests {
 
     #[test]
     fn jit_divergent_branch_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = divergent_branch_bytecode();
         // N spans both sides of the `counter > 50` split so the traced
         // (`> 50`) path guard-fails for the lower half of every run.

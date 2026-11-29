@@ -37,6 +37,7 @@ fn compiled_signext(backend: &mut DynasmBackend, token_id: u64, numbytes: i64, v
 
 #[test]
 fn int_signext_matches_support() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let values = [

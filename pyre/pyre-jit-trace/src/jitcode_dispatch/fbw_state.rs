@@ -92,12 +92,14 @@ mod recursion_depth_policy_tests {
 
     #[test]
     fn resumed_frames_without_greenkeys_do_not_count_as_recursive_unrolls() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let frames = [frame(42, true), frame(42, false), frame(7, true)];
         assert_eq!(inline_recursion_count(&frames, 42, false), 1);
     }
 
     #[test]
     fn value_returning_leaf_under_selfrec_unroll_is_perform_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Ambient duplicate `w_code` (the rec/step unroll) plus a new
         // callable: `_opimpl_recursive_call` counts the new portal at 0,
         // so `perform_call` admits it. There is no total-framestack cap.
@@ -108,6 +110,7 @@ mod recursion_depth_policy_tests {
 
     #[test]
     fn distinct_eight_deep_chain_is_not_refused_by_depth() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `_opimpl_recursive_call` counts same-portal greenkeys only.
         // Eight distinct callees each contribute 1, so none hits
         // `max_unroll_recursion` (default 7), and there is no second
@@ -120,6 +123,7 @@ mod recursion_depth_policy_tests {
 
     #[test]
     fn profiled_and_unprofiled_same_code_are_distinct_greenkeys() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `PyPyJitDriver.greens` includes `is_being_profiled`;
         // `_opimpl_recursive_call` `same_constant` treats the two keys as
         // different portals, so they do not share an unroll count.
@@ -790,14 +794,18 @@ mod parked_walk_tls_root_tests {
 
     #[test]
     fn fbw_store_journal_root_area_forwards_a_quiesced_foreign_mutator() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (area_tx, area_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let blocked = majit_gc::gc_sync::before_external_block();
         let owner = std::thread::spawn(move || {
+            let _test_gil = crate::TestGilGuard::acquire();
             let parked = 0xBEEF_usize as pyre_object::PyObjectRef;
             let live = 0xF00D_usize as pyre_object::PyObjectRef;
             fbw_store_journal_root(parked, std::ptr::null_mut(), std::ptr::null_mut());
             park_walk_tls();
             fbw_store_journal_root(live, std::ptr::null_mut(), std::ptr::null_mut());
+            let blocked = majit_gc::gc_sync::before_external_block();
             area_tx
                 .send((
                     capture_fbw_store_journal_root_area() as usize,
@@ -806,11 +814,13 @@ mod parked_walk_tls_root_tests {
                 ))
                 .unwrap();
             resume_rx.recv().unwrap();
+            drop(blocked);
             restore_walk_tls();
             fbw_store_journal_reset();
         });
 
         let (area, live, parked) = area_rx.recv().unwrap();
+        drop(blocked);
         let mut seen = Vec::new();
         unsafe {
             super::super::fbw_store_journal_root_walker_area(area as *const (), &mut |root| {
@@ -819,6 +829,7 @@ mod parked_walk_tls_root_tests {
                 }
             });
         }
+        let _blocked = majit_gc::gc_sync::before_external_block();
         resume_tx.send(()).unwrap();
         assert_eq!(seen, vec![live, parked]);
         owner.join().unwrap();
@@ -826,6 +837,7 @@ mod parked_walk_tls_root_tests {
 
     #[test]
     fn park_walk_tls_hides_the_outer_inline_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         struct RestoreOnDrop;
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
@@ -871,6 +883,7 @@ mod parked_walk_tls_root_tests {
 
     #[test]
     fn nested_bridge_disarm_preserves_the_outer_terminal_handoff() {
+        let _test_gil = crate::TestGilGuard::acquire();
         struct RestoreOnDrop;
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
@@ -903,6 +916,7 @@ mod parked_walk_tls_root_tests {
 
     #[test]
     fn park_walk_tls_restores_the_outer_heap_writing_effect_count() {
+        let _test_gil = crate::TestGilGuard::acquire();
         struct RestoreOnDrop;
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
@@ -930,6 +944,7 @@ mod parked_walk_tls_root_tests {
 
     #[test]
     fn walk_parked_walk_tls_stack_forwards_namespace_written() {
+        let _test_gil = crate::TestGilGuard::acquire();
         struct RestoreOnDrop;
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
@@ -961,6 +976,7 @@ mod parked_walk_tls_root_tests {
 
     #[test]
     fn walk_parked_walk_tls_stack_forwards_inline_frame_addrs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         struct RestoreOnDrop;
         impl Drop for RestoreOnDrop {
             fn drop(&mut self) {
@@ -3238,6 +3254,7 @@ mod foriter_delivery_tests {
     /// is what made a refusal read as a success.
     #[test]
     fn the_take_alone_records_no_outcome() {
+        let _test_gil = crate::TestGilGuard::acquire();
         reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3264,6 +3281,7 @@ mod foriter_delivery_tests {
 
     #[test]
     fn a_push_at_the_header_is_the_only_delivery() {
+        let _test_gil = crate::TestGilGuard::acquire();
         reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3285,6 +3303,7 @@ mod foriter_delivery_tests {
     /// indistinguishable from a delivery.
     #[test]
     fn a_header_refusal_is_not_a_delivery() {
+        let _test_gil = crate::TestGilGuard::acquire();
         reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3314,6 +3333,7 @@ mod foriter_delivery_tests {
     /// effect: the other two are about where the frame is parked.
     #[test]
     fn an_r1_refusal_is_its_own_column() {
+        let _test_gil = crate::TestGilGuard::acquire();
         reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3341,6 +3361,7 @@ mod foriter_delivery_tests {
     /// named before the clear.
     #[test]
     fn the_entries_the_clear_destroys_are_named() {
+        let _test_gil = crate::TestGilGuard::acquire();
         reset();
         let lf = loop_frame();
         let outer = 1usize as pyre_object::PyObjectRef;
@@ -3369,6 +3390,7 @@ mod foriter_delivery_tests {
 
     #[test]
     fn recorded_but_unexecuted_residual_keeps_consumed_item_for_replay() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3393,6 +3415,7 @@ mod foriter_delivery_tests {
     /// cannot set one of them and still read false through some other path.
     #[test]
     fn a_pure_unfolded_decline_leaves_the_walk_unmarked() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         assert!(!fbw_has_unjournaled_effect());
 
@@ -3453,6 +3476,7 @@ mod foriter_delivery_tests {
     /// discards the entry it could have delivered, losing the outer iteration.
     #[test]
     fn take_selects_the_entry_the_parked_frame_can_accept_not_the_most_recent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
         let outer = 1usize as pyre_object::PyObjectRef;
@@ -3475,6 +3499,7 @@ mod foriter_delivery_tests {
     /// with it.
     #[test]
     fn a_frame_owns_its_items_and_pops_only_them() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
         let callee = InflightForiterOwner {
@@ -3534,6 +3559,7 @@ mod foriter_delivery_tests {
     /// as before, so this change never widens what gets pushed.
     #[test]
     fn take_falls_back_to_the_most_recent_entry_when_none_matches_the_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
         let older = 1usize as pyre_object::PyObjectRef;
@@ -3556,6 +3582,7 @@ mod foriter_delivery_tests {
     /// inline, not constructible here.
     #[test]
     fn an_ambiguous_frame_match_keeps_the_legacy_top_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(
             inflight_take_index(Some(2), [1usize].into_iter()),
             Some(1),
@@ -3589,6 +3616,7 @@ mod foriter_delivery_tests {
     /// is exempt at push time, so it never raises this flag.
     #[test]
     fn a_rolled_back_namespace_binding_refuses_consumed_item_delivery() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3610,6 +3638,7 @@ mod foriter_delivery_tests {
 
     #[test]
     fn executed_body_effect_still_refuses_consumed_item_delivery() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
         let item = 1usize as pyre_object::PyObjectRef;
@@ -3627,6 +3656,7 @@ mod foriter_delivery_tests {
 
     #[test]
     fn effect_journal_rollback_since_keeps_an_earlier_append() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::listobject::{w_list_can_append_without_realloc, w_list_len};
         use pyre_object::{w_int_new, w_list_append};
 
@@ -3664,6 +3694,7 @@ mod foriter_delivery_tests {
     /// FOR_ITER past that prefix, or the item is never matched to the frame.
     #[test]
     fn an_extended_arg_prefixed_header_matches_its_body() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut src = String::from("def f(xs):\n    for x in xs:\n");
         for i in 0..120 {
             src.push_str(&format!("        x = x + {i}\n"));

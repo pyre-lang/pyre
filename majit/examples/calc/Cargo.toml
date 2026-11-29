@@ -12,3 +12,6 @@ dynasm = ["majit-metainterp/dynasm"]
 majit-ir = { workspace = true }
 majit-metainterp = { workspace = true }
 majit-macros = { workspace = true }
+
+[dev-dependencies]
+majit-gc = { workspace = true }

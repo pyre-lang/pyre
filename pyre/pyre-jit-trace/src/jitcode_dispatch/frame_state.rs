@@ -399,6 +399,7 @@ mod tests {
 
     #[test]
     fn nested_scoped_roots_forward_every_frame_mirror_and_retire_independently() {
+        let _test_gil = crate::TestGilGuard::acquire();
         const BASE: usize = 0x98_0000_0000;
         let _restore = [
             crate::RestoreConstPtr::intern(BASE + 0x1000),
@@ -432,6 +433,7 @@ mod tests {
 
     #[test]
     fn callee_writeback_releases_borrows_and_reads_forwarded_later_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         const BASE: usize = 0x99_0000_0000;
         let _runtime = crate::trace_ctx_for_test(0);
         let _stw = majit_gc::gc_sync::quiesce_mutators();
@@ -473,6 +475,7 @@ mod tests {
 
     #[test]
     fn callee_writeback_validates_all_slots_before_writing() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut shadow = CalleeLocalsShadow::default();
         shadow.set_concrete(1, 0, Value::Int(1000));
         shadow.set_opref(1, OpRef::ref_op(7));
@@ -487,6 +490,7 @@ mod tests {
 
     #[test]
     fn replacement_is_immediate_before_a_collection_or_resume() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state = state_with_refs(0x1000);
         let paused = state.clone();
         let old = OpRef::const_ptr(GcRef(0x1000));
@@ -503,6 +507,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "walk frame state borrow held across collection")]
     fn collecting_with_a_live_field_borrow_is_rejected() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state = WalkFrameState::default();
         let _borrow = state.borrow();
         let payload = super::super::FrontendBoxArea::new(
@@ -516,6 +521,7 @@ mod tests {
 
     #[test]
     fn standing_exception_seed_keeps_its_young_children() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::interp_exceptions::{ExcKind, W_ExceptionExtended, w_exception_new_empty};
         pyre_interpreter::typedef::init_typeobjects();
         let _pins = pyre_object::gc_roots::push_roots();

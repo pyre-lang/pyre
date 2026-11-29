@@ -1218,6 +1218,7 @@ mod tests {
     /// ordered by two different virtual states.
     #[test]
     fn closing_jump_to_a_foreign_target_token_keeps_its_own_args() {
+        let _test_gil = crate::test_gil();
         use crate::history::test_support::rooted_resop_operand;
         use majit_ir::OpRc;
 
@@ -1300,6 +1301,7 @@ mod tests {
     // reads inline-Const directly without the legacy raw-u32 side table.
     #[test]
     fn test_stamp_guard_descr_keeps_vable_array_out_of_frame_slots() {
+        let _test_gil = crate::test_gil();
         let mut memo = ResumeDataLoopMemo::new();
         let arena = CompileArena::new();
         let mut env = SimpleBoxEnv::new(arena.clone());
@@ -1382,6 +1384,7 @@ mod tests {
 
     #[test]
     fn test_exit_types_for_guard_reads_descr_slice() {
+        let _test_gil = crate::test_gil();
         // history.py Box.type lives on the box / descr. A heap `to_vec`
         // per guard was an 8 B / 16 B class on the regex and/or row.
         let value = rooted_inputarg_operand(Type::Int, 0);
@@ -1397,6 +1400,7 @@ mod tests {
 
     #[test]
     fn test_patch_new_loop_reemits_ops_through_forwarded_results() {
+        let _test_gil = crate::test_gil();
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
         vinfo.add_field("obj", Type::Ref, 8);
         vinfo.set_parent_descr(majit_ir::descr::make_size_descr(16));
@@ -1483,6 +1487,7 @@ mod tests {
 
     #[test]
     fn test_patch_new_loop_reads_embedded_array_items_from_backing_storage() {
+        let _test_gil = crate::test_gil();
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
         vinfo.add_embedded_array_field(
             "locals_cells_stack_w",
@@ -1558,6 +1563,7 @@ mod tests {
     /// rewrite them to the GETARRAYITEM, not leave a producerless hole.
     #[test]
     fn test_patch_new_loop_rewrites_residual_label_refop_forwarded_to_inputarg() {
+        let _test_gil = crate::test_gil();
         use crate::history::test_support::rooted_resop_operand;
 
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
@@ -1625,6 +1631,7 @@ mod tests {
     /// virtualizable itself as the first array element.
     #[test]
     fn test_patch_new_loop_truncates_at_the_callers_entry_prefix_not_a_red_count() {
+        let _test_gil = crate::test_gil();
         let mut vinfo = crate::virtualizable::VirtualizableInfo::new(0);
         vinfo.add_embedded_array_field(
             "regs",
@@ -1696,6 +1703,7 @@ mod tests {
     /// see — both the width and the virtualizable's position inside it.
     #[test]
     fn test_flat_entry_contract_overrides_the_red_list_spelling() {
+        let _test_gil = crate::test_gil();
         use crate::jitdriver::{FlatEntryContract, JitDriverStaticData};
 
         // The merge-point payload schema: the whole state is a single red, so
@@ -4309,6 +4317,7 @@ mod same_greenkey_tests {
     /// bit identity, so Float(+0.0) does not match Float(-0.0).
     #[test]
     fn find_merge_point_same_greenkey_uses_const_float_bit_identity() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[]);
         let pos = GreenKey::with_types(vec![0.0f64.to_bits() as i64], vec![GreenType::Float]);
         let neg = GreenKey::with_types(vec![(-0.0f64).to_bits() as i64], vec![GreenType::Float]);
@@ -4330,6 +4339,7 @@ mod fail_descr_tests {
 
     #[test]
     fn all_virtuals_hide_show_round_trips_the_cache() {
+        let _test_gil = crate::test_gil();
         let hidden = AllVirtuals::hide((vec![1, 2], vec![3]));
         assert_eq!(AllVirtuals::show(hidden), Some((vec![1, 2], vec![3])));
         assert_eq!(AllVirtuals::show(majit_ir::GcRef(0)), None);
@@ -4337,6 +4347,7 @@ mod fail_descr_tests {
 
     #[test]
     fn resume_guard_descr_unwraps_forced_and_exc_wrappers() {
+        let _test_gil = crate::test_gil();
         let forced = make_resume_guard_forced_descr_typed(vec![Type::Int], 0);
         let forced_inner =
             resume_guard_descr(&forced).expect("Forced as_any is the wrapper, not the base");
@@ -4353,6 +4364,7 @@ mod fail_descr_tests {
 
     #[test]
     fn force_now_runs_the_body() {
+        let _test_gil = crate::test_gil();
         let ran = std::cell::Cell::new(false);
         ResumeGuardForcedDescr::force_now(|| ran.set(true));
         assert!(
@@ -4363,6 +4375,7 @@ mod fail_descr_tests {
 
     #[test]
     fn test_attach_vector_info_builds_prev_chain() {
+        let _test_gil = crate::test_gil();
         let descr = make_fail_descr(2);
         let fail_descr = descr.as_fail_descr().unwrap();
         fail_descr.attach_vector_info(AccumInfo {
@@ -4407,6 +4420,7 @@ mod fail_descr_tests {
 
     #[test]
     fn test_fail_index_one_counter_across_modules() {
+        let _test_gil = crate::test_gil();
         // `alloc_fail_index` (`resume_guard_descr`) and `compile.rs`'s
         // mint both call that one counter. Two independent counters that
         // both start at 1 hand the same integer to two guards.
@@ -4420,6 +4434,7 @@ mod fail_descr_tests {
 
     #[test]
     fn test_fail_descr_unique_indices() {
+        let _test_gil = crate::test_gil();
         // The fail-index counter is `alloc_fail_index` in
         // `resume_guard_descr`, shared by every test that allocates a
         // `FailDescr`. cargo test runs tests in parallel, so resetting
@@ -4443,6 +4458,7 @@ mod fail_descr_tests {
 
     #[test]
     fn test_fail_descr_with_explicit_index() {
+        let _test_gil = crate::test_gil();
         let d = make_fail_descr_with_index(42, 3);
         assert_eq!(d.index(), 42);
         assert_eq!(d.as_fail_descr().unwrap().fail_arg_types().len(), 3);
@@ -4450,6 +4466,7 @@ mod fail_descr_tests {
 
     #[test]
     fn test_fail_descr_typed() {
+        let _test_gil = crate::test_gil();
         let types = vec![Type::Int, Type::Ref, Type::Float];
         let d = make_fail_descr_typed(types.clone());
         assert_eq!(d.as_fail_descr().unwrap().fail_arg_types(), &types);
@@ -4460,6 +4477,7 @@ mod fail_descr_tests {
     /// the descr's `Arc` identity, `fail_index`, and concrete subtype.
     #[test]
     fn test_set_fail_arg_types_preserves_identity_and_subtype() {
+        let _test_gil = crate::test_gil();
         // ResumeAtPositionDescr (unroll extra_guards path).
         let descr = make_resume_at_position_descr_typed(vec![Type::Int]);
         let original_fail_index = descr.index();
@@ -4624,6 +4642,7 @@ mod fail_descr_tests {
 
     #[test]
     fn fail_arg_types_round_trip_at_inline_capacity() {
+        let _test_gil = crate::test_gil();
         let types16 = vec![Type::Int; 16];
         let types17 = vec![Type::Ref; 17];
         let descrs: [DescrRef; 4] = [
@@ -4656,6 +4675,7 @@ mod fail_descr_tests {
     /// constructor assert that rules a copied-over-copied chain out.
     #[test]
     fn get_resumestorage_reports_a_copied_guards_resume_at_position_donor() {
+        let _test_gil = crate::test_gil();
         let donor = make_resume_at_position_descr_typed(vec![Type::Int]);
         assert!(donor.is_resume_at_position());
 
@@ -4686,6 +4706,7 @@ mod fail_descr_tests {
     #[test]
     #[should_panic(expected = "assert isinstance(prev, ResumeGuardDescr)")]
     fn a_copied_descr_is_refused_as_a_copied_descrs_donor() {
+        let _test_gil = crate::test_gil();
         let donor = make_resume_at_position_descr_typed(vec![Type::Int]);
         let copied = make_resume_guard_copied_descr(donor);
         assert!(copied.is_resume_guard_copied() && !copied.is_resume_guard());
@@ -4698,6 +4719,7 @@ mod fail_descr_tests {
     /// `is_guard_exc() = true` while tracking the same `prev`.
     #[test]
     fn test_resume_guard_copied_descr_delegates_to_prev() {
+        let _test_gil = crate::test_gil();
         // Plain copied descr over a ResumeGuardDescr donor.
         let donor = make_resume_guard_descr_typed(vec![Type::Int, Type::Ref]);
         let donor_fi = donor.index();
@@ -4766,6 +4788,7 @@ mod fail_descr_tests {
     /// each subclass `impl FailDescr` must override getter and setter.
     #[test]
     fn abstract_resume_guard_subclasses_flip_bridge_declined_terminally() {
+        let _test_gil = crate::test_gil();
         fn assert_flips(descr: DescrRef) {
             let fd: &dyn FailDescr = descr.as_fail_descr().expect("FailDescr");
             assert!(!fd.bridge_declined_terminally(), "fresh descr starts unset");

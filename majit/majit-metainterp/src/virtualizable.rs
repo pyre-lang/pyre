@@ -2054,6 +2054,7 @@ mod tests {
     /// guarding the resume ref root push.
     #[test]
     fn handle_array_descr_exposes_vinfo_array_descrs() {
+        let _test_gil = crate::test_gil();
         use majit_jitcode::codewriter::call::VirtualizableInfoHandle;
         let mut info = VirtualizableInfo::new(0);
         test_add_array_field(&mut info, "locals_w", Type::Ref, 16, 0, 8);
@@ -2076,6 +2077,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is not an array")]
     fn a_non_array_descr_is_refused_at_declaration() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         let field_descr =
             majit_ir::make_field_descr(0, 8, Type::Ref, majit_ir::descr::ArrayFlag::Pointer);
@@ -2107,6 +2109,7 @@ mod tests {
 
     #[test]
     fn finalize_arc_stamps_vinfo_backref_on_field_descrs() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py emit_force_virtualizable parity — after `finalize_arc`, every
         // field descriptor returned by the vinfo (vable_token_descr +
         // static + array) must answer `get_vinfo() == Some(info)`.
@@ -2158,6 +2161,7 @@ mod tests {
     /// macOS.
     #[test]
     fn token_remap_picks_vable_token_name_not_a_same_offset_decoy() {
+        let _test_gil = crate::test_gil();
         let token_offset = 64;
         let decoy = majit_ir::SimpleFieldDescr::new_with_name(
             0,
@@ -2203,6 +2207,7 @@ mod tests {
     /// descr gets a distinct `next_call_descr_heapcache_index`.
     #[test]
     fn fallback_mints_get_distinct_heapcache_indices() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2239,6 +2244,7 @@ mod tests {
 
     #[test]
     fn set_parent_descr_leaves_vinfo_backref_none() {
+        let _test_gil = crate::test_gil();
         // Legacy by-value path: `set_parent_descr` does NOT populate
         // vinfo backref (no Arc<Self> to weak-ref). `get_vinfo()` falls
         // through to the trait default `None`.
@@ -2256,6 +2262,7 @@ mod tests {
 
     #[test]
     fn test_virtualizable_info_creation() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2268,6 +2275,7 @@ mod tests {
 
     #[test]
     fn test_read_write_boxes() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2294,6 +2302,7 @@ mod tests {
 
     #[test]
     fn is_token_nonnull_gcref_matches_read_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -2308,6 +2317,7 @@ mod tests {
 
     #[test]
     fn finish_asserts_clear_vable_is_stamped() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.set_clear_vable(
             std::ptr::null(),
@@ -2318,6 +2328,7 @@ mod tests {
 
     #[test]
     fn test_vable_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -2337,6 +2348,7 @@ mod tests {
 
     #[test]
     fn test_force_virtualizable_not_active() {
+        let _test_gil = crate::test_gil();
         // virtualizable.py `force_now` — TOKEN_NONE is not TOKEN_TRACING_RESCALL,
         // so the else arm runs and the helper is invoked with the NULL token.
         let info = VirtualizableInfo::new(0);
@@ -2354,6 +2366,7 @@ mod tests {
 
     #[test]
     fn test_static_field_index_lookup() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2367,6 +2380,7 @@ mod tests {
 
     #[test]
     fn test_array_field_index_lookup() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         test_add_array_field(&mut info, "locals", Type::Ref, 32, 0, 0);
         test_add_array_field(&mut info, "stack", Type::Int, 40, 0, 0);
@@ -2378,6 +2392,7 @@ mod tests {
 
     #[test]
     fn test_get_total_size() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2394,6 +2409,7 @@ mod tests {
 
     #[test]
     fn test_get_index_in_array() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2413,6 +2429,7 @@ mod tests {
 
     #[test]
     fn test_check_boxes() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("x", Type::Int, 8);
         info.add_field("y", Type::Int, 16);
@@ -2427,6 +2444,7 @@ mod tests {
 
     #[test]
     fn test_force_virtualizable_active() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -2454,6 +2472,7 @@ mod tests {
 
     #[test]
     fn test_read_array_lengths_from_heap() {
+        let _test_gil = crate::test_gil();
         // Heap layout:
         //   obj[0..8]:  vable_token
         //   obj[8..16]: array_ptr for "locals" (pointer to array_data_0)
@@ -2488,6 +2507,7 @@ mod tests {
 
     #[test]
     fn test_read_array_lengths_null_pointer() {
+        let _test_gil = crate::test_gil();
         // If array pointer is null, length should be 0
         let mut obj = vec![0u8; 16]; // token + 1 null array pointer
         unsafe {
@@ -2503,6 +2523,7 @@ mod tests {
 
     #[test]
     fn test_read_array_lengths_from_embedded_array_container() {
+        let _test_gil = crate::test_gil();
         // `EmbeddedArray` is a 2-level layout: the frame field stores a
         // pointer to a container struct that owns the items pointer.
         // Matches pyre's PyFrame.locals_cells_stack_w: *mut FixedObjectArray.
@@ -2549,6 +2570,7 @@ mod tests {
 
     #[test]
     fn test_auto_sync_reads_all_fields() {
+        let _test_gil = crate::test_gil();
         // Build a complete virtualizable heap object with static fields + arrays.
         //
         // Layout:
@@ -2590,6 +2612,7 @@ mod tests {
 
     #[test]
     fn test_array_field_with_custom_layout() {
+        let _test_gil = crate::test_gil();
         // Custom layout: length at offset 16, items at offset 24
         // (e.g., array header has 16 bytes of metadata before length)
 
@@ -2631,6 +2654,7 @@ mod tests {
 
     #[test]
     fn test_virtualizable_with_array_read_write() {
+        let _test_gil = crate::test_gil();
         // RPython parity: test_virtualizable_with_array
         // VirtualizableInfo with 1 static field + 1 array field.
         // read_boxes → modify → write_boxes_with_lengths → verify heap updated.
@@ -2691,6 +2715,7 @@ mod tests {
     /// `write_boxes` does not write (`assert len(boxes) == i + 1`).
     #[test]
     fn read_boxes_is_the_flat_order_write_boxes_consumes() {
+        let _test_gil = crate::test_gil();
         let mut array_data = vec![0u8; 8 + 3 * 8];
         unsafe {
             *(array_data.as_mut_ptr() as *mut usize) = 3;
@@ -2734,6 +2759,7 @@ mod tests {
     /// type, so a mixed layout lines the two up position by position.
     #[test]
     fn box_types_follows_read_boxes_order() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::new(0);
         info.add_field("f", Type::Float, 8);
         info.add_field("r", Type::Ref, 16);
@@ -2751,6 +2777,7 @@ mod tests {
 
     #[test]
     fn test_virtualizable_with_ref_array_preserves_pointer_values() {
+        let _test_gil = crate::test_gil();
         // RPython parity: Ref-typed virtualizable arrays stay pointer-typed
         // through heap load and writeback. They must not degrade into raw ints.
 
@@ -2787,6 +2814,7 @@ mod tests {
 
     #[test]
     fn test_force_virtualizable_triggers_callback() {
+        let _test_gil = crate::test_gil();
         // Non-zero token (active JIT frame) → callback receives token value
         // → force_fn clears the token → verified.
 
@@ -2818,6 +2846,7 @@ mod tests {
 
     #[test]
     fn test_sync_round_trip() {
+        let _test_gil = crate::test_gil();
         // RPython parity: test_sync_before_after_jit
         // Write known values to heap → read boxes → modify → write back → verify.
 
@@ -2872,6 +2901,7 @@ mod tests {
 
     #[test]
     fn unsigned_int_size4_field_roundtrip_preserves_neighbors() {
+        let _test_gil = crate::test_gil();
         #[repr(C)]
         struct Fields {
             value: f32,
@@ -2908,12 +2938,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "lltype.Float is 8 bytes")]
     fn float_field_refuses_size_other_than_8() {
+        let _test_gil = crate::test_gil();
         let mut info = VirtualizableInfo::without_vable_token();
         info.add_field_sized("value", Type::Float, 0, 4, false);
     }
 
     #[test]
     fn static_field_storage_preserves_width_and_signedness() {
+        let _test_gil = crate::test_gil();
         // VirtualizableInfo.__init__ read_boxes/write_boxes use FIELDTYPES,
         // not the IR kind, for every field in the object.
         let mut info = VirtualizableInfo::without_vable_token();
@@ -2944,6 +2976,7 @@ mod tests {
 
     #[test]
     fn test_to_optimizer_config_preserves_offsets() {
+        let _test_gil = crate::test_gil();
         // RPython parity: test_to_optimizer_config
         // VirtualizableInfo → VirtualizableConfig, verify offsets match.
 
@@ -2969,6 +3002,7 @@ mod tests {
     /// — not the absent declaration — decides which.
     #[test]
     fn test_to_optimizer_config_identity_slot_is_layout_discriminated() {
+        let _test_gil = crate::test_gil();
         // Legacy frame-first (PyFrame): the frame IS flat slot 0, so an absent
         // declaration is not a gap.
         let legacy = VirtualizableInfo::new(0);
@@ -3002,6 +3036,7 @@ mod tests {
 
     #[test]
     fn test_load_list_of_boxes_reads_from_object() {
+        let _test_gil = crate::test_gil();
         // RPython parity: vinfo.load_list_of_boxes() reads from actual object.
         #[repr(C)]
         struct Frame {
@@ -3040,6 +3075,7 @@ mod tests {
 
     #[test]
     fn test_load_list_of_boxes_with_array() {
+        let _test_gil = crate::test_gil();
         // RPython parity: vinfo.load_list_of_boxes() with array fields.
         #[repr(C)]
         struct ArrayHeader {
@@ -3084,6 +3120,7 @@ mod tests {
 
     #[test]
     fn read_write_array_item_uses_item_size_for_int() {
+        let _test_gil = crate::test_gil();
         // `unwrap(ARRAYITEMTYPE)` reads the real item width. A 4-byte
         // signed slot must not be loaded as i64 (that would fold in the
         // next item, or write past the last one).
@@ -3127,6 +3164,7 @@ mod tests {
 
     #[test]
     fn test_force_from_boxes_writes_back() {
+        let _test_gil = crate::test_gil();
         #[repr(C)]
         struct ArrayHeader {
             length: usize,
@@ -3170,6 +3208,7 @@ mod tests {
 
     #[test]
     fn test_vable_token_roundtrip() {
+        let _test_gil = crate::test_gil();
         let tracing_rescall = token_tracing_rescall();
         assert_eq!(VableToken::from_raw(0), VableToken::None);
         assert_eq!(
@@ -3185,6 +3224,7 @@ mod tests {
 
     #[test]
     fn test_tracing_before_after_residual_call_not_forced() {
+        let _test_gil = crate::test_gil();
         // Set RESCALL → callee does NOT touch the vable → after returns false → token cleared
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
@@ -3207,6 +3247,7 @@ mod tests {
 
     #[test]
     fn test_tracing_after_residual_call_forced() {
+        let _test_gil = crate::test_gil();
         // Set RESCALL → callee forces (clears token to 0) → after returns true
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
@@ -3228,6 +3269,7 @@ mod tests {
 
     #[test]
     fn test_force_now_tracing_rescall() {
+        let _test_gil = crate::test_gil();
         // force_now during tracing (RESCALL) — just clears, no callback
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
@@ -3248,6 +3290,7 @@ mod tests {
 
     #[test]
     fn test_force_now_active_jit() {
+        let _test_gil = crate::test_gil();
         // force_now with active JIT frame pointer — calls force_fn, verifies token cleared
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
@@ -3270,6 +3313,7 @@ mod tests {
 
     #[test]
     fn test_force_now_none() {
+        let _test_gil = crate::test_gil();
         // virtualizable.py `force_now` — TOKEN_NONE is not TOKEN_TRACING_RESCALL,
         // so the else arm runs. Callers never enter with TOKEN_NONE; this
         // documents the unguarded structure, not a production no-op.
@@ -3290,6 +3334,7 @@ mod tests {
 
     #[test]
     fn test_clear_vable_token_forces_active_jit_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -3310,6 +3355,7 @@ mod tests {
 
     #[test]
     fn test_clear_vable_token_clears_tracing_rescall_without_force() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -3329,6 +3375,7 @@ mod tests {
 
     #[test]
     fn test_force_virtualizable_if_necessary_skips_none_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -3345,6 +3392,7 @@ mod tests {
 
     #[test]
     fn test_reset_token_gcref_resets_active_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -3358,6 +3406,7 @@ mod tests {
 
     #[test]
     fn test_read_write_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::new(0);
         let mut obj = vec![0u8; 8];
         let obj_ptr = obj.as_mut_ptr();
@@ -3378,6 +3427,7 @@ mod tests {
 
     #[test]
     fn test_get_index_in_array_multiple_arrays() {
+        let _test_gil = crate::test_gil();
         // RPython parity: test_get_index_in_array with 2 static + 2 array fields.
         // Flat layout: [static0, static1, array0[0..3], array1[0..5]]
         //   index 0..1 = static fields
@@ -3998,6 +4048,7 @@ mod bh_clear_vable_token_inert_token_protocol {
     // the state struct.
     #[test]
     fn clear_is_inert_when_the_machine_has_no_vable_token() {
+        let _test_gil = crate::test_gil();
         let mut probe = TokenProbe {
             first: 0xDEAD_BEEF,
             token: 0x1234,
@@ -4011,6 +4062,7 @@ mod bh_clear_vable_token_inert_token_protocol {
 
     #[test]
     fn resume_ref_root_probe_skips_without_vable_token() {
+        let _test_gil = crate::test_gil();
         let info = VirtualizableInfo::without_vable_token();
         // A no-token machine has no heap array fields. The probe must
         // return without treating the payload as a GC object.
@@ -4021,6 +4073,7 @@ mod bh_clear_vable_token_inert_token_protocol {
     // pointer). Its live token IS cleared, and the non-inert path is unchanged.
     #[test]
     fn clear_zeroes_a_real_heap_token_at_nonzero_offset() {
+        let _test_gil = crate::test_gil();
         let mut probe = TokenProbe {
             first: 0xDEAD_BEEF,
             token: 0x1234,

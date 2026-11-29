@@ -104,6 +104,7 @@ fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn a_loop_carried_plain_int_store_emits_setarrayitem_raw_i() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("StoreCells");
     let writers: Vec<&JitCode> = dispatch_tree(&dispatch_jc)
@@ -118,6 +119,7 @@ fn a_loop_carried_plain_int_store_emits_setarrayitem_raw_i() {
 
 #[test]
 fn compiled_plain_int_array_store_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = seed_cells();
     let expected = expected_cells(cells.clone(), N);
     let expected_fp = cells_fingerprint(&expected);

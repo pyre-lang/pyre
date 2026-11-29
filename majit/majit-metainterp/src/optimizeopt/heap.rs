@@ -4852,6 +4852,7 @@ mod tests {
 
     #[test]
     fn a_header_word_does_not_share_the_first_enumerated_slot() {
+        let _test_gil = crate::test_gil();
         let header: DescrRef = Arc::new(HeaderWordDescr {
             parent: std::sync::OnceLock::new(),
         });
@@ -4873,6 +4874,7 @@ mod tests {
     /// different identity and stays in the unslotted band.
     #[test]
     fn field_slot_index_maps_listed_token_via_parent_list() {
+        let _test_gil = crate::test_gil();
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescr, SimpleSizeDescr};
 
         let listed: Arc<SimpleFieldDescr> = Arc::new(
@@ -4932,6 +4934,7 @@ mod tests {
     /// the GETFIELD fold goes through `record_quasiimmut_field`.
     #[test]
     fn listed_w_class_uses_the_header_band() {
+        let _test_gil = crate::test_gil();
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescr, SimpleSizeDescr};
 
         let w_class: Arc<SimpleFieldDescr> = Arc::new(
@@ -5003,6 +5006,7 @@ mod tests {
     /// exported like any other field.
     #[test]
     fn export_cached_fields_includes_listed_w_class() {
+        let _test_gil = crate::test_gil();
         use majit_ir::GcRef;
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescr, SimpleSizeDescr};
 
@@ -5108,6 +5112,7 @@ mod tests {
     /// stays.
     #[test]
     fn clean_caches_drops_listed_w_class_keeps_other_quasiimmut() {
+        let _test_gil = crate::test_gil();
         use majit_ir::GcRef;
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescr, SimpleSizeDescr};
 
@@ -5201,6 +5206,7 @@ mod tests {
 
     #[test]
     fn field_cache_is_keyed_by_descr_identity_not_field_slot() {
+        let _test_gil = crate::test_gil();
         let descr_a: DescrRef = listed_row(1);
         let descr_b: DescrRef = listed_row(1);
 
@@ -5241,6 +5247,7 @@ mod tests {
     /// replayed.
     #[test]
     fn export_cached_fields_skips_unforced_preamble_op() {
+        let _test_gil = crate::test_gil();
         use crate::optimizeopt::info::PreambleOp;
         use majit_ir::GcRef;
 
@@ -5426,6 +5433,7 @@ mod tests {
 
     #[test]
     fn test_setfield_then_getfield_cached() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)
         // i2 = getfield_gc_i(p0, descr=d0)   <- should be eliminated, replaced by i1
         let d = descr(0);
@@ -5459,6 +5467,7 @@ mod tests {
 
     #[test]
     fn test_imported_short_cached_fields_replays_into_heap() {
+        let _test_gil = crate::test_gil();
         let d = object_descr(55);
         let mut heap = OptHeap::new();
         // `inputarg_from_tp(arg.type)` per opencoder.py:259 — base is a Ref
@@ -5503,6 +5512,7 @@ mod tests {
     /// whose own args the short preamble never produces.
     #[test]
     fn test_imported_heap_short_box_receiver_is_the_dependency_replay_op() {
+        let _test_gil = crate::test_gil();
         use crate::optimizeopt::shortpreamble::{PreambleOpKind, ProducedShortOp};
 
         let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
@@ -5574,6 +5584,7 @@ mod tests {
     /// after a call/setfield that empties the container.
     #[test]
     fn test_imported_short_field_not_reused_after_invalidation() {
+        let _test_gil = crate::test_gil();
         let d_head = object_descr(10); // head field
         let mut heap = OptHeap::new();
         // `inputarg_from_tp(arg.type)` per opencoder.py:259 — base and
@@ -5637,6 +5648,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "must be a gcref")]
     fn test_getfield_does_not_deref_arbitrary_int_constant_base() {
+        let _test_gil = crate::test_gil();
         // `optimizer.py protect_speculative_operation` derefs
         // `op.getarg(0)` via `getref_base()` — upstream `ConstInt`
         // does not expose that method and would `AttributeError`.
@@ -5678,6 +5690,7 @@ mod tests {
     /// `StructPtrInfo` for at `optimizer.py init_fields`.
     #[test]
     fn getfield_read_after_read_folds_through_a_parented_descr() {
+        let _test_gil = crate::test_gil();
         let d: DescrRef = listed_row(7);
         let mut ops = vec![
             Op::with_descr(
@@ -5711,6 +5724,7 @@ mod tests {
     /// store is visible to the read-back and the pair can cancel.
     #[test]
     fn getfield_folds_across_an_intervening_read_of_its_own_result() {
+        let _test_gil = crate::test_gil();
         let d_ec: DescrRef = listed_row(7);
         let d_tf: DescrRef = listed_row(0);
         let p0 = rooted_inputarg_operand(Type::Ref, 100);
@@ -5787,6 +5801,7 @@ mod tests {
     /// exactly as they do on a plain `InstancePtrInfo` receiver.
     #[test]
     fn getfield_off_a_virtualizable_receiver_is_still_cached() {
+        let _test_gil = crate::test_gil();
         use crate::optimizeopt::info::{PtrInfo, VirtualizableFieldState};
 
         assert!(
@@ -5811,6 +5826,7 @@ mod tests {
 
     #[test]
     fn test_getfield_read_after_read() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=d0)
         // i2 = getfield_gc_i(p0, descr=d0)   <- eliminated, reuse i1
         let d = descr(0);
@@ -5839,6 +5855,7 @@ mod tests {
 
     #[test]
     fn test_setfield_write_after_write() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)
         // setfield_gc(p0, i2, descr=d0)   <- first is dead
         let d = descr(0);
@@ -5873,6 +5890,7 @@ mod tests {
 
     #[test]
     fn test_setfield_call_invalidates_cache() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)
         // call_n(...)
         // i2 = getfield_gc_i(p0, descr=d0)   <- cache invalidated by call, must emit
@@ -5909,6 +5927,7 @@ mod tests {
 
     #[test]
     fn test_setfield_different_objects() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)
         // setfield_gc(p1, i2, descr=d0)  <- possible_aliasing: forces first lazy_set
         // i3 = getfield_gc_i(p0, descr=d0)   <- cached from forced set (i1)
@@ -5978,6 +5997,7 @@ mod tests {
     /// ```
     #[test]
     fn test_guard_flushed_setarrayitem_invalidates_other_array() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let reader = rooted_inputarg_operand(Type::Ref, 100);
         let writer = rooted_inputarg_operand(Type::Ref, 200);
@@ -6016,6 +6036,7 @@ mod tests {
 
     #[test]
     fn test_setfield_on_distinct_array_loads_forces_prior_lazy_set() {
+        let _test_gil = crate::test_gil();
         // Same shape as `test_setfield_different_objects`, but the two structs
         // arrive as loads out of one array instead of as separate inputargs:
         //
@@ -6111,6 +6132,7 @@ mod tests {
     /// `aarch64/assembler.py` performs via `next_op_can_accept_cc`.
     #[test]
     fn test_lazy_set_flushes_before_a_postponed_comparison_not_between_it_and_its_guard() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let arena = CompileArena::new();
         let mut ops = vec![
@@ -6167,6 +6189,7 @@ mod tests {
     /// therefore flushes before CALL_RELEASE_GIL, so GUARD_NOT_FORCED at +1 stays adjacent (`assembler.py _store_force_index`).
     #[test]
     fn test_lazy_set_flushes_before_call_release_gil_not_between_it_and_guard() {
+        let _test_gil = crate::test_gil();
         let field = descr(0);
         let call_d = call_descr(91, crate::call_descr::default_effect_info());
         let mut ops = vec![
@@ -6275,6 +6298,7 @@ mod tests {
 
     #[test]
     fn test_guard_forces_size_store_paired_with_virtual_head_store() {
+        let _test_gil = crate::test_gil();
         // heap.py:617-621 splits the two lazy sets a linked-list push leaves
         // pending, by whether the stored VALUE is virtual:
         //
@@ -6374,6 +6398,7 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_then_getarrayitem_cached() {
+        let _test_gil = crate::test_gil();
         // setarrayitem_gc(p0, i_idx, i_val, descr=d0)
         // i2 = getarrayitem_gc_i(p0, i_idx, descr=d0)   <- eliminated
         // We need i_idx to be a known constant.
@@ -6438,6 +6463,7 @@ mod tests {
     /// does not `arrayinfo_setitem`, so a second pure read is not a hit.
     #[test]
     fn test_getarrayitem_gc_pure_constant_miss_is_not_cached() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Int, 100);
         let idx = rooted_resop_operand(Type::Int, 50);
@@ -6499,6 +6525,7 @@ mod tests {
     /// variable-index path and is emitted.
     #[test]
     fn arrayitem_key_rejects_a_negative_constant_index() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let idx = rooted_resop_operand(Type::Int, 50);
         let op = Op::with_descr(
@@ -6516,6 +6543,7 @@ mod tests {
     /// the pure read.
     #[test]
     fn test_getarrayitem_gc_pure_variable_index_is_not_cached() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -6588,6 +6616,7 @@ mod tests {
     /// read-after-write miscompile `pure_listload_raw.py` guards against.)
     #[test]
     fn test_getarrayitem_non_pure_invalidated_by_setarrayitem() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Ref, 100);
         let new_val_box = rooted_resop_operand(Type::Ref, 102);
@@ -6673,6 +6702,7 @@ mod tests {
     /// must observe `newv`, not CSE to the pre-write raw.
     #[test]
     fn test_getarrayitem_gc_i_varindex_sees_setarrayitem() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Ref, 100);
         let idx = rooted_resop_operand(Type::Int, 50);
@@ -6747,6 +6777,7 @@ mod tests {
 
     #[test]
     fn test_getarrayitem_postprocess_updates_ptr_info() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let idx = OpRef::int_op(50);
         let array_box = rooted_resop_operand(Type::Ref, 100);
@@ -6780,6 +6811,7 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_postprocess_updates_ptr_info() {
+        let _test_gil = crate::test_gil();
         // heap.py do_setfield common case: only sets `_lazy_set = op`.
         // The ArrayPtrInfo._items[index] write is deferred to
         // force_lazy_set -> put_field_back_to_info; until then a
@@ -6832,6 +6864,7 @@ mod tests {
 
     #[test]
     fn test_guard_forces_lazy_setfield() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)     <- lazy, not emitted yet
         // guard_true(i_cond)                <- forces the lazy set
         // i2 = getfield_gc_i(p0, descr=d0) <- still cached (guards don't invalidate)
@@ -6872,6 +6905,7 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_dedup() {
+        let _test_gil = crate::test_gil();
         let mut ops = vec![
             Op::new(OpCode::GuardNotInvalidated, &[]),
             Op::new(OpCode::GuardNotInvalidated, &[]),
@@ -6893,6 +6927,7 @@ mod tests {
 
     #[test]
     fn test_different_field_descriptors() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)
         // i2 = getfield_gc_i(p0, descr=d1)   <- different descriptor, NOT cached
         let d0 = descr(0);
@@ -6926,6 +6961,7 @@ mod tests {
 
     #[test]
     fn test_setfield_raw_no_effect_on_gc_cache() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=d0)
         // setfield_raw(p1, i2, descr=d1)     <- RAW, no effect on GC caches
         // i3 = getfield_gc_i(p0, descr=d0)   <- still cached from first read
@@ -6963,6 +6999,7 @@ mod tests {
 
     #[test]
     fn test_raw_store_no_effect_on_gc_cache() {
+        let _test_gil = crate::test_gil();
         // heap.py: RAW_STORE writes raw memory and must not invalidate an
         // unrelated GC-field cache. Unlike SETFIELD_RAW it reaches the default
         // OptHeap dispatch, which is the catch-all path this test pins.
@@ -7002,6 +7039,7 @@ mod tests {
 
     #[test]
     fn test_setfield_same_value_redundant() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=d0)
         // setfield_gc(p0, i1, descr=d0)   <- writing back the same value, redundant
         let d = descr(0);
@@ -7036,6 +7074,7 @@ mod tests {
 
     #[test]
     fn test_pure_ops_dont_invalidate() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=d0)
         // i2 = int_add(i1, i1)              <- pure, no invalidation
         // i3 = getfield_gc_i(p0, descr=d0)  <- still cached
@@ -7073,6 +7112,7 @@ mod tests {
 
     #[test]
     fn test_getfield_ref_cached() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7096,6 +7136,7 @@ mod tests {
 
     #[test]
     fn test_getfield_float_cached() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7121,6 +7162,7 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_write_after_write() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let arr = rooted_resop_operand(Type::Int, 100);
         let val1 = rooted_resop_operand(Type::Int, 101);
@@ -7183,6 +7225,7 @@ mod tests {
 
     #[test]
     fn test_overflow_ops_dont_invalidate() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7217,6 +7260,7 @@ mod tests {
 
     #[test]
     fn test_multiple_fields_same_object() {
+        let _test_gil = crate::test_gil();
         let d0 = descr(0);
         let d1 = descr(1);
         let mut ops = vec![
@@ -7263,6 +7307,7 @@ mod tests {
 
     #[test]
     fn test_immutable_field_survives_call() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=immutable_d0)
         // call_n(...)                              <- invalidates mutable caches
         // i2 = getfield_gc_i(p0, descr=immutable_d0) <- still cached (immutable)
@@ -7294,6 +7339,7 @@ mod tests {
 
     #[test]
     fn test_mutable_field_invalidated_by_call() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=mutable_d0)
         // call_n(...)
         // i2 = getfield_gc_i(p0, descr=mutable_d0) <- re-emitted (mutable, invalidated)
@@ -7326,6 +7372,7 @@ mod tests {
 
     #[test]
     fn test_mixed_immutable_mutable_fields() {
+        let _test_gil = crate::test_gil();
         // i1 = getfield_gc_i(p0, descr=immut_d0)
         // i2 = getfield_gc_i(p0, descr=mut_d1)
         // call_n(...)
@@ -7373,6 +7420,7 @@ mod tests {
 
     #[test]
     fn test_immutable_field_read_cache_no_constant() {
+        let _test_gil = crate::test_gil();
         // Even without a constant source object, immutable fields benefit from
         // read-after-read caching that survives side effects.
         let d = immutable_descr(0);
@@ -7401,6 +7449,7 @@ mod tests {
 
     #[test]
     fn test_immutable_field_ref_survives_call() {
+        let _test_gil = crate::test_gil();
         let d = immutable_descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7426,6 +7475,7 @@ mod tests {
 
     #[test]
     fn test_immutable_field_float_survives_call() {
+        let _test_gil = crate::test_gil();
         let d = immutable_descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7451,6 +7501,7 @@ mod tests {
 
     #[test]
     fn test_short_preamble_ref_field_preserves_getfield_opcode() {
+        let _test_gil = crate::test_gil();
         let descr =
             majit_ir::make_field_descr(55, 8, majit_ir::Type::Ref, majit_ir::ArrayFlag::Pointer);
         let pass = OptHeap::new();
@@ -7502,6 +7553,7 @@ mod tests {
 
     #[test]
     fn test_immutable_field_survives_multiple_calls() {
+        let _test_gil = crate::test_gil();
         let d = immutable_descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7532,6 +7584,7 @@ mod tests {
 
     #[test]
     fn test_immutable_field_different_objects() {
+        let _test_gil = crate::test_gil();
         let d = immutable_descr(0);
         let mut ops = vec![
             Op::with_descr(
@@ -7575,6 +7628,7 @@ mod tests {
 
     #[test]
     fn test_unknown_object_write_invalidates() {
+        let _test_gil = crate::test_gil();
         // p0 = InputRef(100), p1 = InputRef(200)  — both unknown origin
         // i1 = getfield_gc_i(p0, descr=d0)
         // setfield_gc(p1, i20, descr=d0)   <- p1 is unknown, might alias p0
@@ -7618,6 +7672,7 @@ mod tests {
 
     #[test]
     fn test_unescaped_invalidated_by_call_write() {
+        let _test_gil = crate::test_gil();
         // p0 = new()
         // setfield_gc(p0, i10, descr=d0)
         // call_n(some_func)               <- p0 NOT passed to call
@@ -7668,6 +7723,7 @@ mod tests {
 
     #[test]
     fn test_escaped_invalidated_by_call() {
+        let _test_gil = crate::test_gil();
         // p0 = new()
         // setfield_gc(p0, i10, descr=d0)
         // call_n(p0)                       <- p0 is passed to call, escapes
@@ -7712,6 +7768,7 @@ mod tests {
 
     #[test]
     fn test_setfield_marks_escape() {
+        let _test_gil = crate::test_gil();
         // p0 = new()       <- unescaped
         // p1 = new()       <- unescaped
         // setfield_gc(p0, i10, descr=d0)
@@ -7770,6 +7827,7 @@ mod tests {
 
     #[test]
     fn test_aliasing_different_fields_independent() {
+        let _test_gil = crate::test_gil();
         // Even with unknown-origin objects, writes to field d0 don't
         // invalidate caches for field d1.
         let d0 = descr(0);
@@ -7809,6 +7867,7 @@ mod tests {
 
     #[test]
     fn test_unescaped_array_invalidated_by_call_write() {
+        let _test_gil = crate::test_gil();
         // p0 = new_array(5)
         // setarrayitem_gc(p0, idx, i10, descr=d0)
         // call_n(some_func)                <- p0 not passed
@@ -7890,6 +7949,7 @@ mod tests {
 
     #[test]
     fn test_unescaped_invalidated_by_multiple_calls() {
+        let _test_gil = crate::test_gil();
         // p0 = new()
         // setfield_gc(p0, i10, descr=d0)
         // call_n(f1)
@@ -7945,6 +8005,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_allocation() {
+        let _test_gil = crate::test_gil();
         // p0 = new()
         // guard_nonnull(p0)   <- redundant, allocation is always non-null
         let mut ops = vec![
@@ -7968,6 +8029,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_guard_nonnull() {
+        let _test_gil = crate::test_gil();
         // guard_nonnull(p0)
         // guard_nonnull(p0)   <- redundant
         let mut ops = vec![
@@ -7994,6 +8056,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_guard_class() {
+        let _test_gil = crate::test_gil();
         // guard_class(p0, cls)  <- implies non-null
         // guard_nonnull(p0)     <- redundant
         let mut ops = vec![
@@ -8026,6 +8089,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_unknown_not_removed() {
+        let _test_gil = crate::test_gil();
         // guard_nonnull(p0)  <- first time seeing p0, must keep
         let mut ops = vec![
             Op::new(
@@ -8047,6 +8111,7 @@ mod tests {
 
     #[test]
     fn test_known_nonnull_survives_call_for_allocation() {
+        let _test_gil = crate::test_gil();
         // p0 = new()
         // call_n(some_func)    <- invalidates caches, but not allocation nonnull
         // guard_nonnull(p0)    <- still redundant (allocation is always non-null)
@@ -8072,6 +8137,7 @@ mod tests {
 
     #[test]
     fn test_known_nonnull_from_guard_invalidated_by_call() {
+        let _test_gil = crate::test_gil();
         // guard_nonnull(p0)
         // call_n(some_func)   <- invalidates guard-derived nonnull
         // guard_nonnull(p0)   <- must re-emit
@@ -8103,6 +8169,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_guard_nonnull_class() {
+        let _test_gil = crate::test_gil();
         // guard_nonnull_class(p0, cls) <- implies non-null
         // guard_nonnull(p0)            <- redundant
         let mut ops = vec![
@@ -8135,6 +8202,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_guard_value() {
+        let _test_gil = crate::test_gil();
         // guard_value(p0, c) <- implies non-null
         // guard_nonnull(p0)  <- redundant
         let mut ops = vec![
@@ -8167,6 +8235,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_new_with_vtable() {
+        let _test_gil = crate::test_gil();
         let mut ops = vec![
             Op::new(OpCode::NewWithVtable, &[]),
             Op::new(OpCode::GuardNonnull, &[rooted_resop_operand(Type::Ref, 0)]),
@@ -8188,6 +8257,7 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_after_new_array() {
+        let _test_gil = crate::test_gil();
         let mut ops = vec![
             Op::new(OpCode::NewArray, &[rooted_inputarg_operand(Type::Ref, 5)]),
             Op::new(OpCode::GuardNonnull, &[rooted_resop_operand(Type::Ref, 0)]),
@@ -8244,6 +8314,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_uses_effectinfo_to_keep_unaffected_cached_fields() {
+        let _test_gil = crate::test_gil();
         let d0 = descr(0);
         let d1 = descr(1);
         let call_d = call_descr(
@@ -8292,6 +8363,7 @@ mod tests {
 
     #[test]
     fn test_forcing_call_flushes_virtualref_forced_field_before_call() {
+        let _test_gil = crate::test_gil();
         // heap.py force_from_effectinfo flushes exactly
         // `vrefinfo.descr_forced` even though the descriptor is not named in
         // the call's ordinary readonly/write sets.
@@ -8352,6 +8424,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_without_random_effects_keeps_unrelated_lazy_set() {
+        let _test_gil = crate::test_gil();
         // heap.py has no optimize_COND_CALL. COND_CALL is is_call
         // (`resoperation.py` `OpHelpers.is_call`); `emitting_operation`
         // uses `force_from_effectinfo` when `!has_random_effects`
@@ -8402,6 +8475,7 @@ mod tests {
 
     #[test]
     fn test_unanalyzed_residual_flushes_lazy_sets_and_drops_field_cache() {
+        let _test_gil = crate::test_gil();
         // effectinfo.py `effectinfo_from_writeanalyze`: an unknown write
         // analysis is `EF_RANDOM_EFFECTS` (`EffectInfo.MOST_GENERAL`,
         // `has_random_effects`). heap.py `OptHeap.emitting_operation`
@@ -8489,6 +8563,7 @@ mod tests {
 
     #[test]
     fn test_build_string_from_array_flushes_lazy_setarrayitem_before_call() {
+        let _test_gil = crate::test_gil();
         // The BUILD_STRING residual's argument is the fragment array, so
         // `force_call_argument_lazy_sets` emits the pending SETARRAYITEM_GC
         // before the CALL. Empty `CanRaise` EffectInfo names no array descrs.
@@ -8532,6 +8607,7 @@ mod tests {
 
     #[test]
     fn test_empty_can_raise_keeps_unrelated_lazy_setarrayitem_across_call() {
+        let _test_gil = crate::test_gil();
         // heap.py `force_from_effectinfo`: empty CanRaise names no array
         // descrs, so an unrelated lazy SETARRAYITEM_GC stays pending until
         // the JUMP flush.
@@ -8573,6 +8649,7 @@ mod tests {
 
     #[test]
     fn test_ll_slice_arraycopy_u8_does_not_reuse_prior_raw_dest_byte() {
+        let _test_gil = crate::test_gil();
         // Residual `ll_slice_arraycopy_u8` is
         // `#[dont_look_inside_cannot_raise]`. `jtransform.rs`
         // `handle_residual_call` stamps `OopSpecIndex::None` and
@@ -8646,6 +8723,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_random_effects_flushes_lazy_sets_and_drops_field_cache() {
+        let _test_gil = crate::test_gil();
         // heap.py `emit()` calls `emitting_operation` before postponing
         // CALL_MAY_FORCE. `emitting_operation` for is_call +
         // `has_random_effects()` falls through to `force_all_lazy_sets`
@@ -8798,6 +8876,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_uses_effectinfo_to_invalidate_written_cached_fields() {
+        let _test_gil = crate::test_gil();
         let d0 = descr(0);
         // PyPy `effectinfo.py:526 mapping.setdefault(...)` would assign
         // `d0.ei_index = 0` once compute_bitstrings has run, since d0 is
@@ -8847,6 +8926,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_resets_guard_not_invalidated_when_call_can_invalidate() {
+        let _test_gil = crate::test_gil();
         let call_d = call_descr(
             72,
             EffectInfo {
@@ -8880,6 +8960,7 @@ mod tests {
 
     #[test]
     fn call_may_force_most_general_drops_w_class_getfield_cache() {
+        let _test_gil = crate::test_gil();
         // Instance `w_class` is ordinary mutable (`mapdict.py
         // BaseUserClassMapdict.setclass` / `inst_map`), so a MOST_GENERAL
         // residual drops the cached GETFIELD the way `heap.py clean_caches`
@@ -8926,6 +9007,7 @@ mod tests {
 
     #[test]
     fn call_may_force_most_general_keeps_other_quasiimmut_getfield_cache() {
+        let _test_gil = crate::test_gil();
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescr, SimpleSizeDescr};
 
         let tracefunc_sd: Arc<SimpleFieldDescr> = Arc::new(
@@ -8974,6 +9056,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_keeps_unaffected_variable_index_array_cache() {
+        let _test_gil = crate::test_gil();
         let d0 = descr(0);
         let d1 = descr(1);
         let arr = rooted_resop_operand(Type::Int, 100);
@@ -9045,6 +9128,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_invalidates_written_variable_index_array_cache() {
+        let _test_gil = crate::test_gil();
         let d0 = descr(0);
         // d0 is the only descr in `_write_descrs_arrays`, so PyPy
         // `effectinfo.py:526` would assign `d0.ei_index = 0`. Tests skip
@@ -9124,6 +9208,7 @@ mod tests {
 
     #[test]
     fn test_gc_load_forces_lazy_setfields() {
+        let _test_gil = crate::test_gil();
         // setfield_gc(p0, i1, descr=d0)   <- lazy, not emitted yet
         // i2 = gc_load_i(p1, offset, size) <- generic load, forces all lazy writes
         // The SETFIELD must be emitted before the GC_LOAD.
@@ -9160,6 +9245,7 @@ mod tests {
 
     #[test]
     fn test_gc_load_marks_nonnull() {
+        let _test_gil = crate::test_gil();
         // i1 = gc_load_i(p0, offset, size)  <- dereferences p0, so p0 is nonnull
         // guard_nonnull(p0)                  <- redundant
         let mut ops = vec![
@@ -9193,6 +9279,7 @@ mod tests {
 
     #[test]
     fn test_quasiimmut_field_different_field_not_cached() {
+        let _test_gil = crate::test_gil();
         // quasiimmut_field(p0, descr=d0)      <- marks field 0 as quasi-immut
         // i1 = getfield_gc_i(p0, descr=d1)   <- different field, NOT quasi-immut
         // call_n(some_func)
@@ -9270,6 +9357,7 @@ mod tests {
 
     #[test]
     fn test_bytearray_setitem_then_getitem_cached() {
+        let _test_gil = crate::test_gil();
         // setarrayitem_gc(p0, idx, val, descr=byte_array)
         // i2 = getarrayitem_gc_i(p0, idx, descr=byte_array)  <- eliminated
         let d = byte_array_descr(50);
@@ -9335,6 +9423,7 @@ mod tests {
 
     #[test]
     fn test_bytearray_different_indices_not_cached() {
+        let _test_gil = crate::test_gil();
         // setarrayitem_gc(p0, idx=5, val, descr=byte_array)
         // i2 = getarrayitem_gc_i(p0, idx=6, descr=byte_array)  <- NOT cached (different index)
         let d = byte_array_descr(50);
@@ -9396,6 +9485,7 @@ mod tests {
 
     #[test]
     fn test_bytearray_read_after_read_cached() {
+        let _test_gil = crate::test_gil();
         // i1 = getarrayitem_gc_i(p0, idx=3, descr=byte_array)
         // i2 = getarrayitem_gc_i(p0, idx=3, descr=byte_array)  <- eliminated (same read)
         let d = byte_array_descr(50);
@@ -9477,6 +9567,7 @@ mod tests {
     /// both reads in place — heap.py has no parallel cache.
     #[test]
     fn test_arraylen_caching_via_optpure() {
+        let _test_gil = crate::test_gil();
         let d = descr(42);
         let array = rooted_inputarg_operand(Type::Ref, 100);
         let mut ops = vec![
@@ -9515,6 +9606,7 @@ mod tests {
     /// opposite CSE.
     #[test]
     fn test_getfield_two_constptr_bases_force_lazy_set() {
+        let _test_gil = crate::test_gil();
         let d = descr(0);
         let arena = CompileArena::new();
         let cell_i =
@@ -9566,6 +9658,7 @@ mod tests {
     /// must be reported as unable to alias.
     #[test]
     fn test_cannot_alias_via_content_different_constants() {
+        let _test_gil = crate::test_gil();
         use crate::optimizeopt::OptContext;
         use crate::optimizeopt::info::{ArrayPtrInfo, FieldEntry};
         use crate::optimizeopt::intutils::IntBound;
@@ -9627,6 +9720,7 @@ mod tests {
 
     #[test]
     fn array_caches_are_keyed_by_descr_identity_not_numeric_index() {
+        let _test_gil = crate::test_gil();
         // heap.py:332/399 keys cached_arrayitems and
         // corresponding_array_descrs by the descriptor object itself.
         // Two distinct descriptors may legitimately share `index()`.
@@ -9690,6 +9784,7 @@ mod tests {
     /// heap.py:480-528 parity: FLAG_LOOKUP deduplicates consecutive dict lookups.
     #[test]
     fn test_dict_lookup_cache_flag_lookup() {
+        let _test_gil = crate::test_gil();
         let extra_field: DescrRef = descr(80);
         let extra_array: DescrRef = descr(81);
         let descr = dict_lookup_descr(90, extra_field, extra_array);
@@ -9773,6 +9868,7 @@ mod tests {
     /// heap.py:495-499 parity: FLAG_STORE reuses only if cached value >= 0.
     #[test]
     fn test_dict_lookup_cache_flag_store_nonneg() {
+        let _test_gil = crate::test_gil();
         let extra_field: DescrRef = descr(80);
         let extra_array: DescrRef = descr(81);
         let descr = dict_lookup_descr(90, extra_field, extra_array);
@@ -9853,6 +9949,7 @@ mod tests {
     /// heap.py parity: clean_caches clears cached_dict_reads.
     #[test]
     fn test_dict_lookup_cache_cleared_by_clean_caches() {
+        let _test_gil = crate::test_gil();
         let extra_field: DescrRef = descr(80);
         let extra_array: DescrRef = descr(81);
         let descr = dict_lookup_descr(90, extra_field, extra_array);
@@ -9944,6 +10041,7 @@ mod tests {
     /// slots must hit the cache.
     #[test]
     fn test_dict_lookup_cache_key_same_box_for_constants() {
+        let _test_gil = crate::test_gil();
         let extra_field: DescrRef = descr(80);
         let extra_array: DescrRef = descr(81);
         let descr = dict_lookup_descr(90, extra_field, extra_array);
@@ -10034,6 +10132,7 @@ mod tests {
     /// — otherwise the guard is wrongly removed across an intervening op.
     #[test]
     fn test_pass_on_clears_last_emitted_removed_flag() {
+        let _test_gil = crate::test_gil();
         let heap = OptHeap::new();
         heap.setup();
         let mut ctx = OptContext::new(256);
@@ -10076,6 +10175,7 @@ mod tests {
     /// FLAG_DELETE (2+) should never cache or reuse.
     #[test]
     fn test_dict_lookup_cache_flag_delete_no_cache() {
+        let _test_gil = crate::test_gil();
         let extra_field: DescrRef = descr(80);
         let extra_array: DescrRef = descr(81);
         let descr = dict_lookup_descr(90, extra_field, extra_array);

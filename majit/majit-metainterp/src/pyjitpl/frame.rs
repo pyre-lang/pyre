@@ -1571,6 +1571,7 @@ mod tests {
 
     #[test]
     fn int_value_for_blackhole_reads_constint() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(2, 0, 0);
         let mut frame = MIFrame::new(jitcode, 0);
         frame.int_regs[0] = Some(OpRef::const_int(42));
@@ -1583,6 +1584,7 @@ mod tests {
 
     #[test]
     fn float_value_for_blackhole_reads_constfloat() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(0, 0, 2);
         let mut frame = MIFrame::new(jitcode, 0);
         let bits = 1.5f64.to_bits() as i64;
@@ -1596,6 +1598,7 @@ mod tests {
 
     #[test]
     fn ref_value_for_blackhole_reads_constptr_owner() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(0, 2, 0);
         let mut frame = MIFrame::new(jitcode, 0);
         frame.ref_regs[0] = Some(OpRef::const_ptr(majit_ir::GcRef(0xBEEF)));
@@ -1618,6 +1621,7 @@ mod tests {
 
     #[test]
     fn setup_call_distributes_argboxes_by_kind_in_declaration_order() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(2, 2, 1);
         let mut frame = MIFrame::new(jitcode.clone(), 5);
         frame.pc = 99;
@@ -1639,6 +1643,7 @@ mod tests {
 
     #[test]
     fn frame_stack_reuses_cleaned_register_storage() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `MetaInterp.newframe` / `popframe`: a popped MIFrame is
         // cleaned, appended to `free_frames_list`, and selected for the next
         // call.  The generated-machine adapter must preserve that lifecycle
@@ -1687,6 +1692,7 @@ mod tests {
     /// LIVE op sits exactly at `self.pc` (pyjitpl.py).
     #[test]
     fn get_list_of_active_boxes_populates_trace_snapshot_array() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::TraceRecordBuffer;
         use majit_ir::OpRef;
         use std::sync::Arc;
@@ -1755,6 +1761,7 @@ mod tests {
     /// the box in `ref_regs`. `ref_values` is an optional pyre mirror.
     #[test]
     fn get_list_of_active_boxes_reads_ref_regs_when_values_are_none() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::{TAGCONSTPTR, TraceRecordBuffer, tag};
         use majit_ir::OpRef;
         use std::sync::Arc;
@@ -1817,6 +1824,7 @@ mod tests {
     /// to the bank-size + index bytes inside `all_liveness`.
     #[test]
     fn get_list_of_active_boxes_in_a_call_emits_const_for_cleared_slot() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::TraceRecordBuffer;
         use std::sync::Arc;
 
@@ -1879,6 +1887,7 @@ mod tests {
     /// sees the cleared register, instead of the pre-call stale box.
     #[test]
     fn get_list_of_active_boxes_in_a_call_clear_flag_mutates_register() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::TraceRecordBuffer;
         use std::sync::Arc;
 
@@ -1929,6 +1938,7 @@ mod tests {
     /// flips to `b'?'`.
     #[test]
     fn get_list_of_active_boxes_in_a_call_preserves_other_registers() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::TraceRecordBuffer;
         use std::sync::Arc;
 
@@ -1982,6 +1992,7 @@ mod tests {
     /// parity-equivalent snapshot content for the constants area.
     #[test]
     fn get_list_of_active_boxes_reads_constants_area() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::TraceRecordBuffer;
         use std::sync::Arc;
 
@@ -2037,6 +2048,7 @@ mod tests {
     /// `constants_r` word, after a later encode-window forward.
     #[test]
     fn get_list_of_active_boxes_encodes_interned_constants_r_after_forward() {
+        let _test_gil = crate::test_gil();
         use crate::opencoder::TraceRecordBuffer;
         use majit_ir::GcRef;
 
@@ -2102,6 +2114,7 @@ mod tests {
 
     #[test]
     fn cleanup_registers_clears_ref_slots_and_pushed_box() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(2, 2, 1);
         let mut frame = MIFrame::new(jitcode.clone(), 0);
         frame.int_regs[0] = Some(OpRef::int_op(1));
@@ -2122,6 +2135,7 @@ mod tests {
 
     #[test]
     fn fill_registers_copies_nine_int_slots_from_caller_bytecode() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py fill_registers: nine source indices (the 72 B
         // Vec<usize> the typed inline-call path used to allocate) are
         // read from the caller bytecode and written to callee slots
@@ -2153,6 +2167,7 @@ mod tests {
     /// matching slots stay untouched.
     #[test]
     fn replace_active_box_in_frame_replaces_only_matching_oprefs() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(3, 2, 1);
         let mut frame = MIFrame::new(jitcode, 0);
         frame.int_regs[0] = Some(OpRef::int_op(7));
@@ -2174,6 +2189,7 @@ mod tests {
     /// Empty bank short-circuit: pyjitpl.py:248 `if not count: return`.
     #[test]
     fn replace_active_box_in_frame_returns_early_when_bank_empty() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(0, 1, 0);
         let mut frame = MIFrame::new(jitcode, 0);
         frame.ref_regs[0] = Some(OpRef::ref_op(7));
@@ -2189,6 +2205,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Type::Void")]
     fn replace_active_box_in_frame_void_type_panics() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(1, 1, 1);
         let mut frame = MIFrame::new(jitcode, 0);
         frame.int_regs[0] = Some(OpRef::int_op(7));
@@ -2197,6 +2214,7 @@ mod tests {
 
     #[test]
     fn make_result_of_lastop_stores_into_typed_slot() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(2, 2, 1);
         let mut frame = MIFrame::new(jitcode.clone(), 0);
 
@@ -2215,6 +2233,7 @@ mod tests {
 
     #[test]
     fn make_result_of_lastop_accepts_matching_recorded_resulttype() {
+        let _test_gil = crate::test_gil();
         // RPython `pyjitpl.py:260-265`: in non-translated builds the
         // assertion compares the resultbox kind against
         // `jitcode._resulttypes[frame.pc]`.  pyre's writer-side
@@ -2251,6 +2270,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "_resulttypes")]
     fn make_result_of_lastop_panics_on_recorded_resulttype_mismatch() {
+        let _test_gil = crate::test_gil();
         // Same writer setup as the matching variant — but the reader
         // passes `Ref` against a recorded `'i'`, which fires the
         // RPython `pyjitpl.py` assertion port.
@@ -2268,6 +2288,7 @@ mod tests {
 
     #[test]
     fn setup_resume_at_op_assigns_pc() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(0, 0, 0);
         let mut frame = MIFrame::new(jitcode.clone(), 0);
         frame.setup_resume_at_op(123);
@@ -2276,6 +2297,7 @@ mod tests {
 
     #[test]
     fn setup_call_with_empty_argboxes_only_resets_pc() {
+        let _test_gil = crate::test_gil();
         let jitcode = make_jitcode_with_regs(1, 1, 1);
         let mut frame = MIFrame::new(jitcode.clone(), 5);
         frame.pc = 42;
@@ -2288,6 +2310,7 @@ mod tests {
 
     #[test]
     fn setup_populates_constants_and_greenkey_inline() {
+        let _test_gil = crate::test_gil();
         let mut jitcode = make_jitcode_with_regs(1, 1, 1);
         {
             let jc = Arc::get_mut(&mut jitcode).expect("fresh Arc");
@@ -2323,6 +2346,7 @@ mod tests {
     /// OpRefs whose count matches `jitdriver_sd.num_green_args`.
     #[test]
     fn verify_green_args_accepts_constants_matching_num_greens() {
+        let _test_gil = crate::test_gil();
         use majit_ir::Type;
         let jd = crate::jitdriver::JitDriverStaticData::new(
             vec![("g0", Type::Int), ("g1", Type::Int)],
@@ -2336,6 +2360,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "expected 2 greens")]
     fn verify_green_args_rejects_wrong_count() {
+        let _test_gil = crate::test_gil();
         use majit_ir::Type;
         let jd = crate::jitdriver::JitDriverStaticData::new(
             vec![("g0", Type::Int), ("g1", Type::Int)],
@@ -2348,6 +2373,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is not a Const")]
     fn verify_green_args_rejects_non_const_opref() {
+        let _test_gil = crate::test_gil();
         use majit_ir::Type;
         let jd = crate::jitdriver::JitDriverStaticData::new(vec![("g0", Type::Int)], vec![]);
         // Plain OpRef::int_op(0) is in the operation namespace (no CONST_BIT) —

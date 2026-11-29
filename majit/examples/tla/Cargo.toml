@@ -13,3 +13,6 @@ majit-ir = { workspace = true }
 # `install_jitframe_gc` is compiled only with `gc_box` (`note_gc_box_installed`).
 majit-metainterp = { workspace = true, features = ["gc_box"] }
 majit-macros = { workspace = true }
+
+[dev-dependencies]
+majit-gc = { workspace = true }

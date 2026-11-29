@@ -553,6 +553,7 @@ mod simple_compile_view_tests {
 
     #[test]
     fn compile_views_borrow_the_recorded_operations_and_snapshots() {
+        let _test_gil = crate::test_gil();
         let trace = TreeLoop::with_snapshots(
             Vec::new(),
             vec![Op::new(OpCode::Finish, &[])],
@@ -1177,6 +1178,7 @@ mod byte_snapshot_map_tests {
 
     #[test]
     fn byte_snapshot_maps_match_materialized_maps() {
+        let _test_gil = crate::test_gil();
         let mut rec = Trace::new();
         let input = rec.record_input_arg(Type::Int);
         rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
@@ -1247,6 +1249,7 @@ mod byte_snapshot_map_tests {
 
     #[test]
     fn snapshot_roots_follow_map_buffers_into_optimizer() {
+        let _test_gil = crate::test_gil();
         let mut boxes = vec![Some(
             vec![SnapshotBox::typed(
                 OpRef::const_ptr(GcRef(0x1000)),
@@ -1275,6 +1278,7 @@ mod byte_snapshot_map_tests {
     /// index, and snapshot 0's pc is not snapshot 1's.
     #[test]
     fn byte_guard_numbers_resume_position_is_snapshot_byte_offset() {
+        let _test_gil = crate::test_gil();
         use crate::optimizeopt::OptContext;
 
         let mut rec = Trace::new();
@@ -1367,6 +1371,7 @@ mod byte_snapshot_map_tests {
     /// sequential id 1.
     #[test]
     fn optimize_loop_three_guards_fail_args_come_from_own_snapshot() {
+        let _test_gil = crate::test_gil();
         use crate::optimizeopt::optimizer::Optimizer;
         use std::sync::Arc;
 
@@ -24104,6 +24109,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn negative_section_pc_aborts_without_a_pc0_frame() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         let mut meta = MetaInterp::<()>::new(0);
         let jitcode = rvmprof_jitcode();
@@ -24125,6 +24131,7 @@ mod portal_resume_rebuild_tests {
     #[test]
     #[should_panic(expected = "jitcodes[5] index error")]
     fn missing_jitcode_index_panics() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         let mut meta = MetaInterp::<()>::new(0);
         let frames = [RebuiltFrame {
@@ -24145,6 +24152,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn resume_on_rvmprof_enter_emits_jit_rvmprof_code_zero() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         struct HookReset;
         impl Drop for HookReset {
@@ -24196,6 +24204,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn second_rebuild_from_resumedata_reseats_the_framestack() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         // resume.py `rebuild_from_resumedata` starts with
         // `self.framestack = []` then `newframe` per section. A second
@@ -24235,6 +24244,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn two_resume_sections_push_two_miframes() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         // resume.py rebuild_from_resumedata: newframe(jitcode) per section.
         let mut meta = MetaInterp::<()>::new(0);
@@ -24262,6 +24272,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn each_resume_section_enters_rvmprof_after_consume_boxes() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         // resume.py rebuild_from_resumedata: handle_rvmprof_enter_on_resume
         // after that section's consume_boxes, before the next section.
@@ -24315,6 +24326,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn virtual_ref_rebuilds_when_resume_data_is_attached_first() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         // resume.py rebuild_from_resumedata: ResumeDataBoxReader has
         // storage before consume_boxes; getvirtual_ptr records
@@ -24366,6 +24378,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn later_virtual_section_does_not_abort_after_rvmprof_enter() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         // resume.py rebuild_from_resumedata: getvirtual_ptr always
         // allocates, so a later TAGVIRTUAL cannot return false after
@@ -24470,6 +24483,7 @@ mod portal_resume_rebuild_tests {
 
     #[test]
     fn consume_boxes_reuses_getvirtual_ptr_box_on_second_walk() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         // resume.py `getvirtual_ptr`: one `virtuals_cache`; `allocate()`
         // fills it as soon as it has the object, before setfields.
@@ -24557,6 +24571,7 @@ mod portal_resume_rebuild_tests {
     #[test]
     #[should_panic(expected = "UNINITIALIZED is not a live-register box")]
     fn unassigned_live_slot_panics() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         let mut meta = MetaInterp::<()>::new(0);
         let jitcode = rvmprof_jitcode();
@@ -24582,6 +24597,7 @@ mod portal_resume_rebuild_tests {
     #[test]
     #[should_panic(expected = "write_an_int: register index 5 is past the frame")]
     fn liveness_index_past_register_file_panics() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         let mut meta = MetaInterp::<()>::new(0);
         let mut startpoints = indexmap::IndexSet::new();
@@ -24617,6 +24633,7 @@ mod portal_resume_rebuild_tests {
     /// live word (`cpu.get_ref_value` / `fail_values` after that allocate).
     #[test]
     fn consume_boxes_tagbox_bits_stale_after_virtual_alloc() {
+        let _test_gil = crate::test_gil();
         let _lock = lock_rebuild();
         const FROM_SPACE: i64 = 0x1000;
         const TO_SPACE: i64 = 0x2000;
@@ -24754,6 +24771,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn setup_snapshots_a_shared_effect_info_once() {
+        let _test_gil = crate::test_gil();
         let first = crate::call_descr::make_call_descr_with_effect(
             &[],
             majit_ir::Type::Void,
@@ -24806,12 +24824,14 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn bytecode_for_address_returns_none_when_empty() {
+        let _test_gil = crate::test_gil();
         let sd = MetaInterpStaticData::new();
         assert!(sd.bytecode_for_address(0xdeadbeef).is_none());
     }
 
     #[test]
     fn bytecode_for_address_returns_jitcode_when_registered() {
+        let _test_gil = crate::test_gil();
         let mut sd = MetaInterpStaticData::new();
         let j100 = make_jitcode_with_fnaddr(0x100);
         let j200 = make_jitcode_with_fnaddr(0x200);
@@ -24834,6 +24854,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn setup_indirectcalltargets_invalidates_cache() {
+        let _test_gil = crate::test_gil();
         let mut sd = MetaInterpStaticData::new();
         sd.setup_indirectcalltargets(vec![make_jitcode_with_fnaddr(0x100)]);
         assert!(sd.bytecode_for_address(0x100).is_some());
@@ -24847,6 +24868,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn build_indirectcall_dict_accepts_canonical_build_jitcodes() {
+        let _test_gil = crate::test_gil();
         // Same RPython dict semantics should work for the canonical
         // codewriter JitCode object graph too: the helper cares only
         // about shared object identity + `jitcode.fnaddr`.
@@ -24868,6 +24890,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn bytecode_for_address_helper_accepts_canonical_build_jitcodes() {
+        let _test_gil = crate::test_gil();
         // The actual `bytecode_for_address` lookup path should be reusable
         // with the canonical codewriter JitCode store too. This keeps the
         // fnaddr->jitcode semantics independent from the current runtime
@@ -24907,6 +24930,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn get_name_from_address_lazy_dict_build() {
+        let _test_gil = crate::test_gil();
         let mut sd = MetaInterpStaticData::new();
         sd.setup_list_of_addr2name(vec![(0x100, "alpha".into()), (0x200, "beta".into())]);
         assert_eq!(sd.get_name_from_address(0x100), "alpha");
@@ -24930,6 +24954,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_residual_or_indirect_call_falls_through_when_no_jitcode() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py — when bytecode_for_address misses, the
         // method returns Ok(self.do_residual_call_full(...)) instead of
         // raising ChangeFrame.
@@ -24971,6 +24996,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn force_start_tracing_names_the_cell_it_marked_not_the_bucket_hash() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
         // `JitCell(*greenargs)` stores the greens (`warmstate.py
         // bound_reached`). The typed force-start marks that cell, and the
@@ -25021,6 +25047,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn force_start_tracing_cell_with_a_resolved_miss_installs_a_new_cell() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
         // `warmstate.py bound_reached`: a door miss (`cell is None`) builds
         // `JitCell(*greenargs)` and installs it; it does not walk the chain
@@ -25079,6 +25106,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn force_start_tracing_refuses_when_compile_tracing_holds_the_recorder() {
+        let _test_gil = crate::test_gil();
         // Residual execution parks the recorder in `compile_tracing`, so
         // `is_tracing()` is false while `profiler_tracing_active` stays
         // true. A second `force_start_tracing` must not call
@@ -25125,6 +25153,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn force_start_tracing_keeps_the_entry_driver() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py compile_and_run_once binds self.jitdriver_sd from the
         // caller. Leftover active_jitdriver_sd from a later extra compile
         // must not remain the compiling driver of this function-entry.
@@ -25166,6 +25195,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn parked_compile_tracing_parks_a_nested_function_entry_fire() {
+        let _test_gil = crate::test_gil();
         // `with_trace_ctx_and_framestack` parks the recorder in
         // `compile_tracing` during residual calls. `warmstate.py
         // maybe_compile_and_run` still sees an outer MetaInterp tracing;
@@ -25210,6 +25240,7 @@ mod metainterp_static_data_tests {
     /// `finally`.
     #[test]
     fn consuming_the_trace_ctx_clears_the_marked_cell() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -25250,6 +25281,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn compile_loop_abort_does_not_set_dont_trace_here() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py disable_noninlinable_function is only ABORT_TOO_LONG.
         // compile.py compile_loop InvalidLoop / panic returns None and
         // aborted_tracing does not set JC_DONT_TRACE_HERE.
@@ -25313,6 +25345,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn abort_tracing_on_compiling_driver_logs_on_the_shared_runner_logger() {
+        let _test_gil = crate::test_gil();
         // rlib/rjitlog/rjitlog.py owns one JitLogger on the static data;
         // abort counts from every driver's cell land there.
         let mut meta = MetaInterp::<()>::new(0);
@@ -25346,6 +25379,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn extra_warm_state_shares_the_runner_jitcounter() {
+        let _test_gil = crate::test_gil();
         // warmstate.py `_compute_threshold` / `set_param_decay` read
         // `self.warmrunnerdesc.jitcounter` — one timetable on the runner.
         let mut meta = MetaInterp::<()>::new(0);
@@ -25390,6 +25424,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn maybe_compile_and_run_step_on_driver_ignores_sibling_compiled_loops() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py MetaInterp.get_procedure_token /
         // warmstate.py maybe_compile_and_run decide RunCompiled from
         // JitCell.get_procedure_token on that driver's WarmEnterState.
@@ -25451,6 +25486,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn maybe_compile_and_run_step_on_driver_enters_this_drivers_cell_token() {
+        let _test_gil = crate::test_gil();
         // `warmstate.py maybe_compile_and_run` reads
         // `cell.get_procedure_token()` after `comparekey` matched this
         // driver's cell. `history.py JitCellToken.outermost_jitdriver_sd`
@@ -25509,6 +25545,7 @@ mod metainterp_static_data_tests {
     /// filter — the cell lives on this driver's warmstate.
     #[test]
     fn maybe_compile_and_run_step_enters_a_live_token_without_compiled_code() {
+        let _test_gil = crate::test_gil();
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn allow(_args: &[majit_ir::Value]) -> bool {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -25581,6 +25618,7 @@ mod metainterp_static_data_tests {
     /// 3-tuple.
     #[test]
     fn maybe_compile_and_run_step_on_non_portal_driver_confirms_matched_cell_greens() {
+        let _test_gil = crate::test_gil();
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn allow(_args: &[majit_ir::Value]) -> bool {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -25636,6 +25674,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_residual_or_indirect_call_invokes_perform_call_on_hit() {
+        let _test_gil = crate::test_gil();
         // After registering an indirect-call target, the method must
         // route into perform_call (which raises ChangeFrame) instead of
         // falling through to do_residual_call_full — but only when the
@@ -25683,6 +25722,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_residual_or_indirect_call_skips_perform_call_for_non_const_funcbox() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2178 — non-Const funcbox must NOT be promoted to an
         // inlined call even when its concrete address matches a
         // registered indirect-call target.
@@ -25717,6 +25757,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn opimpl_virtual_ref_finish_accepts_const_null_replacement_after_escape() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `stop_tracking_virtualref` replaces the
         // tracked vref slot with CONST_NULL when a residual call forced
         // the vref.  The later `opimpl_virtual_ref_finish(box)` pops
@@ -25771,6 +25812,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_raises_done_with_this_frame_void_when_stack_exhausted() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2493-2496: result_type == VOID + resultbox is None
         // → raise DoneWithThisFrameVoid().
         let mut meta = MetaInterp::<()>::new(0);
@@ -25784,6 +25826,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_raises_done_with_this_frame_int_when_stack_exhausted_with_int_result() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2497-2498: result_type == INT → raise
         // DoneWithThisFrameInt(resultbox.getint()).
         // RPython parity: `compile_done_with_this_frame(resultbox)` reads
@@ -25819,6 +25862,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_raises_done_with_this_frame_ref_for_ref_result() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2499-2500.
         use crate::jitcode::JitArgKind;
         let mut meta = MetaInterp::<()>::new(0);
@@ -25832,6 +25876,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_raises_done_with_this_frame_float_for_float_result() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2501-2502.
         use crate::jitcode::JitArgKind;
         let mut meta = MetaInterp::<()>::new(0);
@@ -25849,6 +25894,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_uses_jitdriver_result_type_when_available() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2493 — `result_type = self.jitdriver_sd.result_type`.
         // The DoneWithThisFrame variant is determined by the active
         // jitdriver's declared return type, not by the resultbox kind.
@@ -25912,6 +25958,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn perform_call_pushes_frame_and_setup_call_writes_argboxes() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py perform_call → newframe → setup_call →
         // raise ChangeFrame.  After the call, framestack should have one
         // frame whose typed register banks reflect the argboxes.
@@ -25946,6 +25993,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_writes_result_into_caller_then_change_frame() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py — popframe + framestack[-1].make_result_of_lastop +
         // raise ChangeFrame.
         //
@@ -26001,6 +26049,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_void_return_skips_make_result_of_lastop() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::JitCodeBuilder;
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(0, 0);
@@ -26025,6 +26074,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_trace_abort_finishes_each_live_frame_without_replaying() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use crate::jitexc::JitException;
 
@@ -26108,6 +26158,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_trace_abort_preserves_pending_exception() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use crate::jitexc::JitException;
         // blackhole.py convert_and_run_from_pyjitpl distinguishes a caught
@@ -26188,6 +26239,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn cancel_tracing_blackhole_publishes_each_frame_vable() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use std::cell::RefCell;
 
@@ -26272,6 +26324,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn initialize_state_from_start_clears_and_seeds_framestack() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3266-3275 — start a fresh portal: framestack reset,
         // mainjitcode pushed, original_boxes copied via setup_call.
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
@@ -26307,6 +26360,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn seed_root_portal_frame_setup_call_writes_original_boxes() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py initialize_state_from_start: setup_call packs
         // greens then reds into the typed banks.
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
@@ -26363,6 +26417,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn begin_attempt_resets_constructor_fields_and_keeps_warmstate() {
+        let _test_gil = crate::test_gil();
         // warmstate.py bound_reached / compile.py
         // _trace_and_compile_from_bridge: each attempt is a new
         // MetaInterp. The long-lived object keeps warm_state.
@@ -26410,6 +26465,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn interpret_walks_the_seeded_root_portal_frame() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `_compile_and_run_once`: initialize_state_from_start
         // then interpret() on that framestack, no extra push/pop.
         use crate::BackEdgeAction;
@@ -26462,6 +26518,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn interpret_too_long_raises_switch_to_blackhole_and_prepares_segmenting() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `_interpret` `blackhole_if_trace_too_long` raises
         // `SwitchToBlackhole(ABORT_TOO_LONG)`. No inlined portal frame, so
         // that is `prepare_trace_segmenting` (`JC_FORCE_FINISH`).
@@ -26542,6 +26599,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn initialize_state_from_start_seeds_greenfield_virtualizable_box() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::JitArgKind;
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -26577,6 +26635,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_call_depth_bumps_for_jitdriver_jitcode_only() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2434/2466 — portal_call_depth ± 1 when the frame's
         // jitcode carries a jitdriver_sd; non-portal frames leave it
         // alone.
@@ -26634,6 +26693,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn build_allboxes_simple_case_no_prepend_box() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py _build_allboxes — without prepend_box, allboxes is just
         // [funcbox, *argboxes].
         use crate::BackEdgeAction;
@@ -26677,6 +26737,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn build_allboxes_with_prepend_box_places_it_first() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1963-1965 — prepend_box (e.g. condbox in
         // do_conditional_call) goes to slot 0.
         use crate::BackEdgeAction;
@@ -26718,6 +26779,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn build_allboxes_demuxes_bank_sorted_input_to_declaration_order() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1968-1991 — the three-counter demuxing loop pulls
         // each box from the bank that matches `descr.get_arg_types()`.
         // When `argboxes` arrives in bank-sorted layout (all ints
@@ -26778,6 +26840,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn build_allboxes_passes_through_declaration_order_input_unchanged() {
+        let _test_gil = crate::test_gil();
         // The demuxing loop degrades to a 1:1 walk when `argboxes`
         // already arrives in declaration order — pyre's BC encoder
         // produces this layout today, so the loop is exercised on
@@ -26835,6 +26898,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn jit_arg_kind_from_type_maps_int_ref_float_void() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::JitArgKind;
         assert_eq!(
             JitArgKind::from_type(majit_ir::Type::Int),
@@ -26860,6 +26924,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_not_in_trace_call_executes_void_helper_without_recording_ir() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py — execute the call (side effect happens)
         // and return Ok(None) when no exception was raised.  No IR ops
         // are emitted because `executor.execute_varargs` is the
@@ -26926,6 +26991,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_not_in_trace_call_returns_abort_escape_on_exception() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3687-3692 — if last_exc_value is set after the
         // call, raise SwitchToBlackhole(ABORT_ESCAPE).
         use crate::BackEdgeAction;
@@ -27014,6 +27080,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_varargs_call_f_routes_through_concrete_ptr_i64_bits() {
+        let _test_gil = crate::test_gil();
         // Float-arm ABI contract: every path that reaches the Float arm
         // (do_recursive_call → portal_runner_adr, force-virtual
         // do_residual_call_full) materialises `funcbox.2` as a function
@@ -27061,6 +27128,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_varargs_zeros_result_and_routes_through_execute_raised_on_exception() {
+        let _test_gil = crate::test_gil();
         // executor.py:52-78 — when the helper raises, the executor calls
         // `metainterp.execute_raised(e)` AND returns the type's neutral
         // zero (INT=0, REF=NULL, FLOAT=ZEROF, VOID ignored).  Pyre must
@@ -27108,6 +27176,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn count_ops_increments_by_kind_and_bumps_calls_only_on_call_recorded_ops() {
+        let _test_gil = crate::test_gil();
         // jitprof.py contract: `count_ops(opnum, kind)` bumps
         // `counters[kind]` by 1; if `kind == RECORDED_OPS` AND the op is
         // a CALL_*, also bumps `calls`.  Other (kind, opnum) pairs leave
@@ -27148,6 +27217,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn count_routes_abort_kinds_into_profiler_atomics_and_nv_kinds_into_their_buckets() {
+        let _test_gil = crate::test_gil();
         // jitprof.py — `count(reason)` bumps the matching
         // `Counters.*` atomic on `staticdata.profiler`.
         let meta = MetaInterp::<()>::new(0);
@@ -27170,6 +27240,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_and_record_varargs_bumps_ops_then_record_helper_bumps_recorded_ops() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py + 2658 contract: `execute_and_record_varargs`
         // bumps `OPS` before dispatch; `_record_helper_varargs` bumps
         // `RECORDED_OPS` (and `calls` when the op is a CALL_*).  Without
@@ -27206,6 +27277,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_residual_call_emits_call_i_for_regular_int_call() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2113-2115 — non-loopinvariant, non-force-virtual,
         // int-returning call → CALL_I via miframe_execute_varargs.
         use crate::BackEdgeAction;
@@ -27282,6 +27354,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_ll_raised_sets_last_exc_value_and_class_const_flag() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2745-2755 — last_exc_value = llexception;
         //                       class_of_last_exc_is_const = constant.
         let mut meta = MetaInterp::<()>::new(0);
@@ -27300,6 +27373,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_raised_forwards_to_execute_ll_raised() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2739-2743 — pyre callers pass the lowered
         // exception pointer directly; execute_raised forwards.
         let mut meta = MetaInterp::<()>::new(0);
@@ -27311,6 +27385,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn aborted_tracing_bumps_loops_aborted_counter() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2761/2786 — profiler.count(reason) + stats.aborted()
         // pyre's `count` routes every Counters.ABORT_* into
         // `loops_aborted` (reason-keyed split is a future expansion).
@@ -27324,6 +27399,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn aborted_tracing_clears_aborted_tracing_jitdriver_state() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2776-2785 — when aborted_tracing_jitdriver was
         // pre-set the abort fires the trace-too-long hook and
         // clears both fields.
@@ -27341,6 +27417,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn aborted_tracing_does_not_touch_jitdriver_when_unset() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         assert!(meta.aborted_tracing_jitdriver.is_none());
@@ -27351,6 +27428,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn try_tco_no_op_when_callee_is_portal_jitcode() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1279-1280 — `if self.jitcode.jitdriver_sd: return`.
         // A portal-jitcode callee never tail-call-optimizes — the
         // upstream invariant is that portal frames stay on the stack
@@ -27387,6 +27465,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn try_tco_no_op_when_framestack_has_only_one_frame() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1306-1307 — TCO needs a caller (framestack[-2]) to
         // remove.  Single-frame stack short-circuits.
         use crate::jitcode::JitCodeBuilder;
@@ -27419,6 +27498,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn record_result_of_call_pure_all_const_args_truncates_and_returns_const() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3568-3569 — all argboxes are constants, so the
         // CALL is removed (history.cut to the pre-call position) and a
         // ConstInt(resvalue) is returned in place of the op.
@@ -27512,6 +27592,7 @@ mod metainterp_static_data_tests {
     /// this pins.
     #[test]
     fn compile_tmp_callback_registers_its_token_with_the_memory_manager() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         // `warmspot.py` populates `portal_runner_adr`;
         // `pyjitpl.py:2274-2281` (`finish_setup_descrs_for_jitdrivers`) the
@@ -27567,6 +27648,7 @@ mod metainterp_static_data_tests {
     /// procedure token before considering runner availability.
     #[test]
     fn typed_assembler_token_returns_existing_token_without_portal_runner() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         let first = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
         assert_eq!(first.portal_runner_adr, 0);
@@ -27609,6 +27691,7 @@ mod metainterp_static_data_tests {
     /// lookup on the owning driver sees the compiled token.
     #[test]
     fn secondary_driver_assembler_token_stays_on_that_warmstate() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -27755,6 +27838,7 @@ mod metainterp_static_data_tests {
     /// secondary descriptor must see its own cell.
     #[test]
     fn secondary_driver_entry_uses_that_warmstate_not_leftover_active() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
 
         let mut meta = MetaInterp::<()>::new(0);
@@ -27905,6 +27989,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn on_back_edge_typed_ticks_the_descriptor_driver() {
+        let _test_gil = crate::test_gil();
         // warmstate.py maybe_compile_and_run ticks jitdriver_sd.warmstate.
         let mut meta = MetaInterp::<()>::new(1);
         extern "C" fn portal_runner_helper() -> i64 {
@@ -27955,6 +28040,7 @@ mod metainterp_static_data_tests {
     /// marked. `abort_trace_live` must not leave a secondary cell latched.
     #[test]
     fn abort_trace_live_clears_tracing_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
 
         let mut meta = MetaInterp::<()>::new(0);
@@ -28028,6 +28114,7 @@ mod metainterp_static_data_tests {
     /// on `self.jitdriver_sd.warmstate`.
     #[test]
     fn prepare_trace_segmenting_marks_the_compiling_driver_cell() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
 
         let mut meta = MetaInterp::<()>::new(0);
@@ -28079,6 +28166,7 @@ mod metainterp_static_data_tests {
     /// `self.jitdriver_sd.warmstate.can_inline_callable`.
     #[test]
     fn should_inline_honours_dont_trace_here_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -28121,6 +28209,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn should_inline_reads_max_unroll_recursion_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `_opimpl_recursive_call` compares the framestack
         // count to `memmgr.max_unroll_recursion`.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28161,6 +28250,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn compile_reads_enable_opts_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         // unroll.py Optimizer and compile.py CompileData read
         // enable_opts off jitdriver_sd.warmstate.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28197,6 +28287,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn compile_reads_vec_all_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         // compile.py compile_loop gates vectorization on
         // jitdriver_sd.warmstate.vec / vec_all / vec_cost.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28231,6 +28322,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn maybe_compile_and_run_reads_the_entry_driver() {
+        let _test_gil = crate::test_gil();
         // warmstate.py maybe_compile_and_run is bound on that driver's
         // WarmEnterState, not leftover portal slot 0.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28289,6 +28381,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_lookup_ignores_leftover_active() {
+        let _test_gil = crate::test_gil();
         // `warmstate.py maybe_compile_and_run` / `compile.py`
         // `ResumeFromInterpDescr.compile_and_attach` file the cell on the
         // entering driver's WarmEnterState. Production portal lookup is
@@ -28342,6 +28435,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn extra_driver_compile_is_visible_to_leftover_lookup() {
+        let _test_gil = crate::test_gil();
         // `compile.py compile_loop` / `ResumeFromInterpDescr.compile_and_attach`
         // file the cell on the compiling `jitdriver_sd.warmstate`. Extra-driver
         // compile leftover `active_jitdriver_sd` is that driver.
@@ -28408,6 +28502,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn function_entry_step_reads_the_entry_driver() {
+        let _test_gil = crate::test_gil();
         // warmstate.py maybe_compile_and_run with increment_function_threshold
         // is bound on that driver's WarmEnterState, not leftover portal slot 0.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28469,6 +28564,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn get_loop_token_reads_the_entry_driver() {
+        let _test_gil = crate::test_gil();
         // warmstate.py get_assembler_token is bound on that driver's
         // WarmEnterState, not leftover portal slot 0.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28515,6 +28611,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn occupied_back_edge_reads_the_entry_driver() {
+        let _test_gil = crate::test_gil();
         // warmstate.py maybe_compile_and_run occupied-cell lookup and
         // token read are bound on that driver's WarmEnterState.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28607,6 +28704,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn invalidate_loop_uses_the_compiling_driver_token() {
+        let _test_gil = crate::test_gil();
         // cpu.invalidate_loop(looptoken) runs on the token filed on
         // jitdriver_sd.warmstate, the same cell get_procedure_token reads.
         let mut meta = MetaInterp::<()>::new(0);
@@ -28673,6 +28771,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn invalidate_loop_on_driver_revokes_driver2_not_driver0() {
+        let _test_gil = crate::test_gil();
         // A generatorentry (jd2) GUARD_NOT_INVALIDATED failure must revoke
         // that driver's cell, not leftover portal slot 0 with the same
         // green key (`compile.py _trace_and_compile_from_bridge`
@@ -28745,6 +28844,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_assembler_keepalive_uses_the_entry_driver() {
+        let _test_gil = crate::test_gil();
         // warmstate.py execute_assembler ticks
         // warmrunnerdesc.memory_manager for the token it just ran.
         // Leftover active_jitdriver_sd after a secondary compile must
@@ -28806,6 +28906,7 @@ mod metainterp_static_data_tests {
     /// `warmrunnerdesc.memory_manager` every driver shares.
     #[test]
     fn compile_loop_keep_alive_uses_the_compiling_driver_memmgr() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -28849,6 +28950,7 @@ mod metainterp_static_data_tests {
     /// `jitdriver_sd.warmstate`. Production entry stays on driver 0.
     #[test]
     fn has_compiled_targets_reads_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -28927,6 +29029,7 @@ mod metainterp_static_data_tests {
     /// `jitdriver_sd.warmstate`, not the leftover primary table.
     #[test]
     fn closing_greens_are_resolved_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -28967,6 +29070,7 @@ mod metainterp_static_data_tests {
     /// `jitdriver_sd.warmstate`. A later extra slot inherits the live value.
     #[test]
     fn set_param_none_propagates_trace_limit_to_secondary_warmstate() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -29025,6 +29129,7 @@ mod metainterp_static_data_tests {
     /// `warmrunnerdesc.memory_manager` owns, whichever driver compiled it.
     #[test]
     fn try_to_free_some_loops_ages_the_compiling_driver_memmgr() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -29077,6 +29182,7 @@ mod metainterp_static_data_tests {
     /// driver's loops.
     #[test]
     fn release_all_driver_loops_clears_the_compiling_driver_memmgr() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -29125,6 +29231,7 @@ mod metainterp_static_data_tests {
     /// token through `set_param(None, ...)` before a later ValueError.
     #[test]
     fn set_user_param_none_broadcasts_prefix_before_error() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -29164,6 +29271,7 @@ mod metainterp_static_data_tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "portal_runner_adr is 0")]
     fn do_recursive_call_panics_when_portal_runner_adr_is_zero() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -29205,6 +29313,7 @@ mod metainterp_static_data_tests {
     #[test]
     #[should_panic(expected = "is not a Const")]
     fn do_recursive_call_panics_when_greens_contain_non_const() {
+        let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
         use crate::jitcode::JitArgKind;
         let mut meta = MetaInterp::<()>::new(0);
@@ -29252,6 +29361,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_recursive_call_emits_call_via_portal_runner_adr() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py do_recursive_call — portal_runner_adr → funcbox → CALL_*
         // routed through do_residual_call's regular branch (no
         // assembler_call).
@@ -29312,6 +29422,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_conditional_call_emits_cond_call_when_not_is_value() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2137-2139 — is_value=False → COND_CALL (void).
         use crate::BackEdgeAction;
         use crate::jitcode::JitArgKind;
@@ -29377,6 +29488,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_conditional_call_emits_cond_call_value_int_when_is_value() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2141-2146 — is_value=True + Int result → COND_CALL_VALUE_I.
         // RPython's record_result_of_call_pure also folds COND_CALL_VALUE
         // when all normalized args (`argboxes[1..]`, skipping condbox) are
@@ -29449,6 +29561,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn do_residual_call_emits_call_may_force_for_force_virtual_path() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2007-2083 — forces_virtual path emits
         // CALL_MAY_FORCE_I via direct_call_may_force followed by a
         // GUARD_NOT_FORCED.  The call's concrete result is the
@@ -29509,6 +29622,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn miframe_execute_varargs_clears_exception_and_records_call_when_no_exc() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1942-1957 — without an exception, the call records
         // a CallI op and assert_no_exception passes.
         use crate::BackEdgeAction;
@@ -29574,6 +29688,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_and_record_varargs_returns_op_and_resvalue_for_int_call() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py _all_constants_varargs — record CallI op with the descr and
         // return (OpRef, resvalue) computed from
         // executor.execute_varargs.
@@ -29645,6 +29760,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn execute_and_record_varargs_returns_none_for_void_call() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2662-2663 — `if op.type != 'v': return op` →
         // void calls return None even though the IR op is recorded.
         use crate::BackEdgeAction;
@@ -29695,6 +29811,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn clear_exception_resets_last_exc_value_to_zero() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py attach_debug_info — `self.last_exc_value = lltype.nullptr(...)`
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -29705,6 +29822,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_clears_last_exc_value_per_pyjitpl_2481() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2481 — `self.last_exc_value = lltype.nullptr(...)`.
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -29715,6 +29833,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn handle_possible_overflow_error_records_guard_overflow_when_flag_set() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1882-1886 — ovf_flag → GUARD_OVERFLOW + pc=label, return None
         use crate::jitcode::JitCodeBuilder;
         let mut meta = MetaInterp::<()>::new(0);
@@ -29770,6 +29889,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn handle_possible_overflow_error_records_guard_no_overflow_when_flag_unset() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:1888-1890 — !ovf_flag → GUARD_NO_OVERFLOW, return resbox
         use crate::BackEdgeAction;
         let mut meta = MetaInterp::<()>::new(0);
@@ -29805,6 +29925,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn handle_possible_exception_emits_guard_no_exception_when_value_zero() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3394-3395 — last_exc_value == 0 → GUARD_NO_EXCEPTION.
         use crate::BackEdgeAction;
         let mut meta = MetaInterp::<()>::new(0);
@@ -29853,6 +29974,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn handle_possible_exception_emits_guard_exception_when_value_set() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3381-3392 — last_exc_value != 0 → GUARD_EXCEPTION
         // followed by finishframe_exception().
         use crate::BackEdgeAction;
@@ -29924,6 +30046,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn handle_possible_exception_uses_const_ref_when_class_is_const() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3386-3387 — when class_of_last_exc_is_const is set
         // before the call, last_exc_box is `ConstPtr(val)`, NOT the
         // guard op's box. Pyre uses `const_ref(val)` as the orthodox
@@ -29999,6 +30122,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_jumps_to_current_frame_catch_handler() {
+        let _test_gil = crate::test_gil();
         let (jitcode, target) = make_catch_exception_jitcode();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -30023,6 +30147,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn interpret_abort_snaps_mid_instruction_cursor_to_the_opcode() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.set_name("interpret_abort_pc");
         builder.load_const_i_value(1, 0);
@@ -30064,6 +30189,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_pops_callee_then_jumps_to_caller_handler() {
+        let _test_gil = crate::test_gil();
         let (caller, target) = make_catch_exception_jitcode();
         let callee = std::sync::Arc::new(crate::jitcode::JitCodeBuilder::new().finish());
 
@@ -30093,6 +30219,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_jumps_to_catch_handler() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut jitcode = crate::jitcode::JitCodeBuilder::new().finish();
@@ -30113,6 +30240,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_skips_live_prefix_before_catch_handler() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut jitcode = crate::jitcode::JitCodeBuilder::new().finish();
@@ -30142,6 +30270,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_pops_frames_without_handler() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2533-2538: when the unwind drains every frame
         // without finding a `catch_exception`, finishframe_exception runs
         // `compile_exit_frame_with_exception(self.last_exc_box)` then
@@ -30165,6 +30294,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn finishframe_exception_pops_callee_then_catches_in_caller() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2506-2529 — cross-frame walk: callee raises,
         // current frame has no catch_exception, outer frame does.
         // Expected: popframe() drops the callee, then BC_CATCH_EXCEPTION
@@ -30205,6 +30335,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn handle_possible_exception_routes_cross_frame_to_caller_handler() {
+        let _test_gil = crate::test_gil();
         // End-to-end: pyjitpl.py:3380-3395. An exception is pending
         // (`last_exc_value != 0`), the callee has no handler, the
         // caller does. handle_possible_exception must:
@@ -30299,6 +30430,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn assert_no_exception_passes_when_value_zero() {
+        let _test_gil = crate::test_gil();
         let meta = MetaInterp::<()>::new(0);
         meta.assert_no_exception();
     }
@@ -30307,6 +30439,7 @@ mod metainterp_static_data_tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "MetaInterp.assert_no_exception")]
     fn assert_no_exception_panics_when_value_set() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         meta.last_exc_value = 0xdead;
@@ -30315,6 +30448,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn call_ids_pushes_current_call_id_on_portal_newframe() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2435 self.call_ids.append(self.current_call_id)
         // pyjitpl.py:2442 self.current_call_id += 1
         // pyjitpl.py popframe → self.call_ids.pop()
@@ -30348,6 +30482,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn call_ids_untouched_for_non_portal_jitcode() {
+        let _test_gil = crate::test_gil();
         use crate::jitcode::JitCodeBuilder;
 
         let mut meta = MetaInterp::<()>::new(0);
@@ -30365,6 +30500,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn initialize_state_from_start_seeds_portal_call_depth_to_zero() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3268-3272 — set portal_call_depth = -1, push the
         // portal mainjitcode (which bumps it to 0), then assert == 0.
         use crate::jitcode::JitCodeBuilder;
@@ -30382,6 +30518,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn is_main_jitcode_returns_false_for_non_portal_jitcode() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut jc = crate::jitcode::JitCodeBuilder::new().finish();
@@ -30410,6 +30547,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn is_main_jitcode_returns_true_for_recursive_portal_jitcode() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
@@ -30432,6 +30570,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_log_uses_the_jitcode_owner_with_two_recursive_drivers() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut first = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
@@ -30464,6 +30603,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn push_portal_trace_position_pairs_are_sized_by_find_biggest_function() {
+        let _test_gil = crate::test_gil();
         // The walker's two calls land as one balanced start/end pair, which is
         // the shape `find_biggest_function` walks. A retired log drops both.
         let (mut meta, jc) = meta_with_recursive_portal();
@@ -30507,6 +30647,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn enter_portal_frame_records_const_int_pair() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2455 — history.record2(rop.ENTER_PORTAL_FRAME,
         // ConstInt(jd_no), ConstInt(unique_id), None)
         use crate::BackEdgeAction;
@@ -30550,6 +30691,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn newframe_records_unique_id_from_the_driver_hook() {
+        let _test_gil = crate::test_gil();
         // warmstate.py get_unique_id(greenkey) unwraps the greens; the hash
         // is not the unique id.
         fn hook(greens: &[i64]) -> i64 {
@@ -30581,6 +30723,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn leave_portal_frame_records_const_int_jd_no() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2459 — history.record1(rop.LEAVE_PORTAL_FRAME, ConstInt(jd_no), None)
         use crate::BackEdgeAction;
         let mut meta = MetaInterp::<()>::new(0);
@@ -30619,6 +30762,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn newframe_and_popframe_use_jitdriver_sd_index_for_portal_ops() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2440-2441 / 2467:
         // enter/leave portal ops receive jitcode.jitdriver_sd.index, not
         // a hard-coded portal slot.
@@ -30679,6 +30823,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_trace_positions_records_enter_and_exit_for_main_jitcode() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py / 2470-2472 — newframe appends
         // (jd_no, Some(greenkey), trace_position); popframe appends
         // (jd_no, None, trace_position) on the matching exit.
@@ -30745,6 +30890,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn newframe_appends_when_history_is_parked_in_compile_tracing() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `newframe` reads `self.history.get_trace_position()`.
         // FBW parks that recorder in `compile_tracing`; without reading
         // that slot the log stays empty and `find_biggest_function` cannot
@@ -30769,6 +30915,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_trace_positions_skips_non_recursive_jitdriver() {
+        let _test_gil = crate::test_gil();
         // is_main_jitcode requires jd.is_recursive — non-recursive portals
         // must not append to portal_trace_positions.
         use crate::BackEdgeAction;
@@ -30871,6 +31018,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn find_biggest_function_sizes_a_callee_that_already_returned() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py find_biggest_function. The frame that grew the trace is usually one
         // that returned before the limit was crossed; `portal_trace_positions`
         // keeps both of its entries, so the walk can still size it. The
@@ -30898,6 +31046,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn find_biggest_function_measures_an_open_frame_against_the_current_position() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `if start_stack:` — a frame the overflow
         // interrupted has no closing entry, so its size is measured against
         // where the trace stopped.
@@ -30919,6 +31068,7 @@ mod metainterp_static_data_tests {
     #[test]
     #[should_panic(expected = "an open portal trace frame requires its live history")]
     fn find_biggest_function_requires_history_for_an_open_frame() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `MetaInterp.find_biggest_function` cannot measure an
         // open frame after its recorder has been discarded.
         let (mut meta, jc) = meta_with_recursive_portal();
@@ -30940,6 +31090,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn find_biggest_function_reads_history_parked_in_compile_tracing() {
+        let _test_gil = crate::test_gil();
         // `with_trace_ctx_and_framestack` parks `self.history` in
         // `compile_tracing`. pyjitpl.py `find_biggest_function` still
         // measures an open frame against that live cursor.
@@ -30960,6 +31111,7 @@ mod metainterp_static_data_tests {
     #[test]
     #[should_panic(expected = "portal trace close without an opening frame")]
     fn find_biggest_function_rejects_an_unmatched_close() {
+        let _test_gil = crate::test_gil();
         let (mut meta, _) = meta_with_recursive_portal();
         start_tracing(&mut meta);
         let pos = meta.trace_ctx().unwrap().get_trace_position();
@@ -30969,6 +31121,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn find_biggest_function_is_none_without_an_inlined_portal_frame() {
+        let _test_gil = crate::test_gil();
         // The root frame carries no greenkey, so a trace that inlined nothing
         // leaves the log empty and the caller takes the segmenting arm.
         let (mut meta, _jc) = meta_with_recursive_portal();
@@ -30985,6 +31138,7 @@ mod metainterp_static_data_tests {
     /// `maybe_compile_and_run` still finds an already-compiled portal loop.
     #[test]
     fn blackhole_if_trace_too_long_disables_the_inlined_callee_not_the_portal() {
+        let _test_gil = crate::test_gil();
         use crate::warmstate::JcFlags;
         use majit_ir::{GreenKey, Type};
 
@@ -31123,6 +31277,7 @@ mod metainterp_static_data_tests {
     /// `maybe_compile_and_run` able to enter the portal cell.
     #[test]
     fn blackhole_if_trace_too_long_names_shaped_abort_keeps_portal_compilable() {
+        let _test_gil = crate::test_gil();
         use majit_ir::{GreenKey, Type};
 
         // Threshold must be nonzero: `maybe_compile_and_run` returns at once
@@ -31215,6 +31370,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn portal_trace_positions_are_rearmed_for_each_trace() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py. Upstream builds a MetaInterp per tracing attempt;
         // pyre re-arms the log instead. Without it the `= None` that
         // `blackhole_trace_too_long_slow` writes would retire the log for the
@@ -31242,6 +31398,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn enter_leave_portal_frame_no_op_when_not_tracing() {
+        let _test_gil = crate::test_gil();
         // Without an active TraceCtx the named entry must not panic and
         // must not record anything.
         let mut meta = MetaInterp::<()>::new(0);
@@ -31252,6 +31409,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn reset_framestack_for_failure_empties_the_stack() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3403 `self.framestack = []` invariant before
         // resume.rebuild_from_resumedata repopulates frames.
         use crate::jitcode::JitCodeBuilder;
@@ -31266,6 +31424,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn popframe_invokes_cleanup_registers_on_popped_frame() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py: frame.cleanup_registers().  The popped frame
         // is dropped so we cannot inspect it directly, but we can
         // observe the side effect by pushing a frame, mutating its
@@ -31282,6 +31441,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn change_frame_implements_error() {
+        let _test_gil = crate::test_gil();
         let cf = ChangeFrame;
         // Confirm the unit type prints as expected and is usable as
         // a Rust error (mirrors RPython's `raise ChangeFrame`).
@@ -31291,6 +31451,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn setup_insns_populates_opcode_names() {
+        let _test_gil = crate::test_gil();
         let mut sd = MetaInterpStaticData::new();
         let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
         insns.insert("foo".to_string(), 0u8);
@@ -31303,6 +31464,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn setup_insns_caches_opcode_ids_or_minus_one() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:2236-2243: each cached id is `insns.get(...) ?? -1`.
         let mut sd = MetaInterpStaticData::new();
         let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
@@ -31327,6 +31489,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn setup_insns_leaves_missing_opcode_ids_at_minus_one() {
+        let _test_gil = crate::test_gil();
         let mut sd = MetaInterpStaticData::new();
         let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
         insns.insert("foo".to_string(), 0u8);
@@ -31343,6 +31506,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn metainterpstaticdata_new_initializes_op_ids_to_minus_one() {
+        let _test_gil = crate::test_gil();
         let sd = MetaInterpStaticData::new();
         assert_eq!(sd.op_live, -1);
         assert_eq!(sd.op_goto, -1);
@@ -31356,6 +31520,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn install_blackhole_builder_constructor_rebinds_cpu() {
+        let _test_gil = crate::test_gil();
         fn empty() -> crate::blackhole::BlackholeInterpBuilder {
             crate::blackhole::BlackholeInterpBuilder::new()
         }
@@ -31372,6 +31537,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn metainterp_install_canonical_liveness_publishes_asm_bytes() {
+        let _test_gil = crate::test_gil();
         // Narrow analogue of `metainterp_finish_setup_publishes_canonical_liveness`
         // that exercises the `install_canonical_liveness` lifecycle hook.
         // pyjitpl.py `self.liveness_info = "".join(asm.all_liveness)`
@@ -31465,6 +31631,7 @@ mod metainterp_static_data_tests {
     #[test]
     #[should_panic(expected = "called after `staticdata` was cloned")]
     fn metainterp_install_canonical_liveness_panics_after_staticdata_clone() {
+        let _test_gil = crate::test_gil();
         // Same single-owner invariant as `finish_setup`: once
         // `staticdata` is shared, the hook must fail loudly rather
         // than silently no-op or clobber a shared snapshot.
@@ -31478,6 +31645,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn register_jitdriver_sd_stamps_index_back() {
+        let _test_gil = crate::test_gil();
         // call.py:46-47 `jd.index = idx` — index written back into the
         // descriptor at registration time, not left None.
         let mut meta = MetaInterp::<()>::new(0);
@@ -31509,6 +31677,7 @@ mod metainterp_static_data_tests {
     #[cfg(feature = "__execute-stage-probe")]
     #[test]
     fn the_clock_floor_measures_the_pair_and_not_the_counters_tick() {
+        let _test_gil = crate::test_gil();
         let floor = super::execute_stage_clock_floor_ns();
         assert!(
             floor > 0.0,
@@ -31526,6 +31695,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn register_jitdriver_sd_replaces_translation_placeholder() {
+        let _test_gil = crate::test_gil();
         // RPython's CallControl owns one list throughout translation, so the
         // first real driver keeps jdindex=0.  pyre creates an empty slot early
         // for translation metadata; registration must fill that slot instead
@@ -31556,6 +31726,7 @@ mod metainterp_static_data_tests {
 
     #[test]
     fn virtualizable_info_does_not_borrow_sibling_when_novable_driver_is_elected() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `vinfo = self.jitdriver_sd.virtualizable_info`:
         // `generatorentry_driver` / `unpackiterable_driver` carry none.
         // A registered sibling with vinfo (jd0) must not leak into that
@@ -31654,6 +31825,7 @@ mod tests {
 
     #[test]
     fn test_retrace_inputarg_boxes_preserves_exported_identity() {
+        let _test_gil = crate::test_gil();
         let (exported, exported_root) =
             crate::history::test_support::bound_inputarg_operand(Type::Int, 17);
         let (same_position_decoy, _decoy_root) =
@@ -31669,6 +31841,7 @@ mod tests {
 
     #[test]
     fn compute_next_global_opref_skips_constant_and_none_args() {
+        let _test_gil = crate::test_gil();
         let arena = majit_ir::CompileArena::new();
         let producer = OpRc::new(Op::new(OpCode::SameAsI, &[]));
         producer.pos().set(OpRef::op_typed(4, Type::Int));
@@ -31701,6 +31874,7 @@ mod tests {
     /// `borrow_mut` covers only that pop, so the nested resume does not panic.
     #[test]
     fn nested_resume_acquires_from_the_same_builder() {
+        let _test_gil = crate::test_gil();
         let sd = MetaInterpStaticData::new();
         let outer = sd.blackholeinterpbuilder.borrow_mut().acquire_interp();
         let nested = sd.blackholeinterpbuilder.borrow_mut().acquire_interp();
@@ -31711,6 +31885,7 @@ mod tests {
 
     #[test]
     fn blackholeinterpbuilder_nested_uses_the_installed_constructor() {
+        let _test_gil = crate::test_gil();
         fn marker() -> crate::blackhole::BlackholeInterpBuilder {
             let mut builder = default_blackhole_builder();
             builder.op_live = 7;
@@ -31790,6 +31965,7 @@ mod tests {
 
     #[test]
     fn default_issubclass_uses_active_gc_subclass_ranges() {
+        let _test_gil = crate::test_gil();
         let _guard = majit_gc::override_gc_guard_hooks_for_test(majit_gc::ActiveGcGuardHooks {
             subclass_range: Some(test_subclass_range),
             ..Default::default()
@@ -31806,6 +31982,7 @@ mod tests {
     /// InputArg must stay a Const — do not reverse-map by address.
     #[test]
     fn snapshot_tagged_const_ref_does_not_remap_to_inputarg_by_address() {
+        let _test_gil = crate::test_gil();
         let probe = 0usize;
         let stack_addr = std::ptr::addr_of!(probe) as usize;
         let ia = majit_ir::InputArgRc::new(InputArg::new_ref(0));
@@ -31821,6 +31998,7 @@ mod tests {
 
     #[test]
     fn walk_partial_trace_refs_forwards_inline_const_ptr_in_op_args() {
+        let _test_gil = crate::test_gil();
         // history.py `ConstPtr.value` parity: an inline-Const Ref
         // stored in `op.args[j]` is the canonical forwardable Ref site
         // after the producer cutover. A minor collection between
@@ -31858,6 +32036,7 @@ mod tests {
 
     #[test]
     fn walk_partial_trace_refs_forwards_inline_const_ptr_in_fail_args() {
+        let _test_gil = crate::test_gil();
         // history.py:314 + resoperation.py guard fail_args parity:
         // guard ops carry `fail_args` (the resume-side live values).
         // After the cutover, an inline ConstPtr in fail_args must
@@ -31888,6 +32067,7 @@ mod tests {
     /// Const objects in args after the minting optimizer arena drops.
     #[test]
     fn partial_trace_new_keeps_const_args_after_source_arena_drop() {
+        let _test_gil = crate::test_gil();
         let partial = {
             let source = majit_ir::CompileArena::new();
             let op = mk_op(
@@ -31926,6 +32106,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_inline_const_ptr() {
+        let _test_gil = crate::test_gil();
         // history.py `ConstPtr.value` parity for the in-progress
         // recorder: a minor collection during tracing must forward
         // `OpRef::ConstPtr` table slots stored in the active
@@ -31960,6 +32141,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_merge_point_vable_ptr() {
+        let _test_gil = crate::test_gil();
         // `MergePoint.vable_ptr` is the concrete
         // `original_boxes[index_of_virtualizable]` word. A minor while the
         // merge point is reachable writes the forwarded address back.
@@ -31994,6 +32176,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_refreshes_miframe_ref_mirrors() {
+        let _test_gil = crate::test_gil();
         // `RefOp.getref_base` / `InputArgRef.getref_base` read the value
         // off the box in the register (`history.py`).
         let mut meta = MetaInterp::<()>::new(0);
@@ -32019,6 +32202,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_op_value_ref() {
+        let _test_gil = crate::test_gil();
         // Materialized-ops path (`trb is none`): the recorder stamps the
         // concrete runtime result onto `Op.value` (`set_concrete_at`). A
         // minor collection during tracing must forward a `Value::Ref`
@@ -32065,6 +32249,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_carrier_recipe_ref() {
+        let _test_gil = crate::test_gil();
         // `ReconstructRecipe::concrete_r` copies the resume ref. While the
         // carrier is still on the trace, a minor has to move that word; a
         // null slot and a non-ref stay put.
@@ -32121,6 +32306,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_inputarg_value_ref() {
+        let _test_gil = crate::test_gil();
         // `set_concrete_at` also stamps `Value::Ref` onto recorder
         // InputArgs (loop / bridge entry args), reached only through this
         // walker since an InputArg has no args / fail_args to forward.
@@ -32144,6 +32330,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_snapshot_const_ptr() {
+        let _test_gil = crate::test_gil();
         // `get_list_of_active_snapshot_boxes` stores a constant ref as a
         // const_ptr_table index (`history.py` `ConstPtr`). The vable / vref
         // lists can hold an inline `ConstPtr` operand. Both accumulate across
@@ -32209,6 +32396,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_virtualref_boxes() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `MetaInterp.virtualref_boxes` holds `[virtualbox, vrefbox]`
         // Box pairs; the `.1` word is `getref_base()` of the concrete vref.
         let mut meta = MetaInterp::<()>::new(0);
@@ -32244,6 +32432,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_noop_when_not_tracing() {
+        let _test_gil = crate::test_gil();
         // When `MetaInterp.tracing` is `None`, the walker is a no-op;
         // pyjitpl.py only creates `History()` while tracing is
         // active.
@@ -32254,6 +32443,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_stored_greenkey_refs() {
+        let _test_gil = crate::test_gil();
         // history.py `ConstPtr.value`: portal log, frame greenkey, and
         // merge-point keys hold copied Ref addresses.
         let mut meta = MetaInterp::<()>::new(0);
@@ -32353,6 +32543,7 @@ mod tests {
 
     #[test]
     fn simple_optimizer_resume_memo_forwards_before_guard_publication() {
+        let _test_gil = crate::test_gil();
         // resume.py ResumeDataVirtualAdder.finish allocates rd_numb before
         // handing memo.consts to the guard; the optimizer owns it meanwhile.
         let mut meta = MetaInterp::<()>::new(0);
@@ -32395,6 +32586,7 @@ mod tests {
     /// so a collection in that window still forwards the pool.
     #[test]
     fn compile_resume_memos_keep_the_pool_after_optimizer_drop() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -32430,6 +32622,7 @@ mod tests {
 
     #[test]
     fn walk_compile_snapshot_refs_forwards_parked_slots() {
+        let _test_gil = crate::test_gil();
         // `park_attempt` stashes `compile_snapshot_refs` while a nested
         // attempt runs. `compile_snapshot_root_walker_area` still has to
         // forward those parked ConstPtr slots (`history.py` ConstPtr.value).
@@ -32463,6 +32656,7 @@ mod tests {
     /// `compile_vable_root`, and `compile_live_op_roots`.
     #[test]
     fn parked_attempt_compile_holders_are_walked() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -32629,6 +32823,7 @@ mod tests {
     /// reads the survivor.
     #[test]
     fn compile_vable_anchor_resolves_forwarded_frame_length() {
+        let _test_gil = crate::test_gil();
         let dead_array = Box::leak(Box::new(VableLen { len: 4 }));
         let live_array = Box::leak(Box::new(VableLen { len: 7 }));
         let dead = Box::leak(Box::new(VableFrame { arr: dead_array }));
@@ -32672,6 +32867,7 @@ mod tests {
     /// the published index, and dropping the compile guard releases it.
     #[test]
     fn compile_vable_anchor_index_moves_only_on_snapshot_walk() {
+        let _test_gil = crate::test_gil();
         // Distinct from `recorder` 0x96E2_5/6000 intern keys.
         let dead = GcRef(0x96E3_5100);
         let live = GcRef(0x96E3_6100);
@@ -32722,6 +32918,7 @@ mod tests {
     /// forward the slot; dropping the guard releases it.
     #[test]
     fn compile_live_op_vec_forwards_on_snapshot_walk() {
+        let _test_gil = crate::test_gil();
         // Distinct from `pyjitpl::frame` 0x96E4_A100 intern keys.
         let dead = GcRef(0x96E3_9100);
         let live = GcRef(0x96E3_A100);
@@ -32770,6 +32967,7 @@ mod tests {
     /// a stale `self.struct` and raises `InvalidLoop`.
     #[test]
     fn compile_live_op_vec_forwards_quasiimmut_descr() {
+        let _test_gil = crate::test_gil();
         #[derive(Debug)]
         struct Handle;
         impl majit_ir::QuasiImmutHandle for Handle {
@@ -32836,6 +33034,7 @@ mod tests {
     /// That word lives in `compile_vable_root` so the same walker can move it.
     #[test]
     fn compile_vable_anchor_cut_addr_moves_on_snapshot_walk() {
+        let _test_gil = crate::test_gil();
         let dead = GcRef(0x96E3_7100);
         let live = GcRef(0x96E3_8100);
         let mut meta = MetaInterp::<()>::new(0);
@@ -32870,6 +33069,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_heapcache_key_box() {
+        let _test_gil = crate::test_gil();
         // heapcache.py `CacheEntry.cache_anything` keys are Boxes; a
         // non-constant from_ref_box that is not in registers_r still has
         // `_resref` that the collector must forward.
@@ -32905,6 +33105,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_quasiimmut_seen_box() {
+        let _test_gil = crate::test_gil();
         // heapcache.py `CacheEntry.quasiimmut_seen` holds the Box objects
         // `quasi_immut_now_known` recorded. A non-constant entry is a live
         // FrontendOp whose `_resref` must be forwarded.
@@ -32930,6 +33131,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_heapc_deps_transitively() {
+        let _test_gil = crate::test_gil();
         // history.py `RefFrontendOp._heapc_deps`: A → B → C. Only A is in
         // registers_r; B and C are value-slot FrontendOps. The worklist
         // must forward C's `_resref`.
@@ -32981,6 +33183,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_bridge_carrier_recipe_boxes() {
+        let _test_gil = crate::test_gil();
         // resume.py `rebuild_from_resumedata` puts each resumed frame on
         // `metainterp.framestack`. A drained carrier's recipes are those
         // frames, so their register boxes are roots, and the recipe's
@@ -33033,6 +33236,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_merge_point_boxes() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `reached_loop_header` stores `live_arg_boxes` on
         // `current_merge_points`. A Ref box that lives only there still
         // has `_resref` to forward.
@@ -33068,6 +33272,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_before_virtualizable_sync() {
+        let _test_gil = crate::test_gil();
         // `walk_virtualizable_value_refs` rereads the identity box's
         // concrete to sync `virtualizable_heap_ptr`. That `_resref` must
         // already have been forwarded, so a value-slot identity (not an
@@ -33104,6 +33309,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_active_last_exc_value_and_box() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `MetaInterp.__init__` `self.last_exc_value` is an
         // ordinary `OBJECTPTR` GC field; `handle_possible_exception`
         // stores `last_exc_box = ConstPtr(val)` of the same object.
@@ -33128,6 +33334,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_parked_last_exc_value_and_box() {
+        let _test_gil = crate::test_gil();
         // `park_attempt` stashes the outer `last_exc_value` /
         // `last_exc_box` while a nested attempt runs. A minor
         // collection in that window must forward the parked slots so
@@ -33157,6 +33364,7 @@ mod tests {
 
     #[test]
     fn walk_active_trace_refs_forwards_abort_snapshot_refs() {
+        let _test_gil = crate::test_gil();
         // history.py `RefFrontendOp`: abort snapshots keep typed Values so
         // the extra-root walker can forward Ref elements.
         let mut meta = MetaInterp::<()>::new(0);
@@ -33191,6 +33399,7 @@ mod tests {
     /// it None), so inner and outer values must not leak across park/restore.
     #[test]
     fn park_attempt_isolates_speculative_cut_owned_key() {
+        let _test_gil = crate::test_gil();
         const OUTER_KEY: u64 = 0x0A11;
         const INNER_KEY: u64 = 0x1B22;
         let mut meta = MetaInterp::<()>::new(0);
@@ -33219,6 +33428,7 @@ mod tests {
     /// still walks every live pool here.
     #[test]
     fn compiled_graph_root_walk_consumes_its_aggregate_minor_barrier() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -33286,6 +33496,7 @@ mod tests {
     /// the same alive_loops + keepalive set it already uses for descr pools.
     #[test]
     fn compiled_graph_root_walk_visits_predecessor_target_token_attrs() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -33319,6 +33530,7 @@ mod tests {
     /// walker follows `keepalive_tokens` to the same TargetToken attrs.
     #[test]
     fn compiled_graph_root_walk_visits_keepalive_target_token_attrs() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -33357,6 +33569,7 @@ mod tests {
     /// `alive_loops`.
     #[test]
     fn compiled_graph_root_walk_follows_the_executing_token() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -33399,6 +33612,7 @@ mod tests {
     /// the token can outlive the creating thread (`thread_die`).
     #[test]
     fn compiled_graph_root_walk_stamps_virtual_state_constptr_indexes() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use crate::optimizeopt::virtualstate::{VirtualState, VirtualStateInfo};
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
@@ -33442,6 +33656,7 @@ mod tests {
     /// `compile_target_tokens` slot is that window.
     #[test]
     fn walk_rd_consts_refs_visits_in_flight_compile_target_tokens() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use crate::optimizeopt::virtualstate::{VirtualState, VirtualStateInfo};
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
@@ -33469,6 +33684,7 @@ mod tests {
     /// (`old_objects_pointing_to_young`).
     #[test]
     fn walk_rd_consts_refs_visits_token_store_after_owner_bit_consumed() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -33501,6 +33717,7 @@ mod tests {
     /// the `Const::Ref` field on that pool.
     #[test]
     fn walk_rd_consts_refs_stamps_resume_storage_constptr() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
         use majit_gc::shadow_stack::{ExtraRootWalkKind, set_extra_root_walk_kind};
 
@@ -33561,6 +33778,7 @@ mod tests {
     /// `GuardResOp` `getdescr`.
     #[test]
     fn compile_snapshot_walk_forwards_guard_descr_rd_consts() {
+        let _test_gil = crate::test_gil();
         let arena = majit_ir::CompileArena::new();
         let dead = GcRef(0x96E4_B100);
         let live = GcRef(0x96E4_C100);
@@ -33610,6 +33828,7 @@ mod tests {
 
     #[test]
     fn test_normalize_root_loop_entry_contract_rejects_missing_label() {
+        let _test_gil = crate::test_gil();
         // compile.py:359 parity: an optimized trace that arrives without a
         // LABEL is a broken contract; the helper must report the missing
         // LABEL as an arity mismatch instead of synthesizing one.
@@ -33646,6 +33865,7 @@ mod tests {
 
     #[test]
     fn test_normalize_root_loop_entry_contract_rejects_arity_mismatch() {
+        let _test_gil = crate::test_gil();
         let inputargs = vec![
             InputArg::new_int_rc(0),
             InputArg::new_int_rc(1),
@@ -33667,6 +33887,7 @@ mod tests {
 
     #[test]
     fn test_root_inputargs_and_uses_are_densified_together() {
+        let _test_gil = crate::test_gil();
         // TraceIterator freshens boxes into a disjoint namespace. The backend
         // argument vector is positional, so its handoff must rewrite both the
         // declarations and every use of those renamed boxes.
@@ -33710,6 +33931,7 @@ mod tests {
 
     #[test]
     fn test_prepare_bridge_trace_for_optimizer_freshens_inputargs_and_snapshots() {
+        let _test_gil = crate::test_gil();
         let bridge_inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         let arena = majit_ir::CompileArena::new();
         let bridge_ops = vec![
@@ -33871,6 +34093,7 @@ mod tests {
     /// (`opencoder.py TraceIterator._get`).
     #[test]
     fn prepare_bridge_from_owned_runtime_boxes_follow_in_place_remint() {
+        let _test_gil = crate::test_gil();
         let ia = InputArg::new_int_rc(0);
         let add = Op::new(
             OpCode::IntAdd,
@@ -33924,6 +34147,7 @@ mod tests {
 
     #[test]
     fn byte_get_iter_pairs_live_inputargs_by_original_position() {
+        let _test_gil = crate::test_gil();
         // History.set_inputargs keeps sparse get_position() (0 and 2).
         // ByteTraceIter remints the reserved prefix, including the dead Ref.
         // Zipping live[i] with iter.inputargs[i] would type the second live
@@ -33972,6 +34196,7 @@ mod tests {
 
     #[test]
     fn prepare_bridge_remints_assembled_vm_even_when_it_is_not_failarg_one() {
+        let _test_gil = crate::test_gil();
         // Loop fail_args order: frame, Scope, vm (assembled InputArg(1) last).
         let bridge_inputargs = vec![
             InputArg::new_ref_rc(0),
@@ -34023,6 +34248,7 @@ mod tests {
     /// observed runtime values across the fresh trace iterator.
     #[test]
     fn prepare_bridge_trace_carries_inputarg_runtime_values() {
+        let _test_gil = crate::test_gil();
         let bridge_inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         bridge_inputargs[0].set_value(Value::Int(42));
 
@@ -34049,6 +34275,7 @@ mod tests {
     /// object — must not take the identity's place.
     #[test]
     fn test_declared_identity_position_wins_over_an_earlier_alias() {
+        let _test_gil = crate::test_gil();
         let vable = 0x4000usize;
         let mut info = VirtualizableInfo::without_vable_token();
         info.identity_ref_bank_index = Some(1);
@@ -34072,6 +34299,7 @@ mod tests {
     /// one declares no position at all. Both fall back to the pointer match.
     #[test]
     fn test_identity_position_falls_back_when_the_declaration_does_not_hold() {
+        let _test_gil = crate::test_gil();
         let vable = 0x4000usize;
         let live_values = [Value::Int(7), Value::Ref(majit_ir::GcRef(vable))];
 
@@ -34108,6 +34336,7 @@ mod tests {
 
     #[test]
     fn test_handle_async_forcing_prepares_rd_virtuals_from_descr() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         let green_key = gk(29);
@@ -34143,6 +34372,7 @@ mod tests {
 
     #[test]
     fn test_handle_async_forcing_reads_descr_after_live_token_replace() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         meta.active_jitdriver_sd = Some(0);
@@ -34358,6 +34588,7 @@ mod tests {
 
     #[test]
     fn start_retrace_from_guard_keeps_tracing_when_compiled_loops_misses() {
+        let _test_gil = crate::test_gil();
         // compile.py `_trace_and_compile_from_bridge`:
         // `loop_token = self.rd_loop_token.loop_token_wref()`. A live
         // `loop_token_wref` starts the bridge.
@@ -34436,6 +34667,7 @@ mod tests {
     /// `BaseJitCell.get_procedure_token`.
     #[test]
     fn finish_bridge_compiles_with_invalidated_origin_cell() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         let green_key = gk(50);
@@ -34636,6 +34868,7 @@ mod tests {
 
     #[test]
     fn finish_trace_for_parity_preserves_captured_snapshots() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let key = gk(777);
@@ -34681,6 +34914,7 @@ mod tests {
 
     #[test]
     fn trace_entry_vable_lengths_reads_from_heap_first() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py:3326 `vinfo.read_boxes(...)` always reads from the
         // concrete heap object. The interpreter-supplied cache is a pyre
         // fallback used only when `info.can_read_all_array_lengths_from_heap`
@@ -34718,6 +34952,7 @@ mod tests {
 
     #[test]
     fn initialize_virtualizable_appends_read_boxes_to_red_only_trace_entry() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = std::sync::Arc::new(test_vable_info_static_only());
@@ -34764,6 +34999,7 @@ mod tests {
 
     #[test]
     fn initialize_virtualizable_clears_tracing_token_before_reading_heap() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = std::sync::Arc::new(test_vable_info_static_only());
@@ -34818,6 +35054,7 @@ mod tests {
 
     #[test]
     fn initialize_virtualizable_reloads_a_forced_forwarded_object() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut info = VirtualizableInfo::new(0);
@@ -34872,6 +35109,7 @@ mod tests {
 
     #[test]
     fn initialize_virtualizable_appends_identity_when_there_are_no_static_fields() {
+        let _test_gil = crate::test_gil();
         // `pyjitpl.py initialize_virtualizable` still
         // `virtualizable_boxes.append(virtualizable_box)` when
         // `read_boxes` is empty.
@@ -34919,6 +35157,7 @@ mod tests {
 
     #[test]
     fn opimpl_getfield_vable_int_reads_standard_box_without_heap_op() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_static_only();
@@ -34939,6 +35178,7 @@ mod tests {
 
     #[test]
     fn opimpl_setfield_vable_int_synchronizes_standard_virtualizable() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_static_only();
@@ -34970,6 +35210,7 @@ mod tests {
 
     #[test]
     fn opimpl_getarrayitem_vable_int_reads_standard_box_without_heap_op() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_with_array();
@@ -34996,6 +35237,7 @@ mod tests {
 
     #[test]
     fn opimpl_arraylen_vable_returns_cached_standard_length() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_with_array();
@@ -35016,6 +35258,7 @@ mod tests {
 
     #[test]
     fn opimpl_getfield_vable_int_nonstandard_falls_back_to_heap_op() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let _vable = start_tracing_with_virtualizable(
@@ -35046,6 +35289,7 @@ mod tests {
 
     #[test]
     fn opimpl_getarrayitem_vable_int_nonstandard_falls_back_to_heap_ops() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let _vable = start_tracing_with_virtualizable(
@@ -35078,6 +35322,7 @@ mod tests {
 
     #[test]
     fn opimpl_hint_force_virtualizable_standard_emits_store_back_only_once() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let _vable = start_tracing_with_virtualizable(
@@ -35098,6 +35343,7 @@ mod tests {
 
     #[test]
     fn opimpl_hint_force_virtualizable_ignores_nonstandard_virtualizable() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let _vable = start_tracing_with_virtualizable(
@@ -35119,6 +35365,7 @@ mod tests {
 
     #[test]
     fn do_jit_force_virtual_preserves_standard_concrete_value() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut asm = crate::Assembler::new();
@@ -35165,6 +35412,7 @@ mod tests {
 
     #[test]
     fn load_fields_from_virtualizable_reloads_heap_values_into_boxes() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let mut vable = start_tracing_with_virtualizable(
@@ -35185,6 +35433,7 @@ mod tests {
 
     #[test]
     fn direct_assembler_call_uses_greenkey_token_in_descr() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.register_jitdriver_sd(JitDriverStaticData::new(
             vec![("code", Type::Int)],
@@ -35262,6 +35511,7 @@ mod tests {
 
     #[test]
     fn direct_assembler_call_installs_temp_callback_token_on_cell() {
+        let _test_gil = crate::test_gil();
         // warmstate.py `get_assembler_token` parity: when the
         // target green key has no existing procedure_token,
         // `direct_assembler_call` must synthesise one via
@@ -35349,6 +35599,7 @@ mod tests {
 
     #[test]
     fn direct_assembler_call_reads_the_target_driver_warmstate() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py `warmrunnerstate = targetjitdriver_sd.warmstate`.
         extern "C" fn dummy_portal_runner() -> i64 {
             0
@@ -35455,6 +35706,7 @@ mod tests {
 
     #[test]
     fn recursive_target_reads_the_target_driver_warmstate() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py do_recursive_call → direct_assembler_call uses
         // targetjitdriver_sd.warmstate, including the walker resolver.
         extern "C" fn dummy_portal_runner() -> i64 {
@@ -35537,6 +35789,7 @@ mod tests {
 
     #[test]
     fn recursive_target_without_a_portal_runner_declines_before_tmp_callback() {
+        let _test_gil = crate::test_gil();
         // `#[jit_interp]`-installed example drivers currently have no host
         // hook that can publish `warmspot.py`'s `ll_portal_runner` address.
         // A non-inline recursive decision must therefore remain a clean trace
@@ -35580,6 +35833,7 @@ mod tests {
 
     #[test]
     fn hint_force_virtualizable_state_is_reset_between_traces() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let _vable = start_tracing_with_virtualizable(
@@ -35607,6 +35861,7 @@ mod tests {
 
     #[test]
     fn standard_vable_access_consumes_forced_virtualizable_state() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_static_only();
@@ -35632,6 +35887,7 @@ mod tests {
 
     #[test]
     fn compiled_virtualizable_trace_does_not_use_raw_heap_ops() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_with_array();
@@ -35725,6 +35981,7 @@ mod tests {
 
     #[test]
     fn optimizer_vable_config_requires_standard_virtualizable_boxes() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_with_array();
@@ -35750,6 +36007,7 @@ mod tests {
 
     #[test]
     fn optimizer_vable_config_matches_registered_virtualizable_when_boxes_active() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let info = test_vable_info_with_array();
@@ -35794,6 +36052,7 @@ mod tests {
     /// the value whose transfer costs the replacement loop every later retrace.
     #[test]
     fn a_replacement_loop_does_not_inherit_the_retrace_count() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
 
@@ -35840,6 +36099,7 @@ mod tests {
 
     #[test]
     fn compile_loop_files_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         // `compile.py compile_loop` / `ResumeFromInterpDescr.compile_and_attach`
         // file the cell on `jitdriver_sd.warmstate`. Extra-driver compile
         // leftover `active_jitdriver_sd` is that driver. Production portal
@@ -35931,6 +36191,7 @@ mod tests {
     /// look like a jump target.
     #[test]
     fn a_tmp_callback_token_does_not_inherit_displaced_loop_targets() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let key = majit_ir::GreenKey::new(vec![4242]);
@@ -35986,6 +36247,7 @@ mod tests {
     /// `FORCE_BRIDGE_SEGMENTING` bit riding in its low bit — stays behind.
     #[test]
     fn a_finish_compile_does_not_inherit_the_retrace_count() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
 
@@ -36034,6 +36296,7 @@ mod tests {
     /// `FORCE_BRIDGE_SEGMENTING` bit riding in bit 0 stays behind with it.
     #[test]
     fn an_entry_bridge_does_not_inherit_the_retrace_count() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
 
@@ -36124,6 +36387,7 @@ mod tests {
 
     #[test]
     fn test_on_compile_loop_fires_with_correct_metadata() {
+        let _test_gil = crate::test_gil();
         // Parity with test_on_compile: after_compile hook fires with green_key,
         // num_ops_before, num_ops_after.
         let mut meta = MetaInterp::<()>::new(1);
@@ -36162,6 +36426,7 @@ mod tests {
 
     #[test]
     fn two_compiled_loops_receive_distinct_nonzero_token_numbers() {
+        let _test_gil = crate::test_gil();
         // compile.py send_loop_to_backend: number = jitlog.trace_id,
         // advanced by start_new_trace at each compile_loop entry.
         fn compile_one(meta: &mut MetaInterp<()>, green_key: &majit_ir::GreenKey) -> i64 {
@@ -36200,6 +36465,7 @@ mod tests {
 
     #[test]
     fn on_back_edge_typed_installs_cell_with_typed_comparekey() {
+        let _test_gil = crate::test_gil();
         // A hot back-edge carrying a real
         // (code, pc) must install a warm-state cell with a typed
         // `comparekey`, so the marker-path lookup (`lookup_chain_with_key`)
@@ -36242,6 +36508,7 @@ mod tests {
     /// installed cell by key) so a compiled cell is entered.
     #[test]
     fn on_back_edge_typed_without_explicit_greens_runs_a_compiled_cell() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         let code: usize = 0x7e21;
@@ -36283,6 +36550,7 @@ mod tests {
     /// AlreadyTracing/Interpret and does not start a second trace.
     #[test]
     fn on_back_edge_typed_without_explicit_greens_returns_already_tracing() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         let code: usize = 0x7e22;
@@ -36323,6 +36591,7 @@ mod tests {
     /// the portal `[pc, profiled, pycode]` for the prelude.
     #[test]
     fn confirm_enter_jit_on_a_back_edge_without_explicit_greens_sees_the_portal_tuple() {
+        let _test_gil = crate::test_gil();
         static SEEN0: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         static SEEN1: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         static SEEN2: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -36369,6 +36638,7 @@ mod tests {
     /// (`gctransform/shadowstack.py`).
     #[test]
     fn confirm_enter_jit_on_a_back_edge_sees_the_pinned_ref_green() {
+        let _test_gil = crate::test_gil();
         const ORIGINAL: usize = 0x6200;
         const MOVED: usize = 0x6208;
         static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -36412,6 +36682,7 @@ mod tests {
 
     #[test]
     fn bound_reached_force_starts_cell_with_typed_comparekey() {
+        let _test_gil = crate::test_gil();
         // The can_enter_jit force-start path
         // (`bound_reached` → `force_start_tracing_for_key`) must also
         // install a cell with a typed comparekey, bypassing the counter.
@@ -36449,6 +36720,7 @@ mod tests {
 
     #[test]
     fn bound_reached_declines_while_the_recorder_is_parked() {
+        let _test_gil = crate::test_gil();
         // `with_trace_ctx_and_framestack` parks the recorder in
         // `compile_tracing`. `compile_and_run_once` is not re-entrant
         // (`profiler.start_tracing`). The decline lives in
@@ -36570,6 +36842,7 @@ mod tests {
 
     #[test]
     fn bound_reached_installs_the_cell_under_the_drivers_own_greens() {
+        let _test_gil = crate::test_gil();
         // A driver with no `(code, pc)` pair hands its greens to
         // `bound_reached`; the cell it installs must carry them as its
         // `comparekey`, so a later typed writer of the same greens finds that
@@ -36609,6 +36882,7 @@ mod tests {
 
     #[test]
     fn generatorentry_greens_force_start_and_typed_lookup_share_one_cell() {
+        let _test_gil = crate::test_gil();
         // jd2 greens are `(pycode)` (`genentry_green_key`).
         // `force_start_tracing` with those greenargs installs `JitCell(*greenargs)`,
         // so a later `ensure_cell_for_key` finds that cell.
@@ -36666,6 +36940,7 @@ mod tests {
 
     #[test]
     fn portal_close_green_key_matches_the_bound_reached_cell() {
+        let _test_gil = crate::test_gil();
         // `compile.py` `compile_loop` files the procedure token on
         // `original_boxes[:num_green_args]` (`warmstate.py`
         // `attach_procedure_to_interp` / `JitCell.get_uhash`). The portal
@@ -36738,6 +37013,7 @@ mod tests {
 
     #[test]
     fn ty_ref_guard_value_hashes_by_live_pointer_bits() {
+        let _test_gil = crate::test_gil();
         // `compile.py AbstractResumeGuardDescr.must_compile`:
         // `intval = lltype.cast_ptr_to_int(refval)`.
         let mut meta = MetaInterp::<()>::new(1);
@@ -36767,6 +37043,7 @@ mod tests {
 
     #[test]
     fn failed_bridge_compile_is_ticked_again() {
+        let _test_gil = crate::test_gil();
         // `AbstractResumeGuardDescr.done_compiling`: `jitcounter.tick` resets
         // the counter when `must_compile` fires. A bridge that does not
         // compile clears `ST_BUSY_FLAG` and the next failures tick again
@@ -36804,6 +37081,7 @@ mod tests {
 
     #[test]
     fn terminally_declined_bridge_is_not_ticked_again() {
+        let _test_gil = crate::test_gil();
         // `compile.py ResumeGuardDescr.must_compile` returns False for
         // ST_BUSY_FLAG without ticking. A structurally declined descr is
         // the same skip: later failures blackhole instead of retracing.
@@ -36826,6 +37104,7 @@ mod tests {
 
     #[test]
     fn must_compile_ticks_the_compiling_driver_counter() {
+        let _test_gil = crate::test_gil();
         // compile.py AbstractResumeGuardDescr.must_compile ticks
         // the handle_fail jitdriver_sd argument, not leftover
         // active_jitdriver_sd and not rd_loop_token.outermost_jitdriver_sd.
@@ -36873,6 +37152,7 @@ mod tests {
 
     #[test]
     fn must_compile_resume_guard_ticks_handle_fail_jitdriver_sd() {
+        let _test_gil = crate::test_gil();
         // `AbstractResumeGuardDescr.must_compile` ticks
         // `jitdriver_sd.warmstate.increment_trace_eagerness` for the
         // `jitdriver_sd` `handle_fail` was passed. The token's
@@ -36964,6 +37244,7 @@ mod tests {
 
     #[test]
     fn must_compile_resume_guard_skips_make_enter_function() {
+        let _test_gil = crate::test_gil();
         // warmspot.py make_enter_function(jd) runs at registration.
         // compile.py AbstractResumeGuardDescr.must_compile reads
         // jitdriver_sd.warmstate; it does not construct WarmEnterState.
@@ -36999,6 +37280,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "make_enter_function has not run for this jitdriver_sd")]
     fn must_compile_resume_guard_requires_installed_warmstate() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         extern "C" fn portal_runner_helper() -> i64 {
             0
@@ -37024,6 +37306,7 @@ mod tests {
 
     #[test]
     fn bound_reached_decays_every_counter_before_it_starts_tracing() {
+        let _test_gil = crate::test_gil();
         // `warmstate.py bound_reached` runs `jitcounter.decay_all_counters()`
         // before it starts the trace, so a guard that failed once before an
         // unrelated loop began tracing needs a full `trace_eagerness` of
@@ -37056,6 +37339,7 @@ mod tests {
 
     #[test]
     fn bound_reached_decays_every_driver_counter() {
+        let _test_gil = crate::test_gil();
         // warmstate.py bound_reached: jitcounter.decay_all_counters is
         // process-wide. A tick on a secondary WarmEnterState must decay
         // when an unrelated driver starts tracing.
@@ -37108,6 +37392,7 @@ mod tests {
 
     #[test]
     fn decay_counters_decays_every_driver_counter() {
+        let _test_gil = crate::test_gil();
         // MetaInterp::decay_counters is the shipped process-wide decay
         // used by production bound_reached (eval.rs). A tick on a
         // secondary WarmEnterState must decay without going through
@@ -37150,6 +37435,7 @@ mod tests {
 
     #[test]
     fn decay_counters_does_not_double_decay_extra_driver() {
+        let _test_gil = crate::test_gil();
         // Every `WarmEnterState` reads `warmrunnerdesc.jitcounter`.
         // warmstate.py `bound_reached` calls `counter.py
         // decay_all_counters` once; walking every extra WarmEnterState
@@ -37237,6 +37523,7 @@ mod tests {
 
     #[test]
     fn must_compile_ticks_the_failed_token_driver() {
+        let _test_gil = crate::test_gil();
         // compile.py must_compile ticks rd_loop_token.outermost_jitdriver_sd.
         let mut meta = MetaInterp::<()>::new(1);
         extern "C" fn portal_runner_helper() -> i64 {
@@ -37275,6 +37562,7 @@ mod tests {
 
     #[test]
     fn on_back_edge_typed_recovers_the_profiled_green_from_the_bucket_hash() {
+        let _test_gil = crate::test_gil();
         // `is_being_profiled` is an `interp_jit.py` portal green, so a profiled
         // activation of the same `(code, pc)` buckets elsewhere and owns a cell
         // of its own. `with_typed_decision_key` is handed the bucket hash and
@@ -37319,6 +37607,7 @@ mod tests {
 
     #[test]
     fn force_start_carries_the_typed_cells_minted_key_into_the_trace() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         let code: usize = 0x5100;
@@ -37371,6 +37660,7 @@ mod tests {
 
     #[test]
     fn test_on_compile_error_fires_on_failure() {
+        let _test_gil = crate::test_gil();
         // Parity with test_on_abort: on_compile_error fires when compilation fails.
         // We can test this by installing a hook and verifying it captures the error.
         let mut meta = MetaInterp::<()>::new(10);
@@ -37408,6 +37698,7 @@ mod tests {
     /// would reject for some other reason.
     #[test]
     fn a_finish_trace_the_optimizer_rejects_does_not_retire_the_location() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
 
@@ -37442,6 +37733,7 @@ mod tests {
 
     #[test]
     fn test_multiple_hooks_independent() {
+        let _test_gil = crate::test_gil();
         // Parity with JitHookInterface: multiple different hooks can be registered
         // independently and all fire for their respective events.
         let mut meta = MetaInterp::<()>::new(1);
@@ -37515,6 +37807,7 @@ mod tests {
 
     #[test]
     fn test_on_compile_loop_receives_correct_trace_metadata() {
+        let _test_gil = crate::test_gil();
         // Parity with test_on_compile: verify that the hook receives the correct
         // green key and that op counts reflect the actual trace.
         let mut meta = MetaInterp::<()>::new(1);
@@ -37571,6 +37864,7 @@ mod tests {
     #[test]
     #[cfg(feature = "cranelift")]
     fn test_on_compile_bridge_fires() {
+        let _test_gil = crate::test_gil();
         // Parity with test_on_compile_bridge: after_compile_bridge hook fires
         // when a bridge is compiled.
         let mut meta = MetaInterp::<()>::new(10);
@@ -37645,6 +37939,7 @@ mod tests {
 
     #[test]
     fn test_on_guard_failure_hook() {
+        let _test_gil = crate::test_gil();
         // Parity with test_get_stats: guard failure hook fires with correct args.
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -37669,6 +37964,7 @@ mod tests {
 
     #[test]
     fn test_on_trace_abort_hook_with_permanent_flag() {
+        let _test_gil = crate::test_gil();
         // Parity with test_abort_quasi_immut: on_abort receives the permanent flag.
         let mut meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
@@ -37718,6 +38014,7 @@ mod tests {
 
     #[test]
     fn cancelled_too_many_times_reads_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py cancelled_too_many_times reads
         // warmrunnerdesc.memory_manager.max_unroll_loops, the one manager
         // every jitdriver_sd.warmstate shares.
@@ -37760,6 +38057,7 @@ mod tests {
 
     #[test]
     fn retrace_attach_rebinds_only_label_minted_target_tokens() {
+        let _test_gil = crate::test_gil();
         let label_token = crate::history::TargetToken::new_loop(1);
         let jump_dest = crate::history::TargetToken::new_loop(2);
         let arena = majit_ir::CompileArena::new();
@@ -37778,6 +38076,7 @@ mod tests {
 
     #[test]
     fn retrace_cancel_keeps_tracing_when_unroll_budget_remains() {
+        let _test_gil = crate::test_gil();
         // `reached_loop_header`: `compile_retrace` returned None and
         // `cancel_count` is still within `max_unroll_loops`, so the header
         // is appended and tracing continues. `partial_trace` stays.
@@ -37841,6 +38140,7 @@ mod tests {
 
     #[test]
     fn retrace_tracing_done_tag_overflow_aborts_too_long() {
+        let _test_gil = crate::test_gil();
         // `opencoder.py tracing_done` raises `SwitchToBlackhole(ABORT_TOO_LONG)`.
         // A retrace takes that give-up, not `compile_retrace`'s `return None`.
         let mut meta = MetaInterp::<()>::new(1);
@@ -37941,6 +38241,7 @@ mod tests {
 
     #[test]
     fn retrace_merge_point_stores_the_resolved_cell_key() {
+        let _test_gil = crate::test_gil();
         // `compile_retrace` reads `mp.green_key` as the cell key.
         // That key is `resolve_cell_key`, not `GreenKey::get_uhash`.
         let mut meta = MetaInterp::<()>::new(1);
@@ -38017,6 +38318,7 @@ mod tests {
 
     #[test]
     fn retrace_merge_point_resolves_on_the_compiling_driver() {
+        let _test_gil = crate::test_gil();
         // `compile.py compile_retrace` / `pyjitpl.py reached_loop_header`
         // file the appended merge point on `jitdriver_sd.warmstate`. A
         // chained bucket on driver 1 must not resolve through driver 0.
@@ -38117,6 +38419,7 @@ mod tests {
 
     #[test]
     fn retrace_sparse_failargs_optimize_binds_last_live_arg() {
+        let _test_gil = crate::test_gil();
         // Guard-failure layout [live, dead, live]. Ops name slot 2.
         // `TraceIterator.__init__` caches that slot; the last live arg
         // must optimize as the value recorded on InputArg(2).
@@ -38178,6 +38481,7 @@ mod tests {
 
     #[test]
     fn test_jit_hooks_default_is_all_none() {
+        let _test_gil = crate::test_gil();
         // All hooks default to None.
         let hooks = JitHooks::default();
         assert!(hooks.on_compile_loop.is_none());
@@ -38213,6 +38517,7 @@ mod bridge_cell_token_tests {
 
     #[test]
     fn a_same_loop_close_keeps_the_origin() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         record_loop(&mut meta, 7);
         assert_eq!(meta.bridge_cell_token_key(7, 7), 7);
@@ -38220,6 +38525,7 @@ mod bridge_cell_token_tests {
 
     #[test]
     fn a_cross_loop_close_reaches_the_jump_target() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         record_loop(&mut meta, 7);
         record_loop(&mut meta, 9);
@@ -38232,6 +38538,7 @@ mod bridge_cell_token_tests {
 
     #[test]
     fn an_uncompiled_jump_target_degrades_to_the_origin() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         record_loop(&mut meta, 7);
         assert_eq!(
@@ -38282,6 +38589,7 @@ mod loop_side_table_tests {
 
     #[test]
     fn the_back_edge_policy_keeps_interpreting_when_the_entry_hook_refuses() {
+        let _test_gil = crate::test_gil();
         let (mut meta, key, hash, _cell_key, raw) = meta_with_runnable_portal_cell();
         meta.warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(rejecting_confirm_enter_jit));
@@ -38298,6 +38606,7 @@ mod loop_side_table_tests {
 
     #[test]
     fn the_function_entry_policy_keeps_interpreting_when_the_entry_hook_refuses() {
+        let _test_gil = crate::test_gil();
         let (mut meta, _key, hash, cell_key, raw) = meta_with_runnable_portal_cell();
         meta.warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(rejecting_confirm_enter_jit));
@@ -38320,6 +38629,7 @@ mod loop_side_table_tests {
 
     #[test]
     fn merge_point_pc_for_driver_cell_reads_the_owning_drivers_cell() {
+        let _test_gil = crate::test_gil();
         // The first Int green on the owning driver's cell is the merge-point
         // pc (`mp_green_pc` / `green_int[0]`). Leftover `active_jitdriver_sd`
         // is a different WarmEnterState (`warmstate.py` `JitCell`).
@@ -38355,6 +38665,7 @@ mod loop_side_table_tests {
 
     #[test]
     fn handle_async_forcing_reads_the_forced_descr_driver() {
+        let _test_gil = crate::test_gil();
         // compile.py handle_async_forcing reads self.jitdriver_sd from the
         // failed ResumeGuardForcedDescr (`_init`), not the owning token.
         let mut meta = MetaInterp::<()>::new(1);
@@ -38419,6 +38730,7 @@ mod loop_side_table_tests {
     /// object; pyre's reused MetaInterp empties them at attempt end.
     #[test]
     fn discard_unfinished_compile_and_run_once_drops_leftover_active_trace_roots() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.pending_vable_ptr = 0xBEEF as *const u8;
         let mut b = crate::jitcode::JitCodeBuilder::default();
@@ -38451,6 +38763,7 @@ mod loop_side_table_tests {
     /// its History and MIFrame.
     #[test]
     fn release_all_loops_leaves_in_progress_trace_intact() {
+        let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.tracing = Some(Box::new(crate::trace_ctx::TraceCtx::for_test(1)));
         meta.pending_vable_ptr = 0xBEEF as *const u8;
@@ -38505,6 +38818,7 @@ mod closing_jump_fixes_label_slots_tests {
 
     #[test]
     fn a_constant_against_a_declared_box_is_the_specializing_shape() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let ops = vec![
             op(OpCode::Label, &[boxed(1), boxed(2)], &arena),
@@ -38522,6 +38836,7 @@ mod closing_jump_fixes_label_slots_tests {
     /// would cost bridges for nothing.
     #[test]
     fn a_jump_that_returns_every_slot_unchanged_is_a_general_entry() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let ops = vec![
             op(OpCode::Label, &[boxed(1), boxed(2)], &arena),
@@ -38535,6 +38850,7 @@ mod closing_jump_fixes_label_slots_tests {
     /// constant back adds nothing.
     #[test]
     fn a_constant_the_label_itself_declares_is_not_this_defect() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let ops = vec![
             op(OpCode::Label, &[boxed(1), OpRef::ConstInt(605)], &arena),
@@ -38546,6 +38862,7 @@ mod closing_jump_fixes_label_slots_tests {
     /// Without a back edge there is no loop to speak about.
     #[test]
     fn an_op_list_without_a_closing_jump_answers_no() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[]));
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
@@ -38561,6 +38878,7 @@ mod closing_jump_fixes_label_slots_tests {
     /// JUMP alone is what lets the check sit ahead of the token.
     #[test]
     fn a_jump_with_no_label_yet_answers_from_the_jump_alone() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         assert!(MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Jump,
@@ -38590,6 +38908,7 @@ mod forget_optimization_info_tests {
     /// into the backend.
     #[test]
     fn forget_optimization_info_clears_the_boxes_the_stream_operands_hold() {
+        let _test_gil = crate::test_gil();
         let arena = majit_ir::CompileArena::new();
         let recorded = OpRc::new(Op::new(
             OpCode::IntAdd,
