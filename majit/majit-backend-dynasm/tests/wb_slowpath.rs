@@ -28,6 +28,7 @@ fn op(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> Op {
 
 #[test]
 fn cond_call_gc_wb_slowpath_reaches_the_gc_and_keeps_live_registers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let mut gc = MiniMarkGC::new();

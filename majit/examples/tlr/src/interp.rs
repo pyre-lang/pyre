@@ -76,6 +76,8 @@ mod tests {
 
     #[test]
     fn test_square() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let cases = [
             ("1", 1, 1),
             ("5", 5, 25),
@@ -89,12 +91,16 @@ mod tests {
 
     #[test]
     fn test_simple_return() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![RETURN_A];
         assert_eq!(interpret(&prog, 42), 42);
     }
 
     #[test]
     fn test_set_and_return() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![SET_A, 7, RETURN_A];
         assert_eq!(interpret(&prog, 0), 7);
     }

@@ -42,6 +42,7 @@ fn field<'a>(
 
 #[test]
 fn declared_ranks_land_on_the_field_specs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut builder = JitCodeBuilder::new();
     builder.register_struct_layout(24, TID_RANKS, false, false, NODE, "kind,left,version?");
 
@@ -51,6 +52,7 @@ fn declared_ranks_land_on_the_field_specs() {
 
 #[test]
 fn a_quasi_immutable_entry_is_recorded_as_quasi() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Declared rank, descr.py `!= False`: both flags are true for a `?` field.
     let mut builder = JitCodeBuilder::new();
     builder.register_struct_layout(24, TID_RANKS + 16, false, false, NODE, "version?");
@@ -66,6 +68,7 @@ fn a_quasi_immutable_entry_is_recorded_as_quasi() {
 
 #[test]
 fn an_undeclared_field_stays_mutable() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut builder = JitCodeBuilder::new();
     builder.register_struct_layout(24, TID_UNDECLARED, false, false, NODE, "kind,left");
 
@@ -79,6 +82,7 @@ fn an_undeclared_field_stays_mutable() {
 
 #[test]
 fn a_declaration_arriving_after_an_undeclared_site_still_applies() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The registration order that would otherwise lose it: a site with no
     // declaration registers the whole layout first, so every offset is already
     // known and the second registration has nothing new to append.
@@ -98,6 +102,7 @@ fn a_declaration_arriving_after_an_undeclared_site_still_applies() {
 
 #[test]
 fn a_later_site_without_a_declaration_does_not_clear_one() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The mirror image, and the reason the merge only ever raises: a site that
     // names no declaration is silent about the struct, not a claim that its
     // fields are mutable.
@@ -111,6 +116,7 @@ fn a_later_site_without_a_declaration_does_not_clear_one() {
 
 #[test]
 fn a_struct_that_declares_nothing_has_no_immutable_field() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut builder = JitCodeBuilder::new();
     builder.register_struct_layout(24, TID_NEVER + 16, false, false, NODE, "");
 
@@ -162,6 +168,8 @@ mod minted_descr {
 
     #[test]
     fn a_declared_field_mints_an_immutable_descr() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(
             immutability_of("marked", "marked"),
             (true, false),
@@ -172,11 +180,15 @@ mod minted_descr {
 
     #[test]
     fn an_undeclared_field_mints_a_mutable_descr() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(immutability_of("marked", "kind,left"), (false, false));
     }
 
     #[test]
     fn a_quasi_declared_field_mints_a_quasi_descr() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Declared rank, descr.py `!= False`: both flags true.
         assert_eq!(immutability_of("marked", "marked?"), (true, true));
     }

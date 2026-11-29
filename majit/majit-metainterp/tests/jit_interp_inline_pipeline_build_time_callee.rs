@@ -135,6 +135,7 @@ fn doubling_interp(program: &Bytecode, threshold: u32) -> i64 {
 
 #[test]
 fn a_traced_void_pipeline_callee_returns_to_its_caller() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = [OP_VOID, OP_DOUBLE, OP_NOP];
     assert_eq!(doubling_interp(&program, 0), 2);
 }
@@ -147,6 +148,7 @@ fn a_traced_void_pipeline_callee_returns_to_its_caller() {
 /// registry is built at install time, which is where the numbering happened.
 #[test]
 fn a_build_time_callee_survives_the_dispatch_registry_numbering() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = [OP_DOUBLE, OP_DOUBLE, OP_NOP];
     assert_eq!(
         doubling_interp(&program, 1_000_000),
@@ -195,6 +197,7 @@ fn reachable(root: &Arc<majit_metainterp::JitCode>) -> Vec<Arc<majit_metainterp:
 /// is not the same fact.
 #[test]
 fn the_dispatch_jitcode_inline_calls_the_build_time_callee() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
     __prebuild_jitcode_liveness_doubling_interp(&mut asm);
@@ -241,6 +244,7 @@ fn the_dispatch_jitcode_inline_calls_the_build_time_callee() {
 /// `opimpl_setfield_vable_*`) and no callee JitCode reads identity slots.
 #[test]
 fn doubling_state_callee_jitcodes_do_not_read_identity_slots() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
     __prebuild_jitcode_liveness_doubling_interp(&mut asm);

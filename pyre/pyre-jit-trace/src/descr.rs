@@ -1011,6 +1011,7 @@ mod field_display_name_tests {
 
     #[test]
     fn a_qualified_key_is_the_published_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         {
             // a_qualified_key_is_not_prefixed_again
             assert_eq!(
@@ -10423,6 +10424,7 @@ mod tests {
     /// non-moving old-gen collection.
     #[test]
     fn inline_frame_emitters_store_every_scalar_pyframe_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fn setfield_offsets(
             emit: impl FnOnce(&mut majit_metainterp::TraceCtx) -> Option<majit_ir::OpRef>,
         ) -> std::collections::BTreeSet<usize> {
@@ -10496,6 +10498,7 @@ mod tests {
     /// the store, so the constructor value must be written.
     #[test]
     fn inline_cell_emitter_stores_every_scalar_cell_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = majit_metainterp::TraceCtx::for_test(0);
         let family = ctx.const_ref(0);
         let header_w_class = ctx.const_ref(0);
@@ -10530,6 +10533,7 @@ mod tests {
     /// GC offsets across its neighbours.
     #[test]
     fn name_registry_less_groups_still_carry_a_cache_size_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (exception, ..) = w_exception_descrs(ExcKind::BaseException);
         let exception = exception.as_size_descr().expect("exception SizeDescr");
         assert_ne!(exception.cache_key(), 0);
@@ -10575,6 +10579,7 @@ mod tests {
     /// the guard, so a struct that cannot name its runtime tid has to say so.
     #[test]
     fn a_gc_managed_group_that_names_no_type_id_declares_itself_headerless() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for (_, force) in DECLARED_GROUPS {
             force();
         }
@@ -10616,6 +10621,7 @@ mod tests {
     #[cfg(feature = "pyre-module")]
     #[test]
     fn pyre_class_vtable_publish_makes_w_ctype_parent_an_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
         publish_pyre_class_vtables();
         let mut found = None;
         pyre_object::lltype::for_each_class_descriptor(|descr| {
@@ -10665,6 +10671,7 @@ mod tests {
     /// `is_object()`. Forcing the DECLARED_GROUPS row is that census.
     #[test]
     fn declared_groups_make_mutable_cell_parents_objects() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for (_, force) in DECLARED_GROUPS {
             force();
         }
@@ -10728,6 +10735,7 @@ mod tests {
     #[cfg(feature = "pyre-module")]
     #[test]
     fn pyre_class_vtable_is_injected_into_a_borrowed_kind0_parent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         publish_pyre_class_vtables();
         let mut found = None;
         pyre_object::lltype::for_each_class_descriptor(|descr| {
@@ -10796,6 +10804,7 @@ mod tests {
     #[cfg(feature = "pyre-module")]
     #[test]
     fn pyre_class_vtable_publish_keys_the_struct_not_the_leaf() {
+        let _test_gil = crate::TestGilGuard::acquire();
         publish_pyre_class_vtables();
         let mut by_leaf: std::collections::HashMap<&str, Vec<&str>> =
             std::collections::HashMap::new();
@@ -10849,6 +10858,7 @@ mod tests {
 
     #[test]
     fn native_user_mapdict_fields_replace_prepass_placeholder_indices() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(W_INT_USER_DESCR_GROUP.field_descrs[0].index(), 0x6100_0000);
         assert_eq!(W_INT_USER_DESCR_GROUP.field_descrs[1].index(), 0x6100_0001);
         assert_eq!(W_INT_USER_DESCR_GROUP.field_descrs[2].index(), 0x6100_0002);
@@ -11101,6 +11111,7 @@ mod tests {
 
     #[test]
     fn str_len_descr_keeps_its_unicode_parent_alive() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = str_len_descr();
         let field = descr.as_field_descr().expect("str len FieldDescr");
         assert_eq!(
@@ -11128,6 +11139,7 @@ mod tests {
 
     #[test]
     fn pycode_field_descrs_share_parent_and_preserve_specs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The `always_pure` column is `pycode.py PyCode._immutable_fields_`
         // plus `code_ptr`. `co_firstlineno` is listed upstream, and
         // `code_ptr` is the permanently-live body pointer. Stating it per
@@ -11295,6 +11307,7 @@ mod tests {
 
     #[test]
     fn pyobject_size_descrs_include_inherited_w_class_gc_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = w_int_size_descr();
         let size = descr.as_size_descr().expect("W_IntObject SizeDescr");
         assert!(
@@ -11329,6 +11342,7 @@ mod tests {
     /// `class_word_index_in_parent` must answer exactly for those.
     #[test]
     fn every_groups_class_word_is_the_inherited_pyobject_header_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let groups: &[(&str, DescrRef)] = &[
             ("Function", w_function_size_descr()),
             ("Method", w_method_size_descr()),
@@ -11455,6 +11469,7 @@ mod tests {
 
     #[test]
     fn jit_emitted_tracebacks_are_movable_but_raw_pointer_objects_are_not() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let traceback_descr = pytraceback_size_descr();
         let traceback_size = traceback_descr
             .as_size_descr()
@@ -11496,6 +11511,7 @@ mod tests {
     /// one index space; the STRUCT key and GC tid do not.
     #[test]
     fn object_user_size_descr_shares_w_object_object_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use std::sync::Arc;
 
         let exact = w_object_object_size_descr();
@@ -11559,6 +11575,7 @@ mod tests {
     /// A group reorder cannot hand out a neighbouring field's descr.
     #[test]
     fn pyframe_field_descr_accessors_name_their_own_offsets() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::frame_layout as fl;
         let offset = |descr: DescrRef| descr.as_field_descr().expect("PyFrame FieldDescr").offset();
         let cases: [(&str, DescrRef, usize); 12] = [
@@ -11628,6 +11645,7 @@ mod tests {
     /// vector and the bytes/ascii accessors answered neighbouring fields.
     #[test]
     fn list_typed_storage_descrs_name_their_own_offsets() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let offset = |descr: DescrRef| descr.as_field_descr().expect("list FieldDescr").offset();
         let cases: [(&str, DescrRef, usize); 11] = [
             (
@@ -11707,6 +11725,7 @@ mod tests {
 
     #[test]
     fn pyframe_size_descr_clears_the_vable_token_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = pyframe_size_descr();
         let size = descr.as_size_descr().expect("PyFrame SizeDescr");
         assert!(
@@ -11733,6 +11752,7 @@ mod tests {
     /// `vable_token` at 16 vs rust 64) fails here on that host.
     #[test]
     fn pyframe_listed_descr_offsets_match_host_offset_of() {
+        let _test_gil = crate::TestGilGuard::acquire();
         LazyLock::force(&PYFRAME_DESCR_GROUP);
         let size = pyframe_size_descr();
         let sd = size.as_size_descr().expect("PyFrame SizeDescr");
@@ -11806,6 +11826,7 @@ mod tests {
     /// position (`heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`).
     #[test]
     fn pyframe_get_field_descr_is_the_size_descrs_listed_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         LazyLock::force(&PYFRAME_DESCR_GROUP);
         let size = pyframe_size_descr();
         let sd = size.as_size_descr().expect("PyFrame SizeDescr");
@@ -11862,6 +11883,7 @@ mod tests {
 
     #[test]
     fn exception_size_descr_clears_every_runtime_traced_gc_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (descr, _, _, _) = w_exception_descrs(ExcKind::BaseException);
         let size = descr.as_size_descr().expect("W_BaseException SizeDescr");
         assert_eq!(size.size(), W_BASE_EXCEPTION_SIZE);
@@ -11901,6 +11923,7 @@ mod tests {
     /// The spec list still ends with its own class word.
     #[test]
     fn w_base_exception_field_indices_match_all_fielddescrs_order() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (descr, _, _, _) = w_exception_descrs(ExcKind::BaseException);
         let fields = descr
             .as_size_descr()
@@ -11961,6 +11984,7 @@ mod tests {
 
     #[test]
     fn oserror_size_descr_uses_the_extended_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (descr, _, _, _) = w_exception_descrs(ExcKind::OSError);
         let size = descr
             .as_size_descr()
@@ -11983,6 +12007,7 @@ mod tests {
     /// `W_BaseException` SizeDescr as its parent.
     #[test]
     fn derived_exception_layouts_share_the_base_struct_field_descrs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let fields_of = |kind, user| {
             let (size, ..) = w_exception_descrs_for(kind, user);
             size.as_size_descr()
@@ -12036,6 +12061,7 @@ mod tests {
 
     #[test]
     fn test_field_descr_indices_are_stable_and_distinct() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let a = make_field_descr(8, 8, Type::Int, false);
         let b = make_field_descr(8, 8, Type::Int, false);
         let c = make_field_descr(16, 8, Type::Int, false);
@@ -12054,6 +12080,7 @@ mod tests {
 
     #[test]
     fn named_fields_with_shared_layout_intern_distinct_heapcache_indices() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let w_f_trace = frame_debug_data_w_f_trace_descr();
         let locals = pyframe_locals_cells_stack_descr();
         let args_w = w_exception_descrs_for(ExcKind::BaseException, false).3;
@@ -12067,6 +12094,7 @@ mod tests {
 
     #[test]
     fn ec_accounted_activation_is_a_gc_pointer_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let field = ec_accounted_activation_descr();
         let fd = field
             .as_field_descr()
@@ -12085,6 +12113,7 @@ mod tests {
 
     #[test]
     fn ec_w_tracefunc_quasi_is_the_group_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let field = ec_w_tracefunc_descr();
         assert!(std::sync::Arc::ptr_eq(
             &field,
@@ -12108,6 +12137,7 @@ mod tests {
 
     #[test]
     fn ec_profilefunc_quasi_is_the_group_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let field = ec_profilefunc_descr();
         assert!(std::sync::Arc::ptr_eq(
             &field,
@@ -12130,6 +12160,7 @@ mod tests {
 
     #[test]
     fn function_mutate_descr_for_field_is_the_group_mutate_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cases: &[(DescrRef, &str)] = &[
             (function_code_descr(), "mutate_code"),
             (function_w_globals_descr(), "mutate_w_func_globals_obj"),
@@ -12157,6 +12188,7 @@ mod tests {
 
     #[test]
     fn type_mutate_descr_for_field_is_the_group_mutate_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let version = type_version_tag_descr();
         let name = type_name_obj_descr();
         let mro = field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "mro_w");
@@ -12248,6 +12280,7 @@ mod tests {
 
     #[test]
     fn w_type_version_tag_canonical_descr_loads_with_acquire() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let version = field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "version_tag");
         let mutate =
             field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "mutate_version_tag");
@@ -12267,6 +12300,7 @@ mod tests {
 
     #[test]
     fn w_type_version_tag_canonical_descr_stores_with_release() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let version = field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "version_tag");
         let mutate =
             field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "mutate_version_tag");
@@ -12286,6 +12320,7 @@ mod tests {
 
     #[test]
     fn type_object_custom_trace_gc_edges_are_pointer_fielddescrs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         LazyLock::force(&W_TYPE_OBJECT_DESCR_GROUP);
         let size = W_TYPE_OBJECT_DESCR_GROUP
             .size_descr
@@ -12352,6 +12387,7 @@ mod tests {
     /// `gen_initialize_vtable` recognise it via `class_word_field()`.
     #[test]
     fn type_object_w_class_row_is_the_shared_class_word_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         LazyLock::force(&W_TYPE_OBJECT_DESCR_GROUP);
         let size = W_TYPE_OBJECT_DESCR_GROUP
             .size_descr
@@ -12383,6 +12419,7 @@ mod tests {
 
     #[test]
     fn mapdict_mutate_descr_for_field_is_the_group_mutate_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
             CachedAttributeHolder, PlainAttribute, Terminator, UnboxType, UnboxedPlainAttribute,
         };
@@ -12486,6 +12523,7 @@ mod tests {
 
     #[test]
     fn mapdict_mutate_descr_offset_lands_on_quasiimmut_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
             AbstractAttribute, CachedAttributeHolder, MapClass, PlainAttribute, Terminator,
             TerminatorKind, UnboxType, UnboxedPlainAttribute,
@@ -12583,6 +12621,7 @@ mod tests {
 
     #[test]
     fn d24_mutate_descr_for_field_is_the_group_mutate_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::nestedscope::CellFamily;
         let cases: &[(
             DescrRef,
@@ -12711,6 +12750,7 @@ mod tests {
 
     #[test]
     fn cell_family_mutate_descr_offset_lands_on_quasiimmut_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let family = pyre_object::nestedscope::CellFamily::new("x".to_string());
         let mutate = cell_family_mutate_ever_mutated_descr();
         let off = mutate.as_field_descr().expect("mutate descr").offset();
@@ -12722,6 +12762,7 @@ mod tests {
 
     #[test]
     fn audit_holder_mutate_descr_offset_lands_on_quasiimmut_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let holder = pyre_interpreter::module::sys::vm::AuditHolder::new();
         let mutate = audit_holder_mutate_hooks_armed_descr();
         let off = mutate.as_field_descr().expect("mutate descr").offset();
@@ -12733,6 +12774,7 @@ mod tests {
 
     #[test]
     fn test_array_descr_indices_are_distinct_per_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // PyPy `descr.py:350-351 cache[ARRAY_OR_STRUCT]` keys on ARRAY
         // object identity; `make_array_descr` callers without an
         // identity carrier (`array_type_id = None`) each produce a
@@ -12750,6 +12792,7 @@ mod tests {
 
     #[test]
     fn test_array_descr_with_full_id_singleton_per_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `descr.py get_array_descr` cache hit on
         // `LLType::Array(path_hash(atid))` returns the existing Arc
         // — `make_array_descr_with_full_id` with the same identity
@@ -12784,6 +12827,7 @@ mod tests {
 
     #[test]
     fn make_call_descr_from_bh_round_trips_most_general_effectinfo() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::EffectInfo;
         use majit_jitcode::jitcode::BhCallDescr;
 
@@ -12804,6 +12848,7 @@ mod tests {
 
     #[test]
     fn make_call_descr_from_bh_round_trips_cannot_raise_effectinfo() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::{EffectInfo, ExtraEffect, OopSpecIndex};
         use majit_jitcode::jitcode::BhCallDescr;
 
@@ -12824,6 +12869,7 @@ mod tests {
 
     #[test]
     fn make_call_descr_from_bh_preserves_singlefloat_result_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::EffectInfo;
         use majit_jitcode::jitcode::{BhCallDescr, CallResultErasedKey};
 
@@ -12913,6 +12959,7 @@ mod tests {
     /// share an IR `Type::Int` unsigned word and stay two descrs.
     #[test]
     fn make_call_descr_from_bh_keeps_address_and_unsigned_result_erased_apart() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::EffectInfo;
         use majit_jitcode::jitcode::{BhCallDescr, CallResultErasedKey};
 
@@ -12987,6 +13034,7 @@ mod tests {
     /// picks, and the header at offset 8 is the one the layout declares.
     #[test]
     fn a_class_word_declaration_survives_the_blackhole_round_trip() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::{BhFieldSpec, BhSizeSpec};
 
@@ -13071,6 +13119,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_field_preserves_parent_name_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::{BhDescr, BhFieldSpec, BhSizeSpec};
 
@@ -13153,6 +13202,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_size_assigns_fields_onto_get_size_descr_shell() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{ArrayFlag, LLType, gc_cache};
         use majit_jitcode::jitcode::{BhDescr, BhFieldSpec};
 
@@ -13213,6 +13263,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_size_does_not_adopt_a_vtable_foreign_cache_hit() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{ArrayFlag, LLType, gc_cache};
         use majit_jitcode::jitcode::{BhDescr, BhFieldSpec};
 
@@ -13328,6 +13379,7 @@ mod tests {
     /// when that slot does not describe both accesses.
     #[test]
     fn make_descr_from_bh_fat_parts_do_not_share_heapcache_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let wide = fat_parent(0xFA70_DA7A_0000_0001, 16);
         let data = bh_field(
             &wide,
@@ -13474,6 +13526,7 @@ mod tests {
     /// is the key `HeapCache` consults while the walk records the read.
     #[test]
     fn field_descr_ref_from_bh_fat_parts_do_not_share_heapcache_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         fn walk(
             parent: &std::sync::Arc<BhSizeSpec>,
             name: &str,
@@ -13608,6 +13661,7 @@ mod tests {
     /// the pre-store read alive across the store.
     #[test]
     fn make_descr_from_bh_list_int_block_is_the_runtime_gcarray_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::BhDescr;
         let token = &pyre_object::TYPED_ITEMS_BLOCK_INT_TOKEN;
         let atid = majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
@@ -13663,6 +13717,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_array_preserves_load_is_acquire() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::BhDescr;
         let array = |load_is_acquire: bool| BhDescr::Array {
             base_size: 0,
@@ -13709,6 +13764,7 @@ mod tests {
     /// with an `array_type_id`.
     #[test]
     fn dispatch_then_factory_share_array_descr_when_packed_key_is_zero() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{ArrayFlag, SimpleArrayDescr, array_cache_key, gc_cache};
         use majit_jitcode::jitcode::BhDescr;
         use std::sync::Arc;
@@ -13762,6 +13818,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_non_gc_array_keeps_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::BhDescr;
         let bridged = make_descr_from_bh(&BhDescr::Array {
             base_size: 8,
@@ -13791,6 +13848,7 @@ mod tests {
     /// is the only gccache slot; dump spelling is not a second key.
     #[test]
     fn make_descr_from_bh_array_publishes_packed_cache_key() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{LLType, gc_cache};
         use majit_ir::effectinfo::DescrSetMember;
         use majit_jitcode::jitcode::BhDescr;
@@ -13840,6 +13898,7 @@ mod tests {
     /// `runtime_gcarray_descr` stamps `_cache_array` in place.
     #[test]
     fn make_descr_from_bh_i64_entries_uses_registered_gc_tid() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::BhDescr;
         type K = i64;
         type V = pyre_object::PyObjectRef;
@@ -13878,6 +13937,7 @@ mod tests {
     /// `opcode_published_descr_members` will stamp.
     #[test]
     fn empty_owner_interior_fields_publish_the_effectinfo_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{LLType, gc_cache};
         use majit_ir::effectinfo::DescrSetMember;
         use majit_jitcode::jitcode::{BhDescr, BhFieldSpec, BhInteriorFieldSpec, BhSizeSpec};
@@ -14163,6 +14223,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_items_block_capacity_with_parent_is_canonical() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::{BhDescr, BhFieldSpec, BhSizeSpec};
 
@@ -14218,6 +14279,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_codewriter_strategy_items_leaves_to_group() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -14275,6 +14337,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_codewriter_bare_items_aliases_to_block_group() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -14320,6 +14383,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_codewriter_list_header_fields_to_group() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -14363,6 +14427,7 @@ mod tests {
 
     #[test]
     fn list_subclass_storage_is_cleared_by_allocation_descrs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let list_size = w_list_size_descr();
         let list_gc_offsets: Vec<_> = list_size
             .as_size_descr()
@@ -14395,6 +14460,7 @@ mod tests {
 
     #[test]
     fn list_user_map_index_in_parent_follows_inlined_list_payload() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`: the
         // generated `_getusercls` layout keeps the realbase FieldDescr
         // objects at the parent's slots. `W_ListObject.length` is slot 1;
@@ -14412,6 +14478,7 @@ mod tests {
 
     #[test]
     fn bare_gcstruct_descr_reconciles_at_path_hash() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cases: &[(
             &str,
             u32,
@@ -14488,6 +14555,7 @@ mod tests {
 
     #[test]
     fn ec_descr_group_forced_before_tid_publication_is_restamped() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Private SizeDescr built the way `EC_DESCR_GROUP` is born while
         // `EXECUTION_CONTEXT_GC_TYPE_ID` is unpublished: STRUCT path-hash
         // cache key, truncated-key sentinel as `type_id`, headered GC
@@ -14534,6 +14602,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_codewriter_box_payload_fields_to_group() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -14612,6 +14681,7 @@ mod tests {
     /// vtable (`rclass.py OBJECT` is immutable, not `?`).
     #[test]
     fn w_class_descr_is_mutable_with_reserved_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = w_class_descr();
         assert!(descr.as_field_descr().is_some_and(|f| f.is_w_class()));
         assert!(!descr.is_always_pure());
@@ -14623,6 +14693,7 @@ mod tests {
     /// shared leaf and does not replace a cache occupant.
     #[test]
     fn w_class_descr_registers_without_replacing_a_cached_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{LLType, gc_cache, path_hash};
         let _ = w_class_descr();
         let gc = gc_cache().lock();
@@ -14644,6 +14715,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_size_and_kind0_parent_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -14752,6 +14824,7 @@ mod tests {
     /// EffectInfo member that names them resolves (`descr.py`).
     #[test]
     fn publish_kind0_parent_layout_interns_leftover_on_a_declared_subset() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
         use majit_ir::effectinfo::DescrSetMember;
         use majit_jitcode::jitcode::{BhFieldSpec, BhSizeSpec};
@@ -14861,6 +14934,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_pyobject_w_class_to_the_walker_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = w_class_descr();
         let width = W_CLASS_FIELD_DESCR.field_size();
 
@@ -14879,6 +14953,7 @@ mod tests {
     /// then intern hits that same Arc.
     #[test]
     fn make_descr_from_bh_w_class_width_mismatch_keeps_interned_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = w_class_descr();
         let narrower = W_CLASS_FIELD_DESCR.field_size() / 2;
         let cached_width = canonical
@@ -14901,6 +14976,7 @@ mod tests {
 
     #[test]
     fn gil_ready_descr_is_quasi_immutable_and_always_pure() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = gil_ready_descr();
         assert!(descr.is_quasi_immutable());
         assert!(descr.is_always_pure());
@@ -14930,6 +15006,7 @@ mod tests {
 
     #[test]
     fn gil_ready_mutate_descr_offset_lands_on_the_static_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mutate = gil_ready_mutate_descr();
         let off = mutate.as_field_descr().expect("mutate descr").offset();
         let state = &raw const pyre_object::gil_ready::GIL_READY_STATE;
@@ -14941,6 +15018,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_gil_ready_to_the_quasi_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -14994,6 +15072,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_gil_ready() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = gil_ready_descr();
         let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
             struct_id: majit_ir::descr::path_hash("pyre_object::gil_ready::GilReadyState"),
@@ -15021,6 +15100,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_dict_strategy_ref_kind_and_owner() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
         use pyre_object::dictmultiobject::{DictStrategyRef, StrategyKind};
@@ -15078,6 +15158,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_dict_strategy_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let kind_canonical = dict_strategy_ref_kind_descr();
         let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
             struct_id: majit_ir::descr::path_hash("pyre_object::dictmultiobject::DictStrategyRef"),
@@ -15105,6 +15186,7 @@ mod tests {
 
     #[test]
     fn module_dict_mutate_version_descr_is_pointer_sized_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = module_dict_mutate_version_descr();
         let field = descr.as_field_descr().expect("field descr");
         let offset = pyre_object::celldict::MODULE_DICT_MUTATE_VERSION_OFFSET;
@@ -15116,6 +15198,7 @@ mod tests {
 
     #[test]
     fn module_dict_strategy_field_descrs_have_parent_and_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let version = module_dict_version_descr();
         let mutate = module_dict_mutate_version_descr();
         let version_field = version.as_field_descr().expect("version field descr");
@@ -15179,6 +15262,7 @@ mod tests {
 
     #[test]
     fn dict_strategy_ref_field_descrs_share_stamped_parent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::dictmultiobject::{DictStrategyRef, StrategyKind};
         let kind = dict_strategy_ref_field_descr("kind");
         let owner = dict_strategy_ref_field_descr("owner");
@@ -15256,6 +15340,7 @@ mod tests {
 
     #[test]
     fn w_module_dict_mstrategy_is_quasi_on_an_object_parent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mstrategy = module_dict_object_mstrategy_descr();
         let mutate = module_dict_object_mutate_mstrategy_descr();
         let mstrategy_field = mstrategy.as_field_descr().expect("mstrategy field descr");
@@ -15306,6 +15391,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_module_dict_mutate_version() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -15360,6 +15446,7 @@ mod tests {
 
     #[test]
     fn module_w_dict_descr_is_always_pure() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = module_w_dict_descr();
         let field = descr.as_field_descr().expect("Module.w_dict field descr");
         assert!(descr.is_always_pure());
@@ -15386,6 +15473,7 @@ mod tests {
 
     #[test]
     fn module_dict_object_mstrategy_descr_is_quasi_immutable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mstrategy = module_dict_object_mstrategy_descr();
         let mutate = module_dict_object_mutate_mstrategy_descr();
         let mstrategy_field = mstrategy.as_field_descr().expect("mstrategy field descr");
@@ -15458,6 +15546,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_module_dict_object_mstrategy() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -15494,6 +15583,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_module_dict_object_mutate_mstrategy() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -15551,6 +15641,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_module_dict_version() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -15605,6 +15696,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_function_code_and_mutate_code() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -15685,6 +15777,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_type_version_tag_and_w_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -15799,6 +15892,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_type_version_tag_and_w_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for (field_name, canonical) in [
             ("version_tag", type_version_tag_descr()),
             ("w_name", type_name_obj_descr()),
@@ -15822,6 +15916,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_mapdict_quasi_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
         use pyre_object::mapdict::{
@@ -16006,6 +16101,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_d24_quasi_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
         use pyre_interpreter::module::sys::vm::AuditHolder;
@@ -16238,6 +16334,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_mapdict_quasi_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for (struct_path, field_name, canonical) in [
             (
                 "mapdict::Terminator",
@@ -16302,6 +16399,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_module_dict_version() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = module_dict_version_descr();
         let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
             struct_id: majit_ir::descr::path_hash("pyre_object::celldict::ModuleDictStrategy"),
@@ -16318,6 +16416,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_module_dict_mutate_version() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = module_dict_mutate_version_descr();
         let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
             struct_id: majit_ir::descr::path_hash("pyre_object::celldict::ModuleDictStrategy"),
@@ -16334,6 +16433,7 @@ mod tests {
 
     #[test]
     fn descr_from_set_member_bridges_module_dict_object_mstrategy() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let canonical = module_dict_object_mstrategy_descr();
         let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
             struct_id: majit_ir::descr::path_hash(
@@ -16374,6 +16474,7 @@ mod tests {
     /// records a getfield at every opcode instead of one GuardFalse.
     #[test]
     fn make_descr_from_bh_roundtrips_flatten_w_f_trace_to_declared_group() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::{BhDescr, bh_field_specs_from_size_descr};
 
         let canonical = frame_debug_data_w_f_trace_descr();
@@ -16429,6 +16530,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_bridges_execution_context_fields_to_declared_group() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -16495,6 +16597,7 @@ mod tests {
 
     #[test]
     fn make_descr_from_bh_struct_array_preserves_type_and_interior_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::{BhDescr, BhFieldSpec, BhInteriorFieldSpec, BhSizeSpec};
 
@@ -16604,6 +16707,7 @@ mod tests {
     /// `resolve_array_tid` recovers `PY_OBJECT_ARRAY_GC_TYPE_ID`.
     #[test]
     fn pyobject_gcarray_descr_publishes_under_the_codewriter_array_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = crate::state::pyobject_gcarray_descr();
         let array = descr
             .as_array_descr()
@@ -16625,6 +16729,7 @@ mod tests {
     /// collector tid `GcLLDescr_framework.init_array_descr` wrote.
     #[test]
     fn typed_items_gcarray_descrs_publish_under_the_codewriter_array_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         crate::state::publish_typed_items_gcarray_descrs();
         for (descr, atid) in [
             (
@@ -16656,6 +16761,7 @@ mod tests {
     /// [`ITEMS_BLOCK_TOKEN`]). Items are GC pointers.
     #[test]
     fn str_list_gcarray_descr_shares_the_object_items_array() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = crate::state::runtime_gcarray_descr("[str]")
             .expect("[str] must resolve through the object-items ARRAY");
         let array = descr
@@ -18430,6 +18536,7 @@ mod switch_descr_tests {
 
     #[test]
     fn pyre_switch_descr_repr_matches_rpython_switchdictdescr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descr = PyreSwitchDescr::new(std::collections::HashMap::from([(9, 23), (5, 17)]));
 
         assert_eq!(
@@ -20977,6 +21084,7 @@ mod degrade_shape_tests {
     /// `writes_field_descr_by_identity`, the unsound direction.
     #[test]
     fn both_degrade_paths_clear_the_raw_sets_too() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // A concrete classification with no key channel — the shape whose
         // sets cannot be rebuilt, so it must fall back to the wildcard.
         let mut ei = majit_ir::EffectInfo {
@@ -21032,6 +21140,7 @@ mod set_member_lookup_tests {
     /// process-global gccache already carries.
     #[test]
     fn an_unnamed_container_is_absent_and_a_named_one_missing_the_field_is_ambiguous() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let published = 0x7e57_0000_0000_0001u64;
         let never_named = 0x7e57_0000_0000_0002u64;
 
@@ -21066,6 +21175,7 @@ mod set_member_lookup_tests {
     /// `(STRUCT, fieldname)`.
     #[test]
     fn frame_debug_data_hidden_operationerr_resolves_to_one_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         std::sync::LazyLock::force(&FRAME_DEBUG_DATA_DESCR_GROUP);
         let struct_id = majit_ir::descr::path_hash("pyframe::FrameDebugData");
         let lookup = descr_from_set_member(&DescrSetMember::Field {
@@ -21089,6 +21199,7 @@ mod set_member_lookup_tests {
 
     #[test]
     fn frame_debug_data_alloc_size_descr_shares_headerless_fields() {
+        let _test_gil = crate::TestGilGuard::acquire();
         std::sync::LazyLock::force(&FRAME_DEBUG_DATA_DESCR_GROUP);
         std::sync::LazyLock::force(&FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR);
         let group_fields = FRAME_DEBUG_DATA_DESCR_GROUP.size_descr.all_fielddescrs();
@@ -21145,6 +21256,7 @@ mod set_member_lookup_tests {
     /// on the size and `stamp_effect_info_descr` adopts that arc.
     #[test]
     fn w_class_is_the_shared_effectinfo_field() {
+        let _test_gil = crate::TestGilGuard::acquire();
         {
             // pyobject_header_w_class_is_the_shared_descr
             let struct_id = majit_ir::descr::path_hash("pyobject::PyObject");
@@ -21256,6 +21368,7 @@ mod set_member_lookup_tests {
     /// be grepped straight back to a producer.
     #[test]
     fn labels_carry_the_container_key_and_member_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(
             set_member_label(&DescrSetMember::Field {
                 struct_id: 0xa3af111df5325ac5,
@@ -21278,6 +21391,7 @@ mod set_member_lookup_tests {
     /// the pre-state this asserts first, on the same key.
     #[test]
     fn publishing_the_recorded_mint_turns_an_absent_member_into_a_resolved_one() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::effectinfo::{DescrMintEntry, DescrMintSpec};
 
         let struct_id = 0x7e57_0000_0000_0003u64;
@@ -21323,6 +21437,7 @@ mod set_member_lookup_tests {
     /// process-global GIL descr's effect index.
     #[test]
     fn mint_gil_ready_on_another_struct_does_not_alias_the_quasi_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::effectinfo::{DescrMintEntry, DescrMintSpec};
 
         let canonical = gil_ready_descr();

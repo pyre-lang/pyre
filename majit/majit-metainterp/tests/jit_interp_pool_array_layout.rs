@@ -143,6 +143,7 @@ fn build_pools(slots: &mut [Slot; 4]) -> Pools {
 /// it this test passes on the hard-coded build it exists to reject.
 #[test]
 fn the_element_read_follows_the_declared_items_offset() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut slots = [
         Slot { value: 10 },
         Slot { value: 20 },
@@ -174,6 +175,7 @@ fn the_element_read_follows_the_declared_items_offset() {
 /// whose trace never compiled would pass the test above unchanged.
 #[test]
 fn the_portal_bakes_in_the_structs_own_offsets() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
     __prebuild_jitcode_liveness_dispatch_pool(&mut asm);

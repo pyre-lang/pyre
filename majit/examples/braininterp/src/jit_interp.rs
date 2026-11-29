@@ -346,6 +346,8 @@ mod tests {
 
     #[test]
     fn jit_tier_closes_the_brainfuck_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         const A: u8 = 7;
         const B: u8 = 3;
         let prog = multiply_gate_bf(A, B);
@@ -394,6 +396,8 @@ mod tests {
 
     #[test]
     fn jit_matches_interp_hot_loops() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = b"+++++[->+<]>++++++++[<++++++++>-]<.";
         let expected = interp::interpret(code);
         let got = run_jit(code);
@@ -403,6 +407,8 @@ mod tests {
 
     #[test]
     fn jit_no_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let output = run_jit(b"+++");
         assert_eq!(output.len(), 0);
     }

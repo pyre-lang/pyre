@@ -69,6 +69,7 @@ fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn a_cells_only_lowered_jitcode_emits_getarrayitem_raw_i() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("CellReadState");
 
@@ -90,6 +91,7 @@ fn a_cells_only_lowered_jitcode_emits_getarrayitem_raw_i() {
 
 #[test]
 fn interpreter_cells_read_matches_the_seeded_value() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = vec![11i64, 22, 33];
     let program = [OP_READ];
     let got = dispatch_cell_read(&program, 0, cells.clone());
@@ -104,6 +106,7 @@ fn interpreter_cells_read_matches_the_seeded_value() {
 /// I-list, so the identity slots at i1/i2 are preceded by i0.
 #[test]
 fn blackhole_inline_call_passes_cells_ptr_as_int_args() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = [11i64, 22, 33];
     let expected = cells[0];
 

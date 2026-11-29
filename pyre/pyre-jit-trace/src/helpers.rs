@@ -2262,6 +2262,7 @@ mod tests {
     /// `pub(crate)` `__majit_call_policy_*` symbol from outside.
     #[test]
     fn elidable_helper_macro_emits_int_elidable_cannot_raise_byte() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (policy, _, trace_target, concrete_target, _, _) =
             __majit_call_policy_jit_int_in_small_cache_range();
         assert_eq!(policy, 19u8);
@@ -2275,6 +2276,7 @@ mod tests {
     /// (`intobject.rs`) every input returns false.
     #[test]
     fn elidable_helper_is_deterministic_and_matches_pyre_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for &value in &[0i64, 7, -3, 42, i64::MIN, i64::MAX] {
             let r1 = jit_int_in_small_cache_range(value);
             let r2 = jit_int_in_small_cache_range(value);
@@ -2289,6 +2291,7 @@ mod tests {
 
     #[test]
     fn test_callable_call_helper_dispatches_builtin_without_trace_side_branching() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pypy/interpreter/pyopcode.py:921 LOAD_GLOBAL_cached` resolves
         // builtin names through `frame.get_builtin().getdictvalue(name)`.
         // Pyre's `get_builtin()` returns the builtin Module whose
@@ -2310,6 +2313,7 @@ mod tests {
 
     #[test]
     fn test_container_helpers_dispatch_expected_runtime_shapes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let result = jit_build_tuple_2(w_int_new(3), w_int_new(5));
         let tuple = result;
         unsafe {
@@ -2336,6 +2340,7 @@ mod tests {
 
     #[test]
     fn test_numeric_helpers_reuse_objspace_semantics() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let result = jit_binary_value_from_tag(w_int_new(9), w_int_new(4), 1);
         unsafe {
             assert_eq!(w_int_get_value(result as PyObjectRef), 5);
@@ -2354,6 +2359,7 @@ mod tests {
 
     #[test]
     fn test_make_function_helper_wraps_code_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let module = compile_exec("def f(x):\n    return x").expect("compile failed");
         let code = module
             .constants
@@ -2379,6 +2385,7 @@ mod tests {
 
     #[test]
     fn test_range_iter_next_helper_uses_runtime_iterator_step() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let iter = w_range_iter_new(0, 2, 1);
         let first = jit_range_iter_next_or_null(iter);
         let second = jit_range_iter_next_or_null(iter);

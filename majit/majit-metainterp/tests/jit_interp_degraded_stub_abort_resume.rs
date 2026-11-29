@@ -128,6 +128,7 @@ fn install() -> JitCode {
 /// loudly, so the fixture cannot rot into an oracle that cannot fail.
 #[test]
 fn op_bump_is_a_degraded_arm() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install();
     let arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
         .into_iter()
@@ -149,6 +150,7 @@ fn op_bump_is_a_degraded_arm() {
 /// (`the JIT must not change the answer`) rather than a constant.
 #[test]
 fn a_degraded_stub_abort_reruns_its_own_opcode() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for n in [12i64, 20i64] {
         let got = dispatch_stub_resume(&program(), 4, n);
         assert_eq!(

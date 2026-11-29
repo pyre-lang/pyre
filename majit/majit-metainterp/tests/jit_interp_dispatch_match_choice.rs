@@ -322,6 +322,7 @@ fn check(name: &'static str, cold: i64, warm: i64, rec: &Recorder) {
 
 #[test]
 fn a_setup_match_does_not_displace_the_dispatch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The control first: if it fails, the three below measure the fixture.
     check(
         "BareState",

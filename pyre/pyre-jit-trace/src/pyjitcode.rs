@@ -780,9 +780,8 @@ pub struct PyJitCode {
 // stamping uses atomics on the inner `RuntimeJitCode`. The lazily-built
 // `sub_descr_pool` / `blackhole_resume_scans`
 // `OnceCell`s and the `decoded_ops` / `op_marker_facts` `OnceLock`s
-// are initialized only from the
-// trace-side walker, which runs on the single thread owning the
-// thread-local `METAINTERP_SD` store.
+// are initialized only from the trace-side walker, which runs
+// under the GIL alongside the process-global `METAINTERP_SD` store.
 unsafe impl Sync for PyJitCode {}
 
 impl Deref for PyJitCode {
@@ -1831,6 +1830,7 @@ mod tests {
 
     #[test]
     fn first_loop_header_merge_point_uses_loop_header_greens() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // merge_entry_by_green lists every instruction-start green;
         // loop_header_by_green is the jump_absolute / can_enter_jit subset.
         let jitcode = merge_point_jitcode(3);
@@ -1862,6 +1862,7 @@ mod tests {
 
     #[test]
     fn shared_dispatch_merge_is_one_head_for_every_green() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut metadata = PyJitCodeMetadata::degenerate();
         metadata.merge_entry_by_green = vec![(0, 4), (2, 4), (8, 4)];
         assert!(metadata.has_shared_dispatch_merge());
@@ -1874,6 +1875,7 @@ mod tests {
 
     #[test]
     fn dispatch_head_ranges_are_half_open() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut metadata = PyJitCodeMetadata::degenerate();
         assert!(!metadata.dispatch_head_contains(0));
         metadata.dispatch_head_by_jit_pc = vec![(27, 116), (2714, 2762)];
@@ -1889,6 +1891,7 @@ mod tests {
 
     #[test]
     fn overlay_pcdep_is_exact_marker_or_op_start() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `consume_boxes` / `write_from_resume_data_partial`: leftover
         // interior of `int_sub_jump_if_ovf` must not invert predecessor
         // opcode-entry onto TOS.

@@ -116,6 +116,7 @@ pub fn mainloop(program: &Bytecode, iterations: i64, threshold: u32) -> i64 {
 /// losing iterations is not.
 #[test]
 fn a_virtualizable_too_large_to_number_still_interprets_correctly() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = vec![OP_PUSH1, OP_PUSH2, OP_ADD, OP_DRAIN, OP_BACK, OP_RET];
     // Kept small on purpose: every compile attempt at this declared length pays
     // the numbering cost, and the trace is re-attempted after each giveup, so the

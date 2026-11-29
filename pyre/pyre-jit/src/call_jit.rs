@@ -227,6 +227,7 @@ mod tests {
 
     #[test]
     fn jitframe_layout_descrs_uses_frame_relative_offsets() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let descrs = jitframe_layout_descrs();
         assert_eq!(descrs.jf_frame_baseitemofs, FIRST_ITEM_OFFSET);
         assert_eq!(descrs.jf_frame_lengthofs, JF_FRAME_OFS);
@@ -235,6 +236,7 @@ mod tests {
     #[test]
     fn blackhole_leave_rejects_a_red_outside_the_open_frame_scope() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -259,6 +261,7 @@ mod tests {
     #[test]
     fn blackhole_leave_marks_an_on_chain_parent_without_rewriting_top() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -285,6 +288,7 @@ mod tests {
     #[test]
     fn blackhole_leave_marks_a_parent_beyond_1024_frames() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             // Allocate the complete chain before publishing any pointers.
@@ -319,6 +323,7 @@ mod tests {
     #[test]
     fn blackhole_leave_closes_the_open_scope() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -349,6 +354,7 @@ mod tests {
         // runs `execute_frame`'s `return_trace` then `leave`. This helper
         // must not emit `leaveframe` or close `topframeref` itself.
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -376,6 +382,7 @@ mod tests {
     /// the finished frame.
     #[test]
     fn abort_blackhole_restore_does_not_replant_a_finished_callee_as_top() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let ec = pyre_interpreter::alloc_execution_context();
         let mut caller = stack_pyframe();
         let mut callee = stack_pyframe();
@@ -421,6 +428,7 @@ mod tests {
     #[test]
     fn abort_blackhole_per_code_finish_level_runs_execute_frame_leave() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             RETURN_TRACE_EVENTS.with(|c| c.borrow_mut().clear());
             let ec = pyre_interpreter::alloc_execution_context();
@@ -478,6 +486,7 @@ mod tests {
     #[test]
     fn abort_blackhole_per_code_finish_level_exception_sets_got_exception() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             pyre_interpreter::test_hooks::install_hash_hook();
             let ec = pyre_interpreter::alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_ptr());
@@ -8411,6 +8420,7 @@ mod tests_bh_load_global {
     use super::*;
     #[test]
     fn bh_load_global_reuses_name_hash_and_observes_rebinding() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // pyopcode.py getname_w / rstr.py LLHelpers.ll_strhash: changing a
         // value requires a new dict probe, but never a new hash of its name.
         pyre_interpreter::typedef::init_typeobjects();
@@ -9962,6 +9972,7 @@ mod tests_bh_newtuple_from_array {
 
     #[test]
     fn builds_tuple_of_any_arity_from_ref_array() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The length travels inside the length-prefixed array, so any
         // arity fits without fixed argument slots.
         let arr = allocate_array(5, ArrayKind::Ref, true);
@@ -10317,6 +10328,7 @@ mod tests_bh_normalize_raise {
 
     #[test]
     fn bh_normalize_raise_varargs_rejects_builtin_callables_that_are_not_exception_classes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let callable = pyre_interpreter::make_builtin_function(
             "len",
@@ -10338,6 +10350,7 @@ mod tests_bh_normalize_raise {
 
     #[test]
     fn record_caught_blackhole_traceback_ignores_null_operands() {
+        let _test_gil = crate::TestGilGuard::acquire();
         record_caught_blackhole_traceback(0, 0, 0, 0);
     }
 }

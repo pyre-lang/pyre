@@ -317,6 +317,8 @@ mod tests {
     /// pattern rejects almost everything.
     #[test]
     fn test_nonmatching_digest_pins_the_cross_port_input() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(4096, 20, 42);
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in &s {
@@ -333,23 +335,31 @@ mod tests {
 
     #[test]
     fn test_vector_table_is_complete() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(vectors().len(), 28);
     }
 
     #[test]
     fn test_bench_regex_node_count() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(count(lower(&bench_regex(20))), 93);
         assert_eq!(count(lower(&bench_regex_left(20))), 93);
     }
 
     #[test]
     fn test_association_changes_depth_only() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(depth(lower(&bench_regex(20))), 8);
         assert_eq!(depth(lower(&bench_regex_left(20))), 26);
     }
 
     #[test]
     fn test_lower_computes_empty_bottom_up() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let root = lower(&seq(rep(ch(b'a')), epsilon()));
         unsafe {
             assert!((*root).empty);
@@ -361,6 +371,8 @@ mod tests {
     /// Marks live in the nodes, so a shared instance would be a shared mark.
     #[test]
     fn test_lower_never_shares_a_node() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let root = lower(&bench_regex(20));
         let mut seen = Vec::new();
         collect(root, &mut seen);

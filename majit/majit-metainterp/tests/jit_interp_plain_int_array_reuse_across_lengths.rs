@@ -114,6 +114,7 @@ fn two_length_sum(
 
 #[test]
 fn compiled_loop_reused_when_plain_int_array_length_changes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells_a = cells_len4();
     let cells_b = cells_len8();
     let expect_a = expected_sum(&cells_a, N);

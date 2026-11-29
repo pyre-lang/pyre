@@ -22,6 +22,7 @@ fn positioned(opcode: OpCode, args: &[Operand], raw: u32) -> Op {
 
 #[test]
 fn peeled_integer_loop_drops_the_loop_invariant_null_guard() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let acc = InputArg::from_type_rc(Type::Int, 0);
     let index = InputArg::from_type_rc(Type::Int, 1);
     let null = InputArg::from_type_rc(Type::Ref, 2);

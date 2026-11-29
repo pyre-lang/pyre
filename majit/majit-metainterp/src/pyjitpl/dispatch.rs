@@ -6531,6 +6531,7 @@ mod tests {
 
     #[test]
     fn ref_result_abort_bails_the_trace_like_abort() {
+        let _test_gil = crate::test_gil();
         assert!(super::trace_abort_bytecode(
             majit_jitcode::insns::BC_ABORT_RESULT_R
         ));
@@ -6542,6 +6543,7 @@ mod tests {
 
     #[test]
     fn abort_handoff_does_not_resume_mid_instruction() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.set_name("abort_pc");
         builder.load_const_i_value(1, 0);
@@ -6579,6 +6581,7 @@ mod tests {
 
     #[test]
     fn recycle_framestack_returns_abort_stolen_frames_to_the_standalone_pool() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py popframe `free_frames_list.append(frame)`: publish_walk_abort_handoff
         // mem::take's the stack onto aborted_framestack. Without recycle, the
         // next StandaloneFrameStack::new allocates a fresh MIFrame.
@@ -6834,6 +6837,7 @@ mod tests {
     /// identities, each with its own `base_size`.
     #[test]
     fn intern_bh_array_descr_keys_ptr_array_on_enclosing_struct() {
+        let _test_gil = crate::test_gil();
         let intern = |atid: &str, base_size: usize| {
             super::intern_bh_array_descr(
                 0,
@@ -6936,6 +6940,7 @@ mod tests {
     /// reconstructions of the same acquire field share the Arc.
     #[test]
     fn field_descr_ref_from_bh_preserves_acquire_identity() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0xAC01_F1E1_D15C_0001;
         let mut descr = field_descr_with_parent("acq", TID, 16, 0xAA);
         match &mut descr {
@@ -6964,6 +6969,7 @@ mod tests {
     /// that field acquire (`descr.py` `get_field_descr` / `init_size_descr`).
     #[test]
     fn size_descr_all_fielddescrs_preserves_acquire() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0xAC01_F1E1_D15C_0002;
         let spec = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
@@ -7072,6 +7078,7 @@ mod tests {
     /// first field's Arc outright.
     #[test]
     fn type_id_less_parents_do_not_share_one_size_descr() {
+        let _test_gil = crate::test_gil();
         let first = field_descr_ref_from_bh(&field_descr_with_parent("x", 0, 16, 0xAA)).1;
         let second = field_descr_ref_from_bh(&field_descr_with_parent("x", 0, 48, 0xBB)).1;
 
@@ -7150,6 +7157,7 @@ mod tests {
     /// rebuild and the empty-list `get_size_descr` mint must stamp it.
     #[test]
     fn field_descr_ref_from_bh_rebuilds_immutable_parent() {
+        let _test_gil = crate::test_gil();
         const LISTED: u64 = 0xE153_0000_1515_0001;
         const EMPTY: u64 = 0xE153_0000_1515_0002;
         let field = majit_jitcode::jitcode::BhFieldSpec {
@@ -7193,6 +7201,7 @@ mod tests {
     /// `register_keyed_size` "two producers disagree about the gc-kind".
     #[test]
     fn field_descr_ref_from_bh_rebuilds_raw_immutable_parent() {
+        let _test_gil = crate::test_gil();
         const RAW: u64 = 0xE153_0000_1515_0003;
         let field = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
@@ -7239,6 +7248,7 @@ mod tests {
     /// second resolution reads back the first one's published size slot.
     #[test]
     fn type_id_less_parents_without_a_field_list_do_not_share_one_size_descr() {
+        let _test_gil = crate::test_gil();
         let strip_fields = |mut descr: crate::blackhole::BhDescr| {
             if let crate::blackhole::BhDescr::Field {
                 parent: Some(p), ..
@@ -7265,6 +7275,7 @@ mod tests {
     /// path — the carve-out above must not disable caching for everyone.
     #[test]
     fn parents_with_real_type_ids_still_resolve_through_the_keyed_cache() {
+        let _test_gil = crate::test_gil();
         let a = field_descr_ref_from_bh(&field_descr_with_parent("y", 0x51A1, 16, 0xAA)).1;
         let again = field_descr_ref_from_bh(&field_descr_with_parent("y", 0x51A1, 16, 0xAA)).1;
         let other = field_descr_ref_from_bh(&field_descr_with_parent("y", 0x51A2, 48, 0xBB)).1;
@@ -7281,6 +7292,7 @@ mod tests {
     /// jitcode parent that disagrees on `is_gc_managed` is not a second STRUCT.
     #[test]
     fn a_cached_raw_parent_is_not_reminted_as_gc() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0xEC01_0A00_0C01_0001;
         let spec = majit_ir::descr::SimpleFieldDescrSpec {
             index: 0,
@@ -7336,6 +7348,7 @@ mod tests {
     /// can assign the incoming field list.
     #[test]
     fn a_cached_fieldless_shell_is_completed_by_incoming_fields() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0xEC01_0A00_0C01_0002;
         const SIZE: usize = 16;
         let key = majit_ir::descr::LLType::Struct(TID);
@@ -7393,6 +7406,7 @@ mod tests {
     /// installs the longer list onto `cache[STRUCT]`.
     #[test]
     fn a_cached_one_field_group_is_completed_by_too_long_incoming_spec() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0xEC01_0A00_0C01_0004;
         const VTABLE: u64 = 0x4444;
         const SIZE: usize = 16;
@@ -7471,6 +7485,7 @@ mod tests {
     /// records the same descr.
     #[test]
     fn a_second_vtable_on_one_type_id_keeps_the_requested_vtable() {
+        let _test_gil = crate::test_gil();
         const TID: u64 = 0xEC01_0A00_0C01_0003;
         let spec = |field: &str| majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
@@ -7517,6 +7532,7 @@ mod tests {
     /// offset band (`0x40000030` at flags offset 48).
     #[test]
     fn display_spelling_field_reconstitutes_to_the_listed_struct_local_row() {
+        let _test_gil = crate::test_gil();
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
 
         const CACHE_KEY: u64 = 0x5046_4C41_4753_0001;
@@ -7633,6 +7649,7 @@ mod tests {
     /// Both zero arms are covered: with the flattened field list and without.
     #[test]
     fn a_type_id_less_parent_keeps_its_raw_header_less_shape() {
+        let _test_gil = crate::test_gil();
         let make_raw = |field: &str, drop_fields: bool| {
             let mut descr = field_descr_with_parent(field, 0, 16, 0xAA);
             if let crate::blackhole::BhDescr::Field {
@@ -7670,6 +7687,7 @@ mod tests {
 
     #[test]
     fn interleaved_int_after_float_dispatches_in_declaration_order() {
+        let _test_gil = crate::test_gil();
         let result = call_float_function(
             scale_f64 as *const (),
             &[2.5_f64.to_bits() as i64, 3],
@@ -7680,6 +7698,7 @@ mod tests {
 
     #[test]
     fn float_after_int_dispatches() {
+        let _test_gil = crate::test_gil();
         extern "C" fn scale_swapped(k: i64, x: f64) -> f64 {
             x * k as f64
         }
@@ -7693,6 +7712,7 @@ mod tests {
 
     #[test]
     fn host_call_dispatchers_reject_null_function_pointers() {
+        let _test_gil = crate::test_gil();
         let null = std::ptr::null();
         assert!(std::panic::catch_unwind(|| call_int_function(null, &[])).is_err());
         assert!(std::panic::catch_unwind(|| call_int_function_typed(null, &[], &[])).is_err());
@@ -7756,6 +7776,7 @@ mod tests {
     /// does not enter `optrace_step_slow`.
     #[test]
     fn optrace_disabled_skips_jump_and_the_slow_path() {
+        let _test_gil = crate::test_gil();
         super::OPTRACE_SLOW_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(
             !crate::optrace_enabled(),
@@ -7791,6 +7812,7 @@ mod tests {
     /// already on the ctx (`opimpl_jit_merge_point` / `reached_loop_header`).
     #[test]
     fn snapshot_live_portal_reds_leaves_earlier_snapshot_when_no_merge_point_reds() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(0, 0);
         let jitcode = std::sync::Arc::new(builder.finish());
@@ -7815,6 +7837,7 @@ mod tests {
 
     #[test]
     fn snapshot_live_portal_reds_rereads_when_merge_point_listed_reds() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(0, 0);
         let jitcode = std::sync::Arc::new(builder.finish());
@@ -7842,6 +7865,7 @@ mod tests {
     /// `portal_red_regs_*` as the root merge point set them.
     #[test]
     fn merge_point_at_inline_depth_leaves_root_last_mp_reds() {
+        let _test_gil = crate::test_gil();
         let mut staticdata = crate::MetaInterpStaticData::new();
         let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("x", Type::Int)]);
         jd.index = Some(0);
@@ -7910,6 +7934,7 @@ mod tests {
 
     #[test]
     fn merge_point_setup_starts_at_marker_and_seeds_every_typed_bank() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(2, -1);
         builder.load_const_r_value(1, -1);
@@ -7998,6 +8023,7 @@ mod tests {
     /// proves both the argument marshalling and the return writeback.
     #[test]
     fn recursive_call_inlines_portal_and_returns_marshalled_arg() {
+        let _test_gil = crate::test_gil();
         // Portal jitcode: `int_return(reg0)` — returns its incoming arg.
         let mut portal_builder = JitCodeBuilder::new();
         portal_builder.int_return(0);
@@ -8080,6 +8106,7 @@ mod tests {
     /// the refusal must instead leave the portal to replay the source arm.
     #[test]
     fn refused_recursive_call_hands_the_blackhole_no_framestack() {
+        let _test_gil = crate::test_gil();
         let mut caller_builder = JitCodeBuilder::new();
         caller_builder.load_const_i_value(5, 42);
         caller_builder.recursive_call_int(0, 0, &[], &[(JitArgKind::Int, 5)]);
@@ -8115,6 +8142,7 @@ mod tests {
     /// `perform_call` that jitcode (`pyjitpl.py _opimpl_recursive_call`).
     #[test]
     fn recursive_call_inlines_mainjitcode_when_runtime_portal_is_none() {
+        let _test_gil = crate::test_gil();
         let mut portal_builder = JitCodeBuilder::new();
         portal_builder.int_return(0);
         let portal = std::sync::Arc::new(portal_builder.finish());
@@ -8321,6 +8349,7 @@ mod tests {
     /// result is wired into the caller's destination register.
     #[test]
     fn recursive_call_assembler_records_fresh_frame_and_returns_result() {
+        let _test_gil = crate::test_gil();
         RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
 
@@ -8468,6 +8497,7 @@ mod tests {
     /// on its own.
     #[test]
     fn a_residual_decision_still_reaches_call_assembler_through_the_token_seam() {
+        let _test_gil = crate::test_gil();
         RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
 
@@ -8518,6 +8548,7 @@ mod tests {
     /// than whenever the decision predicate could not prove one.
     #[test]
     fn a_residual_decision_aborts_when_the_token_seam_is_also_empty() {
+        let _test_gil = crate::test_gil();
         let mut caller_builder = JitCodeBuilder::new();
         caller_builder.recursive_call_int(0, 0, &[], &[]);
         caller_builder.int_return(0);
@@ -8541,6 +8572,7 @@ mod tests {
     /// register.  The concrete leg still runs with the FRESH `stackpos = 0`.
     #[test]
     fn recursive_call_assembler_ref_records_and_returns_result() {
+        let _test_gil = crate::test_gil();
         RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
 
@@ -8609,6 +8641,7 @@ mod tests {
     /// the caller's float return register.
     #[test]
     fn recursive_call_assembler_float_records_and_returns_result() {
+        let _test_gil = crate::test_gil();
         RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
 
@@ -8677,6 +8710,7 @@ mod tests {
     /// `stackpos = 0` reaches the executor) and the caller finishes void.
     #[test]
     fn recursive_call_assembler_void_records_and_runs_side_effect() {
+        let _test_gil = crate::test_gil();
         RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
 
@@ -8831,6 +8865,7 @@ mod tests {
     /// `TOKEN_NONE` and the trace records no `FORCE_TOKEN`.
     #[test]
     fn call_assembler_void_null_target_aborts_without_vable_token() {
+        let _test_gil = crate::test_gil();
         let (action, token, opcodes) =
             trace_call_assembler_void(std::ptr::null(), &LabelOnlyRuntime, None);
         assert!(
@@ -8869,6 +8904,7 @@ mod tests {
     /// before the trace returns `Abort`.
     #[test]
     fn call_assembler_void_host_abort_clears_vable_token() {
+        let _test_gil = crate::test_gil();
         CALL_ASSEMBLER_VOID_HOST_ABORT_RAN.with(|ran| ran.set(false));
         let runtime = AssemblerTokenRuntime {
             token: std::sync::Arc::new(majit_backend::JitCellToken::new(7)),
@@ -8969,6 +9005,7 @@ mod tests {
 
     #[test]
     fn recursive_portal_merge_point_cuts_to_call_assembler() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         // Portal body: a merge point THEN a return.  The merge point is
         // reached at portal_call_depth > 0 (inlined), triggering the
@@ -9101,6 +9138,7 @@ mod tests {
     /// the caller's live registers as the callee's reds.
     #[test]
     fn recursive_call_assembler_without_fresh_reds_aborts() {
+        let _test_gil = crate::test_gil();
         let mut caller_builder = JitCodeBuilder::new();
         caller_builder.recursive_call_int(0, 0, &[], &[]);
         caller_builder.int_return(0);
@@ -9235,6 +9273,7 @@ mod tests {
 
     #[test]
     fn jitcode_vable_reads_use_standard_boxes_without_heap_ops() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let vr = 0;
         // The vable identity is threaded in as an argbox so the single
@@ -9298,6 +9337,7 @@ mod tests {
 
     #[test]
     fn vable_setarrayitem_promote_guard_snapshot_predates_the_store() {
+        let _test_gil = crate::test_gil();
         // `_opimpl_setarrayitem_vable` (pyjitpl.py) promotes the
         // index in `_get_arrayitem_vable_index` (:1201-1216) and only THEN
         // reaches `virtualizable_boxes[index] = valuebox`.  The promote's
@@ -9410,6 +9450,7 @@ mod tests {
 
     #[test]
     fn both_promote_guards_of_one_vable_opcode_are_stamped() {
+        let _test_gil = crate::test_gil();
         // When the vable Box is not the standard Box but carries its pointer,
         // `_nonstandard_virtualizable` cannot short-circuit on Box identity
         // (pyjitpl.py) and promotes the `isstandard` PTR_EQ (:1135-1138);
@@ -9524,6 +9565,7 @@ mod tests {
 
     #[test]
     fn every_guard_one_vable_opcode_emits_gets_a_resume_position() {
+        let _test_gil = crate::test_gil();
         // `set_guard_op_resume_position_from_end` stamps a guard that is no
         // longer last: `emit_force_virtualizable` records GETFIELD_GC /
         // PTR_NE / COND_CALL on top of a promote that captured later.
@@ -9557,6 +9599,7 @@ mod tests {
 
     #[test]
     fn jitcode_new_struct_records_new_with_size_descr_and_ref_result() {
+        let _test_gil = crate::test_gil();
         // blackhole.py bhimpl_new: the tracer records `New` carrying a
         // SizeDescr (size from the per-jitcode descr pool) and binds the
         // allocation pointer to the destination ref register.
@@ -9582,6 +9625,7 @@ mod tests {
 
     #[test]
     fn jitcode_newlist_clear_records_new_setfield_newarrayclear_setfield() {
+        let _test_gil = crate::test_gil();
         // opimpl_newlist_clear (pyjitpl.py): ONE opcode decomposes
         // into New + SetfieldGc(length) + NewArrayClear + SetfieldGc(items).
         // The `list` header is { length: i64 @0, items: ref @8 } (size 16)
@@ -9652,6 +9696,7 @@ mod tests {
 
     #[test]
     fn jitcode_new_with_vtable_records_new_with_vtable_and_size_descr() {
+        let _test_gil = crate::test_gil();
         // blackhole.py bhimpl_new_with_vtable: same as `new` but the
         // SizeDescr carries the vtable, and the recorded op is NewWithVtable.
         let mut builder = JitCodeBuilder::new();
@@ -9676,6 +9721,7 @@ mod tests {
 
     #[test]
     fn jitcode_new_then_field_round_trip_records_setfield_getfield() {
+        let _test_gil = crate::test_gil();
         // Node { value: i64 @0, next: ref @8 }: allocate, store both fields
         // through the live struct ptr, then read them back.  The stores
         // record; the loads are served from the heapcache even when the
@@ -9763,6 +9809,7 @@ mod tests {
     /// stored box rather than a second load.
     #[test]
     fn a_stored_field_answers_from_the_heapcache_and_records_no_getfield() {
+        let _test_gil = crate::test_gil();
         // Its own type id and field names: `field_descr_ref_from_bh` answers
         // out of `gc_cache()._cache_field`, which is process-wide and keyed by
         // `(LLType::Struct(type_id), fieldname)`.  Numbering the descrs of a
@@ -9897,6 +9944,7 @@ mod tests {
     /// dispatch to `bh_getfield_gc_i` and dereference it.
     #[test]
     fn heapcache_hit_on_a_null_struct_skips_the_executor_sanity_load() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         // Register the layout without allocating: `field_descr_ref_from_bh`
         // keys `_cache_field` by `(type_id, fieldname)`, so the store and
@@ -9965,6 +10013,7 @@ mod tests {
     /// and then answers from the cache.
     #[test]
     fn unnumbered_descrs_cache_same_field_and_not_a_sibling() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.new_struct(
             0,
@@ -10006,6 +10055,7 @@ mod tests {
     /// under-reporting to `jit-summary`.
     #[test]
     fn ops_the_dispatch_records_by_hand_are_still_counted() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.new_struct(
             0,
@@ -10045,6 +10095,7 @@ mod tests {
 
     #[test]
     fn jitcode_setfield_gc_i_c_records_const_value_and_field_descr() {
+        let _test_gil = crate::test_gil();
         // The `/rcd` c-form (USE_C_FORM, assembler.py) inlines a small
         // ConstInt value as one signed byte in place of the int-register
         // slot.  Dispatch must decode the byte as an inline const, record the
@@ -10088,6 +10139,7 @@ mod tests {
 
     #[test]
     fn jitcode_call_may_force_marks_standard_virtualizable_token_and_guards() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut obj = ResidualVable { token: 0 };
         let obj_ptr = (&mut obj as *mut ResidualVable) as usize as i64;
@@ -10172,6 +10224,7 @@ mod tests {
 
     #[test]
     fn jitcode_call_may_force_aborts_when_standard_virtualizable_escapes() {
+        let _test_gil = crate::test_gil();
         let mut obj = ResidualVable { token: 0 };
         let obj_ptr = (&mut obj as *mut ResidualVable) as usize as i64;
 
@@ -10244,6 +10297,7 @@ mod tests {
     /// reload the box cache still holds the pre-call values.
     #[test]
     fn escaping_standard_virtualizable_reloads_fields_before_abort() {
+        let _test_gil = crate::test_gil();
         let mut obj = ForcingVable { token: 0, pc: 1 };
         let obj_ptr = (&mut obj as *mut ForcingVable) as usize as i64;
 
@@ -10291,6 +10345,7 @@ mod tests {
 
     #[test]
     fn residual_call_cannot_raise_does_not_record_guard_no_exception() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let fn_idx = builder.add_fn_ptr(residual_void_no_args as *const ());
         builder.residual_call_void_canonical_via_target_with_effect_info(
@@ -10337,6 +10392,7 @@ mod tests {
 
     #[test]
     fn residual_call_can_raise_records_guard_no_exception_on_success() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let fn_idx = builder.add_fn_ptr(residual_void_no_args as *const ());
@@ -10365,6 +10421,7 @@ mod tests {
 
     #[test]
     fn residual_call_exception_records_guard_exception_and_routes_to_handler() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let handler = builder.new_label();
@@ -10411,6 +10468,7 @@ mod tests {
     /// skipping the refused call through a post-decode framestack.
     #[test]
     fn indirect_symbolic_residual_keeps_the_site_level_abort_backstop() {
+        let _test_gil = crate::test_gil();
         let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -10492,6 +10550,7 @@ mod tests {
 
     #[test]
     fn reachable_symbolic_preflight_counts_one_refusal_for_two_targets() {
+        let _test_gil = crate::test_gil();
         let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -10539,6 +10598,7 @@ mod tests {
     /// never jump through the hash.
     #[test]
     fn unpublished_residual_fnaddr_aborts_the_trace() {
+        let _test_gil = crate::test_gil();
         let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -10589,6 +10649,7 @@ mod tests {
     /// reports as refuse-true so record-time abort / compile-refuse see it.
     #[test]
     fn resume_framestack_preflight_is_portal_only() {
+        let _test_gil = crate::test_gil();
         let mut portal = JitCodeBuilder::new();
         portal.void_return();
         let portal = std::sync::Arc::new(portal.finish());
@@ -10614,6 +10675,7 @@ mod tests {
 
     #[test]
     fn goto_if_not_const_condition_records_no_guard_and_takes_branch() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let target = builder.new_label();
         builder.load_const_i_value(0, 0);
@@ -10648,6 +10710,7 @@ mod tests {
 
     #[test]
     fn int_guard_value_const_register_records_no_guard_and_returns_const() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(0, 42);
         builder.int_guard_value(0);
@@ -10677,6 +10740,7 @@ mod tests {
 
     #[test]
     fn guard_exception_const_exception_class_still_records_guard_and_snapshot() {
+        let _test_gil = crate::test_gil();
         struct SnapshotSym;
         impl JitCodeSym for SnapshotSym {
             fn total_slots(&self) -> usize {
@@ -10762,6 +10826,7 @@ mod tests {
 
     #[test]
     fn jitcode_residual_call_int_may_force_marks_standard_virtualizable_token_and_guards() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut obj = ResidualVable { token: 0 };
         let obj_ptr = (&mut obj as *mut ResidualVable) as usize as i64;
@@ -10823,6 +10888,7 @@ mod tests {
 
     #[test]
     fn jitcode_residual_call_ref_may_force_marks_standard_virtualizable_token_and_guards() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut obj = ResidualVable { token: 0 };
         let obj_ptr = (&mut obj as *mut ResidualVable) as usize as i64;
@@ -10884,6 +10950,7 @@ mod tests {
 
     #[test]
     fn jitcode_residual_call_float_may_force_marks_standard_virtualizable_token_and_guards() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut obj = ResidualVable { token: 0 };
         let obj_ptr = (&mut obj as *mut ResidualVable) as usize as i64;
@@ -10945,6 +11012,7 @@ mod tests {
 
     #[test]
     fn goto_if_not_int_lt_folds_constants_records_otherwise() {
+        let _test_gil = crate::test_gil();
         // Parity with opimpl_goto_if_not_int_lt (pyjitpl.py opimpl_goto_if_not_):
         // `execute(INT_LT, b1, b2)` folds to a Const when both operands are
         // constant (execute_and_record / _all_constants), and the following
@@ -11022,6 +11090,7 @@ mod tests {
     /// One non-const operand still records `IntLt` + `GuardTrue`/`GuardFalse`.
     #[test]
     fn fused_goto_if_not_int_lt_both_constint_records_nothing_and_follows_taken() {
+        let _test_gil = crate::test_gil();
         let trace_both_const = |lhs: i64, rhs: i64| {
             let mut builder = JitCodeBuilder::new();
             let target = builder.new_label();
@@ -11144,6 +11213,7 @@ mod tests {
     /// takes the branch.
     #[test]
     fn a_ptr_nullity_branch_guards_the_box_itself() {
+        let _test_gil = crate::test_gil();
         // (bytecode-emitting closure, traced pointer, expected guard)
         let cases: [(fn(&mut JitCodeBuilder, u16), i64, OpCode); 4] = [
             (
@@ -11189,6 +11259,7 @@ mod tests {
     /// short-circuit and guards nothing.
     #[test]
     fn a_second_nullity_branch_on_one_box_is_answered_by_the_heapcache() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let first = builder.new_label();
@@ -11217,6 +11288,7 @@ mod tests {
     /// through `FASTPATHS_SAME_BOXES` and would answer the same either way.
     #[test]
     fn a_null_ptr_nullity_branch_rebinds_its_source_register() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let target = builder.new_label();
@@ -11239,6 +11311,7 @@ mod tests {
     /// stand for an overflow both operands already decide.
     #[test]
     fn a_constant_pair_that_overflows_takes_the_branch_without_recording() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         let overflow = builder.new_label();
         builder.int_add_jump_if_ovf(2, 0, 1, overflow);
@@ -11260,6 +11333,7 @@ mod tests {
     /// through the alias folds.
     #[test]
     fn a_null_ptr_nullity_branch_replaces_the_box_in_an_aliasing_register() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let target = builder.new_label();
@@ -11284,6 +11358,7 @@ mod tests {
     /// recording arithmetic against a box already pinned to a value.
     #[test]
     fn a_guard_value_promote_replaces_the_box_in_an_aliasing_register() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         builder.live(&mut asm, &[0, 1], &[], &[]);
@@ -11305,6 +11380,7 @@ mod tests {
     /// guard just proved, so a second read of it folds instead of re-guarding.
     #[test]
     fn goto_if_not_rebinds_its_condition_register_to_the_proved_constant() {
+        let _test_gil = crate::test_gil();
         // `cond` is an input arg, so the guard cannot be elided; reading it
         // again after the branch is what shows the rebind.
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
@@ -11334,6 +11410,7 @@ mod tests {
     /// then branches with `replace=False`.
     #[test]
     fn goto_if_not_int_is_true_records_the_folded_int_is_true() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let target = builder.new_label();
@@ -11363,6 +11440,7 @@ mod tests {
     /// op is still recorded; only the stamp and the counters are new.
     #[test]
     fn a_raw_load_records_and_stamps_its_concrete() {
+        let _test_gil = crate::test_gil();
         let ipayload: i64 = 0x0123_4567_89ab_cdef;
         let fpayload: f64 = 1.5;
 
@@ -11421,6 +11499,7 @@ mod tests {
     /// box. Both destination float registers still hold the element's bits.
     #[test]
     fn jitcode_getarrayitem_gc_f_records_a_float_read_and_caches_it() {
+        let _test_gil = crate::test_gil();
         let items: Box<[f64]> = Box::new([0.0, 2.5]);
         let array_ptr = items.as_ptr() as i64;
         let want = 2.5f64.to_bits() as i64;
@@ -11492,6 +11571,7 @@ mod tests {
 
     #[test]
     fn ptr_compare_folds_two_constant_refs() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_r_value(0, 0x30);
         builder.load_const_r_value(1, 0x40);
@@ -11514,6 +11594,7 @@ mod tests {
 
     #[test]
     fn ptr_nullity_folds_a_constant_ref() {
+        let _test_gil = crate::test_gil();
         // The `CONST_NULL` operand is constant by construction, so the fold
         // turns on the source alone.
         let mut builder = JitCodeBuilder::new();
@@ -11534,6 +11615,7 @@ mod tests {
 
     #[test]
     fn float_binop_folds_two_constant_floats() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, 1.5f64.to_bits() as i64);
         builder.load_const_f_value(1, 2.5f64.to_bits() as i64);
@@ -11564,6 +11646,7 @@ mod tests {
 
     #[test]
     fn float_truediv_by_zero_records_instead_of_folding() {
+        let _test_gil = crate::test_gil();
         // `execute_binary_float_const_row` declines this operand pair, and a
         // decline records — the tracer and the optimizer then agree about
         // what is constant.
@@ -11577,6 +11660,7 @@ mod tests {
 
     #[test]
     fn float_compare_folds_two_constant_floats() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, 1.5f64.to_bits() as i64);
         builder.load_const_f_value(1, 2.5f64.to_bits() as i64);
@@ -11607,6 +11691,7 @@ mod tests {
 
     #[test]
     fn float_unary_folds_a_constant_float() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, (-1.5f64).to_bits() as i64);
         builder.record_unary_f(1, OpCode::FloatAbs, 0);
@@ -11629,6 +11714,7 @@ mod tests {
 
     #[test]
     fn cast_int_to_float_folds_a_constant_int() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(0, 7);
         builder.record_cast_int_to_float(1, 0);
@@ -11647,6 +11733,7 @@ mod tests {
 
     #[test]
     fn cast_float_to_int_folds_in_range_and_records_out_of_range() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, 7.5f64.to_bits() as i64);
         builder.record_cast_float_to_int(1, 0);
@@ -11677,6 +11764,7 @@ mod tests {
 
     #[test]
     fn cast_float_to_singlefloat_folds_a_constant_float() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, 1.5f64.to_bits() as i64);
         builder.record_cast_float_to_singlefloat(1, 0);
@@ -11699,6 +11787,7 @@ mod tests {
 
     #[test]
     fn cast_singlefloat_to_float_folds_a_constant_int() {
+        let _test_gil = crate::test_gil();
         let bits = (1.5f32).to_bits() as i64;
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(0, bits);
@@ -11718,6 +11807,7 @@ mod tests {
 
     #[test]
     fn cast_ptr_to_int_and_back_records_the_same_bits() {
+        let _test_gil = crate::test_gil();
         let bits = 0x68i64;
         let mut builder = JitCodeBuilder::new();
         builder.record_cast_ptr_to_int(1, 0);
@@ -11733,6 +11823,7 @@ mod tests {
 
     #[test]
     fn float_bits_conversions_fold_a_constant_operand() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, 1.5f64.to_bits() as i64);
         builder.record_convert_float_bytes_to_longlong(1, 0);
@@ -11760,6 +11851,7 @@ mod tests {
 
     #[test]
     fn goto_if_not_int_is_zero_folds_a_constant_source() {
+        let _test_gil = crate::test_gil();
         // The fused compare folds and `record_state_guard`'s Const gate then
         // drops the guard too, so both ops disappear.
         let mut builder = JitCodeBuilder::new();
@@ -11789,6 +11881,7 @@ mod tests {
 
     #[test]
     fn switch_miss_chain_folds_a_constant_switched_value() {
+        let _test_gil = crate::test_gil();
         // One IntEq + one GuardFalse per key on the miss path; a constant
         // switched value collapses the whole chain to nothing.
         let mut builder = JitCodeBuilder::new();
@@ -11832,6 +11925,7 @@ mod tests {
 
     #[test]
     fn pure_getfield_folds_off_a_constant_struct() {
+        let _test_gil = crate::test_gil();
         // One-word header + an i64 payload at offset 8, the layout
         // `getfield_gc_fold_accepts_plain_spelling` (`executor.rs`) uses.
         let storage: Box<[i64; 2]> = Box::new([0, 42]);
@@ -11855,6 +11949,7 @@ mod tests {
 
     #[test]
     fn a_pure_getfield_off_a_null_struct_records() {
+        let _test_gil = crate::test_gil();
         // `loaded` is a fabricated 0 on this leg, and the executor row would
         // dereference the null; the arm hands the funnel no concrete so it
         // records.
@@ -11867,6 +11962,7 @@ mod tests {
 
     #[test]
     fn a_mutable_getfield_records_off_a_constant_struct() {
+        let _test_gil = crate::test_gil();
         // `getfield_gc_i` builds a mutable descr, so `is_pure_with_descr`
         // answers false and the read records however constant the struct is.
         let storage: Box<[i64; 2]> = Box::new([0, 42]);
@@ -11880,6 +11976,7 @@ mod tests {
 
     #[test]
     fn record_exact_value_i_records_the_const() {
+        let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_i_value(1, 1);
         builder.record_exact_value_i(0, 1);
@@ -11933,6 +12030,7 @@ mod tests {
 
     #[test]
     fn switch_hit_records_guard_value_and_jumps_to_case() {
+        let _test_gil = crate::test_gil();
         // RPython `pyjitpl.py opimpl_switch` hit path:
         // promote the switched value with GUARD_VALUE, then jump to the
         // target from SwitchDictDescr.dict.
@@ -11968,6 +12066,7 @@ mod tests {
 
     #[test]
     fn switch_miss_records_int_eq_guard_false_chain_and_falls_through() {
+        let _test_gil = crate::test_gil();
         // RPython `pyjitpl.py opimpl_switch` miss path:
         // for each `const_keys_in_order`, emit INT_EQ plus GUARD_FALSE,
         // then leave pc at the fall-through default path.
@@ -12027,6 +12126,7 @@ mod tests {
     /// stale caller register.
     #[test]
     fn typed_return_under_a_void_inline_call_is_refused() {
+        let _test_gil = crate::test_gil();
         let mut callee = JitCodeBuilder::new();
         callee.load_const_i_value(0, 7);
         callee.int_return(0);
@@ -12055,6 +12155,7 @@ mod tests {
     /// reach the inline call.
     #[test]
     fn typed_return_under_a_matching_inline_call_writes_the_result_through() {
+        let _test_gil = crate::test_gil();
         let mut callee = JitCodeBuilder::new();
         callee.load_const_i_value(0, 7);
         callee.int_return(0);
@@ -12080,6 +12181,7 @@ mod tests {
 
     #[test]
     fn raise_catch_inline_call_routes_to_handler_and_preserves_last_exc_value() {
+        let _test_gil = crate::test_gil();
         // exc payload must be a valid OBJECTPTR (typeptr at offset 0) so
         // `DefaultCpu::cls_of_box` can dereference per model.py.
         let exc_typeptr: &'static usize = Box::leak(std::boxed::Box::new(0xc1a55_usize));
@@ -12125,6 +12227,7 @@ mod tests {
 
     #[test]
     fn raise_catch_inline_call_routes_to_handler_and_preserves_last_exception() {
+        let _test_gil = crate::test_gil();
         let exc_typeptr: &'static usize = Box::leak(std::boxed::Box::new(0xc1a55_usize));
         let exc_raw = exc_typeptr as *const usize as i64;
         let mut callee = JitCodeBuilder::new();
@@ -12168,6 +12271,7 @@ mod tests {
 
     #[test]
     fn raise_without_handler_drains_stack_and_signals_finish_with_exception() {
+        let _test_gil = crate::test_gil();
         // RPython parity for `pyjitpl.py:2533-2538`
         // `compile_exit_frame_with_exception`: when the raise walks the
         // entire framestack without finding a `catch_exception`, the
@@ -12205,6 +12309,7 @@ mod tests {
 
     #[test]
     fn live_op_is_no_op_in_dispatch() {
+        let _test_gil = crate::test_gil();
         // RPython `blackhole.py bhimpl_live` is a no-op that the
         // codewriter emits before every guard-bearing instruction.
         // pyre's `JitCodeMachine::run_one_step` must consume the opcode
@@ -12233,6 +12338,7 @@ mod tests {
 
     #[test]
     fn setup_call_plants_plain_reds_in_identity_slots() {
+        let _test_gil = crate::test_gil();
         // `MIFrame.setup_call` plants greens then plain reds densely by
         // kind. Two int scalars then three array cells land at i0..i4.
         let mut builder = JitCodeBuilder::new();
@@ -12261,6 +12367,7 @@ mod tests {
 
     #[test]
     fn opimpl_load_state_field_reads_identity_slot_not_sym() {
+        let _test_gil = crate::test_gil();
         // After STORE, `int_regs[slot]` holds the stored box.
         // LOAD copies that slot into dest without consulting
         // `state_field_ref`. Matches `blackhole.rs handler_load_state_field_di`.
@@ -12325,6 +12432,7 @@ mod tests {
 
     #[test]
     fn record_state_guard_captures_frames_without_building_legacy_fail_args() {
+        let _test_gil = crate::test_gil();
         // `pyjitpl.py MetaInterp.generate_guard` captures the live frames,
         // without first constructing a second full list of guard failargs.
         // Snapshot boxes equal the portal frame's live registers after
@@ -12402,6 +12510,7 @@ mod tests {
 
     #[test]
     fn record_state_guard_uses_live_frames_without_legacy_fail_args() {
+        let _test_gil = crate::test_gil();
         // `MetaInterp.generate_guard` always captures the current frame.
         // A symbol without a legacy failarg list still has live registers;
         // it must not leave the guard with an unusable -1 resume position.
@@ -12455,6 +12564,7 @@ mod tests {
 
     #[test]
     fn build_state_field_snapshot_emits_box_tags_for_populated_slots() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         for i in 0..5 {
@@ -12519,6 +12629,7 @@ mod tests {
 
     #[test]
     fn build_state_field_snapshot_uses_live_indices_only() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         for i in 0..3 {
@@ -12552,6 +12663,7 @@ mod tests {
 
     #[test]
     fn build_state_field_snapshot_subframe_uses_liveness_and_clears_result_slot() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut root_builder = JitCodeBuilder::new();
         root_builder.load_const_i_value(0, 0);
@@ -12634,6 +12746,7 @@ mod tests {
 
     #[test]
     fn build_state_field_snapshot_reads_constants_from_liveness() {
+        let _test_gil = crate::test_gil();
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         // Wider than u16 so it takes a `constants_i` slot rather than
@@ -12669,6 +12782,7 @@ mod tests {
 
     #[test]
     fn build_vable_snapshot_boxes_encodes_identity_as_live_ref_box() {
+        let _test_gil = crate::test_gil();
         // `pyjitpl.py:3319` / `resume.py _number_boxes`: the identity at `[-1]` is  allow-line-citation
         // identity-FIRST and always a live Box, so resume.py decode_ref reads
         // the current failing jitframe's ref failarg slot.
@@ -12686,6 +12800,7 @@ mod tests {
 
     #[test]
     fn build_vable_snapshot_boxes_keeps_single_live_identity_as_box() {
+        let _test_gil = crate::test_gil();
         let identity = majit_ir::OpRef::ref_op(7);
         let snap = build_vable_snapshot_boxes(&[identity]);
         assert_eq!(
@@ -12705,12 +12820,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "virtualizable identity must be typed")]
     fn build_vable_snapshot_boxes_panics_on_an_untyped_identity() {
+        let _test_gil = crate::test_gil();
         build_vable_snapshot_boxes(&[majit_ir::OpRef::int_op(3), majit_ir::OpRef::NONE]);
     }
 
     #[test]
     #[should_panic(expected = "virtualizable_boxes entry must be typed")]
     fn build_vable_snapshot_boxes_panics_on_an_untyped_entry() {
+        let _test_gil = crate::test_gil();
         build_vable_snapshot_boxes(&[majit_ir::OpRef::NONE, majit_ir::OpRef::ref_op(7)]);
     }
 
@@ -12767,6 +12884,7 @@ mod tests {
     /// `GUARD_NOT_INVALIDATED`.
     #[test]
     fn record_quasiimmut_field_second_on_same_box_is_heapcache_known() {
+        let _test_gil = crate::test_gil();
         const TYPE_ID: u64 = 0x5155_14_01;
         let mut obj = [42u64, 0];
         let ptr = obj.as_mut_ptr() as i64;
@@ -12816,6 +12934,7 @@ mod tests {
     /// not call the force hook.
     #[test]
     fn jit_force_quasi_immutable_null_mutate_guards_isnull() {
+        let _test_gil = crate::test_gil();
         const TYPE_ID: u64 = 0x5155_14_02;
         let mut obj = [0u64, 0];
         let ptr = obj.as_mut_ptr() as i64;
@@ -12865,6 +12984,7 @@ mod tests {
     /// `SwitchToBlackhole(ABORT_FORCE_QUASIIMMUT)`.
     #[test]
     fn jit_force_quasi_immutable_nonnull_mutate_switches_to_blackhole() {
+        let _test_gil = crate::test_gil();
         const TYPE_ID: u64 = 0x5155_14_03;
         let mut obj = [0u64, 0x11];
         let ptr = obj.as_mut_ptr() as i64;
@@ -12925,6 +13045,7 @@ mod tests {
     /// null (`GUARD_ISNULL`).
     #[test]
     fn jit_force_quasi_immutable_null_struct_aborts() {
+        let _test_gil = crate::test_gil();
         const TYPE_ID: u64 = 0x5155_14_04;
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
@@ -12963,6 +13084,7 @@ mod tests {
     /// else arm).
     #[test]
     fn jit_force_quasi_immutable_int_kind_zero_guards_isnull() {
+        let _test_gil = crate::test_gil();
         const TYPE_ID: u64 = 0x5155_14_05;
         let mut obj = [0u64, 0];
         let ptr = obj.as_mut_ptr() as i64;

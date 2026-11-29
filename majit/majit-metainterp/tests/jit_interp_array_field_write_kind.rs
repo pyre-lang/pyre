@@ -163,6 +163,7 @@ fn cached_data_field() -> Option<(majit_ir::Type, usize, bool)> {
 /// are what distinguish the raw-address descr from that default.
 #[test]
 fn a_write_set_declaration_over_an_array_field_describes_a_raw_address() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _jc = build();
     let (field_type, field_size, is_signed) = cached_data_field()
         .expect("the fixture's `residual_writes` declaration must register `data`");
@@ -195,6 +196,7 @@ fn a_write_set_declaration_over_an_array_field_describes_a_raw_address() {
 /// satisfy the subject and be exactly as wrong in the other direction.
 #[test]
 fn a_scalar_field_of_the_same_struct_is_still_a_scalar() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_ir::descr::FieldDescr as _;
     let _jc = build();
     let type_id = majit_metainterp::__majit_struct_type_id::<PointerFieldStack>(false);
