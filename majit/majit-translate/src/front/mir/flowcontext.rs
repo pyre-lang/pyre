@@ -86,10 +86,29 @@ pub(in crate::front::mir) enum InteriorHeader {
 /// Kind of deref-only representation a definition installs.
 /// `Rvalue::Ref` only (`ann_cast_ptr_to_adr` refuses an interior
 /// pointer as an address); a `RawPtr` dest keeps main's recorded
-/// place (`direct_fieldptr`).
+/// place (`direct_fieldptr`). Field-only interiors are stamped from
+/// the defining rvalue ([`FieldInteriorRepr`]), not this use-scan.
 enum DerefOnlyRepresentation {
-    FieldInterior(Place),
     ScalarAddress,
+}
+
+/// Compact `InteriorPtrRepr` dict key (`interior_ptr_repr_dict_key` /
+/// `same_interior_ptr_dict_convert_from_to`). Field-only offsets are
+/// compile-time: parent class root plus the field name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::front::mir) struct FieldInteriorDictKey {
+    pub(in crate::front::mir) parent_root: String,
+    pub(in crate::front::mir) field_name: String,
+}
+
+/// Field-only `InteriorPtrRepr` on a MIR local (`rptr.py
+/// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
+/// (`lowleveltype = parentptrtype`); `place` is the Field path
+/// getattr/setattr use (`rtype_getattr` / `rtype_setattr`).
+#[derive(Clone)]
+pub(in crate::front::mir) struct FieldInteriorRepr {
+    pub(in crate::front::mir) dict_key: FieldInteriorDictKey,
+    pub(in crate::front::mir) place: Place,
 }
 
 /// A `ptr::add` whose result is used only as `(*dest).field`. The field
@@ -224,6 +243,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Static class of each MIR local the atomic arms care about
     /// (`rptr.py InteriorPtrRepr`). Indexed by MIR local.
     pub(in crate::front::mir) atomic_class: Vec<AtomicClass>,
+    /// Field-only `InteriorPtrRepr` stamped from the defining rvalue
+    /// (`InteriorPtrRepr.__init__`). Indexed by MIR local, same shape as
+    /// [`Self::atomic_class`]. The variable holds the parent GC pointer;
+    /// offsets live on this Repr (`interior_ptr_repr_dict_key`).
+    pub(in crate::front::mir) field_interior_repr: Vec<Option<FieldInteriorRepr>>,
     /// Representative interior template of each `Interior` local, cloned
     /// from a contributing borrow (`rptr.py rtype_getattr` appends).
     pub(in crate::front::mir) atomic_template: Vec<Option<Place>>,
@@ -493,10 +517,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// for such a write, so these locals have no single definition.
     pub(in crate::front::mir) mutably_borrowed_locals: std::collections::HashSet<usize>,
     /// Locals whose every body use is a `Deref` of that local
-    /// ([`compute_deref_only_locals`]). The new representations
-    /// (field-interior owner; `Rvalue::Ref` raw-reborrow address) are
-    /// recorded only for a dest in this set, at construction
-    /// ([`Self::is_field_interior_local`] / [`Self::scalar_address_locals`]).
+    /// ([`compute_deref_only_locals`]). ScalarAddress (`Rvalue::Ref`
+    /// raw-reborrow) still installs only for a dest in this set.
+    /// Field-only interiors are stamped from the defining rvalue
+    /// ([`Self::field_interior_repr`]), not this use-scan.
     pub(in crate::front::mir) deref_only_locals: std::collections::HashSet<usize>,
     /// Locals whose unique `Ref` / `RawPtr` definition records a place
     /// alias. Construction only: one forward-reachable scan of unique
@@ -2399,6 +2423,7 @@ impl<'a> Lowering<'a> {
             owner_shadow,
             atomic_shadow,
             atomic_class,
+            field_interior_repr: vec![None; n_locals],
             atomic_template,
             atomic_unbound_defaults: Vec::new(),
             ret_len_slot_local,
@@ -2557,6 +2582,7 @@ impl<'a> Lowering<'a> {
         };
         lowering.install_recorded_alias_locals();
         lowering.install_deref_only_representations();
+        lowering.install_field_interior_reprs();
         Ok(lowering)
     }
 
@@ -3655,23 +3681,194 @@ impl<'a> Lowering<'a> {
     }
 
     /// Whether `local` holds the field-only interior owner
-    /// (`InteriorPtrRepr`). True only for a deref-only local whose
-    /// single definition is `&` / `&mut` of a scalar GC field place,
-    /// recorded at construction. Every interior consumer consults this
-    /// predicate so a non-deref-only local recorded the main way is
-    /// never read as an owner.
+    /// (`InteriorPtrRepr`). Stamped from the defining rvalue
+    /// (`InteriorPtrRepr.__init__`), not from [`Self::deref_only_locals`].
     pub(in crate::front::mir) fn is_field_interior_local(&self, local: usize) -> bool {
-        self.deref_only_locals.contains(&local)
-            && self
-                .atomic_ref_place
-                .get(&local)
-                .is_some_and(|place| self.scalar_gc_field_interior_parts(place).is_some())
+        self.field_interior_place(local).is_some()
+    }
+
+    /// Field path stamped on `local` (`InteriorPtrRepr` offsets).
+    pub(in crate::front::mir) fn field_interior_place(&self, local: usize) -> Option<&Place> {
+        self.field_interior_repr
+            .get(local)
+            .and_then(Option::as_ref)
+            .map(|repr| &repr.place)
+    }
+
+    /// `interior_ptr_repr_dict_key` of a scalar GC field place, or `None`
+    /// when [`Self::scalar_gc_field_interior_parts`] rejects it.
+    fn field_interior_dict_key(&self, place: &Place) -> Option<FieldInteriorDictKey> {
+        let (inner, payload) = self.scalar_gc_field_interior_parts(place)?;
+        let (parent_root, field_name) = if let Some((owner, name, _, _, _)) =
+            self.resolve_adt_field(&inner.ty, payload)
+        {
+            let parent_root = tyref_class_root_with(&inner.ty, self.llbc, self.tombstoned_leaves)
+                .unwrap_or(owner);
+            (parent_root, name)
+        } else if let Some((owner, name, _, _)) =
+            self.opaque_scalar_field(&inner.ty, &place.ty, payload)
+        {
+            (owner, name)
+        } else {
+            let (_, field_idx) = indexed_field_parts(payload)?;
+            (format!("opaque#{field_idx}"), format!("__pos_{field_idx}"))
+        };
+        Some(FieldInteriorDictKey {
+            parent_root,
+            field_name,
+        })
+    }
+
+    fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<FieldInteriorRepr> {
+        let Rvalue::Ref { place, .. } = rvalue else {
+            return None;
+        };
+        let dict_key = self.field_interior_dict_key(place)?;
+        Some(FieldInteriorRepr {
+            dict_key,
+            place: clone_place(place),
+        })
+    }
+
+    pub(in crate::front::mir) fn interior_convert_from_to_error(
+        &self,
+        mir_bb: usize,
+        dest: usize,
+    ) -> LowerError {
+        LowerError::Unsupported(format!(
+            "bb{mir_bb}: interior pointer convert_from_to not implemented for local {dest}"
+        ))
+    }
+
+    /// Stamp `InteriorPtrRepr` from the defining rvalue (`rtype_getattr`
+    /// interior result is the parent). A copy inherits the Repr and
+    /// returns the parent Variable so the caller can skip `resolve_operand`
+    /// (that path getfields for today's scalar escape ABI). Different dict
+    /// keys are `convert_from_to` `NotImplemented`.
+    fn apply_field_interior_rvalue(
+        &mut self,
+        mir_bb: usize,
+        dest: usize,
+        rvalue: &Rvalue,
+    ) -> Result<Option<Variable>, LowerError> {
+        if dest >= self.field_interior_repr.len() {
+            return Ok(None);
+        }
+        let incoming = self.field_interior_repr[dest]
+            .as_ref()
+            .map(|repr| repr.dict_key.clone());
+        if let Some(repr) = self.field_interior_repr_from_ref(rvalue) {
+            if let Some(existing) = incoming.as_ref()
+                && existing != &repr.dict_key
+            {
+                return Err(self.interior_convert_from_to_error(mir_bb, dest));
+            }
+            self.field_interior_repr[dest] = Some(repr);
+            return Ok(None);
+        }
+        if let Some(src) = whole_local_copy_source(rvalue)
+            && let Some(src_repr) = self
+                .field_interior_repr
+                .get(src)
+                .and_then(Option::as_ref)
+                .cloned()
+        {
+            if let Some(existing) = incoming.as_ref()
+                && existing != &src_repr.dict_key
+            {
+                return Err(self.interior_convert_from_to_error(mir_bb, dest));
+            }
+            self.field_interior_repr[dest] = Some(src_repr);
+            let parent = self.defined_local(mir_bb, src)?;
+            return Ok(Some(parent));
+        }
+        if incoming.is_some() {
+            return Err(self.interior_convert_from_to_error(mir_bb, dest));
+        }
+        Ok(None)
+    }
+
+    /// Prefill [`Self::field_interior_repr`] from defining rvalues so a
+    /// use lowered before its Assign still getfields (`InteriorPtrRepr`
+    /// on the local, not a use-scan). Parameters keep the incoming
+    /// `STORE_FAST` word until the body Assign stamps them
+    /// ([`is_parameter_local`]).
+    fn install_field_interior_reprs(&mut self) {
+        let n = self.body.locals.locals.len();
+        if n == 0 {
+            return;
+        }
+        let forward_blocks = forward_reachable_mask(self.llbc, self.body);
+        for (bb_idx, bb) in self.body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if dest >= n || is_parameter_local(self.body, dest) {
+                    continue;
+                }
+                if let Some(repr) = self.field_interior_repr_from_ref(rvalue) {
+                    match &self.field_interior_repr[dest] {
+                        Some(existing) if existing.dict_key != repr.dict_key => {}
+                        _ => self.field_interior_repr[dest] = Some(repr),
+                    }
+                }
+            }
+        }
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for (bb_idx, bb) in self.body.body().iter().enumerate() {
+                if !forward_blocks[bb_idx] {
+                    continue;
+                }
+                for stmt in &bb.statements {
+                    let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                        continue;
+                    };
+                    let PlaceKind::Local(dest) = place.kind else {
+                        continue;
+                    };
+                    let dest = dest as usize;
+                    if dest >= n || is_parameter_local(self.body, dest) {
+                        continue;
+                    }
+                    let Some(src) = whole_local_copy_source(rvalue) else {
+                        continue;
+                    };
+                    let Some(src_repr) = self
+                        .field_interior_repr
+                        .get(src)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    match &self.field_interior_repr[dest] {
+                        None => {
+                            self.field_interior_repr[dest] = Some(src_repr);
+                            progress = true;
+                        }
+                        Some(existing) if existing.dict_key == src_repr.dict_key => {}
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Whether this Assign dest gets a deref-only representation.
     /// Shared by construction install and [`Self::records_atomic_ref_place`]
     /// so a RawPtr dest cannot lose the recorded place without receiving
-    /// a replacement (`InteriorPtrRepr.__init__` / `cast_ptr_to_adr`).
+    /// a replacement (`cast_ptr_to_adr`). Field-only interiors are not
+    /// this set (`InteriorPtrRepr.__init__` stamps them from the rvalue).
     fn deref_only_representation(
         &self,
         dest: usize,
@@ -3686,11 +3883,6 @@ impl<'a> Lowering<'a> {
         else {
             return None;
         };
-        if self.scalar_gc_field_interior_parts(referent).is_some() {
-            return Some(DerefOnlyRepresentation::FieldInterior(clone_place(
-                referent,
-            )));
-        }
         let inner = self.raw_primitive_deref_inner(referent)?;
         // Same gate `resolve_place` uses for `*p` of a typed-items
         // accessor (`PtrRepr.rtype_getitem`): that Deref is ArrayRead,
@@ -3842,13 +4034,11 @@ impl<'a> Lowering<'a> {
         cell_reborrow || !self.multi_assigned_locals.contains(&dest_local)
     }
 
-    /// Prefill the new representations from the same forward-reachable
-    /// body scan that built [`Self::deref_only_locals`]. A deref-only
-    /// `Rvalue::Ref` of a scalar GC field place records that place
-    /// (`InteriorPtrRepr.__init__`); a deref-only `Rvalue::Ref` of `*p`
-    /// for a raw primitive pointer enters [`Self::scalar_address_locals`]
-    /// (`cast_ptr_to_adr`). Block-lowering order does not install this
-    /// metadata.
+    /// Prefill ScalarAddress from the same forward-reachable body scan
+    /// that built [`Self::deref_only_locals`]. A deref-only `Rvalue::Ref`
+    /// of `*p` for a raw primitive pointer enters
+    /// [`Self::scalar_address_locals`] (`cast_ptr_to_adr`). Field-only
+    /// interiors are stamped by [`Self::install_field_interior_reprs`].
     fn install_deref_only_representations(&mut self) {
         let forward_blocks = forward_reachable_mask(self.llbc, self.body);
         for (bb_idx, bb) in self.body.body().iter().enumerate() {
@@ -3863,16 +4053,11 @@ impl<'a> Lowering<'a> {
                     continue;
                 };
                 let dest = *dest as usize;
-                match self.deref_only_representation(dest, rvalue) {
-                    Some(DerefOnlyRepresentation::FieldInterior(referent)) => {
-                        self.atomic_ref_place.insert(dest, referent);
-                    }
-                    Some(DerefOnlyRepresentation::ScalarAddress) => {
-                        if !self.scalar_address_locals.contains(&dest) {
-                            self.scalar_address_locals.push(dest);
-                        }
-                    }
-                    None => {}
+                if let Some(DerefOnlyRepresentation::ScalarAddress) =
+                    self.deref_only_representation(dest, rvalue)
+                    && !self.scalar_address_locals.contains(&dest)
+                {
+                    self.scalar_address_locals.push(dest);
                 }
             }
         }
@@ -3881,15 +4066,15 @@ impl<'a> Lowering<'a> {
     /// Whether `_i = &place` / `&raw place` records `place` on
     /// [`Self::atomic_ref_place`] during [`Self::lower_assign`].
     /// A dest that [`Self::deref_only_representation`] classifies is
-    /// recorded at construction. A RawPtr field borrow is not that
-    /// representation, so it keeps main's filters (`direct_fieldptr`).
-    /// A non-deref-only field borrow and an ordinary `&mut local` use
-    /// main's predicate: not a raw-primitive reborrow of a currently
-    /// unrecorded pointer (`raw_primitive_reborrow_inner` /
-    /// `atomic_ref_place`), and `cell_reborrow || !multi`
-    /// (`PtrRepr.rtype_getattr` / `rtype_setitem`). `_0` /
-    /// `mutably_borrowed_locals` applied only to the field-interior
-    /// owner, which deref-only now covers.
+    /// recorded at construction. A field-only interior still records
+    /// the Field place so `q = &*p` peels (`concrete_borrow_place`);
+    /// Deref of the interior is getattr (`InteriorPtrRepr.rtype_getattr`).
+    /// A RawPtr field borrow keeps main's filters (`direct_fieldptr`).
+    /// An ordinary `&mut local` uses main's predicate: not a
+    /// raw-primitive reborrow of a currently unrecorded pointer
+    /// (`raw_primitive_reborrow_inner` / `atomic_ref_place`), and
+    /// `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
+    /// `rtype_setitem`).
     pub(in crate::front::mir) fn records_atomic_ref_place(
         &self,
         dest_local: usize,
@@ -4141,10 +4326,13 @@ impl<'a> Lowering<'a> {
                 // before `build_rvalue` consumes the rvalue.
                 if let Some(place) = borrowed_place_referent(&rvalue) {
                     let local = i as usize;
-                    // Deref-only field-interior and Ref raw-reborrow
-                    // addresses are recorded at construction. Ordinary
-                    // `&mut local` and a non-deref-only field borrow
-                    // still record here (`PtrRepr.rtype_getattr`).
+                    // A field-only interior still records the Field place
+                    // so `q = &*p` peels (`concrete_borrow_place`). Deref
+                    // of the interior is getattr
+                    // (`InteriorPtrRepr.rtype_getattr`).
+                    // Ref raw-reborrow addresses stay ScalarAddress.
+                    // Ordinary `&mut local` still records here
+                    // (`PtrRepr.rtype_getattr`).
                     // Const byte-string STR: `&s` aliases the Constant
                     // (`rstr.py` `ll_stritem_nonneg`). Recording the array
                     // local would peel a later Index of `*_t` to a dead slot.
@@ -4297,6 +4485,13 @@ impl<'a> Lowering<'a> {
                 {
                     self.const_struct_fields[dest_local] = Some(fields);
                     self.local_var[dest_local] = None;
+                    self.positional_aggregate_locals.remove(&dest_local);
+                    return Ok(());
+                }
+                if let Some(parent) =
+                    self.apply_field_interior_rvalue(mir_bb, dest_local, &rvalue)?
+                {
+                    self.local_var[dest_local] = Some(LocalValue::One(parent));
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
@@ -4514,6 +4709,17 @@ impl<'a> Lowering<'a> {
                 // A pair slice returns its pointer and stores its length
                 // through the caller's slot. A STR-view local 0 becomes a
                 // window here (`rffi.get_raw_address_of_string`).
+                if self.is_field_interior_local(0) {
+                    let ret = self
+                        .field_interior_value_at_use(mir_bb, 0)?
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: field-interior return lost its owner"
+                            ))
+                        })?;
+                    self.graph.set_return(bb_id, Some(ret));
+                    return Ok(());
+                }
                 if let Some(ret_slot) = self.ret_len_slot_local {
                     let ret_src = self.local_var[0].clone();
                     let (ptr, len, owner) = match ret_src {

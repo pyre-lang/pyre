@@ -3589,11 +3589,10 @@ impl<'a> Lowering<'a> {
                 }
                 // Field-only `InteriorPtrRepr`: `PtrRepr.rtype_getattr` of an
                 // interior result returns the parent (`hop.inputarg(self, 0)`).
-                // The field path stays in `atomic_ref_place`; getfield is at
-                // each use (`InteriorPtrRepr.rtype_getattr`). Bind the owner
-                // only when construction classified the dest as that
-                // interior (`is_field_interior_local`); otherwise keep
-                // the field value.
+                // Offsets live on the Repr; getfield is at each use
+                // (`InteriorPtrRepr.rtype_getattr`). Bind the owner when
+                // the dest was stamped from this rvalue
+                // (`is_field_interior_local`); otherwise keep the field value.
                 if dest_local.is_some_and(|local| self.is_field_interior_local(local))
                     && let Some((inner, _)) = self.scalar_gc_field_interior_parts(&place)
                 {
@@ -7643,21 +7642,17 @@ impl<'a> Lowering<'a> {
         Some((inner.as_ref(), field_payload))
     }
 
-    /// Field-only interior identity: the recorded Field place, its inner
+    /// Field-only interior identity: the Repr's Field place, its inner
     /// (GC owner), and field payload (`scalar_gc_field_interior_parts`).
-    /// The dest local is a deref-only `Ref` (`InteriorPtrRepr`
-    /// `parentptrtype`); a `RawPtr` dest keeps the captured field value.
-    /// A non-deref-only local recorded the main way is not an owner.
+    /// The dest local holds the parent (`InteriorPtrRepr` `parentptrtype`);
+    /// a `RawPtr` dest keeps the captured field value.
     pub(in crate::front::mir) fn field_interior_access(
         &self,
         local: usize,
     ) -> Option<(Place, Place, serde_json::Value, TyRef)> {
-        if !self.is_field_interior_local(local) {
-            return None;
-        }
+        let recorded = clone_place(self.field_interior_place(local)?);
         let dest_ty = self.mir_local_ty(local)?;
         tyref_peel_one_ref_node(&dest_ty, self.llbc)?;
-        let recorded = self.atomic_ref_place.get(&local).map(clone_place)?;
         let (inner, field_payload) = self.scalar_gc_field_interior_parts(&recorded)?;
         let inner = clone_place(inner);
         let field_payload = field_payload.clone();
@@ -9011,6 +9006,17 @@ impl<'a> Lowering<'a> {
             PlaceKind::Local(i) if self.is_cell_local(i as usize) => {
                 self.emit_cell_load(mir_bb, i as usize)
             }
+            // Escape ABI until later commits inherit the interior through
+            // calls / aggregates / residual `&mut Scalar`: getattr of the
+            // live parent (`InteriorPtrRepr.rtype_getattr`). Copies skip
+            // this path (`apply_field_interior_rvalue` binds the parent).
+            PlaceKind::Local(i) if self.is_field_interior_local(i as usize) => self
+                .field_interior_value_at_use(mir_bb, i as usize)?
+                .ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "bb{mir_bb}: field-interior local {i} lost its owner"
+                    ))
+                }),
             PlaceKind::Local(i) => self
                 .local_var
                 .get(i as usize)
