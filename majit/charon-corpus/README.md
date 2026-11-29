@@ -26,7 +26,7 @@ scripts/install-charon.py
 ../.pyre-build/charon/<platform>/<version>/charon toolchain-path  # one-time nightly install (~1 min)
 ```
 
-The script pins `CHARON_VERSION_DEFAULT="nightly-2026.11.09"` and installs
+The script pins `CHARON_VERSION_DEFAULT="nightly-2026.11.25"` and installs
 to a shared cache at `../.pyre-build/charon/<platform>/<version>` by default,
 so sibling worktrees on the same pin reuse the binary and an older pin keeps
 its own directory. Override with `PYRE_SHARED_BUILD=/path/to/cache` or
@@ -39,9 +39,39 @@ Charon itself follows that nightly tag. It internally pins Rust toolchain
 toolchain on first run via rustup. There is no formal stable release
 tag — every release is a nightly tag.
 
+The pinned release emits `Panic { call, on_unwind }` and
+`UnwindTerminate(reason, function)` terminators. The reader also accepts
+the older panic-name and unit-unwind forms so earlier snapshots remain usable.
+
 The extraction toolchain is **separate from** the toolchain our codebase
 compiles with. The downstream stable-Rust consumer never needs the pinned
 nightly; it only needs the `.llbc` JSON.
+
+### nightly-2026.11.25 validation (2026-11-29)
+
+Validated on macOS arm64 with host and wasm layouts re-extracted for all
+five runtime crates. The reader's 58 unit tests and 9 corpus tests, all 63
+MIR frontend tests, and the product Cargo gate (17,059 passed) succeeded.
+The product LLBC scan decoded 88,835 local bodies without unknown statements
+or terminators.
+
+The bare `pyre/check.py` run passed dynasm 644/644 and cranelift 609/609.
+Wasm passed 634 cases; `trace_too_long_inline_multiframe` exceeded its existing
+4x wasm/dynasm performance gate at 4.4x. Its output and JIT counters passed.
+A controlled comparison using the same Rust sources, extraction flags and
+current reader with each Charon version reproduced the performance gap before
+the upgrade. Interleaved runs, after warming both modules, gave these medians
+of five user-CPU samples:
+
+| LLBC producer | dynasm | wasm |
+|---------------|--------|------|
+| nightly-2026.11.09 | 0.104 s | 0.428 s |
+| nightly-2026.11.25 | 0.106 s | 0.427 s |
+
+Both versions produced the same output and counters (`loops_compiled=86`,
+`guard_failures=292`, multi-frame adoptions 3, single-frame adoptions 68).
+The existing 4x performance target remains a follow-up for this fixture;
+the upgrade keeps its gate and JIT-stat baselines intact.
 
 ## Reproducing
 
