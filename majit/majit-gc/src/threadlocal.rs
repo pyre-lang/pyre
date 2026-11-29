@@ -41,7 +41,7 @@ use crate::nursery::NurseryPtrs;
 pub const WORD: usize = 8;
 
 /// Words in the container.
-pub const THREADLOCAL_WORDS: usize = 33;
+pub const THREADLOCAL_WORDS: usize = 35;
 
 /// First word the fixed fields own; the words below it are
 /// `ThreadLocalReference` slots.
@@ -71,8 +71,15 @@ pub const TLFIELD_NURSERY_FREE_OFS: usize = 31 * WORD;
 /// `tlfield_nursery_top` — the live bump limit when this thread owns it.
 pub const TLFIELD_NURSERY_TOP_OFS: usize = 32 * WORD;
 
+/// JIT shadow-stack top. `shadowstack.py ShadowStackPool.thread_run` swaps
+/// upstream's global `root_stack_top`; pyre keeps the word in each thread's
+/// container, read via `threadlocal_addr`, like the nursery words (design §3.3).
+pub const TLFIELD_JF_ROOT_STACK_TOP_OFS: usize = 33 * WORD;
+/// JIT shadow-stack limit, updated with the top whenever its buffer grows.
+pub const TLFIELD_JF_ROOT_STACK_LIMIT_OFS: usize = 34 * WORD;
+
 const _: () = assert!(TLFIELD_NURSERY_TOP_OFS == TLFIELD_NURSERY_FREE_OFS + WORD);
-const _: () = assert!(TLFIELD_NURSERY_TOP_OFS + WORD == THREADLOCAL_WORDS * WORD);
+const _: () = assert!(TLFIELD_JF_ROOT_STACK_LIMIT_OFS + WORD == THREADLOCAL_WORDS * WORD);
 const _: () = assert!(std::mem::size_of::<NurseryPtrs>() == 2 * WORD);
 
 #[repr(C, align(16))]

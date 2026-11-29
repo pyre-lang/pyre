@@ -312,7 +312,7 @@ pub struct BlackholeInterpreter {
     /// Caller frame in the blackhole frame chain.
     pub nextblackholeinterp: Option<Box<BlackholeInterpreter>>,
     /// Whether `acquire_interp` registered this interpreter's traced fields
-    /// with `shadow_stack::register_bh_interp` for its whole life (the
+    /// with `shadow_stack::register_bh_interp` for this acquisition (the
     /// pooled, boxed case). `run()` roots an unregistered one per call.
     rooted: bool,
     /// Free-list link owned by `BlackholeInterpBuilder.blackholeinterps`.
@@ -711,8 +711,10 @@ impl BlackholeInterpreter {
     /// This thread's [`BH_LAST_EXC_VALUE`] cell, without a TLS resolve.
     #[inline]
     fn last_exc(&self) -> &std::cell::Cell<i64> {
-        // Bound in `Default` to this thread's cell; pooled interpreters
-        // never leave the thread that constructed them.
+        // `BlackholeInterpBuilder.acquire_interp` rebinds a pooled interpreter
+        // to the acquiring thread.  Upstream's acquired interpreter reads the
+        // current thread's exception state through that invocation's shadow
+        // stack; the cached address is only the translated fast path to it.
         unsafe { &*self.last_exc_cell }
     }
 }
@@ -885,6 +887,10 @@ impl BlackholeInterpreter {
     /// the callee path needs an interpreter that shares the parent's
     /// dispatch table to keep recursive inline_call working.
     pub fn clone_context_from(&mut self, parent: &Self) {
+        // `blackhole.py bhimpl_inline_call_*` invokes its callee on the same
+        // thread. A scratch frame retained by a pooled parent must follow
+        // that parent's current acquisition, including its exception cell.
+        self.last_exc_cell = parent.last_exc_cell;
         // Six builder-shared fields per `BlackholeInterpBuilder::acquire_interp`
         // in this file.
         self.cpu = parent.cpu;
@@ -1887,7 +1893,7 @@ impl BlackholeInterpreter {
         // rlib/jit.py we_are_jitted: true during tracing and blackholing.
         let _jitted = crate::JittedGuard::enter();
         let _bh_phase = majit_gc::BhProbePhase::enter("blackhole");
-        // Pooled interpreters are registered for life (`acquire_interp`).
+        // Acquired pooled interpreters are registered until `release_interp`.
         // `seed_deopt_vinfo_ptr` still stamps a no-token state-field
         // `VirtualizableInfo` on every regex frame, and the vable register
         // scan below then walks the whole chain on every `run()` — O(frames²)
@@ -1922,8 +1928,8 @@ impl BlackholeInterpreter {
         // that caller it reads a stale/zeroed frame (its `locals_cells_stack_w`
         // slot NULL) and a vable opcode dereferences it.  Rooting the full
         // pending chain here mirrors the RPython invariant.
-        // A pooled interpreter is registered for its whole life
-        // (`acquire_interp`); only one built outside the pool is rooted here.
+        // An acquired pooled interpreter is already registered; only one
+        // built outside the pool is rooted here.
         let bh_depth = majit_gc::shadow_stack::bh_regs_depth();
         unsafe {
             let mut frame = Some(&mut *self);
@@ -3291,6 +3297,25 @@ impl BlackholeInterpBuilder {
             // `record_frame_traceback` calls this hook; `resume_in_blackhole`
             // does not install one (the None arm is the process-global hook).
             head.record_caught_exception = None;
+            // `blackhole.py BlackholeInterpBuilder.acquire_interp` hands the
+            // pooled interpreter to this invocation.  Pyre's explicit roots
+            // and cached exception-cell address are the translated form of
+            // that invocation's thread-owned shadow-stack state, so migrate
+            // both when a process-global pool crosses threads.
+            head.last_exc_cell = BH_LAST_EXC_VALUE.with(|c| c as *const std::cell::Cell<i64>);
+            debug_assert!(!head.rooted, "idle blackhole interpreter is still rooted");
+            let ctx = &mut *head as *mut BlackholeInterpreter;
+            unsafe {
+                majit_gc::shadow_stack::register_bh_interp_with_live(
+                    &mut (*ctx).registers_r,
+                    &mut (*ctx).tmpreg_r,
+                    &mut (*ctx).exception_last_value,
+                    &mut (*ctx).virtualizable_ptr,
+                    &mut (*ctx).pending_exc,
+                    ctx as *const (),
+                );
+            }
+            head.rooted = true;
             head
         } else {
             self.acquire_interp_new()
@@ -3344,10 +3369,9 @@ impl BlackholeInterpBuilder {
     #[inline(always)]
     pub fn release_interp(&mut self, mut interp: Box<BlackholeInterpreter>) {
         interp.cleanup_registers();
-        // A pooled interpreter stays registered with the GC, and the walker
-        // visits `virtualizable_ptr`; leave it null so a finished frame is
-        // not kept alive while idle
-        // (`blackhole.py BlackholeInterpBuilder.release_interp`).
+        // The walker visits `virtualizable_ptr` while this acquisition is
+        // active; leave it null so a finished frame is not carried into the
+        // next acquisition (`blackhole.py BlackholeInterpBuilder.release_interp`).
         interp.virtualizable_ptr = 0;
         // Owning `Box` link: abort-arm `release_bh_rd` (call_jit.rs) releases a
         // frame whose caller chain is still attached; single-frame seating
@@ -3357,10 +3381,16 @@ impl BlackholeInterpBuilder {
         // `bhimpl_ref_push` writes `tmpreg_r` and only `bhimpl_ref_pop` /
         // `get_tmpreg_r` consume it. An abort between those two leaves the
         // slot set; `_resume_mainloop` does not read it on that path.
-        // `visit_bh_interp_entry` traces pooled interps, so a leftover only
-        // keeps the object alive until reuse — same as upstream. Zero here
-        // so the next `run` does not observe a pushed box nobody popped.
+        // `visit_bh_interp_entry` still traces this acquisition here. Zero the
+        // leftover before retiring that root so the next `run` cannot observe
+        // a pushed box nobody popped.
         interp.tmpreg_r = 0;
+        // Upstream returns the interpreter object to the shared builder, but
+        // its active shadow-stack roots belonged to this acquisition. Pyre's
+        // manual registration is thread-owned, so retire it before the Box can
+        // be acquired by another GIL-holding thread or this thread exits.
+        majit_gc::shadow_stack::unregister_bh_interp(&interp.registers_r);
+        interp.rooted = false;
         interp.back = self.blackholeinterps.take();
         self.blackholeinterps = Some(interp);
     }
@@ -3628,10 +3658,11 @@ impl BlackholeTerminalImage {
     fn store_into(slot: &mut Option<BlackholeTerminalImage>, bh: &mut BlackholeInterpreter) {
         match slot {
             Some(img) => {
-                // The pooled interpreter is a GC root over its whole REF bank
-                // (`visit_bh_interp_entry`) and `cleanup_registers` clears only
-                // the current jitcode's slots, so the previous run's references
-                // must not travel into it. The capacity is what is reused.
+                // The acquired pooled interpreter is a GC root over its whole
+                // REF bank (`visit_bh_interp_entry`) and `cleanup_registers`
+                // clears only the current jitcode's slots, so the previous
+                // run's references must not travel into it. The capacity is
+                // what is reused.
                 img.registers_r.fill(0);
                 std::mem::swap(&mut img.registers_i, &mut bh.registers_i);
                 std::mem::swap(&mut img.registers_r, &mut bh.registers_r);
@@ -6307,7 +6338,7 @@ mod tests {
         /// `bhimpl_ref_push` writes the slot and only `get_tmpreg_r` /
         /// `bhimpl_ref_pop` consume it. An abort between those two leaves
         /// the value set; `release_interp` zeros that leftover.
-        /// `visit_bh_interp_entry` traces pooled interps for life.
+        /// `visit_bh_interp_entry` traces an acquired pooled interpreter.
         #[test]
         fn released_interp_exposes_no_reference_word_to_the_root_walker() {
             let _test_gil = crate::test_gil();
