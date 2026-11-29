@@ -3206,7 +3206,7 @@ impl GcRewriterImpl {
     /// descr.offset())`.  None disables the store (Boehm parity).
     ///
     /// `fielddescr_tid.field_size` is `WORD` (descr.rs
-    /// `make_tid_field_descr`), the whole Signed `HDR.tid`: the store
+    /// `tid_field_descr`), the whole Signed `HDR.tid`: the store
     /// writes the type id and clears the flags half, so neither the
     /// backend's bump nor a NURSERY_PTR_INCREMENT interior object needs a
     /// separate header clear. That is sound for the same reason it is
@@ -4149,6 +4149,25 @@ mod tests {
         assert!(snap.iter().any(|d| Arc::ptr_eq(d, &array_a)));
     }
 
+    #[test]
+    fn fielddescr_vtable_and_tid_intern_in_gc_cache() {
+        let rw = make_rewriter();
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        let vtable = majit_ir::vtable_field_descr(&mut cache);
+        let tid = majit_ir::tid_field_descr(&mut cache);
+        assert!(Arc::ptr_eq(
+            rw.fielddescr_vtable.as_ref().expect("fielddescr_vtable"),
+            &vtable
+        ));
+        assert!(Arc::ptr_eq(
+            rw.fielddescr_tid.as_ref().expect("fielddescr_tid"),
+            &tid
+        ));
+        let fields = cache.snapshot_fields();
+        assert!(fields.iter().any(|d| Arc::ptr_eq(d, &vtable)));
+        assert!(fields.iter().any(|d| Arc::ptr_eq(d, &tid)));
+    }
+
     fn make_rewriter() -> GcRewriterImpl {
         let mut cache = majit_ir::descr::gc_cache().lock();
         GcRewriterImpl {
@@ -4185,14 +4204,16 @@ mod tests {
             unicode_descr: unicode_array_descr(),
             str_hash_descr: hash_field_descr(),
             unicode_hash_descr: hash_field_descr(),
-            // gc.py:33-37 `fielddescr_vtable`. Test fixtures always
-            // install a Some so the existing test_new_with_vtable
-            // continues to exercise the typeptr stamping path.
-            fielddescr_vtable: Some(majit_ir::make_vtable_field_descr()),
-            // gc.py:394 `fielddescr_tid`. Test fixtures always install a
-            // Some so existing handle_new tests continue to exercise the
-            // tid header stamping path (matches framework-GC mode).
-            fielddescr_tid: Some(majit_ir::make_tid_field_descr()),
+            // gc.py `GcLLDescription.__init__` `fielddescr_vtable`. Test
+            // fixtures always install a Some so the existing
+            // test_new_with_vtable continues to exercise the typeptr
+            // stamping path.
+            fielddescr_vtable: Some(majit_ir::vtable_field_descr(&mut cache)),
+            // gc.py `GcLLDescr_framework._setup_tid` `fielddescr_tid`. Test
+            // fixtures always install a Some so existing handle_new tests
+            // continue to exercise the tid header stamping path (matches
+            // framework-GC mode).
+            fielddescr_tid: Some(majit_ir::tid_field_descr(&mut cache)),
             malloc_array_fn: TEST_MALLOC_ARRAY_FN,
             malloc_array_nonstandard_fn: TEST_MALLOC_ARRAY_NONSTANDARD_FN,
             malloc_array_oldgen_fn: TEST_MALLOC_ARRAY_OLDGEN_FN,
@@ -6684,14 +6705,15 @@ mod tests {
             unicode_descr: unicode_array_descr(),
             str_hash_descr: hash_field_descr(),
             unicode_hash_descr: hash_field_descr(),
-            // gc.py:33-37 `fielddescr_vtable`. Test fixtures always
-            // install a Some so the existing test_new_with_vtable
-            // continues to exercise the typeptr stamping path.
-            fielddescr_vtable: Some(majit_ir::make_vtable_field_descr()),
-            // gc.py:394 `fielddescr_tid`. Test fixtures install a Some
-            // (framework-GC mode) so handle_new tests exercise the tid
-            // header stamping path.
-            fielddescr_tid: Some(majit_ir::make_tid_field_descr()),
+            // gc.py `GcLLDescription.__init__` `fielddescr_vtable`. Test
+            // fixtures always install a Some so the existing
+            // test_new_with_vtable continues to exercise the typeptr
+            // stamping path.
+            fielddescr_vtable: Some(majit_ir::vtable_field_descr(&mut cache)),
+            // gc.py `GcLLDescr_framework._setup_tid` `fielddescr_tid`. Test
+            // fixtures install a Some (framework-GC mode) so handle_new
+            // tests exercise the tid header stamping path.
+            fielddescr_tid: Some(majit_ir::tid_field_descr(&mut cache)),
             malloc_array_fn: TEST_MALLOC_ARRAY_FN,
             malloc_array_nonstandard_fn: TEST_MALLOC_ARRAY_NONSTANDARD_FN,
             malloc_array_oldgen_fn: TEST_MALLOC_ARRAY_OLDGEN_FN,

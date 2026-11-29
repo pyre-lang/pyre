@@ -2514,8 +2514,12 @@ pub fn gc_rewriter() -> majit_gc::rewrite::GcRewriterImpl {
             .expect("Strhash must produce a str hash FieldDescr"),
         unicode_hash_descr: codegen::builtin_string_hash_field_descr(majit_ir::OpCode::Unicodehash)
             .expect("Unicodehash must produce a unicode hash FieldDescr"),
-        fielddescr_vtable: Some(majit_ir::make_vtable_field_descr()),
-        fielddescr_tid: (!is_boehm).then(majit_ir::make_tid_field_descr),
+        fielddescr_vtable: Some(majit_ir::vtable_field_descr(&mut cache)),
+        fielddescr_tid: if is_boehm {
+            None
+        } else {
+            Some(majit_ir::tid_field_descr(&mut cache))
+        },
         malloc_array_fn: wasm_malloc_array as *const () as i64,
         malloc_array_nonstandard_fn: wasm_malloc_array_nonstandard as *const () as i64,
         malloc_array_oldgen_fn: wasm_malloc_array_oldgen as *const () as i64,
@@ -8215,7 +8219,8 @@ mod tests {
     #[test]
     fn gc_rewriter_calldescrs_appear_in_gc_cache_snapshot() {
         let rewriter = gc_rewriter();
-        let calls = majit_ir::descr::gc_cache().lock().snapshot_calls();
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        let calls = cache.snapshot_calls();
         assert!(
             calls
                 .iter()
@@ -8228,6 +8233,53 @@ mod tests {
                 .any(|d| std::sync::Arc::ptr_eq(d, &rewriter.malloc_array_descr)),
             "gc_rewriter malloc_array_descr must be in GcCache snapshot_calls"
         );
+        let vtable = majit_ir::vtable_field_descr(&mut cache);
+        assert!(
+            std::sync::Arc::ptr_eq(
+                rewriter
+                    .fielddescr_vtable
+                    .as_ref()
+                    .expect("fielddescr_vtable"),
+                &vtable
+            ),
+            "gc_rewriter fielddescr_vtable must be vtable_field_descr"
+        );
+        let fields = cache.snapshot_fields();
+        assert!(
+            fields.iter().any(|d| std::sync::Arc::ptr_eq(d, &vtable)),
+            "gc_rewriter fielddescr_vtable must be in GcCache snapshot_fields"
+        );
+    }
+
+    #[test]
+    fn gc_rewriter_fielddescrs_intern_in_gc_cache() {
+        let _compile_guard = failguard::lock_cpu();
+        let gc = MiniMarkGC::new();
+        let _gc_box = install_gc_box(Box::new(gc));
+        let rewriter = gc_rewriter();
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        let vtable = majit_ir::vtable_field_descr(&mut cache);
+        let tid = majit_ir::tid_field_descr(&mut cache);
+        assert!(
+            std::sync::Arc::ptr_eq(
+                rewriter
+                    .fielddescr_vtable
+                    .as_ref()
+                    .expect("fielddescr_vtable"),
+                &vtable
+            ),
+            "gc_rewriter fielddescr_vtable must be vtable_field_descr"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(
+                rewriter.fielddescr_tid.as_ref().expect("fielddescr_tid"),
+                &tid
+            ),
+            "gc_rewriter fielddescr_tid must be tid_field_descr"
+        );
+        let fields = cache.snapshot_fields();
+        assert!(fields.iter().any(|d| std::sync::Arc::ptr_eq(d, &vtable)));
+        assert!(fields.iter().any(|d| std::sync::Arc::ptr_eq(d, &tid)));
     }
 
     #[test]

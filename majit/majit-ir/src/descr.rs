@@ -1382,9 +1382,8 @@ static NEXT_CALL_DESCR_HEAPCACHE_INDEX: AtomicU32 = AtomicU32::new(1_000_000_000
 /// `get_field_descr` (`gccache._cache_field[STRUCT][fieldname]`). Sequential
 /// in `0x1000_0000 ..= 0x1FFF_FFFF`. Disjoint from ARRAY (`0x2xxx_xxxx`),
 /// SIZE (`0x3xxx_xxxx`), call descrs (`next_call_descr_heapcache_index` from
-/// 1_000_000_000), `object.typeptr` (`0x6000_0000`), GC tid (`0x7000_0000`),
-/// reserved owner tags (`0x40` / `0x50`–`0x57` / `0x61` high bytes),
-/// FailDescr / TargetToken small integers, and `u32::MAX`.
+/// 1_000_000_000), reserved owner tags (`0x40` / `0x50`–`0x57` / `0x61`
+/// high bytes), FailDescr / TargetToken small integers, and `u32::MAX`.
 const FIELD_HEAPCACHE_INDEX_MIN: u32 = 0x1000_0000;
 const FIELD_HEAPCACHE_INDEX_MAX: u32 = 0x1FFF_FFFF;
 static NEXT_FIELD_HEAPCACHE_INDEX: AtomicU32 = AtomicU32::new(FIELD_HEAPCACHE_INDEX_MIN);
@@ -1414,14 +1413,14 @@ pub fn next_field_heapcache_index() -> u32 {
 }
 
 /// Reserved owner-identity tags (CELL / MAPDICT / PROPERTY / WRAPPER /
-/// CELL_FAMILY / EC / OBJECT_W_CLASS / GIL_READY / PYCODE / typeptr /
-/// NATIVE_MAPDICT / tid). A vacant `get_field_descr` insert keeps these;
+/// CELL_FAMILY / EC / OBJECT_W_CLASS / GIL_READY / PYCODE /
+/// NATIVE_MAPDICT). A vacant `get_field_descr` insert keeps these;
 /// every other requested number — including leftover layout hashes in
 /// `0x1xxxxxxx` — is replaced by [`next_field_heapcache_index`].
 pub fn is_reserved_field_heapcache_index(index: u32) -> bool {
     matches!(
         (index >> 24) as u8,
-        0x40 | 0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x60 | 0x61 | 0x70
+        0x40 | 0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x61
     )
 }
 
@@ -6402,7 +6401,7 @@ pub trait FieldDescr: Descr {
 
     /// descr.py:227 — field name. Format is either:
     /// - `"STRUCT.fieldname"` (from codewriter: descr.py:227)
-    /// - `"object.typeptr"` (the vtable field, `make_vtable_field_descr`)
+    /// - `"object.typeptr"` (the vtable field, `vtable_field_descr`)
     /// - `""` (unnamed/dynamic field descriptors)
     fn field_name(&self) -> &str {
         ""
@@ -9487,75 +9486,67 @@ extern "C" fn memcpy_word(dest: i64, src: i64, n: i64) {
     }
 }
 
-/// llsupport/gc.py `self.fielddescr_vtable = get_field_descr(
-/// self, rclass.OBJECT, 'typeptr')`. FieldDescr describing the
-/// `typeptr` slot at the head of every `rclass.OBJECT` (offset 0,
-/// `Signed` size). Consumed by `rewrite.py` `handle_malloc_operation` to stamp the
-/// vtable onto a freshly-allocated NEW_WITH_VTABLE result. None when
-/// the translator was built with `gcremovetypeptr=True`; pyre's
-/// production backends always emit a typeptr slot, so they install
-/// a Some value.
+/// STRUCT identity for `rclass.OBJECT` (`rclass.py` `OBJECT`).
 ///
-/// Cached as a process-wide singleton via `OnceLock` to mirror the
-/// "single instance per CPU" semantic; identity stability matters
-/// when downstream optimizer caches key on `descr_identity`.
-pub fn make_vtable_field_descr() -> DescrRef {
-    static VTABLE_DESCR_GROUP: OnceLock<SimpleDescrGroup> = OnceLock::new();
-    VTABLE_DESCR_GROUP
-        .get_or_init(|| {
-            let field_descr_cell = std::cell::RefCell::new(None);
-            let size_descr = Arc::new_cyclic(|weak_size: &Weak<SimpleSizeDescr>| {
-                let parent_descr: Weak<dyn Descr> = weak_size.clone();
-                // rclass.py / objectmodel.py: typeptr lives at object head
-                // with `Signed`-sized vtable pointer; is_immutable=true
-                // because the class identity does not change after malloc.
-                let field_descr = Arc::new(SimpleFieldDescr {
-                    index: AtomicU32::new(0x6000_0000),
-                    descr_index: AtomicI32::new(-1),
-                    ei_index: AtomicU32::new(u32::MAX),
-                    name: Cow::Borrowed("object.typeptr"),
-                    field_key_start: field_key_start("object.typeptr", "typeptr"),
-                    offset: 0,
-                    field_size: std::mem::size_of::<usize>(),
-                    field_type: crate::Type::Int,
-                    is_immutable: true,
-                    is_quasi_immutable: false,
-                    flag: ArrayFlag::Signed,
-                    virtualizable: false,
-                    // `typeptr` is the other header field, not the class
-                    // word; `is_typeptr()` answers for it.
-                    class_word: AtomicU8::new(ClassWordDeclaration::DeclaredNot as u8),
-                    index_in_parent: 0,
-                    load_is_acquire: false,
-                    store_is_release: false,
-                    parent_descr: RwLock::new(Some(parent_descr)),
-                    vinfo: RwLock::new(None),
-                });
-                *field_descr_cell.borrow_mut() = Some(field_descr.clone());
-                let all_fielddescrs = vec![field_descr as Arc<dyn FieldDescr>];
-                // descr.py:234-238: OBJECT gets a nullptr vtable, so
-                // its SizeDescr is not an object descriptor.
-                SimpleSizeDescr::new(u32::MAX, std::mem::size_of::<usize>(), 0)
-                    .with_all_fielddescrs(all_fielddescrs)
-            });
-            SimpleDescrGroup {
-                size_descr,
-                field_descrs: vec![
-                    field_descr_cell
-                        .into_inner()
-                        .expect("Arc::new_cyclic must initialize the typeptr field descriptor"),
-                ],
-            }
-        })
-        .field_descrs[0]
-        .clone()
+/// `gc.py` `GcLLDescription.__init__` keys `fielddescr_vtable` as
+/// `get_field_descr(self, rclass.OBJECT, 'typeptr')`. Codewriter
+/// `fielddescrof_concrete` skips `typeptr` (`heaptracker.py`
+/// `all_fielddescrs`), so this is the first intern of that pair.
+fn rclass_object_struct_key() -> LLType {
+    LLType::Struct(path_hash("rclass.OBJECT"))
 }
 
-/// llsupport/gc.py:394 `self.fielddescr_tid = get_field_descr(self,
-/// self.GCClass.HDR, 'tid')`. FieldDescr describing the `tid` slot
-/// inside the GC header.  Consumed by `rewrite.py:914-918`
-/// `gen_initialize_tid` to stamp the type id onto every freshly-allocated
-/// framework-GC object's header.  None on Boehm builds (gc.py:157), where
+/// STRUCT identity for `MiniMarkGC.HDR` (`incminimark.py` `HDR`).
+///
+/// `gc.py` `GcLLDescr_framework._setup_tid` keys `fielddescr_tid` as
+/// `get_field_descr(self, self.GCClass.HDR, 'tid')`.
+fn incminimark_hdr_struct_key() -> LLType {
+    LLType::Struct(path_hash("incminimark.HDR"))
+}
+
+/// `gc.py` `GcLLDescription.__init__` `self.fielddescr_vtable =
+/// get_field_descr(self, rclass.OBJECT, 'typeptr')`.
+///
+/// FieldDescr for the `typeptr` slot at the head of every `rclass.OBJECT`
+/// (offset 0, Signed word). Consumed by `rewrite.py` `handle_malloc_operation`
+/// to stamp the vtable onto a freshly-allocated NEW_WITH_VTABLE result.
+/// None when the translator was built with `gcremovetypeptr=True`; pyre's
+/// production backends always emit a typeptr slot, so they install a Some.
+///
+/// Interned through `descr.py` `get_field_descr`. Parent SizeDescr is
+/// `descr.py` `get_size_descr` of the same STRUCT; OBJECT gets a nullptr
+/// vtable (`descr.py` `if STRUCT is rclass.OBJECT`). SizeDescr.tid stays
+/// unset until #2663 (`descr.py get_size_descr` /
+/// `gc.py GcLLDescr_framework.init_size_descr`).
+pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
+    let key = rclass_object_struct_key();
+    let word = std::mem::size_of::<usize>();
+    cache.get_size_descr(key.clone(), word, 0, false);
+    cache.get_field_descr(
+        key,
+        "typeptr",
+        Some("object.typeptr"),
+        0,
+        word,
+        crate::Type::Int,
+        true,
+        false,
+        ArrayFlag::Signed,
+        u32::MAX,
+        false,
+        Some(0),
+        false,
+        false,
+    ) as DescrRef
+}
+
+/// `gc.py` `GcLLDescr_framework._setup_tid` `self.fielddescr_tid =
+/// get_field_descr(self, self.GCClass.HDR, 'tid')`.
+///
+/// FieldDescr for the `tid` slot inside the GC header. Consumed by
+/// `rewrite.py` `gen_initialize_tid` to stamp the type id onto every
+/// freshly-allocated framework-GC object's header. None on Boehm
+/// (`gc.py` `GcLLDescr_boehm.fielddescr_tid = None`), where
 /// `gen_initialize_tid` is a no-op.
 ///
 /// pyre's `GcHeader` stores the logical RPython word in `tid_and_flags`:
@@ -9581,26 +9572,30 @@ pub fn make_vtable_field_descr() -> DescrRef {
 /// object pointer; `gen_initialize_tid` translates the descr's offset by
 /// `-HDR_SIZE` to point at the header word.
 ///
-/// Cached as a process-wide singleton via `OnceLock` to mirror gc.py's
-/// "single instance per CPU" semantic.
-pub fn make_tid_field_descr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static TID_FIELD_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    TID_FIELD_DESCR
-        .get_or_init(|| {
-            // header.rs packs type id and flags (TRACK_YOUNG_PTRS /
-            // VISITED / PINNED / HAS_CARDS …) into one native word.
-            // is_immutable=false: incminimark mutates flag bits on mark
-            // and rewrites the whole word on forwarding.
-            Arc::new(SimpleFieldDescr::new(
-                0x7000_0000,
-                0,                            // offset within HDR
-                std::mem::size_of::<usize>(), // Signed HDR.tid
-                crate::Type::Int,
-                false, // is_immutable — flags / forwarding marker mutate
-            ))
-        })
-        .clone()
+/// Interned through `descr.py` `get_field_descr`. Parent SizeDescr is
+/// `descr.py` `get_size_descr` of the same STRUCT. SizeDescr.tid stays
+/// unset until #2663 (`descr.py get_size_descr` /
+/// `gc.py GcLLDescr_framework.init_size_descr`).
+pub fn tid_field_descr(cache: &mut GcCache) -> DescrRef {
+    let key = incminimark_hdr_struct_key();
+    let word = std::mem::size_of::<usize>();
+    cache.get_size_descr(key.clone(), word, 0, false);
+    cache.get_field_descr(
+        key,
+        "tid",
+        Some("header.tid"),
+        0,
+        word,
+        crate::Type::Int,
+        false,
+        false,
+        ArrayFlag::Signed,
+        u32::MAX,
+        false,
+        Some(0),
+        false,
+        false,
+    ) as DescrRef
 }
 
 /// gc.py `GcLLDescription.__init__` `self.memcpy_descr`.
@@ -12099,7 +12094,7 @@ mod tests {
         assert!(bare.with_class_word(true).is_w_class());
 
         // `typeptr` is the other header field: header, but not the class word.
-        let vtable_descr = make_vtable_field_descr();
+        let vtable_descr = vtable_field_descr(&mut gc_cache().lock());
         let typeptr = vtable_descr.as_field_descr().expect("a FieldDescr");
         assert!(typeptr.is_typeptr());
         assert!(!typeptr.is_w_class());
@@ -13279,6 +13274,82 @@ mod tests {
         let snap = cache.snapshot_calls();
         assert!(snap.iter().any(|d| Arc::ptr_eq(d, &memcpy)));
         assert!(snap.iter().any(|d| Arc::ptr_eq(d, &malloc_array)));
+    }
+
+    #[test]
+    fn vtable_field_descr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = vtable_field_descr(&mut cache);
+        let b = vtable_field_descr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let key = LLType::Struct(path_hash("rclass.OBJECT"));
+        let word = std::mem::size_of::<usize>();
+        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let direct = cache.get_field_descr(
+            key,
+            "typeptr",
+            Some("object.typeptr"),
+            0,
+            word,
+            Type::Int,
+            true,
+            false,
+            ArrayFlag::Signed,
+            u32::MAX,
+            false,
+            Some(0),
+            false,
+            false,
+        ) as DescrRef;
+        assert!(Arc::ptr_eq(&a, &direct));
+        let from_field = a
+            .as_field_descr()
+            .expect("FieldDescr")
+            .get_parent_descr()
+            .expect("parent SizeDescr");
+        assert!(Arc::ptr_eq(&from_field, &parent));
+        let snap = cache.snapshot_fields();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &a)));
+        let sizes = cache.snapshot_sizes();
+        assert!(sizes.iter().any(|d| Arc::ptr_eq(d, &parent)));
+    }
+
+    #[test]
+    fn tid_field_descr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = tid_field_descr(&mut cache);
+        let b = tid_field_descr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let key = LLType::Struct(path_hash("incminimark.HDR"));
+        let word = std::mem::size_of::<usize>();
+        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let direct = cache.get_field_descr(
+            key,
+            "tid",
+            Some("header.tid"),
+            0,
+            word,
+            Type::Int,
+            false,
+            false,
+            ArrayFlag::Signed,
+            u32::MAX,
+            false,
+            Some(0),
+            false,
+            false,
+        ) as DescrRef;
+        assert!(Arc::ptr_eq(&a, &direct));
+        let from_field = a
+            .as_field_descr()
+            .expect("FieldDescr")
+            .get_parent_descr()
+            .expect("parent SizeDescr");
+        assert!(Arc::ptr_eq(&from_field, &parent));
+        let snap = cache.snapshot_fields();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &a)));
+        let sizes = cache.snapshot_sizes();
+        assert!(sizes.iter().any(|d| Arc::ptr_eq(d, &parent)));
     }
 }
 

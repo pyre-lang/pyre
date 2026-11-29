@@ -8861,7 +8861,7 @@ mod tests {
     #[test]
     fn field_sanity_load_unwired_returns_none() {
         let ctx = TraceCtx::for_test(0);
-        let descr = majit_ir::descr::make_vtable_field_descr();
+        let descr = majit_ir::vtable_field_descr(&mut majit_ir::descr::gc_cache().lock());
         assert!(ctx.field_sanity_load(0x1000, &descr, Type::Int).is_none());
         assert!(ctx.field_sanity_load(0x1000, &descr, Type::Ref).is_none());
         assert!(ctx.field_sanity_load(0x1000, &descr, Type::Float).is_none());

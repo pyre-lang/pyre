@@ -53,10 +53,9 @@ pub use descr::{
     TargetArgLoc, UnpackAtExitInfo, descr_identity, descr_instance_ptr, make_array_descr,
     make_array_descr_signed, make_call_descr, make_field_descr, make_field_descr_full,
     make_loop_target_descr, make_size_descr_full, make_size_descr_with_vtable,
-    make_tid_field_descr, make_vtable_field_descr, malloc_array_calldescr,
-    malloc_array_nonstandard_calldescr, malloc_big_fixedsize_calldescr, malloc_str_calldescr,
-    malloc_unicode_calldescr, memcpy_calldescr, memcpy_fn_addr, recover_fail_descr_cell,
-    unpack_fielddescr,
+    malloc_array_calldescr, malloc_array_nonstandard_calldescr, malloc_big_fixedsize_calldescr,
+    malloc_str_calldescr, malloc_unicode_calldescr, memcpy_calldescr, memcpy_fn_addr,
+    recover_fail_descr_cell, tid_field_descr, unpack_fielddescr, vtable_field_descr,
 };
 pub use effectinfo::{
     CallInfoCollection, EffectInfo, ExtraEffect, OopSpecIndex, RuntimeHelperKind,

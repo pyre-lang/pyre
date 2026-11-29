@@ -11644,21 +11644,25 @@ impl CraneliftBackend {
             // gc.py `self.unicode_hash_descr = get_field_descr(self, rstr.UNICODE, 'hash')`.
             unicode_hash_descr: builtin_string_hash_field_descr(OpCode::Unicodehash)
                 .expect("Unicodehash must produce a unicode hash FieldDescr"),
-            // gc.py:33-37 `self.fielddescr_vtable = get_field_descr(
-            // self, rclass.OBJECT, 'typeptr')`.  pyre always emits a
-            // typeptr slot (no `gcremovetypeptr` build), so we install
+            // gc.py `GcLLDescription.__init__` `self.fielddescr_vtable =
+            // get_field_descr(self, rclass.OBJECT, 'typeptr')`.  pyre always
+            // emits a typeptr slot (no `gcremovetypeptr` build), so we install
             // Some unconditionally.
-            fielddescr_vtable: Some(majit_ir::make_vtable_field_descr()),
-            // gc.py:394 `self.fielddescr_tid = get_field_descr(self,
-            // self.GCClass.HDR, 'tid')` — framework GC; the helper
-            // translates the descr's offset by `-HDR_SIZE` because pyre's HDR
-            // sits before the object pointer. gc.py:157
-            // `GcLLDescr_boehm.fielddescr_tid = None` makes
+            fielddescr_vtable: Some(majit_ir::vtable_field_descr(&mut cache)),
+            // gc.py `GcLLDescr_framework._setup_tid` `self.fielddescr_tid =
+            // get_field_descr(self, self.GCClass.HDR, 'tid')` — framework GC;
+            // the helper translates the descr's offset by `-HDR_SIZE` because
+            // pyre's HDR sits before the object pointer.
+            // `gc.py` `GcLLDescr_boehm.fielddescr_tid = None` makes
             // gen_initialize_tid (rewrite.py) emit nothing, which is
             // right with no collector: the raw malloc fallbacks stamp the
             // header themselves, so a second tid GC_STORE has no producer to
             // agree with.
-            fielddescr_tid: (!is_boehm).then(majit_ir::make_tid_field_descr),
+            fielddescr_tid: if is_boehm {
+                None
+            } else {
+                Some(majit_ir::tid_field_descr(&mut cache))
+            },
             malloc_array_fn: gc_malloc_array_helper as *const () as i64,
             malloc_array_nonstandard_fn: gc_malloc_array_nonstandard_helper as *const () as i64,
             malloc_array_oldgen_fn: gc_malloc_array_oldgen_helper as *const () as i64,
