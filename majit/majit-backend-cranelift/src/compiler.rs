@@ -4447,7 +4447,7 @@ extern "C" fn gc_malloc_big_fixedsize_oldgen_helper(size: u64, type_id: u64) -> 
 /// `str_type_id` from `self.str_descr.tid` at generate-time.  `extern
 /// "C" fn` cannot capture, so the type id is threaded through the
 /// CALL_R as an explicit Signed arg and the calldescr's first param is
-/// it (see `make_malloc_str_calldescr`).
+/// it (see `malloc_str_calldescr`).
 extern "C" fn gc_malloc_str_helper(type_id: u64, length: u64) -> u64 {
     oom_signal_if_zero(active_runtime_alloc_varsize_typed_and_set_len(
         type_id as u32,
@@ -11591,6 +11591,9 @@ impl CraneliftBackend {
         // this flag carries the other two, below.
         let is_boehm = collector.is_none();
         let (max_nursery_size, wb_descr) = collector.unwrap_or((0, None));
+        // gc.py `GcLLDescription` is `self`; take the process cache once
+        // and pass it into `get_call_descr` helpers. Do not re-lock.
+        let mut cache = majit_ir::descr::gc_cache().lock();
         GcRewriterImpl {
             nursery_free_addr: 0,
             nursery_top_addr: 0,
@@ -11627,8 +11630,8 @@ impl CraneliftBackend {
             // gc.py `self.memcpy_fn = memcpy_fn` cast through
             // `cast_ptr_to_adr` + `cast_adr_to_int` (rewrite.py).
             memcpy_fn: majit_ir::memcpy_fn_addr(),
-            // gc.py:40-43 `self.memcpy_descr = get_call_descr(...)`.
-            memcpy_descr: majit_ir::make_memcpy_calldescr(),
+            // gc.py `GcLLDescription.__init__` `self.memcpy_descr = get_call_descr(...)`.
+            memcpy_descr: majit_ir::memcpy_calldescr(&mut cache),
             // gc.py:46 `self.str_descr = get_array_descr(self, rstr.STR)`.
             str_descr: builtin_string_array_descr(OpCode::Newstr)
                 .expect("Newstr must produce a str ArrayDescr"),
@@ -11666,11 +11669,17 @@ impl CraneliftBackend {
             malloc_big_fixedsize_fn: gc_malloc_big_fixedsize_helper as *const () as i64,
             malloc_big_fixedsize_oldgen_fn: gc_malloc_big_fixedsize_oldgen_helper as *const ()
                 as i64,
-            malloc_array_descr: majit_ir::make_malloc_array_calldescr(),
-            malloc_array_nonstandard_descr: majit_ir::make_malloc_array_nonstandard_calldescr(),
-            malloc_str_descr: majit_ir::make_malloc_str_calldescr(),
-            malloc_unicode_descr: majit_ir::make_malloc_unicode_calldescr(),
-            malloc_big_fixedsize_descr: majit_ir::make_malloc_big_fixedsize_calldescr(),
+            malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
+            malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
+                &mut cache,
+            ),
+            malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
+            malloc_unicode_descr: majit_ir::malloc_unicode_calldescr(&mut cache),
+            malloc_big_fixedsize_descr: majit_ir::malloc_big_fixedsize_calldescr(&mut cache),
+            boehm_malloc_fixedsize_descr: majit_gc::rewrite::boehm_malloc_fixedsize_descr(
+                &mut cache,
+            ),
+            boehm_malloc_array_descr: majit_gc::rewrite::boehm_malloc_array_descr(&mut cache),
             standard_array_basesize: std::mem::size_of::<usize>(),
             standard_array_length_ofs: 0,
             headerless_fixedsize: false,
@@ -34311,7 +34320,10 @@ mod tests {
                     OpRef::input_arg_int(0),
                 ],
                 1,
-                majit_ir::make_malloc_array_calldescr(),
+                {
+                    let mut cache = majit_ir::descr::gc_cache().lock();
+                    majit_ir::malloc_array_calldescr(&mut cache)
+                },
             ),
             mk_op(
                 OpCode::CheckMemoryError,

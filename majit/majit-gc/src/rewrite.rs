@@ -15,7 +15,7 @@ use majit_ir::Const;
 ///
 /// Reference: rpython/jit/backend/llsupport/rewrite.py GcRewriterAssembler.
 use majit_ir::Type;
-use majit_ir::descr::{DescrRef, FieldDescr, LoopTokenDescr, SizeDescr};
+use majit_ir::descr::{DescrRef, FieldDescr, GcCache, LoopTokenDescr, SizeDescr};
 use majit_ir::forwarding::{Forwarded, ForwardingHost};
 use majit_ir::operand::Operand;
 use majit_ir::resoperation::{Op, OpCode, OpRc, OpRef};
@@ -34,38 +34,29 @@ fn boehm_malloc_fn() -> Option<usize> {
     if addr == 0 { None } else { Some(addr) }
 }
 
-fn boehm_malloc_fixedsize_descr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static DESCR: OnceLock<DescrRef> = OnceLock::new();
-    DESCR
-        .get_or_init(|| {
-            Arc::new(majit_ir::descr::SimpleCallDescr::new(
-                0x5000_0011,
-                vec![Type::Int],
-                Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                majit_ir::EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+/// gc.py `GcLLDescr_boehm._make_functions` `self.malloc_fixedsize_descr`:
+/// `[Signed] -> GCREF`, interned through `descr.py get_call_descr`.
+pub fn boehm_malloc_fixedsize_descr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        majit_ir::EffectInfo::MOST_GENERAL,
+    )
 }
 
-fn boehm_malloc_array_descr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static DESCR: OnceLock<DescrRef> = OnceLock::new();
-    DESCR
-        .get_or_init(|| {
-            Arc::new(majit_ir::descr::SimpleCallDescr::new(
-                0x5000_0012,
-                vec![Type::Int, Type::Int, Type::Int, Type::Int],
-                Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                majit_ir::EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+/// gc.py `GcLLDescr_boehm._make_functions` `self.malloc_array_descr`:
+/// `[Signed, Signed, Signed, Signed] -> GCREF`, interned through
+/// `descr.py get_call_descr`.
+pub fn boehm_malloc_array_descr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        majit_ir::EffectInfo::MOST_GENERAL,
+    )
 }
 
 fn mk_op(opcode: OpCode, args: &[Operand]) -> Op {
@@ -434,8 +425,8 @@ pub struct GcRewriterImpl {
     /// llsupport/gc.py:40-43 `self.memcpy_descr = get_call_descr(...)`.
     /// CallDescr stamped onto the lowered `CALL_N(memcpy_fn, ...)` —
     /// `[Signed, Signed, Signed] -> Void`, `EF_CANNOT_RAISE`,
-    /// `can_collect=False`. Single instance shared across rewrites
-    /// (`make_memcpy_calldescr` singleton, descr.rs).
+    /// `can_collect=False`. Interned by `descr.py get_call_descr`
+    /// (`memcpy_calldescr`).
     pub memcpy_descr: DescrRef,
     /// llsupport/gc.py:46 `self.str_descr = get_array_descr(self, rstr.STR)`.
     /// Provides `basesize` / `itemsize=1` for `rewrite_copy_str_content`
@@ -523,6 +514,10 @@ pub struct GcRewriterImpl {
     pub malloc_unicode_descr: DescrRef,
     /// gc.py:45 `self.malloc_big_fixedsize_descr = get_call_descr(...)`.
     pub malloc_big_fixedsize_descr: DescrRef,
+    /// gc.py `GcLLDescr_boehm._make_functions` `self.malloc_fixedsize_descr` (prefixed: `malloc_big_fixedsize_descr` is the framework-GC `generate_function` descr).
+    pub boehm_malloc_fixedsize_descr: DescrRef,
+    /// gc.py `GcLLDescr_boehm._make_functions` `self.malloc_array_descr` (prefixed: `malloc_array_descr` is the framework-GC `generate_function` descr).
+    pub boehm_malloc_array_descr: DescrRef,
     /// gc.py:396 `self.standard_array_basesize`.
     pub standard_array_basesize: usize,
     /// gc.py:397 `self.standard_array_length_ofs`.
@@ -1918,7 +1913,7 @@ impl GcRewriterImpl {
                     st.const_int(length_ofs as i64),
                 ],
                 result_pos,
-                boehm_malloc_array_descr(),
+                self.boehm_malloc_array_descr.clone(),
                 st,
             );
         }
@@ -2044,7 +2039,7 @@ impl GcRewriterImpl {
             let result = self.gen_call_malloc_gc(
                 &[fn_ref, size_ref],
                 result_pos,
-                boehm_malloc_fixedsize_descr(),
+                self.boehm_malloc_fixedsize_descr.clone(),
                 st,
             );
             st.remember_wb(&result);
@@ -4124,7 +4119,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn boehm_malloc_calldescrs_intern_in_gc_cache() {
+        let mut cache = majit_ir::descr::gc_cache().lock();
+        let fixed_a = boehm_malloc_fixedsize_descr(&mut cache);
+        let fixed_b = boehm_malloc_fixedsize_descr(&mut cache);
+        assert!(Arc::ptr_eq(&fixed_a, &fixed_b));
+        let fixed_direct = cache.get_call_descr(
+            vec![Type::Int],
+            Type::Ref,
+            false,
+            std::mem::size_of::<usize>(),
+            majit_ir::EffectInfo::MOST_GENERAL,
+        );
+        assert!(Arc::ptr_eq(&fixed_a, &fixed_direct));
+        let array_a = boehm_malloc_array_descr(&mut cache);
+        let array_b = boehm_malloc_array_descr(&mut cache);
+        assert!(Arc::ptr_eq(&array_a, &array_b));
+        let array_direct = cache.get_call_descr(
+            vec![Type::Int, Type::Int, Type::Int, Type::Int],
+            Type::Ref,
+            false,
+            std::mem::size_of::<usize>(),
+            majit_ir::EffectInfo::MOST_GENERAL,
+        );
+        assert!(Arc::ptr_eq(&array_a, &array_direct));
+        let snap = cache.snapshot_calls();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &fixed_a)));
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &array_a)));
+    }
+
     fn make_rewriter() -> GcRewriterImpl {
+        let mut cache = majit_ir::descr::gc_cache().lock();
         GcRewriterImpl {
             nursery_free_addr: 0x1000,
             nursery_top_addr: 0x2000,
@@ -4154,7 +4180,7 @@ mod tests {
             malloc_zero_filled: true,
             // gc.py:39-43, gc.py:46-49 fields.
             memcpy_fn: majit_ir::memcpy_fn_addr(),
-            memcpy_descr: majit_ir::make_memcpy_calldescr(),
+            memcpy_descr: majit_ir::memcpy_calldescr(&mut cache),
             str_descr: str_array_descr(),
             unicode_descr: unicode_array_descr(),
             str_hash_descr: hash_field_descr(),
@@ -4175,11 +4201,15 @@ mod tests {
             malloc_unicode_fn: TEST_MALLOC_UNICODE_FN,
             malloc_big_fixedsize_fn: TEST_MALLOC_BIG_FIXEDSIZE_FN,
             malloc_big_fixedsize_oldgen_fn: TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN,
-            malloc_array_descr: majit_ir::make_malloc_array_calldescr(),
-            malloc_array_nonstandard_descr: majit_ir::make_malloc_array_nonstandard_calldescr(),
-            malloc_str_descr: majit_ir::make_malloc_str_calldescr(),
-            malloc_unicode_descr: majit_ir::make_malloc_unicode_calldescr(),
-            malloc_big_fixedsize_descr: majit_ir::make_malloc_big_fixedsize_calldescr(),
+            malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
+            malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
+                &mut cache,
+            ),
+            malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
+            malloc_unicode_descr: majit_ir::malloc_unicode_calldescr(&mut cache),
+            malloc_big_fixedsize_descr: majit_ir::malloc_big_fixedsize_calldescr(&mut cache),
+            boehm_malloc_fixedsize_descr: boehm_malloc_fixedsize_descr(&mut cache),
+            boehm_malloc_array_descr: boehm_malloc_array_descr(&mut cache),
             standard_array_basesize: TEST_STANDARD_ARRAY_BASESIZE,
             standard_array_length_ofs: TEST_STANDARD_ARRAY_LENGTH_OFS,
             headerless_fixedsize: false,
@@ -6629,6 +6659,7 @@ mod tests {
     // ── Test: gen_write_barrier_array LARGE threshold ──
 
     fn make_rewriter_with_cards() -> GcRewriterImpl {
+        let mut cache = majit_ir::descr::gc_cache().lock();
         GcRewriterImpl {
             nursery_free_addr: 0x1000,
             nursery_top_addr: 0x2000,
@@ -6648,7 +6679,7 @@ mod tests {
             supports_load_effective_address: true,
             malloc_zero_filled: true,
             memcpy_fn: majit_ir::memcpy_fn_addr(),
-            memcpy_descr: majit_ir::make_memcpy_calldescr(),
+            memcpy_descr: majit_ir::memcpy_calldescr(&mut cache),
             str_descr: str_array_descr(),
             unicode_descr: unicode_array_descr(),
             str_hash_descr: hash_field_descr(),
@@ -6669,11 +6700,15 @@ mod tests {
             malloc_unicode_fn: TEST_MALLOC_UNICODE_FN,
             malloc_big_fixedsize_fn: TEST_MALLOC_BIG_FIXEDSIZE_FN,
             malloc_big_fixedsize_oldgen_fn: TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN,
-            malloc_array_descr: majit_ir::make_malloc_array_calldescr(),
-            malloc_array_nonstandard_descr: majit_ir::make_malloc_array_nonstandard_calldescr(),
-            malloc_str_descr: majit_ir::make_malloc_str_calldescr(),
-            malloc_unicode_descr: majit_ir::make_malloc_unicode_calldescr(),
-            malloc_big_fixedsize_descr: majit_ir::make_malloc_big_fixedsize_calldescr(),
+            malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
+            malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
+                &mut cache,
+            ),
+            malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
+            malloc_unicode_descr: majit_ir::malloc_unicode_calldescr(&mut cache),
+            malloc_big_fixedsize_descr: majit_ir::malloc_big_fixedsize_calldescr(&mut cache),
+            boehm_malloc_fixedsize_descr: boehm_malloc_fixedsize_descr(&mut cache),
+            boehm_malloc_array_descr: boehm_malloc_array_descr(&mut cache),
             standard_array_basesize: TEST_STANDARD_ARRAY_BASESIZE,
             standard_array_length_ofs: TEST_STANDARD_ARRAY_LENGTH_OFS,
             headerless_fixedsize: false,

@@ -9487,28 +9487,10 @@ extern "C" fn memcpy_word(dest: i64, src: i64, n: i64) {
     }
 }
 
-/// llsupport/gc.py `GcLLDescr_framework.memcpy_descr`.
-///
-/// CallDescr used by `rewrite_copy_str_content` for the lowered
-/// CALL_N(memcpy_fn, dst, src, n) emitted in place of
-/// COPYSTRCONTENT / COPYUNICODECONTENT.  Upstream:
-///
-/// ```text
-/// self.memcpy_descr = get_call_descr(self,
-///     [lltype.Signed, lltype.Signed, lltype.Signed], lltype.Void,
-///     EffectInfo([], [], [], [], [], [], EffectInfo.EF_CANNOT_RAISE,
-///         can_collect=False))
-/// ```
-///
-/// gc.py builds a single instance per `GcLLDescription`; pyre keeps
-/// the same identity invariant by returning a `OnceLock`-cached `Arc`,
-/// so every caller (`GcRewriterImpl::new` per-backend, optimizer
-/// virtualstate import, …) sees the same `DescrRef`.
-///
 /// llsupport/gc.py `self.fielddescr_vtable = get_field_descr(
 /// self, rclass.OBJECT, 'typeptr')`. FieldDescr describing the
 /// `typeptr` slot at the head of every `rclass.OBJECT` (offset 0,
-/// `Signed` size). Consumed by `rewrite.py:482-484` to stamp the
+/// `Signed` size). Consumed by `rewrite.py` `handle_malloc_operation` to stamp the
 /// vtable onto a freshly-allocated NEW_WITH_VTABLE result. None when
 /// the translator was built with `gcremovetypeptr=True`; pyre's
 /// production backends always emit a typeptr slot, so they install
@@ -9621,134 +9603,93 @@ pub fn make_tid_field_descr() -> DescrRef {
         .clone()
 }
 
-pub fn make_memcpy_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MEMCPY_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MEMCPY_DESCR
-        .get_or_init(|| {
-            let effect = EffectInfo {
-                // EF_CANNOT_RAISE — memcpy is leaf; does not raise.
-                extraeffect: ExtraEffect::CannotRaise,
-                // can_collect=False — regalloc can skip saving GC-ref regs across
-                // the call (rewrite.rs `SAVE_DEFAULT_REGS` path).
-                can_collect: false,
-                ..EffectInfo::default()
-            };
-            // memcpy returns void.  `result_size=0` / `result_signed=false`
-            // are the SimpleCallDescr defaults for a Void return.
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0000,
-                vec![crate::Type::Int, crate::Type::Int, crate::Type::Int],
-                crate::Type::Void,
-                false,
-                0,
-                effect,
-            ))
-        })
-        .clone()
-}
-
-/// gc.py + gc.py generate_function('malloc_array', ...).
-/// CallDescr for CALL_R(malloc_array_fn, itemsize, type_id, num_elem) -> Ref.
-pub fn make_malloc_array_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_ARRAY_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_ARRAY_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0001,
-                vec![crate::Type::Int, crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
-}
-
-/// gc.py:45 + gc.py:432-444
-/// generate_function('malloc_array_nonstandard', ...).
-/// CallDescr for CALL_R(malloc_array_nonstandard_fn,
-///                     basesize, itemsize, lengthofs, type_id, num_elem) -> Ref.
-pub fn make_malloc_array_nonstandard_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_ARRAY_NONSTANDARD_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_ARRAY_NONSTANDARD_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0002,
-                vec![
-                    crate::Type::Int,
-                    crate::Type::Int,
-                    crate::Type::Int,
-                    crate::Type::Int,
-                    crate::Type::Int,
-                ],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
-}
-
-/// gc.py + gc.py generate_function('malloc_str', ...).
-/// CallDescr for CALL_R(malloc_str_fn, type_id, length) -> Ref.
+/// gc.py `GcLLDescription.__init__` `self.memcpy_descr`.
 ///
-/// TODO: upstream `malloc_str` is generated as
-/// `[lltype.Signed]` (length only) and captures `str_type_id` via Python
-/// closure scope (gc.py:451 `str_type_id = self.str_descr.tid`).  Rust
-/// `extern "C" fn` cannot lexically capture, so the type id is threaded
-/// through the call as an explicit Signed arg — same pattern pyre
-/// already uses for `malloc_array_nonstandard` (rewrite.py:825-832 +
-/// `make_malloc_array_nonstandard_calldescr` below).  The descr's first
-/// param is the type id, the second is the requested length.
-pub fn make_malloc_str_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_STR_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_STR_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0003,
-                vec![crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+/// CallDescr used by `rewrite_copy_str_content` for the lowered
+/// `CALL_N(memcpy_fn, dst, src, n)` emitted in place of
+/// COPYSTRCONTENT / COPYUNICODECONTENT.
+/// `[lltype.Signed]*3 -> lltype.Void`, `EffectInfo.EF_CANNOT_RAISE`,
+/// `can_collect=False`. Void RESULT is `result_size=0` / unsigned
+/// (`descr.py get_call_descr`).
+pub fn memcpy_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int],
+        Type::Void,
+        false,
+        0,
+        EffectInfo {
+            extraeffect: ExtraEffect::CannotRaise,
+            can_collect: false,
+            ..EffectInfo::default()
+        },
+    )
 }
 
-/// gc.py + gc.py generate_function('malloc_unicode', ...).
-/// CallDescr for CALL_R(malloc_unicode_fn, type_id, length) -> Ref.
+/// gc.py `GcLLDescription.generate_function('malloc_array', ...)`.
+/// CallDescr for `CALL_R(malloc_array_fn, itemsize, type_id, num_elem) -> GCREF`.
+/// A GCREF RESULT is pointer-sized and unsigned (`descr.py get_call_descr`).
+pub fn malloc_array_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
+}
+
+/// gc.py `GcLLDescription.generate_function('malloc_array_nonstandard', ...)`.
+/// CallDescr for `CALL_R(malloc_array_nonstandard_fn,
+/// basesize, itemsize, lengthofs, type_id, num_elem) -> GCREF`.
+pub fn malloc_array_nonstandard_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int, Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
+}
+
+/// gc.py `GcLLDescription.generate_function('malloc_str', ...)`.
+/// CallDescr for `CALL_R(malloc_str_fn, type_id, length) -> GCREF`.
 ///
-/// TODO: see `make_malloc_str_calldescr` — the type
-/// id is threaded as an explicit arg because `extern "C" fn` cannot
-/// lexically capture `unicode_type_id` the way upstream's
-/// `malloc_unicode` closure does (gc.py `unicode_type_id =
-/// self.unicode_descr.tid`).
-pub fn make_malloc_unicode_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_UNICODE_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_UNICODE_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0004,
-                vec![crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+/// TODO: upstream `malloc_str` is generated as `[lltype.Signed]` (length
+/// only) and captures `str_type_id` via Python closure scope
+/// (`gc.py` `str_type_id = self.str_descr.tid`). Rust `extern "C" fn`
+/// cannot lexically capture, so the type id is threaded through the call
+/// as an explicit Signed arg — same pattern pyre already uses for
+/// `malloc_array_nonstandard` (`rewrite.py` `gen_malloc_array`). The
+/// descr's first param is the type id, the second is the requested length.
+pub fn malloc_str_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
 }
 
-/// gc.py + gc.py generate_function('malloc_big_fixedsize', ...).
-/// CallDescr for CALL_R(malloc_big_fixedsize_fn, size, type_id) -> Ref.
+/// gc.py `GcLLDescription.generate_function('malloc_unicode', ...)`.
+/// CallDescr for `CALL_R(malloc_unicode_fn, type_id, length) -> GCREF`.
+///
+/// TODO: see `malloc_str_calldescr` — the type id is threaded as an
+/// explicit arg because `extern "C" fn` cannot lexically capture
+/// `unicode_type_id` the way upstream's `malloc_unicode` closure does
+/// (`gc.py` `unicode_type_id = self.unicode_descr.tid`).
+pub fn malloc_unicode_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
+}
+
+/// gc.py `GcLLDescription.generate_function('malloc_big_fixedsize', ...)`.
+/// CallDescr for `CALL_R(malloc_big_fixedsize_fn, size, type_id) -> GCREF`.
 ///
 /// rewrite.py `gen_malloc_fixedsize` framework-GC arm, reached when the
 /// requested size is too large for the nursery (gc.py `malloc_big_fixedsize`
@@ -9760,23 +9701,16 @@ pub fn make_malloc_unicode_calldescr() -> DescrRef {
 /// old-generation twin for the descrs that need one.
 ///
 /// Shares `EffectInfo::MOST_GENERAL` and the rest of its shape with
-/// `make_malloc_array_calldescr`, whose helper has always been able to collect;
+/// `malloc_array_calldescr`, whose helper has always been able to collect;
 /// the CALL_R therefore carries the same gcmap contract.
-pub fn make_malloc_big_fixedsize_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_BIG_FIXEDSIZE_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_BIG_FIXEDSIZE_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0005,
-                vec![crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+pub fn malloc_big_fixedsize_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
 }
 
 /// Simple concrete FailDescr for guard failure descriptors.
@@ -13268,6 +13202,83 @@ mod tests {
         assert!(repr.contains("bytecode LOAD at 12"));
         assert!(repr.contains("pc=12"));
         assert!(repr.contains("depth=0"));
+    }
+
+    fn memcpy_effect() -> EffectInfo {
+        EffectInfo {
+            extraeffect: ExtraEffect::CannotRaise,
+            can_collect: false,
+            ..EffectInfo::default()
+        }
+    }
+
+    #[test]
+    fn memcpy_calldescr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = memcpy_calldescr(&mut cache);
+        let b = memcpy_calldescr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let direct = cache.get_call_descr(
+            vec![Type::Int, Type::Int, Type::Int],
+            Type::Void,
+            false,
+            0,
+            memcpy_effect(),
+        );
+        assert!(Arc::ptr_eq(&a, &direct));
+    }
+
+    #[test]
+    fn malloc_array_calldescr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = malloc_array_calldescr(&mut cache);
+        let b = malloc_array_calldescr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let direct = cache.get_call_descr(
+            vec![Type::Int, Type::Int, Type::Int],
+            Type::Ref,
+            false,
+            std::mem::size_of::<usize>(),
+            EffectInfo::MOST_GENERAL,
+        );
+        assert!(Arc::ptr_eq(&a, &direct));
+    }
+
+    #[test]
+    fn generate_function_calldescrs_intern_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let cases: [(fn(&mut GcCache) -> DescrRef, Vec<Type>); 4] = [
+            (
+                malloc_array_nonstandard_calldescr,
+                vec![Type::Int, Type::Int, Type::Int, Type::Int, Type::Int],
+            ),
+            (malloc_str_calldescr, vec![Type::Int, Type::Int]),
+            (malloc_unicode_calldescr, vec![Type::Int, Type::Int]),
+            (malloc_big_fixedsize_calldescr, vec![Type::Int, Type::Int]),
+        ];
+        for (helper, args) in cases {
+            let a = helper(&mut cache);
+            let b = helper(&mut cache);
+            assert!(Arc::ptr_eq(&a, &b));
+            let direct = cache.get_call_descr(
+                args,
+                Type::Ref,
+                false,
+                std::mem::size_of::<usize>(),
+                EffectInfo::MOST_GENERAL,
+            );
+            assert!(Arc::ptr_eq(&a, &direct));
+        }
+    }
+
+    #[test]
+    fn memcpy_and_malloc_array_appear_in_snapshot_calls() {
+        let mut cache = gc_cache().lock();
+        let memcpy = memcpy_calldescr(&mut cache);
+        let malloc_array = malloc_array_calldescr(&mut cache);
+        let snap = cache.snapshot_calls();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &memcpy)));
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &malloc_array)));
     }
 }
 
