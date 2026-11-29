@@ -93,6 +93,7 @@ const SRC_UNREACHED_FALLBACK: &str = "arm body could not be lowered to a sub-Jit
 
 #[test]
 fn refusal_kind_covers_every_reachable_producer_string() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         refusal_kind(SRC_ENCLOSED_RETURN),
         RefusalKind::EnclosedReturn
@@ -124,6 +125,7 @@ fn refusal_kind_covers_every_reachable_producer_string() {
 /// such a gate will discover it as a puzzling failure otherwise.
 #[test]
 fn only_the_statement_lowerer_families_name_an_offending_statement() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `: ` introduces the statement spelling. The install-time string has no
     // statement, so it must not look as though it does.
     for (reason, kind) in [
@@ -167,6 +169,7 @@ fn only_the_statement_lowerer_families_name_an_offending_statement() {
 /// that a merge cannot silently pass.
 #[test]
 fn the_eight_reachable_strings_do_not_collapse_onto_each_other() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let all = [
         TL_ROLL,
         TL_PUSHARG,
@@ -201,6 +204,7 @@ fn the_eight_reachable_strings_do_not_collapse_onto_each_other() {
 /// expected family.
 #[test]
 fn refusal_kind_classifies_the_recorded_corpus() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(refusal_kind(TL_ROLL), RefusalKind::GreenWriteback);
     assert_eq!(
         refusal_kind(TL_ROLL_ON_PC_CHANNEL),
@@ -223,6 +227,7 @@ fn refusal_kind_classifies_the_recorded_corpus() {
 /// blockers.
 #[test]
 fn an_accumulated_reason_reports_every_blocker() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let kinds = refusal_kinds(TLR_ALLOCATE);
     assert_eq!(
         kinds,
@@ -242,6 +247,7 @@ fn an_accumulated_reason_reports_every_blocker() {
 /// shared separator.
 #[test]
 fn the_accumulated_tl_reason_is_its_two_known_members() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         TL_ROLL_ACCUMULATED,
         format!("{TL_ROLL}{REFUSAL_SEPARATOR}{TL_ROLL_ON_PC_CHANNEL}"),
@@ -265,6 +271,7 @@ fn the_accumulated_tl_reason_is_its_two_known_members() {
 /// it, not as independent coverage. Do not cite it as a second check.
 #[test]
 fn refusal_kind_separates_the_two_reasons_one_arm_produced() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_ne!(
         refusal_kind(TL_ROLL),
         refusal_kind(TL_ROLL_ON_PC_CHANNEL),
@@ -281,6 +288,7 @@ fn refusal_kind_separates_the_two_reasons_one_arm_produced() {
 /// family; the fix is to add the family here, with its recorded string.
 #[test]
 fn an_unknown_mechanism_is_not_bucketed_into_a_known_family() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         refusal_kind("arm body does something no fragment has been written for"),
         RefusalKind::Unclassified

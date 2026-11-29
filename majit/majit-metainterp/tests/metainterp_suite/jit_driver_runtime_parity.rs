@@ -1059,6 +1059,7 @@ impl JitState for NestedVirtualResumeState {
 
 #[test]
 fn runtime_driver_preserves_structured_green_key_and_descriptor_on_trace_start() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let descriptor =
         DeclarativeDriver::descriptor(&[Type::Int, Type::Int], &[Type::Ref, Type::Int])
             .expect("descriptor should build");
@@ -1118,6 +1119,7 @@ fn runtime_driver_preserves_structured_green_key_and_descriptor_on_trace_start()
 
 #[test]
 fn runtime_driver_attaches_descriptor_on_keyed_trace_start_without_structured_green_key() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Hash-only `back_edge_keyed` is lookup-only: production creates cells
     // from greens (`JitCell(*greenargs)`). This fixture keeps the descriptor
     // assertion on the structured door that still starts a trace.
@@ -1194,6 +1196,7 @@ fn runtime_driver_attaches_descriptor_on_keyed_trace_start_without_structured_gr
 
 #[test]
 fn declarative_driver_trait_builds_runtime_driver_without_manual_descriptor_plumbing() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut driver = JitDriver::<TestState>::with_declarative::<DeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
@@ -1233,6 +1236,7 @@ fn declarative_driver_trait_builds_runtime_driver_without_manual_descriptor_plum
 
 #[test]
 fn declarative_driver_trait_matches_inherent_green_key_builder() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let via_trait = <DeclarativeDriver as DeclarativeJitDriver>::green_key(&[5, 8])
         .expect("trait green key should build");
     let via_inherent =
@@ -1242,6 +1246,7 @@ fn declarative_driver_trait_matches_inherent_green_key_builder() {
 
 #[test]
 fn declarative_driver_rejects_live_value_count_mismatch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut driver = JitDriver::<BadLiveState>::with_declarative::<DeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
@@ -1267,6 +1272,7 @@ fn declarative_driver_rejects_live_value_count_mismatch() {
 
 #[test]
 fn declarative_driver_rejects_extra_live_values_beyond_descriptor_reds() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut driver = JitDriver::<ExtraLiveState>::with_declarative::<DeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
@@ -1296,6 +1302,7 @@ fn declarative_driver_rejects_extra_live_values_beyond_descriptor_reds() {
 
 #[test]
 fn declarative_driver_preserves_typed_red_inputargs_on_trace_start() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut driver = JitDriver::<TypedState>::with_declarative::<TypedDeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
@@ -1335,6 +1342,7 @@ fn declarative_driver_preserves_typed_red_inputargs_on_trace_start() {
 
 #[test]
 fn declarative_driver_rejects_live_value_type_mismatch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut driver = JitDriver::<MismatchedTypedState>::with_declarative::<TypedDeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
@@ -1363,6 +1371,7 @@ fn declarative_driver_rejects_live_value_type_mismatch() {
 
 #[test]
 fn declarative_driver_can_reject_virtualizable_sync_after_the_counter_fires() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let descriptor =
         DeclarativeDriver::descriptor(&[Type::Int, Type::Int], &[Type::Ref, Type::Int])
             .expect("descriptor should build");
@@ -1396,6 +1405,7 @@ fn declarative_driver_can_reject_virtualizable_sync_after_the_counter_fires() {
 
 #[test]
 fn jit_state_restore_guard_failure_restores_from_reconstructed_resume_frame() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 444 };
     let frame_ptr = 0x4444usize;
     let mut state = ResumeMappedState {
@@ -1427,6 +1437,7 @@ fn jit_state_restore_guard_failure_restores_from_reconstructed_resume_frame() {
 
 #[test]
 fn jit_state_restore_guard_failure_materializes_virtual_ref_from_resume_state() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 555 };
     let typedescr_7: majit_ir::DescrRef =
         std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(7, 0, 0));
@@ -1470,6 +1481,7 @@ fn jit_state_restore_guard_failure_materializes_virtual_ref_from_resume_state() 
 
 #[test]
 fn jit_state_restore_guard_failure_materializes_nested_virtual_refs_in_dependency_order() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let inner_typedescr: majit_ir::DescrRef =
         std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(10, 0, 0));
     let outer_typedescr: majit_ir::DescrRef =
@@ -1536,6 +1548,7 @@ fn jit_state_restore_guard_failure_materializes_nested_virtual_refs_in_dependenc
 
 #[test]
 fn jit_state_restore_guard_failure_replays_pending_writes_with_virtual_target_and_value() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut parent_cell = Box::new(PendingRefCell { child: 0 });
     let mut child_cell = Box::new(PendingRefCell { child: 0 });
     let parent_ref = (&mut *parent_cell as *mut PendingRefCell) as usize;
@@ -1587,6 +1600,7 @@ fn jit_state_restore_guard_failure_replays_pending_writes_with_virtual_target_an
 
 #[test]
 fn jit_state_restore_guard_failure_replays_pending_field_writes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 666 };
     let mut cell = PendingWriteCell { field: 11 };
     let cell_ptr = (&mut cell as *mut PendingWriteCell) as usize;
@@ -1623,6 +1637,7 @@ fn jit_state_restore_guard_failure_replays_pending_field_writes() {
 
 #[test]
 fn jit_state_restore_guard_failure_replays_pending_array_writes_via_layout_hook() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 888 };
     let mut array = vec![10_i64, 20_i64, 30_i64];
     let array_ptr = array.as_mut_ptr() as usize;
@@ -1660,6 +1675,7 @@ fn jit_state_restore_guard_failure_replays_pending_array_writes_via_layout_hook(
 
 #[test]
 fn jit_state_restore_guard_failure_can_restore_multi_frame_resume_state() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 777 };
     let frame_ptr = 0xabcusize;
     let mut state = MultiFrameResumeState {
@@ -1693,6 +1709,7 @@ fn jit_state_restore_guard_failure_can_restore_multi_frame_resume_state() {
 
 #[test]
 fn jit_state_restore_guard_failure_can_restore_multi_frame_state_via_generic_frame_hooks() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 778 };
     let materialized_ref = 0xfeedusize;
     let mut state = GenericMultiFrameResumeState {
@@ -1735,6 +1752,7 @@ fn jit_state_restore_guard_failure_can_restore_multi_frame_state_via_generic_fra
 
 #[test]
 fn jit_state_restore_guard_failure_reuses_virtual_cache_for_pending_writes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let meta = TestMeta { header_pc: 779 };
     let mut cell = PendingWriteCell { field: 0 };
     let cell_ptr = (&mut cell as *mut PendingWriteCell) as usize;

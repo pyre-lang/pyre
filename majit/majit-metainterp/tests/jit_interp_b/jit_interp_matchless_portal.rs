@@ -74,6 +74,7 @@ fn matchless_count(program: &Bytecode, threshold: u32, n: i64) -> i64 {
 
 #[test]
 fn a_matchless_portal_compiles_the_while_body() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = REC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     REC.compiles.store(0, Ordering::Relaxed);
     REC.body.lock().clear();
@@ -140,6 +141,7 @@ fn matchless_with_local_match(program: &Bytecode, threshold: u32, n: i64) -> i64
 
 #[test]
 fn a_matchless_portal_with_a_local_match_still_runs_the_body() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = REC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     REC.compiles.store(0, Ordering::Relaxed);
     REC.body.lock().clear();
@@ -205,6 +207,7 @@ fn matchless_with_continue(program: &Bytecode, threshold: u32, n: i64) -> i64 {
 
 #[test]
 fn a_matchless_portal_continue_rechecks_the_while_condition() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = REC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     REC.compiles.store(0, Ordering::Relaxed);
     REC.body.lock().clear();

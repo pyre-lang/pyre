@@ -574,6 +574,7 @@ mod tests {
     /// belongs to nobody's window.
     #[test]
     fn a_window_reports_only_what_happened_inside_it() {
+        let _test_gil = crate::test_gil();
         let census = Census::begin();
         assert_eq!(census.counts(), CensusCounts::default());
 
@@ -594,6 +595,7 @@ mod tests {
     /// window with no compile in it must not inherit the previous one's body.
     #[test]
     fn the_last_body_fields_do_not_leak_across_windows() {
+        let _test_gil = crate::test_gil();
         {
             let _census = Census::begin();
             LAST_OPS_AFTER.store(42, Ordering::Relaxed);
@@ -608,6 +610,7 @@ mod tests {
 
     #[test]
     fn abort_reason_labels_are_selected_by_prefix_not_by_slot_range() {
+        let _test_gil = crate::test_gil();
         let reasons = abort_reasons();
         assert!(!reasons.is_empty());
         assert!(reasons.iter().all(|(label, _)| label.starts_with("abrt_")));
@@ -615,6 +618,7 @@ mod tests {
 
     #[test]
     fn a_quiet_abort_window_renders_empty_and_a_busy_one_names_its_slot() {
+        let _test_gil = crate::test_gil();
         let before = vec![("abrt_too_long", 3u64), ("abrt_bridge", 1u64)];
         assert_eq!(render_abort_delta(&before, &before), "");
 
@@ -645,6 +649,7 @@ mod tests {
     /// only fail on it.
     #[test]
     fn a_known_gap_is_expressible_as_a_pinned_set() {
+        let _test_gil = crate::test_gil();
         record_machine(
             "PinnedGapState",
             4,
@@ -660,6 +665,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "not the pinned []")]
     fn the_zero_spelling_cannot_express_a_known_gap() {
+        let _test_gil = crate::test_gil();
         record_machine(
             "ZeroSpellingState",
             4,
@@ -671,6 +677,7 @@ mod tests {
     /// Install order is not the pin's business, so the reader sorts.
     #[test]
     fn arm_names_are_sorted_whatever_order_the_portal_installed_them() {
+        let _test_gil = crate::test_gil();
         record_machine(
             "SortedState",
             3,
@@ -693,18 +700,21 @@ mod tests {
     #[test]
     #[should_panic(expected = "nothing was measured")]
     fn an_uninstalled_portal_does_not_read_as_a_closed_gap() {
+        let _test_gil = crate::test_gil();
         assert_degraded_dispatch_arms("NeverInstalledState", &["PUSHARG"]);
     }
 
     #[test]
     #[should_panic(expected = "says nothing about it")]
     fn an_uninstalled_portal_does_not_read_as_a_clean_one() {
+        let _test_gil = crate::test_gil();
         crate::assert_no_degraded_dispatch_arms("NeverInstalledEmptyState");
     }
 
     /// The family says which mechanism refused; the reason says which source.
     #[test]
     fn a_refusal_is_readable_by_arm_name_not_by_install_position() {
+        let _test_gil = crate::test_gil();
         record_machine(
             "ReasonState",
             2,
@@ -725,6 +735,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "no degraded arm named")]
     fn a_reason_pin_on_an_arm_that_lowers_reports_that_rather_than_a_mismatch() {
+        let _test_gil = crate::test_gil();
         record_machine("LoweredArmState", 2, &[]);
         assert_degraded_dispatch_arm_reason_contains("LoweredArmState", "ROLL", "pc += 1");
     }
@@ -734,6 +745,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "refused by")]
     fn a_cause_that_moved_under_an_unchanged_name_is_a_failure() {
+        let _test_gil = crate::test_gil();
         record_machine(
             "MovedCauseState",
             2,
@@ -748,6 +760,7 @@ mod tests {
 
     #[test]
     fn display_names_every_field_it_reports() {
+        let _test_gil = crate::test_gil();
         let text = CensusCounts::default().to_string();
         for key in [
             "loops_compiled=",

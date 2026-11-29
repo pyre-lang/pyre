@@ -240,6 +240,7 @@ fn sum_program() -> Vec<u8> {
 /// renaming did not cross the two expansions' wires.
 #[test]
 fn two_machines_share_one_module() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let n = 10i64;
     let expected = n * (n + 1) / 2; // 55
 

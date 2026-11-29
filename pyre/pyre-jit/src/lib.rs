@@ -77,6 +77,32 @@ compile_error!("features `wasm-web` and `wasm-host` are mutually exclusive; enab
 ))]
 compile_error!("features `wasm-web` / `wasm-host` require target_arch = \"wasm32\"");
 
+/// Hold the production mutator GIL for the whole unit test, including drops.
+#[cfg(test)]
+pub(crate) struct TestGilGuard(bool);
+
+#[cfg(test)]
+impl TestGilGuard {
+    pub(crate) fn acquire() -> Self {
+        let release = !majit_gc::rgil::am_i_holding_the_gil();
+        if !pyre_interpreter::module::thread::runtime_thread_entered() {
+            pyre_interpreter::module::thread::ensure_runtime_thread();
+        } else if release {
+            majit_gc::rgil::acquire_maybe_in_new_thread();
+        }
+        Self(release)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGilGuard {
+    fn drop(&mut self) {
+        if self.0 && majit_gc::rgil::am_i_holding_the_gil() {
+            majit_gc::rgil::release();
+        }
+    }
+}
+
 pub mod call_jit;
 pub mod driver;
 pub mod eval;
@@ -174,6 +200,7 @@ mod tests {
     #[test]
     #[cfg(any(target_arch = "wasm32", feature = "dynasm", feature = "cranelift"))]
     fn stack_overflow_probe_raises_into_backend_exception_cells() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::stack_check;
         use pyre_object::interp_exceptions::{ExcKind, w_exception_kind_checked};
 

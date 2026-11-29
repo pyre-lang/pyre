@@ -24,3 +24,13 @@ pub use compiler::{
     register_resumedata_deopt, register_stack_check_addresses, set_gil_hooks,
     set_savedata_ref_on_deadframe,
 };
+
+/// Hold the GIL across a unit test that enters process-global JIT state.
+#[cfg(test)]
+pub(crate) fn test_gil() -> Option<majit_gc::rgil::GilGuard> {
+    if majit_gc::rgil::am_i_holding_the_gil() {
+        None
+    } else {
+        Some(majit_gc::rgil::GilGuard::acquire())
+    }
+}

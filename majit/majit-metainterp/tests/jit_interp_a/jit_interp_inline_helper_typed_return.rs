@@ -163,6 +163,7 @@ fn wrapped_int_identity_cr(value: i64) -> i64 {
 
 #[test]
 fn jit_inline_ref_identity_generates_valid_jitcode() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Inline helper jitcodes register their
     // per-marker liveness triples into an `Assembler` passed in by the
     // caller (the production path uses the driver-shared one).  Tests
@@ -187,6 +188,7 @@ fn jit_inline_ref_identity_generates_valid_jitcode() {
 
 #[test]
 fn jit_inline_float_identity_generates_valid_jitcode() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_inline_float_identity_with_asm(&mut asm);
     assert_eq!(jitcode.c_num_regs_i, 0, "no int registers needed");
@@ -205,6 +207,7 @@ fn jit_inline_float_identity_generates_valid_jitcode() {
 
 #[test]
 fn jit_inline_float_identity_keeps_interpreter_behavior() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(inline_float_identity(3.125), 3.125);
     assert_eq!(
         inline_float_identity(-0.0f64).to_bits(),
@@ -214,6 +217,7 @@ fn jit_inline_float_identity_keeps_interpreter_behavior() {
 
 #[test]
 fn jit_inline_mixed_identity_generates_dense_per_kind_jitcode() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_inline_mixed_int_identity_with_asm(&mut asm);
     assert_eq!(jitcode.c_num_regs_i, 1, "one int register needed");
@@ -229,6 +233,7 @@ fn jit_inline_mixed_identity_generates_dense_per_kind_jitcode() {
 
 #[test]
 fn jit_inline_ref_param_field_access_lowers_to_native_field_ops() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let insns = majit_metainterp::jitcode::wellknown_bh_insns();
     let getfield_i = *insns.get("getfield_gc_i/rd>i").unwrap();
     let getfield_r = *insns.get("getfield_gc_r/rd>r").unwrap();
@@ -343,6 +348,7 @@ fn jit_inline_ref_param_field_access_lowers_to_native_field_ops() {
 
 #[test]
 fn jit_inline_void_ref_param_field_swap_lowers_to_native_field_ops() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let insns = majit_metainterp::jitcode::wellknown_bh_insns();
     let getfield_i = *insns.get("getfield_gc_i/rd>i").unwrap();
     let getfield_r = *insns.get("getfield_gc_r/rd>r").unwrap();
@@ -474,6 +480,7 @@ fn jit_inline_void_ref_param_field_swap_lowers_to_native_field_ops() {
 
 #[test]
 fn jit_inline_inferred_policy_only_advertises_int_return_helpers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (ref_policy, ref_builder, _, _, _, _) = __majit_call_policy_inline_ref_identity();
     assert_eq!(
         ref_policy, 0u8,
@@ -507,6 +514,7 @@ fn jit_inline_inferred_policy_only_advertises_int_return_helpers() {
 
 #[test]
 fn wrapped_helpers_advertise_supported_inferred_policy_bytes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (ref_policy, ref_inline_builder, ref_trace_target, ref_concrete_target, _, _) =
         __majit_call_policy_wrapped_ref_identity();
     assert_eq!(
@@ -555,6 +563,7 @@ fn wrapped_helpers_advertise_supported_inferred_policy_bytes() {
 
 #[test]
 fn dont_look_inside_cannot_raise_emits_dedicated_policy_bytes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `#[dont_look_inside_cannot_raise]` opt-in maps to
     // distinct policy bytes per result kind so the inferred slot lookup
     // (`jitcode_lower/lowerer.rs`'s `call_target_registration_tokens`,
@@ -601,6 +610,7 @@ fn dont_look_inside_cannot_raise_emits_dedicated_policy_bytes() {
 
 #[test]
 fn jit_inline_ref_identity_works_through_jitcode_builder() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitCodeBuilder;
 
     let mut asm = majit_metainterp::Assembler::new();
@@ -637,6 +647,7 @@ fn jit_inline_ref_identity_works_through_jitcode_builder() {
 
 #[test]
 fn jit_inline_float_identity_works_through_jitcode_builder() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitCodeBuilder;
 
     let mut asm = majit_metainterp::Assembler::new();
@@ -670,6 +681,7 @@ fn jit_inline_float_identity_works_through_jitcode_builder() {
 
 #[test]
 fn jit_inline_mixed_identity_uses_dense_kind_banks_at_runtime() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitCodeBuilder;
     use majit_metainterp::blackhole::build_inline_call_only_bh_builder;
 
@@ -774,6 +786,7 @@ fn jitcode_contains_opcode(jitcode: &majit_metainterp::JitCode, key: &str) -> bo
 
 #[test]
 fn jit_inline_array_field_write_emits_setarrayitem_raw_i() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_inline_array_stack_push_with_asm(&mut asm);
     assert!(
@@ -802,6 +815,7 @@ fn jit_inline_array_field_write_emits_setarrayitem_raw_i() {
 
 #[test]
 fn jit_inline_array_field_read_emits_getarrayitem_raw_i() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_inline_array_stack_pop_with_asm(&mut asm);
     assert!(
@@ -827,6 +841,7 @@ fn jit_inline_array_field_read_emits_getarrayitem_raw_i() {
 
 #[test]
 fn jit_inline_array_field_keeps_interpreter_behavior() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The concrete (non-JIT) path must compute the same thing the jitcode
     // does: the macro rewrites `stack.data[i]` into a deref through the
     // base pointer, since the helper receives the struct as raw `usize`.
@@ -867,6 +882,7 @@ fn jit_inline_array_field_keeps_interpreter_behavior() {
 /// one with no diagnostic.
 #[test]
 fn a_discarded_inline_int_result_still_splices_the_helper() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let inline_call_is = |b: &u8| majit_metainterp::jitcode::is_inline_call_opcode(*b);
     let residual_calls = [
         majit_metainterp::jitcode::insns::BC_RESIDUAL_CALL_R_I,
@@ -908,6 +924,7 @@ fn a_discarded_inline_int_result_still_splices_the_helper() {
 /// halves of the discarded call agree.
 #[test]
 fn a_discarded_inline_int_result_still_pops_on_the_concrete_path() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut second = InlineTypedNode {
         value: 22,
         next: std::ptr::null_mut(),
@@ -940,6 +957,7 @@ fn a_discarded_inline_int_result_still_pops_on_the_concrete_path() {
 /// the declaration-order entry rather than the `i64` widening shim.
 #[test]
 fn jit_inline_float_native_entry_matches_the_call_stub() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let float_result = __majit_inline_jitcode_inline_float_identity_with_asm(&mut asm);
     let float_param = __majit_inline_jitcode_inline_mixed_int_identity_with_asm(&mut asm);

@@ -18,6 +18,7 @@ fn emit_result_box(ctx: &mut OptContext) -> Operand {
 
 #[test]
 fn postponed_boolean_result_is_not_retested_for_truth() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for opcode in [OpCode::IntIsZero, OpCode::IntIsTrue] {
         let input = InputArg::from_type_rc(Type::Int, 0);
         let comparison = OpRc::new(Op::new(opcode, &[Operand::from_bound_inputarg(&input)]));
@@ -49,6 +50,7 @@ fn postponed_boolean_result_is_not_retested_for_truth() {
 
 #[test]
 fn pure_lookup_keeps_forwarding_and_commutative_matching() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut ctx = OptContext::new(8);
     let mut pure = OptPure::new();
     let x_op = OpRc::new(Op::new(
@@ -89,6 +91,7 @@ fn pure_lookup_keeps_forwarding_and_commutative_matching() {
 
 #[test]
 fn unchecked_arithmetic_reuses_checked_arithmetic() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (plain, checked) in [
         (OpCode::IntAdd, OpCode::IntAddOvf),
         (OpCode::IntSub, OpCode::IntSubOvf),
@@ -114,6 +117,7 @@ fn unchecked_arithmetic_reuses_checked_arithmetic() {
 
 #[test]
 fn checked_arithmetic_does_not_reuse_unchecked_arithmetic() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (plain, checked) in [
         (OpCode::IntAdd, OpCode::IntAddOvf),
         (OpCode::IntSub, OpCode::IntSubOvf),

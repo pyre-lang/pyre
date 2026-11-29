@@ -2,6 +2,7 @@ use std::process::Command;
 
 #[test]
 fn log_probe() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     if std::env::var_os("MAJIT_LOG_TEST_CHILD").is_none() {
         return;
     }
@@ -15,6 +16,7 @@ fn log_probe() {
 
 #[test]
 fn emission_logging_is_independent_and_announces_its_version_once() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (ops, full) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command

@@ -157,6 +157,7 @@ fn clean_interp(program: &Bytecode) -> i64 {
 
 #[test]
 fn a_label_entered_deopt_resumes_at_the_green_pc() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for n in [1_000i64, 1_001] {
         let program = count_program(n);
@@ -186,6 +187,7 @@ fn a_label_entered_deopt_resumes_at_the_green_pc() {
 /// attributed to the compiled tier rather than to the bytecode or the fixture.
 #[test]
 fn the_same_machine_without_tracing_answers_n() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for n in [1_000i64, 1_001] {
         let program = count_program(n);

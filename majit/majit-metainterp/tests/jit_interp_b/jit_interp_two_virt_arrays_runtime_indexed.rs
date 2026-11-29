@@ -165,6 +165,7 @@ const PER_ITERATION: i64 = 35;
 
 #[test]
 fn two_runtime_indexed_virt_arrays_agree_with_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = program();
     const ITERATIONS: i64 = 200;
 

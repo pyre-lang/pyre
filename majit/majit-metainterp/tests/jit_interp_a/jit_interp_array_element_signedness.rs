@@ -74,6 +74,7 @@ fn array_element_descrs(jc: &majit_metainterp::JitCode) -> Vec<(usize, bool, boo
 
 #[test]
 fn an_unsigned_element_type_interns_an_unsigned_element_descr() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_byte_elem_read_with_asm(&mut asm);
     let descrs = array_element_descrs(&jitcode);
@@ -95,6 +96,7 @@ fn an_unsigned_element_type_interns_an_unsigned_element_descr() {
 
 #[test]
 fn a_signed_element_type_still_interns_a_signed_element_descr() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_word_elem_read_with_asm(&mut asm);
     let descrs = array_element_descrs(&jitcode);
@@ -125,6 +127,7 @@ fn a_signed_element_type_still_interns_a_signed_element_descr() {
 /// from a genuine type mismatch.
 #[test]
 fn an_array_field_element_descr_is_not_gc_managed() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
     let jitcode = __majit_inline_jitcode_byte_elem_read_with_asm(&mut asm);
     let descrs = array_element_descrs(&jitcode);

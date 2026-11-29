@@ -138,6 +138,7 @@ fn gk(raw: i64) -> majit_ir::GreenKey {
 
 #[test]
 fn dispatch_lowers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install();
 }
 
@@ -146,6 +147,7 @@ fn dispatch_lowers() {
 /// still 0 unless the Finish resume writes the live green back.
 #[test]
 fn a_finish_resume_restores_a_loop_carried_green() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (threshold, n) in [(2u32, 3i64), (4, 5), (8, 9)] {
         let (got, compiles) = run(threshold, n);
         assert!(
@@ -247,6 +249,7 @@ fn run_interleaved(threshold: u32, n: i64) -> (bool, usize) {
 
 #[test]
 fn interleaved_kind_is_not_int_register_2() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let jc = install_interleaved();
     let (gi, _, _) = jc
         .merge_point_green_regs()
@@ -262,6 +265,7 @@ fn interleaved_kind_is_not_int_register_2() {
 
 #[test]
 fn a_blackhole_finish_maps_kind_by_declaration_not_register() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (threshold, n) in [(2u32, 10i64), (3, 16), (4, 20)] {
         let (got, compiles) = run_interleaved(threshold, n);
         assert!(
@@ -286,6 +290,7 @@ fn a_blackhole_finish_maps_kind_by_declaration_not_register() {
 /// kind=1. Header greens plus a post-guard pc would restore 0.
 #[test]
 fn a_compiled_guard_failure_keeps_the_kind_set_wrote() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (threshold, n) in [(2u32, 12i64), (3, 18)] {
         let (got, compiles) = run(threshold, n);
         assert!(
@@ -303,6 +308,7 @@ fn a_compiled_guard_failure_keeps_the_kind_set_wrote() {
 
 #[test]
 fn compiled_guard_crn_machine_merge_point_reds_are_identity() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitState as _;
     let layout = KindResumeState { acc: 0, cnt: 0 }.state_field_layout();
     assert!(
@@ -382,6 +388,7 @@ fn run_abort(threshold: u32, n: i64) -> bool {
 
 #[test]
 fn an_abort_after_set_still_restores_kind() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (threshold, n) in [(2u32, 3i64), (4, 5)] {
         let got = run_abort(threshold, n);
         assert!(
@@ -403,6 +410,7 @@ fn an_abort_after_set_still_restores_kind() {
 /// the header-revisit adopt must publish 1 (`bhimpl_jit_merge_point`).
 #[test]
 fn a_header_revisit_after_continue_rereads_kind() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = PROBE_LOCK.lock();
     let mut builder = JitCodeBuilder::new();
     builder.jit_merge_point(0, &[0, 1], &[], &[], &[], &[], &[]);
@@ -481,6 +489,7 @@ fn a_header_revisit_after_continue_rereads_kind() {
 /// arity matches LABEL arity with a nonempty red list.
 #[test]
 fn a_header_revisit_close_matches_label_arity() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = PROBE_LOCK.lock();
     let mut builder = JitCodeBuilder::new();
     builder.ensure_i_regs(4);
@@ -671,6 +680,7 @@ fn run_pc_only_virt(threshold: u32, n: i64) -> (i64, usize) {
 
 #[test]
 fn a_pc_only_virt_guard_failure_ends_in_continue_running_normally() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for (threshold, n) in [(2u32, 12i64), (3, 18)] {
         let (got, compiles) = run_pc_only_virt(threshold, n);
         assert!(
@@ -807,6 +817,7 @@ fn run_abort_after_residual(iterations: i64, threshold: u32) -> (i64, i64, usize
 
 #[test]
 fn a_mutating_residual_then_deterministic_bridge_abort_is_not_replayed() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = PROBE_LOCK.lock();
     const ITERATIONS: i64 = 2000;
     let expected = ITERATIONS - ABORT_AFTER_RESIDUAL_CAP as i64;

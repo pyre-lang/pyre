@@ -93,6 +93,7 @@ fn install() -> JitCode {
 
 #[test]
 fn dispatch_jitcode_emits_void_return_after_suffix_loop() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = install();
     let code = &dispatch_jc.code;
     assert!(
@@ -111,6 +112,7 @@ fn dispatch_jitcode_emits_void_return_after_suffix_loop() {
 /// runs; a merge-point / wiped stash leaves `n - 1`.
 #[test]
 fn last_iteration_finish_carries_the_int() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for n in [2i64, 3, 5, 8] {
         let (got, compiles) = run(n as u32, n);
         assert!(
@@ -124,6 +126,7 @@ fn last_iteration_finish_carries_the_int() {
 
 #[test]
 fn every_threshold_and_trip_count_answers_correctly() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for threshold in [2u32, 4, 8] {
         for n in 2i64..30 {
             let (got, _) = run(threshold, n);
@@ -138,6 +141,7 @@ fn every_threshold_and_trip_count_answers_correctly() {
 /// the returned `acc`.
 #[test]
 fn unlowerable_suffix_prefix_side_effect_matches_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for n in [2i64, 3, 5, 8] {
         let (interp_got, interp_compiles, interp_hits) = run_with_hits(u32::MAX, n);
         assert_eq!(

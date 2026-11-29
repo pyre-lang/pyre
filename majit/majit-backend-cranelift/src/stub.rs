@@ -242,6 +242,7 @@ mod tests {
 
     #[test]
     fn follow_jump_walks_a_near_jump_chain() {
+        let _test_gil = crate::test_gil();
         let mut buf = vec![0u8; 64];
         let at = buf.as_mut_ptr() as usize;
         let mid = at + 16;
@@ -262,6 +263,7 @@ mod tests {
 
     #[test]
     fn entry_redirect_len_matches_jump_encoding() {
+        let _test_gil = crate::test_gil();
         let at = 0x1000usize;
         let near = 0x1100usize;
         #[cfg(target_arch = "x86_64")]
@@ -277,6 +279,7 @@ mod tests {
 
     #[test]
     fn follow_jump_stops_at_a_call_header_far_veneer() {
+        let _test_gil = crate::test_gil();
         let mut buf = vec![0u8; 80];
         let raw = buf.as_mut_ptr() as usize;
         let at = (raw + 15) & !0b11;
@@ -291,6 +294,7 @@ mod tests {
 
     #[test]
     fn near_redirect_encodes_a_direct_jump() {
+        let _test_gil = crate::test_gil();
         let at = 0x1000usize;
         let target = 0x1100usize;
         let bytes = encode_redirect_branch(at, target);
@@ -312,6 +316,7 @@ mod tests {
 
     #[test]
     fn patch_pending_failure_recoveries_does_not_stamp_until_commit() {
+        let _test_gil = crate::test_gil();
         let descr = majit_backend::make_resume_guard_descr_typed(Vec::new());
         let fd = descr.as_fail_descr().expect("resume guard is a FailDescr");
         fd.set_adr_jump_offset(0x1111);

@@ -283,6 +283,7 @@ fn closes_a_loop(body: &[OpCode]) -> bool {
 
 #[test]
 fn an_empty_default_arm_goes_round_again() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program: &Bytecode = &[OP_WORK, OP_UNKNOWN, OP_TICK];
     let cold = dispatch_skip(program, u32::MAX, TICKS);
     assert_eq!(cold, TICKS * WORK, "the cold arm states the answer");
@@ -302,6 +303,7 @@ fn an_empty_default_arm_goes_round_again() {
 
 #[test]
 fn a_default_arm_with_a_body_runs_it() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program: &Bytecode = &[OP_WORK, OP_UNKNOWN, OP_TICK];
     let cold = dispatch_work(program, u32::MAX, TICKS);
     assert_eq!(cold, TICKS * (WORK + DEFAULT_WORK));
@@ -338,6 +340,7 @@ fn a_default_arm_with_a_body_runs_it() {
 /// must be untouched by the two above.
 #[test]
 fn a_breaking_default_arm_keeps_the_return_edge() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program: &Bytecode = &[OP_WORK, OP_TICK];
     let cold = dispatch_exit(program, u32::MAX, TICKS);
     assert_eq!(cold, TICKS * WORK);
@@ -361,6 +364,7 @@ fn a_breaking_default_arm_keeps_the_return_edge() {
 /// portal's return.
 #[test]
 fn a_switch_dispatch_default_arm_runs_its_body_too() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program: &Bytecode = &[OP_WORK, OP_UNKNOWN, OP_TICK];
     let cold = dispatch_switch(program, u32::MAX, TICKS);
     assert_eq!(cold, TICKS * (WORK + DEFAULT_WORK));

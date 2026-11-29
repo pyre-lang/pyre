@@ -72,6 +72,7 @@ fn dispatch_every_kind(program: &Bytecode, threshold: u32) -> i64 {
 
 #[test]
 fn the_entry_values_are_the_word_form_paired() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program: Vec<u8> = vec![OP_STEP, 0];
     let mut cell = Cell {
         next: std::ptr::null_mut(),

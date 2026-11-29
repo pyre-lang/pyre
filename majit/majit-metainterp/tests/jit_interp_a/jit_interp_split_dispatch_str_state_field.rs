@@ -160,6 +160,7 @@ fn dispatch_subs(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn split_dispatch_add_arm_reads_str_as_vable_ref() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("SplitStr");
 
@@ -207,6 +208,7 @@ fn split_dispatch_add_arm_reads_str_as_vable_ref() {
 
 #[test]
 fn compiled_split_dispatch_str_read_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let input = RpyStr::from_bytes(&[FIRST_BYTE, b'B', b'C']);
     let program = program();
     let expected = FIRST_BYTE as i64 * N;

@@ -54,6 +54,7 @@ fn count_portal(program: &Bytecode, threshold: u32, n: i64) -> i64 {
 
 #[test]
 fn i64_portal_steady_entry_uses_the_int_finish() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     INT_FINISH.store(false, Ordering::Relaxed);
     let cold = count_portal(&PROGRAM, u32::MAX, 40);

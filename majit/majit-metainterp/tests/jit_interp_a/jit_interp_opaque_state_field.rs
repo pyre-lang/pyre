@@ -107,6 +107,7 @@ fn plain_interp(program: &Bytecode, threshold: u32) -> i64 {
 /// list the carrier-free control produces.
 #[test]
 fn an_opaque_carrier_contributes_no_red_slot() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitState as _;
 
     let program = [OP_BUMP];
@@ -137,6 +138,7 @@ fn an_opaque_carrier_contributes_no_red_slot() {
 /// still installs.
 #[test]
 fn an_arm_touching_the_carrier_degrades_and_the_rest_installs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
     __prebuild_jitcode_liveness_opaque_interp(&mut asm);
@@ -169,6 +171,7 @@ fn an_arm_touching_the_carrier_degrades_and_the_rest_installs() {
 /// the int scalar correct.
 #[test]
 fn the_carrier_survives_a_run_that_also_compiles() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = [OP_BUMP, OP_BUMP, OP_TOUCH, OP_READ_LEN, OP_BUMP];
     assert_eq!(opaque_interp(&program, 0), 2);
 }
@@ -179,6 +182,7 @@ fn the_carrier_survives_a_run_that_also_compiles() {
 /// recursive dispatcher aborts to the interpreter.
 #[test]
 fn a_carrier_bearing_shape_has_no_generic_fresh_entry() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitState as _;
 
     let program = [OP_BUMP];

@@ -78,6 +78,7 @@ fn build_ref_dispatch_jitcode(asm: &mut Assembler) -> majit_metainterp::JitCode 
 
 #[test]
 fn greens_empty_merge_point_reds_are_not_identity() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitState as _;
     let layout = RefTestState { a: 0, sel: 0 }.state_field_layout();
     assert!(
@@ -88,6 +89,7 @@ fn greens_empty_merge_point_reds_are_not_identity() {
 
 #[test]
 fn ref_state_field_lowers_load_and_store_state_field_ref() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     let dispatch_jc = build_ref_dispatch_jitcode(&mut asm);
     let bodies = all_jitcode_bodies(&dispatch_jc);
@@ -107,6 +109,7 @@ fn ref_state_field_lowers_load_and_store_state_field_ref() {
 
 #[test]
 fn ref_state_field_live_value_types_tags_ref_slot() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use majit_metainterp::JitState as _;
     let program: &Bytecode = &[OP_NOP];
     let mut state = RefTestState { a: 7, sel: 0 };
@@ -136,6 +139,7 @@ fn ref_state_field_live_value_types_tags_ref_slot() {
 /// census denominator against this fixture's own arm list.
 #[test]
 fn a_fully_lowered_machine_passes_the_degraded_arm_gate() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     let _ = build_ref_dispatch_jitcode(&mut asm);
 

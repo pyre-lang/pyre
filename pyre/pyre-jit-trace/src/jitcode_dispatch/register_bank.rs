@@ -219,6 +219,7 @@ mod tests {
 
     #[test]
     fn shared_replacement_updates_live_aliases_but_preserves_constants() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // MIFrame.setup leaves absent register lists unallocated.
         let empty = RegisterBank::new([]);
         assert!(empty.0.is_none());

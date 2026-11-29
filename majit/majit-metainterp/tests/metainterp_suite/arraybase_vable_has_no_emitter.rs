@@ -122,6 +122,7 @@ fn scan() -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn arraybase_vable_has_no_emitter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (definitions, callers) = scan();
 
     // A missing definition fails as loudly as an extra caller: it means the

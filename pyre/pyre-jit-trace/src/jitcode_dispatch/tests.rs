@@ -12,6 +12,7 @@ static STATIC_REFUSAL_PREFIX_CALLS: std::sync::atomic::AtomicUsize =
 
 #[test]
 fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
+    let _test_gil = crate::TestGilGuard::acquire();
     const BASE: usize = 0x95_0000_0000;
     let _restore = [
         RestoreConstPtr::intern(BASE + 0x1020),
@@ -123,6 +124,7 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
 
 #[test]
 fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
+    let _test_gil = crate::TestGilGuard::acquire();
     const BASE: usize = 0x96_0000_0000;
     let _restore = RestoreConstPtr::intern(BASE + 0x1020);
     let _runtime = crate::trace_ctx_for_test(0);
@@ -194,6 +196,7 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
 
 #[test]
 fn session_root_callback_rejects_a_borrow_across_collection() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let session = std::cell::RefCell::new(WalkSession::default());
     let held = session.borrow();
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -210,6 +213,7 @@ fn session_root_callback_rejects_a_borrow_across_collection() {
 
 #[test]
 fn nested_park_restores_outer_escape_flush_undo() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `warmstate.py bound_reached` builds a fresh MetaInterp per attempt.
     // pyre reuses one driver and parks the outer walk on `ParkedWalkTls`;
     // the inner `trace_bytecode` setup still calls `discard_escape_flush_undo`
@@ -283,6 +287,7 @@ fn nested_park_restores_outer_escape_flush_undo() {
 
 #[test]
 fn abort_trace_live_clears_live_history_before_blackhole_drive() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py run_blackhole_interp_to_cancel_tracing`: `aborted_tracing`
     // then `convert_and_run_from_pyjitpl`. Nested `warmstate.py bound_reached`
     // then finds no History to `write_boxes`. The profiler `finally` in
@@ -344,6 +349,7 @@ fn finish_payload_of(outcome: &DispatchOutcome) -> Option<(OpRef, Type)> {
 
 #[test]
 fn finish_payload_root_walker_writes_back_forwarded_const_ptr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     const BASE: usize = 0x97_0000_0000;
     let _restore = RestoreConstPtr::intern(BASE + 0x1000);
     let _runtime = crate::trace_ctx_for_test(0);
@@ -390,6 +396,7 @@ impl JitCodeSym for StaticRefusalSym {
 /// bound prefix call: the arm itself then performs that side effect once.
 #[test]
 fn unbound_symbolic_residual_refuses_before_a_bound_residual_side_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let before = STATIC_REFUSAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed);
     let mut builder = majit_metainterp::JitCodeBuilder::new();
     let bound = builder.add_fn_ptr(pyre_interpreter::residual_word_addr!(
@@ -448,6 +455,7 @@ fn unbound_symbolic_residual_refuses_before_a_bound_residual_side_effect() {
 /// this trace-start gate has a measured cost on the table it protects.
 #[test]
 fn portal_reachable_symbolic_residual_scan_is_empty() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::state::ensure_finish_setup();
     let canonical = crate::jitcode_runtime::portal_jitcode()
@@ -486,6 +494,7 @@ fn portal_reachable_symbolic_residual_scan_is_empty() {
 /// `target:closure.call` hashes that this scan (and the walk) refuse.
 #[test]
 fn unpackiterable_portal_reachable_symbolic_residual_scan_is_empty() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::state::ensure_finish_setup();
     let canonical =
@@ -517,6 +526,7 @@ fn unpackiterable_portal_reachable_symbolic_residual_scan_is_empty() {
 /// leftover `target:closure.call` hashes abort jd1.
 #[test]
 fn tuplehash_portal_reachable_symbolic_residual_scan_is_empty() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::jitcode_runtime::install_global_build_descr_pool();
     let canonical = crate::jitcode_runtime::portal_jitcode_for_key(
@@ -579,6 +589,7 @@ fn list_extend_portal_reachable_symbolic_residual_scan_is_empty() {
 
 #[test]
 fn propagated_subwalk_abort_cannot_rebind_its_pc_to_a_caller_frame() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut session = WalkSession::default();
 
     assert!(session.claim_abort_coordinate(true));
@@ -588,6 +599,7 @@ fn propagated_subwalk_abort_cannot_rebind_its_pc_to_a_caller_frame() {
 
 #[test]
 fn discarding_a_staged_abort_releases_the_coordinate_claim() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let session = std::cell::RefCell::new(WalkSession::default());
     assert!(session.borrow_mut().claim_abort_coordinate(true));
     assert!(session.borrow().abort_in_subwalk);
@@ -598,6 +610,7 @@ fn discarding_a_staged_abort_releases_the_coordinate_claim() {
 
 #[test]
 fn every_continuation_parent_carries_the_pending_result_placeholder() {
+    let _test_gil = crate::TestGilGuard::acquire();
     for tail in [
         crate::operator_continuation::OperatorTail::Format,
         crate::operator_continuation::OperatorTail::TypeCallNew,
@@ -707,6 +720,7 @@ fn reconstruct_ctor_tail_recipe(
 /// section: one value at the in-call `-live-`, two after CALL_ASSEMBLER.
 #[test]
 fn reconstruct_inline_recipe_fills_ctor_tail_registers_from_the_section() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
 
     let Some(index) = crate::ctor_continuation::jitcode_index() else {
@@ -756,6 +770,7 @@ fn reconstruct_inline_recipe_fills_ctor_tail_registers_from_the_section() {
 
 #[test]
 fn send_ex_continuation_parent_carries_pending_result_and_generator() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let generator = OpRef::const_ptr(majit_ir::GcRef::NULL);
     let parent = send_ex_continuation_parent_frame(generator).expect("tail installs");
     assert_eq!(
@@ -770,6 +785,7 @@ fn send_ex_continuation_parent_carries_pending_result_and_generator() {
 
 #[test]
 fn send_ex_continuation_pending_slot_holds_the_portal_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let generator = OpRef::const_ptr(majit_ir::GcRef::NULL);
     let mut parent = send_ex_continuation_parent_frame(generator).expect("tail installs");
     let item = OpRef::const_ptr(majit_ir::GcRef(1));
@@ -784,6 +800,7 @@ fn send_ex_continuation_pending_slot_holds_the_portal_result() {
 /// guard snapshot inside the helper body.
 #[test]
 fn send_ex_finished_helper_level_is_foriter_then_after_teardown() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let generator = OpRef::const_ptr(majit_ir::GcRef::NULL);
     let caller = dummy_foriter_caller_parent();
     let Some(after) = send_ex_finished_after_teardown_parent_frame(generator) else {
@@ -860,6 +877,7 @@ fn dummy_foriter_caller_parent() -> InlineParentFrame {
 
 #[test]
 fn send_ex_frame_nonnull_guard_records_unless_the_box_is_a_constant() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `_send_ex` (`generator.py` `GeneratorOrCoroutine._send_ex`) is
     // `getfield_gc_r` of `inst_frame` then `guard_nonnull`. A ConstPtr
     // subject is already decided (`pyjitpl.py` `generate_guard`).
@@ -914,6 +932,7 @@ fn send_ex_frame_nonnull_guard_records_unless_the_box_is_a_constant() {
 
 #[test]
 fn generator_resume_foriter_item_is_reread_from_the_live_box_after_the_finished_frame_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The finished-frame guard records ops and captures resume data; both
     // can minor-collect. A copy of the yielded pointer taken before that
     // window is the pre-move address; `fbw_foriter_inflight_capture` stores
@@ -986,6 +1005,7 @@ fn generator_resume_foriter_item_is_reread_from_the_live_box_after_the_finished_
 
 #[test]
 fn generator_resume_finished_arm_descends_frame_is_finished() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `_send_ex` on a finished frame descends `generator_frame_is_finished`
     // under the after-teardown send_ex parent, then binds a null FOR_ITER
     // dest. This unit WalkContext cannot record the helper body (no
@@ -1129,6 +1149,7 @@ fn parent_jitcodes(parents: &[InlineParentFrame]) -> Vec<u32> {
 
 #[test]
 fn drop_parent_images_dedupes_live_helper_chain() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [100u32, 1, 2, 3]
         .into_iter()
         .map(dummy_parent_frame)
@@ -1147,6 +1168,7 @@ fn drop_parent_images_dedupes_live_helper_chain() {
 
 #[test]
 fn drop_parent_images_drops_numbered_innermost_image() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [100u32, 1, 2, 4]
         .into_iter()
         .map(dummy_parent_frame)
@@ -1162,6 +1184,7 @@ fn drop_parent_images_drops_numbered_innermost_image() {
 
 #[test]
 fn drop_parent_images_keeps_outer_helper_without_section() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [100u32, 7, 1].into_iter().map(dummy_parent_frame).collect();
     let sections: Vec<_> = [1u32, 2].into_iter().map(dummy_helper_section).collect();
     super::resume_snapshot::drop_parent_images_of_live_helper_sections(
@@ -1174,6 +1197,7 @@ fn drop_parent_images_keeps_outer_helper_without_section() {
 
 #[test]
 fn drop_parent_images_noop_without_sections() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [100u32, 1].into_iter().map(dummy_parent_frame).collect();
     let sections: Vec<(u32, u32, u32, Vec<OpRef>)> = Vec::new();
     super::resume_snapshot::drop_parent_images_of_live_helper_sections(
@@ -1186,6 +1210,7 @@ fn drop_parent_images_noop_without_sections() {
 
 #[test]
 fn drop_parent_images_keeps_images_that_are_not_a_section_prefix() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [100u32, 5].into_iter().map(dummy_parent_frame).collect();
     let sections: Vec<_> = [1u32, 2].into_iter().map(dummy_helper_section).collect();
     super::resume_snapshot::drop_parent_images_of_live_helper_sections(
@@ -1198,6 +1223,7 @@ fn drop_parent_images_keeps_images_that_are_not_a_section_prefix() {
 
 #[test]
 fn drop_parent_images_skips_extra_inner_sections() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [100u32, 1, 2].into_iter().map(dummy_parent_frame).collect();
     let sections: Vec<_> = [1u32, 2, 3, 4]
         .into_iter()
@@ -1213,6 +1239,7 @@ fn drop_parent_images_skips_extra_inner_sections() {
 
 #[test]
 fn drop_parent_images_exec_load_global_chain() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut parents: Vec<_> = [4805u32, 4804, 1617, 1618]
         .into_iter()
         .map(dummy_parent_frame)
@@ -1234,6 +1261,7 @@ fn drop_parent_images_exec_load_global_chain() {
 /// takes the ordinary residual instead of entering the dunder.
 #[test]
 fn operator_tail_latch_without_a_mirror_declines_before_inline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     reset_single_frame_blackhole();
     let mut tc = fresh_trace_ctx();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -1289,6 +1317,7 @@ fn operator_tail_latch_without_a_mirror_declines_before_inline() {
 /// `write_box_at`), not the opcode-entry height.
 #[test]
 fn abort_latch_image_after_a_pop_publishes_the_vable_depth() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::locals_w_mut;
 
     let function = pyre_interpreter::compile_exec("def f(x):\n    return x\n").expect("compile");
@@ -1407,6 +1436,7 @@ fn abort_latch_image_after_a_pop_publishes_the_vable_depth() {
 /// Format / Len / Truth pin the observed class through the same helper.
 #[test]
 fn operator_tail_known_class_result_records_no_guard_class() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let result = OpRef::input_arg_ref(0);
     tc.heap_cache_mut().class_now_known(result);
@@ -1590,6 +1620,7 @@ fn arraylen_gc(array: u8, descr: u16, dst: u8) -> Vec<u8> {
 /// says a rewind covers it.
 #[test]
 fn a_blocker_on_an_arm_reached_without_an_effect_is_not_a_decline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = goto_if_not(0, 12);
     code.extend(residual_call_with_funcbox(1));
@@ -1611,6 +1642,7 @@ fn a_blocker_on_an_arm_reached_without_an_effect_is_not_a_decline() {
 /// the Python call and apply it twice.
 #[test]
 fn a_blocker_behind_an_executed_call_is_a_decline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     assert!(!majit_jitcode::codewriter::call::is_symbolic_fnaddr(real));
@@ -1639,6 +1671,7 @@ fn a_blocker_behind_an_executed_call_is_a_decline() {
 /// would turn an effect and blocker that cannot execute into a false decline.
 #[test]
 fn a_known_goto_condition_does_not_scan_the_dead_arm() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
 
@@ -1678,6 +1711,7 @@ fn a_known_goto_condition_does_not_scan_the_dead_arm() {
 /// so the path-sensitive scan must not join the arity-error arm back in.
 #[test]
 fn a_known_wrapper_array_length_selects_only_the_executed_arity_arm() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
 
@@ -1719,6 +1753,7 @@ fn a_known_wrapper_array_length_selects_only_the_executed_arity_arm() {
 /// the 1-arg list-iter arm.
 #[test]
 fn an_identity_trampoline_forwards_r0_array_length_into_the_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut trampoline = inline_call_r_r_with_r0(7, 1);
     trampoline.extend(void_return());
 
@@ -1766,6 +1801,7 @@ fn an_identity_trampoline_forwards_r0_array_length_into_the_callee() {
 /// conservative reading.
 #[test]
 fn a_blocker_behind_an_effect_free_call_is_not_a_decline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
 
@@ -1807,6 +1843,7 @@ fn a_blocker_behind_an_effect_free_call_is_not_a_decline() {
 /// fill from a `new*` keeps the conservative reading.
 #[test]
 fn a_write_into_a_fresh_allocation_is_not_an_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let table = insns_opname_to_byte();
     let new = *table
@@ -1839,6 +1876,7 @@ fn a_write_into_a_fresh_allocation_is_not_an_effect() {
 /// arm names; without the table every instruction start is a successor.
 #[test]
 fn a_switch_with_a_known_table_does_not_leak_its_state_to_every_start() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     let switch = *insns_opname_to_byte()
@@ -1880,6 +1918,7 @@ fn a_switch_with_a_known_table_does_not_leak_its_state_to_every_start() {
 /// blocker no rollback covers.
 #[test]
 fn a_callees_rewindable_blocker_is_not_rewindable_behind_an_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     let callee = majit_jitcode::codewriter::jitcode::DescentBlockerSummary {
@@ -1947,6 +1986,7 @@ fn catch_exception(target: usize) -> Vec<u8> {
 /// locator (`blackhole.py handle_exception_in_frame`).
 #[test]
 fn a_reraise_catch_is_still_a_catch_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = live();
     let reraise_at = code.len() + 4;
     code.extend(catch_exception(reraise_at));
@@ -1966,6 +2006,7 @@ fn a_reraise_catch_is_still_a_catch_exception() {
 /// terminal would leave that whole region, and any blocker in it, unwalked.
 #[test]
 fn a_raise_caught_in_this_frame_reaches_its_handler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = raise_r(0);
     code.extend(live());
@@ -1998,6 +2039,7 @@ fn a_raise_caught_in_this_frame_reaches_its_handler() {
 /// unnamed, which reads as a body that has none.
 #[test]
 fn a_blocker_in_a_handler_reads_its_funcbox_from_the_surviving_constants() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = raise_r(0);
     code.extend(live());
@@ -2023,6 +2065,7 @@ fn a_blocker_in_a_handler_reads_its_funcbox_from_the_surviving_constants() {
 /// is not reachable.
 #[test]
 fn a_handler_protecting_an_earlier_call_is_not_a_later_resume_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     let mut code = residual_call_with_funcbox(1);
@@ -2064,6 +2107,7 @@ fn a_handler_protecting_an_earlier_call_is_not_a_later_resume_blocker() {
 /// only from a raising instruction this scan still runs).
 #[test]
 fn a_resume_on_the_trailing_live_skips_the_completed_call_handler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     let mut code = residual_call_with_funcbox(1);
@@ -2259,6 +2303,7 @@ fn a_red_switch_disc_scans_every_legal_arm() {
 /// handler.
 #[test]
 fn a_handler_abort_is_not_a_later_resume_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = residual_call_with_funcbox(1);
     let handler = code.len() + 4 + 1;
     code.extend(catch_exception(handler));
@@ -2339,6 +2384,7 @@ fn a_handler_before_the_resume_pc_is_not_a_resume_blocker() {
 /// it.
 #[test]
 fn an_inline_call_whose_callee_does_not_resolve_is_a_decline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = inline_call_with_descr(7);
     code.extend(residual_call_with_funcbox(1));
@@ -2365,6 +2411,7 @@ fn an_inline_call_whose_callee_does_not_resolve_is_a_decline() {
 /// "unreachable in a consistent build", and this is the consistency it means.
 #[test]
 fn every_jitcode_descr_names_an_installed_body() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jitcodes = crate::jitcode_runtime::jitcode_count();
     let descrs = crate::jitcode_runtime::descr_ref_table();
     let mut named = 0usize;
@@ -2405,6 +2452,7 @@ fn every_jitcode_descr_names_an_installed_body() {
 /// index — so this pins the real table instead of a hand-built SCC.
 #[test]
 fn descent_blocker_summary_of_installed_bodies_is_stable_and_cheap() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let count = crate::jitcode_runtime::jitcode_count();
     assert!(
         count > 0,
@@ -2437,6 +2485,7 @@ fn descent_blocker_summary_of_installed_bodies_is_stable_and_cheap() {
 /// `MIFrame` boxes and has no such test.
 #[test]
 fn helper_resume_blocker_of_installed_bodies_is_stable_and_cheap() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let count = crate::jitcode_runtime::jitcode_count();
     assert!(
         count > 0,
@@ -2479,6 +2528,7 @@ fn helper_resume_blocker_of_installed_bodies_is_stable_and_cheap() {
 /// separate flag.
 #[test]
 fn a_body_that_does_not_decode_to_the_end_is_a_decline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = residual_call_with_funcbox(0);
     let goto = goto_if_not(0, 5);
@@ -2500,6 +2550,7 @@ fn a_body_that_does_not_decode_to_the_end_is_a_decline() {
 /// callee can refuse to number a helper section the blackhole cannot finish.
 #[test]
 fn a_reachable_abort_is_not_a_whole_body_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = abort_op();
     code.extend(void_return());
     let summary = super::inline_call::summarize_body_blockers(&code, 1, &[], |_| None);
@@ -2511,6 +2562,7 @@ fn a_reachable_abort_is_not_a_whole_body_blocker() {
 /// Capture-time resume treats a reachable `abort` as a blocker.
 #[test]
 fn a_reachable_abort_is_a_resume_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = abort_op();
     code.extend(void_return());
     let summary = super::inline_call::summarize_body_blockers_resume(0, &code, 1, &[], |_| None);
@@ -2524,6 +2576,7 @@ fn a_reachable_abort_is_a_resume_blocker() {
 /// (`bhimpl_goto_if_not`), so capture must treat the abort as reachable.
 #[test]
 fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // i0 = 1; goto_if_not i0 → abort; void_return; abort; void_return.
     let mut code = int_copy_const(1, 0);
     code.extend(goto_if_not(0, 9));
@@ -2590,6 +2643,7 @@ fn install_codeless_resume_body(
 /// [`helper_resume_reaches_blocker`] (`JitCode.descr_at` / `self.descrs`).
 #[test]
 fn helper_resume_abort_from_a_raising_call_reaches_the_handler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = residual_call_with_funcbox(1);
     let handler = code.len() + 4 + 1;
     code.extend(catch_exception(handler));
@@ -2614,6 +2668,7 @@ fn helper_resume_abort_from_a_raising_call_reaches_the_handler() {
 /// a frame exit that drops the handler.
 #[test]
 fn helper_resume_abort_from_a_raise_reaches_the_handler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = raise_r(0);
     let handler = code.len() + 4 + 1;
     code.extend(catch_exception(handler));
@@ -2637,6 +2692,7 @@ fn helper_resume_abort_from_a_raise_reaches_the_handler() {
 /// an abort only in that call's handler is not reachable.
 #[test]
 fn helper_resume_abort_skips_the_completed_call_handler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = residual_call_with_funcbox(1);
     let catch_pc = code.len();
     let handler = catch_pc + 4 + 1;
@@ -2667,6 +2723,7 @@ fn helper_resume_abort_skips_the_completed_call_handler() {
 /// `convert_and_run_from_pyjitpl`).
 #[test]
 fn helper_resume_from_list_pop_end_switch_reaches_abort() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jc = crate::jitcode_runtime::list_pop_end_jitcode()
         .expect("w_list_pop_end_inner must be a discovered jitcode");
     let index = jc.index();
@@ -2707,6 +2764,7 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
 /// (`interpret_unresolved_inline_call`, `fnaddr=None`) and reach the abort.
 #[test]
 fn a_callees_reachable_abort_is_a_resume_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let real = 0x1234_5678i64;
     let callee = majit_jitcode::codewriter::jitcode::DescentBlockerSummary {
         has_reachable_abort: true,
@@ -2739,6 +2797,7 @@ fn a_callees_reachable_abort_is_a_resume_blocker() {
 /// reachable abort inside that callee is not a section the resume scan walks.
 #[test]
 fn a_callable_callees_reachable_abort_is_not_a_resume_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let real = 0x1234_5678i64;
     assert!(majit_jitcode::codewriter::call::is_callable_fnaddr(real));
     let callee = majit_jitcode::codewriter::jitcode::DescentBlockerSummary {
@@ -2928,6 +2987,7 @@ fn helper_resume_recursive_components_memoise_every_member() {
 /// the blackhole calls it natively (`bhimpl_inline_call_*`).
 #[test]
 fn helper_resume_skips_blockers_of_a_natively_called_inline_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::jitcode_runtime::install_global_build_descr_pool();
     fn install_inline_helper(name: &str, descr: u16) -> usize {
@@ -3033,6 +3093,7 @@ fn helper_resume_skips_blockers_of_a_natively_called_inline_callee() {
 /// scan must not treat that callee's reachable abort as a blocker.
 #[test]
 fn list_type_call_resume_levels_do_not_reach_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::jitcode_runtime::install_global_build_descr_pool();
     if let (Some(index), Some(resume_pc)) = (
@@ -3072,6 +3133,7 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
 /// fold `sub_impl`'s body blockers.
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fn assert_callable(name: &str) {
         let jc = crate::jitcode_runtime::named_jitcode(name)
             .unwrap_or_else(|| panic!("{name} must be a discovered jitcode"));
@@ -3257,6 +3319,7 @@ fn a_callable_callees_blockers_are_not_resume_blockers() {
 /// restores it. Whole-body admission already agreed.
 #[test]
 fn an_unresolved_funcbox_is_not_a_resume_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let real = 0x1234_5678i64;
     assert!(majit_jitcode::codewriter::call::is_callable_fnaddr(real));
     let mut code = residual_call_with_funcbox(0);
@@ -3276,6 +3339,7 @@ fn an_unresolved_funcbox_is_not_a_resume_blocker() {
 /// placeholder may still be there (`reject_unresolved_call`).
 #[test]
 fn a_maybe_symbolic_funcbox_join_is_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     assert!(majit_jitcode::codewriter::call::is_symbolic_fnaddr(
@@ -3312,6 +3376,7 @@ fn a_maybe_symbolic_funcbox_join_is_a_blocker() {
 /// `may_symbolic_i`, so a later residual of that register is not a blocker.
 #[test]
 fn overwriting_a_symbolic_funcbox_clears_the_maybe_flag() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let real = 0x1234_5678i64;
     // i0 dest; i1 symbolic, i2 real. Copy symbolic, then real, then call i0.
@@ -3333,6 +3398,7 @@ fn overwriting_a_symbolic_funcbox_clears_the_maybe_flag() {
 /// blocker the same way a `residual_call_*` is.
 #[test]
 fn a_symbolic_conditional_call_is_a_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = conditional_call_ir_v_with_funcbox(1);
     code.extend(void_return());
@@ -3344,6 +3410,7 @@ fn a_symbolic_conditional_call_is_a_blocker() {
 /// constant 0, so a symbolic funcbox on that arm is not a blocker.
 #[test]
 fn a_false_conditional_call_skips_the_funcbox_check() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     // slot 0 = condition 0, slot 1 = symbolic funcbox. num_regs_i = 0.
     let mut code = conditional_call_ir_v_with_funcbox(1);
@@ -3359,6 +3426,7 @@ fn a_false_conditional_call_skips_the_funcbox_check() {
 /// nonzero, so a symbolic funcbox on that arm is not a blocker.
 #[test]
 fn a_nonzero_conditional_call_value_skips_the_funcbox_check() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     // slot 0 = value 1, slot 1 = symbolic funcbox. dest = slot 0.
     let mut code = conditional_call_value_ir_i_with_funcbox(0, 1, 0);
@@ -3374,6 +3442,7 @@ fn a_nonzero_conditional_call_value_skips_the_funcbox_check() {
 /// symbolic funcbox is a blocker.
 #[test]
 fn a_zero_conditional_call_value_applies_the_funcbox_check() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut code = conditional_call_value_ir_i_with_funcbox(0, 1, 0);
     code.extend(void_return());
@@ -3383,6 +3452,7 @@ fn a_zero_conditional_call_value_applies_the_funcbox_check() {
 
 #[test]
 fn dependency_tracker_merges_mutual_recursion_with_closure() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::inline_call::DependencyTracker;
     use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
     let mut t = DependencyTracker::with_len(4);
@@ -3412,6 +3482,7 @@ fn dependency_tracker_merges_mutual_recursion_with_closure() {
 
 #[test]
 fn dependency_tracker_singleton_is_exact() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::inline_call::DependencyTracker;
     use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
     let mut t = DependencyTracker::with_len(4);
@@ -3428,6 +3499,7 @@ fn dependency_tracker_singleton_is_exact() {
 
 #[test]
 fn dependency_tracker_self_call_is_cyclic() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::inline_call::DependencyTracker;
     use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
     let mut t = DependencyTracker::with_len(4);
@@ -3451,6 +3523,7 @@ fn dependency_tracker_self_call_is_cyclic() {
 
 #[test]
 fn dependency_tracker_joins_member_reached_after_it_left() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::inline_call::DependencyTracker;
     use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
     let mut t = DependencyTracker::with_len(4);
@@ -3549,6 +3622,7 @@ fn walk_with_entry_facts_self_trampoline_uses_fact_free_summary() {
 
 #[test]
 fn fresh_object_only_residual_paths_match_the_named_leaves() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_fresh_object_only_residual_path;
     assert!(is_fresh_object_only_residual_path(
         "pyre_interpreter::error::make_pyerror"
@@ -3569,6 +3643,7 @@ fn fresh_object_only_residual_paths_match_the_named_leaves() {
 /// level's `entry_trace_index`. An inputarg or a Const is never that.
 #[test]
 fn a_new_opref_is_allocated_after_the_helper_entry_index() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::opref_allocated_after;
     assert!(opref_allocated_after(OpRef::ref_op(10), 10));
     assert!(opref_allocated_after(OpRef::ref_op(11), 10));
@@ -3585,6 +3660,7 @@ fn a_new_opref_is_allocated_after_the_helper_entry_index() {
 /// odometer.  Drop the tag and a nested abort rewinds past a completed insert.
 #[test]
 fn the_substituted_set_add_descr_still_reads_as_a_live_heap_write() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let descr = super::specialize::set_add_method_descr();
     let call_descr = descr
         .as_call_descr()
@@ -3612,6 +3688,7 @@ fn the_substituted_set_add_descr_still_reads_as_a_live_heap_write() {
 /// the trailing `GuardNotForced` this substitution relies on.
 #[test]
 fn the_substituted_bare_super_descr_is_a_may_force_live_heap_write() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let descr = super::specialize::bare_super_from_frame_descr();
     let call_descr = descr
         .as_call_descr()
@@ -3637,6 +3714,7 @@ fn the_substituted_bare_super_descr_is_a_may_force_live_heap_write() {
 
 #[test]
 fn specialised_pair_unpack_recognises_the_float_layout() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::specialize::{SpecialisedPairKind, specialised_pair_kind};
     use pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_FF_TYPE;
 
@@ -3675,15 +3753,16 @@ fn test_outer_resume_jitcode_index() -> u32 {
     // synthetic body maps every JitCode offset to py_pc 0.
     pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(0, 0)];
     pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![(0, 0)];
-    let jitcode = crate::state::install_jitcode_for(std::ptr::null(), std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
-    let index = unsafe { (*jitcode).index as u32 };
+    // This synthetic frame has no Python CodeObject key. Keep its slot
+    // distinct from the shared codeless continuation levels.
+    let index = crate::state::install_codeless_jitcode(std::sync::Arc::new(pyjit)) as u32;
     INDEX.with(|slot| slot.set(Some(index)));
     index
 }
 
 #[test]
 fn after_residual_guard_uses_trailing_live_before_fallthrough_twin() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("int_add/ii>i must be in the insns table");
@@ -3710,6 +3789,7 @@ fn after_residual_guard_uses_trailing_live_before_fallthrough_twin() {
 
 #[test]
 fn gnf_after_residual_resolves_to_live_after_call_not_live_before_pops() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // CALL body: LIVE before pops, a pop-shaped op, residual_call, LIVE
     // after the residual, dest SET, a later LIVE. GuardNotForced must
     // resume at the residual's trailing `-live-` (`pyjitpl.py`
@@ -3761,6 +3841,7 @@ fn gnf_after_residual_resolves_to_live_after_call_not_live_before_pops() {
 
 #[test]
 fn call_assembler_gnf_keeps_own_py_not_fallthrough() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py` `do_recursive_call` / `CALL_ASSEMBLER`: GNF still numbers
     // the trailing `-live-`, but Python pc stays the residual's own
     // (`pickle_bridge_call_assembler_resumes_caller` loop header).
@@ -3795,6 +3876,7 @@ fn call_assembler_gnf_keeps_own_py_not_fallthrough() {
 
 #[test]
 fn preceding_live_marker_at_residual_is_adjacent_not_opcode_start() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `jtransform.py handle_regular_indirect_call`: CALL body after pops is
     // `-live-` then `residual_call`. Fold GuardValue records at the residual
     // pc; `plain_guard_resume_jitcode_pc` must accept that adjacent `-live-`
@@ -3874,6 +3956,7 @@ fn preceding_live_marker_at_residual_is_adjacent_not_opcode_start() {
 
 #[test]
 fn plain_guard_resume_uses_last_live_when_residual_is_not_adjacent() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Helper residual with a quasi-immut `getfield` (or `catch_exception`)
     // between the last `-live-` and the call: SIZE_LIVE_OP adjacency fails
     // and a helper has no opcode-start twin. GuardNotInvalidated is a plain
@@ -3935,6 +4018,7 @@ fn plain_guard_resume_uses_last_live_when_residual_is_not_adjacent() {
 
 #[test]
 fn helper_parent_call_live_is_after_call_not_the_call_pc() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `[-live-, residual_call, -live-]`: a numbered CallResult helper's
     // parent is the after-call `-live-` (`handle_residual_call` /
     // `get_list_of_active_boxes(in_a_call=True)` /
@@ -3980,6 +4064,7 @@ fn helper_parent_call_live_is_after_call_not_the_call_pc() {
 
 #[test]
 fn collapsed_call_result_parent_is_the_call_live_not_opcode_start() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // BINARY_OP [] / `getitem_list`: pops write NULL into the vable, then
     // `-live-` / `inline_call`. A portal CallResult helper is not numbered
     // (`portal_helper_call_result_does_not_number_a_call_entry_section`);
@@ -4073,6 +4158,7 @@ fn collapsed_call_result_parent_is_the_call_live_not_opcode_start() {
 
 #[test]
 fn collapsed_parent_skips_catch_entry_last_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `flatten.py generate_last_exc` plants `last_exception` /
     // `last_exc_value` on the catch-link target. Shared-dispatch body
     // resume (`resume_marker_for_jitcode_pc`) is that landing `-live-`.
@@ -4175,6 +4261,7 @@ fn collapsed_parent_skips_catch_entry_last_exception() {
 
 #[test]
 fn after_pops_live_survives_cache_block_head_and_fallthrough_rekey() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // CALL opcode-entry `-live-` can be a block-head whose containing py is
     // CACHE, while `py_exact_by_jit_pc` names CALL. The after-pops `-live-`
     // is re-keyed to fallthrough. Walks that stop on containing-py change
@@ -4240,6 +4327,7 @@ fn after_pops_live_survives_cache_block_head_and_fallthrough_rekey() {
 
 #[test]
 fn after_pops_live_survives_catch_exception_and_promote_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // COMPARE wraps residual in `catch_exception`; LOAD_ATTR plants
     // `ref_guard_value` between the after-pops `-live-` and the residual.
     // Walks that stop on containing-py change at that live miss the residual
@@ -4306,6 +4394,7 @@ fn after_pops_live_survives_catch_exception_and_promote_guard() {
 
 #[test]
 fn ovf_or_inline_call_orgpc_stays_on_the_op_not_the_adjacent_live() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `flatten.py insert_exits` / `jtransform.py rewrite_op_int_sub_ovf`:
     // `-live-` immediately before the ovf/call. `pyjitpl.py
     // handle_possible_overflow_error` → `generate_guard(resumepc=orgpc)`
@@ -4380,6 +4469,7 @@ fn ovf_or_inline_call_orgpc_stays_on_the_op_not_the_adjacent_live() {
 /// sits on that live (`flatten.py` live one before the op).
 #[test]
 fn after_pops_live_with_vsd_setfield_survives_portal_merge_alias() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let get = *insns_opname_to_byte()
         .get("getarrayitem_vable_r/ridd>r")
@@ -4466,6 +4556,7 @@ fn after_pops_live_with_vsd_setfield_survives_portal_merge_alias() {
 /// LOAD_FAST, not the peek residual. Opcode-start must stay pre-pop.
 #[test]
 fn load_fast_vsd_then_peek_residual_is_not_after_pops() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let get = *insns_opname_to_byte()
         .get("getarrayitem_vable_r/ridd>r")
@@ -4526,6 +4617,7 @@ fn load_fast_vsd_then_peek_residual_is_not_after_pops() {
 
 #[test]
 fn converted_collapse_at_after_pops_live_uses_residual_owner_not_fallthrough() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // After-pops `-live-` is re-keyed to fallthrough. `opcode_owner` at
     // that live names the next opcode, so Converted collapse used the
     // opcode-start twin and blackhole re-GETs NULL dests. The residual
@@ -4590,6 +4682,7 @@ fn converted_collapse_at_after_pops_live_uses_residual_owner_not_fallthrough() {
 /// back onto after-pops dest colors the call already consumed.
 #[test]
 fn guard_not_forced_2_residual_trailing_live_is_after_call_not_after_pops() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let residual = *insns_opname_to_byte()
         .get("residual_call_r_r/iRd>r")
@@ -4662,6 +4755,7 @@ fn guard_not_forced_2_residual_trailing_live_is_after_call_not_after_pops() {
 /// handler live; `generate_guard` / `capture_resumedata` snapshot that pc.
 #[test]
 fn class_guard_after_finishframe_exception_resumes_at_handler_live() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let residual = *insns_opname_to_byte()
         .get("residual_call_r_r/iRd>r")
@@ -4756,6 +4850,7 @@ fn class_guard_after_finishframe_exception_resumes_at_handler_live() {
 /// dest colors hide and the vable window is the post-pop depth.
 #[test]
 fn inlined_compare_after_pops_live_follows_get_pops() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let get = *insns_opname_to_byte()
         .get("getarrayitem_vable_r/ridd>r")
@@ -4810,6 +4905,7 @@ fn inlined_compare_after_pops_live_follows_get_pops() {
 /// never sees the GET pops.
 #[test]
 fn store_fast_after_pops_live_from_interior_non_decode_pc() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let get = *insns_opname_to_byte()
         .get("getarrayitem_vable_r/ridd>r")
@@ -4870,6 +4966,7 @@ fn store_fast_after_pops_live_from_interior_non_decode_pc() {
 /// `STORE_FAST` and miss the GET pops of `IMPORT_NAME`.
 #[test]
 fn after_pops_live_rekeyed_to_fallthrough_still_names_popping_opcode() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let get = *insns_opname_to_byte()
         .get("getarrayitem_vable_r/ridd>r")
@@ -4947,6 +5044,7 @@ fn after_pops_live_rekeyed_to_fallthrough_still_names_popping_opcode() {
 /// slots (`UNPACK_SEQUENCE` / `IMPORT_NAME` / `STORE_FAST`).
 #[test]
 fn residual_without_after_pops_live_does_not_treat_opcode_start_as_after_pops() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let residual = *insns_opname_to_byte()
         .get("residual_call_r_i/iRd>i")
@@ -4991,6 +5089,7 @@ fn residual_without_after_pops_live_does_not_treat_opcode_start_as_after_pops() 
 /// capture's decision; the parity fixture is the regression test.
 #[test]
 fn async_force_result_slot_skips_only_guard_not_forced_ref_residual() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::jitcode_runtime::decode_op_at;
     use majit_ir::OpCode;
 
@@ -5049,6 +5148,7 @@ fn async_force_result_slot_skips_only_guard_not_forced_ref_residual() {
 
 #[test]
 fn plain_guard_resume_keeps_jump_live_instead_of_opcode_start() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let int_copy = *insns_opname_to_byte()
         .get("int_copy/i>i")
@@ -5090,6 +5190,7 @@ fn plain_guard_resume_keeps_jump_live_instead_of_opcode_start() {
 /// unexecuted call (`blackhole.py` `_copy_data_from_miframe`).
 #[test]
 fn helper_plain_guard_resume_pc_does_not_use_trailing_live() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let residual_byte = *insns_opname_to_byte()
         .get("residual_call_r_r/iRd>r")
@@ -5248,6 +5349,7 @@ fn abort_latch_does_not_rerun_object_new_after_dest_write() {
 
 #[test]
 fn orgpc_liveness_banks_match_decoder_when_previous_insn_is_live() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Encoder (`frame_liveness_reg_indices_by_bank_at_with_jitcode_pc`) and
     // decoder (`frame_liveness_reg_indices_by_bank_from_pc` /
     // `JitCode.get_live_vars_info`) agree at a startpoint whose previous
@@ -5305,6 +5407,7 @@ fn orgpc_liveness_banks_match_decoder_when_previous_insn_is_live() {
 /// InputArgRef(0)/(1) there (`portal_frame_reg` / `portal_ec_reg`).
 #[test]
 fn newbool_fail_portal_section_numbers_paused_portal_reds_not_helper_constptrs() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
 
     const FLOAT_FAKE: usize = 0x1022_bbeb0;
@@ -5441,6 +5544,7 @@ fn newbool_fail_portal_section_numbers_paused_portal_reds_not_helper_constptrs()
 
 #[test]
 fn exact_py_pc_preserves_a_later_disjoint_emission_region() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
     pyjit.metadata.py_floor_by_jit_pc = vec![(0, 0), (10, 11), (20, 21)];
     pyjit.metadata.py_exact_by_jit_pc = vec![(0, 0), (10, 11), (20, 21), (30, 11)];
@@ -5458,6 +5562,7 @@ fn exact_py_pc_preserves_a_later_disjoint_emission_region() {
 
 #[test]
 fn containing_py_pc_prefers_exact_owner_of_a_late_block() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
     pyjit.metadata.py_floor_by_jit_pc = vec![(0, 0), (10, 10), (20, 20)];
     pyjit.metadata.py_exact_by_jit_pc = vec![(0, 0), (10, 10), (20, 20), (30, 10)];
@@ -5483,6 +5588,7 @@ fn containing_py_pc_prefers_exact_owner_of_a_late_block() {
 
 #[test]
 fn forward_py_pc_covers_dispatch_loop_head_before_first_opcode_run() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `interp_jit.py PyFrame.dispatch`: head ops sit before any opcode case.
     // Exact/pred twins start at the first case; floor pad `(0, 0)` owns the
     // prefix. A vsd-promote guard's `-live-` in that prefix must still pair
@@ -5564,6 +5670,7 @@ fn dummy_same_as_r_box(tc: &mut TraceCtx) -> OpRef {
 
 #[test]
 fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
 
@@ -5675,6 +5782,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
 /// entering the compiled trace would read that thread's exception state.
 #[test]
 fn execution_context_recovery_records_a_non_elidable_call() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let ops_before = tc.num_ops();
     let ec = crate::helpers::emit_current_execution_context(&mut tc, "ExecutionContext::Test");
@@ -5707,6 +5815,7 @@ fn execution_context_recovery_records_a_non_elidable_call() {
 /// `ConcreteValue::Ref` and not probe it as a PyObject.
 #[test]
 fn residual_arg_concretes_keep_non_pyobject_gcref_as_ref() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::ConcreteValue;
 
     let addr = 0x100usize;
@@ -5740,6 +5849,7 @@ fn residual_arg_concretes_keep_non_pyobject_gcref_as_ref() {
 /// `Null` for that sentinel, the same as `concrete_from_recorded_opref`.
 #[test]
 fn opref_concrete_keeps_a_no_concrete_ref_null() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::ConcreteValue;
 
     assert_eq!(
@@ -5759,6 +5869,7 @@ fn opref_concrete_keeps_a_no_concrete_ref_null() {
 /// `ConstPtr` of the tracing thread's `getexecutioncontext()`.
 #[test]
 fn portal_may_force_records_the_callee_execution_context() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::compile_exec;
 
     pyre_interpreter::test_hooks::install_hash_hook();
@@ -5913,6 +6024,7 @@ fn portal_may_force_records_the_callee_execution_context() {
 /// `execute_frame`'s `finally: executioncontext.leave(...)`.
 #[test]
 fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use pyre_interpreter::{compile_exec, w_code_new};
 
@@ -6081,6 +6193,7 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
 /// as the FOR_ITER item.
 #[test]
 fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_tail() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::compile_exec;
 
     extern "C" fn portal_runner_stub() -> i64 {
@@ -6599,6 +6712,7 @@ fn assert_unarmed_call_trace_recorded(
 /// this walk, with no residual call.
 #[test]
 fn unarmed_inlined_callee_entry_walks_call_trace() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
     assert_eq!(
         arg_classes, "rr",
@@ -6723,6 +6837,7 @@ fn enter_inline_converted_call_trace_caller<'a>(
 /// is popped and `finish_inline_callee_return` writes no dest.
 #[test]
 fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (call_trace_idx, _arg_classes, _result_type, generated) = call_trace_generated_layout();
     with_unarmed_call_trace_walk(|wc, callee_ec, callee_frame, ec, frame_ptr, session| {
         let (_caller_index, _inline) = enter_inline_converted_call_trace_caller(session, frame_ptr);
@@ -6868,6 +6983,7 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
 /// chain still latch, with or without a Collapsed helper level on the stack.
 #[test]
 fn call_entry_helper_does_not_latch_abort_blackhole() {
+    let _test_gil = crate::TestGilGuard::acquire();
     #[derive(Clone, Copy)]
     enum HelperOnStack {
         None,
@@ -7061,6 +7177,7 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
 /// image (`blackhole.py convert_and_run_from_pyjitpl`) with no helper frame.
 #[test]
 fn callee_prologue_trace_too_long_aborts_at_call_entry() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (call_trace_idx, _arg_classes, _result_type, _generated) = call_trace_generated_layout();
     let call_trace_name = crate::jitcode_runtime::get_jitcode_by_index(call_trace_idx)
         .expect("call_trace jitcode must load")
@@ -7145,6 +7262,7 @@ fn callee_prologue_trace_too_long_aborts_at_call_entry() {
 /// aborting into an entry replay.
 #[test]
 fn loop_callee_portal_non_none_init_raises_without_aborting() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::ConcreteValue;
     use pyre_interpreter::compile_exec;
 
@@ -7339,6 +7457,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
 /// `bh_check_init_returned_none` and continues through GUARD_NO_EXCEPTION.
 #[test]
 fn loop_callee_portal_none_init_records_the_none_check() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::ConcreteValue;
     use pyre_interpreter::compile_exec;
 
@@ -7540,6 +7659,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
 /// that tail jitcode.
 #[test]
 fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::ConcreteValue;
     use pyre_interpreter::compile_exec;
 
@@ -7701,6 +7821,7 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
 /// which is the pin the guard exists to break.
 #[test]
 fn frame_debug_data_w_globals_descr_reads_the_mutable_override_field() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let descr = crate::descr::frame_debug_data_w_globals_descr();
     let field = descr
         .as_field_descr()
@@ -7721,6 +7842,7 @@ fn frame_debug_data_w_globals_descr_reads_the_mutable_override_field() {
 /// against the layout constant, which is the only channel that disagrees.
 #[test]
 fn frame_debug_data_accessors_resolve_to_their_own_offsets() {
+    let _test_gil = crate::TestGilGuard::acquire();
     for (name, descr, offset) in [
         (
             "w_globals",
@@ -7753,6 +7875,7 @@ fn frame_debug_data_accessors_resolve_to_their_own_offsets() {
 #[cfg(feature = "pyre-module")]
 #[test]
 fn builtin_wrapper_args_slice_names_the_object_gcarray_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `cpu.arraydescrof(ARRAY)` is one descr per ARRAY: the wrapper's length
     // and item reads of its `&[PyObjectRef]` argument name the descr the
     // walker builds that array with, so its heap-cache seeds are hits.
@@ -7780,6 +7903,7 @@ fn builtin_wrapper_args_slice_names_the_object_gcarray_descr() {
 
 #[test]
 fn gateway_positional_count_uses_rpython_signed() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let count =
         named_jitcode("leading_non_null_count").expect("gateway positional-count helper jitcode");
     assert_eq!(count.calldescr().result_type, 'i');
@@ -7792,6 +7916,7 @@ fn gateway_positional_count_uses_rpython_signed() {
 #[cfg(feature = "pyre-module")]
 #[test]
 fn signature_bound_wrapper_reads_argument_slice_with_distinct_item_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let wrapper =
         named_jitcode("__majit_wrap__wrap_bio").expect("_wrap_bio builtin wrapper jitcode");
     // `SSLContext._wrap_bio` takes more than four wrapped arguments, so
@@ -7904,6 +8029,7 @@ fn inline_call_callee_index(code: &[u8], op: &crate::jitcode_runtime::DecodedOp)
 #[cfg(feature = "pyre-module")]
 #[test]
 fn random_core_residuals_use_registered_genrand32_address() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `_random` is a `pyre-module` module, so its residual address reaches
     // `jit_trace_fnaddrs` through the optional-module hooks.
     pyre_module::register();
@@ -7953,6 +8079,7 @@ fn random_core_residuals_use_registered_genrand32_address() {
 
 #[test]
 fn user_binop_forward_dunder_covers_fraction_arithmetic_without_inplace_shortcuts() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::bytecode::BinaryOperator;
 
     assert_eq!(
@@ -7975,6 +8102,7 @@ fn user_binop_forward_dunder_covers_fraction_arithmetic_without_inplace_shortcut
 
 #[test]
 fn user_binop_reflected_dunder_covers_fraction_arithmetic_without_inplace_shortcuts() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::bytecode::BinaryOperator;
 
     assert_eq!(
@@ -8002,6 +8130,7 @@ fn user_binop_reflected_dunder_covers_fraction_arithmetic_without_inplace_shortc
 
 #[test]
 fn rewind_dunder_admits_only_terminal_nested_raise_shape() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::pyjitcode::InlineBodyFacts;
 
     let facts = |contains_raise, straight_line, nested_call, has_exception_table| InlineBodyFacts {
@@ -8034,6 +8163,7 @@ fn rewind_dunder_admits_only_terminal_nested_raise_shape() {
 
 #[test]
 fn inlined_loop_header_without_compiled_token_surfaces_call_assembler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `opimpl_jit_merge_point` else (`portal_call_depth`): finishframe +
     // `do_recursive_call`. A missing / tmp-callback token residualizes the
     // CALL; it must not return None and close the OUTER portal at this
@@ -8065,6 +8195,7 @@ fn inlined_loop_header_without_compiled_token_surfaces_call_assembler() {
 
 #[test]
 fn inlined_loop_header_unrolls_once_then_surfaces_call_assembler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `opimpl_jit_merge_point` else (`portal_call_depth`):
     // `should_unroll_one_iteration` then `MIFrame.unroll_iterations`
     // (`setup` = 1). One Continue, then `do_recursive_call(
@@ -8130,6 +8261,7 @@ fn done_descr_ref_for_tests() -> DescrRef {
 /// `resolve_opref` (a process abort).
 #[test]
 fn ensure_residual_call_args_bound_rejects_unbound_arg() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Fully-bound funcbox + args slice passes.
     let bound = [OpRef::int_op(1), OpRef::int_op(2), OpRef::int_op(3)];
     assert!(ensure_residual_call_args_bound(&bound, 7).is_ok());
@@ -8190,6 +8322,7 @@ fn switch_descr_pool(entries: &[(i64, usize)]) -> Vec<DescrRef> {
 
 #[test]
 fn trace_too_long_snapshot_waits_for_frame_transition_outcomes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     assert!(trace_too_long_abort_safe(
         &DispatchOutcome::Continue,
         false,
@@ -8226,6 +8359,7 @@ fn trace_too_long_snapshot_waits_for_frame_transition_outcomes() {
 /// image keeps executing (`execute_varargs`).
 #[test]
 fn helper_too_long_decision_table() {
+    let _test_gil = crate::TestGilGuard::acquire();
     assert_eq!(
         helper_too_long_decision(false, false, 0),
         HelperTooLongDecision::DeliverOutcome
@@ -8268,6 +8402,7 @@ fn helper_too_long_decision_table() {
 /// (`finishframe_exception` after `except SwitchToBlackhole`).
 #[test]
 fn over_limit_portal_subraise_must_not_compile_finish() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let raise_byte = *insns_opname_to_byte()
         .get("raise/r")
         .expect("`raise/r` must be in insns table");
@@ -8381,6 +8516,7 @@ fn over_limit_portal_subraise_must_not_compile_finish() {
 /// recorded after this seam.
 #[test]
 fn portal_finish_seam_judges_plain_length() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     dummy_ptr_eq_box(&mut tc);
     dummy_ptr_eq_box(&mut tc);
@@ -8448,6 +8584,7 @@ fn portal_finish_seam_judges_plain_length() {
 /// `concrete_registers_r`).
 #[test]
 fn read_ref_reg_concrete_returns_slot_matching_symbolic_read() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let exc_obj_ptr: pyre_object::PyObjectRef = 0xDEAD_BEEFusize as _;
     let descr_pool: Vec<DescrRef> = Vec::new();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref, Type::Ref]);
@@ -8625,6 +8762,7 @@ fn slot_is_const_null(tc: &TraceCtx, idx: usize, const_null: OpRef) -> bool {
 
 #[test]
 fn vable_store_tracks_null_box_without_changing_the_recorded_trace() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let array_len = 3;
@@ -8800,6 +8938,7 @@ fn vable_store_tracks_null_box_without_changing_the_recorded_trace() {
 /// `u32::MAX` into the heapcache flag vector (a 16 GiB resize).
 #[test]
 fn getfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let descr_pool: Vec<DescrRef> = Vec::new();
     let mut tc = fresh_trace_ctx();
     let regs_r = [OpRef::NONE];
@@ -8853,6 +8992,7 @@ fn getfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
 /// `setfield_vable_*` carries the same unseeded-box guard.
 #[test]
 fn setfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let descr_pool: Vec<DescrRef> = Vec::new();
     let mut tc = fresh_trace_ctx();
     let regs_r = [OpRef::NONE];
@@ -8909,6 +9049,7 @@ fn setfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
 /// resize the heapcache flag vector to 16 GiB.
 #[test]
 fn array_vable_handlers_with_none_obj_surface_vable_box_not_seeded() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // operand 0 (the box) sits at code[pc+1] for all three argcodes.
     let code = [0u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
     for (key, opname, argcodes) in [
@@ -9001,6 +9142,7 @@ fn array_vable_handlers_with_none_obj_surface_vable_box_not_seeded() {
 /// should have carried the index.
 #[test]
 fn array_vable_handlers_with_unpinned_index_surface_index_not_concrete() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // operand 0 (the box) at code[pc+1], operand 1 (the index) at code[pc+2].
     let code = [0u8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
     for (key, opname, argcodes) in [
@@ -9089,6 +9231,7 @@ fn array_vable_handlers_with_unpinned_index_surface_index_not_concrete() {
 /// guards there are.
 #[test]
 fn a_nonstandard_vable_array_access_does_not_promote_the_index() {
+    let _test_gil = crate::TestGilGuard::acquire();
     for opname in ["getarrayitem_vable_i", "setarrayitem_vable_i"] {
         let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
         let info = crate::frame_layout::build_pyframe_virtualizable_info();
@@ -9374,11 +9517,13 @@ fn setarrayitem_vable_r_unreconstructable(own_frame: bool) {
 
 #[test]
 fn setarrayitem_vable_r_standard_refuses_unreconstructable_before_store() {
+    let _test_gil = crate::TestGilGuard::acquire();
     setarrayitem_vable_r_unreconstructable(false);
 }
 
 #[test]
 fn setarrayitem_vable_r_own_frame_refuses_unreconstructable_before_store() {
+    let _test_gil = crate::TestGilGuard::acquire();
     setarrayitem_vable_r_unreconstructable(true);
 }
 
@@ -9390,6 +9535,7 @@ fn setarrayitem_vable_r_own_frame_refuses_unreconstructable_before_store() {
 /// SOME value without a reconstructable concrete is not refused.
 #[test]
 fn setarrayitem_vable_r_nonstandard_records_unreconstructable_store() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let array_len = 3;
@@ -9558,6 +9704,7 @@ fn setfield_vable_i_unreconstructable_setup(
 
 #[test]
 fn setfield_vable_i_standard_refuses_unreconstructable_before_store() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (mut tc, descr_pool, _vable, value, code, regs_r, regs_i) =
         setfield_vable_i_unreconstructable_setup(true);
     let op = DecodedOp {
@@ -9625,6 +9772,7 @@ fn setfield_vable_i_standard_refuses_unreconstructable_before_store() {
 /// reconstructable concrete is not refused.
 #[test]
 fn setfield_vable_i_nonstandard_records_unreconstructable_store() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (mut tc, descr_pool, vable, value, code, regs_r, regs_i) =
         setfield_vable_i_unreconstructable_setup(false);
     let op = DecodedOp {
@@ -9700,6 +9848,7 @@ fn setfield_vable_i_nonstandard_records_unreconstructable_store() {
 /// any shadow slot is written, so the publisher never sees a 4e/4d hole.
 #[test]
 fn seed_inline_param_shadows_declines_some_opref_with_void() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::Value;
 
     let mut shadow = CalleeLocalsShadow::default();
@@ -9717,6 +9866,7 @@ fn seed_inline_param_shadows_declines_some_opref_with_void() {
 
 #[test]
 fn seed_inline_param_shadows_declines_some_opref_with_no_concrete() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     let mut shadow = CalleeLocalsShadow::default();
@@ -9740,6 +9890,7 @@ fn seed_inline_param_shadows_declines_some_opref_with_no_concrete() {
 
 #[test]
 fn seed_inline_param_shadows_declines_before_any_slot_is_written() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     let mut shadow = CalleeLocalsShadow::default();
@@ -9759,6 +9910,7 @@ fn seed_inline_param_shadows_declines_before_any_slot_is_written() {
 
 #[test]
 fn seed_inline_param_shadows_none_void_stays_absent() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::Value;
 
     let mut shadow = CalleeLocalsShadow::default();
@@ -9772,6 +9924,7 @@ fn seed_inline_param_shadows_none_void_stays_absent() {
 
 #[test]
 fn seed_inline_param_shadows_seeds_reconstructable_args() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     let mut shadow = CalleeLocalsShadow::default();
@@ -9948,6 +10101,7 @@ fn read_retired_callee_local(
 /// `LOAD_FAST_CHECK` never sees a null live word behind a stale shadow.
 #[test]
 fn null_live_vable_slot_reads_null_not_the_shadow() {
+    let _test_gil = crate::TestGilGuard::acquire();
     pyre_interpreter::test_hooks::install_hash_hook();
     let function = pyre_interpreter::compile_exec("def f(x):\n    return x\n").expect("compile");
     let code = function
@@ -10145,6 +10299,7 @@ fn t3_audit_opname_gap_inventory() {
 
 #[test]
 fn regular_record_table_is_the_sole_dispatcher() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The `regular_record_table!` macro (arith.rs) owns dispatch for the
     // uniform `int_*` / `float_*` / `ptr_*` record families. Guard the
     // invariant that those opnames route ONLY through the table:
@@ -10281,6 +10436,7 @@ fn drive_int_add_jump_if_ovf(
 
 #[test]
 fn int_add_jump_if_ovf_no_overflow_records_guard_no_overflow_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (opcodes, guard_num_args, guard_has_snapshot, guard_resume_pc, resbox, dst, next_pc) =
         drive_int_add_jump_if_ovf(40, 2);
     assert_eq!(opcodes, vec![OpCode::IntAddOvf, OpCode::GuardNoOverflow],);
@@ -10296,6 +10452,7 @@ fn int_add_jump_if_ovf_no_overflow_records_guard_no_overflow_and_writes_dst() {
 
 #[test]
 fn int_add_jump_if_ovf_overflow_records_guard_overflow_and_jumps() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (opcodes, guard_num_args, guard_has_snapshot, guard_resume_pc, _, dst, next_pc) =
         drive_int_add_jump_if_ovf(i64::MAX, 1);
     assert_eq!(opcodes, vec![OpCode::IntAddOvf, OpCode::GuardOverflow],);
@@ -10311,6 +10468,7 @@ fn int_add_jump_if_ovf_overflow_records_guard_overflow_and_jumps() {
 
 #[test]
 fn int_ovf_jump_constant_operands_fold_without_recording_an_ovf_op() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("int_add_jump_if_ovf/Lii>i")
         .expect("int_add_jump_if_ovf must be in the runtime instruction table");
@@ -10333,6 +10491,7 @@ fn int_ovf_jump_constant_operands_fold_without_recording_an_ovf_op() {
 
 #[test]
 fn int_ovf_jump_declines_when_an_operand_is_not_concrete() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("int_add_jump_if_ovf/Lii>i")
         .expect("int_add_jump_if_ovf must be in the runtime instruction table");
@@ -10353,6 +10512,7 @@ fn int_ovf_jump_declines_when_an_operand_is_not_concrete() {
 
 #[test]
 fn int_ovf_jump_recovers_overflow_from_int_bank_shadow() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("int_add_jump_if_ovf/Lii>i")
         .expect("int_add_jump_if_ovf must be in the runtime instruction table");
@@ -10472,6 +10632,7 @@ fn drive_alloc_with_descr(
 
 #[test]
 fn alloc_records_the_alloc_and_writes_the_ref_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases = [
         (
             "new_with_vtable",
@@ -10581,11 +10742,13 @@ fn alloc_result_is_stamped_onto_its_recorded_op(opname: &str, expected_opcode: O
 
 #[test]
 fn new_stamps_its_allocation_onto_the_recorded_op() {
+    let _test_gil = crate::TestGilGuard::acquire();
     alloc_result_is_stamped_onto_its_recorded_op("new/d>r", OpCode::New);
 }
 
 #[test]
 fn new_with_vtable_stamps_its_allocation_onto_the_recorded_op() {
+    let _test_gil = crate::TestGilGuard::acquire();
     alloc_result_is_stamped_onto_its_recorded_op("new_with_vtable/d>r", OpCode::NewWithVtable);
 }
 
@@ -10767,6 +10930,7 @@ fn with_authoritative_hint_walk<R>(
 /// not run.
 #[test]
 fn portal_helper_call_result_does_not_number_a_call_entry_section() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
 
     let code = compile_exec("None").expect("test code should compile");
@@ -10864,6 +11028,7 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
 
 #[test]
 fn assert_not_none_records_when_the_operand_has_a_concrete() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("assert_not_none/r")
         .expect("`assert_not_none/r` must be in insns table");
@@ -10891,6 +11056,7 @@ fn assert_not_none_records_when_the_operand_has_a_concrete() {
 
 #[test]
 fn assert_not_none_declines_when_the_operand_has_no_concrete() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("assert_not_none/r")
         .expect("`assert_not_none/r` must be in insns table");
@@ -10920,6 +11086,7 @@ fn assert_not_none_declines_when_the_operand_has_no_concrete() {
 
 #[test]
 fn assert_not_none_uses_known_nonnull_heapcache_without_a_ref_shadow() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("assert_not_none/r")
         .expect("`assert_not_none/r` must be in insns table");
@@ -10943,6 +11110,7 @@ fn assert_not_none_uses_known_nonnull_heapcache_without_a_ref_shadow() {
 
 #[test]
 fn int_isconstant_writes_constint_and_records_no_ir() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("int_isconstant/i>i")
         .expect("`int_isconstant/i>i` must be in insns table");
@@ -10972,6 +11140,7 @@ fn int_isconstant_writes_constint_and_records_no_ir() {
 
 #[test]
 fn ref_isconstant_is_false_for_a_recorded_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("ref_isconstant/r>i")
         .expect("`ref_isconstant/r>i` must be in insns table");
@@ -11003,6 +11172,7 @@ fn ref_isconstant_is_false_for_a_recorded_box() {
 
 #[test]
 fn ref_isvirtual_follows_the_heapcache() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("ref_isvirtual/r>i")
         .expect("`ref_isvirtual/r>i` must be in insns table");
@@ -11035,6 +11205,7 @@ fn ref_isvirtual_follows_the_heapcache() {
 
 #[test]
 fn fused_int_compare_folds_same_box_and_constant_operands_without_guards() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_int_eq/iiL")
         .expect("`goto_if_not_int_eq/iiL` must be in insns table");
@@ -11084,6 +11255,7 @@ fn fused_int_compare_folds_same_box_and_constant_operands_without_guards() {
 
 #[test]
 fn fused_int_is_zero_folds_a_const_operand_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `opimpl_goto_if_not_int_is_zero`'s condbox comes from
     // `self.execute(rop.INT_IS_ZERO, box)` — a `Const` operand folds the
     // condition without recording, and `opimpl_goto_if_not` emits no guard
@@ -11107,6 +11279,7 @@ fn fused_int_is_zero_folds_a_const_operand_without_recording() {
 
 #[test]
 fn fused_ptr_compare_uses_ref_shadows_for_the_runtime_direction() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_ptr_eq/rrL")
         .expect("`goto_if_not_ptr_eq/rrL` must be in insns table");
@@ -11128,6 +11301,7 @@ fn fused_ptr_compare_uses_ref_shadows_for_the_runtime_direction() {
 
 #[test]
 fn ptr_eq_folds_from_the_ref_shadow_when_box_value_is_absent() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A non-fused `ptr_eq/rr>i` whose operands carry a concrete only in the
     // ref-register shadow (box_value absent — the inline-callee-param case)
     // must still fold the bool result, matching the fused twin and
@@ -11163,6 +11337,7 @@ fn ptr_eq_folds_from_the_ref_shadow_when_box_value_is_absent() {
 
 #[test]
 fn hint_force_virtualizable_is_a_noop_without_virtualizable_info() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("hint_force_virtualizable/r")
         .expect("`hint_force_virtualizable/r` must be in insns table");
@@ -11185,6 +11360,7 @@ fn hint_force_virtualizable_is_a_noop_without_virtualizable_info() {
 
 #[test]
 fn establish_nullity_of_a_null_constant_neither_counts_nor_guards() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // heapcache.py is_nullity_known: a Const answers bool(box.getref_base()),
     // so ConstPtr(0) is not known. pyjitpl.py _establish_nullity then
     // skips GUARD_ISNULL because the box is already a Const, and does
@@ -11225,6 +11401,7 @@ fn establish_nullity_of_a_null_constant_neither_counts_nor_guards() {
 
 #[test]
 fn establish_nullity_of_box_with_flag_and_absent_concrete_declines() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // value = box.nonnull() is computed first; missing bits decline
     // before the HF_KNOWN_NULLITY flag is consulted, so there is no
     // HEAPCACHED_OPS count and no guard.
@@ -11255,6 +11432,7 @@ fn establish_nullity_of_box_with_flag_and_absent_concrete_declines() {
 
 #[test]
 fn establish_nullity_of_box_guards_observations_and_declines_missing_values() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyjitpl.py MIFrame._establish_nullity: observing a pointer records
     // its guard once, then heapcache.nullity_now_known answers later reads.
     for pointer in [None, Some(0), Some(pyre_object::w_none() as usize)] {
@@ -11298,6 +11476,7 @@ fn establish_nullity_of_box_guards_observations_and_declines_missing_values() {
 
 #[test]
 fn goto_if_not_ptr_nonzero_guards_nonnull_and_falls_through() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_ptr_nonzero/rL")
         .expect("`goto_if_not_ptr_nonzero/rL` must be in insns table");
@@ -11330,6 +11509,7 @@ fn goto_if_not_ptr_nonzero_guards_nonnull_and_falls_through() {
 
 #[test]
 fn goto_if_not_ptr_iszero_records_no_guard_when_nullity_is_already_known() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // FOR_ITER's GuardNonnull stamps heapcache.nullity_now_known; a later
     // inlined `goto_if_not_ptr_iszero` of the same box must not record
     // another guard (`pyjitpl.py` `_establish_nullity`).
@@ -11373,6 +11553,7 @@ fn goto_if_not_ptr_iszero_records_no_guard_when_nullity_is_already_known() {
 
 #[test]
 fn goto_if_not_ptr_iszero_takes_the_branch_when_nonnull() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_ptr_iszero/rL")
         .expect("`goto_if_not_ptr_iszero/rL` must be in insns table");
@@ -11393,6 +11574,7 @@ fn goto_if_not_ptr_iszero_takes_the_branch_when_nonnull() {
 
 #[test]
 fn goto_if_not_ptr_iszero_uses_aligned_cast_int_to_ptr_box_when_register_is_null() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `unop_cast_record` publishes aligned bits on the box and leaves the
     // register Null (`is_method`). `_establish_nullity` still needs
     // `box.nonnull()` (`pyjitpl.py`).
@@ -11414,6 +11596,7 @@ fn goto_if_not_ptr_iszero_uses_aligned_cast_int_to_ptr_box_when_register_is_null
 
 #[test]
 fn goto_if_not_ptr_nonzero_guards_isnull_and_takes_the_branch() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_ptr_nonzero/rL")
         .expect("`goto_if_not_ptr_nonzero/rL` must be in insns table");
@@ -11431,6 +11614,7 @@ fn goto_if_not_ptr_nonzero_guards_isnull_and_takes_the_branch() {
 
 #[test]
 fn goto_if_not_ptr_nonzero_declines_without_a_concrete() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_ptr_nonzero/rL")
         .expect("`goto_if_not_ptr_nonzero/rL` must be in insns table");
@@ -11454,6 +11638,7 @@ fn goto_if_not_ptr_nonzero_declines_without_a_concrete() {
 
 #[test]
 fn goto_if_not_ptr_nonzero_uses_known_nonnull_heapcache_without_a_ref_shadow() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("goto_if_not_ptr_nonzero/rL")
         .expect("`goto_if_not_ptr_nonzero/rL` must be in insns table");
@@ -11482,6 +11667,7 @@ fn goto_if_not_ptr_nonzero_uses_known_nonnull_heapcache_without_a_ref_shadow() {
 
 #[test]
 fn raw_load_i_records_the_load_against_the_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("raw_load_i/iid>i")
         .expect("`raw_load_i/iid>i` must be in insns table");
@@ -11524,6 +11710,7 @@ fn raw_load_i_records_the_load_against_the_descr() {
 /// `GotoIfNotValueNotConcrete`.
 #[test]
 fn raw_load_i_stamps_the_loaded_word_onto_the_result_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let load_byte = *insns_opname_to_byte()
         .get("raw_load_i/iid>i")
         .expect("`raw_load_i/iid>i` must be in insns table");
@@ -11589,6 +11776,7 @@ fn raw_load_i_stamps_the_loaded_word_onto_the_result_box() {
 /// store would hand the rest of the walked body a buffer nothing filled.
 #[test]
 fn raw_store_i_records_the_store_and_performs_it() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("raw_store_i/iiid")
         .expect("`raw_store_i/iiid` must be in insns table");
@@ -11644,6 +11832,7 @@ fn raw_store_i_records_the_store_and_performs_it() {
 
 #[test]
 fn setarrayitem_raw_i_records_the_store_and_performs_it() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `setarrayitem_raw_i/iiid` — pyjitpl.py `_opimpl_setarrayitem_raw_any`
     // / `opimpl_setarrayitem_raw_i` via `execute_with_descr(SETARRAYITEM_RAW)`.
     // Operand layout `iiid`: 1B array + 1B index + 1B value + 2B descr.
@@ -11702,6 +11891,7 @@ fn setarrayitem_raw_i_records_the_store_and_performs_it() {
 
 #[test]
 fn setarrayitem_raw_i_pointer_word_stride_does_not_clobber_the_next_slot() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `rvec.rs` `ll_vec_setitem_fast_r` / `ITEM_SIZE_R`: a raw `Vec` of
     // untraced words stores one pointer per slot. wasm32's pointer is 4
     // bytes (`layout::target_word_size`) while `lltype.Unsigned` is 8
@@ -11749,6 +11939,7 @@ fn setarrayitem_raw_i_pointer_word_stride_does_not_clobber_the_next_slot() {
 
 #[test]
 fn getarrayitem_raw_and_setarrayitem_raw_f_record_and_execute() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `getarrayitem_raw_i/iid>i` — pyjitpl.py `opimpl_getarrayitem_raw_i`
     // via `execute_with_descr(GETARRAYITEM_RAW_I)`. Operand layout
     // `iid>i`: 1B array + 1B index + 2B descr + 1B dst. The load is
@@ -11944,6 +12135,7 @@ fn getarrayitem_raw_and_setarrayitem_raw_f_record_and_execute() {
 /// descr names a `CArray(Float)`.
 #[test]
 fn raw_store_f_records_the_store_and_performs_it() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("raw_store_f/iifd")
         .expect("`raw_store_f/iifd` must be in insns table");
@@ -12000,6 +12192,7 @@ fn raw_store_f_records_the_store_and_performs_it() {
 
 #[test]
 fn record_exact_class_records_the_hint_with_both_operands() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("record_exact_class/ri")
         .expect("`record_exact_class/ri` must be in insns table");
@@ -12029,6 +12222,7 @@ fn record_exact_class_records_the_hint_with_both_operands() {
 
 #[test]
 fn record_exact_value_i_records_when_box_is_not_constant() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py _record_exact_value`: non-Const box + Const const_box
     // records RECORD_EXACT_VALUE_I with both operands.
     let byte = *insns_opname_to_byte()
@@ -12056,6 +12250,7 @@ fn record_exact_value_i_records_when_box_is_not_constant() {
 
 #[test]
 fn record_exact_value_i_is_a_noop_when_both_constants_match() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("record_exact_value_i/ii")
         .expect("`record_exact_value_i/ii` must be in insns table");
@@ -12078,6 +12273,7 @@ fn record_exact_value_i_is_a_noop_when_both_constants_match() {
 
 #[test]
 fn record_exact_value_i_aborts_bad_loop_when_constants_differ() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("record_exact_value_i/ii")
         .expect("`record_exact_value_i/ii` must be in insns table");
@@ -12106,6 +12302,7 @@ fn record_exact_value_i_aborts_bad_loop_when_constants_differ() {
 
 #[test]
 fn record_exact_value_r_records_when_box_is_not_constant() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("record_exact_value_r/rr")
         .expect("`record_exact_value_r/rr` must be in insns table");
@@ -12132,6 +12329,7 @@ fn record_exact_value_r_records_when_box_is_not_constant() {
 
 #[test]
 fn switch_id_jumps_to_target_or_falls_through() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let switch_byte = *insns_opname_to_byte()
         .get("switch/id")
         .expect("`switch/id` must be in insns table");
@@ -12190,6 +12388,7 @@ fn switch_id_jumps_to_target_or_falls_through() {
 
 #[test]
 fn switch_id_requires_concrete_int_value() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let switch_byte = *insns_opname_to_byte()
         .get("switch/id")
         .expect("`switch/id` must be in insns table");
@@ -12248,6 +12447,7 @@ fn switch_id_requires_concrete_int_value() {
 
 #[test]
 fn goto_if_not_truthy_records_guard_true_and_falls_through() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `goto_if_not/iL` with a concrete non-zero Int: emit GuardTrue,
     // do NOT take the jump (pc advances past the 4-byte operand
     // block).  RPython `pyjitpl.py opimpl_goto_if_not`
@@ -12305,6 +12505,7 @@ fn goto_if_not_truthy_records_guard_true_and_falls_through() {
 
 #[test]
 fn goto_if_not_falsy_records_guard_false_and_jumps() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `goto_if_not/iL` with a concrete zero Int: emit GuardFalse,
     // jump to the label target (pc = target).
     let goto_if_byte = *insns_opname_to_byte()
@@ -12360,6 +12561,7 @@ fn goto_if_not_falsy_records_guard_false_and_jumps() {
 
 #[test]
 fn goto_if_not_requires_concrete_int_value() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Non-constant symbolic OpRef has no concrete: must surface
     // `GotoIfNotValueNotConcrete` rather than guess a branch.
     let goto_if_byte = *insns_opname_to_byte()
@@ -12420,6 +12622,7 @@ fn goto_if_not_requires_concrete_int_value() {
 
 #[test]
 fn jit_force_quasi_immutable_declines_unobserved_mutate_value() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `jit_force_quasi_immutable/rd` needs the executed mutate-field
     // value to choose invalidate-and-abort vs `GUARD_ISNULL`. A
     // receiver with no concrete leaves the GETFIELD_GC_R result
@@ -12455,6 +12658,7 @@ fn jit_force_quasi_immutable_declines_unobserved_mutate_value() {
 
 #[test]
 fn jit_force_quasi_immutable_int_kind_declines_unobserved_mutate_value() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Int-kind mutate descr (`FieldDescr::is_pointer_field` /
     // `is_float_field` both false) records GETFIELD_GC_I. An unobserved
     // value still declines rather than assuming null.
@@ -12487,6 +12691,7 @@ fn jit_force_quasi_immutable_int_kind_declines_unobserved_mutate_value() {
 
 #[test]
 fn jit_force_quasi_immutable_id_declines_unobserved_mutate_value() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `/id` reads the owner from the int bank and records GETFIELD_RAW_R.
     // An unobserved mutate value still declines rather than assuming null.
     let byte = *insns_opname_to_byte()
@@ -12528,6 +12733,7 @@ fn production_sub_jitcodes(idx: usize) -> Option<SubJitCodeBody> {
 
 #[test]
 fn sub_jitcode_body_by_index_builds_w_list_append() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The shared by-index `SubJitCodeBody` builder must resolve a
     // build-time charon body (`w_list_append`) to a well-formed body —
     // non-empty bytecode and >= 2 ref registers for the (list, value)
@@ -12553,6 +12759,7 @@ fn sub_jitcode_body_by_index_builds_w_list_append() {
 
 #[test]
 fn module_dict_strategy_mutated_assembles_jit_force_quasi_immutable_llop() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `celldict.py ModuleDictStrategy.mutated` / `rclass.py
     // InstanceRepr.hook_setfield`: the `version?` store is preceded by
     // `jit_force_quasi_immutable(vinst, Const('mutate_version'))`.
@@ -12652,6 +12859,7 @@ fn module_dict_strategy_mutated_assembles_jit_force_quasi_immutable_llop() {
 
 #[test]
 fn assembled_w_ctype_mutate_size_quasi_descr_is_the_embedded_field() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `jtransform.py rewrite_op_getfield` emits `record_quasiimmut_field`
     // with mutate_field `mutate_size` for `ctypeobj.py W_CType.size?`.
     // Assembler `fielddescrof` must resolve that name to the hidden
@@ -12700,6 +12908,7 @@ fn assembled_w_ctype_mutate_size_quasi_descr_is_the_embedded_field() {
 #[cfg(feature = "pyre-module")]
 #[test]
 fn mutate_descr_for_quasi_field_resolves_w_ctype_size_to_mutate_size() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `ctypeobj.py W_CType.size?` has no DECLARED_GROUPS row; the parent
     // is the assembler SizeDescr. `mutate_descr_for_quasi_field` must
     // still find the packed `mutate_size` intern
@@ -12765,6 +12974,7 @@ fn mutate_descr_for_quasi_field_resolves_w_ctype_size_to_mutate_size() {
 
 #[test]
 fn assembled_function_code_quasi_descr_is_the_group_mutate_code_row() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `jtransform.py rewrite_op_getfield` emits `record_quasiimmut_field`
     // with mutate_field `mutate_code` for `function.py Function.code?`.
     // Assembler `fielddescrof` must hydrate the group row
@@ -12909,6 +13119,7 @@ fn assembled_type_quasi_descr_is_the_group_mutate_row(field_leaf: &str, mutate_l
 
 #[test]
 fn assembled_type_version_tag_quasi_descr_is_the_group_mutate_row() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `jtransform.py rewrite_op_getfield` emits `record_quasiimmut_field`
     // with mutate_field `mutate_version_tag` for pyre `version_tag?`
     // (`typeobject.py _version_tag?`). Assembler `fielddescrof` must
@@ -13027,6 +13238,7 @@ fn assembled_struct_quasi_descr_is_the_group_mutate_row_keys(
 
 #[test]
 fn assembled_struct_quasi_descrs_are_the_group_mutate_rows() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases: &[(&str, &str, &str, fn() -> DescrRef)] = &[
         // `descriptor.py W_Property._immutable_fields_ = ["w_fget?", ...]`.
         // `jtransform.py rewrite_op_getfield` emits `record_quasiimmut_field`
@@ -13116,6 +13328,7 @@ fn assembled_struct_quasi_descrs_are_the_group_mutate_rows() {
 
 #[test]
 fn assembled_audit_holder_hooks_armed_quasi_descr_is_the_group_mutate_row() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `vm.py AuditHolder._immutable_fields_ = ['hooks_w?[:]']` through
     // the `hooks_armed` projection.
     let expected_field = crate::descr::audit_holder_hooks_descr();
@@ -13136,6 +13349,7 @@ fn assembled_audit_holder_hooks_armed_quasi_descr_is_the_group_mutate_row() {
 
 #[test]
 fn assembled_staticmethod_w_function_quasi_descr_is_the_group_mutate_row() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `function.py StaticMethod._immutable_fields_ = ['w_function?']`.
     let expected_field = crate::descr::staticmethod_w_function_quasi_descr();
     let expected_mutate = crate::descr::mutate_descr_for_quasi_field(&expected_field)
@@ -13155,6 +13369,7 @@ fn assembled_staticmethod_w_function_quasi_descr_is_the_group_mutate_row() {
 
 #[test]
 fn assembled_classmethod_w_function_quasi_descr_is_the_group_mutate_row() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `function.py ClassMethod._immutable_fields_ = ['w_function?']`.
     let expected_field = crate::descr::classmethod_w_function_quasi_descr();
     let expected_mutate = crate::descr::mutate_descr_for_quasi_field(&expected_field)
@@ -13331,6 +13546,7 @@ fn walker_pin_type_version_tag_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn namespace_cell_lookup_survives_value_forwarding_during_version_pin() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::ConcreteValue;
 
     thread_local! {
@@ -13677,6 +13893,7 @@ fn walker_pin_mapdict_records_quasiimmut_from_mutate(
 
 #[test]
 fn walker_pin_terminator_allow_unboxing_records_quasiimmut_from_mutate_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py Terminator._immutable_fields_` `allow_unboxing?`.
     // `walker_pin_terminator_allow_unboxing` must pass `mutate_allow_unboxing`
     // so `quasiimmut.py QuasiImmutDescr` is built by
@@ -14150,6 +14367,7 @@ fn load_deref_red_pins_forwarded_family_after_guard_class_collects() {
 
 #[test]
 fn bare_super_virtual_pins_forwarded_family_after_guard_value_collects() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `try_walker_specialize_bare_super_virtual` interned `family` after
     // GuardValue / GuardClass. CellFamily is a moving nursery object;
     // those guards append to `Trace._ops` and can minor-collect
@@ -14542,6 +14760,7 @@ fn store_attr_add_rereads_receiver_after_terminator_pin_collects() {
 
 #[test]
 fn walker_pin_plain_ever_mutated_records_quasiimmut_from_mutate_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py PlainAttribute._immutable_fields_` `ever_mutated?`.
     let back = pyre_interpreter::objspace::std::mapdict::new_terminator(
         pyre_object::PY_NULL,
@@ -14573,6 +14792,7 @@ fn walker_pin_plain_ever_mutated_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_pin_holder_attr_records_quasiimmut_from_mutate_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py CachedAttributeHolder._immutable_fields_` `attr?`.
     let holder = Box::into_raw(Box::new(pyre_object::mapdict::CachedAttributeHolder {
         order: 0,
@@ -14596,6 +14816,7 @@ fn walker_pin_holder_attr_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_pin_holder_typ_records_quasiimmut_from_mutate_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `mapdict.py CachedAttributeHolder._immutable_fields_` `typ?`.
     let holder = Box::into_raw(Box::new(pyre_object::mapdict::CachedAttributeHolder {
         order: 0,
@@ -14619,6 +14840,7 @@ fn walker_pin_holder_typ_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_pin_cell_family_ever_mutated_records_quasiimmut_from_mutate_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `nestedscope.py CellFamily._immutable_fields_ = ['ever_mutated?']`.
     let family = pyre_object::nestedscope::new_cell_family("x".to_string());
     walker_pin_mapdict_records_quasiimmut_from_mutate(
@@ -14631,6 +14853,7 @@ fn walker_pin_cell_family_ever_mutated_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_pin_audit_hooks_records_quasiimmut_from_mutate_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `vm.py AuditHolder._immutable_fields_ = ['hooks_w?[:]']` through
     // the `hooks_armed` projection.
     let holder = Box::into_raw(Box::new(
@@ -14787,6 +15010,7 @@ fn walker_pin_ec_w_tracefunc_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_call_trace_hook_reads_guards_null_hooks() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `executioncontext.py ExecutionContext.call_trace`:
     // `self.gettrace() is not None or self.profilefunc is not None`,
     // with `gettrace = jit.promote(self.w_tracefunc)`.
@@ -14952,6 +15176,8 @@ fn portal_ops_have_no_ec_qmut_or_gni(ops: &[majit_ir::OpRc]) {
 /// test cannot overwrite a sibling.
 struct WalkerQmutHookGuard {
     saved: majit_metainterp::HostHooks,
+    // Declared before `_lock`: the GIL is released before the mutex.
+    _gil: crate::TestGilGuard,
     _lock: parking_lot::ReentrantMutexGuard<'static, ()>,
 }
 
@@ -14969,13 +15195,32 @@ impl WalkerQmutHookGuard {
         // (`w_property_new` / `alloc_execution_context`) can still enter
         // `walker_pin_mapdict_records_quasiimmut_from_mutate`.
         pyre_interpreter::test_hooks::install_hash_hook();
-        let lock = WALKER_QMUT_HOOK_TEST_LOCK.lock();
+        // A caller that already holds the GIL (a test body, or a helper such
+        // as `with_unarmed_call_trace_walk`) blocks on the mutex with the GIL
+        // released, as an `ll_thread` lock acquire does around its external
+        // call (`rgil.release` / `rgil.acquire`). Blocking with the GIL held
+        // deadlocks against a sibling that holds the mutex and waits for it.
+        let lock = match WALKER_QMUT_HOOK_TEST_LOCK.try_lock() {
+            Some(lock) => lock,
+            None if majit_gc::rgil::am_i_holding_the_gil() => {
+                majit_gc::rgil::release();
+                let lock = WALKER_QMUT_HOOK_TEST_LOCK.lock();
+                majit_gc::rgil::acquire();
+                lock
+            }
+            None => WALKER_QMUT_HOOK_TEST_LOCK.lock(),
+        };
+        let gil = crate::TestGilGuard::acquire();
         let saved = majit_metainterp::host_hooks();
         majit_metainterp::publish_host_hooks(majit_metainterp::HostHooks {
             get_current_qmut_instance: Some(walker_test_get_current_qmut_instance),
             ..saved
         });
-        Self { saved, _lock: lock }
+        Self {
+            saved,
+            _gil: gil,
+            _lock: lock,
+        }
     }
 }
 
@@ -15024,6 +15269,7 @@ fn walker_test_get_current_qmut_instance(
 
 #[test]
 fn int_truediv_and_newfloat_jitcodes_are_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // intobject.py `_truediv` + `space.newfloat`: the `/` descent walks
     // `int_truediv`, which looks inside `newfloat`.  `fuse_boxing_alloc`
     // must have rewritten that constructor to `new_with_vtable` so the
@@ -15252,6 +15498,7 @@ fn newdict_is_the_pypy_empty_dict_leaf() {
 
 #[test]
 fn newcomplex_and_lane_getters_are_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // complexobject.py `descr__new__` allocates `W_ComplexObject(real, imag)`.
     // `complexwprop` then boxes one lane with `space.newfloat`. Both leaves
     // have to be their own jitcode: the `complex()` walk descends `newcomplex`,
@@ -15291,6 +15538,7 @@ fn newcomplex_and_lane_getters_are_the_pypy_leaf() {
 
 #[test]
 fn descr_get_tb_lineno_is_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pytraceback.py `descr_get_tb_lineno` / `get_lineno`: getfield the
     // slot, then `offset2lineno`, looked inside; its table walk
     // `location.py _offset2lineno` is a loop `look_inside_graph` refuses,
@@ -15335,6 +15583,7 @@ fn descr_get_tb_lineno_is_the_pypy_leaf() {
 
 #[test]
 fn descr_get_f_back_is_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyframe.py `fget_f_back` → `getnextframe_nohidden`. LOAD_ATTR of
     // `f_back` descends this graph instead of residualising `bh_load_attr_fn`.
     let path = "pyre_interpreter::pyframe::descr_get_f_back";
@@ -15356,6 +15605,7 @@ fn descr_get_f_back_is_the_pypy_leaf() {
 
 #[test]
 fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `space.newutf8` / `W_UnicodeObject.__init__` (`objspace.py` /
     // `unicodeobject.py`): field stores after `malloc_typed_managed`,
     // which `fuse_boxing_alloc` rewrites to `new_with_vtable`.
@@ -15451,6 +15701,7 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
 
 #[test]
 fn format_int_decimal_jitcode_is_the_fill_number_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `newformat.py` `format_int_or_long`: `ll_int2dec`, then
     // `_fill_number` (`n_lpadding` / `n_spadding` / `n_rpadding`), then
     // `space.newutf8`. Banks are int then ref, so
@@ -16174,6 +16425,7 @@ fn resume_py_pc_after_residual_live_fallthroughs_completed_load_attr() {
 /// and Converted at the same call still collapses to no level.
 #[test]
 fn zip_root_call_result_numbers_a_helper_section() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use pyre_interpreter::{compile_exec, w_code_new};
 
@@ -16384,6 +16636,7 @@ fn zip_root_call_result_numbers_a_helper_section() {
 /// remaining body does not reach a residual the blackhole cannot finish.
 #[test]
 fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let zip = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::zip_two_tuple_next",
     )
@@ -16450,6 +16703,7 @@ fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
 
 #[test]
 fn zip_two_tuple_first_stopped_strict_arm_remaining_body_is_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py` `opimpl_goto_if_not` records the guard and follows the
     // concrete arm. Remaining-body numbering of that arm (`bhimpl_goto_if_not`)
     // must finish: the StopIteration kind getfield lives in this helper
@@ -16492,6 +16746,7 @@ fn zip_two_tuple_first_stopped_strict_arm_remaining_body_is_runnable() {
 /// (`flatten.py`) is not a legal successor.
 #[test]
 fn kind_from_exc_switch_remaining_body_is_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jc = named_jitcode("kind_from_exc").expect("kind_from_exc must be a discovered jitcode");
     let index = jc
         .try_index()
@@ -16544,6 +16799,7 @@ fn helper_resume_scan_dump(index: usize, pc: usize) -> String {
 /// remaining body, must finish without an unresolved residual.
 #[test]
 fn pyerror_from_exc_object_remaining_body_is_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jc =
         crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::error::pyerror_from_exc_object")
             .or_else(|| named_jitcode("pyerror_from_exc_object"))
@@ -16602,6 +16858,7 @@ fn pyerror_from_exc_object_remaining_body_is_runnable() {
 /// `kind_from_exc` numbered-helper-guard collapse.
 #[test]
 fn zip_two_tuple_next_remaining_body_from_int_eq_is_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let zip = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::zip_two_tuple_next",
     )
@@ -16686,6 +16943,7 @@ fn zip_two_tuple_next_remaining_body_from_int_eq_is_runnable() {
 /// grow helper (bytes/ascii `getsubstruct`) would collapse that guard.
 #[test]
 fn orig_extend_from_tuple_resume_after_reserve_is_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let orig = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::type_methods::_orig_extend_from_tuple",
     )
@@ -16769,6 +17027,7 @@ fn recipe_consume_boxes_ref_color_is_not_slot_identity() {
 
 #[test]
 fn specialised_tuple_ii_new_jitcode_is_new_with_vtable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `makespecialisedtuple2` `Cls_ii` (`specialisedtupleobject.py`).
     // `fuse_boxing_alloc` rewrites `malloc_typed_managed` to
     // `new_with_vtable` plus the `value0` / `value1` stores.
@@ -16800,6 +17059,7 @@ fn specialised_tuple_ii_new_jitcode_is_new_with_vtable() {
 
 #[test]
 fn float_binop_leaves_are_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // floatobject.py `descr_add` after `_to_float`: `W_FloatObject(x + y)`.
     // The descent walks `_float_add`, which must contain the fused New.
     for (path, arith) in [
@@ -16847,6 +17107,7 @@ fn float_binop_leaves_are_the_pypy_leaf() {
 
 #[test]
 fn float_cmp_leaves_are_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // floatobject.py `_compare` after `_to_float`: `space.newbool(x ? y)`.
     for (path, arith) in [
         (
@@ -16898,6 +17159,7 @@ fn float_cmp_leaves_are_the_pypy_leaf() {
 #[cfg(feature = "pyre-module")]
 #[test]
 fn unary_neg_leaves_are_the_pypy_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
     for (path, arith) in [
         (
             "pyre_interpreter::objspace::descroperation::_int_neg",
@@ -17107,6 +17369,7 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
 
 #[test]
 fn append_journal_rollback_rewinds_length() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // #171 journal infra: a walked eager `list.append` grows the
     // concrete list at trace time (the fold records the array-op IR but
     // does not mutate), so a NON-commit walk must rewind the length,
@@ -17203,6 +17466,7 @@ fn list_append_journal_push_re_reads_owner_root_after_forward() {
 
 #[test]
 fn pop_end_journal_rollback_restores_item_and_length() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_object::listobject::{
         ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
     };
@@ -17230,6 +17494,7 @@ fn pop_end_journal_rollback_restores_item_and_length() {
 
 #[test]
 fn pop_end_journal_rollback_grows_shrunken_integer_backing() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `ll_pop_default` ends in `_ll_resize_le`. A 1-element Integer list
     // whose backing is at least 4 slots shrinks to the prebuilt empty array
     // (`capacity 0`). Rollback must `_ll_resize_ge` before the fast store
@@ -17263,6 +17528,7 @@ fn pop_end_journal_rollback_grows_shrunken_integer_backing() {
 
 #[test]
 fn pop_end_journal_rollback_grows_shrunken_object_backing() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Same shrink-then-reappend contract for Object storage: a 1-element
     // Object list with capacity >= 4 is left on the prebuilt empty items
     // block, so rollback must `_ll_resize_ge` before `ll_setitem_fast`.
@@ -17293,6 +17559,7 @@ fn pop_end_journal_rollback_grows_shrunken_object_backing() {
 
 #[test]
 fn pop_end_journal_rollback_after_strategy_switch() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_object::listobject::{
         ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
         w_list_uses_object_storage,
@@ -17321,6 +17588,7 @@ fn pop_end_journal_rollback_after_strategy_switch() {
 
 #[test]
 fn interleaved_append_pop_journal_rollback_restores_original() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_object::listobject::{
         ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
     };
@@ -17365,6 +17633,7 @@ fn interleaved_append_pop_journal_rollback_restores_original() {
 
 #[test]
 fn append_journal_rollback_rewinds_object_length() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // #171 object-append: the orthodox fold journals object-strategy
     // appends through the SAME `FBW_LIST_EFFECT_JOURNAL` as the int spec, so a
     // non-commit rollback must rewind the strategy-correct length — the
@@ -17437,6 +17706,7 @@ fn descr_pool_with_jitcode_adapters(pool_len: usize) -> Vec<DescrRef> {
 
 #[test]
 fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Core acceptance: caller's `inline_call_r_r/dR>r`
     // recurses into a synthetic callee jitcode whose body is
     // simply `ref_return r0`. The callee's ref_return surfaces as
@@ -17729,6 +17999,7 @@ fn sub_walk_ref_args_are_stamped_before_bank_allocation() {
 
 #[test]
 fn inline_call_subwalk_uses_heap_frames_past_the_old_host_stack_cap() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The retired recursive walker declined at depth 65.  Build a 96-frame
     // chain so this test can only finish when `run_sub_jitcode_walk` drives an
     // explicit heap stack and delivers each SubReturn to its parent CALL.
@@ -17821,6 +18092,7 @@ fn inline_call_subwalk_uses_heap_frames_past_the_old_host_stack_cap() {
 
 #[test]
 fn inline_call_r_i_writes_int_subreturn_into_caller_int_bank() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Acceptance: caller's `inline_call_r_i/dR>i`
     // recurses into a synthetic callee whose body is `int_return
     // r0` on the int bank. The callee's int_return surfaces as
@@ -17989,6 +18261,7 @@ fn inline_call_r_i_writes_int_subreturn_into_caller_int_bank() {
 /// check that path uses.
 #[test]
 fn write_int_reg_refuses_ref_resultbox() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let ref_box = tc.const_null();
     assert_eq!(tc.get_opref_type(ref_box), Some(Type::Ref));
@@ -18020,6 +18293,7 @@ fn write_int_reg_refuses_ref_resultbox() {
 #[test]
 #[should_panic(expected = "registers_i holds")]
 fn registers_i_store_panics_on_ref_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let ref_box = tc.const_null();
     assert_eq!(tc.get_opref_type(ref_box), Some(Type::Ref));
@@ -18040,6 +18314,7 @@ fn registers_i_store_panics_on_ref_box() {
 
 #[test]
 fn write_residual_call_result_to_dst_refuses_ref_into_int_bank() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let ref_box = tc.const_null();
     let sentinel = tc.const_int(0x22);
@@ -18067,6 +18342,7 @@ fn write_residual_call_result_to_dst_refuses_ref_into_int_bank() {
 
 #[test]
 fn inline_call_r_i_refuses_ref_subreturn() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Callee `ref_return r0` surfaces a Ref SubReturn. The caller's
     // `inline_call_r_i` dest is Int; dest-write must abort rather than
     // bind the Ref box into `registers_i`.
@@ -18150,6 +18426,7 @@ fn inline_call_r_i_refuses_ref_subreturn() {
 
 #[test]
 fn inline_call_ir_r_populates_callee_int_and_ref_banks() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Acceptance: caller's `inline_call_ir_r/dIR>r` carries
     // both an I-list and an R-list. The callee's int + ref register
     // banks must both be populated (RPython
@@ -18256,6 +18533,7 @@ fn inline_call_ir_r_populates_callee_int_and_ref_banks() {
 
 #[test]
 fn compare_tag_inline_call_records_no_binary_exception_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Flatten lowers `x is y` to `inline_call_ir_r` of
     // `compare_value_from_tag` with COMPARE tag 8, which sits in the same
     // I-list slot a `binary_value_from_tag` call uses for its BINARY tag.
@@ -18372,6 +18650,7 @@ fn compare_tag_inline_call_records_no_binary_exception_guard() {
 
 #[test]
 fn inline_call_irf_r_populates_all_three_kind_banks() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Acceptance: caller's `inline_call_irf_r/dIRF>r`
     // carries an I-list, R-list, AND F-list. Smoke test: callee
     // body is `ref_return r0` — the caller's R-list arg propagates
@@ -18484,6 +18763,7 @@ fn inline_call_irf_r_populates_all_three_kind_banks() {
 
 #[test]
 fn inline_call_ir_int_arity_overflow_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Per-bank arity check — providing more I-args than
     // the callee declared `num_regs_i` slots surfaces
     // `InlineCallIntArityMismatch`. The Ref-bank check is covered
@@ -18578,6 +18858,7 @@ fn inline_call_ir_int_arity_overflow_surfaces_typed_error() {
 
 #[test]
 fn inline_call_recursion_propagates_subraise_from_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Top-level uncaught SubRaise: callee's `raise/r` surfaces as
     // `SubRaise { exc }` to the caller's inline_call handler. With
     // no caller-side `catch_exception/L` and is_top_level=true on
@@ -18691,6 +18972,7 @@ fn inline_call_recursion_propagates_subraise_from_callee() {
 
 #[test]
 fn inline_call_with_unresolvable_descr_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Descr at the inline_call's d-slot must implement
     // `JitCodeDescr`. A `FailDescr` placeholder doesn't, so the
     // walker surfaces `ExpectedJitCodeDescr`.
@@ -18745,6 +19027,7 @@ fn inline_call_with_unresolvable_descr_surfaces_typed_error() {
 
 #[test]
 fn inline_call_with_missing_sub_jitcode_lookup_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Descr resolves to JitCodeDescr but lookup returns
     // None — surface `SubJitCodeNotFound`.
     let inline_byte = *insns_opname_to_byte()
@@ -18799,6 +19082,7 @@ fn inline_call_with_missing_sub_jitcode_lookup_surfaces_typed_error() {
 
 #[test]
 fn step_through_live_opcode_advances_by_offset_size() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live_byte = *insns_opname_to_byte()
         .get("live/")
         .expect("`live/` must be in insns table");
@@ -18847,6 +19131,7 @@ fn step_through_live_opcode_advances_by_offset_size() {
 
 #[test]
 fn step_through_ref_return_records_finish_with_descr_and_correct_arg() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Top-level `ref_return/r` stashes the Finish payload for
     // `full_body_walk_trace` (the compile consumer records the FINISH
     // from `finish_args`), and the `reg` byte selects the correct
@@ -18915,6 +19200,7 @@ fn step_through_ref_return_records_finish_with_descr_and_correct_arg() {
 
 #[test]
 fn ref_return_with_out_of_range_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let ret_byte = *insns_opname_to_byte()
         .get("ref_return/r")
         .expect("`ref_return/r` must be in insns table");
@@ -18966,6 +19252,7 @@ fn ref_return_with_out_of_range_register_surfaces_typed_error() {
 
 #[test]
 fn raise_with_unwritten_register_surfaces_register_read_unbound() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A jitcode whose `raise/r` names a Ref register no op ever writes leaves
     // that slot at its `[None] * num_regs` initial value.  Carrying the
     // `OpRef::NONE` into the trace produced `Finish(_)` against
@@ -19023,6 +19310,7 @@ fn raise_with_unwritten_register_surfaces_register_read_unbound() {
 
 #[test]
 fn step_through_int_return_records_finish_with_int_descr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `int_return/i` mirrors `ref_return/r` on the int bank.
     // Top-level re-boxes the int for the Type::Ref portal exit
     // (`wrapint` = NEW_WITH_VTABLE + SETFIELD_GC) and stashes the
@@ -19108,6 +19396,7 @@ fn step_through_int_return_records_finish_with_int_descr() {
 
 #[test]
 fn step_through_int_return_subwalk_surfaces_subreturn_some() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // nested `int_return/i` propagates SubReturn{Some(value)}
     // — same shape as `ref_return/r` sub-walk. RPython
     // `pyjitpl.py finishframe → popframe` returns control to
@@ -19171,6 +19460,7 @@ fn step_through_int_return_subwalk_surfaces_subreturn_some() {
 
 #[test]
 fn step_through_void_return_stashes_void_finish_payload() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Top-level `void_return/` is the VOID portal exit (RPython
     // `pyjitpl.py compile_done_with_this_frame`, the
     // `result_type == VOID` branch — `exits = []`,
@@ -19237,6 +19527,7 @@ fn step_through_void_return_stashes_void_finish_payload() {
 
 #[test]
 fn step_through_void_return_subwalk_surfaces_subreturn_none() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // nested `void_return/` propagates SubReturn{None} —
     // RPython `pyjitpl.py opimpl_void_return → finishframe(None)`.
     // The caller's `inline_call_*_v` variant (when one exists) does
@@ -19294,6 +19585,7 @@ fn step_through_void_return_subwalk_surfaces_subreturn_none() {
 
 #[test]
 fn raise_with_out_of_range_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `raise/r` reads its operand for OOR validation
     // even though recording is deferred. Catches the same classes
     // of assembler bugs `ref_return/r` does.
@@ -19348,6 +19640,7 @@ fn raise_with_out_of_range_register_surfaces_typed_error() {
 
 #[test]
 fn step_through_goto_jumps_to_label_target() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `goto/L` reads its three-byte LE label and the walker
     // returns Continue at the label target, not the linear next pc.
     // RPython `blackhole.py bhimpl_goto(target): return target`.
@@ -19406,6 +19699,7 @@ fn step_through_goto_jumps_to_label_target() {
 
 #[test]
 fn step_through_goto_handles_high_byte_of_label() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Confirm the LE decode reads all three bytes (regression guard for
     // accidentally treating L as a single byte or as two).
     let goto_byte = *insns_opname_to_byte()
@@ -19453,6 +19747,7 @@ fn step_through_goto_handles_high_byte_of_label() {
 
 #[test]
 fn finishframe_lookahead_distinguishes_catch_rvmprof_and_nomatch() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `finishframe_lookahead_at` must mirror RPython
     // `pyjitpl.py finishframe_exception` line-by-line —
     // sequential `catch_exception/L` then `rvmprof_code/ii` then
@@ -19506,6 +19801,7 @@ fn finishframe_lookahead_distinguishes_catch_rvmprof_and_nomatch() {
 
 #[test]
 fn step_through_catch_exception_with_active_exception_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // RPython `pyjitpl.py opimpl_catch_exception`:
     //   assert not self.metainterp.last_exc_value
     // Reaching catch_exception/L on the normal walk path with
@@ -19565,6 +19861,7 @@ fn step_through_catch_exception_with_active_exception_surfaces_typed_error() {
 
 #[test]
 fn step_through_catch_exception_advances_past_label_operand() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `catch_exception/L` records nothing on the normal
     // walk (RPython `pyjitpl.py opimpl_catch_exception` is
     // an `assert not last_exc_value` only) and the walker advances
@@ -19623,6 +19920,7 @@ fn step_through_catch_exception_advances_past_label_operand() {
 
 #[test]
 fn step_through_raise_records_outermost_finish_and_terminates() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // RPython `pyjitpl.py opimpl_raise` →
     // `finishframe_exception` (outermost-frame branch) →
     // `compile_exit_frame_with_exception` records
@@ -19703,6 +20001,7 @@ fn step_through_raise_records_outermost_finish_and_terminates() {
 
 #[test]
 fn top_level_raise_settles_the_vable_token() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py compile_exit_frame_with_exception` opens with
     // `store_token_in_vable()`, the same as `compile_done_with_this_frame`.
     // The exit therefore leaves a lazy, armed token rather than eagerly
@@ -19812,6 +20111,7 @@ fn top_level_raise_settles_the_vable_token() {
 
 #[test]
 fn raise_r_emits_guard_class_when_concrete_exc_pinned_in_shadow() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The concrete shadow is mutable and
     // tracked by every `registers_r[dst]` write
     // ([`write_ref_reg`]), so a `raise/r` reading the shadow finds
@@ -19925,6 +20225,7 @@ fn raise_r_emits_guard_class_when_concrete_exc_pinned_in_shadow() {
 
 #[test]
 fn step_through_reraise_at_top_level_records_outermost_finish() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `reraise/` mirrors `raise/r` for the top-level
     // frame — it records `FINISH(last_exc_value,
     // exit_frame_with_exception_descr_ref)`. RPython parity:
@@ -20010,6 +20311,7 @@ fn step_through_reraise_at_top_level_records_outermost_finish() {
 
 #[test]
 fn step_through_reraise_without_last_exc_value_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // RPython `pyjitpl.py opimpl_reraise`:
     //   assert self.metainterp.last_exc_value
     // — reaching `reraise` without an active exception is a
@@ -20059,6 +20361,7 @@ fn step_through_reraise_without_last_exc_value_surfaces_typed_error() {
 
 #[test]
 fn raise_at_top_level_populates_last_exc_value_before_finish() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `raise/r` at top-level records FINISH and *also*
     // sets `ctx.last_exc_value` (RPython `pyjitpl.py`). The
     // post-condition matters because a future opcode in a
@@ -20114,6 +20417,7 @@ fn raise_at_top_level_populates_last_exc_value_before_finish() {
 
 #[test]
 fn inline_call_subraise_jumps_to_caller_catch_exception_target() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Acceptance: callee's `raise/r` surfaces SubRaise to
     // the caller; caller's inline_call SubRaise arm probes
     // `op.next_pc` for `live/` + `catch_exception/L`, finds it,
@@ -20250,6 +20554,7 @@ fn inline_call_subraise_jumps_to_caller_catch_exception_target() {
 
 #[test]
 fn inline_call_subraise_without_caller_catch_bubbles_up_in_subwalk() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Sub-walk SubRaise propagation: when the caller is itself a sub-walk
     // (`is_top_level=false`) and SubRaise reaches its `walk()`
     // loop with no `catch_exception/L` match, the loop returns
@@ -20360,6 +20665,7 @@ fn inline_call_subraise_without_caller_catch_bubbles_up_in_subwalk() {
 
 #[test]
 fn step_through_int_copy_advances_past_operand_bytes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `int_copy/i>i` reads the src `i` operand for OOR
     // validation, advances past 2 operand bytes, records nothing.
     // Dst writeback (`registers_i[dst] = registers_i[src]`) is
@@ -20422,6 +20728,7 @@ fn step_through_int_copy_advances_past_operand_bytes() {
 
 #[test]
 fn int_copy_writes_src_value_into_dst_register() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Verify the dst writeback half of `int_copy/i>i`. The src
     // and dst slots must hold *different* OpRefs going in so the
     // assertion catches an accidental no-op.
@@ -20485,6 +20792,7 @@ fn int_copy_writes_src_value_into_dst_register() {
 
 #[test]
 fn int_copy_with_out_of_range_dst_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // dst byte indexes past `registers_i`; src is in range so the
     // src read succeeds and the dst write surfaces the OOR.
     let int_copy_byte = *insns_opname_to_byte()
@@ -20539,6 +20847,7 @@ fn int_copy_with_out_of_range_dst_register_surfaces_typed_error() {
 
 #[test]
 fn int_copy_with_out_of_range_src_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // src OOR validation parity with `raise/r`. Bank tag
     // is `"i"` to disambiguate from the Ref-bank OOR error.
     let int_copy_byte = *insns_opname_to_byte()
@@ -20610,6 +20919,7 @@ fn int_copy_with_out_of_range_src_register_surfaces_typed_error() {
 // prerequisite.
 #[test]
 fn step_through_ref_copy_advances_past_operand_bytes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `ref_copy/r>r` Ref-bank sibling of `int_copy/i>i`.
     // Same operand layout `r>r`: 1B src + 1B dst, no IR op recorded.
     let ref_copy_byte = *insns_opname_to_byte()
@@ -20667,6 +20977,7 @@ fn step_through_ref_copy_advances_past_operand_bytes() {
 
 #[test]
 fn ref_copy_writes_src_value_into_dst_register() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Verify the dst writeback half of `ref_copy/r>r`.
     let ref_copy_byte = *insns_opname_to_byte()
         .get("ref_copy/r>r")
@@ -20728,6 +21039,7 @@ fn ref_copy_writes_src_value_into_dst_register() {
 
 #[test]
 fn ref_copy_with_out_of_range_dst_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let ref_copy_byte = *insns_opname_to_byte()
         .get("ref_copy/r>r")
         .expect("`ref_copy/r>r` must be in insns table");
@@ -20780,6 +21092,7 @@ fn ref_copy_with_out_of_range_dst_register_surfaces_typed_error() {
 
 #[test]
 fn ref_copy_with_out_of_range_src_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let ref_copy_byte = *insns_opname_to_byte()
         .get("ref_copy/r>r")
         .expect("`ref_copy/r>r` must be in insns table");
@@ -20831,6 +21144,7 @@ fn ref_copy_with_out_of_range_src_register_surfaces_typed_error() {
 
 #[test]
 fn ref_copy_of_unbound_register_leaves_dest_unbound() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py _opimpl_any_copy` / `copy_constants` `MissingValue`:
     // copying a never-written register is legal; dest holds the missing
     // value. A later op that consumes dest still raises
@@ -20994,6 +21308,7 @@ fn drive_int_binop(opname: &str, expected_opcode: majit_ir::OpCode) {
 
 #[test]
 fn int_binop_records_opcode_with_both_operands_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases = [
         ("int_add", "int_add/ii>i", majit_ir::OpCode::IntAdd),
         ("int_sub", "int_sub/ii>i", majit_ir::OpCode::IntSub),
@@ -21040,6 +21355,7 @@ fn int_binop_records_opcode_with_both_operands_and_writes_dst() {
 /// stamps the compare from `box.getint()`.
 #[test]
 fn uint_lt_stamps_result_from_int_register_shadow() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("uint_lt/ii>i")
         .expect("`uint_lt/ii>i` must be in insns table");
@@ -21198,6 +21514,7 @@ fn drive_int_between(
 /// the destination must hold the folded ConstInt result.
 #[test]
 fn int_between_const_inputs_with_unit_width_takes_inteq_fast_path() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (ops, dst_post, _) = drive_int_between(
         BetweenOperand::ConstInt(5),
         BetweenOperand::ConstInt(7),
@@ -21220,6 +21537,7 @@ fn int_between_const_inputs_with_unit_width_takes_inteq_fast_path() {
 /// folded UINT_LT result.
 #[test]
 fn int_between_const_inputs_with_wide_range_takes_uintlt_generic_path() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (ops, dst_post, _) = drive_int_between(
         BetweenOperand::ConstInt(5),
         BetweenOperand::ConstInt(7),
@@ -21247,6 +21565,7 @@ fn int_between_const_inputs_with_wide_range_takes_uintlt_generic_path() {
 /// boxes carry different live values.
 #[test]
 fn int_between_non_const_inputs_observing_unit_width_takes_generic_path() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (ops, _, _) = drive_int_between(
         BetweenOperand::NonConstWithConcrete(5),
         BetweenOperand::NonConstWithConcrete(7),
@@ -21332,6 +21651,7 @@ fn drive_float_binop(opname: &str, expected_opcode: majit_ir::OpCode) {
 
 #[test]
 fn float_binop_records_opcode() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases = [
         ("float_add", "float_add/ff>f", majit_ir::OpCode::FloatAdd),
         ("float_sub", "float_sub/ff>f", majit_ir::OpCode::FloatSub),
@@ -21412,6 +21732,7 @@ fn drive_float_unop(opname: &str, expected_opcode: majit_ir::OpCode) {
 
 #[test]
 fn float_unop_records_opcode_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases = [
         ("float_neg", "float_neg/f>f", majit_ir::OpCode::FloatNeg),
         ("float_abs", "float_abs/f>f", majit_ir::OpCode::FloatAbs),
@@ -21482,6 +21803,7 @@ fn drive_int_unop(opname: &str, expected_opcode: majit_ir::OpCode) {
 
 #[test]
 fn int_unop_records_opcode() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases = [
         ("int_neg", "int_neg/i>i", majit_ir::OpCode::IntNeg),
         ("int_invert", "int_invert/i>i", majit_ir::OpCode::IntInvert),
@@ -21504,6 +21826,7 @@ fn int_unop_records_opcode() {
 /// the arm exists rather than only that the recorded op is right.
 #[test]
 fn int_is_zero_records_intiszero() {
+    let _test_gil = crate::TestGilGuard::acquire();
     drive_int_unop("int_is_zero/i>i", majit_ir::OpCode::IntIsZero);
 }
 
@@ -21513,11 +21836,13 @@ fn int_is_zero_records_intiszero() {
 /// answers `DispatchError::UnsupportedOpname` and aborts the trace.
 #[test]
 fn int_force_ge_zero_records_intforcegezero() {
+    let _test_gil = crate::TestGilGuard::acquire();
     drive_int_unop("int_force_ge_zero/i>i", majit_ir::OpCode::IntForceGeZero);
 }
 
 #[test]
 fn int_same_as_is_eliminated_from_generated_insns_table() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // RPython `jtransform.py rewrite_op_same_as` removes
     // `same_as` before assembly. The walker keeps a handler arm for
     // forward-prep, but the production insns table should not contain
@@ -21597,6 +21922,7 @@ fn drive_ptr_compare(opname: &str, expected_opcode: majit_ir::OpCode) {
 
 #[test]
 fn ptr_compare_records_opcode_into_int_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases = [
         ("ptr_eq", "ptr_eq/rr>i", majit_ir::OpCode::PtrEq),
         ("ptr_ne", "ptr_ne/rr>i", majit_ir::OpCode::PtrNe),
@@ -21619,6 +21945,7 @@ fn ptr_compare_records_opcode_into_int_dst() {
 
 #[test]
 fn ptr_eq_folds_two_distinct_const_refs_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `execute_and_record` const-folds a pure op whose operands are all
     // `Const`; two distinct const refs answer `is` (PtrEq -> false) at trace
     // time without a recorded PTR_EQ.
@@ -21650,6 +21977,7 @@ fn ptr_eq_folds_two_distinct_const_refs_without_recording() {
 
 #[test]
 fn int_binop_folds_two_const_int_operands_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `execute_and_record` const-folds a pure op whose operands are all
     // `Const` (`_all_constants` short-circuit) — the int binop loop routes
     // through `self.execute`, so an all-const `int_add` never records.
@@ -21679,6 +22007,7 @@ fn int_binop_folds_two_const_int_operands_without_recording() {
 
 #[test]
 fn int_unop_folds_a_const_int_operand_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The unary loop (`int_neg` / `int_invert` / `int_is_true`) also routes
     // through `self.execute`, so a `Const` operand folds without recording.
     let byte = *insns_opname_to_byte()
@@ -21753,6 +22082,7 @@ fn run_float_step(
 
 #[test]
 fn float_binop_folds_two_const_float_operands_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("float_add/ff>f")
         .expect("`float_add/ff>f` must be in insns table");
@@ -21779,6 +22109,7 @@ fn float_binop_folds_two_const_float_operands_without_recording() {
 
 #[test]
 fn float_unop_folds_a_const_float_operand_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("float_neg/f>f")
         .expect("`float_neg/f>f` must be in insns table");
@@ -21804,6 +22135,7 @@ fn float_unop_folds_a_const_float_operand_without_recording() {
 
 #[test]
 fn float_compare_folds_two_const_float_operands_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("float_lt/ff>i")
         .expect("`float_lt/ff>i` must be in insns table");
@@ -21831,6 +22163,7 @@ fn float_compare_folds_two_const_float_operands_without_recording() {
 
 #[test]
 fn fused_float_compare_folds_const_operands_without_guards() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The fused float compares route their condbox through
     // `self.execute(rop.FLOAT_*, b1, b2)` — all-const operands fold and the
     // `Const` condbox emits no guard.
@@ -21854,6 +22187,7 @@ fn fused_float_compare_folds_const_operands_without_guards() {
 
 #[test]
 fn profiler_counts_ops_and_recorded_ops_like_execute_and_record() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `execute_and_record` counts `OPS` before the `_all_constants` fold
     // and `_record_helper` adds `RECORDED_OPS` only when the op records;
     // the `b1 is b2` fast path returns before `self.execute` and counts
@@ -21902,6 +22236,7 @@ fn profiler_counts_ops_and_recorded_ops_like_execute_and_record() {
 
 #[test]
 fn float_add_with_out_of_range_src_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("float_add/ff>f")
         .expect("`float_add/ff>f` must be in insns table");
@@ -21953,6 +22288,7 @@ fn float_add_with_out_of_range_src_register_surfaces_typed_error() {
 
 #[test]
 fn int_add_with_out_of_range_src_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // OOR validation parity with int_copy. Bank tag = "i".
     let byte = *insns_opname_to_byte()
         .get("int_add/ii>i")
@@ -22005,6 +22341,7 @@ fn int_add_with_out_of_range_src_register_surfaces_typed_error() {
 
 #[test]
 fn int_add_with_out_of_range_dst_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // src reads succeed, dst write surfaces OOR. Catches the
     // reverse-direction encoding bugs the src-only test misses.
     let byte = *insns_opname_to_byte()
@@ -22059,6 +22396,7 @@ fn int_add_with_out_of_range_dst_register_surfaces_typed_error() {
 
 #[test]
 fn unsupported_opname_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A NEITHER key: the assembler can emit the byte, the walker has no
     // arm, and `dispatch_step` surfaces `UnsupportedOpname`.
     let opname = "check_neg_index/rid>i";
@@ -22106,6 +22444,7 @@ fn unsupported_opname_surfaces_typed_error() {
 
 #[test]
 fn new_array_id_records_new_array() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "new_array/id>r";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -22156,6 +22495,7 @@ fn new_array_id_records_new_array() {
 
 #[test]
 fn canonical_cond_record_keys_have_walker_arms() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Assembler emit now publishes these four keys. The production
     // walker must decode them; UnsupportedOpname here would abort a
     // `conditional_call_elidable!` / `record_known_result!` trace.
@@ -22185,6 +22525,7 @@ fn canonical_cond_record_keys_have_walker_arms() {
 
 #[test]
 fn strlen_and_strgetitem_keys_have_walker_arms() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The startswith/endswith wrapper walk emits these three keys.
     // UnsupportedOpname here aborts look-inside and leaves the residual
     // call as a black box (401-guard census).
@@ -22241,6 +22582,7 @@ fn run_keyed_step(
 
 #[test]
 fn newstr_strsetitem_copystrcontent_record_their_operands() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py opimpl_newstr` / `opimpl_strsetitem` /
     // `opimpl_copystrcontent`: each form records its op over the decoded
     // operands, `c` bytes as ConstInt.  `execute` runs the store first, so
@@ -22367,6 +22709,7 @@ fn newstr_strsetitem_copystrcontent_record_their_operands() {
 
 #[test]
 fn strsetitem_and_copystrcontent_decline_a_store_they_cannot_run() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `execute` runs the store before the op is recorded.  A string with no
     // concrete value, or a range outside the buffer, declines without
     // recording anything.
@@ -22423,6 +22766,7 @@ fn strsetitem_and_copystrcontent_decline_a_store_they_cannot_run() {
 /// returns `self.execute(rop.PTR_NE, box, CONST_NULL)`.
 #[test]
 fn ptr_nonzero_records_ptrne_with_box_and_null() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "ptr_nonzero/r>i";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -22508,6 +22852,7 @@ fn ptr_nonzero_records_ptrne_with_box_and_null() {
 
 #[test]
 fn ptr_nullity_folds_a_const_box_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `execute(PTR_NE, box, CONST_NULL)` has all-`Const` operands when
     // `box` is a `Const` — `_all_constants` folds the nullity answer
     // without recording.
@@ -22552,6 +22897,7 @@ fn ptr_nullity_folds_a_const_box_without_recording() {
 
 #[test]
 fn cast_int_to_float_folds_a_const_int_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("cast_int_to_float/i>f")
         .expect("`cast_int_to_float/i>f` must be in insns table");
@@ -22573,6 +22919,7 @@ fn cast_int_to_float_folds_a_const_int_without_recording() {
 
 #[test]
 fn cast_float_to_int_folds_a_const_float_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("cast_float_to_int/f>i")
         .expect("`cast_float_to_int/f>i` must be in insns table");
@@ -22594,6 +22941,7 @@ fn cast_float_to_int_folds_a_const_float_without_recording() {
 
 #[test]
 fn cast_float_to_singlefloat_folds_a_const_float_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("cast_float_to_singlefloat/f>i")
         .expect("`cast_float_to_singlefloat/f>i` must be in insns table");
@@ -22615,6 +22963,7 @@ fn cast_float_to_singlefloat_folds_a_const_float_without_recording() {
 
 #[test]
 fn cast_singlefloat_to_float_folds_a_const_int_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("cast_singlefloat_to_float/i>f")
         .expect("`cast_singlefloat_to_float/i>f` must be in insns table");
@@ -22637,6 +22986,7 @@ fn cast_singlefloat_to_float_folds_a_const_int_without_recording() {
 
 #[test]
 fn singlefloat_cast_round_trip_folds_1_5_and_rounds_0_1() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let to_sf = *insns_opname_to_byte()
         .get("cast_float_to_singlefloat/f>i")
         .expect("`cast_float_to_singlefloat/f>i` must be in insns table");
@@ -22676,6 +23026,7 @@ fn singlefloat_cast_round_trip_folds_1_5_and_rounds_0_1() {
 /// a no-op whose stale destination can be consumed later.
 #[test]
 fn abort_result_r_stops_the_walk() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "abort/>r";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -22730,6 +23081,7 @@ fn abort_result_r_stops_the_walk() {
 /// implement_guard_value`.
 #[test]
 fn ref_guard_value_records_guardvalue_with_concrete_constant() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "ref_guard_value/r";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -22818,6 +23170,7 @@ fn ref_guard_value_records_guardvalue_with_concrete_constant() {
 /// (`executor.py constant_from_op`).
 #[test]
 fn walker_implement_guard_value_mints_const_ref_for_a_ref_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let concrete_ptr: usize = 0xfeed_face;
     let source = tc.const_ref(concrete_ptr as i64);
@@ -22881,6 +23234,7 @@ fn walker_implement_guard_value_mints_const_ref_for_a_ref_box() {
 /// constant_from_op` mints `ConstPtr` including NULL).
 #[test]
 fn walker_implement_guard_value_mints_const_ref_for_a_null_ref_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let source = tc.const_ref(0);
     let value_opref = tc.record_op(majit_ir::OpCode::SameAsR, &[source]);
@@ -22940,6 +23294,7 @@ fn walker_implement_guard_value_mints_const_ref_for_a_null_ref_box() {
 /// (`GcRef::NULL`). Unknown is `GcRef::NO_CONCRETE`, not bits 0.
 #[test]
 fn ref_guard_value_records_guardvalue_for_a_null_ref() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "ref_guard_value/r";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -23021,6 +23376,7 @@ fn ref_guard_value_records_guardvalue_for_a_null_ref() {
 /// through the same bank-parameterized body as the Ref and Float variants.
 #[test]
 fn int_guard_value_records_guardvalue_with_concrete_constant() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "int_guard_value/i";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -23106,6 +23462,7 @@ fn int_guard_value_records_guardvalue_with_concrete_constant() {
 /// (`pyjitpl.py if isinstance(box, Const): return box`).
 #[test]
 fn ref_guard_value_on_const_records_nothing() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let opname = "ref_guard_value/r";
     let byte = *insns_opname_to_byte()
         .get(opname)
@@ -23167,6 +23524,7 @@ fn ref_guard_value_on_const_records_nothing() {
 
 #[test]
 fn step_through_residual_call_r_r_records_callr_with_descr_and_args() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `residual_call_r_r/iRd>r` records `OpCode::CallR`
     // with `[funcptr, ...args]` and `descr=descr_refs[d]`. RPython
     // `pyjitpl.py _opimpl_residual_call1` →
@@ -23439,6 +23797,7 @@ fn run_symbolic_box_str_dispatch(
 
 #[test]
 fn symbolic_box_str_constant_residual_folds_before_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (outcome, opcodes, dst_value, dst_is_constant, expected_ptr) =
         run_symbolic_box_str_dispatch(SymbolicBoxStrArg::InternedStr);
 
@@ -23460,6 +23819,7 @@ fn symbolic_box_str_constant_residual_folds_before_recording() {
 
 #[test]
 fn symbolic_box_str_constant_residual_folds_prebuilt_storage() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (outcome, opcodes, dst_value, dst_is_constant, expected_ptr) =
         run_symbolic_box_str_dispatch(SymbolicBoxStrArg::StoragePayload);
 
@@ -23481,6 +23841,7 @@ fn symbolic_box_str_constant_residual_folds_prebuilt_storage() {
 
 #[test]
 fn symbolic_box_str_constant_residual_declines_unsafe_arguments() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
         "pyre_object",
         "unicodeobject",
@@ -23539,6 +23900,7 @@ fn call_descr_with_oopspec(
 
 #[test]
 fn residual_call_r_r_with_elidable_cannot_raise_records_callpurer_no_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // RPython parity: `do_residual_call` (pyjitpl.py) reads
     // `effectinfo.check_is_elidable()` + `effectinfo.check_can_raise()`,
     // then `execute_varargs(rop.CALL_R, ..., exc, pure)`. With
@@ -23711,6 +24073,7 @@ fn execute_may_force_via_hook(
 
 #[test]
 fn elidable_or_memoryerror_call_executes_and_stamps_its_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `MIFrame.execute_varargs` runs the helper first. Every argument is a
     // `Const` and the call does not raise, so `record_result_of_call_pure`
     // cuts the `CALL_PURE_I` back out and the result is the constant.
@@ -23859,6 +24222,7 @@ fn run_elidable_can_raise_residual(
 /// `exc = exc and not isinstance(op, Const)`.
 #[test]
 fn elidable_can_raise_call_follows_record_result_of_call_pure() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Every argbox a `Const` and no raise: the call is cut back out, the
     // result is the constant, and no `GUARD_NO_EXCEPTION` is owed.
     let mut tc = fresh_trace_ctx();
@@ -23917,6 +24281,7 @@ fn may_force_call_i_fixture(tc: &mut TraceCtx) -> ([OpRef; 3], DescrRef) {
 
 #[test]
 fn authoritative_walker_executes_may_force_call_and_stamps_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let (allboxes, descr) = may_force_call_i_fixture(&mut tc);
     let regs_i: Vec<OpRef> = Vec::new();
@@ -23967,6 +24332,7 @@ fn authoritative_walker_executes_may_force_call_and_stamps_result() {
 
 #[test]
 fn non_authoritative_walker_does_not_execute_may_force_call() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let (allboxes, descr) = may_force_call_i_fixture(&mut tc);
     let ops_before = tc.num_ops();
@@ -24036,6 +24402,7 @@ extern "C" fn raises_for_walker_test() -> i64 {
 
 #[test]
 fn authoritative_walker_transcribes_may_force_raise_to_last_exc() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let funcbox =
         tc.const_int(pyre_interpreter::residual_word_addr!(0, raises_for_walker_test,) as i64);
@@ -24152,6 +24519,7 @@ fn bind_fake_vable(tc: &mut TraceCtx, buf: &mut [u8]) {
 
 #[test]
 fn may_force_with_active_vable_executes_and_clears_token() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let mut vable_buf = vec![0u8; 65536];
     bind_fake_vable(&mut tc, &mut vable_buf);
@@ -24228,6 +24596,7 @@ extern "C" fn forces_vable_for_walker_test(a: i64, b: i64) -> i64 {
 
 #[test]
 fn may_force_vable_escape_surfaces_typed_abort() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let mut vable_buf = vec![0u8; 65536];
     bind_fake_vable(&mut tc, &mut vable_buf);
@@ -24312,6 +24681,7 @@ extern "C" fn forces_folded_vref_for_release_gil(a: i64, b: i64) -> i64 {
 /// that call.
 #[test]
 fn release_gil_forcing_stores_precede_call() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let mut vable_buf = vec![0u8; 65536];
     let ancestor_buf = vec![0u8; 65536];
@@ -24526,6 +24896,7 @@ fn drive_residual_call_ir_i(
 /// are not separable after the call returns.
 #[test]
 fn ordinary_call_i_executes_then_records_the_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
     CALL_I_DISPATCH_RUNS.swap(0, std::sync::atomic::Ordering::SeqCst);
     let (mut tc, dst, new_ops) = drive_residual_call_ir_i(
         counted_add2_call_i,
@@ -24559,6 +24930,7 @@ fn ordinary_call_i_executes_then_records_the_result() {
 /// `TraceCtx` in majit-metainterp, so this crate cannot read it either way.
 #[test]
 fn call_pure_i_all_const_executes_once_and_cuts_the_call() {
+    let _test_gil = crate::TestGilGuard::acquire();
     CALL_PURE_CONST_DISPATCH_RUNS.swap(0, std::sync::atomic::Ordering::SeqCst);
     let (mut tc, dst, new_ops) = drive_residual_call_ir_i(
         counted_add2_call_pure_const,
@@ -24586,6 +24958,7 @@ fn call_pure_i_all_const_executes_once_and_cuts_the_call() {
 /// majit-metainterp and has no getter this crate can call.
 #[test]
 fn call_pure_i_nonconst_records_one_call_with_the_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
     CALL_PURE_NONCONST_DISPATCH_RUNS.swap(0, std::sync::atomic::Ordering::SeqCst);
     let (mut tc, dst, new_ops) = drive_residual_call_ir_i(
         counted_add2_call_pure_nonconst,
@@ -24659,6 +25032,7 @@ fn with_call_pure_walk<R>(
 /// writeback, applied to the live boxes the fold reads.
 #[test]
 fn call_pure_r_all_const_folded_const_is_the_forwarded_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     const ARG: usize = 0x9B_0000_1000;
     const ARG_TO: usize = ARG + 0x80;
     const RES: usize = 0x9B_0000_2000;
@@ -24858,6 +25232,7 @@ fn run_not_in_trace(
 
 #[test]
 fn not_in_trace_normal_return_executes_concretely_and_records_no_ir() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `do_not_in_trace_call` (pyjitpl.py) runs the callee through
     // `execute_varargs` and returns `None`, so `do_residual_call` hands its
     // caller no result box and the history never grows: "the trace doesn't
@@ -24884,6 +25259,7 @@ fn not_in_trace_normal_return_executes_concretely_and_records_no_ir() {
 
 #[test]
 fn not_in_trace_raise_switches_to_blackhole_and_records_no_ir() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyjitpl.py: "cannot trace this!  it raises, so we have to follow the
     // exception-catching path, but the trace doesn't contain the call at
     // all" — `SwitchToBlackhole(Counters.ABORT_ESCAPE,
@@ -24912,6 +25288,7 @@ fn not_in_trace_raise_switches_to_blackhole_and_records_no_ir() {
 
 #[test]
 fn not_in_trace_with_a_destination_bank_stays_fail_loud() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `jtransform.py` refuses to emit a `jit.not_in_trace` call whose result
     // is not `lltype.Void`, so only the `residual_call_*_v` spellings can
     // carry this oopspec. A destination bank here is a codewriter invariant
@@ -24932,6 +25309,7 @@ fn not_in_trace_with_a_destination_bank_stays_fail_loud() {
 
 #[test]
 fn jit_force_virtual_without_vinfo_falls_through() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py _do_jit_force_virtual`: no virtualizable_info and no
     // greenfield_info returns None, then `do_residual_call` records
     // CALL_MAY_FORCE.
@@ -24984,6 +25362,7 @@ fn jit_force_virtual_without_vinfo_falls_through() {
 
 #[test]
 fn jit_force_virtual_identity_returns_standard_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py _do_jit_force_virtual`: `if standard_box is vref_box:
     // return vref_box`.
     let mut tc = fresh_trace_ctx();
@@ -25042,6 +25421,7 @@ fn jit_force_virtual_identity_returns_standard_box() {
 
 #[test]
 fn jit_force_virtual_wrong_arity_fails_loud() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyjitpl.py `_do_jit_force_virtual`: `assert len(allboxes) == 2`
     // even when vinfo/ginfo are absent. Must not fall through to CALL_MAY_FORCE.
     let mut tc = fresh_trace_ctx();
@@ -25110,6 +25490,7 @@ fn jit_force_virtual_wrong_arity_fails_loud() {
 
 #[test]
 fn jit_force_virtual_missing_standard_box_fails_loud() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyjitpl.py `_do_jit_force_virtual`: `virtualizable_boxes[-1]` is an
     // IndexError when the standard box is missing. Not a may-force residual.
     let mut tc = fresh_trace_ctx();
@@ -25178,6 +25559,7 @@ fn jit_force_virtual_missing_standard_box_fails_loud() {
 
 #[test]
 fn jit_force_virtual_known_nonstandard_records_no_ptr_eq() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyjitpl.py `_do_jit_force_virtual`: heapcache short-circuit counts
     // HEAPCACHED_OPS and returns None without recording PTR_EQ.
     let mut tc = fresh_trace_ctx();
@@ -25248,6 +25630,7 @@ fn jit_force_virtual_known_nonstandard_records_no_ptr_eq() {
 
 #[test]
 fn jit_force_virtual_const_null_falls_through_to_residual() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py _do_jit_force_virtual`: a NULL / `vref_None` argument is
     // not the standard virtualizable, so the recording path still
     // `PTR_EQ`s against `standard_box` and returns None. The residual
@@ -25313,6 +25696,7 @@ fn jit_force_virtual_const_null_falls_through_to_residual() {
 
 #[test]
 fn jit_force_virtual_live_null_does_not_fold_to_const_null() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A live box whose current concrete is zero is not a Const. Folding
     // it to `const_null()` without `PTR_EQ` / `implement_guard_value`
     // (`pyjitpl.py` `_do_jit_force_virtual`) would compile an
@@ -25489,6 +25873,7 @@ fn wrapper_args_item_pointers_declines_unknown_null() {
 
 #[test]
 fn residual_call_r_r_with_elidable_can_raise_records_callpurer_plus_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // EF_ELIDABLE_CAN_RAISE: `pure=True` + `exc=True` —
     // CALL_PURE_R + GUARD_NO_EXCEPTION (pyjitpl.py:execute_varargs
     // emits both).
@@ -25556,6 +25941,7 @@ fn residual_call_r_r_with_elidable_can_raise_records_callpurer_plus_guard() {
 
 #[test]
 fn extra_info_rewindable_allocation_includes_can_raise_with_empty_writes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Constructors that allocate and raise-consume the result are CanRaise
     // with a known-empty write set: rewindable, not identity-elidable.
     let can_raise_empty = majit_ir::EffectInfo::default();
@@ -25577,6 +25963,7 @@ fn extra_info_rewindable_allocation_includes_can_raise_with_empty_writes() {
 
 #[test]
 fn extra_info_rewindable_allocation_does_not_exempt_not_in_trace() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `rlib/jit.py not_in_trace` omits the call from the assembler.
     // `pyjitpl.py do_not_in_trace_call` still executes it; abort then
     // copies `MIFrame.pc` already past the residual (`_get_opimpl_method`),
@@ -25612,6 +25999,7 @@ fn extra_info_rewindable_allocation_does_not_exempt_not_in_trace() {
 
 #[test]
 fn extra_info_rewindable_allocation_absent_raw_write_set_is_not_empty() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Serialized descrs skip the raw `_write_descrs_*` lists (`None`)
     // while the bitstrings still record writes.  `None` is unknown,
     // not "no writes" (`effectinfo.py EffectInfo.__new__`).
@@ -25653,6 +26041,7 @@ fn extra_info_rewindable_allocation_absent_raw_write_set_is_not_empty() {
 
 #[test]
 fn rewindable_exc_materialize_paths_match_the_published_leaves() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_rewindable_exc_materialize_path;
     assert!(is_rewindable_exc_materialize_path(
         "pyre_interpreter::error::pyerror_to_exc_object"
@@ -25676,6 +26065,7 @@ fn rewindable_exc_materialize_paths_match_the_published_leaves() {
 
 #[test]
 fn walker_record_guard_exception_last_exc_is_guard_op_when_class_is_not_const() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py handle_possible_exception` after
     // `execute_raised(..., constant=False)`: last_exc_box is the
     // GUARD_EXCEPTION result, not ConstPtr of the recording-time instance.
@@ -25741,6 +26131,7 @@ fn walker_record_guard_exception_last_exc_is_guard_op_when_class_is_not_const() 
 
 #[test]
 fn residual_call_refused_up_front_may_force_inside_transparent_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Frameless transparent helper (`helper_chain()` is `NoHelper` with an
     // empty framestack): `call_opcode.is_call_may_force()` is refused
     // (`GUARD_NOT_FORCED` would resume at the Python CALL). Extraeffect is
@@ -25838,6 +26229,7 @@ fn residual_call_refused_up_front_may_force_inside_transparent_helper() {
 
 #[test]
 fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A numbered helper section is a real `MIFrame` (`capture_resumedata`).
     // CALL_MAY_FORCE + GUARD_NOT_FORCED resume in that section
     // (`numbered_helper_guard_resume` / `blackhole.py` `_setup_return_value_*`).
@@ -25939,6 +26331,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
 
 #[test]
 fn residual_call_r_r_with_cannot_raise_records_callr_no_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // EF_CANNOT_RAISE: `pure=False` + `exc=False` — bare CallR,
     // no GUARD_NO_EXCEPTION.
     let residual_byte = *insns_opname_to_byte()
@@ -25998,6 +26391,7 @@ fn residual_call_r_r_with_cannot_raise_records_callr_no_guard() {
 
 #[test]
 fn residual_call_r_r_can_raise_writes_dst_before_guard_no_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyjitpl.py _opimpl_residual_call*: result lands in
     // `registers_*[reg_index]` BEFORE
     // `handle_possible_exception()` records GUARD_NO_EXCEPTION.
@@ -26086,6 +26480,7 @@ fn residual_call_r_r_can_raise_writes_dst_before_guard_no_exception() {
 
 #[test]
 fn residual_call_ir_r_can_raise_writes_dst_before_guard_no_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Same invariant as `residual_call_r_r_can_raise_...` for the
     // `_ir_*` shape (`dispatch_residual_call_iIRd_kind`): the
     // `iIRd>X` writeback must precede the GuardNoException record.
@@ -26172,6 +26567,7 @@ extern "C" fn raising_int_residual_writes_dst_for_walker_test() -> i64 {
 
 #[test]
 fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyjitpl.py execute_varargs` / `do_residual_call`: a raising
     // residual still `make_result_of_lastop` (the 0 word `_do_call`
     // returned) before `handle_possible_exception` records
@@ -26263,6 +26659,7 @@ fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
 
 #[test]
 fn residual_call_r_r_with_out_of_range_dst_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Dst register OOR — the call was already recorded at this
     // point (RPython parity: `do_residual_or_indirect_call` records
     // first, then writes the result), but `registers_r` is empty
@@ -26327,6 +26724,7 @@ fn residual_call_r_r_with_out_of_range_dst_register_surfaces_typed_error() {
 
 #[test]
 fn residual_call_r_r_with_descr_index_out_of_range_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // descr-index OOR validation. Same shape as
     // RegisterOutOfRange, dedicated DispatchError variant for clarity.
     let residual_byte = *insns_opname_to_byte()
@@ -26383,6 +26781,7 @@ fn residual_call_r_r_with_descr_index_out_of_range_surfaces_typed_error() {
 
 #[test]
 fn step_through_residual_call_r_i_records_calli_with_int_dst_writeback() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // kind sibling of `_r_r`. Same `iRd>X` operand
     // layout, dst kind flipped to int. RPython `pyjitpl.py
     // opimpl_residual_call_r_i = _opimpl_residual_call1` shares
@@ -26516,6 +26915,7 @@ fn step_through_residual_call_r_i_records_calli_with_int_dst_writeback() {
 
 #[test]
 fn residual_call_r_i_with_elidable_cannot_raise_records_callpurei_no_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // EF_ELIDABLE_CANNOT_RAISE on the int-kind sibling
     // must rewrite to CALL_PURE_I (not CALL_PURE_R) and skip
     // GUARD_NO_EXCEPTION. Confirms the `pure_op` selection in
@@ -26579,6 +26979,7 @@ fn residual_call_r_i_with_elidable_cannot_raise_records_callpurei_no_guard() {
 
 #[test]
 fn step_through_residual_call_ir_r_records_callr_with_int_and_ref_args() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // shape sibling `_ir_r/iIRd>r`. Operand layout adds
     // an i-bank list between funcptr and the R-list. RPython
     // `_build_allboxes` permutes argboxes by `descr.get_arg_types()`
@@ -26723,6 +27124,7 @@ fn step_through_residual_call_ir_r_records_callr_with_int_and_ref_args() {
 
 #[test]
 fn residual_call_ir_r_permutes_argboxes_per_arg_types_abi() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The `_ir_*` shape gives
     // the walker source-list-order argboxes `[i_args..., r_args...]`,
     // but RPython `_build_allboxes` (pyjitpl.py) re-orders
@@ -26825,6 +27227,7 @@ fn residual_call_ir_r_permutes_argboxes_per_arg_types_abi() {
 
 #[test]
 fn residual_call_descr_not_call_descr_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Walker requires CallDescr per RPython invariant
     // (pyjitpl.py do_residual_call). When the descr_pool entry
     // at the operand-encoded index lacks a CallDescr downcast (here
@@ -26884,6 +27287,7 @@ fn residual_call_descr_not_call_descr_surfaces_typed_error() {
 
 #[test]
 fn residual_call_r_r_with_out_of_range_arg_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // varlist member OOR validation. Bank tag = "r" since
     // R-list reads from registers_r.
     let residual_byte = *insns_opname_to_byte()
@@ -26942,6 +27346,7 @@ fn residual_call_r_r_with_out_of_range_arg_register_surfaces_typed_error() {
 #[test]
 #[ignore = "end-to-end walk of the execute_return_value helper reaches a goto_if_not whose value is symbolic in this unit setup (GotoIfNotValueNotConcrete { value: IntOp }); the walker needs concrete register values to decide the branch. Residual-call descrs now resolve (descr_pool_with_jitcode_adapters builds CallDescrs for BhDescr::Call); the remaining gap is a concrete-execution harness for the full helper body."]
 fn walk_return_value_helper_terminates_at_first_ref_return() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Acceptance: walk the ordinary `execute_return_value` JitCode
     // discovered through the portal closure end-to-end.
     // Layout (cranelift build):
@@ -27155,6 +27560,7 @@ fn walk_pop_top_helper_terminates_with_recorded_ops() {
 /// through `DispatchError::TraceTooLong`.
 #[test]
 fn helper_descent_runs_the_limit_check_at_frame_entry() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fn walk_past_the_limit(
         transparent_helper_subwalk: bool,
     ) -> Result<(DispatchOutcome, usize), DispatchError> {
@@ -27261,6 +27667,7 @@ fn helper_descent_runs_the_limit_check_at_frame_entry() {
 /// return into the wrong color and then re-executes the CALL.
 #[test]
 fn paused_parent_resume_pc_prefers_the_call_next_pc_over_the_python_marker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -27307,6 +27714,7 @@ fn paused_parent_resume_pc_prefers_the_call_next_pc_over_the_python_marker() {
 /// `helper_ordinary_steps_that_cross_the_limit_still_finishframe`.
 #[test]
 fn helper_void_return_already_over_budget_aborts_at_frame_entry() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
         .expect("`void_return/` must be in insns table");
@@ -27394,6 +27802,7 @@ fn helper_void_return_already_over_budget_aborts_at_frame_entry() {
 /// `python_walk_notes_root_when_a_helper_crosses_the_limit`.
 #[test]
 fn helper_ordinary_steps_that_cross_the_limit_still_finishframe() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -27484,6 +27893,7 @@ fn helper_ordinary_steps_that_cross_the_limit_still_finishframe() {
 /// always has a resume; without one this walk finishes its bounded body.
 #[test]
 fn helper_that_crosses_trace_limit_with_effects_does_not_abort_without_a_latch() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -27566,6 +27976,7 @@ fn helper_that_crosses_trace_limit_with_effects_does_not_abort_without_a_latch()
 /// Zero walk effects return `TraceTooLong` instead (see the next tests).
 #[test]
 fn authoritative_crossing_helper_without_a_latch_keeps_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -27648,6 +28059,7 @@ fn authoritative_crossing_helper_without_a_latch_keeps_recording() {
 /// nested body (`int_add` + `void_return`) must actually run.
 #[test]
 fn crossed_helper_still_executes_a_nested_helper_after_the_limit() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -27766,6 +28178,7 @@ fn crossed_helper_still_executes_a_nested_helper_after_the_limit() {
 /// walk keeps executing (`execute_varargs`).
 #[test]
 fn authoritative_crossing_helper_with_enclosing_effects_keeps_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -27848,6 +28261,7 @@ fn authoritative_crossing_helper_with_enclosing_effects_keeps_recording() {
 /// Residualizing the CALL used to swallow that abort.
 #[test]
 fn python_walk_notes_root_when_a_helper_crosses_the_limit() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
         .expect("`void_return/` must be in insns table");
@@ -27954,6 +28368,7 @@ fn python_walk_notes_root_when_a_helper_crosses_the_limit() {
 /// effect-free, then re-apply ancestor helper journals.
 #[test]
 fn nested_helper_trace_too_long_does_not_replay_the_parent_call() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
         .expect("`void_return/` must be in insns table");
@@ -28092,6 +28507,7 @@ fn nested_helper_trace_too_long_does_not_replay_the_parent_call() {
 /// must fire after the dest is written, at the opcode after the CALL.
 #[test]
 fn helper_dest_write_delivers_the_result_before_the_limit_check() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -28259,6 +28675,7 @@ fn helper_dest_write_delivers_the_result_before_the_limit_check() {
 /// the handler.
 #[test]
 fn helper_caught_subraise_checks_the_limit_at_handler_entry() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -28883,6 +29300,7 @@ fn dest_write_residual_subraise_jumps_to_caller_catch_exception() {
 /// frame.
 #[test]
 fn dest_write_published_null_raise_searches_caller_catch_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _clear = ClearKeepResidualNestedAbort;
     let residual_byte = *insns_opname_to_byte()
         .get("residual_call_ir_i/iIRd>i")
@@ -30205,6 +30623,7 @@ fn dest_write_list_append_decline_after_effect_ends_walk() {
 /// complex candidate consumed the token and `f_code` descended again.
 #[test]
 fn complex_member_candidate_does_not_consume_a_frame_getter_decline_token() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let pc = 42usize;
     let mut tc = fresh_trace_ctx();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -30568,6 +30987,7 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
 /// ChangeFrame check must not fire at that instruction.
 #[test]
 fn helper_ordinary_residual_does_not_check_the_limit_at_that_call() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -30665,6 +31085,7 @@ fn helper_ordinary_residual_does_not_check_the_limit_at_that_call() {
 /// guard has dropped).
 #[test]
 fn helper_no_driver_inline_call_checks_after_dest_write() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -30853,6 +31274,7 @@ impl Drop for WrapperArgsGcHooks {
 /// false (the nested guard has dropped).
 #[test]
 fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cast_ptr = *insns_opname_to_byte()
         .get("cast_ptr_to_int/r>i")
         .expect("`cast_ptr_to_int/r>i` must be in insns table");
@@ -31161,6 +31583,8 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
 /// `pin_roots_jit_abi` to publish.
 #[test]
 fn wrapper_gateway_array_executes_new_array_clear() {
+    let _test_gil =
+        (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const CHILD: &str = "PYRE_GATEWAY_ARRAY_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -31215,6 +31639,7 @@ fn wrapper_gateway_array_executes_new_array_clear() {
 /// that write.
 #[test]
 fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
 
     let void_ret = *insns_opname_to_byte()
@@ -31350,6 +31775,7 @@ fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
 /// no-driver check (`_interpret` / `blackhole_if_trace_too_long`).
 #[test]
 fn helper_no_driver_orthodox_helper_boxed_checks_after_finishframe() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
 
     let void_ret = *insns_opname_to_byte()
@@ -31453,6 +31879,7 @@ fn helper_no_driver_orthodox_helper_boxed_checks_after_finishframe() {
 /// ChangeFrame check must not fire at that instruction.
 #[test]
 fn helper_residualized_inline_call_does_not_check_the_limit() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -31563,6 +31990,7 @@ fn helper_residualized_inline_call_does_not_check_the_limit() {
 /// `run_codewriter_helper_inline_call`.
 #[test]
 fn helper_residual_replay_checks_the_limit_after_the_child_returns() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     let child_path = "pyre_object::boolobject::w_bool_from";
     let child_jc = crate::jitcode_runtime::pathed_jitcode(child_path)
@@ -32105,6 +32533,7 @@ fn keep_residual_preamble_survives_nested_child_err() {
 /// `do_residual_call`. Convert would abort the portal walk.
 #[test]
 fn helper_journaled_store_then_later_abort_residualizes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (result, latched, _, _) = probe_nested_helper_later_abort(
         "journaled_nested_grandchild_abort",
         "journaled_nested_child_abort",
@@ -32137,6 +32566,7 @@ fn helper_journaled_store_then_later_abort_residualizes() {
 /// `convert_and_run_from_pyjitpl`).
 #[test]
 fn helper_unjournaled_residual_then_later_abort_converts() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (result, latched, replay_before, replay_after) = probe_nested_helper_later_abort(
         "unjournaled_nested_grandchild_abort",
         "unjournaled_nested_child_abort",
@@ -32190,6 +32620,7 @@ fn helper_unjournaled_residual_then_later_abort_converts() {
 /// coordinate.
 #[test]
 fn helper_driver_latch_uses_child_op_pc_not_error_stop_pc() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let executing_pc = 0;
     let foreign_stop_pc = 4;
     let (result, latched, replay_before, replay_after) = probe_nested_helper_later_abort(
@@ -32242,6 +32673,7 @@ fn helper_driver_latch_uses_child_op_pc_not_error_stop_pc() {
 /// frame; the blackhole then `setposition`s onto the helper body.
 #[test]
 fn helper_jitcode_fills_a_trace_too_long_miframe() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("`int_add/ii>i` must be in insns table");
@@ -32332,6 +32764,7 @@ fn helper_jitcode_fills_a_trace_too_long_miframe() {
 /// `ConstPtr` into `const_ptr_table` to carry that word.
 #[test]
 fn abort_fill_hands_off_raw_ref_words_without_interning() {
+    let _test_gil = crate::TestGilGuard::acquire();
     const LIVE: usize = 0xC2_AB07_FEED_0001;
     const SENTINEL_A: usize = 0xC2_AB07_FEED_00A0;
     const SENTINEL_B: usize = 0xC2_AB07_FEED_00B0;
@@ -32413,6 +32846,7 @@ fn abort_fill_hands_off_raw_ref_words_without_interning() {
 /// own call returned.
 #[test]
 fn helper_residual_effect_without_live_after_does_not_infer_next_pc() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let residual = residual_call_with_funcbox(0);
@@ -32573,6 +33007,7 @@ fn helper_residual_effect_without_live_after_does_not_infer_next_pc() {
 /// `opcode_position`: that would replay an executed CALL.
 #[test]
 fn effectful_helper_abort_does_not_latch_enclosing_call_start() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _clear = ClearTestHelperArm;
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
@@ -32710,6 +33145,7 @@ fn effectful_helper_abort_does_not_latch_enclosing_call_start() {
 /// the published coordinate, not the executed-effect counter.
 #[test]
 fn helper_abort_resume_pc_prefers_published_live_after() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     let residual = residual_call_with_funcbox(0);
     let opcode_position = 0;
@@ -32815,6 +33251,7 @@ fn residual_call_refused_up_front_probe_at(
 
 #[test]
 fn residual_call_refused_up_front_declines_may_force_not_can_raise_in_transparent_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let can_raise = residual_call_refused_up_front_probe(
         majit_ir::OpCode::CallR,
         majit_ir::ExtraEffect::CanRaise,
@@ -32846,6 +33283,7 @@ fn residual_call_refused_up_front_declines_may_force_not_can_raise_in_transparen
 
 #[test]
 fn residual_call_refused_up_front_records_exc_materialize_may_force_in_transparent_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `dont_look_inside` leaves the graph top (`EF_RANDOM_EFFECTS`), so the
     // opcode is may-force. `error.py OperationError.get_w_value` does not
     // call back into Python; refusing it aborts a walked `space.iter`
@@ -33093,6 +33531,7 @@ fn residual_call_refused_up_front_numbered_may_force(
 /// before `execute_varargs`, so the callback cannot run twice.
 #[test]
 fn residual_call_refused_up_front_declines_may_force_when_numbered_ancestor_reaches_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let python_index = install_python_resume_jitcode();
     let helper_index = install_live_only_helper_jitcode();
@@ -33166,6 +33605,7 @@ fn residual_call_refused_up_front_declines_may_force_when_numbered_ancestor_reac
 /// in `opencoder.py`; `MIFrame.get_list_of_active_boxes`).
 #[test]
 fn residual_call_refused_up_front_admits_may_force_with_complete_python_chain() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let python_outer = install_python_resume_jitcode();
     let python_inner = install_python_resume_jitcode();
@@ -33240,6 +33680,7 @@ fn residual_call_refused_up_front_admits_may_force_with_complete_python_chain() 
 /// `parents`, outermost-first.
 #[test]
 fn python_inline_entry_paths_publish_parent_sections() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let caller = install_python_resume_jitcode();
     let nested = install_python_resume_jitcode();
@@ -33319,6 +33760,7 @@ fn python_inline_entry_paths_publish_parent_sections() {
 /// helper section (`Trace.capture_resumedata` / `MIFrame.do_residual_call`).
 #[test]
 fn numbered_helper_after_residual_guard_numbers_complete_python_chain() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let python_outer = install_python_resume_jitcode();
     let python_inner = install_python_resume_jitcode();
@@ -33419,6 +33861,7 @@ fn numbered_helper_after_residual_guard_numbers_complete_python_chain() {
 /// Other post-call-live slots still reject a pre-call `OpRef::NONE`.
 #[test]
 fn residual_call_refused_up_front_ignores_only_pending_may_force_result_in_post_call_liveness() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let python_index = install_python_resume_jitcode();
     let live_pc = 0;
@@ -33497,6 +33940,7 @@ fn residual_call_refused_up_front_ignores_only_pending_may_force_result_in_post_
 /// `-live-` (`MIFrame.do_residual_call` then `make_result_of_lastop`).
 #[test]
 fn operator_tail_preflight_ignores_its_pending_post_call_live_destination() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let python_index = install_python_resume_jitcode();
     let live_pc = 0;
@@ -33667,6 +34111,7 @@ fn operator_tail_preflight_ignores_its_pending_post_call_live_destination() {
 /// abort, enclosing effects keep executing.
 #[test]
 fn splice_failure_discards_the_staged_image_and_follows_zero_effect_abort() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -33699,6 +34144,7 @@ fn splice_failure_discards_the_staged_image_and_follows_zero_effect_abort() {
 /// and keep executing (`execute_varargs`). No helper-only effect test.
 #[test]
 fn splice_failure_discards_the_staged_image_and_follows_effectful_keep() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     fbw_bump_executed_effect("test-splice-fail-enclosing-effects");
@@ -33767,6 +34213,7 @@ fn dummy_handoff(name: &str, pc: usize) -> AbortHandoffFrame {
 /// the match.
 #[test]
 fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let outer = WalkFrameState::new(WalkFrameStateData::default());
     let inner = WalkFrameState::new(WalkFrameStateData::default());
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -33806,6 +34253,7 @@ fn helper_activation_identity_is_the_shared_frame_state_not_jitcode_index() {
 /// `WalkFrameState::ptr_eq`, so the inner activation survives.
 #[test]
 fn resume_parent_chain_keeps_two_activations_of_one_helper_jitcode() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = test_outer_resume_jitcode_index();
     let helper_index = install_live_only_helper_jitcode();
     assert!(
@@ -33866,6 +34314,7 @@ fn resume_parent_chain_keeps_two_activations_of_one_helper_jitcode() {
 /// one `MIFrame` per level (`convert_and_run_from_pyjitpl`).
 #[test]
 fn splice_skips_helper_activations_already_on_the_latched_framestack() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let try_inplace = WalkFrameState::new(WalkFrameStateData::default());
@@ -33929,6 +34378,7 @@ fn splice_skips_helper_activations_already_on_the_latched_framestack() {
 /// outermost-first below the innermost.
 #[test]
 fn splice_inserts_a_missing_helper_activation_below_the_innermost() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let try_inplace = WalkFrameState::new(WalkFrameStateData::default());
@@ -33979,6 +34429,7 @@ fn splice_inserts_a_missing_helper_activation_below_the_innermost() {
 /// A successful ancestor splice keeps the staged complete image.
 #[test]
 fn splice_success_keeps_the_staged_image() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -34205,6 +34656,7 @@ fn reconstructable_none_shadow(shadow: &mut CalleeLocalsShadow) {
 /// registers.
 #[test]
 fn carrier_abort_tail_publishes_shadow_when_a_helper_image_is_latched() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     fbw_store_journal_reset();
@@ -34315,6 +34767,7 @@ fn carrier_abort_tail_publishes_shadow_when_a_helper_image_is_latched() {
 /// not called. The latched image stays.
 #[test]
 fn helper_abort_with_no_pyframe_keeps_the_latched_image() {
+    let _test_gil = crate::TestGilGuard::acquire();
     with_carrier_abort_ctx(
         |_| {},
         None,
@@ -34347,6 +34800,7 @@ fn helper_abort_with_no_pyframe_keeps_the_latched_image() {
 #[test]
 #[should_panic(expected = "Unreconstructable: carrier locals publish failed")]
 fn carrier_publish_hole_with_no_latched_image_is_an_invariant_panic() {
+    let _test_gil = crate::TestGilGuard::acquire();
     with_carrier_abort_ctx(
         unreconstructable_opref_shadow,
         None,
@@ -34369,6 +34823,7 @@ fn carrier_publish_hole_with_no_latched_image_is_an_invariant_panic() {
 #[test]
 #[should_panic(expected = "Unreconstructable: carrier locals publish failed")]
 fn carrier_publish_hole_with_a_deeper_latched_image_is_an_invariant_panic() {
+    let _test_gil = crate::TestGilGuard::acquire();
     with_carrier_abort_ctx(
         unreconstructable_opref_shadow,
         None,
@@ -34395,6 +34850,7 @@ fn carrier_publish_hole_with_a_deeper_latched_image_is_an_invariant_panic() {
 #[test]
 #[should_panic(expected = "Unreconstructable: carrier locals publish failed")]
 fn carrier_publish_no_concrete_hole_is_an_invariant_panic() {
+    let _test_gil = crate::TestGilGuard::acquire();
     with_carrier_abort_ctx(
         unreconstructable_no_concrete_shadow,
         None,
@@ -34414,6 +34870,7 @@ fn carrier_publish_no_concrete_hole_is_an_invariant_panic() {
 /// once, from the frame where the abort happened.
 #[test]
 fn carrier_abort_does_not_overwrite_a_deeper_image_on_incomplete_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let deeper = dummy_miframe("deeper-carrier-image", 42);
     with_carrier_abort_ctx(
         reconstructable_none_shadow,
@@ -34454,6 +34911,7 @@ fn carrier_abort_does_not_overwrite_a_deeper_image_on_incomplete_error() {
 /// another jitcode.
 #[test]
 fn carrier_latch_uses_frame_current_op_pc_not_error_stop_pc() {
+    let _test_gil = crate::TestGilGuard::acquire();
     with_carrier_abort_ctx(
         reconstructable_none_shadow,
         None,
@@ -34569,6 +35027,7 @@ fn carrier_latch_uses_frame_current_op_pc_not_error_stop_pc() {
 /// the previously staged helper image.
 #[test]
 fn carrier_abort_tail_declines_a_clean_rewind_refuse() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     fbw_store_journal_reset();
@@ -34670,6 +35129,7 @@ fn carrier_abort_tail_declines_a_clean_rewind_refuse() {
 /// (`do_residual_call`), so no abort image is staged.
 #[test]
 fn nested_binop_rewind_refuse_stays_on_the_outermost_entry() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -34758,6 +35218,7 @@ fn nested_binop_rewind_refuse_stays_on_the_outermost_entry() {
 /// rewind refuse. A later real abort still owns the one-shot claim.
 #[test]
 fn nested_binop_rewind_refuse_does_not_claim_the_abort_coordinate() {
+    let _test_gil = crate::TestGilGuard::acquire();
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     let session = std::cell::RefCell::new(WalkSession::default());
@@ -34820,6 +35281,7 @@ fn nested_binop_rewind_refuse_does_not_claim_the_abort_coordinate() {
 /// `bhimpl_raise` sees a null ref.
 #[test]
 fn snapshot_stack_box_does_not_clobber_last_exc_with_const_null() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let hole = OpRef::const_ptr(majit_ir::GcRef::NULL);
     let live = OpRef::const_ptr(majit_ir::GcRef(0x2000));
     assert_eq!(
@@ -34879,6 +35341,7 @@ fn vable_array_value_not_concrete_latches_after_heap_writing() {
 
 #[test]
 fn inline_call_with_more_args_than_callee_regs_surfaces_arity_mismatch() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // codewriter shape contract says `R-list.len() <=
     // callee.num_regs_r` for `inline_call_r_r/dR>r`. Walker rejects
     // overflow with a typed error instead of silently dropping
@@ -34964,6 +35427,7 @@ fn inline_call_with_more_args_than_callee_regs_surfaces_arity_mismatch() {
 
 #[test]
 fn inline_call_r_v_accepts_void_returning_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Callee body: `void_return/` — surfaces SubReturn { None }.
     // Caller: `inline_call_r_v/dR  descr=7 R=[r0]` then `void_return/`.
     let void_ret = *insns_opname_to_byte()
@@ -35055,6 +35519,7 @@ fn inline_call_r_v_accepts_void_returning_callee() {
 
 #[test]
 fn inline_call_r_v_rejects_non_void_returning_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Callee body: `ref_return r0` — surfaces SubReturn { Some(_) }.
     // inline_call_r_v must reject with UnexpectedNonVoidSubReturn.
     let ref_ret = *insns_opname_to_byte()
@@ -35134,6 +35599,7 @@ fn inline_call_r_v_rejects_non_void_returning_callee() {
 
 #[test]
 fn inline_call_ir_v_accepts_void_returning_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
         .expect("`void_return/` must be in insns table");
@@ -35216,6 +35682,7 @@ fn inline_call_ir_v_accepts_void_returning_callee() {
 
 #[test]
 fn inline_call_ir_v_rejects_non_void_returning_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_ret = *insns_opname_to_byte()
         .get("int_return/i")
         .expect("`int_return/i` must be in insns table");
@@ -35296,6 +35763,7 @@ fn inline_call_ir_v_rejects_non_void_returning_callee() {
 
 #[test]
 fn inline_call_irf_v_accepts_void_returning_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
         .expect("`void_return/` must be in insns table");
@@ -35383,6 +35851,7 @@ fn inline_call_irf_v_accepts_void_returning_callee() {
 
 #[test]
 fn inline_call_irf_v_rejects_non_void_returning_callee() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let ref_ret = *insns_opname_to_byte()
         .get("ref_return/r")
         .expect("`ref_return/r` must be in insns table");
@@ -35555,6 +36024,7 @@ fn step_getfield_gc_r(
 
 #[test]
 fn getfield_gc_i_cache_miss_records_op_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // First `getfield_gc_i/rd>i` invocation
     // is a heapcache miss — walker records `OpCode::GetfieldGcI`
     // with `[obj]` and `descr=descr_refs[d]`, writes the
@@ -35636,6 +36106,7 @@ fn getfield_gc_i_cache_miss_records_op_and_writes_dst() {
 
 #[test]
 fn getfield_gc_i_cache_hit_returns_cached_box_without_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Second invocation with the same
     // (obj, descr) pair must hit the heapcache and skip IR
     // emission. RPython parity:
@@ -35708,6 +36179,7 @@ fn getfield_gc_i_cache_hit_returns_cached_box_without_recording() {
 
 #[test]
 fn getfield_gc_i_heapcache_hit_serves_no_concrete_receiver() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A virtual NEW stamps `GcRef::NO_CONCRETE`. `_opimpl_getfield_gc_any_pureornot`
     // (`pyjitpl.py`) still returns `upd.currfieldbox` on a heapcache hit.
     let byte = *insns_opname_to_byte()
@@ -35764,6 +36236,7 @@ fn getfield_gc_i_heapcache_hit_serves_no_concrete_receiver() {
 
 #[test]
 fn getfield_gc_i_no_concrete_miss_declines_without_deref() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Miss path: `NO_CONCRETE` cannot run `execute_with_descr`.
     let byte = *insns_opname_to_byte()
         .get("getfield_gc_i/rd>i")
@@ -35816,6 +36289,7 @@ fn getfield_gc_i_no_concrete_miss_declines_without_deref() {
 
 #[test]
 fn getfield_gc_r_cache_miss_records_op_and_writes_ref_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // GetfieldGcR variant — same flow as
     // GetfieldGcI but result lands in registers_r.
     let byte = *insns_opname_to_byte()
@@ -35883,6 +36357,7 @@ fn getfield_gc_r_cache_miss_records_op_and_writes_ref_dst() {
 
 #[test]
 fn getfield_gc_r_inline_subwalk_records_pointer_field_followed_by_padding() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A 4-byte FLAG_POINTER at offset 8 with the next field at 16 is
     // wasm32 alignment padding, not an inline aggregate
     // (`descr.py get_type_flag` of a Ptr). The walker keys on
@@ -35920,6 +36395,7 @@ fn getfield_gc_r_inline_subwalk_records_pointer_field_followed_by_padding() {
 
 #[test]
 fn getfield_gc_r_inline_subwalk_records_contiguous_pointer_field() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let group = majit_ir::descr::make_simple_descr_group(
         1,
         16,
@@ -35952,6 +36428,7 @@ fn getfield_gc_r_inline_subwalk_records_contiguous_pointer_field() {
 
 #[test]
 fn getfield_gc_r_inline_subwalk_declines_struct_flag_field() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let group = majit_ir::descr::make_simple_descr_group(
         1,
         32,
@@ -35989,6 +36466,7 @@ fn getfield_gc_r_inline_subwalk_declines_struct_flag_field() {
 
 #[test]
 fn getfield_gc_with_out_of_range_obj_register_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("getfield_gc_i/rd>i")
         .expect("`getfield_gc_i/rd>i` must be in insns table");
@@ -36042,6 +36520,7 @@ fn getfield_gc_with_out_of_range_obj_register_surfaces_typed_error() {
 
 #[test]
 fn getfield_vable_i_routes_through_metainterp_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // T2 sanity: `getfield_vable_i/rd>i` delegates to
     // `walker_nonstandard_virtualizable` + `vable_getfield_int_checked`.
     // With no `virtualizable_info` bound on the trace context, begin
@@ -36129,6 +36608,7 @@ fn getfield_vable_i_routes_through_metainterp_and_writes_dst() {
 
 #[test]
 fn setfield_vable_i_routes_through_metainterp_records_setfield_gc_fallback() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // T2a sanity: `setfield_vable_i/rid` delegates to
     // `walker_nonstandard_virtualizable` + `vable_setfield_checked`.
     // With no `virtualizable_info` bound on the trace context, begin
@@ -36213,6 +36693,7 @@ fn setfield_vable_i_routes_through_metainterp_records_setfield_gc_fallback() {
 
 #[test]
 fn setfield_gc_i_redundant_write_skips_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // When the heapcache already knows
     // valuebox is the current value of (obj, descr), the
     // SETFIELD_GC IR op must NOT be recorded. RPython parity:
@@ -36274,6 +36755,7 @@ fn setfield_gc_i_redundant_write_skips_recording() {
 
 #[test]
 fn setfield_gc_i_fresh_write_records_op_and_caches_value() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A fresh write (no cached value)
     // must record SETFIELD_GC and update the heapcache so a
     // subsequent redundant write hits.
@@ -36353,6 +36835,7 @@ fn setfield_gc_i_fresh_write_records_op_and_caches_value() {
 
 #[test]
 fn setfield_gc_r_records_setfieldgc_with_ref_valuebox() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `rrd` shape — both box and valuebox
     // come from registers_r. SetfieldGc is type-agnostic at the
     // IR level (the descr carries the field type).
@@ -36421,6 +36904,7 @@ fn setfield_gc_r_records_setfieldgc_with_ref_valuebox() {
 
 #[test]
 fn getarrayitem_gc_r_cache_miss_records_op_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // First `getarrayitem_gc_r/rid>r` is a
     // heapcache miss — record GetarrayitemGcR with
     // [array, index] + descr; write recorder result into r-dst
@@ -36561,6 +37045,7 @@ impl majit_backend::Backend for PureArrayTestCpu {
 /// bypass calls `executor.execute`, not `execute_and_record`).
 #[test]
 fn getarrayitem_gc_pure_const_operands_fold_without_recording_or_counting() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("getarrayitem_gc_i_pure/rid>i")
         .expect("`getarrayitem_gc_i_pure/rid>i` must be in insns table");
@@ -36644,6 +37129,7 @@ fn getarrayitem_gc_pure_const_operands_fold_without_recording_or_counting() {
 /// case `bh_getarrayitem_gc_r` SIGBUS'd on.
 #[test]
 fn getarrayitem_gc_headerless_const_index_stamps_the_byte() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("getarrayitem_gc_i/rid>i")
         .expect("`getarrayitem_gc_i/rid>i` must be in insns table");
@@ -36759,6 +37245,7 @@ fn getarrayitem_gc_headerless_const_index_stamps_the_byte() {
 
 #[test]
 fn getinteriorfield_gc_i_cache_miss_records_op_and_writes_dst() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // First `getinteriorfield_gc_i/rid>i` is a heapcache miss — record
     // GetinteriorfieldGcI with [array, index] + descr; write recorder
     // result into i-dst and update heapcache.
@@ -36841,6 +37328,7 @@ fn getinteriorfield_gc_i_cache_miss_records_op_and_writes_dst() {
 /// `interior_sanity_load` still stamps `bh_getinteriorfield_gc_i`.
 #[test]
 fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("getinteriorfield_gc_i/rid>i")
         .expect("`getinteriorfield_gc_i/rid>i` must be in insns table");
@@ -37058,6 +37546,7 @@ fn setinteriorfield_gc_via_heapcache_fbw_journal_rollback_restores_f_valid() {
 
 #[test]
 fn getarrayitem_gc_r_cache_hit_returns_cached_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Pre-cache (array, index, descr) →
     // cached_box. Second invocation must return cached_box and
     // not record an IR op.
@@ -37123,6 +37612,7 @@ fn getarrayitem_gc_r_cache_hit_returns_cached_box() {
 
 #[test]
 fn getarrayitem_gc_r_heapcache_hit_serves_no_concrete_array() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Virtual array: `NO_CONCRETE` must not abort before
     // `_do_getarrayitem_gc_any` (`pyjitpl.py`) returns the cached box.
     let byte = *insns_opname_to_byte()
@@ -37180,6 +37670,7 @@ fn getarrayitem_gc_r_heapcache_hit_serves_no_concrete_array() {
 
 #[test]
 fn setarrayitem_gc_r_records_setarrayitemgc_with_three_args() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `setarrayitem_gc_r/rird` records
     // SetarrayitemGc with [array, index, value] + descr and
     // updates the heapcache via setarrayitem.
@@ -37263,6 +37754,7 @@ fn setarrayitem_gc_r_records_setarrayitemgc_with_three_args() {
 
 #[test]
 fn dispatch_via_miframe_runs_ref_return_through_real_miframe_state() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Acceptance: the bridge function takes a
     // real `MIFrame` (constructed via the same `PyreSym::new_uninit`
     // + `MIFrame { ctx, sym, .. }` shape that `state.rs`'s
@@ -37346,6 +37838,7 @@ fn dispatch_via_miframe_runs_ref_return_through_real_miframe_state() {
 
 #[test]
 fn dispatch_via_miframe_mirrors_last_exc_value_back_into_sym() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // When the walker's last_exc_value field
     // changes (raise/r sets it before terminating), the bridge
     // function must mirror it back to `sym.last_exc_box`. RPython
@@ -37437,6 +37930,7 @@ fn dispatch_via_miframe_mirrors_last_exc_value_back_into_sym() {
 
 #[test]
 fn dispatch_via_miframe_leaves_class_of_last_exc_is_const_unchanged_when_no_raise() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // When the walk does NOT raise (final last_exc remains None),
     // dispatch_via_miframe must NOT touch
     // sym.class_of_last_exc_is_const. The flag carries state from
@@ -37512,6 +38006,7 @@ fn dispatch_via_miframe_leaves_class_of_last_exc_is_const_unchanged_when_no_rais
 
 #[test]
 fn walk_undecodable_byte_surfaces_typed_error() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // 0xFF is unknown to the insns table (21 entries 0..=20 today).
     let code = [0xFFu8];
     let mut tc = fresh_trace_ctx();
@@ -37566,6 +38061,7 @@ fn test_pycode_ptr() -> *const () {
 /// `pyjitpl.py` first-visit/found split.
 #[test]
 fn jit_merge_point_first_visit_continues_then_closes_loop() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -37676,6 +38172,7 @@ fn jit_merge_point_first_visit_continues_then_closes_loop() {
 /// `profilefunc`.
 #[test]
 fn jit_merge_point_empty_history_stays_inert_when_compiled_targets_exist() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -37746,6 +38243,7 @@ fn jit_merge_point_empty_history_stays_inert_when_compiled_targets_exist() {
 /// ahead and leave `DEBUG_MERGE_POINT` to `opimpl_jit_merge_point`.
 #[test]
 fn jit_merge_point_ahead_sees_the_dispatch_marker() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -37777,6 +38275,7 @@ fn jit_merge_point_ahead_sees_the_dispatch_marker() {
 /// into `MIFrame.registers_r`, so later snapshots do not keep the Const.
 #[test]
 fn jit_merge_point_continue_puts_back_same_as_reds() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -37845,6 +38344,7 @@ fn jit_merge_point_continue_puts_back_same_as_reds() {
 /// `cut_trace_from` cannot name the pre-cut producer.
 #[test]
 fn jit_merge_point_consumes_prepared_bridge_exception_resume() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -37930,6 +38430,7 @@ fn jit_merge_point_consumes_prepared_bridge_exception_resume() {
 /// `inputarg_types`. Every declared slot is now a box.
 #[test]
 fn append_virtualizable_boxes_includes_every_declared_slot() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let array_len = 3;
@@ -38008,6 +38509,7 @@ fn append_virtualizable_boxes_includes_every_declared_slot() {
 /// stack slot.
 #[test]
 fn snapshot_stack_slot_live_pcdep_ref_color_fills_hole() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let array_len = 1;
@@ -38072,6 +38574,7 @@ fn snapshot_stack_slot_live_pcdep_ref_color_fills_hole() {
 #[cfg(debug_assertions)]
 #[should_panic]
 fn snapshot_stack_slot_dead_pcdep_ref_color_leaves_hole() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let array_len = 1;
@@ -38129,6 +38632,7 @@ fn snapshot_stack_slot_dead_pcdep_ref_color_leaves_hole() {
 /// and a live pcdep Ref must not replace.
 #[test]
 fn snapshot_stack_slot_keeps_stored_live_null() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let array_len = 1;
@@ -38194,6 +38698,7 @@ fn snapshot_stack_slot_keeps_stored_live_null() {
 /// body (`f_locals` as a may-force call) and aborts `ABORT_ESCAPE`.
 #[test]
 fn jit_merge_point_inlined_first_visit_continues_before_loop_header() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -38290,6 +38795,7 @@ fn jit_merge_point_inlined_first_visit_continues_before_loop_header() {
 /// (`if portal_call_depth: return`).
 #[test]
 fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_consumed() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -38441,6 +38947,7 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
 /// and `do_recursive_call(assembler_call=True)` rather than Continue.
 #[test]
 fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     crate::state::ensure_trace_test_driver();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
@@ -38517,6 +39024,7 @@ fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
 /// `compile_tmp_callback` if the cell has no loop yet).
 #[test]
 fn inlined_loop_header_call_assembler_uses_tmp_callback_without_compiled_loop() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let code_ptr = 0x1_0000 as *const ();
     let header_py = 13;
     match inlined_loop_header_call_assembler(code_ptr, header_py, false) {
@@ -38561,6 +39069,7 @@ fn live_merge_point_live_bytes() -> (Vec<u8>, usize, usize, usize) {
 
 #[test]
 fn call_result_register_in_void_at_inlined_merge_point_assembler_coordinates() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let (code, op3_live, merge_pc, op2_live) = live_merge_point_live_bytes();
     assert_eq!(
         call_result_register_in(&code, op3_live),
@@ -38601,6 +39110,7 @@ fn call_result_register_in_void_at_inlined_merge_point_assembler_coordinates() {
 
 #[test]
 fn call_result_register_in_unknown_at_entry_live_that_is_not_a_merge_point() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let live_byte = *insns_opname_to_byte()
         .get("live/")
         .expect("`live/` must be in insns table");
@@ -38617,6 +39127,7 @@ fn call_result_register_in_unknown_at_entry_live_that_is_not_a_merge_point() {
 
 #[test]
 fn call_result_register_in_reg_for_residual_call_r() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let residual_byte = *insns_opname_to_byte()
         .get("residual_call_r_r/iRd>r")
         .expect("`residual_call_r_r/iRd>r` must be in insns table");
@@ -38638,6 +39149,7 @@ fn call_result_register_in_reg_for_residual_call_r() {
 
 #[test]
 fn call_result_register_in_reg_at_after_call_live() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // Numbered parent (`get_list_of_active_boxes(in_a_call=True)`) resumes at
     // the `-live-` after residual_call (`handle_residual_call`), dest still
     // `bytecode[pc - 1]`. The after-call `setarrayitem_vable_r` has not run.
@@ -38671,6 +39183,7 @@ fn call_result_register_in_reg_at_after_call_live() {
 /// immediately; depth 0 never consumes.
 #[test]
 fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::{CodeFlags, ConstantData, Mode, compile_source};
 
     // Tests run in parallel so bootstrap the GIL here.
@@ -38767,6 +39280,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
 /// (`surface_inline_subloop_after_back_edge` / `should_unroll_one_iteration`).
 #[test]
 fn surface_inline_subloop_unrolls_without_minting_token() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut ctx = TraceCtx::for_test(1);
     ctx.seen_loop_header_for_jdindex = 0;
     ctx.seen_loop_header_jit_pc = Some(7);
@@ -38807,6 +39321,7 @@ fn surface_inline_subloop_unrolls_without_minting_token() {
 /// side effect). `None` residualizes the portal runner.
 #[test]
 fn surface_inline_subloop_transitions_with_none_token() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut ctx = TraceCtx::for_test(1);
     ctx.seen_loop_header_for_jdindex = 0;
     ctx.seen_loop_header_jit_pc = Some(7);
@@ -38844,6 +39359,7 @@ fn surface_inline_subloop_transitions_with_none_token() {
 /// int-constant operand and records nothing (pyjitpl.py).
 #[test]
 fn loop_header_stamps_seen_flag() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let lh_byte = *insns_opname_to_byte()
         .get("loop_header/i")
         .expect("`loop_header/i` must be in insns table");
@@ -38899,6 +39415,7 @@ fn loop_header_stamps_seen_flag() {
 /// emits at the loop-header block.
 #[test]
 fn loop_header_stamp_is_consumed_by_jit_merge_point() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
 
     let lh_byte = *insns_opname_to_byte()
@@ -39057,6 +39574,7 @@ fn loop_header_stamp_is_consumed_by_jit_merge_point() {
 }
 #[test]
 fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let byte = *insns_opname_to_byte()
         .get("jit_merge_point/iIRFIRF")
         .expect("`jit_merge_point/iIRFIRF` must be in insns table");
@@ -39238,6 +39756,7 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
 /// `JitMergePointGreenKeyUnresolved`.
 #[test]
 fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     crate::state::ensure_trace_test_driver();
     let jd_index = crate::filter_state::FILTER_JD_INDEX;
     {
@@ -39899,6 +40418,7 @@ fn jit_merge_point_generatorentry_force_finish_segments_long_trace() {
 /// guessing.
 #[test]
 fn jit_merge_point_unresolved_green_key_fails_loud() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jmp_byte = *insns_opname_to_byte()
         .get("jit_merge_point/cIRFIRF")
         .expect("`jit_merge_point/cIRFIRF` must be in insns table");
@@ -39955,6 +40475,7 @@ fn jit_merge_point_unresolved_green_key_fails_loud() {
 
 #[test]
 fn structural_midbody_anchor_requires_exact_floor_segment_start() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
     pyjit.metadata.py_floor_by_jit_pc = vec![(0, 0), (101, 28), (115, 29)];
     assert!(super::exact_floor_segment_anchor(&pyjit.metadata, 28, 101));
@@ -39964,6 +40485,7 @@ fn structural_midbody_anchor_requires_exact_floor_segment_start() {
 
 #[test]
 fn portal_vable_bookkeeping_anchor_accepts_only_same_pc_same_frame_vable_writes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_jitcode::jitcode::BhDescr;
     use majit_metainterp::jitcode::RuntimeBhDescr;
 
@@ -40031,6 +40553,7 @@ fn portal_vable_bookkeeping_anchor_accepts_only_same_pc_same_frame_vable_writes(
 
 #[test]
 fn portal_vable_bookkeeping_anchor_accepts_registered_entry_marker_prefix() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_jitcode::jitcode::BhDescr;
     use majit_metainterp::jitcode::RuntimeBhDescr;
 
@@ -40077,6 +40600,7 @@ fn portal_vable_bookkeeping_anchor_accepts_registered_entry_marker_prefix() {
 
 #[test]
 fn function_entry_for_falls_back_to_first_op_when_green_table_misses() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // A generator resume pc is neither function entry nor a loop header, so
     // `merge_entry_by_green` misses. `function_entry_for` uses the first
     // emitted op of that pc (`first_op_offset` / trivia-forward), not the
@@ -40102,6 +40626,7 @@ fn function_entry_for_falls_back_to_first_op_when_green_table_misses() {
 
 #[test]
 fn function_entry_for_handler_pc_does_not_decode_last_exc_value_first() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `pyframe.py` `execute_frame` runs `handle_operation_error` before
     // `dispatch`, so a FunctionEntry at a handler pc already has the
     // exception on the valuestack. The generic landing (`last_exc_value`)
@@ -40157,6 +40682,7 @@ fn function_entry_for_handler_pc_does_not_decode_last_exc_value_first() {
 /// sources live values from.
 #[test]
 fn portal_vable_bookkeeping_anchor_admits_this_frames_spills_and_reloads_only() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_jitcode::jitcode::BhDescr;
     use majit_metainterp::jitcode::RuntimeBhDescr;
 
@@ -40266,6 +40792,7 @@ fn portal_vable_bookkeeping_anchor_admits_this_frames_spills_and_reloads_only() 
 
 #[test]
 fn callee_vable_ref_gates_on_frame_identity() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     let ref_value = Value::Ref(GcRef(0x1000));
@@ -40299,6 +40826,7 @@ fn callee_vable_ref_gates_on_frame_identity() {
 
 #[test]
 fn callee_locals_region_publishes_only_a_reproducible_frame() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     // A slot this walk never wrote still holds what `write_boxes` would have
@@ -40337,6 +40865,7 @@ fn callee_locals_region_publishes_only_a_reproducible_frame() {
 /// and `publish_callee_locals_region` compared it to the portal register.
 #[test]
 fn publish_callee_locals_region_accepts_an_alias_register_of_the_same_frame() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
 
     let function = pyre_interpreter::compile_exec("def f(x):\n    return x\n").expect("compile");
@@ -40418,6 +40947,7 @@ fn publish_callee_locals_region_accepts_an_alias_register_of_the_same_frame() {
 /// covers only the predicate.
 #[test]
 fn residual_preflight_declines_when_callee_locals_cannot_publish() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::Value;
     use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::{Mode, compile_source};
@@ -40594,6 +41124,7 @@ fn none_ref_colors_skip_int_shadow_values() {
 /// report the value the move overwrote.
 #[test]
 fn int_scratch_move_carries_the_concrete_shadow_to_the_destination() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let push_byte = *insns_opname_to_byte()
         .get("int_push/i")
         .expect("int_push must be in the runtime instruction table");
@@ -40664,6 +41195,7 @@ fn int_scratch_move_carries_the_concrete_shadow_to_the_destination() {
 /// compares live in the other loop and must still record their op.
 #[test]
 fn same_box_fastpath_covers_exactly_the_generated_fastpath_list() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // (opname, expected folded value) for every FASTPATHS_SAME_BOXES member
     // reachable through `binop_int_record` / `binop_ref_to_int_record`.
     let int_cases: &[(&str, i64)] = &[
@@ -40726,6 +41258,7 @@ fn same_box_fastpath_covers_exactly_the_generated_fastpath_list() {
 /// `instance_ptr_eq` / `instance_ptr_ne`.
 #[test]
 fn ref_compare_same_box_fastpath_covers_the_instance_ptr_spellings() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let cases: &[(&str, i64)] = &[
         ("ptr_eq/rr>i", 1),
         ("ptr_ne/rr>i", 0),
@@ -40774,6 +41307,7 @@ extern "C" fn halve_f64_for_walker_test(x: i64) -> f64 {
 
 #[test]
 fn walker_folds_a_float_result_pure_call_from_the_float_return_register() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = fresh_trace_ctx();
     let funcbox =
         tc.const_int(pyre_interpreter::residual_word_addr!(1, halve_f64_for_walker_test,) as i64);
@@ -40874,6 +41408,7 @@ fn walker_folds_a_float_result_pure_call_from_the_float_return_register() {
 
 #[test]
 fn traceback_journal_rollback_unwinds_every_walk_node() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The exception type flags must also be initialized in a filtered run.
     pyre_interpreter::typedef::init_typeobjects();
     // A recording walk attaches one node per frame it delivers the exception
@@ -40952,6 +41487,7 @@ fn traceback_journal_rollback_unwinds_every_walk_node() {
 
 #[test]
 fn ref_var_list_offset_follows_the_argcodes_not_a_fixed_byte() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The Ref-only residual shape puts its `R` list right after the funcptr
     // register, so offset 1 answers it; the mixed shape does not, because the
     // Int list between them is variable-width.  A reader that assumes 1 for
@@ -40999,6 +41535,7 @@ fn ref_var_list_offset_follows_the_argcodes_not_a_fixed_byte() {
 
 #[test]
 fn foriter_body_identity_names_the_jitcode_its_op_pc_indexes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // The in-flight FOR_ITER coordinate pairs a `for_iter_next` residual's own
     // JitCode offset with a JitCode identity, and
     // `inflight_foriter_body_pc` resolves the pair through THAT jitcode's pc
@@ -41071,6 +41608,7 @@ fn foriter_body_identity_names_the_jitcode_its_op_pc_indexes() {
 
 #[test]
 fn a_guard_after_the_subwalks_store_is_what_declines_the_pop_fold() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use super::specialize::subwalk_guard_follows_store;
 
     let obj = OpRef::input_arg_ref(0);
@@ -41178,6 +41716,7 @@ fn a_guard_after_the_subwalks_store_is_what_declines_the_pop_fold() {
 /// bites where a fixture cannot.
 #[test]
 fn mirroring_a_static_vable_field_flushes_it_to_the_live_frame() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let slot_count = info.num_static_extra_boxes;
 
@@ -41270,6 +41809,7 @@ fn mirroring_a_static_vable_field_flushes_it_to_the_live_frame() {
 /// snapshotted 24 without dispatching a vsd `setfield_vable`.
 #[test]
 fn bridge_resume_vsd_survives_first_live_step() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::frame_layout::PYFRAME_VALUESTACKDEPTH_OFFSET;
 
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
@@ -41396,6 +41936,7 @@ fn snapshot_tagged_int(tc: &TraceCtx, tagged: &majit_metainterp::recorder::Snaps
 /// END depth.
 #[test]
 fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use majit_ir::Value;
     use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
@@ -41668,6 +42209,7 @@ fn opref_gcref(op: majit_ir::OpRef) -> majit_ir::GcRef {
 /// live Ref register (the not-yet-written call result).
 #[test]
 fn after_residual_pcdep_does_not_publish_stack_slot_at_or_above_valuestackdepth() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use crate::virtualizable_gen::NUM_VABLE_SCALARS;
     use majit_ir::Value;
@@ -41903,6 +42445,7 @@ fn after_residual_pcdep_does_not_publish_stack_slot_at_or_above_valuestackdepth(
 /// slots).
 #[test]
 fn after_residual_overlay_does_not_publish_stack_slot_at_or_above_valuestackdepth() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use crate::virtualizable_gen::NUM_VABLE_SCALARS;
     use majit_ir::Value;
@@ -42140,6 +42683,7 @@ fn after_residual_overlay_does_not_publish_stack_slot_at_or_above_valuestackdept
 /// trivia depth into the boxes a TraceTooLong latch copies.
 #[test]
 fn orthodox_helper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use majit_ir::Value;
     use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
@@ -42375,6 +42919,7 @@ fn orthodox_helper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
 /// trivia depth into the boxes a guard snapshot copies.
 #[test]
 fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use majit_ir::Value;
     use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
@@ -42630,6 +43175,7 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
 /// The residual path does not bulk-copy boxes onto that object.
 #[test]
 fn setfield_and_setarrayitem_vable_land_on_heap_ptr_without_flush() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
     use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::locals_w_mut;
@@ -42766,6 +43312,7 @@ fn setfield_and_setarrayitem_vable_land_on_heap_ptr_without_flush() {
 /// the standard virtualizable (`_opimpl_setarrayitem_vable`).
 #[test]
 fn setarrayitem_vable_standard_writes_heap_ptr_once() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use majit_ir::{GcRef, Value};
     use pyre_interpreter::bytecode::ConstantData;
@@ -42942,6 +43489,7 @@ fn setarrayitem_vable_standard_writes_heap_ptr_once() {
 /// Two instances of one pycode are different frames.
 #[test]
 fn own_frame_array_store_target_skips_foreign_generator_vable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
     use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::{Mode, compile_source};
@@ -43029,6 +43577,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
 /// retarget onto the generator.
 #[test]
 fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_resume() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
     use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::{Mode, compile_source};
@@ -43125,6 +43674,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
 /// `valuestackdepth` with later stack contents.
 #[test]
 fn walk_start_undo_restores_value_stack_slot_above_nlocals() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::locals_w_mut;
     use pyre_interpreter::{Mode, compile_source};
@@ -43196,6 +43746,7 @@ fn walk_start_undo_restores_value_stack_slot_above_nlocals() {
 /// silently loses every decline the others took.
 #[test]
 fn the_decline_census_counts_a_record_from_another_thread() {
+    let _test_gil = crate::TestGilGuard::acquire();
     const PROBE: &str = "CensusCrossThreadProbe";
     let count_of = || {
         census_entries()
@@ -43226,6 +43777,7 @@ fn the_decline_census_counts_a_record_from_another_thread() {
 /// `DICT_TYPE.user_subclass` is null.
 #[test]
 fn the_traceback_walk_receivers_pin_their_class_through_the_payload() {
+    let _test_gil = crate::TestGilGuard::acquire();
     pyre_interpreter::typedef::init_typeobjects();
 
     for pytype in [
@@ -43296,6 +43848,7 @@ fn the_traceback_walk_receivers_pin_their_class_through_the_payload() {
 /// replaying the CALL from entry.
 #[test]
 fn function_code_raced_record_converts_a_seeded_inline() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let raced = DispatchError::FunctionCodeRacedRecord { pc: 12 };
     assert!(raced.can_convert_seeded_inline());
     let sibling = DispatchError::KwonlyDefaultsMappingRacedRecord { pc: 12 };
@@ -43309,6 +43862,7 @@ fn function_code_raced_record_converts_a_seeded_inline() {
 /// when the field did not change.
 #[test]
 fn rooted_code_slot_forwards_across_collection() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _runtime = crate::trace_ctx_for_test(0);
     let _stw = majit_gc::gc_sync::quiesce_mutators();
     let roots = pyre_object::gc_roots::push_roots();
@@ -43335,6 +43889,7 @@ fn rooted_code_slot_forwards_across_collection() {
 /// guard at every branch it specializes).
 #[test]
 fn push_exc_info_prev_save_without_an_anchor_binds_the_getfield() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::jitcode_runtime::DecodedOp;
     use crate::state::{ConcreteValue, PyreSym};
 
@@ -43445,6 +44000,7 @@ fn load_fast_unbound_check_body(goto_src: u8) -> [u8; 15] {
 
 #[test]
 fn exception_string_override_straight_line_accepts_load_fast_unbound_check() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // pyopcode.py LOAD_FAST / emit_load_fast_checked!: getarrayitem_vable_r
     // of the local, then goto_if_not_ptr_nonzero on that same register.
     let body = load_fast_unbound_check_body(0x02);
@@ -43469,6 +44025,7 @@ fn exception_string_override_straight_line_accepts_load_fast_unbound_check() {
 /// leave the vsd box equal to the immediate.
 #[test]
 fn setfield_vable_i_imm_fold_frame_updates_vsd_box() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
     let vable_buf = vec![0u8; 65536];
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
@@ -43565,6 +44122,7 @@ fn setfield_vable_i_imm_fold_frame_updates_vsd_box() {
 /// `_opimpl_setfield_vable` writes `virtualizable_boxes`.
 #[test]
 fn setfield_vable_int_imm_perfn_vablefield_updates_valuestackdepth_boxes() {
+    let _test_gil = crate::TestGilGuard::acquire();
     assert_perfn_vablefield_updates_valuestackdepth_boxes(false);
     assert_perfn_vablefield_updates_valuestackdepth_boxes(true);
 }
@@ -43663,6 +44221,7 @@ fn assert_perfn_vablefield_updates_valuestackdepth_boxes(own_frame: bool) {
 /// (`numbered_helper_guard_resume` CallerBoundary).
 #[test]
 fn int_pow_overflow_catch_does_not_collapse_guard_no_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jc = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::objspace::descroperation::int_pow",
     )
@@ -43722,6 +44281,7 @@ fn int_pow_overflow_catch_does_not_collapse_guard_no_exception() {
 /// `bhimpl_switch` and `bhimpl_residual_call_*` finish it.
 #[test]
 fn dict_delitem_post_checked_resume_is_blackhole_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let jc = crate::jitcode_runtime::named_jitcode("dict_delitem")
         .expect("dict_delitem must be a discovered jitcode");
     let index = jc
@@ -43850,6 +44410,7 @@ fn carrier_leave_does_not_close_an_already_returned_callees_parent() {
 /// rewrite that one instance (`replace_box_in_paused_frames`).
 #[test]
 fn replace_box_rewrites_parked_send_ex_caller_on_session() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let old = OpRef::input_arg_ref(0);
     let new = OpRef::input_arg_ref(1);
     let mut session = WalkSession::default();
@@ -44355,6 +44916,7 @@ fn helper_reached_get_and_call_function_empty_args_w_admits_1param() {
 /// records `gen_store_back_in_vable` without executing it.
 #[test]
 fn portal_finish_forces_virtualizable_onto_live_frame() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use majit_ir::{GcRef, Value};
     use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::locals_w_mut;

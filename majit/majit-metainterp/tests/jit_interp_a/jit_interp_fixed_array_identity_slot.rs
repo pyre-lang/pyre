@@ -109,6 +109,8 @@ mod fixed_array_before_virt_array {
     /// `cells.len()`.
     #[test]
     fn the_identity_sits_past_the_plain_int_array_pointer() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut state = FixedAndVirt {
             ret: 0,
             cells: vec![0i64, 0i64],
@@ -143,6 +145,8 @@ mod fixed_array_before_virt_array {
 
     #[test]
     fn a_fixed_array_beside_a_virt_array_compiles_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);

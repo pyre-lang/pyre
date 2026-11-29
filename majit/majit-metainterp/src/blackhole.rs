@@ -563,17 +563,12 @@ impl Drop for GuardExcRoot {
 // invoked without any hook-registry indirection visible to dispatch code.
 use majit_rlib::rvmprof::cintf::jit_rvmprof_code;
 
-thread_local! {
-    /// The placeholder `jitcode` every `BlackholeInterpreter::default()`
-    /// starts with, shared instead of rebuilt.  It carries an empty
-    /// `JitCodeBody` and is only ever read — `cleanup_registers` asks it for
-    /// `num_regs_r()` before the first `setposition`, which then replaces it
-    /// — so one instance per thread answers for every interpreter.  Building
-    /// a fresh one per default cost a `JitCode` allocation, a `JitCodeBody`
-    /// commit and, on drop, an `EffectInfo` teardown, once per
-    /// `BC_INLINE_CALL`.
-    static EMPTY_JITCODE: std::sync::Arc<JitCode> = std::sync::Arc::new(JitCode::default());
-}
+/// The placeholder `jitcode` every `BlackholeInterpreter::default()` starts
+/// with, shared instead of rebuilt. It carries an empty `JitCodeBody` and is
+/// only ever read — `cleanup_registers` asks it for `num_regs_r()` before the
+/// first `setposition`, which then replaces it.
+static EMPTY_JITCODE: majit_gc::rgil::GilCell<std::cell::OnceCell<std::sync::Arc<JitCode>>> =
+    majit_gc::rgil::GilCell::new(std::cell::OnceCell::new());
 
 impl Drop for BlackholeInterpreter {
     fn drop(&mut self) {
@@ -610,7 +605,8 @@ impl Default for BlackholeInterpreter {
             tmpreg_i: 0,
             tmpreg_r: 0,
             tmpreg_f: 0,
-            jitcode: EMPTY_JITCODE.with(std::sync::Arc::clone),
+            jitcode: EMPTY_JITCODE
+                .with(|cell| std::sync::Arc::clone(cell.get_or_init(|| JitCode::default().into()))),
             position: 0,
             last_live_pc: usize::MAX,
             nextblackholeinterp: None,
@@ -4293,6 +4289,7 @@ mod tests {
 
     #[test]
     fn test_read_list_fixed_size_contents() {
+        let _test_gil = crate::test_gil();
         // blackhole.py `_get_list_of_values` + `make_sure_not_resized`.
         // No collector in this test, so the FixedSizeListRepr array is a
         // host block of the same length-word-plus-items shape.
@@ -4310,6 +4307,7 @@ mod tests {
 
     #[test]
     fn state_field_layout_scalar_slots_are_identity() {
+        let _test_gil = crate::test_gil();
         // No arrays, base 0: scalars fill `[0..num_scalars]`, slot == field_idx.
         let layout = StateFieldLayout::new(4, 0, 0, 0);
         assert_eq!(layout.total_slots(), 4);
@@ -4320,6 +4318,7 @@ mod tests {
 
     #[test]
     fn state_field_layout_int_scalar_base_offsets_slots() {
+        let _test_gil = crate::test_gil();
         // int_scalar_base shifts every int identity slot past the dispatch
         // JitCode's int arguments (pc at i0): scalars at i1..=i2, then ptr
         // then len of one plain `[int]`.
@@ -4332,6 +4331,7 @@ mod tests {
 
     #[test]
     fn state_field_layout_one_scalar_then_one_plain_int_array() {
+        let _test_gil = crate::test_gil();
         // One `int` scalar (slot 0) followed by one plain `[int]` as ptr
         // then len.
         let layout = StateFieldLayout::new(1, 1, 0, 0);
@@ -4343,6 +4343,7 @@ mod tests {
 
     #[test]
     fn state_field_layout_total_matches_live_slots_helper() {
+        let _test_gil = crate::test_gil();
         // The struct's total must equal the canonical liveness slot count.
         // `live_slots_for_state_field_jit` still takes ptr then len baked
         // into its `num_scalars` argument with empty `array_lens`.
@@ -4358,6 +4359,7 @@ mod tests {
 
     #[test]
     fn state_field_layout_total_live_values_includes_ref_scalars() {
+        let _test_gil = crate::test_gil();
         // Three int scalars plus one ref scalar, the latter past a ref arg
         // at r0 → base 1.
         // total_slots() counts only int-bank slots; the ref scalar lives in
@@ -4380,6 +4382,7 @@ mod tests {
 
     #[test]
     fn crn_reds_are_identity_requires_the_layout_flag_and_matching_lengths() {
+        let _test_gil = crate::test_gil();
         use crate::jitexc::ContinueRunningNormallyArgs;
 
         // two int scalars + one plain `[int]` (ptr, len) → total_slots 4;
@@ -4416,6 +4419,7 @@ mod tests {
     // ── state_field handler register-slot tests (#183) ──
     #[test]
     fn handler_state_field_moves_between_register_slots() {
+        let _test_gil = crate::test_gil();
         // Two scalars: slot 0, slot 1. load_state_field copies a scalar slot
         // into a working register; store_state_field copies back.
         let mut bh = BlackholeInterpreter::default();
@@ -4436,6 +4440,7 @@ mod tests {
 
     #[test]
     fn goto_if_not_int_lt_arm_matches_table_handler() {
+        let _test_gil = crate::test_gil();
         // `goto_if_not_int_lt r0 r1 L; int_return r2; L: int_return r3`.
         // Fall-through when `r0 < r1` (`bhimpl_goto_if_not_int_lt`).
         let mut b = crate::jitcode::JitCodeBuilder::default();
@@ -4477,6 +4482,7 @@ mod tests {
 
     #[test]
     fn handler_state_field_ref_moves_between_ref_register_slots() {
+        let _test_gil = crate::test_gil();
         // Two ref scalars at ref slots 1 and 2 (base 1: the `program` ref
         // arg keeps r0). load_state_field_ref copies a ref slot into a
         // working ref register; store_state_field_ref copies back. Raw
@@ -4546,6 +4552,7 @@ mod tests {
     /// `quasiimmut.py do_force_quasi_immutable` at `struct + offset`.
     #[test]
     fn handler_jit_force_quasi_immutable_id_forces_raw_owner() {
+        let _test_gil = crate::test_gil();
         static FORCE_ADDR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         FORCE_ADDR.store(0, std::sync::atomic::Ordering::SeqCst);
         extern "C" fn force_hook(field_addr: i64) {
@@ -4595,6 +4602,7 @@ mod tests {
 
     #[test]
     fn bh_int_field_honors_release_and_acquire() {
+        let _test_gil = crate::test_gil();
         #[repr(C, align(8))]
         struct Cell(i64);
         let mut cell = Cell(0);
@@ -4631,6 +4639,7 @@ mod tests {
 
     #[test]
     fn bh_ref_field_honors_release_and_acquire() {
+        let _test_gil = crate::test_gil();
         #[repr(C, align(8))]
         struct Cell(usize);
         let mut cell = Cell(0);
@@ -4751,6 +4760,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_arithmetic() {
+        let _test_gil = crate::test_gil();
         // ADD
         assert_eq!(exec_binop(OpCode::IntAdd, 3, 4), 7);
         assert_eq!(exec_binop(OpCode::IntAdd, -1, 1), 0);
@@ -4766,6 +4776,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_comparisons() {
+        let _test_gil = crate::test_gil();
         // LT
         assert_eq!(exec_binop(OpCode::IntLt, 3, 4), 1);
         assert_eq!(exec_binop(OpCode::IntLt, 4, 4), 0);
@@ -4789,6 +4800,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_unary() {
+        let _test_gil = crate::test_gil();
         assert_eq!(exec_unop(OpCode::IntNeg, 42), -42);
         assert_eq!(exec_unop(OpCode::IntNeg, -1), 1);
         assert_eq!(exec_unop(OpCode::IntInvert, 0), -1);
@@ -4797,6 +4809,7 @@ mod tests {
 
     #[test]
     fn test_executor_float_arithmetic() {
+        let _test_gil = crate::test_gil();
         let fb = |v: f64| f64::to_bits(v) as i64;
         let fr = |r: i64| f64::from_bits(r as u64);
         assert_eq!(fr(exec_binop(OpCode::FloatAdd, fb(1.5), fb(2.5))), 4.0);
@@ -4807,6 +4820,7 @@ mod tests {
 
     #[test]
     fn test_executor_float_unary() {
+        let _test_gil = crate::test_gil();
         let fb = |v: f64| f64::to_bits(v) as i64;
         let fr = |r: i64| f64::from_bits(r as u64);
         assert_eq!(fr(exec_unop(OpCode::FloatNeg, fb(3.25))), -3.25);
@@ -4816,6 +4830,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_float_casts() {
+        let _test_gil = crate::test_gil();
         let fr = |r: i64| f64::from_bits(r as u64);
         assert_eq!(fr(exec_unop(OpCode::CastIntToFloat, 42)), 42.0);
         assert_eq!(
@@ -4837,6 +4852,7 @@ mod tests {
 
     #[test]
     fn test_executor_singlefloat_cast_round_trip() {
+        let _test_gil = crate::test_gil();
         let fr = |r: i64| f64::from_bits(r as u64);
         let bits_1_5 = exec_unop(OpCode::CastFloatToSinglefloat, f64_bits(1.5));
         assert_eq!(fr(exec_unop(OpCode::CastSinglefloatToFloat, bits_1_5)), 1.5);
@@ -4861,6 +4877,7 @@ mod tests {
 
     #[test]
     fn singlefloat2int_minus_one_follows_signed_width() {
+        let _test_gil = crate::test_gil();
         let bits = (-1.0f32).to_bits();
         assert_eq!(singlefloat2int_for_word(bits, 4), -1_082_130_432);
         assert_eq!(singlefloat2int_for_word(bits, 8), 3_212_836_864);
@@ -4872,6 +4889,7 @@ mod tests {
 
     #[test]
     fn test_executor_cast_float_to_int_rejects_values_outside_signed() {
+        let _test_gil = crate::test_gil();
         for value in [
             f64::NAN,
             f64::INFINITY,
@@ -4894,6 +4912,7 @@ mod tests {
 
     #[test]
     fn test_executor_overflow_arithmetic_uses_blackhole_wrapping_semantics() {
+        let _test_gil = crate::test_gil();
         assert_eq!(exec_binop(OpCode::IntAddOvf, 10, 20), 30);
         assert_eq!(exec_binop(OpCode::IntSubOvf, 10, 3), 7);
         assert_eq!(exec_binop(OpCode::IntMulOvf, 6, 7), 42);
@@ -4910,6 +4929,7 @@ mod tests {
 
     #[test]
     fn test_executor_bitwise_and_shift_ops() {
+        let _test_gil = crate::test_gil();
         assert_eq!(exec_binop(OpCode::IntAnd, 0xFF, 0x0F), 0x0F);
         assert_eq!(exec_binop(OpCode::IntAnd, 0xAB, 0x00), 0x00);
         assert_eq!(exec_binop(OpCode::IntAnd, -1, -1), -1);
@@ -4937,6 +4957,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_predicates_and_force_ge_zero() {
+        let _test_gil = crate::test_gil();
         assert_eq!(exec_unop(OpCode::IntIsZero, 0), 1);
         assert_eq!(exec_unop(OpCode::IntIsZero, 1), 0);
         assert_eq!(exec_unop(OpCode::IntIsZero, -1), 0);
@@ -4957,6 +4978,7 @@ mod tests {
 
     #[test]
     fn test_executor_float_comparisons() {
+        let _test_gil = crate::test_gil();
         let f2 = f64::to_bits(2.0) as i64;
         let f3 = f64::to_bits(3.0) as i64;
         assert_eq!(exec_binop(OpCode::FloatLt, f2, f3), 1);
@@ -4972,6 +4994,7 @@ mod tests {
 
     #[test]
     fn test_executor_float_floordiv_and_mod() {
+        let _test_gil = crate::test_gil();
         let a = f64::to_bits(7.0) as i64;
         let b = f64::to_bits(2.0) as i64;
         let result = exec_binop(OpCode::FloatFloorDiv, a, b);
@@ -4992,6 +5015,7 @@ mod tests {
 
     #[test]
     fn test_executor_ptr_eq_ne() {
+        let _test_gil = crate::test_gil();
         assert_eq!(exec_binop(OpCode::PtrEq, 100, 100), 1);
         assert_eq!(exec_binop(OpCode::PtrEq, 100, 200), 0);
         assert_eq!(exec_binop(OpCode::PtrNe, 100, 200), 1);
@@ -5002,6 +5026,7 @@ mod tests {
 
     #[test]
     fn test_executor_same_as() {
+        let _test_gil = crate::test_gil();
         assert_eq!(exec_unop(OpCode::SameAsI, 42), 42);
         assert_eq!(exec_unop(OpCode::SameAsR, 0xDEAD), 0xDEAD);
     }
@@ -5010,6 +5035,7 @@ mod tests {
 
     #[test]
     fn test_executor_uint_mul_high() {
+        let _test_gil = crate::test_gil();
         // Upper 64 bits of unsigned 128-bit multiply.
         // 0x8000_0000_0000_0000 * 2 = 0x1_0000_0000_0000_0000 → high = 1
         let result = exec_binop(OpCode::UintMulHigh, i64::MIN, 2);
@@ -5038,6 +5064,7 @@ mod tests {
 
     #[test]
     fn test_executor_integer_overflow_boundaries() {
+        let _test_gil = crate::test_gil();
         // Wrapping: i64::MAX + 1 = i64::MIN
         assert_eq!(exec_binop(OpCode::IntAdd, i64::MAX, 1), i64::MIN);
         // i64::MIN - 1 wraps to i64::MAX
@@ -5060,6 +5087,7 @@ mod tests {
 
     #[test]
     fn test_executor_float_special_values() {
+        let _test_gil = crate::test_gil();
         let result = exec_binop(OpCode::FloatAdd, f64_bits(f64::NAN), f64_bits(1.0));
         assert!(bits_f64(result).is_nan());
         // Inf * 0 = NaN
@@ -5101,6 +5129,7 @@ mod tests {
 
     #[test]
     fn test_executor_uint_comparisons() {
+        let _test_gil = crate::test_gil();
         // -1i64 as u64 is u64::MAX, which is larger than 1
         assert_eq!(exec_binop(OpCode::UintLt, -1, 1), 0);
         assert_eq!(exec_binop(OpCode::UintGt, -1, 1), 1);
@@ -5125,6 +5154,7 @@ mod tests {
 
     #[test]
     fn test_executor_shift_edge_cases() {
+        let _test_gil = crate::test_gil();
         // 1 << 63 = i64::MIN (sign bit)
         assert_eq!(exec_binop(OpCode::IntLshift, 1, 63), i64::MIN);
         // Arithmetic shift: -1 >> 63 = -1 (sign bit fills)
@@ -5140,6 +5170,7 @@ mod tests {
 
     #[test]
     fn test_executor_translated_shift_count_is_word_masked() {
+        let _test_gil = crate::test_gil();
         // `check_shift_count` is untranslated-test scaffolding in PyPy.  The
         // translated blackhole reaches the machine-word shift, whose count is
         // masked to the low six bits on pyre's 64-bit targets.
@@ -5155,6 +5186,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_signext() {
+        let _test_gil = crate::test_gil();
         // 0xFF sign-extended from 1 byte = -1
         assert_eq!(exec_binop(OpCode::IntSignext, 0xFF, 1), -1);
         // 0x7F sign-extended from 1 byte = 127
@@ -5180,6 +5212,7 @@ mod tests {
 
     #[test]
     fn handler_int_signext_narrows_signed_widths() {
+        let _test_gil = crate::test_gil();
         // `blackhole.py` `bhimpl_int_signext` through `bhhandler_ii_i!`:
         // code bytes are register indices `[lhs, nbytes, dst]`.
         let cases = [
@@ -5201,6 +5234,7 @@ mod tests {
 
     #[test]
     fn test_executor_int_signext_rejects_nonpositive_width() {
+        let _test_gil = crate::test_gil();
         for numbytes in [0, -1] {
             assert!(
                 std::panic::catch_unwind(|| { exec_binop(OpCode::IntSignext, 0x80, numbytes) })
@@ -5214,6 +5248,7 @@ mod tests {
 
     #[test]
     fn test_executor_convert_float_bytes_roundtrip() {
+        let _test_gil = crate::test_gil();
         // ConvertFloatBytesToLonglong is identity (f64 bits as i64)
         // ConvertLonglongBytesToFloat is identity (i64 bits as f64)
         let val = f64::to_bits(3.25) as i64;
@@ -5225,6 +5260,7 @@ mod tests {
 
     #[test]
     fn test_executor_convert_float_bytes_special_values() {
+        let _test_gil = crate::test_gil();
         for v in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             let bits = f64::to_bits(v) as i64;
             let ll = exec_unop(OpCode::ConvertFloatBytesToLonglong, bits);
@@ -5303,6 +5339,7 @@ mod tests {
         /// started at 0 would return 1602 rather than panicking silently.
         #[test]
         fn test_convert_and_run_from_pyjitpl_starts_at_frame_pc() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
             use majit_jitcode::insns;
 
@@ -5380,6 +5417,7 @@ mod tests {
         /// `perform_call`.
         #[test]
         fn convert_nested_frames_writes_ref_return_into_caller_call_dest() {
+            let _test_gil = crate::test_gil();
             let framestack = nested_ref_call_framestack();
             let mut builder = nested_ref_call_builder();
             let outcome =
@@ -5396,6 +5434,7 @@ mod tests {
         #[test]
         #[should_panic(expected = "jitcode bank-mismatch pc 7 bank Ref register 0")]
         fn copy_data_from_miframe_panics_when_ref_bank_holds_an_int_box() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::MIFrame;
             use majit_ir::OpRef;
 
@@ -5417,6 +5456,7 @@ mod tests {
         /// `value`, never pyre's execution mirror.
         #[test]
         fn copy_data_from_miframe_reads_constint_owner() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::MIFrame;
             use majit_ir::OpRef;
 
@@ -5438,6 +5478,7 @@ mod tests {
         /// default: skipping the write leaves a pooled leftover index.
         #[test]
         fn copy_data_from_miframe_writes_resint_default_for_unstamped_live_int() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::MIFrame;
             use majit_ir::OpRef;
 
@@ -5461,6 +5502,7 @@ mod tests {
         /// default: skipping the write leaves a pooled leftover.
         #[test]
         fn copy_data_from_miframe_writes_resref_default_for_unstamped_live_ref() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::MIFrame;
             use majit_ir::OpRef;
 
@@ -5483,6 +5525,7 @@ mod tests {
         /// GC-forwarded value stored on the box, never pyre's execution mirror.
         #[test]
         fn copy_data_from_miframe_reads_forwarded_constptr_owner() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::MIFrame;
             use majit_ir::{GcRef, OpRef};
 
@@ -5504,6 +5547,7 @@ mod tests {
         /// slots stay unset.
         #[test]
         fn copy_data_from_abort_banks_reads_raw_words() {
+            let _test_gil = crate::test_gil();
             use crate::blackhole::BlackholeAbortBanks;
             use crate::pyjitpl::MIFrame;
 
@@ -5526,6 +5570,7 @@ mod tests {
         /// `box is None`. `_copy_data_from_miframe` still `getref_base`s it.
         #[test]
         fn copy_data_from_abort_banks_reads_virtual_miframe_box() {
+            let _test_gil = crate::test_gil();
             use crate::blackhole::BlackholeAbortBanks;
             use crate::pyjitpl::MIFrame;
             use majit_ir::{GcRef, OpRef};
@@ -5548,6 +5593,7 @@ mod tests {
         #[test]
         #[should_panic(expected = "metainterp framestack is empty")]
         fn convert_and_run_from_pyjitpl_rejects_empty_framestack() {
+            let _test_gil = crate::test_gil();
             let mut builder = build_test_bh_builder();
             let framestack = crate::pyjitpl::MIFrameStack::empty();
             let _ = convert_and_run_from_pyjitpl(&mut builder, &framestack, 0, false, None, None);
@@ -5555,6 +5601,7 @@ mod tests {
 
         #[test]
         fn rooted_state_field_chain_skips_run_rooting() {
+            let _test_gil = crate::test_gil();
             let mut builder = build_test_bh_builder();
             let bh = builder.acquire_interp();
             assert!(bh.rooted);
@@ -5564,6 +5611,7 @@ mod tests {
 
         #[test]
         fn acquire_interp_reuses_the_builder_dispatch_table() {
+            let _test_gil = crate::test_gil();
             let mut builder = build_test_bh_builder();
             let first = builder.acquire_interp();
             let table = std::sync::Arc::clone(&first.dispatch_table);
@@ -5577,6 +5625,7 @@ mod tests {
 
         #[test]
         fn unresolved_call_sets_abort_permanent_bail() {
+            let _test_gil = crate::test_gil();
             let mut builder = build_test_bh_builder();
             let mut bh = builder.acquire_interp();
             let err = super::super::reject_unresolved_call(&mut bh, 0);
@@ -5586,6 +5635,7 @@ mod tests {
 
         #[test]
         fn setposition_ref_does_not_clone_an_already_seated_jitcode() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.int_return(0);
             let jitcode = std::sync::Arc::new(b.finish());
@@ -5607,6 +5657,7 @@ mod tests {
         /// `copy_constants` and does not walk the table again.
         #[test]
         fn setposition_ref_keeps_constants_after_inline_reuse() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.ensure_i_regs(1);
             b.load_const_i_value(0, 0x1234_5678);
@@ -5637,6 +5688,7 @@ mod tests {
         /// A different jitcode still gets `copy_constants` of its own table.
         #[test]
         fn setposition_ref_copies_constants_when_the_jitcode_changes() {
+            let _test_gil = crate::test_gil();
             let mut first = JitCodeBuilder::default();
             first.ensure_i_regs(1);
             // Wider than u16 so `load_const_i_value` still pools; the
@@ -5668,6 +5720,7 @@ mod tests {
         /// `SingleFrameBlackholeResult`).
         #[test]
         fn setposition_reseats_a_drained_register_file_for_the_same_jitcode() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.ensure_i_regs(1);
             b.int_return(0);
@@ -5695,6 +5748,7 @@ mod tests {
         /// result register `inline_call_typed` now closes on.
         #[test]
         fn setup_return_value_i_reads_inline_calls_int_return_slot() {
+            let _test_gil = crate::test_gil();
             let last_i = 7u16;
             let mut b = JitCodeBuilder::default();
             b.ensure_i_regs(last_i + 1);
@@ -5743,6 +5797,7 @@ mod tests {
         /// jitcode. Every JitCode is runnable (`blackhole.py setposition`).
         #[test]
         fn helper_jitcode_blackhole_resumes_at_pc_from_register_banks() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
 
             let mut helper = JitCodeBuilder::default();
@@ -5773,6 +5828,7 @@ mod tests {
         /// helper at 0 would re-run `int_mul` and return 82.
         #[test]
         fn helper_abort_after_effect_converts_into_caller_without_replaying() {
+            let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
 
             let mut helper = JitCodeBuilder::default();
@@ -5813,6 +5869,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_load_const_and_binop() {
+            let _test_gil = crate::test_gil();
             // Build jitcode: r0 = const(10), r1 = const(20), r2 = r0 + r1
             let mut b = JitCodeBuilder::default();
             b.load_const_i_value(0, 10);
@@ -5831,6 +5888,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_goto_if_not_int_is_true_taken() {
+            let _test_gil = crate::test_gil();
             // Build jitcode: r0 = 0; if r0==0 goto end; r1 = 42; end: r2 = 99
             let mut b = JitCodeBuilder::default();
             b.load_const_i_value(0, 0);
@@ -5853,6 +5911,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_goto_if_not_int_is_true_not_taken() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_i_value(0, 1); // nonzero
             let lbl = b.new_label();
@@ -5874,6 +5933,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_jump() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             let lbl = b.new_label();
             b.jump(lbl);
@@ -5894,6 +5954,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_move() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_i_value(0, 42);
             b.move_i(1, 0);
@@ -5910,6 +5971,7 @@ mod tests {
 
         #[test]
         fn dispatch_loop_int_eq_then_int_return() {
+            let _test_gil = crate::test_gil();
             // Translated `dispatch_loop` increments past the opcode first.
             // `int_eq` + `int_return` is the shift-epilogue exit.
             let mut b = JitCodeBuilder::default();
@@ -5932,6 +5994,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_unary_neg() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_i_value(0, 42);
             b.record_unary_i(1, OpCode::IntNeg, 0);
@@ -5948,6 +6011,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_ptr_nonzero() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_r_value(0, 0x1234);
             b.ptr_nonzero(1, 0);
@@ -5964,6 +6028,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_goto_if_not_ptr_nonzero_taken() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_r_value(0, 0);
             let lbl = b.new_label();
@@ -5985,6 +6050,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_setarg() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             // Just record a binop to read r0 + r1
             b.record_binop_i(2, OpCode::IntMul, 0, 1);
@@ -6007,6 +6073,7 @@ mod tests {
         #[cfg(debug_assertions)]
         #[should_panic(expected = "setarg_r: register index")]
         fn setarg_r_refuses_constant_table_slot() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_r_value(0, 0);
             b.add_const_r(0x11);
@@ -6024,6 +6091,7 @@ mod tests {
         #[cfg(debug_assertions)]
         #[should_panic(expected = "setarg_f: register index")]
         fn setarg_f_refuses_constant_table_slot() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.load_const_f_value(0, 0);
             b.add_const_f(0);
@@ -6039,6 +6107,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_builder_pool() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
 
             let mut bh1 = builder.acquire_interp();
@@ -6082,6 +6151,7 @@ mod tests {
         /// must never be installed as an ordinary reference result.
         #[test]
         fn allocation_failure_raises_memory_error_at_the_post_op_position() {
+            let _test_gil = crate::test_gil();
             const MEMORY_ERROR: i64 = 0x5eed_0001;
             fn memory_error() -> i64 {
                 MEMORY_ERROR
@@ -6101,6 +6171,7 @@ mod tests {
         #[test]
         #[should_panic(expected = "bhimpl_reraise")]
         fn reraise_of_a_null_exception_asserts() {
+            let _test_gil = crate::test_gil();
             let mut builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -6120,6 +6191,7 @@ mod tests {
         /// it and `release_interp` does not touch it.
         #[test]
         fn released_interp_does_not_leak_its_virtualizable_handle_to_the_next_user() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
             let mut bh = builder.acquire_interp();
             bh.virtualizable_ptr = 0x7f00_0000_1234;
@@ -6146,6 +6218,7 @@ mod tests {
         /// `visit_bh_interp_entry` traces pooled interps for life.
         #[test]
         fn released_interp_exposes_no_reference_word_to_the_root_walker() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
             let mut bh = builder.acquire_interp();
             bh.tmpreg_r = 0x7f00_0000_5678;
@@ -6175,6 +6248,7 @@ mod tests {
         /// throughout any remaining blackhole execution.
         #[test]
         fn get_tmpreg_r_clears_the_consumed_reference() {
+            let _test_gil = crate::test_gil();
             let mut bh = BlackholeInterpreter::default();
             bh.tmpreg_r = 0x7f00_0000_9abc;
 
@@ -6196,6 +6270,7 @@ mod tests {
         /// GC-managed interpreter object, exactly like `tmpreg_r`.
         #[test]
         fn the_caught_exception_slot_is_a_gc_root_for_the_handler_window() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
             let mut bh = builder.acquire_interp();
             const EXC: i64 = 0x7f00_0000_abc0;
@@ -6223,6 +6298,7 @@ mod tests {
         /// so `visit_bh_interp_entry` traces it with the other reference slots.
         #[test]
         fn pending_exc_is_walked_with_the_interpreter() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
             let mut bh = builder.acquire_interp();
             const EXC: i64 = 0x7f00_0000_def0;
@@ -6250,6 +6326,7 @@ mod tests {
 
         #[test]
         fn test_builder_new_leaves_control_opcodes_unset_until_explicit_setup() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
             assert_eq!(builder.op_live, u8::MAX);
             assert_eq!(builder.op_catch_exception, u8::MAX);
@@ -6274,6 +6351,7 @@ mod tests {
         /// catch that — an absent key has no table slot to be a placeholder in.
         #[test]
         fn production_bh_builder_wires_every_canonical_inline_call_byte() {
+            let _test_gil = crate::test_gil();
             use majit_jitcode::insns;
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
@@ -6305,6 +6383,7 @@ mod tests {
         /// is already wired, only the curated byte was missing.
         #[test]
         fn production_bh_builder_wires_cast_int_to_float() {
+            let _test_gil = crate::test_gil();
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -6324,6 +6403,7 @@ mod tests {
         /// `bhimpl_cast_float_to_int` handler in the production builder.
         #[test]
         fn production_bh_builder_wires_cast_float_to_int() {
+            let _test_gil = crate::test_gil();
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -6339,6 +6419,7 @@ mod tests {
 
         #[test]
         fn production_bh_builder_wires_singlefloat_casts() {
+            let _test_gil = crate::test_gil();
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -6367,6 +6448,7 @@ mod tests {
         /// tracing `opimpl_call_assembler_*` and remain unwired here.
         #[test]
         fn production_bh_builder_leaves_call_assembler_unwired() {
+            let _test_gil = crate::test_gil();
             use majit_jitcode::insns;
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
@@ -6395,6 +6477,7 @@ mod tests {
         /// `opimpl_cond_call_void`.
         #[test]
         fn production_bh_builder_leaves_cond_call_ext_unwired() {
+            let _test_gil = crate::test_gil();
             use majit_jitcode::insns;
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
@@ -6429,6 +6512,7 @@ mod tests {
         /// register their emitted bytes so `setup_insns` can bind them.
         #[test]
         fn production_bh_builder_wires_every_interior_field_load() {
+            let _test_gil = crate::test_gil();
             use majit_jitcode::insns;
             let builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
@@ -6464,6 +6548,7 @@ mod tests {
         /// (`jitcode.py::JitCode.__init__`) and is not callable either.
         #[test]
         fn fnaddr_classifiers_match_the_walker_symbolic_gate() {
+            let _test_gil = crate::test_gil();
             let real = fnaddr_classifiers_match_the_walker_symbolic_gate as *const () as i64;
             assert!(!super::is_symbolic_fnaddr(real));
             assert!(super::is_callable_fnaddr(real));
@@ -6496,6 +6581,7 @@ mod tests {
 
         #[test]
         fn residual_call_handlers_reject_every_unresolved_target() {
+            let _test_gil = crate::test_gil();
             let handlers: &[super::BhOpcodeHandler] = &[
                 super::handler_residual_call_irf_i,
                 super::handler_residual_call_irf_r,
@@ -6532,6 +6618,7 @@ mod tests {
 
         #[test]
         fn test_bh_interp_inline_call() {
+            let _test_gil = crate::test_gil();
             // Build sub-jitcode: r0 = arg, result = r0 + r0, return r1.
             // pyjitpl.py:2247-2253 requires every callee to terminate
             // in a typed return opcode so the caller's BC_INLINE_CALL
@@ -6614,6 +6701,7 @@ mod tests {
         /// before `JitDriver::register_dispatch_jitcode` set the slot.
         #[test]
         fn handle_jitexception_publishes_terminal_only_when_a_frame_names_its_jitdriver() {
+            let _test_gil = crate::test_gil();
             let build_chain = |portal: bool| {
                 let mut b = JitCodeBuilder::default();
                 b.load_const_i_value(0, 42);
@@ -6668,6 +6756,7 @@ mod tests {
         /// back as still executing and refuse `frame.clear()`.
         #[test]
         fn handle_jitexception_finishes_each_non_portal_level_it_unwinds() {
+            let _test_gil = crate::test_gil();
             let build = |portal: bool| {
                 let mut b = JitCodeBuilder::default();
                 b.load_const_i_value(0, 1);
@@ -6720,6 +6809,7 @@ mod tests {
         /// word `bhimpl_ref_return` stored (`_setup_return_value_r`).
         #[test]
         fn run_forever_leave_carries_the_ref_return_register() {
+            let _test_gil = crate::test_gil();
             const INNER_VABLE: i64 = 0x1111;
             const CALLER_VABLE: i64 = 0x2222;
             const RET_REF: i64 = 0xBEEF;
@@ -6783,6 +6873,7 @@ mod tests {
         /// feeds that word to the caller as `current_exc`.
         #[test]
         fn leave_callback_exception_replaces_the_level_outcome() {
+            let _test_gil = crate::test_gil();
             const INNER_VABLE: i64 = 0x1111;
             const CALLER_VABLE: i64 = 0x2222;
             const RET_REF: i64 = 0xBEEF;
@@ -6848,6 +6939,7 @@ mod tests {
         /// forwarded address (`blackhole.py` traced local).
         #[test]
         fn leave_callback_collection_forwards_the_pending_exception_payload() {
+            let _test_gil = crate::test_gil();
             use majit_gc::collector::MiniMarkGC;
             use majit_gc::{GcAllocator, TypeInfo};
 
@@ -6920,6 +7012,7 @@ mod tests {
 
         #[test]
         fn run_forever_steps_past_the_portal_frame_after_handle_jitexception() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.jit_merge_point(0, &[], &[], &[], &[], &[], &[]);
             let sub_jitcode = sub.finish();
@@ -6986,6 +7079,7 @@ mod tests {
         /// the callee's already-performed effects.
         #[test]
         fn recursive_portal_bail_preserves_the_reentered_terminal_image() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.jit_merge_point(0, &[], &[], &[], &[], &[], &[]);
             let sub_jitcode = sub.finish();
@@ -7067,6 +7161,7 @@ mod tests {
         /// running.
         #[test]
         fn the_leave_callback_fires_once_for_the_level_that_returns() {
+            let _test_gil = crate::test_gil();
             const INNER_VABLE: i64 = 0x1111;
             const CALLER_VABLE: i64 = 0x2222;
 
@@ -7159,6 +7254,7 @@ mod tests {
         /// recursive-portal branch.
         #[test]
         fn every_interp_a_builder_hands_out_carries_the_jitdriver_table() {
+            let _test_gil = crate::test_gil();
             let mut builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -7206,6 +7302,7 @@ mod tests {
         /// default it.
         #[test]
         fn release_interp_leaves_state_field_layout_on_the_pooled_interp() {
+            let _test_gil = crate::test_gil();
             let mut builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -7234,6 +7331,7 @@ mod tests {
 
         #[test]
         fn release_interp_drops_an_attached_caller_chain() {
+            let _test_gil = crate::test_gil();
             let mut builder = BlackholeInterpBuilder::new();
             let mut a = builder.acquire_interp();
             let b = builder.acquire_interp();
@@ -7249,6 +7347,7 @@ mod tests {
         /// caller `Box` link and the idle virtualizable.
         #[test]
         fn cleanup_registers_nulls_the_live_ref_prefix_and_keeps_constants() {
+            let _test_gil = crate::test_gil();
             let mut b = JitCodeBuilder::default();
             b.ensure_r_regs(2);
             b.ensure_i_regs(1);
@@ -7298,6 +7397,7 @@ mod tests {
         /// caller-side ref dst slot received the same word.
         #[test]
         fn test_bh_interp_inline_call_ref_return() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.ref_return(0);
             let sub_jitcode = sub.finish();
@@ -7325,6 +7425,7 @@ mod tests {
         /// float bit-pattern and verifies the caller-side float dst.
         #[test]
         fn test_bh_interp_inline_call_float_return() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.float_return(0);
             let sub_jitcode = sub.finish();
@@ -7359,6 +7460,7 @@ mod tests {
         /// minimal void scenario.
         #[test]
         fn test_bh_interp_inline_call_void_return() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.void_return();
             let sub_jitcode = sub.finish();
@@ -7393,6 +7495,7 @@ mod tests {
         /// (= catch-handler PC) so subsequent dispatch resumes there.
         #[test]
         fn test_bh_interp_inline_call_raises_caught_by_caller() {
+            let _test_gil = crate::test_gil();
             const EXC_VAL: i64 = 0xCAFE_F00D;
             const FALLTHROUGH_SENTINEL: i64 = 999;
             const CAUGHT_SENTINEL: i64 = 42;
@@ -7438,6 +7541,7 @@ mod tests {
 
         #[test]
         fn test_guard_exception_resume_uses_operation_owned_trailing_live() {
+            let _test_gil = crate::test_gil();
             let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
             let mut b = JitCodeBuilder::default();
             b.load_const_r_value(0, 1);
@@ -7471,6 +7575,7 @@ mod tests {
 
         #[test]
         fn test_guard_exception_resume_does_not_steal_later_operation_catch() {
+            let _test_gil = crate::test_gil();
             let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
             let mut b = JitCodeBuilder::default();
             let resume_pc = b.current_pos();
@@ -7535,6 +7640,7 @@ mod tests {
         /// rewrites, and the returned word is what we store.
         #[test]
         fn test_bh_route_to_catch_roots_the_exception_before_recording() {
+            let _test_gil = crate::test_gil();
             const EXC_VAL: i64 = 0xCAFE_F00D;
 
             let mut sub = JitCodeBuilder::default();
@@ -7591,6 +7697,7 @@ mod tests {
         /// matching catch byte follows the inline_call operands.
         #[test]
         fn test_bh_interp_inline_call_raises_uncaught_propagates() {
+            let _test_gil = crate::test_gil();
             const EXC_VAL: i64 = 0x1234_5678;
 
             let mut sub = JitCodeBuilder::default();
@@ -7636,6 +7743,7 @@ mod tests {
         /// `setposition`) (TLS reset between tests via thread isolation).
         #[test]
         fn test_bh_interp_inline_call_abort_permanent_in_sub_propagates() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.abort_permanent();
             let sub_jitcode = sub.finish();
@@ -7679,6 +7787,7 @@ mod tests {
         /// carry the exception at the moment the cell goes to zero.
         #[test]
         fn test_bh_abort_permanent_rehomes_exception_into_walked_root() {
+            let _test_gil = crate::test_gil();
             const EXC: i64 = 0x5eed_0001;
             let mut builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
@@ -7712,6 +7821,7 @@ mod tests {
         /// deadframe grab is returned unchanged.
         #[test]
         fn test_prepare_resume_from_failure_zeros_stale_tls() {
+            let _test_gil = crate::test_gil();
             const STALE: i64 = 0x5eed_00c0;
             const DEADFRAME_EXC: i64 = 0x5eed_00d1;
             super::BH_LAST_EXC_VALUE.with(|c| c.set(STALE));
@@ -7747,6 +7857,7 @@ mod tests {
         /// the caller.
         #[test]
         fn test_bh_interp_inline_call_abort_in_sub_propagates() {
+            let _test_gil = crate::test_gil();
             let mut sub = JitCodeBuilder::default();
             sub.abort();
             let sub_jitcode = sub.finish();
@@ -7783,6 +7894,7 @@ mod tests {
         /// destination register.
         #[test]
         fn test_bh_interp_inline_call_two_level_nested_int_propagates() {
+            let _test_gil = crate::test_gil();
             // inner_sub: receives r0, returns it.
             let mut inner = JitCodeBuilder::default();
             inner.int_return(0);
@@ -7827,6 +7939,7 @@ mod tests {
         /// recursive_call opcode.
         #[test]
         fn test_clone_context_from_mirrors_acquire_interp_fields() {
+            let _test_gil = crate::test_gil();
             let mut builder = super::build_inline_call_only_bh_builder(&[(
                 "recursive_call_v/iIRFIRF",
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
@@ -7882,6 +7995,7 @@ mod tests {
         /// as opcodes.
         #[test]
         fn test_all_abort_handlers_set_aborted_and_leave_frame() {
+            let _test_gil = crate::test_gil();
             let handlers: &[super::BhOpcodeHandler] = &[
                 super::handler_abort_marker,
                 super::handler_abort_result_marker_i,
@@ -7910,6 +8024,7 @@ mod tests {
         /// flow described in blackhole.py and 452-460.
         #[test]
         fn test_orthodox_dispatch_loop_int_add() {
+            let _test_gil = crate::test_gil();
             // Build a minimal insns dict (as if the assembler had produced it).
             // Opcode 0 = "live/" (liveness marker, skip 2 bytes)
             // Opcode 1 = "int_add/ii>i" (3 register bytes: a, b, dst)
@@ -7955,6 +8070,7 @@ mod tests {
         /// comparison branches.
         #[test]
         fn pypy_short_constant_arithmetic_and_branch_forms_execute() {
+            let _test_gil = crate::test_gil();
             let mut const_insns = indexmap::IndexMap::new();
             const_insns.insert("int_sub/ci>i".to_string(), 0);
             const_insns.insert("int_return/i".to_string(), 1);
@@ -7992,6 +8108,7 @@ mod tests {
 
         #[test]
         fn every_pypy_short_constant_shape_is_wired() {
+            let _test_gil = crate::test_gil();
             // `getarrayitem_gc_pure_{i,r}` in `USE_C_FORM` has no literal
             // `bhimpl_*` owner: blackhole.py names the aliases
             // `getarrayitem_gc_{i,r}_pure`, so those spellings never select
@@ -8060,6 +8177,7 @@ mod tests {
 
         #[test]
         fn wire_bhimpl_handlers_wires_raw_int_base_access() {
+            let _test_gil = crate::test_gil();
             // Int-bank field/array access is the raw family, not a
             // getfield_gc/setfield_gc alias.
             let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
@@ -8082,6 +8200,7 @@ mod tests {
 
         #[test]
         fn wire_bhimpl_handlers_rejects_vable_int_base_aliases() {
+            let _test_gil = crate::test_gil();
             let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
             insns.insert("getfield_gc_i/id>i".to_string(), 0u8);
             insns.insert("getfield_gc_r/id>r".to_string(), 1u8);
@@ -8113,6 +8232,7 @@ mod tests {
 
         #[test]
         fn wire_bhimpl_handlers_leaves_dead_v_access_aliases_unwired() {
+            let _test_gil = crate::test_gil();
             // Pyre-invented `_v` sentinel forms that no longer leave the
             // assembler (see majit-translate/src/codewriter/
             // assembler.rs negative asserts). Kept as
@@ -8152,6 +8272,7 @@ mod tests {
 
         #[test]
         fn wire_bhimpl_handlers_leaves_mixed_ref_int_int_ops_unwired() {
+            let _test_gil = crate::test_gil();
             // RPython blackhole integer arithmetic is `@arguments("i", "i",
             // returns="i")` (blackhole.py+). Ref/int-mixed `int_*`
             // opnames are kind-flow bugs, not alternate blackhole surfaces.
@@ -8190,6 +8311,7 @@ mod tests {
 
         #[test]
         fn default_bh_builder_unwired_set_matches_task_85_snapshot() {
+            let _test_gil = crate::test_gil();
             let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
             for (opname, byte) in majit_jitcode::insns::wellknown_bh_insns()
                 .into_iter()
@@ -8235,6 +8357,7 @@ mod tests {
 
         #[test]
         fn inline_builder_wires_float_cmp_and_raw_load_f() {
+            let _test_gil = crate::test_gil();
             // A dispatch arm materializing a float comparison as an int
             // (`(a >= b) as i64`) emits `float_ge/ff>i` and siblings, and
             // `majit_raw_load_f` emits `raw_load_f/iid>f`.  Both must be in
@@ -8268,6 +8391,7 @@ mod tests {
 
     #[test]
     fn _ll_2_int_floordiv_truncates_toward_zero_for_mixed_signs() {
+        let _test_gil = crate::test_gil();
         // `(-7).wrapping_div(3) == -2` (C truncation toward zero), whereas
         // Python-floor `ll_int_py_div(-7, 3) == -3`.
         assert_eq!(super::_ll_2_int_floordiv(-7, 3), -2);
@@ -8278,6 +8402,7 @@ mod tests {
 
     #[test]
     fn _ll_2_int_floordiv_matches_division_for_aligned_signs() {
+        let _test_gil = crate::test_gil();
         assert_eq!(super::_ll_2_int_floordiv(7, 3), 2);
         assert_eq!(super::_ll_2_int_floordiv(9, 3), 3);
         assert_eq!(super::_ll_2_int_floordiv(-9, -3), 3);
@@ -8285,6 +8410,7 @@ mod tests {
 
     #[test]
     fn _ll_2_int_mod_truncates_toward_zero_for_mixed_signs() {
+        let _test_gil = crate::test_gil();
         // `(-7).wrapping_rem(3) == -1` (C truncation toward zero),
         // whereas Python-floor `ll_int_py_mod(-7, 3) == 2`.
         assert_eq!(super::_ll_2_int_mod(-7, 3), -1);
@@ -8295,6 +8421,7 @@ mod tests {
 
     #[test]
     fn _ll_2_int_mod_matches_remainder_for_aligned_signs() {
+        let _test_gil = crate::test_gil();
         assert_eq!(super::_ll_2_int_mod(7, 3), 1);
         assert_eq!(super::_ll_2_int_mod(9, 3), 0);
         assert_eq!(super::_ll_2_int_mod(-9, -3), 0);

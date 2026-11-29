@@ -235,6 +235,7 @@ fn scan(text: &str) -> Vec<(usize, &'static str)> {
 /// that it separates the two forms it names from the ones this backend does use.
 #[test]
 fn scan_separates_address_dependent_forms() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let relative = "\
         dynasm!(self.mc\n\
             ; mov rax, QWORD helper as _\n\
@@ -338,6 +339,7 @@ fn scan_separates_address_dependent_forms() {
 
 #[test]
 fn no_address_dependent_relocations() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut sources = Vec::new();
     rust_sources(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),

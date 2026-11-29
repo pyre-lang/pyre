@@ -41,6 +41,7 @@ static CHAIN_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 
 #[test]
 fn tail_call_sp_drift_repro() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut flag_builder = settings::builder();
     flag_builder.set("preserve_frame_pointers", "true").unwrap();
     flag_builder.set("opt_level", "speed").unwrap();

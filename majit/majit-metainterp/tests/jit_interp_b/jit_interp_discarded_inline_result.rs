@@ -225,6 +225,7 @@ fn degraded_arms() -> Vec<String> {
 /// reachable from this fixture, which the census cannot say.
 #[test]
 fn a_discarded_inline_int_call_does_not_degrade_its_arm() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let degraded = degraded_arms();
 
     let census = majit_metainterp::dispatch_arm_census();
@@ -284,6 +285,7 @@ fn helper_entries(dispatch_jc: &majit_metainterp::JitCode, helper_code: &[u8]) -
 /// both leave one entry.
 #[test]
 fn the_discarded_call_is_spliced_into_a_jitcode_body() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (dispatch_jc, helper_code) = install_discard_only();
     let spliced = helper_entries(&dispatch_jc, &helper_code);
     assert_eq!(
@@ -300,6 +302,7 @@ fn the_discarded_call_is_spliced_into_a_jitcode_body() {
 /// the one that would move if the pool stopped memoising.
 #[test]
 fn two_call_sites_share_one_helper_descr() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let (dispatch_jc, helper_code) = install();
     let spliced = helper_entries(&dispatch_jc, &helper_code);
     assert_eq!(
@@ -312,6 +315,7 @@ fn two_call_sites_share_one_helper_descr() {
 /// The concrete path must perform the same mutation the trace now carries.
 #[test]
 fn the_discarded_call_still_pops_on_the_concrete_path() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut second = PopNode {
         value: 22,
         next: std::ptr::null_mut(),
@@ -347,6 +351,7 @@ fn the_discarded_call_still_pops_on_the_concrete_path() {
 /// whole reason the census exists.
 #[test]
 fn the_gate_separates_a_degraded_arm_from_an_uninstalled_portal() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install();
 
     let degraded =

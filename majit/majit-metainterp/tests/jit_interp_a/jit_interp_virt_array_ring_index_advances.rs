@@ -160,6 +160,7 @@ fn run(program: &[u8], iterations: i64, threshold: u32) -> (i64, i64, i64) {
 #[test]
 
 fn an_advancing_ring_index_spills_every_word_it_evicts() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = program();
     // Deep enough that the ring index has cycled hundreds of times after the
     // loop is compiled, so a per-iteration loss accumulates into a plain

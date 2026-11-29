@@ -215,6 +215,7 @@ mod tests {
 
     #[test]
     fn pyframe_vable_reuses_the_gcarray_descriptor() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let info = build_pyframe_virtualizable_info();
         let canonical = crate::state::pyobject_gcarray_descr();
         assert_eq!(info.array_item_descr(0).index(), canonical.index());
@@ -258,6 +259,7 @@ mod tests {
     /// the previous hook even if an assertion panics.
     #[test]
     fn clear_vable_token_forces_a_live_token_and_leaves_a_clear_one_alone() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _hook =
             pyre_interpreter::executioncontext::install_force_frame_hook(recording_force_hook);
 
@@ -295,6 +297,7 @@ mod tests {
 
     #[test]
     fn pyframe_vinfo_is_one_object_per_process() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let a = build_pyframe_virtualizable_info();
         let b = build_pyframe_virtualizable_info();
         assert!(
@@ -305,6 +308,7 @@ mod tests {
 
     #[test]
     fn pyframe_field_descrs_are_the_vinfo_objects() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let info = build_pyframe_virtualizable_info();
         assert!(
             std::sync::Arc::ptr_eq(
@@ -324,6 +328,7 @@ mod tests {
 
     #[test]
     fn pyframe_token_descr_parent_survives_vinfo_drop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let info = build_pyframe_virtualizable_info();
         let token_descr = info.token_field_descr();
         drop(info);
@@ -344,6 +349,7 @@ mod tests {
     /// `index_in_parent` (`heaptracker.get_fielddescr_index_in`).
     #[test]
     fn pyframe_vinfo_token_descr_is_the_size_descrs_listed_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let info = build_pyframe_virtualizable_info();
         let token = info.token_field_descr();
         let listed = crate::descr::pyframe_vable_token_descr();
@@ -373,6 +379,7 @@ mod tests {
     /// and `descr.vinfo = self` is stamped on them.
     #[test]
     fn pyframe_vinfo_static_field_descrs_are_the_size_descrs_listed_rows() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let info = build_pyframe_virtualizable_info();
         let listed: [(&str, majit_ir::DescrRef); 4] = [
             ("last_instr", crate::descr::pyframe_next_instr_descr()),
@@ -410,6 +417,7 @@ mod tests {
     /// `locals_cells_stack_w` group row.
     #[test]
     fn pyframe_vinfo_array_field_descr_is_the_locals_cells_stack_w_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let info = build_pyframe_virtualizable_info();
         let listed = crate::descr::pyframe_locals_cells_stack_descr();
         let vinfo_row = super::pyframe_array_field_descr(0);
@@ -438,6 +446,7 @@ mod tests {
     /// distinct interned objects (`descr.py get_field_descr`).
     #[test]
     fn writing_locals_cells_stack_w_keeps_w_f_trace_heapcache_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::OpRef;
         use majit_metainterp::heapcache::{
             HeapCache, HeapCacheViewMut, SameConstantOracle, TestHeapcBoxes,

@@ -92,6 +92,7 @@ fn gk(raw: i64) -> majit_ir::GreenKey {
 
 #[test]
 fn dispatch_jitcode_emits_portal_markers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let code = &dispatch_jc.code;
     assert!(!code.is_empty(), "dispatch JitCode body must not be empty");
@@ -113,6 +114,7 @@ fn dispatch_jitcode_emits_portal_markers() {
 
 #[test]
 fn dispatch_jitcode_contains_inline_call_per_arm() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let code = &dispatch_jc.code;
     let inline_call_count = code.iter().filter(|&&b| b == BC_INLINE_CALL).count();
@@ -127,6 +129,7 @@ fn dispatch_jitcode_contains_inline_call_per_arm() {
 
 #[test]
 fn dispatch_arm_subjitcode_lowers_state_field_write() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let sub_jitcodes = dispatch_jc
         .exec
@@ -210,6 +213,8 @@ mod literal_for_unroll {
 
     #[test]
     fn dispatch_arm_unrolls_literal_range_for_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let dispatch_jc = build_literal_for_unroll();
         let store_count = super::count_op_in_dispatch_tree(&dispatch_jc, BC_STORE_STATE_FIELD);
         assert_eq!(
@@ -265,6 +270,8 @@ mod float_state_field_shape {
 
     #[test]
     fn dispatch_arm_subjitcode_lowers_float_state_field_write() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![], vec![], vec![0]);
         __prebuild_jitcode_liveness_dispatch_float_field(&mut asm);
@@ -322,6 +329,8 @@ mod or_pattern {
 
     #[test]
     fn dispatch_or_pattern_short_circuits_alternatives_before_inline_call() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
         __prebuild_jitcode_liveness_dispatch_or_pattern(&mut asm);
@@ -395,6 +404,8 @@ mod switch_dispatch {
 
     #[test]
     fn switch_dispatch_lowers_match_to_single_switch() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
         __prebuild_jitcode_liveness_dispatch_switch_pattern(&mut asm);
@@ -417,6 +428,8 @@ mod switch_dispatch {
 
     #[test]
     fn switch_dispatch_fixture_runs_literal_range_and_default() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = [OP_LIT_A, OP_RANGE_START, OP_RANGE_END, OP_END];
         let result = dispatch_switch_pattern(&program, 1);
         assert_eq!(result, 21);
@@ -425,6 +438,7 @@ mod switch_dispatch {
 
 #[test]
 fn dispatch_jitcode_contains_loop_back_goto() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let code = &dispatch_jc.code;
     let goto_count = code.iter().filter(|&&b| b == BC_GOTO).count();
@@ -443,6 +457,7 @@ fn dispatch_jitcode_contains_loop_back_goto() {
 /// pyopcode.py `opcode = ord(co_code[next_instr])` + `next_instr += 1`.
 #[test]
 fn dispatch_jitcode_lowers_opcode_fetch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let code = &dispatch_jc.code;
     let mp_idx = code
@@ -472,6 +487,7 @@ fn dispatch_jitcode_lowers_opcode_fetch() {
 /// into goto_if_not_int_eq/iiL (BC_GOTO_IF_NOT_INT_EQ).
 #[test]
 fn dispatch_jitcode_emits_chain_of_int_eq_dispatch() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let code = &dispatch_jc.code;
     let chain_count = code.iter().filter(|&&b| b == BC_GOTO_IF_NOT_INT_EQ).count();
@@ -491,6 +507,7 @@ fn dispatch_jitcode_emits_chain_of_int_eq_dispatch() {
 /// exits; the dispatch JitCode signals this via an int_return insn.
 #[test]
 fn dispatch_jitcode_emits_typed_return_for_default_arm() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_minimal();
     let code = &dispatch_jc.code;
     assert!(
@@ -564,6 +581,8 @@ mod pre_promote {
 
     #[test]
     fn dispatch_jitcode_lowers_pre_dispatch_promote_in_position() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_INT_GUARD_VALUE, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C,
         };
@@ -599,6 +618,7 @@ mod pre_promote {
 /// the registered dispatch JitCode.
 #[test]
 fn dispatch_minimal_traces_via_dispatch_jitcode_singleton() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // OP_INC_A increments state.a; threshold=1 ensures trace fires after 1 iter.
     // Result must equal 3 (three OP_INC_A ops), then OP_END breaks.
     let program = [OP_INC_A, OP_INC_A, OP_INC_A, OP_END];
@@ -618,6 +638,7 @@ fn dispatch_minimal_traces_via_dispatch_jitcode_singleton() {
 /// scoped to the per-#[jit_interp] driver.
 #[test]
 fn register_dispatch_jitcode_stores_singleton() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     use std::sync::Arc;
 
     let mut driver: JitDriver<DispatchTestState> = JitDriver::new(100);
@@ -658,6 +679,7 @@ fn register_dispatch_jitcode_stores_singleton() {
 /// returns a mistyped frame count rather than failing.
 #[test]
 fn a_trace_entry_takes_the_state_field_store_back_from_a_second_driver() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut first: JitDriver<DispatchTestState> = JitDriver::new(100);
     __declare_jit_schema_dispatch_minimal(&mut first);
     first.register_dispatch_jitcode(build_dispatch_minimal());
@@ -846,6 +868,8 @@ mod oparg_minimal {
 
     #[test]
     fn dispatch_oparg_minimal_builds_jitcode() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let dispatch_jc = build_oparg_minimal();
         assert!(
             !dispatch_jc.code.is_empty(),
@@ -865,6 +889,8 @@ mod oparg_minimal {
     /// least two BC_INT_ADDs (one for `pc + 1` offset, one for `pc += 2`).
     #[test]
     fn dispatch_oparg_minimal_lowers_oparg_fetch_and_pc_advance() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_GETARRAYITEM_GC_I_PURE, BC_INT_ADD, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C,
         };
@@ -945,6 +971,8 @@ mod oparg_minimal {
     /// reorder it across the opcode fetch.
     #[test]
     fn dispatch_oparg_minimal_pins_last_instr_store_position() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_GETARRAYITEM_GC_I_PURE, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C,
             BC_STORE_STATE_FIELD,
@@ -1012,6 +1040,8 @@ mod oparg_minimal {
     /// consecutive iterations without dedup or hoisting.
     #[test]
     fn dispatch_oparg_minimal_pins_bytecode_only_trace_residual_call() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_GETARRAYITEM_GC_I_PURE, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C,
             BC_RESIDUAL_CALL_R_V, BC_STORE_STATE_FIELD,
@@ -1084,6 +1114,8 @@ mod oparg_minimal {
     ///   greens_base + 7: reds_f_len   = 0
     #[test]
     fn dispatch_oparg_minimal_pins_real_reds_layout() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C};
 
         let dispatch_jc = build_oparg_minimal();
@@ -1198,6 +1230,8 @@ mod oparg_minimal {
     ///   3. No leftover arm sub-JitCode emits LH of its own.
     #[test]
     fn dispatch_oparg_minimal_pins_loop_header_jdindex() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::BC_LOOP_HEADER;
 
         let dispatch_jc = build_oparg_minimal();
@@ -1262,6 +1296,8 @@ mod oparg_minimal {
     /// guard ops are emitted.
     #[test]
     fn dispatch_oparg_minimal_no_promote_when_greens_empty() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_FLOAT_GUARD_VALUE, BC_INT_GUARD_VALUE, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C,
             BC_REF_GUARD_VALUE,
@@ -1380,6 +1416,8 @@ mod oparg_extended {
     /// A.2.2 opcode/oparg fetch + pc advance ops).
     #[test]
     fn dispatch_oparg_extended_builds_jitcode() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         let canonical: Vec<u8> = (0..1u8).collect();
         asm.set_canonical_liveness_triple(canonical, vec![], vec![]);
@@ -1419,6 +1457,8 @@ mod oparg_extended {
     /// freshly-fetched value without an extra `int_or` copy.
     #[test]
     fn dispatch_oparg_extended_pins_inner_while_ir_shape() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         let canonical: Vec<u8> = (0..1u8).collect();
         asm.set_canonical_liveness_triple(canonical, vec![], vec![]);
@@ -1596,6 +1636,8 @@ mod oparg_with_pc_green {
     ///   offset+9: reds_f_len   = 0
     #[test]
     fn dispatch_oparg_with_pc_green_pins_real_greens_layout() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C};
 
         let mut asm = Assembler::new();
@@ -1702,6 +1744,8 @@ mod oparg_with_pc_green {
     /// (from `live_placeholder`), so BC_LIVE is at `igv_pos - 3`.
     #[test]
     fn dispatch_oparg_with_pc_green_promotes_green_before_merge_point() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_INT_GUARD_VALUE, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C, BC_LIVE,
         };
@@ -1826,6 +1870,8 @@ mod oparg_with_pypy_parity_greens {
     /// `interp_jit.py reds = ['frame', 'ec']` adapted to pyre.
     #[test]
     fn dispatch_oparg_with_pypy_parity_greens_pins_layout() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C};
 
         let mut asm = Assembler::new();
@@ -1978,6 +2024,8 @@ mod oparg_with_body_local_state_le_green {
     /// point op (A.3.2 layout).
     #[test]
     fn dispatch_with_body_local_state_le_green_promotes_body_local_before_merge_point() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_INT_GUARD_VALUE, BC_INT_LE, BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C, BC_LIVE,
         };
@@ -2203,6 +2251,8 @@ mod oparg_with_body_local_method_call_green {
     /// merge-point op's `greens_i` payload (A.3.2 layout).
     #[test]
     fn dispatch_with_body_local_method_call_green_pins_canonical_call_before_merge_point() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{
             BC_INT_GUARD_VALUE, BC_INT_LE, BC_INT_SIGNEXT, BC_JIT_MERGE_POINT,
             BC_JIT_MERGE_POINT_C, BC_LIVE, BC_RESIDUAL_CALL_IR_I,
@@ -2456,6 +2506,8 @@ mod oparg_with_full_4_green_parity {
 
     #[test]
     fn dispatch_with_full_4_green_parity_pins_layout() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::jitcode::insns::{BC_JIT_MERGE_POINT, BC_JIT_MERGE_POINT_C};
 
         let mut asm = Assembler::new();
@@ -2613,6 +2665,8 @@ mod residual_call_not_dropped {
 
     #[test]
     fn qualified_call_in_unrolled_loop_aborts_instead_of_dropping() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
         __prebuild_jitcode_liveness_dispatch_residual_call(&mut asm);
@@ -2711,6 +2765,8 @@ mod float_compare_branch_gate {
 
     #[test]
     fn float_compare_lowers_as_value_and_fused_branch_guard() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![2], vec![], vec![0, 1]);
         __prebuild_jitcode_liveness_dispatch_float_cmp(&mut asm);
@@ -2804,6 +2860,8 @@ mod huge_range_for_loop_falls_back {
 
     #[test]
     fn oversized_range_arm_bails_without_unrolling() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
         __prebuild_jitcode_liveness_dispatch_huge_range(&mut asm);
@@ -2931,6 +2989,8 @@ mod degraded_arm_is_named_at_install {
 
     #[test]
     fn degraded_arm_is_named_and_healthy_arms_are_not() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _ = install();
         let arms = recorded_arms();
 
@@ -2968,6 +3028,8 @@ mod degraded_arm_is_named_at_install {
     /// `majit_bits_to_f64` intrinsics emit.
     #[test]
     fn inherent_float_bitcast_spellings_lower_to_the_convert_ops() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let dispatch_jc = install();
         let count = |op: u8| -> usize {
             let in_dispatch = dispatch_jc.code.iter().filter(|&&b| b == op).count();
@@ -2994,6 +3056,8 @@ mod degraded_arm_is_named_at_install {
     /// abort stub in the built dispatch JitCode, and there are no others.
     #[test]
     fn the_named_arms_are_exactly_the_abort_stubs_in_the_ir() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let dispatch_jc = install();
         let abort_stubs = dispatch_jc
             .exec
@@ -3013,6 +3077,8 @@ mod degraded_arm_is_named_at_install {
 
     #[test]
     fn install_time_record_carries_a_reason_and_dedups() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _ = install();
         let _ = install();
         let entries: Vec<_> = majit_metainterp::degraded_dispatch_arms()

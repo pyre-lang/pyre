@@ -1549,6 +1549,7 @@ mod tests {
 
     #[test]
     fn variable_identity_by_id() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = Variable::new(VariableId(0), Kind::Ref);
         let v1 = Variable::new(VariableId(1), Kind::Ref);
         assert_ne!(v0, v1);
@@ -1557,6 +1558,7 @@ mod tests {
 
     #[test]
     fn function_graph_initializes_start_return_except_blocks() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let arg = Variable::new(VariableId(0), Kind::Ref);
         let ret = Variable::new(VariableId(1), Kind::Int);
         let g = FunctionGraph::new("t", Block::shared(vec![arg.into()]), Some(ret));
@@ -1582,6 +1584,7 @@ mod tests {
 
     #[test]
     fn closeblock_sets_prevblock_and_preserves_target() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let v = g.fresh_variable(Kind::Ref);
         let b = g.new_block(vec![v.into()]);
@@ -1602,6 +1605,7 @@ mod tests {
 
     #[test]
     fn link_exitcase_supports_switch_and_bool_shapes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let link = Link::new(vec![], None, Some(Constant::string("default").into()))
             .with_llexitcase(Constant::signed(7).into());
         assert_eq!(link.exitcase, Some(Constant::string("default").into()));
@@ -1611,6 +1615,7 @@ mod tests {
 
     #[test]
     fn link_copy_and_replace_preserve_extras() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = Variable::new(VariableId(0), Kind::Ref);
         let v1 = Variable::new(VariableId(1), Kind::Ref);
         let v2 = Variable::new(VariableId(2), Kind::Ref);
@@ -1645,6 +1650,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "output args mismatch")]
     fn link_new_arity_mismatch_panics() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let v = g.fresh_variable(Kind::Ref);
         let b = g.new_block(vec![v.into()]);
@@ -1653,6 +1659,7 @@ mod tests {
 
     #[test]
     fn link_args_accept_constants() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let target = g.new_block(vec![Variable::new(VariableId(9), Kind::Int).into()]);
         let link = Link::new(vec![Constant::signed(42).into()], Some(target), None);
@@ -1661,6 +1668,7 @@ mod tests {
 
     #[test]
     fn iterblocks_dfs_order() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let a = g.startblock.clone();
         let b = g.new_block(vec![]);
@@ -1675,6 +1683,7 @@ mod tests {
 
     #[test]
     fn iterlinks_follow_rpython_order() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let a = g.startblock.clone();
         let b = g.new_block(vec![]);
@@ -1699,6 +1708,7 @@ mod tests {
 
     #[test]
     fn iterblockops_follows_iterblocks_order() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let a = g.startblock.clone();
         let b = g.new_block(vec![]);
@@ -1715,6 +1725,7 @@ mod tests {
 
     #[test]
     fn mkentrymap_adds_synthetic_start_link() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let arg = Variable::new(VariableId(0), Kind::Ref);
         let mut g = FunctionGraph::new("t", Block::shared(vec![arg.into()]), None);
         let next = g.new_block(vec![arg.into()]);
@@ -1746,6 +1757,7 @@ mod tests {
 
     #[test]
     fn copygraph_creates_distinct_blocks_links_and_variables() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let start_arg = Variable::new(VariableId(0), Kind::Ref);
         let return_var = Variable::new(VariableId(1), Kind::Ref);
         let mut graph = FunctionGraph::new(
@@ -1812,6 +1824,7 @@ mod tests {
 
     #[test]
     fn summary_counts_ops_except_same_as() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let start = g.startblock.clone();
         push_op(&start, SpaceOperation::new("same_as", vec![], None, -1));
@@ -1827,6 +1840,7 @@ mod tests {
 
     #[test]
     fn canraise_and_raising_op_follow_c_last_exception() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut block = Block::new(vec![]);
         block
             .operations
@@ -1844,6 +1858,7 @@ mod tests {
 
     #[test]
     fn block_getvariables_and_constants_follow_listofkind_args() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = Variable::new(VariableId(0), Kind::Int);
         let v1 = Variable::new(VariableId(1), Kind::Int);
         let block = Block::shared(vec![v0.into()]);
@@ -1870,6 +1885,7 @@ mod tests {
 
     #[test]
     fn closeblock_and_recloseblock_set_prevblock() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let block = Block::shared(vec![]);
         let target1 = Block::shared(vec![]);
         let target2 = Block::shared(vec![]);
@@ -1901,6 +1917,7 @@ mod tests {
 
     #[test]
     fn push_op_appends_to_block() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let g = FunctionGraph::new("t", Block::shared(vec![]), None);
         let a = g.startblock.clone();
         push_op(&a, SpaceOperation::new("ref_return", vec![], None, -1));
@@ -1909,6 +1926,7 @@ mod tests {
 
     #[test]
     fn getvariables_getconstants_and_renamevariables_follow_model_py() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v0 = Variable::new(VariableId(0), Kind::Ref);
         let v1 = Variable::new(VariableId(1), Kind::Ref);
         let v2 = Variable::new(VariableId(2), Kind::Ref);
@@ -1952,6 +1970,7 @@ mod tests {
 
     #[test]
     fn opaque_constants_preserve_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let left = Constant::opaque("OverflowError", None);
         let right = Constant::opaque("OverflowError", None);
         assert_ne!(left, right);

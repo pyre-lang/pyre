@@ -145,6 +145,7 @@ fn dispatch_fill(program: &Bytecode, threshold: u32, ticks: i64) -> i64 {
 
 #[test]
 fn varsize_block_stays_virtual_when_it_does_not_escape() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = [OP_FILL, OP_TICK];
     let acc = dispatch_fill(&program, 20, 80);
     assert_eq!(acc, 1, "arraylen of the one-slot block");

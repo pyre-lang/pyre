@@ -442,6 +442,7 @@ mod tests {
 
     #[test]
     fn empty_ssa_is_noop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut s = SSARepr::new("t");
         compute_liveness(&mut s);
         assert!(s.insns.is_empty());
@@ -449,6 +450,7 @@ mod tests {
 
     #[test]
     fn single_live_after_op_contains_operand() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // seq: (int_add, r1, r2, '->', r3)
         //      ('-live-',)
         //      ('int_return/i', r3)
@@ -484,6 +486,7 @@ mod tests {
 
     #[test]
     fn unreachable_resets_alive_set() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // seq: ('-live-',) ('---',) (int_return, r1)
         // After Unreachable, no registers are alive for the earlier Live.
         let mut s = SSARepr::new("t");
@@ -505,6 +508,7 @@ mod tests {
 
     #[test]
     fn remove_repeated_live_merges_runs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Two consecutive -live- markers collapse into one.
         let mut s = SSARepr::new("t");
         s.insns.push(Insn::live(vec![Operand::Register(r_i(1))]));
@@ -529,6 +533,7 @@ mod tests {
 
     #[test]
     fn backward_label_flows_through_jump_argument() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Simulate:
         //   (Label('L0'),)
         //   ('-live-',)
@@ -580,6 +585,7 @@ mod tests {
     //     foo %i0 ...
     #[test]
     fn live_with_tlabel_keeps_label() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut s = SSARepr::new("t");
         s.insns
             .push(Insn::live(vec![Operand::TLabel(TLabel::new("L1"))]));
@@ -620,6 +626,7 @@ mod tests {
     //     foo %i0 ...
     #[test]
     fn repeated_live_merges_registers_and_tlabels() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut s = SSARepr::new("t");
         s.insns
             .push(Insn::live(vec![Operand::TLabel(TLabel::new("L1"))]));
@@ -672,6 +679,7 @@ mod tests {
     // to the alive set at the switch.
     #[test]
     fn switch_descr_follows_target_labels_for_liveness() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut descr = super::super::flatten::SwitchDictDescr::new();
         descr.labels.push((4, TLabel::new("L2")));
         descr.labels.push((5, TLabel::new("L3")));

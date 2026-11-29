@@ -67,6 +67,50 @@
 // resolve from both sides.
 extern crate self as pyre_jit_trace;
 
+/// Hold the production mutator GIL for the whole unit test, including drops.
+#[cfg(test)]
+pub(crate) struct TestGilGuard {
+    release: bool,
+    assembler: Option<crate::assembler::AssemblerState>,
+}
+
+#[cfg(test)]
+impl TestGilGuard {
+    pub(crate) fn acquire() -> Self {
+        let release = !majit_gc::rgil::am_i_holding_the_gil();
+        if !pyre_interpreter::module::thread::runtime_thread_entered() {
+            pyre_interpreter::module::thread::ensure_runtime_thread();
+        } else if release {
+            majit_gc::rgil::acquire_maybe_in_new_thread();
+        }
+        // `WarmRunnerDesc.finish` establishes shared jitcodes before tracing.
+        // Keep continuation indices and liveness on the canonical owner before
+        // a fixture temporarily publishes its own table or swaps staticdata.
+        static PREPARED: std::sync::Once = std::sync::Once::new();
+        PREPARED.call_once(|| {
+            let _ = crate::ctor_continuation::jitcode_index();
+            crate::operator_continuation::prepare_test_levels();
+            crate::jitcode_dispatch::prepare_send_ex_test_level();
+        });
+        Self {
+            release,
+            assembler: release.then(crate::assembler::test_snapshot),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGilGuard {
+    fn drop(&mut self) {
+        if let Some(assembler) = self.assembler.take() {
+            crate::assembler::test_restore_if_replaced(assembler);
+        }
+        if self.release && majit_gc::rgil::am_i_holding_the_gil() {
+            majit_gc::rgil::release();
+        }
+    }
+}
+
 #[cfg(test)]
 mod allocation_counter {
     use std::alloc::{GlobalAlloc, Layout, System};

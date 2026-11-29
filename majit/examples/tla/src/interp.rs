@@ -101,36 +101,48 @@ mod tests {
 
     #[test]
     fn test_return() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let res = run(&[RETURN], WObject::Int(42));
         assert_eq!(res.int_value(), 42);
     }
 
     #[test]
     fn test_pop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let res = run(&[CONST_INT, 99, POP, RETURN], WObject::Int(42));
         assert_eq!(res.int_value(), 42);
     }
 
     #[test]
     fn test_dup_add() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let res = run(&[DUP, ADD, RETURN], WObject::Int(41));
         assert_eq!(res.int_value(), 82);
     }
 
     #[test]
     fn test_add() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let res = run(&[CONST_INT, 20, ADD, RETURN], WObject::Int(22));
         assert_eq!(res.int_value(), 42);
     }
 
     #[test]
     fn test_sub() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let res = run(&[CONST_INT, 20, SUB, RETURN], WObject::Int(22));
         assert_eq!(res.int_value(), 2);
     }
 
     #[test]
     fn test_jump_if() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = [JUMP_IF, 5, CONST_INT, 123, RETURN, CONST_INT, 234, RETURN];
         let res = run(&code, WObject::Int(0));
         assert_eq!(res.int_value(), 123);
@@ -141,6 +153,8 @@ mod tests {
 
     #[test]
     fn test_newstr() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let res = run(&[POP, NEWSTR, b'x', RETURN], WObject::Int(0));
         match res {
             WObject::Str(s) => assert_eq!(s, "x"),
@@ -164,6 +178,8 @@ mod tests {
 
     #[test]
     fn test_countdown() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = countdown_bytecode();
         let cases = [("3", 3), ("10", 10), ("100", 100)];
         for (name, n) in cases {
