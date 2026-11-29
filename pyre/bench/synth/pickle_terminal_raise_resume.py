@@ -1,17 +1,10 @@
 # pyre-check: spec-folds=load_attr,builtin_getattr
-# pyre-check: max-wasm-ratio=4.1
 # Function.call_args now enters every application-level callee through the
 # recursive portal, matching PyPy's PyCode.funcrun -> PyFrame.run chain.  The
 # oracle reaches 446 loops / 4 bridges in this pure-Python pickle workload;
 # pyre's wasm run reaches 72 / 0, so suppressing those entry traces to recover
 # the old timing would move away from the oracle.  wasm materializes the traces
 # as separate modules, while this fixture also retains 450 host residual calls.
-# The allowance was 6.3x, fitted to darwin-arm64 readings of 5.3x and 5.4x.
-# Four readings on that host now give 3.2x, 3.3x, 3.3x and 3.5x, so 4.1x is
-# the highest of them plus WASM_RATIO_FIT_HEADROOM (15%).  ubuntu-24.04 reads
-# 2.4x and 2.7x and would gate this fixture at WASM_MAX_DYNASM_RATIO without
-# an allowance at all; the allowance is for the darwin reading no CI run
-# measures.
 # pyre-check: jitstats-band=fbw_blackhole_adopted_single_frame=1,fbw_blackhole_adopted_multi_frame=1
 # The blackhole adoptions split between single- and multi-frame by host;
 # darwin dynasm reads 5/1 (single/multi). loops
