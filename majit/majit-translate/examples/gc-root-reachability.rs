@@ -274,6 +274,13 @@ fn main() {
         // the unbracketed ratchet (`SAFEPOINT_SEEDS`).
         let (jsp, _) = joined.graph.seeds_for(framework::SAFEPOINT_SEEDS);
         let safepoint = joined.project(0, &joined.graph.reaching(&jsp));
+        // CollectAnalyzer.analyze_simple_operation answers True for `malloc`
+        // flavor gc. Host `alloc_nursery_typed` / `alloc_oldgen_typed` are
+        // that malloc; this closure is reused for the "if host malloc
+        // collected" scan and to justify `push_roots` brackets below.
+        let mut host_malloc_seeds = joined_seeds.clone();
+        host_malloc_seeds.extend(joined.graph.fixedsize_gc_malloc_ids());
+        let host_malloc_reach = joined.project(0, &joined.graph.reaching(&host_malloc_seeds));
         mark("reachability closure done");
         // The seeds as *this* artefact spells them.  The tiering below compares
         // a finding's `callee_id`, which is an id in this artefact, so it needs
@@ -311,6 +318,12 @@ fn main() {
         // *necessary* condition, so a function that fails it holds a bracket
         // that nothing in this crate can justify.
         //
+        // `CollectAnalyzer.analyze_simple_operation` answers True for
+        // `malloc` / `malloc_varsize` with `flavor == 'gc'`. Host
+        // `alloc_nursery_typed` / `alloc_oldgen_typed` are that malloc, so a
+        // function in `host_malloc_reach` is also justified — the same set
+        // `framework.py` `gct_direct_call` / `push_roots` would root across.
+        //
         // `push_roots` opens the native source-level bracket. The translator's
         // separate `gc_push_roots` graph marker is later reduced to one
         // coloured frame per function, but that graph operation is not a Rust
@@ -341,7 +354,7 @@ fn main() {
         let opaque = joined.project(0, &joined.graph.reaching(&joined.graph.indirect));
         let (mut justified, mut undecidable, mut unjustified) = (0usize, 0usize, Vec::new());
         for id in &bracketed {
-            if reach.contains(id) || safepoint.contains(id) {
+            if reach.contains(id) || safepoint.contains(id) || host_malloc_reach.contains(id) {
                 justified += 1;
             } else if opaque.contains(id) {
                 undecidable += 1;
@@ -749,10 +762,8 @@ fn main() {
         // `alloc_oldgen_typed` treated as collecting. Those twins do not
         // collect today; this line is the "if host malloc collected"
         // measurement. `CollectAnalyzer.analyze_simple_operation` answers
-        // True for `malloc` flavor gc.
-        let mut host_malloc_seeds = joined_seeds.clone();
-        host_malloc_seeds.extend(joined.graph.fixedsize_gc_malloc_ids());
-        let host_malloc_reach = joined.project(0, &joined.graph.reaching(&host_malloc_seeds));
+        // True for `malloc` flavor gc. `host_malloc_reach` was built with
+        // the other reachability closures above.
         let host_malloc_t0 = std::time::Instant::now();
         let (found_host_malloc, _) = liveness::scan(
             &llbc,

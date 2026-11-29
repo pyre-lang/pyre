@@ -829,7 +829,8 @@ impl CallGraph {
     /// Host `alloc_nursery_typed` / `alloc_oldgen_typed` node ids (template
     /// and `#…` specs). `CollectAnalyzer.analyze_simple_operation` answers
     /// True for `malloc` flavor gc; the host twins do not collect today.
-    /// Used only by the "if host malloc collected" measurement.
+    /// Used by the "if host malloc collected" measurement and to justify
+    /// `push_roots` brackets whose function reaches a gc malloc.
     pub fn fixedsize_gc_malloc_ids(&self) -> HashSet<u64> {
         self.names
             .iter()
