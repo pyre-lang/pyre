@@ -108,8 +108,9 @@ pub(crate) type ResidualStubSpec = (
 /// register harvest keys, alias the identity onto those entries.
 /// A display spelling is an alias iff exactly one FunDecl in this
 /// collection claims it; an ambiguous display is never aliased.
-/// Harvest is `harvest_path_for_fun_decl`; when it equals identity the
-/// residual publish occupies identity and not a later Type-split.
+/// Displays include Type-split Method keys. Harvest is
+/// `harvest_path_for_fun_decl`; when it equals identity the residual
+/// publish occupies identity and not a later Type-split.
 pub(crate) type FunDeclIdentityAlias = (
     crate::parse::CallPath,
     crate::parse::CallPath,
@@ -3616,6 +3617,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // user graph — silently, with the four reasons below indistinguishable
     // from one another at the callsite.
     use crate::decline::gate::CALL_REGISTRY as REGISTRY_GATE;
+    registry.set_function_graphs(function_graphs.clone());
     let foreign_callables = registry_foreign_callables(registry);
     // Dedupe by GraphStore funcobj identity, then by canonical path —
     // RPython `Bookkeeper.getdesc(pyobj)` (`bookkeeper.py`) returns the
@@ -4165,6 +4167,77 @@ fn store_graph_disagrees(
     })
 }
 
+/// A unique display already in CallRegistry names this FunDecl only
+/// when GraphStore GraphKeys match (`bookkeeper.py Bookkeeper.getdesc`).
+/// Unregistered displays alias later. Neither side having a GraphKey is
+/// a host spelling: uniqueness is the proof. Occupant without GraphKey
+/// proof is another funcobj — a Type-split stub beside this harvest,
+/// not a second FunctionDesc of the same pyobj.
+fn registered_occupant_is_identity(
+    store: &crate::codewriter::call::GraphStore,
+    registry: &CallRegistry,
+    identity: &crate::parse::CallPath,
+    display: &FunctionPathKey,
+) -> bool {
+    let Some(entry) = registry.lookup_registered(display) else {
+        return true;
+    };
+    match (
+        store.key_for(identity),
+        graph_key_of_registry_entry(store, registry, &entry),
+    ) {
+        (Some(igk), Some(egk)) => igk == egk,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Occupant to alias identity onto when identity is still free.
+/// One FunctionDesc: that row. Several rows whose GraphKeys match
+/// identity (CallRegistry split of one GraphStore funcobj: harvest
+/// beside a Type-split stub) pick the first unique display — harvest
+/// in `claimed_display_keys` order. GraphKeys that disagree panic.
+fn unique_display_entry<'a>(
+    store: &crate::codewriter::call::GraphStore,
+    registry: &CallRegistry,
+    identity: &crate::parse::CallPath,
+    ident_key: &FunctionPathKey,
+    unique_displays: &[FunctionPathKey],
+    registered: &'a [Rc<FunctionEntry>],
+) -> Option<&'a Rc<FunctionEntry>> {
+    let first = registered.first()?;
+    if registered[1..].iter().all(|other| Rc::ptr_eq(other, first)) {
+        return Some(first);
+    }
+    let ident_gk = store.key_for(identity);
+    let mut matching: Vec<&Rc<FunctionEntry>> = Vec::new();
+    for entry in registered {
+        if matching.iter().any(|seen| Rc::ptr_eq(seen, entry)) {
+            continue;
+        }
+        let keep = match (
+            ident_gk.as_ref(),
+            graph_key_of_registry_entry(store, registry, entry),
+        ) {
+            (Some(igk), Some(egk)) => igk == &egk,
+            (None, None) => true,
+            _ => false,
+        };
+        if keep {
+            matching.push(entry);
+        }
+    }
+    let chosen = matching.first()?;
+    let gks: Vec<_> = matching
+        .iter()
+        .map(|entry| graph_key_of_registry_entry(store, registry, entry))
+        .collect();
+    if gks.windows(2).any(|pair| pair[0] != pair[1]) {
+        getdesc_display_mismatch_panic(ident_key, unique_displays);
+    }
+    Some(*chosen)
+}
+
 /// Uniqueness of display spellings over every local FunDecl
 /// (`collect_fun_decl_identity_aliases`). Shared by the stub pass and
 /// the later FunDecl-alias pass (`Bookkeeper.getdesc`).
@@ -4190,10 +4263,12 @@ fn fun_decl_display_owners(
 /// `bookkeeper.py Bookkeeper.getdesc`: identity and harvest are one
 /// funcobj when exactly one FunDecl claims the display. A display
 /// claimed by two FunDecls is never aliased (graphless `parent#2` /
-/// `parent#3` sharing `parent::f`). Unique displays of one identity
-/// that are already different FunctionDescs panic. A unique display
-/// whose FunctionDesc already records a different FunDecl identity is
-/// that other callable: do not alias.
+/// `parent#3` sharing `parent::f`). Unique displays GraphStore binds
+/// to this identity that are already different FunctionDescs panic.
+/// A unique Type-split already a different FunctionDesc without
+/// GraphKey proof is that other callable: skip it, do not panic.
+/// A unique display whose FunctionDesc already records a different
+/// FunDecl identity is that other callable: do not alias.
 fn alias_fun_decl_identities_onto_registered_display(
     store: &crate::codewriter::call::GraphStore,
     registry: &CallRegistry,
@@ -4217,9 +4292,10 @@ fn alias_fun_decl_identities_onto_registered_display(
                         .get(display)
                         .is_some_and(|set| set.len() == 1 && set.contains(&ident_key))
                         && registration_decline(display.segments()).is_none()
+                        && !store_graph_disagrees(store, identity, std::slice::from_ref(display))
+                        && registered_occupant_is_identity(store, registry, identity, display)
                 })
                 .collect();
-        let claimed = claimed_funcobj_key_set(&ident_key, &unique_displays);
         let registered: Vec<Rc<FunctionEntry>> = unique_displays
             .iter()
             .filter_map(|display| registry.lookup_registered(display))
@@ -4229,13 +4305,9 @@ fn alias_fun_decl_identities_onto_registered_display(
             // FunctionDesc is another funcobj (`try_alias_key_onto_entry`
             // no-ops). Merging would bind `IntoIterator::into_iter` onto
             // a `Vec::into_iter` harvest occupant. Unregistered unique
-            // displays still alias onto this identity. A display whose
-            // GraphStore GraphKey is not this identity is that other
-            // funcobj (`store_graph_disagrees`).
+            // displays still alias onto this identity. GraphKey
+            // disagreement was filtered out of `unique_displays`.
             for display in &unique_displays {
-                if store_graph_disagrees(store, identity, std::slice::from_ref(display)) {
-                    continue;
-                }
                 try_alias_key_onto_entry(registry, display, &ident_entry);
             }
             continue;
@@ -4246,25 +4318,39 @@ fn alias_fun_decl_identities_onto_registered_display(
         // When exactly one local FunDecl claims that spelling
         // (`fun_decl_display_owners`, the same uniqueness both passes
         // use), the occupant is this FunDecl (`Bookkeeper.getdesc`).
-        // Fail closed only when a recorded key is another FunDecl
-        // identity, is claimed by another FunDecl, or is a spelling
-        // this FunDecl does not claim (`entry_records_other_callable`),
-        // or GraphStore GraphKeys disagree.
-        let Some(entry) = registered.first() else {
+        // Several FunctionDescs with one GraphKey are one funcobj
+        // split across CallRegistry rows: alias identity onto the
+        // harvest occupant. Fail closed only when a recorded key is
+        // another FunDecl identity, is claimed by another FunDecl, or
+        // is a spelling this FunDecl does not claim
+        // (`entry_records_other_callable`), or GraphStore GraphKeys
+        // among matching occupants disagree.
+        let Some(entry) = unique_display_entry(
+            store,
+            registry,
+            identity,
+            &ident_key,
+            &unique_displays,
+            &registered,
+        ) else {
             continue;
         };
-        for other in &registered[1..] {
-            if !Rc::ptr_eq(other, entry) {
-                getdesc_display_mismatch_panic(&ident_key, &unique_displays);
-            }
-        }
+        let alias_displays: Vec<FunctionPathKey> = unique_displays
+            .iter()
+            .filter(|display| match registry.lookup_registered(display) {
+                None => true,
+                Some(other) => Rc::ptr_eq(&other, entry),
+            })
+            .cloned()
+            .collect();
+        let claimed = claimed_funcobj_key_set(&ident_key, &alias_displays);
         if entry_records_other_callable(entry, &ident_key, &identities, &claimed)
-            || store_graph_disagrees(store, identity, &unique_displays)
+            || store_graph_disagrees(store, identity, &alias_displays)
         {
             continue;
         }
         try_alias_key_onto_entry(registry, &ident_key, entry);
-        for display in &unique_displays {
+        for display in &alias_displays {
             try_alias_key_onto_entry(registry, display, entry);
         }
     }
@@ -5657,8 +5743,8 @@ pub(crate) fn register_unsafe_fn_stubs(
         // one FunDecl claims it (`Bookkeeper.getdesc`). Shared harvest
         // / `name_path()` / Type-split is another funcobj's occupant.
         // Uniqueness is the same relation `collect_fun_decl_identity_aliases`
-        // feeds the later FunDecl-alias pass: every local FunDecl, not
-        // residual stubs alone.
+        // feeds the later FunDecl-alias pass: every local FunDecl and
+        // every spelling it claims, Type-split included.
         if let Some((identity, _harvest)) = identity {
             let ident_key = FunctionPathKey::from(identity);
             let display_key = FunctionPathKey::from_segments(segments.iter().cloned());
@@ -28447,6 +28533,128 @@ mod tests {
             .lookup_registered(&FunctionPathKey::from_segments(harvest))
             .expect("harvest stub");
         assert!(std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry));
+    }
+
+    /// Unique Type-split already a different FunctionDesc, GraphStore
+    /// bound to harvest: skip Type-split, alias identity onto harvest.
+    /// Corpus: `Vec` `IntoIterator::into_iter` harvest vs `vec::Vec::into_iter`.
+    #[test]
+    fn alias_fun_decl_identity_skips_unique_type_split_other_desc() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::codewriter::call::GraphStore;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let identity = crate::parse::CallPath::from_segments([
+            "alloc",
+            "vec",
+            "<Impl>",
+            "<impl core::iter::traits::collect::IntoIterator<alloc::vec::Vec<v0,v1>>>",
+            "into_iter",
+        ]);
+        let harvest = crate::parse::CallPath::from_segments([
+            "vec",
+            "Vec",
+            "<impl core::iter::traits::collect::IntoIterator<alloc::vec::Vec<v0,v1>>>",
+            "into_iter",
+        ]);
+        let type_split = vec![
+            "vec".to_string(),
+            "Vec".to_string(),
+            "into_iter".to_string(),
+        ];
+        let mut store = GraphStore::default();
+        store.insert(
+            harvest.clone(),
+            crate::model::FunctionGraph::new("into_iter").with_funcobj_identity("into_iter_trait"),
+        );
+        store.share_path(identity.clone(), &harvest);
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let signature = Signature::new(vec!["self".to_string()], None, None);
+        let harvest_entry =
+            registry.get_or_register(FunctionPathKey::from(&harvest), signature.clone());
+        let split_entry = registry.get_or_register(
+            FunctionPathKey::from_segments(type_split.clone()),
+            signature,
+        );
+        assert!(!std::rc::Rc::ptr_eq(&harvest_entry, &split_entry));
+        alias_fun_decl_identities_onto_registered_display(
+            &store,
+            &registry,
+            &[(
+                identity.clone(),
+                harvest.clone(),
+                vec![harvest.segments.clone(), type_split.clone()],
+                None,
+            )],
+        );
+        let ident_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity))
+            .expect("identity aliases onto harvest");
+        assert!(std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry));
+        let after_split = registry
+            .lookup_registered(&FunctionPathKey::from_segments(type_split))
+            .expect("Type-split occupant stays");
+        assert!(
+            std::rc::Rc::ptr_eq(&after_split, &split_entry),
+            "unique Type-split already a different FunctionDesc must not merge"
+        );
+        assert!(!std::rc::Rc::ptr_eq(&after_split, &harvest_entry));
+    }
+
+    /// Harvest and Type-split share a GraphKey but are different
+    /// FunctionDescs (CallRegistry split). Identity aliases onto harvest;
+    /// Type-split stays. Corpus `IntoIterator::into_iter`.
+    #[test]
+    fn alias_fun_decl_identity_skips_unique_type_split_same_graphkey_other_desc() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::codewriter::call::GraphStore;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let identity = crate::parse::CallPath::from_segments([
+            "alloc",
+            "vec",
+            "<Impl>",
+            "<impl core::iter::traits::collect::IntoIterator<alloc::vec::Vec<v0,v1>>>",
+            "into_iter",
+        ]);
+        let harvest = crate::parse::CallPath::from_segments([
+            "vec",
+            "Vec",
+            "<impl core::iter::traits::collect::IntoIterator<alloc::vec::Vec<v0,v1>>>",
+            "into_iter",
+        ]);
+        let type_split_path = crate::parse::CallPath::from_segments(["vec", "Vec", "into_iter"]);
+        let mut store = GraphStore::default();
+        store.insert(
+            harvest.clone(),
+            crate::model::FunctionGraph::new("into_iter").with_funcobj_identity("into_iter_trait"),
+        );
+        store.share_path(identity.clone(), &harvest);
+        store.share_path(type_split_path.clone(), &harvest);
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let signature = Signature::new(vec!["self".to_string()], None, None);
+        let harvest_entry =
+            registry.get_or_register(FunctionPathKey::from(&harvest), signature.clone());
+        let split_entry =
+            registry.get_or_register(FunctionPathKey::from(&type_split_path), signature);
+        assert!(!std::rc::Rc::ptr_eq(&harvest_entry, &split_entry));
+        alias_fun_decl_identities_onto_registered_display(
+            &store,
+            &registry,
+            &[(
+                identity.clone(),
+                harvest.clone(),
+                vec![harvest.segments.clone(), type_split_path.segments.clone()],
+                None,
+            )],
+        );
+        let ident_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity))
+            .expect("identity aliases onto harvest");
+        assert!(std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry));
+        let after_split = registry
+            .lookup_registered(&FunctionPathKey::from(&type_split_path))
+            .expect("Type-split occupant stays");
+        assert!(std::rc::Rc::ptr_eq(&after_split, &split_entry));
+        assert!(!std::rc::Rc::ptr_eq(&after_split, &harvest_entry));
     }
 
     #[test]

@@ -1695,7 +1695,9 @@ pub(in crate::front::mir) fn collect_fn_stubs_from_llbc_if(
 /// keys without the FunDecl identity. Call sites stamp
 /// [`registered_path_for_fun_decl`]. After those tables land, alias
 /// each identity onto the display entry of *this* FunDecl
-/// (`Bookkeeper.getdesc`).
+/// (`Bookkeeper.getdesc`). Type-split is a claimed spelling: unique
+/// among FunDecls it aliases onto this desc; shared it aliases onto
+/// neither.
 pub(crate) fn collect_fun_decl_identity_aliases(
     llbc: &Llbc,
 ) -> Vec<crate::translator::rtyper::cutover::FunDeclIdentityAlias> {
@@ -1725,14 +1727,22 @@ pub(crate) fn collect_fun_decl_identity_aliases(
         push(name_path);
         // Type-split `[owner, leaf]` (`impl_method_owner_for_fundecl`) is
         // the CallTarget::Method key. Inherent and trait impls of the
-        // same leaf share it (`Vec::into_iter` vs `IntoIterator::into_iter`),
-        // and `lib.rs` may bind it to a different GraphKey than this
-        // FunDecl identity. Collecting it as a display of *this* identity
-        // makes an unambiguous spelling that is already a different
-        // FunctionDesc — `Bookkeeper.getdesc` would panic on the corpus.
-        // Stub collect still emits the Type-split key with this identity
-        // (`collect_fn_stubs_from_llbc_if`); GraphStore method
-        // registration keeps its own share_path.
+        // same leaf share it (`Vec::into_iter` vs `IntoIterator::into_iter`).
+        // Uniqueness over every local FunDecl, this spelling included,
+        // aliases a Type-split claimed by one FunDecl onto that desc and
+        // registers a shared one for neither (`Bookkeeper.getdesc`).
+        // `lib.rs` may bind a unique Type-split to a different GraphKey,
+        // or CallRegistry may already hold it as another FunctionDesc
+        // without a GraphKey (`for_impl_method` occupant / stub).
+        // `store_graph_disagrees` and `registered_occupant_is_identity`
+        // refuse that occupant. Excluding the spelling hid unique Method
+        // keys from `register_unsafe_fn_stubs`.
+        if let Some((owner_qualified, leaf)) = impl_method_owner_for_fundecl(llbc, fd) {
+            let mut type_split: Vec<String> =
+                owner_qualified.split("::").map(String::from).collect();
+            type_split.push(leaf);
+            push(type_split);
+        }
         // Crate-stripped identity-with-Ident is not a registered
         // display. `free_function_alias_paths` registers harvest
         // (`SemanticFunction.name`) and crate-*prefixed* harvest;
