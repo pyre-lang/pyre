@@ -836,9 +836,9 @@ pub struct TraceCtx {
     /// value matches `upd.currfieldbox.getint()/getref_base()/
     /// constbox()` before bumping `HEAPCACHED_OPS`.
     ///
-    /// Pyre's `MetaInterp.backend: Box<BackendImpl>` owns the cpu; TraceCtx
+    /// Pyre's `MetaInterp.backend: Arc<BackendImpl>` owns the cpu; TraceCtx
     /// lives alongside it on the same MetaInterp. The pointer captured
-    /// here is the heap `BackendImpl`; boxing keeps that address stable
+    /// here is the heap `BackendImpl`; the Arc keeps that address stable
     /// across `MetaInterp` moves (`JitDriver { meta }`). Tracing still
     /// does not move the metainterp while this pointer is live. `None`
     /// (the default for unit tests + standalone-trace entries) disables
@@ -2221,7 +2221,7 @@ impl TraceCtx {
         };
         let _ = unsafe {
             self.metainterp_sd
-                .virtualref_info
+                .virtualref_info()
                 .force_virtual(vref_ptr as majit_gc::header::GCREF, |_| {})
         };
     }
@@ -2264,7 +2264,7 @@ impl TraceCtx {
         // pyjitpl.py:1804 `vref = vrefinfo.virtual_ref_during_tracing(box)`.
         let vref_ptr = self
             .metainterp_sd
-            .virtualref_info
+            .virtualref_info()
             .virtual_ref_during_tracing(virtual_obj_ptr as GCREF);
         // pyjitpl.py:1805 `cindex = ConstInt(len(virtualref_boxes) // 2)`.
         let cindex = self.const_int((self.virtualref_boxes.len() / 2) as i64);
@@ -2336,7 +2336,7 @@ impl TraceCtx {
         let is_vref = vref_ptr != 0
             && unsafe {
                 self.metainterp_sd
-                    .virtualref_info
+                    .virtualref_info()
                     .is_virtual_ref(vref_ptr as GCREF)
             };
         if is_vref {
@@ -2428,7 +2428,7 @@ impl TraceCtx {
             // only writes the token field.
             unsafe {
                 self.metainterp_sd
-                    .virtualref_info
+                    .virtualref_info()
                     .tracing_before_residual_call(vref_ptr as GCREF);
             }
             i += 2;
@@ -2456,7 +2456,7 @@ impl TraceCtx {
             // only reads the token field.
             let forced = unsafe {
                 self.metainterp_sd
-                    .virtualref_info
+                    .virtualref_info()
                     .tracing_after_residual_call(vref_ptr as GCREF)
             };
             if forced {
@@ -3788,10 +3788,14 @@ impl TraceCtx {
     ///    (`green_key_values.types`). Steps 2-3 apply only to that
     ///    placeholder shell.
     pub(crate) fn merge_point_green_spec(&self, jdindex: usize) -> Vec<GreenType> {
-        if let Some(jd) = self.metainterp_sd.jitdrivers_sd.get(jdindex)
-            && (jd.index.is_some() || !jd.vars.is_empty())
+        if let Some((keep, spec)) = self.metainterp_sd.with_jitdriver_sd(jdindex, |jd| {
+            (
+                jd.index.is_some() || !jd.vars.is_empty(),
+                jd.green_args_spec(),
+            )
+        }) && keep
         {
-            return jd.green_args_spec();
+            return spec;
         }
         if let Some(descriptor) = self.driver_descriptor.as_deref() {
             return descriptor.green_args_spec();
@@ -5850,9 +5854,11 @@ impl TraceCtx {
         if let Some(info) = self.virtualizable_info.as_ref() {
             return Some(info);
         }
-        let mut infos = self
-            .metainterp_sd
-            .jitdrivers_sd
+        // GilCell borrow lives as long as `&self`; the table is filled during
+        // setup and only read while tracing, which neither runs Python nor
+        // releases the GIL.
+        let jitdrivers_sd = unsafe { &*self.metainterp_sd.jitdrivers_sd.get() };
+        let mut infos = jitdrivers_sd
             .iter()
             .filter_map(|jd| jd.virtualizable_info.as_ref());
         let first = infos.next()?;
@@ -5886,18 +5892,17 @@ impl TraceCtx {
     /// pyjitpl.py `_do_jit_force_virtual` reads
     /// `self.metainterp.jitdriver_sd.greenfield_info` — the current
     /// driver, not the first registered one.
-    pub fn greenfield_info(&self) -> Option<&crate::greenfield::GreenFieldInfo> {
+    pub fn greenfield_info(&self) -> Option<crate::greenfield::GreenFieldInfo> {
         let jd = self.driver_descriptor.as_ref()?;
         if let Some(i) = jd.index
             && let Some(info) = self
                 .metainterp_sd
-                .jitdrivers_sd
-                .get(i)
-                .and_then(|live| live.greenfield_info.as_ref())
+                .with_jitdriver_sd(i, |live| live.greenfield_info.clone())
+                .flatten()
         {
             return Some(info);
         }
-        jd.greenfield_info.as_ref()
+        jd.greenfield_info.clone()
     }
 
     /// Cached array lengths for the active standard virtualizable.
@@ -8850,10 +8855,11 @@ mod tests {
         builder.live(&mut asm, &[], &[], &[]);
         let jitcode = std::sync::Arc::new(builder.finish());
         jitcode.set_index(0);
-        let sd = std::sync::Arc::get_mut(&mut ctx.metainterp_sd)
-            .expect("dummy_framestack: unique MetaInterpStaticData");
-        sd.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        sd.liveness_info.set(asm.all_liveness().to_vec());
+        ctx.metainterp_sd
+            .set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        ctx.metainterp_sd
+            .liveness_info()
+            .set(asm.all_liveness().to_vec());
         crate::pyjitpl::MIFrameStack::new(crate::pyjitpl::MIFrame::new(jitcode, 0))
     }
 
@@ -8900,7 +8906,7 @@ mod tests {
     }
     impl majit_backend::Backend for SanityTestCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -8908,7 +8914,7 @@ mod tests {
             unimplemented!("SanityTestCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
@@ -9800,10 +9806,10 @@ mod tests {
         // A registered `jitdrivers_sd[jdindex]` wins over a trace
         // descriptor with a different spec (`opimpl_jit_merge_point`
         // `jitdrivers_sd[jdindex]`).
-        let mut sd = crate::MetaInterpStaticData::new();
+        let sd = crate::MetaInterpStaticData::new();
         let mut registered = JitDriverStaticData::new(vec![("x", Type::Int)], vec![]);
         registered.index = Some(0);
-        sd.jitdrivers_sd.push(registered);
+        sd.with_jitdrivers_sd_mut(|jds| jds.push(registered));
         let mut ctx = TraceCtx::with_green_key(
             Trace::new(),
             key.get_uhash(),
@@ -9821,11 +9827,13 @@ mod tests {
         );
 
         // Unstamped table entry with vars is a real driver (`opimpl_jit_merge_point`).
-        let mut sd = crate::MetaInterpStaticData::new();
-        sd.jitdrivers_sd.push(JitDriverStaticData::new(
-            vec![("a", Type::Int), ("b", Type::Ref)],
-            vec![],
-        ));
+        let sd = crate::MetaInterpStaticData::new();
+        sd.with_jitdrivers_sd_mut(|jds| {
+            jds.push(JitDriverStaticData::new(
+                vec![("a", Type::Int), ("b", Type::Ref)],
+                vec![],
+            ))
+        });
         let ctx = TraceCtx::with_green_key(
             Trace::new(),
             key.get_uhash(),
@@ -10513,8 +10521,8 @@ mod tests {
 
         let mut jd = JitDriverStaticData::new(vec![], vec![]);
         jd.virtualizable_info = Some(std::sync::Arc::new(info));
-        let mut sd = crate::MetaInterpStaticData::new();
-        sd.jitdrivers_sd.push(jd);
+        let sd = crate::MetaInterpStaticData::new();
+        sd.with_jitdrivers_sd_mut(|jds| jds.push(jd));
 
         let mut recorder = Trace::new();
         recorder.record_input_arg(Type::Ref);
@@ -10543,11 +10551,11 @@ mod tests {
             info.set_parent_descr(majit_ir::descr::make_size_descr(64));
             std::sync::Arc::new(info)
         };
-        let mut sd = crate::MetaInterpStaticData::new();
+        let sd = crate::MetaInterpStaticData::new();
         for offset in [8, 16] {
             let mut jd = JitDriverStaticData::new(vec![], vec![]);
             jd.virtualizable_info = Some(vinfo(offset));
-            sd.jitdrivers_sd.push(jd);
+            sd.with_jitdrivers_sd_mut(|jds| jds.push(jd));
         }
         let mut recorder = Trace::new();
         recorder.record_input_arg(Type::Ref);

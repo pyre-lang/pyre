@@ -14976,7 +14976,7 @@ mod tests {
     struct FieldLoadTestCpu;
     impl majit_backend::Backend for FieldLoadTestCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -14984,7 +14984,7 @@ mod tests {
             unimplemented!("FieldLoadTestCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
@@ -17586,7 +17586,7 @@ mod tests {
         struct UnusedCpu;
         impl majit_backend::Backend for UnusedCpu {
             fn compile_loop(
-                &mut self,
+                &self,
                 _inputargs: &[majit_ir::InputArgRc],
                 _ops: &[majit_ir::OpRc],
                 _token: &majit_backend::JitCellToken,
@@ -17594,7 +17594,7 @@ mod tests {
                 unimplemented!("UnusedCpu::compile_loop")
             }
             fn compile_bridge(
-                &mut self,
+                &self,
                 _fail_descr: &dyn majit_ir::FailDescr,
                 _inputargs: &[majit_ir::InputArgRc],
                 _ops: &[majit_ir::OpRc],

@@ -17,10 +17,10 @@ fn token() -> Arc<JitCellToken> {
 }
 
 fn backend() -> Box<dyn Backend> {
-    let mut backend = super::new_backend();
+    let backend = super::new_backend();
     // The embedding, not CompiledIr, owns AbstractCPU setup and the
     // compile.make_and_attach_done_descrs / propagate-exception attachments.
-    majit_backend::make_and_attach_done_descrs(&mut [&mut *backend]);
+    majit_backend::attach_done_descrs_to_backend(&*backend);
     backend.set_propagate_exception_descr(Arc::new(majit_backend::PropagateExceptionDescr::new()));
     backend.setup_once();
     backend

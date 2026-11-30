@@ -5272,12 +5272,10 @@ fn is_jitdriver_portal_residual(addr: i64) -> bool {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;
     };
-    driver
-        .meta_interp()
-        .staticdata
-        .jitdrivers_sd
-        .iter()
-        .any(|jd| jd.portal_runner_adr != 0 && jd.portal_runner_adr == addr)
+    driver.meta_interp().staticdata.with_jitdrivers_sd(|jds| {
+        jds.iter()
+            .any(|jd| jd.portal_runner_adr != 0 && jd.portal_runner_adr == addr)
+    })
 }
 
 fn transparent_helper_recordable_leaf(path: &str) -> bool {

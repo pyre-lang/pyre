@@ -628,7 +628,7 @@ fn compile_bridge_terminal_decline_invalidates_ca_callers() {
 
     let _serialized = HOST_COMPILE_LOCK.lock();
     let arena = CompileArena::new();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(1));
     let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(1));
     clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
@@ -949,7 +949,7 @@ fn rewrite_frontend_ops_with_gc(
     }
     let arena = CompileArena::new();
     codegen::materialize_unbound_label_args(inputargs, &mut ops, &arena);
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     gc.register_type(majit_gc::TypeInfo::simple(16));
     backend.set_gc_allocator(Box::new(gc));
     let (ops, keep, _table) =
@@ -6800,7 +6800,7 @@ fn compile_loop_publishes_trace_sized_jitframe_for_a_small_recursive_loop() {
     use majit_backend_wasm::failguard::CompiledWasmLoop;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     let token = majit_backend::JitCellToken::new(9_900_081);
     let inputargs = host_loop_inputargs();
     let label = majit_ir::make_loop_target_descr(81, false);
@@ -8324,7 +8324,7 @@ fn jump_to_preamble_body_token_is_a_chainable_bridge_target() {
     use majit_backend::Backend;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(9_910_501));
     let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(9_910_501));
     clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
@@ -8365,7 +8365,7 @@ fn jump_to_preamble_extra_guard_close_onto_body_token() {
     use majit_backend::Backend;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(9_910_502));
     let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(9_910_502));
     clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
@@ -8430,7 +8430,7 @@ fn assert_valid_owner_defers_inline_trial(case: &str, preamble: bool, large_head
     use majit_backend::Backend;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     // Through an `Arc`, with the compiled-loop token wired back to it the way
     // `make_jitcell_token` does: a deferred merge outlives the compile that
     // registered it, so it takes a strong handle on the owner from there.
@@ -8550,7 +8550,7 @@ fn an_oversized_owner_defers_a_gni_region_instead_of_dropping_it() {
     use majit_backend::Backend;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(1));
     let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(1));
     clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
@@ -8614,7 +8614,7 @@ fn a_bridge_compiled_after_the_owner_was_invalidated_starts_valid() {
     use majit_backend::Backend;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
-    let mut backend = majit_backend_wasm::WasmBackend::new();
+    let backend = majit_backend_wasm::WasmBackend::new();
     let token = majit_backend::JitCellToken::new(1);
     let label_descr = majit_ir::make_loop_target_descr(71, false);
     let arena = CompileArena::new();

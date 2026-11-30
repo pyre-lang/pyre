@@ -7962,7 +7962,7 @@ mod tests {
             dummy_slowpath as *const () as usize,
         );
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let finish = Op::new(OpCode::Finish, &[]);
         finish.pos().set(OpRef::void_op(0));
@@ -8033,7 +8033,7 @@ mod tests {
     /// loop's JitFrame for an otherwise register-resident allocation result.
     #[test]
     fn malloc_nursery_result_does_not_grow_frame_depth() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
         let arena = CompileArena::new();
@@ -8074,7 +8074,7 @@ mod tests {
     /// constant are not in the instruction stream.
     #[test]
     fn float_constant_loads_from_literal_pool() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let inputargs = vec![InputArg::new_float_rc(0)];
@@ -8159,7 +8159,7 @@ mod tests {
         trace_id: u64,
         word_addr: usize,
     ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
         let arena = CompileArena::new();
@@ -8220,7 +8220,7 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
         // Compile the destination first so its LABEL descriptor carries the
@@ -8290,7 +8290,7 @@ mod tests {
         let worker_test_word = test_word.clone();
         let worker = std::thread::spawn(move || {
             majit_gc::gc_sync::register_thread();
-            let mut backend = DynasmBackend::new();
+            let backend = DynasmBackend::new();
             backend.attach_default_test_descrs();
             let target_descr = make_loop_target_descr(522, false);
             let label = Op::new(OpCode::Label, &[]);
@@ -8406,7 +8406,7 @@ mod tests {
     /// (llsupport/regalloc.py) with no selected register and comes back
     /// as a bare `Loc::Immed`.
     fn run_cond_call_gc_wb_array(trace_id: u64, obj: GcRef, index: i64, index_in_register: bool) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
 
