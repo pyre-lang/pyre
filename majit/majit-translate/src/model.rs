@@ -878,6 +878,10 @@ pub struct RawWordDescr {
     pub is_item_signed: bool,
 }
 
+pub fn load_through_ptr_item_ty(raw: Option<&RawWordDescr>) -> ValueType {
+    raw.map_or(ValueType::Ref(None), |raw| raw.item_ty.clone())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldDescriptor {
     pub name: String,
@@ -1808,10 +1812,10 @@ pub enum OpKind {
     /// Load through a call-returned scalar reference (`*p`). The op's
     /// `result` is the loaded value. A leaf `SomeInteriorPtr` lowers to
     /// `getinteriorfield`; an address word (`SomeInteger`) lowers to
-    /// `raw_load` at offset 0 with `raw`.
+    /// `raw_load` at offset 0 with `raw`. `None` is a GC word (kind `'r'`).
     LoadThroughPtr {
         ptr: crate::flowspace::model::Variable,
-        raw: RawWordDescr,
+        raw: Option<RawWordDescr>,
     },
     Call {
         target: CallTarget,

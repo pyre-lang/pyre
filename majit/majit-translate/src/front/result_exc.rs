@@ -3376,7 +3376,9 @@ fn producer_kind(
                 | OpKind::ArrayRead { item_ty: ty, .. }
                 | OpKind::RawLoad { item_ty: ty, .. }
                 | OpKind::GcLoadIndexed { item_ty: ty, .. } => ProducerKind::Typed(ty.clone()),
-                OpKind::LoadThroughPtr { raw, .. } => ProducerKind::Typed(raw.item_ty.clone()),
+                OpKind::LoadThroughPtr { raw, .. } => {
+                    ProducerKind::Typed(crate::model::load_through_ptr_item_ty(raw.as_ref()))
+                }
                 OpKind::ConstInt(_)
                 | OpKind::ConstFnAddr { .. }
                 | OpKind::ConstVtable { .. }
@@ -17143,7 +17145,9 @@ fn concrete_type_of_producer(kind: &OpKind) -> Option<crate::model::ConcreteType
         | OpKind::RawLoad { item_ty: ty, .. }
         | OpKind::GcLoadIndexed { item_ty: ty, .. }
         | OpKind::ConstSymbolic { ty, .. } => concrete_type_of_value(ty),
-        OpKind::LoadThroughPtr { raw, .. } => concrete_type_of_value(&raw.item_ty),
+        OpKind::LoadThroughPtr { raw, .. } => {
+            concrete_type_of_value(&crate::model::load_through_ptr_item_ty(raw.as_ref()))
+        }
         OpKind::ConstInt(_)
         | OpKind::ConstFnAddr { .. }
         | OpKind::ConstVtable { .. }

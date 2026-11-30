@@ -2172,6 +2172,119 @@ impl<'a> Lowering<'a> {
         None
     }
 
+    fn through_ptr_leaf_word(&self, ty: &TyRef) -> bool {
+        tyref_by_value_struct_decl(
+            ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_none()
+            && (tyref_is_primitive_scalar(ty, self.llbc)
+                || tyref_is_gcref_spelling(ty, self.llbc)
+                || output_type_is_objectptr(ty, self.llbc)
+                || self.through_ptr_niche_option_gc_word(ty)
+                || self.through_ptr_raw_niche_option_word(ty).is_some()
+                || tyref_node(ty, self.llbc).is_some_and(|n| {
+                    json_ty_thin_ptr_pointee_is_declared_gc(n, self.llbc, self.gc_struct_ids)
+                }))
+    }
+
+    /// A pointer-niche `Option` whose word is a GC pointer: a GC payload
+    /// (`tyref_niche_option_gc_payload_spelling`), or the MutRef cell /
+    /// `GCREF` remaining-pointer slot of `Option<&mut T>` /
+    /// `Option<&mut *mut T>` (`tyref_option_gc_mut_ref_or_slot_root`).
+    /// `llmemory.GCREF` is a GC pointer, so `history.getkind` is `'r'`.
+    fn through_ptr_niche_option_gc_word(&self, ty: &TyRef) -> bool {
+        tyref_niche_option_gc_payload_spelling(
+            ty,
+            self.llbc,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+        )
+        .is_some()
+            || tyref_option_gc_mut_ref_or_slot_root(
+                ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .is_some()
+    }
+
+    /// A pointer-niche `Option` whose word is not a GC pointer
+    /// (`through_ptr_niche_option_gc_word`) is one raw pointer word.
+    /// `history.getkind` of a raw `Ptr` is `'int'`, so
+    /// `rewrite_op_getinteriorfield` / `rewrite_op_setinteriorfield` move
+    /// it as an integer word, like the thin pointer of
+    /// `json_ty_raw_store_descr`.
+    fn through_ptr_raw_niche_option_word(&self, ty: &TyRef) -> Option<RawWordDescr> {
+        let node = tyref_node(ty, self.llbc)?;
+        if !json_ty_is_niche_option_word(node, self.llbc)
+            || self.through_ptr_niche_option_gc_word(ty)
+        {
+            return None;
+        }
+        Some(RawWordDescr {
+            item_ty: ValueType::Int,
+            itemsize: crate::layout::target_word_size(),
+            is_item_signed: false,
+        })
+    }
+
+    /// The word behind `*p` when `p` is a call-returned exclusive `&mut T`
+    /// (or a field of a returned tuple/struct) of a leaf word, the pointer
+    /// [`Self::deref_word_store_or_decline`] stores through. `Some(None)` is
+    /// a GC word, never a `raw_load` word (`jtransform.py
+    /// rewrite_op_raw_load`); `Some(Some(descr))` is a primitive word or a
+    /// raw pointer word (`through_ptr_raw_niche_option_word`). The
+    /// pointer's repr then picks `getinteriorfield` (`rptr.py
+    /// InteriorPtrRepr.rtype_getattr`) or `raw_load`. A shared `&T` of a
+    /// field is the field word itself, so it is not such a pointer.
+    fn call_result_through_ptr_word(
+        &self,
+        inner: &Place,
+        pointee: &TyRef,
+    ) -> Option<Option<RawWordDescr>> {
+        if let PlaceKind::Local(local) = inner.kind
+            && (self.atomic_ref_place.contains_key(&(local as usize))
+                || self.index_elem_alias.contains_key(&(local as usize))
+                || self
+                    .const_byte_str_locals
+                    .get(local as usize)
+                    .copied()
+                    .unwrap_or(false))
+        {
+            return None;
+        }
+        if !tyref_is_mut_ref(&inner.ty, self.llbc)
+            || !self.through_ptr_leaf_word(pointee)
+            || !field_chain_root_local(inner)
+                .is_some_and(|local| self.deref_base_is_call_result(local))
+        {
+            return None;
+        }
+        if let Some(raw) = self.through_ptr_raw_niche_option_word(pointee) {
+            return Some(Some(raw));
+        }
+        if !tyref_is_primitive_scalar(pointee, self.llbc) {
+            return Some(None);
+        }
+        function_local_primitive_cell_descr(pointee, self.llbc, self.gc_struct_ids).map(
+            |(item_ty, itemsize, is_item_signed)| {
+                Some(RawWordDescr {
+                    item_ty,
+                    itemsize,
+                    is_item_signed,
+                })
+            },
+        )
+    }
+
     /// `*p = v` when `p` is not a field or array reborrow.
     ///
     /// A multi-word pointee is the field-wise move `exchange_deref_aggregate`
@@ -2236,9 +2349,12 @@ impl<'a> Lowering<'a> {
         // `rewrite_op_setinteriorfield` can store: a copy scalar
         // (`json_ty_is_copy_scalar`) or a GC pointer word
         // (`json_ty_is_objectptr` / `tyref_is_gcref_spelling` /
-        // `json_ty_is_niche_option_word`, or a thin pointer to a
+        // a pointer-niche `Option` whose word is a GC pointer
+        // (`through_ptr_niche_option_gc_word`), or a thin pointer to a
         // declared-GC struct, whose `getkind` is `'r'` and so is never a
-        // `raw_store` word). A rust-heap `String`, `Vec`,
+        // `raw_store` word), or a pointer-niche `Option` of a raw pointer
+        // (`through_ptr_raw_niche_option_word`, an `'int'` word). A
+        // rust-heap `String`, `Vec`,
         // host enum, or fat pointer is not that leaf.
         //
         // The pointer must also be a Call result (a function returning
@@ -2246,33 +2362,21 @@ impl<'a> Lowering<'a> {
         // possibly through Copy/Move or `&mut *x`. `Option`/`Result`
         // unwrap/expect are peeled to the receiver. A function argument
         // or a Field of the closure-env argument is not that pointer.
-        if tyref_by_value_struct_decl(
-            dest_ty,
-            self.llbc,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        )
-        .is_none()
-            && (tyref_is_primitive_scalar(dest_ty, self.llbc)
-                || tyref_is_gcref_spelling(dest_ty, self.llbc)
-                || output_type_is_objectptr(dest_ty, self.llbc)
-                || tyref_node(dest_ty, self.llbc).is_some_and(|n| {
-                    json_ty_is_niche_option_word(n, self.llbc)
-                        || json_ty_thin_ptr_pointee_is_declared_gc(n, self.llbc, self.gc_struct_ids)
-                }))
+        if self.through_ptr_leaf_word(dest_ty)
             && !(deref_base_is_raw_ptr && one_word.is_some())
             && provenance_local.is_some_and(|local| self.deref_base_is_call_result(local))
         {
-            return Ok(Some(OpKind::StoreThroughPtr {
-                ptr: base,
-                value,
-                raw: one_word.map(|(item_ty, itemsize, is_item_signed)| RawWordDescr {
+            let raw = one_word
+                .map(|(item_ty, itemsize, is_item_signed)| RawWordDescr {
                     item_ty,
                     itemsize,
                     is_item_signed,
-                }),
+                })
+                .or_else(|| self.through_ptr_raw_niche_option_word(dest_ty));
+            return Ok(Some(OpKind::StoreThroughPtr {
+                ptr: base,
+                value,
+                raw,
             }));
         }
         if let Some((item_ty, itemsize, is_item_signed)) = one_word {
@@ -4144,6 +4248,21 @@ impl<'a> Lowering<'a> {
                     && let Some(inner) = self.exclusive_reborrow_cell_address_inner(&place)
                 {
                     let v = self.resolve_place(mir_bb, inner)?;
+                    return Ok((None, v));
+                }
+                // `&mut *p` of a call-returned `&mut` leaf word is `p`: an
+                // exclusive reborrow keeps the pointer, and only a read of
+                // `*p` loads through it. A shared `&*p` is the field word
+                // itself, like any shared `&T` of a field, so it falls
+                // through to the load.
+                if borrow_kind_is_exclusive(&kind)
+                    && let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind
+                    && name == "Deref"
+                    && self
+                        .call_result_through_ptr_word(inner, &place.ty)
+                        .is_some()
+                {
+                    let v = self.resolve_place(mir_bb, clone_place(inner))?;
                     return Ok((None, v));
                 }
                 // `&mut *p` of a raw address is `p` (`cast_ptr_to_adr`).
@@ -10917,6 +11036,24 @@ impl<'a> Lowering<'a> {
                 }
                 if let ProjectionElem::Atom(name) = &elem
                     && name == "Deref"
+                    && let Some(raw) = self.call_result_through_ptr_word(&inner, &place_ty)
+                {
+                    let base = self.resolve_place(mir_bb, *inner)?;
+                    let bb_id = self.emit_bb(mir_bb);
+                    let loaded_ct = match crate::model::load_through_ptr_item_ty(raw.as_ref()) {
+                        ValueType::Int | ValueType::Unsigned => crate::model::ConcreteType::Signed,
+                        ValueType::Ref(_) => crate::model::ConcreteType::GcRef,
+                        _ => crate::model::ConcreteType::Unknown,
+                    };
+                    let loaded = self.graph.alloc_value_var_with_type(loaded_ct);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(loaded.clone()),
+                        kind: OpKind::LoadThroughPtr { ptr: base, raw },
+                    });
+                    return Ok(loaded);
+                }
+                if let ProjectionElem::Atom(name) = &elem
+                    && name == "Deref"
                     && (tyref_is_raw_pointer(&inner.ty, self.llbc)
                         || tyref_cell_pointer_lltype(&inner.ty, self.llbc).is_some()
                         || scalar_address
@@ -10957,11 +11094,11 @@ impl<'a> Lowering<'a> {
                             result: Some(loaded.clone()),
                             kind: OpKind::LoadThroughPtr {
                                 ptr: base,
-                                raw: RawWordDescr {
+                                raw: Some(RawWordDescr {
                                     item_ty,
                                     itemsize,
                                     is_item_signed,
-                                },
+                                }),
                             },
                         });
                         return Ok(loaded);

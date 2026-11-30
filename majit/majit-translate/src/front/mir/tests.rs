@@ -54005,7 +54005,7 @@ fn call_result_scalar_deref_load_emits_load_through_ptr() {
     let loads: Vec<_> = caller_ops
         .iter()
         .filter_map(|op| match &op.kind {
-            OpKind::LoadThroughPtr { raw, .. } => Some(raw.clone()),
+            OpKind::LoadThroughPtr { raw: Some(raw), .. } => Some(raw.clone()),
             _ => None,
         })
         .collect();
@@ -54022,6 +54022,459 @@ fn call_result_scalar_deref_load_emits_load_through_ptr() {
             .iter()
             .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
         "call-result scalar deref must not emit RawLoad; ops={caller_ops:?}"
+    );
+}
+
+/// `let x = *get_object_slot_mut()` of a call-returned
+/// `&mut PyObjectRef` is a GC-word `LoadThroughPtr`.
+#[test]
+fn call_result_gc_ref_deref_load_emits_load_through_ptr() {
+    let object_ty = interior_adt(0);
+    let object_ref_ty = interior_raw_mut(object_ty);
+    let slot_ref_ty = interior_mut_ref(object_ref_ty.clone());
+    let object_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["pyre_object", "pyobject", "PyObject"], false),
+        "kind": {"Struct": []}
+    });
+    let helper = interior_fun(
+        0,
+        "get_object_slot_mut",
+        0,
+        vec![],
+        slot_ref_ty.clone(),
+        vec![interior_local(0, None, &slot_ref_ty)],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let caller = interior_fun(
+        1,
+        "load_object_slot",
+        0,
+        vec![],
+        object_ref_ty.clone(),
+        vec![
+            interior_local(0, None, &object_ref_ty),
+            interior_local(1, Some("slot"), &slot_ref_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(0, vec![], interior_place(1, &slot_ref_ty), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &object_ref_ty),
+                    interior_use(interior_deref(1, &slot_ref_ty, &object_ref_ty)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![object_decl], vec![helper, caller]);
+    let caller_graph = lower_interior(&llbc, "load_object_slot");
+    let caller_ops = graph_ops(&caller_graph);
+    assert_eq!(
+        caller_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::LoadThroughPtr { raw: None, .. }))
+            .count(),
+        1,
+        "caller must emit one GC-word load-through; ops={caller_ops:?}"
+    );
+    assert!(
+        caller_ops
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
+        "call-result GC deref must not emit RawLoad; ops={caller_ops:?}"
+    );
+}
+
+/// The ops of `swap_opt_slot(v)`, which does `_0 = *slot; *slot = v`
+/// through `slot = get_opt_slot_mut()`, a call-returned `&mut Option<P>`
+/// for the given `payload` `P` (`fixture::RawCell` is def_id 1).
+fn call_result_niche_option_slot_ops(payload: serde_json::Value) -> Vec<SpaceOperation> {
+    let opt_ty = option_adt_node(0, payload);
+    let slot_ref_ty = interior_mut_ref(opt_ty.clone());
+    let cell_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["fixture", "RawCell"], false),
+        "kind": {"Struct": []}
+    });
+    let helper = interior_fun(
+        0,
+        "get_raw_opt_slot_mut",
+        0,
+        vec![],
+        slot_ref_ty.clone(),
+        vec![interior_local(0, None, &slot_ref_ty)],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let caller = interior_fun(
+        1,
+        "swap_raw_opt_slot",
+        1,
+        vec![opt_ty.clone()],
+        opt_ty.clone(),
+        vec![
+            interior_local(0, None, &opt_ty),
+            interior_local(1, Some("v"), &opt_ty),
+            interior_local(2, Some("slot"), &slot_ref_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(0, vec![], interior_place(2, &slot_ref_ty), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(0, &opt_ty),
+                        interior_use(interior_deref(2, &slot_ref_ty, &opt_ty)),
+                    ),
+                    interior_assign(
+                        interior_deref(2, &slot_ref_ty, &opt_ty),
+                        interior_use(interior_place(1, &opt_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![option_enum(0), cell_decl],
+        vec![helper, caller],
+    );
+    let caller_graph = lower_interior(&llbc, "swap_raw_opt_slot");
+    graph_ops(&caller_graph).into_iter().cloned().collect()
+}
+
+/// `*slot = v; *slot` through a call-returned `&mut Option<*mut RawCell>`:
+/// a pointer-niche `Option` of a raw pointer is one `'int'` word, so the
+/// store and the load carry an integer `RawWordDescr`, never the GC kind.
+#[test]
+fn call_result_raw_niche_option_store_and_load_are_int_words() {
+    let caller_ops = call_result_niche_option_slot_ops(interior_raw_mut(interior_adt(1)));
+    let int_word = |raw: &Option<crate::model::RawWordDescr>| {
+        raw.as_ref().is_some_and(|raw| {
+            raw.item_ty == ValueType::Int
+                && raw.itemsize == crate::layout::target_word_size()
+                && !raw.is_item_signed
+        })
+    };
+    assert_eq!(
+        caller_ops
+            .iter()
+            .filter(|op| matches!(&op.kind, OpKind::LoadThroughPtr { raw, .. } if int_word(raw)))
+            .count(),
+        1,
+        "caller must load the raw Option word as an int word; ops={caller_ops:?}"
+    );
+    assert_eq!(
+        caller_ops
+            .iter()
+            .filter(|op| matches!(&op.kind, OpKind::StoreThroughPtr { raw, .. } if int_word(raw)))
+            .count(),
+        1,
+        "caller must store the raw Option word as an int word; ops={caller_ops:?}"
+    );
+}
+
+/// `*slot = v; *slot` through a call-returned `&mut Option<&mut *mut RawCell>`:
+/// the `Option` word is the `GCREF` remaining-pointer slot
+/// (`REMAINING_POINTER_SLOT_ROOT`), a GC pointer, so the store and the
+/// load are GC words (`raw: None`), never an integer word.
+#[test]
+fn call_result_remaining_pointer_slot_option_store_and_load_are_gc_words() {
+    let caller_ops =
+        call_result_niche_option_slot_ops(interior_mut_ref(interior_raw_mut(interior_adt(1))));
+    assert_eq!(
+        caller_ops
+            .iter()
+            .filter(|op| matches!(&op.kind, OpKind::LoadThroughPtr { raw: None, .. }))
+            .count(),
+        1,
+        "caller must load the slot Option word as a GC word; ops={caller_ops:?}"
+    );
+    assert_eq!(
+        caller_ops
+            .iter()
+            .filter(|op| matches!(&op.kind, OpKind::StoreThroughPtr { raw: None, .. }))
+            .count(),
+        1,
+        "caller must store the slot Option word as a GC word; ops={caller_ops:?}"
+    );
+}
+
+/// `consume(&mut *get_object_slot_mut())`: the reborrow of a call-returned
+/// `&mut PyObjectRef` is the pointer itself, so the GC-reference cell the
+/// callee takes is filled with the word loaded through that pointer, not
+/// with the pointer (`rordereddict.rs` `replace_value` after
+/// `RDict::get_mut`).
+#[test]
+fn call_result_gc_ref_reborrow_copies_in_the_loaded_word() {
+    let object_ty = interior_adt(0);
+    let object_ref_ty = interior_raw_mut(object_ty);
+    let slot_ref_ty = interior_mut_ref(object_ref_ty.clone());
+    let object_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["pyre_object", "pyobject", "PyObject"], false),
+        "kind": {"Struct": []}
+    });
+    let helper = interior_fun(
+        0,
+        "get_object_slot_mut",
+        0,
+        vec![],
+        slot_ref_ty.clone(),
+        vec![interior_local(0, None, &slot_ref_ty)],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let consume = interior_fun(
+        2,
+        "consume_slot",
+        1,
+        vec![slot_ref_ty.clone()],
+        object_ref_ty.clone(),
+        vec![
+            interior_local(0, None, &object_ref_ty),
+            interior_local(1, Some("slot"), &slot_ref_ty),
+        ],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let caller = interior_fun(
+        1,
+        "reborrow_object_slot",
+        0,
+        vec![],
+        object_ref_ty.clone(),
+        vec![
+            interior_local(0, None, &object_ref_ty),
+            interior_local(1, Some("slot"), &slot_ref_ty),
+            interior_local(2, Some("r"), &slot_ref_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(0, vec![], interior_place(1, &slot_ref_ty), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![assign_mut_field_borrow(
+                    interior_place(2, &slot_ref_ty),
+                    interior_deref(1, &slot_ref_ty, &object_ref_ty),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(2, &slot_ref_ty))],
+                    interior_place(0, &object_ref_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![object_decl], vec![helper, caller, consume]);
+    let caller_graph = lower_interior(&llbc, "reborrow_object_slot");
+    let caller_ops = graph_ops(&caller_graph);
+    let loads: Vec<_> = caller_ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::LoadThroughPtr { raw: None, .. } => op.result.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        loads.len(),
+        1,
+        "the copy-in reads the slot once; ops={caller_ops:?}"
+    );
+    assert!(
+        caller_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, value, .. }
+                if field.name == "value" && *value == LinkArg::Value(loads[0].clone())
+        )),
+        "the cell holds the loaded word, not the slot pointer; ops={caller_ops:?}"
+    );
+}
+
+/// `consume(&*get_object_slot_mut())`: a shared reborrow of a
+/// call-returned `&mut PyObjectRef` is the field word, like any shared
+/// `&T` of a field, so the callee gets the word loaded through the slot.
+#[test]
+fn call_result_gc_ref_shared_reborrow_passes_the_loaded_word() {
+    let object_ty = interior_adt(0);
+    let object_ref_ty = interior_raw_mut(object_ty);
+    let slot_ref_ty = interior_mut_ref(object_ref_ty.clone());
+    let shared_ref_ty = serde_json::json!({"Ref": [null, object_ref_ty.clone(), "Shared"]});
+    let object_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["pyre_object", "pyobject", "PyObject"], false),
+        "kind": {"Struct": []}
+    });
+    let helper = interior_fun(
+        0,
+        "get_object_slot_mut",
+        0,
+        vec![],
+        slot_ref_ty.clone(),
+        vec![interior_local(0, None, &slot_ref_ty)],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let consume = interior_fun(
+        2,
+        "consume_shared",
+        1,
+        vec![shared_ref_ty.clone()],
+        object_ref_ty.clone(),
+        vec![
+            interior_local(0, None, &object_ref_ty),
+            interior_local(1, Some("slot"), &shared_ref_ty),
+        ],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let caller = interior_fun(
+        1,
+        "shared_reborrow_object_slot",
+        0,
+        vec![],
+        object_ref_ty.clone(),
+        vec![
+            interior_local(0, None, &object_ref_ty),
+            interior_local(1, Some("slot"), &slot_ref_ty),
+            interior_local(2, Some("r"), &shared_ref_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(0, vec![], interior_place(1, &slot_ref_ty), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![assign_shared_deref_reborrow(
+                    interior_place(2, &shared_ref_ty),
+                    interior_deref(1, &slot_ref_ty, &object_ref_ty),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(2, &shared_ref_ty))],
+                    interior_place(0, &object_ref_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![object_decl], vec![helper, caller, consume]);
+    let caller_graph = lower_interior(&llbc, "shared_reborrow_object_slot");
+    let caller_ops = graph_ops(&caller_graph);
+    let loads: Vec<_> = caller_ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::LoadThroughPtr { raw: None, .. } => op.result.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        loads.len(),
+        1,
+        "the shared reborrow reads the slot once; ops={caller_ops:?}"
+    );
+    assert!(
+        caller_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call { args, .. } if args.contains(&LinkArg::Value(loads[0].clone()))
+        )),
+        "the callee gets the loaded word, not the slot pointer; ops={caller_ops:?}"
+    );
+}
+
+/// `let x = *h().1` through field 1 of a Call-returned
+/// `(&mut i64, &mut i64)` tuple is one `LoadThroughPtr`.
+#[test]
+fn deref_load_through_returned_tuple_field_emits_load_through_ptr() {
+    let i64_ty = interior_i64();
+    let v_ref = interior_mut_ref(i64_ty.clone());
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [v_ref.clone(), v_ref.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let tuple_field = serde_json::json!({
+        "kind": {
+            "Projection": [
+                interior_place(1, &tuple_ty),
+                {"Field": [null, 1]}
+            ]
+        },
+        "ty": v_ref
+    });
+    let deref_field = serde_json::json!({
+        "kind": {"Projection": [tuple_field, "Deref"]},
+        "ty": i64_ty
+    });
+    let helper = interior_fun(
+        0,
+        "get_pair",
+        0,
+        vec![],
+        tuple_ty.clone(),
+        vec![interior_local(0, None, &tuple_ty)],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let caller = interior_fun(
+        1,
+        "load_through_tuple_field",
+        0,
+        vec![],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("pair"), &tuple_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(0, vec![], interior_place(1, &tuple_ty), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(deref_field),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![helper, caller]);
+    let caller_graph = lower_interior(&llbc, "load_through_tuple_field");
+    let caller_ops = graph_ops(&caller_graph);
+    assert_eq!(
+        caller_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::LoadThroughPtr { .. }))
+            .count(),
+        1,
+        "caller must emit one load-through; ops={caller_ops:?}"
+    );
+    assert!(
+        caller_ops
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
+        "returned tuple-field deref must not emit RawLoad; ops={caller_ops:?}"
     );
 }
 
