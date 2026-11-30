@@ -255,7 +255,7 @@
       "live": [
         "w_fargs"
       ],
-      "line": 381,
+      "line": 380,
       "col": 47
     },
     {
@@ -456,7 +456,7 @@
       "live": [
         "w_value"
       ],
-      "line": 443,
+      "line": 441,
       "col": 23
     },
     {
@@ -471,7 +471,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 481,
+      "line": 479,
       "col": 13
     },
     {
@@ -486,7 +486,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 482,
+      "line": 480,
       "col": 15
     },
     {
@@ -501,7 +501,7 @@
       "live": [
         "w_cdata"
       ],
-      "line": 510,
+      "line": 508,
       "col": 15
     },
     {
@@ -516,7 +516,7 @@
       "live": [
         "w_init"
       ],
-      "line": 731,
+      "line": 729,
       "col": 15
     },
     {
@@ -531,7 +531,7 @@
       "live": [
         "w_init"
       ],
-      "line": 772,
+      "line": 770,
       "col": 14
     },
     {
@@ -834,7 +834,7 @@
         "w_ffi",
         "w_rawfunctype"
       ],
-      "line": 55,
+      "line": 54,
       "col": 16
     },
     {
@@ -850,7 +850,7 @@
         "w_ffi",
         "w_rawfunctype"
       ],
-      "line": 60,
+      "line": 59,
       "col": 12
     },
     {
@@ -1171,7 +1171,7 @@
       "live": [
         "cls"
       ],
-      "line": 1292,
+      "line": 1291,
       "col": 33
     },
     {
@@ -1187,7 +1187,7 @@
         "cls",
         "field"
       ],
-      "line": 1310,
+      "line": 1309,
       "col": 39
     },
     {
@@ -1203,7 +1203,7 @@
         "cls",
         "name_obj"
       ],
-      "line": 1313,
+      "line": 1312,
       "col": 45
     },
     {
@@ -1219,7 +1219,7 @@
         "cls",
         "field_type"
       ],
-      "line": 1323,
+      "line": 1322,
       "col": 36
     },
     {
@@ -1294,7 +1294,7 @@
       "live": [
         "at"
       ],
-      "line": 1200,
+      "line": 1198,
       "col": 24
     },
     {
@@ -1309,7 +1309,7 @@
       "live": [
         "at"
       ],
-      "line": 1208,
+      "line": 1206,
       "col": 16
     },
     {
@@ -1324,7 +1324,7 @@
       "live": [
         "obj"
       ],
-      "line": 1811,
+      "line": 1809,
       "col": 12
     },
     {
@@ -1339,7 +1339,7 @@
       "live": [
         "at"
       ],
-      "line": 2630,
+      "line": 2628,
       "col": 19
     },
     {
@@ -1354,7 +1354,7 @@
       "live": [
         "obj"
       ],
-      "line": 2759,
+      "line": 2757,
       "col": 7
     },
     {
@@ -1369,7 +1369,7 @@
       "live": [
         "obj"
       ],
-      "line": 2762,
+      "line": 2760,
       "col": 7
     },
     {
@@ -1385,7 +1385,7 @@
         "cls",
         "obj"
       ],
-      "line": 2764,
+      "line": 2762,
       "col": 28
     },
     {
@@ -1400,7 +1400,7 @@
       "live": [
         "obj"
       ],
-      "line": 2772,
+      "line": 2770,
       "col": 11
     },
     {
@@ -1415,7 +1415,7 @@
       "live": [
         "w_readonly"
       ],
-      "line": 2976,
+      "line": 2974,
       "col": 8
     },
     {
@@ -1430,7 +1430,7 @@
       "live": [
         "at"
       ],
-      "line": 3211,
+      "line": 3209,
       "col": 19
     },
     {
@@ -1445,7 +1445,7 @@
       "live": [
         "at"
       ],
-      "line": 3225,
+      "line": 3223,
       "col": 15
     },
     {
@@ -1460,7 +1460,7 @@
       "live": [
         "t"
       ],
-      "line": 3309,
+      "line": 3307,
       "col": 19
     },
     {
@@ -1475,7 +1475,7 @@
       "live": [
         "ba"
       ],
-      "line": 3391,
+      "line": 3389,
       "col": 18
     },
     {
@@ -1490,7 +1490,7 @@
       "live": [
         "arg"
       ],
-      "line": 3449,
+      "line": 3447,
       "col": 7
     },
     {
@@ -1505,7 +1505,7 @@
       "live": [
         "arg"
       ],
-      "line": 3453,
+      "line": 3451,
       "col": 7
     },
     {
@@ -1520,7 +1520,7 @@
       "live": [
         "arg"
       ],
-      "line": 3455,
+      "line": 3453,
       "col": 17
     },
     {
@@ -1535,7 +1535,7 @@
       "live": [
         "arg"
       ],
-      "line": 3463,
+      "line": 3461,
       "col": 7
     },
     {
@@ -1550,7 +1550,7 @@
       "live": [
         "arg"
       ],
-      "line": 3529,
+      "line": 3527,
       "col": 28
     },
     {
@@ -1565,7 +1565,7 @@
       "live": [
         "arg"
       ],
-      "line": 3534,
+      "line": 3532,
       "col": 20
     },
     {
@@ -1580,7 +1580,7 @@
       "live": [
         "arg"
       ],
-      "line": 3553,
+      "line": 3551,
       "col": 7
     },
     {
@@ -1595,7 +1595,7 @@
       "live": [
         "arg"
       ],
-      "line": 3556,
+      "line": 3554,
       "col": 7
     },
     {
@@ -1610,7 +1610,7 @@
       "live": [
         "arg"
       ],
-      "line": 3562,
+      "line": 3560,
       "col": 7
     },
     {
@@ -1837,7 +1837,7 @@
       "live": [
         "it"
       ],
-      "line": 941,
+      "line": 939,
       "col": 21
     },
     {
@@ -1852,7 +1852,7 @@
       "live": [
         "ty"
       ],
-      "line": 958,
+      "line": 956,
       "col": 25
     },
     {
@@ -1868,7 +1868,7 @@
         "ty",
         "value"
       ],
-      "line": 966,
+      "line": 964,
       "col": 21
     },
     {
@@ -1883,7 +1883,7 @@
       "live": [
         "ty"
       ],
-      "line": 1019,
+      "line": 1017,
       "col": 10
     },
     {
@@ -1898,7 +1898,7 @@
       "live": [
         "cls"
       ],
-      "line": 1036,
+      "line": 1034,
       "col": 21
     },
     {
@@ -1914,7 +1914,7 @@
         "cls",
         "value"
       ],
-      "line": 1392,
+      "line": 1390,
       "col": 16
     },
     {
@@ -1930,7 +1930,7 @@
         "cls",
         "value"
       ],
-      "line": 1407,
+      "line": 1404,
       "col": 16
     },
     {
@@ -1946,7 +1946,7 @@
         "cls",
         "value"
       ],
-      "line": 1471,
+      "line": 1467,
       "col": 25
     },
     {
@@ -1961,7 +1961,7 @@
       "live": [
         "cls"
       ],
-      "line": 1520,
+      "line": 1516,
       "col": 21
     },
     {
@@ -1976,7 +1976,7 @@
       "live": [
         "cls"
       ],
-      "line": 1540,
+      "line": 1536,
       "col": 10
     },
     {
@@ -1992,7 +1992,7 @@
         "cls",
         "value"
       ],
-      "line": 1553,
+      "line": 1549,
       "col": 10
     },
     {
@@ -2008,7 +2008,7 @@
         "cls",
         "value"
       ],
-      "line": 1573,
+      "line": 1569,
       "col": 25
     },
     {
@@ -2023,7 +2023,7 @@
       "live": [
         "proto"
       ],
-      "line": 1598,
+      "line": 1594,
       "col": 15
     },
     {
@@ -2038,7 +2038,7 @@
       "live": [
         "proto"
       ],
-      "line": 1685,
+      "line": 1681,
       "col": 24
     },
     {
@@ -2053,7 +2053,7 @@
       "live": [
         "proto"
       ],
-      "line": 1703,
+      "line": 1698,
       "col": 13
     },
     {
@@ -2069,7 +2069,7 @@
         "cfield",
         "obj"
       ],
-      "line": 1716,
+      "line": 1711,
       "col": 8
     },
     {
@@ -2086,7 +2086,7 @@
         "obj",
         "proto"
       ],
-      "line": 1728,
+      "line": 1723,
       "col": 21
     },
     {
@@ -2101,7 +2101,7 @@
       "live": [
         "cfield"
       ],
-      "line": 1735,
+      "line": 1730,
       "col": 26
     },
     {
@@ -2117,7 +2117,7 @@
         "obj",
         "proto"
       ],
-      "line": 1839,
+      "line": 1833,
       "col": 19
     },
     {
@@ -2132,7 +2132,7 @@
       "live": [
         "obj"
       ],
-      "line": 1845,
+      "line": 1839,
       "col": 19
     },
     {
@@ -2147,7 +2147,7 @@
       "live": [
         "obj"
       ],
-      "line": 1941,
+      "line": 1935,
       "col": 33
     },
     {
@@ -2162,7 +2162,7 @@
       "live": [
         "obj"
       ],
-      "line": 1974,
+      "line": 1968,
       "col": 20
     },
     {
@@ -2177,7 +2177,7 @@
       "live": [
         "cls"
       ],
-      "line": 2178,
+      "line": 2172,
       "col": 16
     },
     {
@@ -2192,7 +2192,7 @@
       "live": [
         "cls"
       ],
-      "line": 2181,
+      "line": 2175,
       "col": 19
     },
     {
@@ -2207,7 +2207,7 @@
       "live": [
         "cls"
       ],
-      "line": 2378,
+      "line": 2372,
       "col": 23
     },
     {
@@ -2222,7 +2222,7 @@
       "live": [
         "cls"
       ],
-      "line": 2413,
+      "line": 2407,
       "col": 25
     },
     {
@@ -2238,7 +2238,7 @@
         "cls",
         "elem"
       ],
-      "line": 2448,
+      "line": 2442,
       "col": 22
     },
     {
@@ -2254,7 +2254,7 @@
         "cls",
         "elem"
       ],
-      "line": 2460,
+      "line": 2454,
       "col": 23
     },
     {
@@ -2269,7 +2269,7 @@
       "live": [
         "cls"
       ],
-      "line": 2466,
+      "line": 2460,
       "col": 10
     },
     {
@@ -2284,7 +2284,7 @@
       "live": [
         "cls"
       ],
-      "line": 2555,
+      "line": 2549,
       "col": 15
     },
     {
@@ -2299,7 +2299,7 @@
       "live": [
         "obj"
       ],
-      "line": 2623,
+      "line": 2617,
       "col": 18
     },
     {
@@ -2314,7 +2314,7 @@
       "live": [
         "obj"
       ],
-      "line": 2639,
+      "line": 2633,
       "col": 21
     },
     {
@@ -2330,7 +2330,7 @@
         "obj",
         "value"
       ],
-      "line": 2663,
+      "line": 2657,
       "col": 18
     },
     {
@@ -2345,7 +2345,7 @@
       "live": [
         "obj"
       ],
-      "line": 2761,
+      "line": 2754,
       "col": 13
     },
     {
@@ -2360,7 +2360,7 @@
       "live": [
         "obj"
       ],
-      "line": 2935,
+      "line": 2928,
       "col": 21
     },
     {
@@ -2375,7 +2375,7 @@
       "live": [
         "obj"
       ],
-      "line": 3002,
+      "line": 2994,
       "col": 4
     },
     {
@@ -2390,7 +2390,7 @@
       "live": [
         "cls"
       ],
-      "line": 3022,
+      "line": 3014,
       "col": 25
     },
     {
@@ -2407,7 +2407,7 @@
         "proto",
         "value"
       ],
-      "line": 3198,
+      "line": 3190,
       "col": 8
     },
     {
@@ -2424,7 +2424,7 @@
         "proto",
         "value"
       ],
-      "line": 3199,
+      "line": 3191,
       "col": 21
     },
     {
@@ -2484,7 +2484,7 @@
       "live": [
         "b_obj"
       ],
-      "line": 987,
+      "line": 986,
       "col": 12
     },
     {
@@ -2499,7 +2499,7 @@
       "live": [
         "obj"
       ],
-      "line": 1002,
+      "line": 1001,
       "col": 16
     },
     {
@@ -2753,13 +2753,13 @@
       "live": [
         "w_arg"
       ],
-      "line": 442,
+      "line": 441,
       "col": 22
     },
     {
       "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
       "func": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@697",
+      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@695",
       "fn_ident": "__new__",
       "impl_self": "W_Profiler",
       "segment": "check_user_subclass",
@@ -2769,7 +2769,7 @@
         "cls",
         "w_callable"
       ],
-      "line": 704,
+      "line": 702,
       "col": 12
     },
     {
@@ -2805,7 +2805,7 @@
     {
       "file": "pyre/pyre-module/src/module/_pickle/pickler.rs",
       "func": "pyre_module::module::_pickle::pickler::<Impl>::__new__",
-      "func_key": "pyre_module::module::_pickle::pickler::<Impl>::__new__@497",
+      "func_key": "pyre_module::module::_pickle::pickler::<Impl>::__new__@496",
       "fn_ident": "__new__",
       "impl_self": "W_Pickler",
       "segment": "check_user_subclass",
@@ -2814,13 +2814,13 @@
       "live": [
         "cls"
       ],
-      "line": 506,
+      "line": 505,
       "col": 8
     },
     {
       "file": "pyre/pyre-module/src/module/_pickle/unpickler.rs",
       "func": "pyre_module::module::_pickle::unpickler::<Impl>::__new__",
-      "func_key": "pyre_module::module::_pickle::unpickler::<Impl>::__new__@113",
+      "func_key": "pyre_module::module::_pickle::unpickler::<Impl>::__new__@112",
       "fn_ident": "__new__",
       "impl_self": "W_Unpickler",
       "segment": "check_user_subclass",
@@ -2829,7 +2829,7 @@
       "live": [
         "cls"
       ],
-      "line": 124,
+      "line": 123,
       "col": 8
     },
     {
@@ -2867,7 +2867,7 @@
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@224",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@223",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "check_user_subclass",
@@ -2876,13 +2876,13 @@
       "live": [
         "cls"
       ],
-      "line": 233,
+      "line": 232,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@224",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@223",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "allocate_stable",
@@ -2891,13 +2891,13 @@
       "live": [
         "cls"
       ],
-      "line": 234,
+      "line": 233,
       "col": 22
     },
     {
       "file": "pyre/pyre-module/src/module/_random/mod.rs",
       "func": "pyre_module::module::_random::<Impl>::__new__",
-      "func_key": "pyre_module::module::_random::<Impl>::__new__@167",
+      "func_key": "pyre_module::module::_random::<Impl>::__new__@166",
       "fn_ident": "__new__",
       "impl_self": "W_Random",
       "segment": "check_user_subclass",
@@ -2907,7 +2907,7 @@
         "cls",
         "w_anything"
       ],
-      "line": 177,
+      "line": 176,
       "col": 8
     },
     {
@@ -3091,7 +3091,7 @@
       "live": [
         "cls"
       ],
-      "line": 5463,
+      "line": 5462,
       "col": 4
     },
     {
@@ -3113,7 +3113,7 @@
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@741",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@740",
       "fn_ident": "__new__",
       "impl_self": "W_SSLContext",
       "segment": "map_err",
@@ -3122,13 +3122,13 @@
       "live": [
         "cls"
       ],
-      "line": 748,
+      "line": 747,
       "col": 27
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@913",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@912",
       "fn_ident": "set_keylog_filename",
       "impl_self": "W_SSLContext",
       "segment": "isinstance_str_w",
@@ -3137,13 +3137,13 @@
       "live": [
         "value"
       ],
-      "line": 930,
+      "line": 929,
       "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1679",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1677",
       "fn_ident": "__new__",
       "impl_self": "W_MemoryBIO",
       "segment": "check_user_subclass",
@@ -3152,7 +3152,7 @@
       "live": [
         "cls"
       ],
-      "line": 1680,
+      "line": 1678,
       "col": 12
     },
     {
@@ -3354,7 +3354,7 @@
       "live": [
         "ignorechars"
       ],
-      "line": 686,
+      "line": 685,
       "col": 15
     },
     {
@@ -3369,7 +3369,7 @@
       "live": [
         "ignorechars"
       ],
-      "line": 686,
+      "line": 685,
       "col": 24
     },
     {
@@ -3784,7 +3784,7 @@
     {
       "file": "pyre/pyre-module/src/module/select/interp_kevent.rs",
       "func": "pyre_module::module::select::interp_kevent::<Impl>::__init__",
-      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@131",
+      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@130",
       "fn_ident": "__init__",
       "impl_self": "W_Kevent",
       "segment": "uint_w",
@@ -3797,13 +3797,13 @@
         "w_flags",
         "w_udata"
       ],
-      "line": 141,
+      "line": 140,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/select/interp_kevent.rs",
       "func": "pyre_module::module::select::interp_kevent::<Impl>::__init__",
-      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@131",
+      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@130",
       "fn_ident": "__init__",
       "impl_self": "W_Kevent",
       "segment": "c_uint_w",
@@ -3814,13 +3814,13 @@
         "w_fflags",
         "w_udata"
       ],
-      "line": 147,
+      "line": 146,
       "col": 20
     },
     {
       "file": "pyre/pyre-module/src/module/select/interp_kevent.rs",
       "func": "pyre_module::module::select::interp_kevent::<Impl>::__init__",
-      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@131",
+      "func_key": "pyre_module::module::select::interp_kevent::<Impl>::__init__@130",
       "fn_ident": "__init__",
       "impl_self": "W_Kevent",
       "segment": "c_uint_w",
@@ -3830,7 +3830,7 @@
         "w_data",
         "w_udata"
       ],
-      "line": 148,
+      "line": 147,
       "col": 21
     },
     {

@@ -40,7 +40,6 @@ fn check_setup_invoked() -> Result<(), pyre_interpreter::PyError> {
 
 /// `setupterm(space, w_termname=None, fd=-1)`.
 #[pyre_interpreter::pyre_function]
-#[pyre_macros::gc_roots]
 pub(super) fn setupterm(
     #[default(pyre_object::w_none())] mut termname: PyObjectRef,
     #[default(-1_i64)] fd: i64,
