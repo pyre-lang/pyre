@@ -56200,6 +56200,103 @@ fn closure_env_shared_usize_capture_field_descr_is_unsigned() {
     assert_eq!(byte_flag, ArrayFlag::Pointer);
 }
 
+/// Scalar captures use the same integer repr in the published descriptor
+/// and in the closure body's field reads, including the root-slot usize.
+#[test]
+fn published_closure_scalar_capture_field_keeps_integer_signedness() {
+    use majit_ir::{descr::ArrayFlag, value::Type};
+
+    let llbc = llbc_with_types("fixture", vec![], vec![]);
+    let ids = std::collections::HashSet::new();
+    let names = std::collections::HashSet::new();
+    for (integer, expected_flag) in [
+        (
+            serde_json::json!({"Unsigned": "Usize"}),
+            ArrayFlag::Unsigned,
+        ),
+        (serde_json::json!({"Signed": "Isize"}), ArrayFlag::Signed),
+        (serde_json::json!({"Unsigned": "U8"}), ArrayFlag::Unsigned),
+        (serde_json::json!({"Signed": "I64"}), ArrayFlag::Signed),
+    ] {
+        let scalar = serde_json::json!({"Scalar": {"Integer": integer}});
+        let borrowed: super::TyRef = serde_json::from_value(serde_json::json!({
+            "Ref": [null, scalar.clone(), "Shared"]
+        }))
+        .expect("borrowed scalar");
+        for (ty, closure) in [
+            (borrowed.clone(), true),
+            (serde_json::from_value(scalar).expect("scalar"), false),
+        ] {
+            let layout = super::published_struct_field_layout(
+                "fixture::slot_getter::closure",
+                "__pos_0",
+                &ty,
+                closure,
+                &llbc,
+                &ids,
+                &names,
+                &names,
+                None,
+            );
+            let (flag, kind, _) = crate::codewriter::call::get_type_flag(&layout, &names);
+            assert_eq!(kind, Type::Int, "scalar field layout {layout}");
+            assert_eq!(flag, expected_flag, "scalar field layout {layout}");
+        }
+        let layout = super::published_struct_field_layout(
+            "fixture::BorrowedSlot",
+            "slot",
+            &borrowed,
+            false,
+            &llbc,
+            &ids,
+            &names,
+            &names,
+            None,
+        );
+        assert_eq!(
+            crate::codewriter::call::get_type_flag(&layout, &names).1,
+            Type::Ref,
+            "an ordinary reference field remains a pointer: {layout}"
+        );
+    }
+}
+
+#[test]
+fn published_struct_fields_omit_phantomdata_without_renumbering_slots() {
+    let phantom = interior_struct(0, &["core", "marker", "PhantomData"], &[], 0, &[], false);
+    let mut holder = interior_struct(
+        1,
+        &["fixture", "Slots"],
+        &[
+            ("first", interior_i64()),
+            ("marker", interior_adt(0)),
+            ("last", interior_usize()),
+        ],
+        16,
+        &[0, 8, 8],
+        false,
+    );
+    holder["kind"]["Struct"][2]["name"] = serde_json::Value::Null;
+    let llbc = llbc_with_types("fixture", vec![phantom, holder], vec![]);
+    let (_, _, fields, _, _, attrs, _, _) = super::derive_program_metadata(
+        &llbc,
+        &harvest_declared_gc_facts(&llbc).gc_struct_ids(),
+        super::no_immutable_fields(),
+        &std::collections::HashSet::new(),
+        &[],
+    );
+    let rows = fields
+        .fields
+        .get("fixture::Slots")
+        .expect("published slots");
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["first", "__pos_2"]
+    );
+    let attrs = attrs.get("Slots").expect("slot attributes");
+    assert!(!attrs.iter().any(|(name, _)| name == "marker"));
+}
+
 /// Nested closure capturing `&mut *(*outer_env).flag`. The reborrow is
 /// the outer field value (`reborrow_cell_param` of a cell-address field);
 /// the inner env stores that address.
