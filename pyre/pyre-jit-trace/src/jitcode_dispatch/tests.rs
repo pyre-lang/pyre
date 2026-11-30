@@ -35797,3 +35797,190 @@ fn frame_lineno_non_owned_arm_forces_before_last_instr_getfield() {
          token={token_getfield} cond_call={cond_call} last_instr={getfield_i}"
     );
 }
+
+/// A transparent helper that only *receives* a Function (here `w_zip_new_two`)
+/// must not be treated as a call of that Function.
+///
+/// `pyjitpl.py` `MIFrame.perform_call(jitcode, argboxes)` enters the op's
+/// jitcode operand. The 4-ref `nparams == 1` shape is the
+/// `get_and_call_function` extract that used to fire from arguments alone.
+#[test]
+fn helper_reached_funccall_ignores_function_first_ref_on_non_funccall_jitcode() {
+    use crate::state::ConcreteValue;
+    use pyre_interpreter::{ConstantData, compile_exec};
+
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+
+    let module = compile_exec("def f(x):\n    return x").expect("compile");
+    let nested = module
+        .constants
+        .iter()
+        .find_map(|constant| match constant {
+            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            _ => None,
+        })
+        .expect("nested function code");
+    let code_ptr = Box::into_raw(Box::new(nested)) as *const ();
+    let w_code = pyre_interpreter::w_code_new(code_ptr).unwrap();
+    let func = pyre_interpreter::function_new_from_code(w_code, pyre_object::w_module_dict_new());
+    let obj = pyre_object::w_int_new(1);
+    let extra_a = pyre_object::w_int_new(2);
+    let extra_b = pyre_object::w_int_new(3);
+    let _restore = [
+        RestoreConstPtr::intern(func as usize),
+        RestoreConstPtr::intern(w_code as usize),
+        RestoreConstPtr::intern(obj as usize),
+        RestoreConstPtr::intern(extra_a as usize),
+        RestoreConstPtr::intern(extra_b as usize),
+    ];
+    let resolved = unsafe { resolve_inlinable_callee(func) };
+    assert!(
+        resolved.is_some_and(|(_, nparams, _)| nparams == 1),
+        "fixture first ref must be an inlinable 1-arg Function"
+    );
+
+    let zip = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_two")
+        .expect("w_zip_new_two must be a discovered jitcode");
+    let zip_body =
+        super::sub_jitcode_body_by_index(zip.index()).expect("w_zip_new_two body must assemble");
+    assert_eq!(
+        helper_reached_funccall_body(RawDescrPool::Global, zip.index(), &zip_body),
+        None,
+        "w_zip_new_two is not a funccall / get_and_call_function body"
+    );
+
+    let mut tc = fresh_trace_ctx();
+    let func_op = tc.const_ref(func as i64);
+    let obj_op = tc.const_ref(obj as i64);
+    let extra_a_op = tc.const_ref(extra_a as i64);
+    let extra_b_op = tc.const_ref(extra_b as i64);
+    let ref_args = [func_op, obj_op, extra_a_op, extra_b_op];
+    let op = DecodedOp {
+        key: "inline_call_r_r/dR>r",
+        opname: "inline_call_r_r",
+        argcodes: "dR>r",
+        pc: 0,
+        next_pc: 1,
+    };
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let ops_before = tc.num_ops();
+    let inlined = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+        wc.fbw_mode.inline_subwalk = true;
+        wc.fbw_mode.transparent_helper_subwalk = true;
+        try_walker_inline_helper_reached_funccall(
+            wc,
+            &op,
+            &[],
+            0,
+            'r',
+            zip.index(),
+            &zip_body,
+            &ref_args,
+        )
+        .expect("interceptor")
+    });
+    assert_eq!(
+        inlined, None,
+        "a non-funccall helper must not steal a Function first-ref"
+    );
+    assert_eq!(
+        tc.num_ops(),
+        ops_before,
+        "declining by target jitcode must record nothing"
+    );
+}
+
+/// Admitted helper-reached funccall bodies resolve through the path-keyed
+/// JitCode identity (`specialize.rs` `FUNCCALL_*_DESCENT` /
+/// `GET_AND_CALL_FUNCTION_DESCENT`), matching
+/// `zip_new_two_jitcode_is_the_descr_new_leaf`.
+#[test]
+fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
+    let result =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::function::funccall_result")
+            .expect("funccall_result must be a discovered jitcode");
+    let _result_body = result
+        .try_body()
+        .expect("funccall_result body must be assembled");
+    assert_eq!(result.calldescr().arg_classes, "rr");
+    assert_eq!(result.calldescr().result_type, 'r');
+    let result_sub = super::sub_jitcode_body_by_index(result.index())
+        .expect("funccall_result sub-body must assemble");
+    assert!(jitcode_is_funccall_result(
+        RawDescrPool::Global,
+        result.index(),
+        &result_sub
+    ));
+    assert_eq!(
+        helper_reached_funccall_body(RawDescrPool::Global, result.index(), &result_sub),
+        Some(HelperReachedFunccallBody::FunccallResult)
+    );
+
+    let flat = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::function::funccall_flat_from_args",
+    )
+    .expect("funccall_flat_from_args must be a discovered jitcode");
+    let _flat_body = flat
+        .try_body()
+        .expect("funccall_flat_from_args body must be assembled");
+    assert_eq!(flat.calldescr().arg_classes, "rrr");
+    assert_eq!(flat.calldescr().result_type, 'r');
+    let flat_sub = super::sub_jitcode_body_by_index(flat.index())
+        .expect("funccall_flat_from_args sub-body must assemble");
+    assert!(jitcode_is_funccall_flat_from_args(
+        RawDescrPool::Global,
+        flat.index(),
+        &flat_sub
+    ));
+    assert_eq!(
+        helper_reached_funccall_body(RawDescrPool::Global, flat.index(), &flat_sub),
+        Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
+    );
+
+    let get = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::get_and_call_function",
+    )
+    .expect("get_and_call_function must be a discovered jitcode");
+    let _get_body = get
+        .try_body()
+        .expect("get_and_call_function body must be assembled");
+    assert_eq!(get.calldescr().arg_classes, "rrrr");
+    assert_eq!(get.calldescr().result_type, 'r');
+    let get_sub = super::sub_jitcode_body_by_index(get.index())
+        .expect("get_and_call_function sub-body must assemble");
+    assert!(jitcode_is_get_and_call_function(
+        RawDescrPool::Global,
+        get.index(),
+        &get_sub
+    ));
+    assert_eq!(
+        helper_reached_funccall_body(RawDescrPool::Global, get.index(), &get_sub),
+        Some(HelperReachedFunccallBody::GetAndCallFunction)
+    );
+
+    let zip = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_two")
+        .expect("w_zip_new_two must be a discovered jitcode");
+    let zip_sub = super::sub_jitcode_body_by_index(zip.index())
+        .expect("w_zip_new_two sub-body must assemble");
+    assert!(!jitcode_is_funccall_result(
+        RawDescrPool::Global,
+        zip.index(),
+        &zip_sub
+    ));
+    assert!(!jitcode_is_funccall_flat_from_args(
+        RawDescrPool::Global,
+        zip.index(),
+        &zip_sub
+    ));
+    assert!(!jitcode_is_get_and_call_function(
+        RawDescrPool::Global,
+        zip.index(),
+        &zip_sub
+    ));
+    assert_eq!(
+        helper_reached_funccall_body(RawDescrPool::Global, zip.index(), &zip_sub),
+        None
+    );
+}

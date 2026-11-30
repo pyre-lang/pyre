@@ -7438,6 +7438,109 @@ pub(crate) fn jitcode_is_compare_value_from_tag(
     })
 }
 
+/// `function.py Function.funccall` — the result-returning body a helper
+/// `inline_call` of `funccall` records.
+const FUNCCALL_RESULT_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_result",
+    decline_tag: "HELPER-REACHED-FUNCCALL-RESULT",
+};
+
+/// `function.py Function.funccall` FLATPYCALL arm (`funccall_flat_from_args`).
+const FUNCCALL_FLAT_FROM_ARGS_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_flat_from_args",
+    decline_tag: "HELPER-REACHED-FUNCCALL-FLAT",
+};
+
+/// `descroperation.py get_and_call_function`.
+const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::get_and_call_function",
+    decline_tag: "HELPER-REACHED-GET-AND-CALL",
+};
+
+/// Interpreter bodies whose contract is "call the Function in the first
+/// ref argument with the remaining arguments".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperReachedFunccallBody {
+    FunccallResult,
+    FunccallFlatFromArgs,
+    GetAndCallFunction,
+}
+
+/// Path-keyed identity shared with `jitcode_is_compare_value_from_tag`
+/// (`jtransform.py handle_regular_call` names the callee graph itself).
+fn jitcode_matches_pathed_descent(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+    path: &'static str,
+) -> bool {
+    crate::jitcode_runtime::pathed_jitcode_cached(path).is_some_and(|jc| {
+        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
+            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
+            || sub_body.jitcode_index == Some(jc.index())
+    })
+}
+
+/// True when `sub_body` is `function.py Function.funccall` /
+/// `funccall_result`.
+pub(crate) fn jitcode_is_funccall_result(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    jitcode_matches_pathed_descent(pool, sub_index, sub_body, FUNCCALL_RESULT_DESCENT.path)
+}
+
+/// True when `sub_body` is `function.py Function.funccall` FLATPYCALL
+/// (`funccall_flat_from_args`).
+pub(crate) fn jitcode_is_funccall_flat_from_args(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    jitcode_matches_pathed_descent(
+        pool,
+        sub_index,
+        sub_body,
+        FUNCCALL_FLAT_FROM_ARGS_DESCENT.path,
+    )
+}
+
+/// True when `sub_body` is `descroperation.py get_and_call_function`.
+pub(crate) fn jitcode_is_get_and_call_function(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    jitcode_matches_pathed_descent(
+        pool,
+        sub_index,
+        sub_body,
+        GET_AND_CALL_FUNCTION_DESCENT.path,
+    )
+}
+
+/// Which admitted funccall body `sub_body` is, if any.
+///
+/// `pyjitpl.py` `MIFrame.perform_call(jitcode, argboxes)` enters this
+/// jitcode; the callee is the op's jitcode operand, never the argument
+/// values.
+pub(crate) fn helper_reached_funccall_body(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> Option<HelperReachedFunccallBody> {
+    if jitcode_is_funccall_result(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::FunccallResult)
+    } else if jitcode_is_funccall_flat_from_args(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
+    } else if jitcode_is_get_and_call_function(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::GetAndCallFunction)
+    } else {
+        None
+    }
+}
+
 /// Tag for a declined helper walk that is `binary_value_from_tag` or a
 /// named `add`/`sub`/`int_add` body.  Used so a bridge that cannot
 /// stamp the helper resume word still emits `int_add` instead of
