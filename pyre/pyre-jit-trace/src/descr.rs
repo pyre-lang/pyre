@@ -12827,6 +12827,80 @@ mod tests {
         assert!(!call.is_result_signed());
     }
 
+    #[test]
+    fn make_call_descr_from_bh_without_translated_effect_interns() {
+        use majit_ir::EffectInfo;
+        use majit_jitcode::jitcode::BhCallDescr;
+
+        let bh = BhCallDescr::from_arg_classes("r".to_string(), 'r', EffectInfo::MOST_GENERAL);
+        assert!(bh.translated_effect_info_id.is_none());
+        let a = make_call_descr_from_bh(&bh);
+        let b = make_call_descr_from_bh(&bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "descr.py get_call_descr: two calldescrs with the same key are the same object"
+        );
+    }
+
+    #[test]
+    fn make_call_descr_from_bh_keeps_s_and_l_result_class_apart() {
+        use majit_ir::EffectInfo;
+        use majit_jitcode::jitcode::{BhCallDescr, CallResultErasedKey};
+
+        let extra = EffectInfo::MOST_GENERAL;
+        let word = std::mem::size_of::<usize>();
+        let bh_s = BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'S',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Float,
+            void_word_abi: false,
+            extra_info: extra.clone(),
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        };
+        let bh_l = BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'L',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Float,
+            void_word_abi: false,
+            extra_info: extra,
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        };
+        let s = make_call_descr_from_bh(&bh_s);
+        let l = make_call_descr_from_bh(&bh_l);
+        assert_eq!(s.as_call_descr().unwrap().result_class(), 'S');
+        assert_eq!(l.as_call_descr().unwrap().result_class(), 'L');
+        assert!(
+            !std::sync::Arc::ptr_eq(&s, &l),
+            "func_key keeps result_class so 'S' and 'L' do not share a CallDescr"
+        );
+    }
+
+    #[test]
+    fn make_jit_w_long_calldescrs_intern() {
+        let fits_a = make_jit_w_long_fits_int_calldescr();
+        let fits_b = make_jit_w_long_fits_int_calldescr();
+        assert!(
+            std::sync::Arc::ptr_eq(&fits_a, &fits_b),
+            "descr.py get_call_descr: jit_w_long_fits_int is one interned CallDescr"
+        );
+        let toint_a = make_jit_w_long_toint_calldescr();
+        let toint_b = make_jit_w_long_toint_calldescr();
+        assert!(
+            std::sync::Arc::ptr_eq(&toint_a, &toint_b),
+            "descr.py get_call_descr: jit_w_long_toint is one interned CallDescr"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&fits_a, &toint_a),
+            "CannotRaise and ElidableCannotRaise are distinct EffectInfo keys"
+        );
+    }
+
     /// A class-word declaration must survive serialization into a blackhole
     /// spec and back.
     ///
@@ -16419,9 +16493,13 @@ mod tests {
 /// `rbigint.fits_int()` is not annotated `@jit.elidable` upstream; it is only
 /// used as a cannot-raise runtime guard before the elidable `toint()` call.
 pub fn make_jit_w_long_fits_int_calldescr() -> DescrRef {
-    majit_ir::make_call_descr(
+    // llmodel.py calldescrof → descr.py get_call_descr. Signature is
+    // (Ref) -> Int, EF_CANNOT_RAISE; result_class is result_class_of(Int).
+    majit_ir::descr::gc_cache().lock().get_call_descr(
         vec![Type::Ref],
         Type::Int,
+        true,
+        std::mem::size_of::<usize>(),
         majit_ir::EffectInfo::new(
             majit_ir::ExtraEffect::CannotRaise,
             majit_ir::OopSpecIndex::None,
@@ -16435,9 +16513,13 @@ pub fn make_jit_w_long_fits_int_calldescr() -> DescrRef {
 /// emits a fits_int GUARD_TRUE before invoking; OverflowError is
 /// statically unreachable post-guard.
 pub fn make_jit_w_long_toint_calldescr() -> DescrRef {
-    majit_ir::make_call_descr(
+    // llmodel.py calldescrof → descr.py get_call_descr. Signature is
+    // (Ref) -> Int, EF_ELIDABLE_CANNOT_RAISE; result_class is result_class_of(Int).
+    majit_ir::descr::gc_cache().lock().get_call_descr(
         vec![Type::Ref],
         Type::Int,
+        true,
+        std::mem::size_of::<usize>(),
         majit_ir::EffectInfo::new(
             majit_ir::ExtraEffect::ElidableCannotRaise,
             majit_ir::OopSpecIndex::None,
@@ -20636,16 +20718,33 @@ pub fn make_call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> Desc
             translated_id,
         )
     } else {
-        majit_ir::descr::make_call_descr_full_with_classes(
-            u32::MAX,
-            bh.arg_classes.clone(),
-            arg_types,
+        // descr.py get_call_descr: cache-or-create in gccache._cache_call.
+        // get_call_descr derives result_class via result_class_of and would
+        // collapse 'S' onto 'i' and 'L' onto 'f'; intern through func_key
+        // so the raw class stays in the key (make_call_descr_sized_with_cell).
+        let effect = majit_ir::effectinfo::intern_effect_info(bh.extra_info.clone());
+        let key = majit_ir::descr::LLType::func_key(
+            &bh.arg_classes,
             result_type,
             bh.result_type,
             bh.result_signed,
             result_size,
-            bh.extra_info.clone(),
-        )
+            &effect,
+        );
+        majit_ir::descr::gc_cache()
+            .lock()
+            .intern_call_descr_with(key, || {
+                majit_ir::descr::make_call_descr_full_with_classes(
+                    majit_ir::descr::next_call_descr_heapcache_index(),
+                    bh.arg_classes.clone(),
+                    arg_types,
+                    result_type,
+                    bh.result_type,
+                    bh.result_signed,
+                    result_size,
+                    bh.extra_info.clone(),
+                )
+            })
     }
 }
 

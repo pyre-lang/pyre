@@ -1909,17 +1909,36 @@ impl CallDescriptor {
         }
     }
 
+    /// `llmodel.py` `calldescrof` → `descr.py` `get_call_descr`.
+    ///
+    /// Interns through `GcCache._cache_call` with `LLType::func_key`, the
+    /// same path as `make_call_descr_sized_with_cell`. Plain
+    /// `get_call_descr` derives `result_class` via `result_class_of` and
+    /// would collapse `'S'` onto `'i'` and `'L'` onto `'f'`.
     pub fn to_descr_ref(&self) -> majit_ir::descr::DescrRef {
-        majit_ir::descr::make_call_descr_full_with_classes(
-            0,
-            self.arg_classes.clone(),
-            self.arg_types(),
+        let effect = majit_ir::effectinfo::intern_effect_info(self.extra_info.clone());
+        let key = majit_ir::descr::LLType::func_key(
+            &self.arg_classes,
             self.result_ir_type(),
             self.result_type,
             self.result_signed,
             self.result_size,
-            self.extra_info.clone(),
-        )
+            &effect,
+        );
+        majit_ir::descr::gc_cache()
+            .lock()
+            .intern_call_descr_with(key, || {
+                majit_ir::descr::make_call_descr_full_with_classes(
+                    majit_ir::descr::next_call_descr_heapcache_index(),
+                    self.arg_classes.clone(),
+                    self.arg_types(),
+                    self.result_ir_type(),
+                    self.result_type,
+                    self.result_signed,
+                    self.result_size,
+                    self.extra_info.clone(),
+                )
+            })
     }
 }
 
@@ -1965,6 +1984,27 @@ fn result_layout_key(result_type: Type) -> (char, bool, usize, CallResultErasedK
         result_size,
         CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
     )
+}
+
+#[cfg(test)]
+mod call_descriptor_intern_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn to_descr_ref_twice_on_one_call_descriptor_is_the_same_arc() {
+        let descriptor = CallDescriptor::from_signature(
+            &[Type::Ref],
+            Type::Int,
+            EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None),
+        );
+        let a = descriptor.to_descr_ref();
+        let b = descriptor.to_descr_ref();
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "descr.py get_call_descr: two calldescrs with the same key are the same object"
+        );
+    }
 }
 
 /// Call classification — RPython `guess_call_kind()` return values.
