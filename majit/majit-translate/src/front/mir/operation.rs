@@ -2297,7 +2297,7 @@ impl<'a> Lowering<'a> {
     /// argument's origin under the same rules. The remaining callee must
     /// have a body the flow space lowers; the pointer's annotation then
     /// decides interior vs raw lowering.
-    fn deref_base_is_call_result(&self, mut local: usize) -> bool {
+    pub(in crate::front::mir) fn deref_base_is_call_result(&self, mut local: usize) -> bool {
         for _ in 0..32 {
             if let Some(call) = defining_call(self.llbc, self.body, local) {
                 if let Some(path) = call_regular_name_path(&call, self.llbc)
@@ -7820,7 +7820,8 @@ impl<'a> Lowering<'a> {
         let local = local as usize;
         if !self.is_scalar_address_local(local)
             || self.atomic_ref_place.contains_key(&local)
-            || function_local_primitive_cell_descr(&place.ty, self.llbc).is_none()
+            || function_local_primitive_cell_descr(&place.ty, self.llbc, self.gc_struct_ids)
+                .is_none()
         {
             return None;
         }
@@ -9059,11 +9060,16 @@ impl<'a> Lowering<'a> {
 
     fn scalar_address_pointee_descr(&self, local: usize) -> Option<(ValueType, usize, bool)> {
         let ty = self.mir_local_ty(local)?;
-        if let Some(descr) = function_local_primitive_cell_descr(&ty, self.llbc) {
+        if let Some(descr) = function_local_primitive_cell_descr(&ty, self.llbc, self.gc_struct_ids)
+        {
             return Some(descr);
         }
         let pointee = tyref_peel_one_ref_node(&ty, self.llbc)?;
-        function_local_primitive_cell_descr(&TyRef::Other(pointee.clone().into()), self.llbc)
+        function_local_primitive_cell_descr(
+            &TyRef::Other(pointee.clone().into()),
+            self.llbc,
+            self.gc_struct_ids,
+        )
     }
 
     /// Load the pointee of a `cast_ptr_to_adr` binding (`rewrite_op_raw_load`).
@@ -10497,9 +10503,12 @@ impl<'a> Lowering<'a> {
                 // disagrees with its CFG. A reference `Rvalue::Ref` already
                 // aliased is that word, and loading through it would treat
                 // the word as an address — those locals sit on
-                // `atomic_ref_place` and are excluded. A call result is not
-                // that alias: it is a `LocalValue::ScalarAddress` binding.
-                // `&raw const *p` of an address is not recorded as an alias.
+                // `atomic_ref_place` and are excluded. A host/opaque call
+                // result is a `LocalValue::ScalarAddress` binding. A
+                // lowerable callee (`deref_base_is_call_result`) returns
+                // an exposed interior (`InteriorPtrRepr`); `*dest` is
+                // `LoadThroughPtr`. `&raw const *p` of an address is not
+                // recorded as an alias.
                 //
                 // A `TypedItemsBlock` word is `GcArray(Signed|Float)`
                 // `getarrayitem`, the same op [`Self::typed_items_elem_ptr_add`]
@@ -10521,10 +10530,11 @@ impl<'a> Lowering<'a> {
                     PlaceKind::Local(local)
                         if self.is_scalar_address_local(local as usize)
                 );
-                let call_result_scalar_address = matches!(
+                let call_result_interior = matches!(
                     inner.kind,
                     PlaceKind::Local(local)
-                        if scalar_address && self.deref_base_is_call_result(local as usize)
+                        if !tyref_is_raw_pointer(&inner.ty, self.llbc)
+                            && self.deref_base_is_call_result(local as usize)
                 );
                 let deref_local = match &inner.kind {
                     PlaceKind::Local(local) => Some(*local as usize),
@@ -10675,6 +10685,7 @@ impl<'a> Lowering<'a> {
                     && name == "Deref"
                     && (tyref_is_raw_pointer(&inner.ty, self.llbc)
                         || scalar_address
+                        || call_result_interior
                         || self
                             .closure_env_cell_address_field_pointee(&inner)
                             .is_some())
@@ -10706,7 +10717,7 @@ impl<'a> Lowering<'a> {
                         crate::model::ConcreteType::Unknown
                     };
                     let loaded = self.graph.alloc_value_var_with_type(loaded_ct);
-                    if call_result_scalar_address {
+                    if call_result_interior {
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(loaded.clone()),
                             kind: OpKind::LoadThroughPtr {
