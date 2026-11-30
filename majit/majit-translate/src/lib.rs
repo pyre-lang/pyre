@@ -1061,11 +1061,36 @@ fn ty_shape_from_ref(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind.eq_ignore_ascii_case("Mut"));
     let sized = !json_ty_is_unsized(inner, llbc, depth + 1);
-    let pointee = Box::new(ty_shape_from_json(Some(inner), llbc, depth + 1));
+    if sized {
+        // `&RootScope` is the save_point word (`tyref_is_borrowed_rootscope_word`):
+        // `Rvalue::Ref` is identity on a one-word raw ADT, so a `fn f(&self)`
+        // method receives the int. The generator reconstructs `&T` from that
+        // word instead of treating the register as an address.
+        let inner_shape = ty_shape_from_json(Some(inner), llbc, depth + 1);
+        if let pipeline::TyShape::Adt { path, .. } = &inner_shape
+            && crate::front::mir::is_root_scope_class_root(path)
+        {
+            return pipeline::TyShape::BorrowedScalarAdt {
+                mutable,
+                path: path.clone(),
+            };
+        }
+        return pipeline::TyShape::Ref {
+            mutable,
+            sized: true,
+            pointee: Box::new(inner_shape),
+        };
+    }
+    // Unsized: keep slice/str/dyn classification as a full `TyShape` pointee
+    // (`lltype.py` `Ptr.TO`), not an `UnsizedPointee` flag on the ref.
     pipeline::TyShape::Ref {
         mutable,
-        sized,
-        pointee,
+        sized: false,
+        pointee: Box::new(ty_shape_from_unsized_pointee(json_ty_unsized_pointee(
+            inner,
+            llbc,
+            depth + 1,
+        ))),
     }
 }
 
@@ -1086,7 +1111,16 @@ fn ty_shape_from_raw_ptr(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind.eq_ignore_ascii_case("Mut"));
     let sized = !json_ty_is_unsized(inner, llbc, depth + 1);
-    pipeline::TyShape::RawPtr { mutable, sized }
+    let pointee = if sized {
+        pipeline::UnsizedPointee::None
+    } else {
+        json_ty_unsized_pointee(inner, llbc, depth + 1)
+    };
+    pipeline::TyShape::RawPtr {
+        mutable,
+        sized,
+        pointee,
+    }
 }
 
 #[cfg(feature = "mir-frontend")]
@@ -1144,6 +1178,93 @@ fn adt_ptr_metadata_is_unsized(meta: &serde_json::Value) -> bool {
         serde_json::Value::String(s) if s == "None" => false,
         _ => true,
     }
+}
+
+/// Lift a `RawPtr` unsized classification into a `Ref` pointee `TyShape`.
+#[cfg(feature = "mir-frontend")]
+fn ty_shape_from_unsized_pointee(pointee: pipeline::UnsizedPointee) -> pipeline::TyShape {
+    match pointee {
+        pipeline::UnsizedPointee::Slice { item } => pipeline::TyShape::Slice { item },
+        pipeline::UnsizedPointee::Str => pipeline::TyShape::Str,
+        pipeline::UnsizedPointee::Dyn => pipeline::TyShape::Dyn,
+        pipeline::UnsizedPointee::None | pipeline::UnsizedPointee::Other => {
+            pipeline::TyShape::Other
+        }
+    }
+}
+
+/// Classify an unsized pointee so `&[T]`, `&str`, and `&dyn` stay distinct.
+#[cfg(feature = "mir-frontend")]
+fn json_ty_unsized_pointee(
+    value: &serde_json::Value,
+    llbc: &majit_charon_reader::Llbc,
+    depth: usize,
+) -> pipeline::UnsizedPointee {
+    let Some(value) = json_peel_ty(value, llbc, depth) else {
+        return pipeline::UnsizedPointee::Other;
+    };
+    if let Some(arr) = value.get("Slice").and_then(serde_json::Value::as_array) {
+        let item = ty_shape_from_json(arr.first(), llbc, depth + 1);
+        return pipeline::UnsizedPointee::Slice {
+            item: Box::new(item),
+        };
+    }
+    if value.get("DynTrait").is_some() {
+        return pipeline::UnsizedPointee::Dyn;
+    }
+    let Some(adt) = value.get("Adt").and_then(serde_json::Value::as_object) else {
+        return pipeline::UnsizedPointee::Other;
+    };
+    match adt.get("builtin").and_then(serde_json::Value::as_str) {
+        Some("Str") => return pipeline::UnsizedPointee::Str,
+        Some("Slice") => {
+            let item = adt_type_args(adt, llbc, depth)
+                .into_iter()
+                .next()
+                .unwrap_or(pipeline::TyShape::Other);
+            return pipeline::UnsizedPointee::Slice {
+                item: Box::new(item),
+            };
+        }
+        _ => {}
+    }
+    let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64) else {
+        return pipeline::UnsizedPointee::Other;
+    };
+    let Some(decl) = llbc.type_by_id(id) else {
+        return pipeline::UnsizedPointee::Other;
+    };
+    match &decl.ptr_metadata {
+        serde_json::Value::String(s) if s == "Length" => pipeline::UnsizedPointee::Other,
+        serde_json::Value::Object(_) => pipeline::UnsizedPointee::Dyn,
+        _ => pipeline::UnsizedPointee::Other,
+    }
+}
+
+#[cfg(feature = "mir-frontend")]
+fn json_peel_ty<'a>(
+    value: &'a serde_json::Value,
+    llbc: &'a majit_charon_reader::Llbc,
+    depth: usize,
+) -> Option<&'a serde_json::Value> {
+    if depth > 24 {
+        return None;
+    }
+    if let Some(id) = value
+        .get("Deduplicated")
+        .and_then(serde_json::Value::as_u64)
+    {
+        return json_peel_ty(llbc.dedup_body(id)?, llbc, depth + 1);
+    }
+    if let Some(arr) = value
+        .get("Value")
+        .or_else(|| value.get("HashConsedValue"))
+        .and_then(serde_json::Value::as_array)
+        && arr.len() == 2
+    {
+        return json_peel_ty(&arr[1], llbc, depth + 1);
+    }
+    Some(value)
 }
 
 #[cfg(feature = "mir-frontend")]
@@ -1226,7 +1347,7 @@ fn adt_type_args(
 #[cfg(all(test, feature = "mir-frontend"))]
 mod ty_shape_tests {
     use super::ty_shape_from_json;
-    use crate::pipeline::TyShape;
+    use crate::pipeline::{TyShape, UnsizedPointee};
     use serde_json::{Value, json};
 
     const NONNULL: &str = "core::ptr::non_null::NonNull";
@@ -1358,29 +1479,173 @@ mod ty_shape_tests {
             shape_of(raw_ptr(int_ty(false, "U8"))),
             TyShape::RawPtr {
                 mutable: false,
-                sized: true
+                sized: true,
+                pointee: UnsizedPointee::None,
             }
         ));
         assert!(matches!(
             shape_of(raw_ptr(json!({"Slice": [int_ty(false, "U8")]}))),
             TyShape::RawPtr {
                 mutable: false,
-                sized: false
-            }
+                sized: false,
+                pointee: UnsizedPointee::Slice { item }
+            } if matches!(
+                item.as_ref(),
+                TyShape::Int {
+                    signed: false,
+                    bits: 8
+                }
+            )
         ));
         assert!(matches!(
             shape_of(raw_ptr(json!({"Adt": {"builtin": "Str"}}))),
             TyShape::RawPtr {
                 mutable: false,
-                sized: false
+                sized: false,
+                pointee: UnsizedPointee::Str,
             }
         ));
         assert!(matches!(
             shape_of(raw_ptr(json!({"DynTrait": {}}))),
             TyShape::RawPtr {
                 mutable: false,
-                sized: false
+                sized: false,
+                pointee: UnsizedPointee::Dyn,
             }
+        ));
+    }
+
+    fn shared_ref(pointee: Value) -> Value {
+        json!({"Ref": ["_", pointee, "Shared"]})
+    }
+
+    #[test]
+    fn ty_shape_from_ref_records_unsized_pointee_kind() {
+        assert!(matches!(
+            shape_of(shared_ref(json!({"Slice": [int_ty(false, "U64")]}))),
+            TyShape::Ref {
+                mutable: false,
+                sized: false,
+                pointee,
+            } if matches!(
+                pointee.as_ref(),
+                TyShape::Slice { item }
+                    if matches!(
+                        item.as_ref(),
+                        TyShape::Int {
+                            signed: false,
+                            bits: 64
+                        }
+                    )
+            )
+        ));
+        assert!(matches!(
+            shape_of(shared_ref(json!({"Adt": {"builtin": "Str"}}))),
+            TyShape::Ref {
+                mutable: false,
+                sized: false,
+                pointee,
+            } if matches!(pointee.as_ref(), TyShape::Str)
+        ));
+        assert!(matches!(
+            shape_of(shared_ref(json!({"DynTrait": {}}))),
+            TyShape::Ref {
+                mutable: false,
+                sized: false,
+                pointee,
+            } if matches!(pointee.as_ref(), TyShape::Dyn)
+        ));
+        let wtf8 = llbc_with_decl(0, "Wtf8", json!("Length"));
+        assert!(matches!(
+            ty_shape_from_json(
+                Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
+                &wtf8,
+                0
+            ),
+            TyShape::Ref {
+                mutable: false,
+                sized: false,
+                pointee,
+            } if matches!(pointee.as_ref(), TyShape::Other)
+        ));
+    }
+
+    #[test]
+    fn ty_shape_from_ref_of_rootscope_is_borrowed_scalar_adt() {
+        let llbc = llbc_from_json(json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "pyre_object",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [
+                            {"Ident": ["pyre_object", 0]},
+                            {"Ident": ["gc_roots", 0]},
+                            {"Ident": ["RootScope", 0]}
+                        ],
+                        "span": {"data": {
+                            "file_id": 0,
+                            "beg": {"line": 1, "col": 0},
+                            "end": {"line": 1, "col": 1}
+                        }},
+                        "source_text": null,
+                        "attr_info": {
+                            "attributes": [],
+                            "inline": null,
+                            "rename": null,
+                            "public": true
+                        },
+                        "is_local": true
+                    },
+                    "kind": {"Struct": []},
+                    "ptr_metadata": "None"
+                }]
+            }
+        }));
+        let shared = ty_shape_from_json(
+            Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
+            &llbc,
+            0,
+        );
+        assert!(
+            matches!(
+                shared,
+                TyShape::BorrowedScalarAdt { mutable: false, ref path }
+                    if path == "pyre_object::gc_roots::RootScope"
+            ),
+            "{shared:?}"
+        );
+        let exclusive = ty_shape_from_json(
+            Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Mut"]})),
+            &llbc,
+            0,
+        );
+        assert!(
+            matches!(
+                exclusive,
+                TyShape::BorrowedScalarAdt { mutable: true, ref path }
+                    if path == "pyre_object::gc_roots::RootScope"
+            ),
+            "{exclusive:?}"
+        );
+        let other = llbc_with_decl(0, "Thin", json!("None"));
+        assert!(matches!(
+            ty_shape_from_json(
+                Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
+                &other,
+                0
+            ),
+            TyShape::Ref {
+                mutable: false,
+                sized: true,
+                pointee,
+            } if matches!(
+                pointee.as_ref(),
+                TyShape::Adt { path, args } if path == "Thin" && args.is_empty()
+            )
         ));
     }
 
@@ -3335,9 +3600,9 @@ fn analyze_pipeline_from_module_paths(
         // call arrives with no graph — the same `register_external`
         // carrier as `shadow_stack::push`. Leaving it undeclared
         // poisons `ExecutionContext::enter` and every `eval_frame_*`
-        // caller (`CallRegistry` / `bh_probe_note_store`).
+        // caller (`CallRegistry` / `bh_probe_note_gc_store`).
         (
-            vec!["majit_gc".into(), "bh_probe_note_store".into()],
+            vec!["majit_gc".into(), "bh_probe_note_gc_store".into()],
             Signature::new(
                 vec!["obj".into(), "offset".into(), "site".into()],
                 None,

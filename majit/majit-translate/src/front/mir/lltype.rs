@@ -17178,24 +17178,31 @@ pub(in crate::front::mir) fn charon_fn_ptr_to_ast_string(
 }
 
 /// Resolve a `TraitType [traitref, assoc, generics]` projection through the
-/// trait's unique impl, rendering the bound concrete type.
+/// selected impl, rendering the bound concrete type.
 ///
 /// `traitref` names the trait via `trait_decl_ref.id`
 /// (possibly behind `Value`/`Deduplicated` / `skip_binder` indirections);
 /// `assoc` selects the associated item (an index in current Charon
-/// output).  Returns `None` — keeping the caller's `??TraitType`
-/// fallback — when the trait id cannot be recovered, when zero or
-/// more than one impl of the trait exists in this LLBC (a multi-impl
-/// projection is genuinely instantiation-dependent), or when the
-/// unique impl carries no binding for the selected item.
+/// output).  A unique impl of the trait, a `TraitImpl` ref, or the
+/// single impl whose `impl_trait` generics unify with this projection's
+/// predicate (`getuniqueclassdef`) supplies the binding; a generic
+/// impl's own type parameters are substituted into that binding.
+/// Returns `None` — keeping the caller's `??TraitType` fallback — when
+/// the trait id cannot be recovered, when zero or more than one impl
+/// applies, or when the selected impl carries no binding for the item.
 pub(in crate::front::mir) fn resolve_trait_assoc_type(
     traitref: &serde_json::Value,
     assoc: &serde_json::Value,
     llbc: &Llbc,
     depth: usize,
 ) -> Option<String> {
-    let value = resolve_trait_assoc_type_value(traitref, assoc, llbc)?;
-    Some(charon_type_value_to_ast_string(value, llbc, depth + 1))
+    let (value, subst) = resolve_trait_assoc_binding(traitref, assoc, llbc)?;
+    if subst.is_empty() {
+        return Some(charon_type_value_to_ast_string(value, llbc, depth + 1));
+    }
+    let mut value = value.clone();
+    crate::front::clause_spec::substitute_type_vars(&mut value, llbc, &subst, &[]);
+    Some(charon_type_value_to_ast_string(&value, llbc, depth + 1))
 }
 
 /// Peel a trait associated-type projection to the type the trait's unique
@@ -17279,6 +17286,14 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
     assoc: &serde_json::Value,
     llbc: &'a Llbc,
 ) -> Option<&'a serde_json::Value> {
+    Some(resolve_trait_assoc_binding(traitref, assoc, llbc)?.0)
+}
+
+fn resolve_trait_assoc_binding<'a>(
+    traitref: &serde_json::Value,
+    assoc: &serde_json::Value,
+    llbc: &'a Llbc,
+) -> Option<(&'a serde_json::Value, Vec<serde_json::Value>)> {
     // A spec copy's clause substitution leaves a concrete `TraitImpl`
     // ref. That impl's `types[]` binding wins; `unique_trait_assoc_value`
     // is only the fallback when the ref is not an impl or the impl has
@@ -17286,14 +17301,16 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
     if let Some(impl_id) = traitref_impl_id(traitref, llbc, 0)
         && let Some(value) = trait_impl_assoc_value(llbc, impl_id, assoc)
     {
-        return Some(value);
+        return Some((value, Vec::new()));
     }
     let trait_id = traitref_decl_id(traitref, llbc, 0)?;
     // One index per LLBC: the same projection is rendered once per
     // instantiation, and scanning every impl each time is quadratic in
     // the crate.
-    llbc.unique_trait_assoc_value(trait_id, assoc)
-        .or_else(|| assoc_value_for_matching_impl(llbc, traitref, trait_id, assoc))
+    if let Some(value) = llbc.unique_trait_assoc_value(trait_id, assoc) {
+        return Some((value, Vec::new()));
+    }
+    assoc_binding_for_matching_impl(llbc, traitref, trait_id, assoc)
 }
 
 /// When several impls of the trait exist, the projection's own
@@ -17301,16 +17318,18 @@ pub(in crate::front::mir) fn resolve_trait_assoc_type_value<'a>(
 /// match. Unique-impl lookup is instantiation-dependent for a
 /// multi-impl trait; the predicate is the declared Self / args of this
 /// use, so the bound associated type is that instantiation's payload
-/// (`getuniqueclassdef`). Zero or several matches stay unresolved.
-fn assoc_value_for_matching_impl<'a>(
+/// (`getuniqueclassdef`). A fully substituted impl wins over a generic
+/// one that unifies; zero or several matches in the same bucket stay
+/// unresolved.
+fn assoc_binding_for_matching_impl<'a>(
     llbc: &'a Llbc,
     traitref: &serde_json::Value,
     trait_id: u64,
     assoc: &serde_json::Value,
-) -> Option<&'a serde_json::Value> {
+) -> Option<(&'a serde_json::Value, Vec<serde_json::Value>)> {
     let pred = crate::front::clause_spec::trait_decl_pred(traitref_unwrap(traitref, llbc, 0)?)?;
-    let pred_types = pred
-        .get("generics")?
+    let pred_generics = pred.get("generics")?;
+    let pred_types = pred_generics
         .get("types")
         .and_then(serde_json::Value::as_array)?;
     if pred_types.is_empty() {
@@ -17322,10 +17341,19 @@ fn assoc_value_for_matching_impl<'a>(
     {
         return None;
     }
-    let mut found = None;
+    let pred_consts = pred_generics
+        .get("const_generics")
+        .and_then(serde_json::Value::as_array);
+    let mut exact = None;
+    let mut exact_n = 0usize;
+    let mut generic = None;
+    let mut generic_n = 0usize;
     for (i, row) in llbc.trait_impl_rows_of(trait_id) {
-        let Some(impl_types) = row
-            .pointer("/impl_trait/generics/types")
+        let Some(impl_generics) = row.get("impl_trait").and_then(|t| t.get("generics")) else {
+            continue;
+        };
+        let Some(impl_types) = impl_generics
+            .get("types")
             .and_then(serde_json::Value::as_array)
         else {
             continue;
@@ -17333,22 +17361,90 @@ fn assoc_value_for_matching_impl<'a>(
         if impl_types.len() != pred_types.len() {
             continue;
         }
-        if !impl_types
+        let Some(value) = trait_row_assoc_value(llbc.trait_impl_types(i), assoc) else {
+            continue;
+        };
+        if impl_types
             .iter()
             .zip(pred_types.iter())
             .all(|(left, right)| tyexpr_same(left, right, llbc))
         {
+            exact_n += 1;
+            exact = Some((value, Vec::new()));
             continue;
         }
-        let Some(value) = trait_row_assoc_value(llbc.trait_impl_types(i), assoc) else {
+        if !impl_types
+            .iter()
+            .any(|ty| assoc_impl_pattern_is_open(ty, llbc))
+        {
             continue;
-        };
-        if found.is_some() {
-            return None;
         }
-        found = Some(value);
+        let mut subst = Vec::new();
+        let mut const_subst = Vec::new();
+        if !unify_generic_type_lists(
+            Some(impl_types),
+            Some(pred_types),
+            &mut subst,
+            &mut const_subst,
+            llbc,
+        ) {
+            continue;
+        }
+        let impl_consts = impl_generics
+            .get("const_generics")
+            .and_then(serde_json::Value::as_array);
+        if !unify_const_generic_lists(impl_consts, pred_consts, &mut const_subst) {
+            continue;
+        }
+        let types = subst
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        generic_n += 1;
+        generic = Some((value, types));
     }
-    found
+    if exact_n == 1 {
+        return exact;
+    }
+    if exact_n > 1 {
+        return None;
+    }
+    if generic_n == 1 {
+        return generic;
+    }
+    None
+}
+
+/// True when `ty` still names an impl type parameter: a depth-0
+/// `TypeVar`, including one nested under a constructor (`Vec<T>`).
+fn assoc_impl_pattern_is_open(ty: &serde_json::Value, llbc: &Llbc) -> bool {
+    assoc_impl_pattern_is_open_at(ty, llbc, 0)
+}
+
+fn assoc_impl_pattern_is_open_at(ty: &serde_json::Value, llbc: &Llbc, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let ty = strip_ty_indirections(ty, llbc).unwrap_or(ty);
+    if depth0_typevar_index(ty).is_some() {
+        return true;
+    }
+    if let Some(types) = ty
+        .get("Adt")
+        .and_then(|adt| adt.get("generics"))
+        .and_then(|generics| generics.get("types"))
+        .and_then(serde_json::Value::as_array)
+    {
+        return types
+            .iter()
+            .any(|inner| assoc_impl_pattern_is_open_at(inner, llbc, depth + 1));
+    }
+    if let Some(pref) = ty.get("Ref") {
+        let (inner, _) = ref_inner_and_kind(pref);
+        return inner.is_some_and(|inner| assoc_impl_pattern_is_open_at(inner, llbc, depth + 1));
+    }
+    false
 }
 
 fn tyexpr_same(left: &serde_json::Value, right: &serde_json::Value, llbc: &Llbc) -> bool {

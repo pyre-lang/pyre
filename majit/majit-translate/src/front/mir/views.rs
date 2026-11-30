@@ -1192,7 +1192,7 @@ impl<'a> Lowering<'a> {
                                     .and_then(|value| value.one().ok())
                             }) {
                             Some(meta) => Ok(Some((data.clone(), meta))),
-                            None => Ok(None),
+                            None => self.dyn_fat_one_word_local_parts(mir_bb, *local as usize),
                         }
                     }
                     _ => {
@@ -1210,6 +1210,9 @@ impl<'a> Lowering<'a> {
             }
             PlaceKind::Local(local) if self.local_holds_str_view(*local as usize) => Ok(None),
             PlaceKind::Local(local) if self.local_holds_list_view(*local as usize) => Ok(None),
+            PlaceKind::Local(local) if tyref_is_fat_dyn(&place.ty, self.llbc) => {
+                self.dyn_fat_one_word_local_parts(mir_bb, *local as usize)
+            }
             // `*s` of a window / pair slice is the fat value `s` already
             // holds: the referent is unsized, so the borrow is the pair.
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
@@ -1257,12 +1260,11 @@ impl<'a> Lowering<'a> {
                 }
                 self.pair_field_parts(mir_bb, place)
             }
-            // Fat `&dyn Trait` field: `{data, vtable}` of the same field
-            // the ordinary field read resolves (`dyn_fat_field_parts`;
-            // `rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
-            PlaceKind::Projection(_, ProjectionElem::Tagged(v))
-                if v.get("Field").is_some()
-                    && tyref_fat_dyn_takes_pair_abi(&place.ty, self.llbc) =>
+            // A fat `&dyn Trait` field is `{data, vtable}` when the
+            // dest asked for the pair ABI (`W_DictMultiObject.get_strategy`
+            // is this load; `rtuple.py` `TupleRepr`).
+            _ if tyref_is_fat_dyn(&place.ty, self.llbc)
+                && !matches!(place.kind, PlaceKind::Local(_)) =>
             {
                 self.dyn_fat_field_parts(mir_bb, place)
             }
@@ -1324,6 +1326,142 @@ impl<'a> Lowering<'a> {
             kind: len_read,
         });
         Ok(Some((ptr, len)))
+    }
+
+    /// `{data, vtable}` of a fat `&dyn Trait` field place.
+    /// `rclass.py` `ClassRepr.getvtable`; `rtuple.py` `TupleRepr`.
+    /// The projection's FieldRead becomes the data word; a sibling
+    /// read is the metadata word. A one-word dest of the same field
+    /// is unchanged (`dyn_trait_field_vtable_slot_reads_the_metadata_word`).
+    pub(in crate::front::mir) fn dyn_fat_field_parts(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        let bb_id = self.emit_bb(mir_bb);
+        let data = self.resolve_place_as(mir_bb, place.clone(), true, true)?;
+        let (base, mut field, pure) = {
+            let block = self.graph.block_mut(bb_id);
+            let Some(SpaceOperation {
+                result: Some(result),
+                kind:
+                    OpKind::FieldRead {
+                        base, field, pure, ..
+                    },
+            }) = block.operations.last_mut()
+            else {
+                return Ok(None);
+            };
+            if *result != data {
+                return Ok(None);
+            }
+            (base.clone(), field.clone(), *pure)
+        };
+        field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+        field.inline_vec = false;
+        let data_ty =
+            fat_part_value_type(crate::model::VecFieldPart::FatData, field.owner_declared_gc);
+        FunctionGraph::set_concretetype_of_inline(&data, fat_part_concretetype(&data_ty));
+        if let Some(SpaceOperation {
+            kind:
+                OpKind::FieldRead {
+                    field: last_field,
+                    ty,
+                    ..
+                },
+            ..
+        }) = self.graph.block_mut(bb_id).operations.last_mut()
+        {
+            *last_field = field.clone();
+            *ty = data_ty;
+        }
+        let mut meta_field = field.with_vec_part(crate::model::VecFieldPart::FatMeta);
+        meta_field.inline_vec = false;
+        let meta_ty = fat_part_value_type(
+            crate::model::VecFieldPart::FatMeta,
+            meta_field.owner_declared_gc,
+        );
+        let meta = self
+            .graph
+            .alloc_value_var_with_type(fat_part_concretetype(&meta_ty));
+        FunctionGraph::set_concretetype_of_inline(&meta, fat_part_concretetype(&meta_ty));
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(meta.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field: meta_field,
+                ty: meta_ty,
+                pure,
+            },
+        });
+        Ok(Some((data, meta)))
+    }
+
+    /// `{data, vtable}` of a one-word fat `&dyn` local whose producer
+    /// is a fat field. New reads; the original one-word FieldRead
+    /// stays for its other uses (`rclass.py` `ClassRepr.getvtable`).
+    fn dyn_fat_one_word_local_parts(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        let Some(LocalValue::One(data)) = self
+            .local_var
+            .get(local)
+            .and_then(|slot| slot.as_ref())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some((base, field, pure)) = fat_field_producer_of(&self.graph, &data) else {
+            return Ok(None);
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let base = self
+            .graph
+            .try_ensure_variable_at_block_local(bb_id, &base)
+            .unwrap_or(base);
+        let data_word = self.emit_fat_part_field_read(
+            bb_id,
+            base.clone(),
+            field.clone(),
+            crate::model::VecFieldPart::FatData,
+            pure,
+        );
+        let meta_word = self.emit_fat_part_field_read(
+            bb_id,
+            base,
+            field,
+            crate::model::VecFieldPart::FatMeta,
+            pure,
+        );
+        Ok(Some((data_word, meta_word)))
+    }
+
+    fn emit_fat_part_field_read(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        mut field: crate::model::FieldDescriptor,
+        part: crate::model::VecFieldPart,
+        pure: bool,
+    ) -> Variable {
+        field = field.with_vec_part(part);
+        field.inline_vec = false;
+        let ty = fat_part_value_type(part, field.owner_declared_gc);
+        let concretetype = fat_part_concretetype(&ty);
+        let res = self.graph.alloc_value_var_with_type(concretetype);
+        FunctionGraph::set_concretetype_of_inline(&res, concretetype);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field,
+                ty,
+                pure,
+            },
+        });
+        res
     }
 
     /// Bind `dest_local` to the object array copied from a `Vec<PyObjectRef>`.
@@ -2574,6 +2712,10 @@ impl<'a> Lowering<'a> {
         } else {
             ptr
         };
+        if tyref_is_fat_dyn(&dest_ty, self.llbc) {
+            self.bind_fat_dyn_pair(dest, ptr, len);
+            return Ok(());
+        }
         let owner = self
             .owner_for_window_source(&ptr)
             .or_else(|| match &rvalue {
@@ -2947,91 +3089,6 @@ impl<'a> Lowering<'a> {
         });
         let len = self.emit_const_uint(mir_bb, len);
         Some((ptr, len, kind))
-    }
-
-    /// Whether `rvalue` produces the two-word `{data, vtable}` pair of a
-    /// fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait`: an
-    /// `Unsize` of a thin instance pointer whose `impl Trait for Src`
-    /// vtable key resolves against `dest_ty`, a copy or `RawPtr` of a
-    /// local already bound as that pair, an `Unsize` of one (a
-    /// `VTableUpcast` keeps the same words), or a field of a registered
-    /// fat-dyn slot (`dyn_fat_field_parts`). `rclass.py` `OBJECT.typeptr`.
-    /// Charon records `Unsize(tgt, VTable(impl), extra)`; the assignment
-    /// dest names the trait, not the metadata word. An `Unsize` whose
-    /// vtable is unregistered stays one word.
-    pub(in crate::front::mir) fn rvalue_is_dyn_fat_pair(
-        &self,
-        rvalue: &Rvalue,
-        dest_ty: &TyRef,
-    ) -> bool {
-        match rvalue {
-            Rvalue::UnaryOp(cast, op) if cast_kind_is_unsize(cast) => {
-                self.unsize_rvalue_is_pair(op, dest_ty)
-            }
-            Rvalue::Cast(cast, op, _) if cast_kind_is_unsize(cast) => {
-                self.unsize_rvalue_is_pair(op, dest_ty)
-            }
-            Rvalue::UnaryOp(_, op) | Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
-                self.operand_is_dyn_fat_pair(op)
-            }
-            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
-                self.place_is_dyn_fat_pair(place)
-            }
-            _ => false,
-        }
-    }
-
-    fn unsize_rvalue_is_pair(&self, op: &Operand, dest_ty: &TyRef) -> bool {
-        match op {
-            Operand::Copy(src) | Operand::Move(src) if tyref_is_fat_dyn(&src.ty, self.llbc) => {
-                self.place_is_dyn_fat_pair(src)
-            }
-            Operand::Copy(src) | Operand::Move(src) => {
-                dyn_unsize_vtable_const_path(src, dest_ty, self.llbc).is_some()
-            }
-            _ => false,
-        }
-    }
-
-    fn operand_is_dyn_fat_pair(&self, op: &Operand) -> bool {
-        match op {
-            Operand::Copy(place) | Operand::Move(place) => {
-                tyref_is_fat_dyn(&place.ty, self.llbc) && self.place_is_dyn_fat_pair(place)
-            }
-            Operand::Const(_) => false,
-        }
-    }
-
-    fn place_is_dyn_fat_pair(&self, place: &Place) -> bool {
-        if place_is_fat_dyn_pair_field(place, self.llbc) {
-            return true;
-        }
-        let (local, ty) = match &place.kind {
-            PlaceKind::Local(local) => (*local as usize, &place.ty),
-            PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
-                let PlaceKind::Local(local) = inner.kind else {
-                    return false;
-                };
-                (local as usize, &inner.ty)
-            }
-            _ => return false,
-        };
-        match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
-            Some(LocalValue::Pair(_, _, _)) => true,
-            Some(LocalValue::One(_)) if tyref_is_fat_dyn(ty, self.llbc) => self
-                .len_shadow
-                .get(local)
-                .copied()
-                .flatten()
-                .and_then(|slot| {
-                    self.local_var
-                        .get(slot)
-                        .and_then(|entry| entry.as_ref())
-                        .and_then(|value| value.one().ok())
-                })
-                .is_some(),
-            _ => false,
-        }
     }
 
     /// `{data, vtable}` of an rvalue whose dest type is fat `&dyn Trait`
@@ -5301,9 +5358,9 @@ pub(in crate::front::mir) fn stamp_rust_vec_header(
     var.set_concretetype(Some(rust_vec_header_lltype(kind, spelling.as_deref())));
 }
 
-/// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
-/// borrow, or behind a raw pointer. `None` when the items are not one word.
-pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+/// The `alloc::vec::Vec` ADT node of `ty`, by value, behind a borrow, or
+/// behind a raw pointer. `None` when `ty` is not that Vec.
+fn tyref_alloc_vec_adt_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_json::Value> {
     let mut node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
     if let Some(pointee) = node
         .get("RawPtr")
@@ -5316,6 +5373,13 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
     if llbc.type_by_id(id)?.item_meta.name_path_str() != "alloc::vec::Vec" {
         return None;
     }
+    Some(node)
+}
+
+/// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
+/// borrow, or behind a raw pointer. `None` when the items are not one word.
+pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
     let ast = charon_type_value_to_ast_string(node, llbc, 0);
     majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())?;
     Some(ast)
@@ -5324,13 +5388,40 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
 /// Item kind of an `alloc::vec::Vec<T>` whose items are one word — by value,
 /// behind a borrow, or behind a raw pointer, all of which the translator
 /// represents as the address of the raw `{ptr, len, cap}` header
-/// (`RustVecRepr`).  `None` for every other type.
+/// (`RustVecRepr`). A `Vec` of one-word STR views (`&str` / `&Wtf8` /
+/// `&[u8]`, [`tyref_is_one_word_str_view`]) is the same header of `GCREF`
+/// items (`ll_vec_newemptylist_r`); the host fat pointer is one rstr word.
+/// A by-value `Vec<String>` / `Vec<Wtf8Buf>` is `RPY_LIST_OF_STR`, not this
+/// header. `None` for every other type.
 pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
-    let ast = tyref_one_word_vec_ast(ty, llbc)?;
-    majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())
+    if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {
+        return majit_ir::rvec::rust_vec_item_kind_for_spelling(
+            &ast,
+            crate::layout::target_word_size(),
+        );
+    }
+    tyref_vec_one_word_str_view_item_kind(ty, llbc)
+}
+
+/// `Vec<&str>` and the other one-word STR-view items: the item is a `Ref`
+/// whose pointee is rstr `STR` ([`tyref_is_one_word_str_view`]). Requiring
+/// the `Ref` wrapper keeps by-value `String` / `Wtf8Buf` on
+/// `RPY_LIST_OF_STR`.
+fn tyref_vec_one_word_str_view_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let item = adt_node_type_subst(node, llbc).into_iter().next()?;
+    let item_ty = TyRef::Other(item.into());
+    let item_node = tyref_node(&item_ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
+    if item_node.get("Ref").is_none() {
+        return None;
+    }
+    tyref_is_one_word_str_view(&item_ty, llbc).then_some(majit_ir::rvec::VecItemKind::Ref)
 }
 
 /// Item spelling of [`tyref_rust_vec_item_kind`]'s `Vec` (`usize`, `i64`, …).

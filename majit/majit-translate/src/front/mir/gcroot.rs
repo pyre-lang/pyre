@@ -1361,6 +1361,27 @@ pub(in crate::front::mir) fn drop_lowers_as_glue_call(
         .is_some_and(|name| gc_root_scope_drop_glue_path(name))
 }
 
+/// Charon wrote drop glue whose unstructured body (or the `Drop::drop`
+/// it immediately calls) does `get` then `pop_to` of one receiver
+/// field. `TermKind::Drop` of that local is the glue call, the same
+/// `finally` `execute_frame` runs `executioncontext.leave` through.
+/// Other glue keeps the legacy goto.
+pub(in crate::front::mir) fn drop_glue_body_is_available(
+    place: &Place,
+    fn_ptr: &RegularCall,
+    llbc: &Llbc,
+) -> bool {
+    if !matches!(place.kind, PlaceKind::Local(_)) {
+        return false;
+    }
+    match &fn_ptr.kind {
+        CallKind::Fun(FunId::Regular { id }) => llbc.fn_by_id(*id).is_some_and(|fd| {
+            super::shadow_stack_erase::fun_is_paired_raw_owned_root_guard_drop(fd, llbc)
+        }),
+        _ => false,
+    }
+}
+
 /// Match the lowered RootScope close used by result/exception rewrites.
 ///
 /// #1689 hoists Charon's `drop_in_place` glue; this branch emits the named
@@ -1381,13 +1402,39 @@ pub(crate) fn is_root_scope_drop_glue_call(kind: &OpKind) -> bool {
 }
 
 /// Guard releases that an exceptional Result rewrite must replay on the
-/// raise edge: shadow-stack closes, the shared object-lock release and the
-/// free of a raw array buffer that ends with the frame.
+/// raise edge: shadow-stack closes, the shared object-lock release, the
+/// free of a raw array buffer that ends with the frame, and the Drop
+/// glue of a paired raw owned-root-guard (`execute_frame` `finally:
+/// executioncontext.leave`).
 pub(crate) fn is_shadow_stack_bracket_close(kind: &OpKind) -> bool {
     is_root_scope_drop_glue_call(kind)
         || is_object_lock_release_call(kind)
         || is_slice_buffer_free_call(kind)
         || is_rust_vec_free_call(kind)
+        || is_paired_raw_owned_root_guard_drop_call(kind)
+}
+
+/// Drop glue whose body (or the `Drop::drop` it calls) does `get` then
+/// `pop_to` of one receiver field. Recognition is Charon's destructor
+/// spelling, not the type name: glue leaf `drop_glue`, or a Drop impl
+/// (`<Impl>` then `drop` / `drop_in_place`) with one receiver. A bare
+/// `drop` leaf (`core::mem::drop`, a user function) is not a close.
+fn is_paired_raw_owned_root_guard_drop_call(kind: &OpKind) -> bool {
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        args,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    let leaf = segments.last().map(String::as_str);
+    if leaf == Some("drop_glue") {
+        return true;
+    }
+    matches!(leaf, Some("drop") | Some("drop_in_place"))
+        && segments.iter().any(|s| s == "<Impl>")
+        && args.len() == 1
 }
 
 /// Match the `ll_slice_buffer_free` a raw array's frame exit emits.
@@ -1640,7 +1687,10 @@ pub(in crate::front::mir) fn glue_call_drop_blocks(
         // the destructor is skipped.
         let lowers = drop_place_is_object_lock_guard(place, llbc)
             || match glue {
-                Some(fn_ptr) => drop_lowers_as_glue_call(place, fn_ptr, llbc),
+                Some(fn_ptr) => {
+                    drop_lowers_as_glue_call(place, fn_ptr, llbc)
+                        || drop_glue_body_is_available(place, fn_ptr, llbc)
+                }
                 None => place_ty_is_root_scope(place, llbc),
             };
         if lowers {

@@ -6821,23 +6821,10 @@ fn load_portal_mainjitcode() -> Option<std::sync::Arc<majit_metainterp::JitCode>
 
 /// `call.py grab_initial_jitcodes` `jd.mainjitcode` for
 /// `generatorentry_driver` (`GENENTRY_PORTAL_KEY`).
-static GENENTRY_PORTAL_MAINJITCODE: std::sync::OnceLock<
-    Option<std::sync::Arc<majit_metainterp::JitCode>>,
-> = std::sync::OnceLock::new();
-
 fn load_genentry_portal_mainjitcode() -> Option<std::sync::Arc<majit_metainterp::JitCode>> {
-    GENENTRY_PORTAL_MAINJITCODE
-        .get_or_init(|| {
-            pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key(
-                pyre_jit_trace::genentry_state::GENENTRY_PORTAL_KEY,
-            )
-            .map(|canonical| {
-                std::sync::Arc::new(majit_metainterp::JitCode::from_canonical(
-                    (*canonical).clone(),
-                ))
-            })
-        })
-        .clone()
+    pyre_jit_trace::jitcode_runtime::portal_mainjitcode_for_key(
+        pyre_jit_trace::genentry_state::GENENTRY_PORTAL_KEY,
+    )
 }
 
 /// `call.py grab_initial_jitcodes` `jd.mainjitcode` for `hash_driver`
@@ -6866,20 +6853,19 @@ fn load_tuple_hash_portal_mainjitcode() -> Option<std::sync::Arc<majit_metainter
 macro_rules! novable_portal_mainjitcode_loader {
     ($name:ident, $key:expr) => {
         fn $name() -> Option<std::sync::Arc<majit_metainterp::JitCode>> {
-            static MAINJITCODE: std::sync::OnceLock<
-                Option<std::sync::Arc<majit_metainterp::JitCode>>,
-            > = std::sync::OnceLock::new();
-            MAINJITCODE
-                .get_or_init(|| {
-                    pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key($key).map(|canonical| {
-                        std::sync::Arc::new(majit_metainterp::JitCode::from_canonical(
-                            (*canonical).clone(),
-                        ))
-                    })
-                })
-                .clone()
+            pyre_jit_trace::jitcode_runtime::portal_mainjitcode_for_key($key)
         }
     };
+}
+
+/// Portal `jd.mainjitcode` plus the TLS `MetaInterpStaticData.jitcodes` slot.
+/// Built once per portal; later entries take `Arc` handles.
+fn ready_portal_mainjitcode(key: &str) -> Option<std::sync::Arc<majit_metainterp::JitCode>> {
+    let jitcode = pyre_jit_trace::jitcode_runtime::portal_mainjitcode_for_key(key)?;
+    if let Some(index) = jitcode.try_index() {
+        let _ = pyre_jit_trace::state::ensure_build_time_jitcode_at(index);
+    }
+    Some(jitcode)
 }
 
 novable_portal_mainjitcode_loader!(
@@ -9935,27 +9921,16 @@ fn drive_generatorentry_trace(
     let dbg = std::env::var_os("PYRE_JD2_DEBUG").is_some();
     pyre_interpreter::call::genentry_resume_note_arm();
     let _exc_scope = crate::call_jit::ResidualExceptionScope::park(dbg);
-    let canonical = match pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key(
-        pyre_jit_trace::genentry_state::GENENTRY_PORTAL_KEY,
-    ) {
-        Some(jc) => jc,
-        None => {
-            if dbg {
-                eprintln!("[jd2] portal_jitcode_for_key returned None");
+    let jitcode =
+        match ready_portal_mainjitcode(pyre_jit_trace::genentry_state::GENENTRY_PORTAL_KEY) {
+            Some(jc) => jc,
+            None => {
+                if dbg {
+                    eprintln!("[jd2] portal_jitcode_for_key returned None");
+                }
+                return GenentryStep::NotEntered;
             }
-            return GenentryStep::NotEntered;
-        }
-    };
-    let jitcode = majit_metainterp::JitCode::from_canonical((*canonical).clone());
-    {
-        let index = jitcode.try_index().unwrap_or(0);
-        let payload = std::sync::Arc::new(pyre_jit_trace::PyJitCode::from_core_degenerate(
-            std::sync::Arc::new(jitcode.clone()),
-            std::ptr::null(),
-            /* has_abort */ false,
-        ));
-        pyre_jit_trace::state::install_build_time_jitcode_at(index, payload);
-    }
+        };
 
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[pycode, w_gen, w_arg]);
@@ -11853,9 +11828,17 @@ fn drive_unpack_iterable_trace(
     // own pending raise — a `StopIteration` surfacing at code that raised
     // nothing.
     let _exc_scope = crate::call_jit::ResidualExceptionScope::park(dbg);
-    let canonical = match pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key(
-        "baseobjspace::unpackiterable_portal",
-    ) {
+    // The build-time canonical body has an empty per-jitcode descr pool; the
+    // runtime `JitCode` resolves its `d`/`j` argcodes through the shared
+    // `Assembler.descrs` pool (`JitCode::descr_at`) that `ensure_finish_setup`
+    // installs. `ready_portal_mainjitcode` also stamps the drain (a build-time
+    // portal jitcode carrying its baked absolute `JitCode::index`) into the
+    // thread-local `MetaInterpStaticData.jitcodes` at exactly that index, so
+    // `compile_loop`'s resume reconstruction resolves each recorded frame's
+    // `jitcode_index` to the drain body rather than a stale runtime slot. The
+    // jd1 resume path reads no `PyJitCodeMetadata` field (only the byte stream
+    // + build-time `liveness_info`), so a degenerate metadata suffices.
+    let jitcode = match ready_portal_mainjitcode("baseobjspace::unpackiterable_portal") {
         Some(jc) => jc,
         None => {
             if dbg {
@@ -11864,37 +11847,15 @@ fn drive_unpack_iterable_trace(
             return;
         }
     };
-    // The build-time canonical body has an empty per-jitcode descr pool; the
-    // runtime `JitCode` resolves its `d`/`j` argcodes through the shared
-    // `Assembler.descrs` pool (`JitCode::descr_at`) that `ensure_finish_setup`
-    // installs.
-    let jitcode = majit_metainterp::JitCode::from_canonical((*canonical).clone());
-
-    // Register the drain (a build-time portal jitcode carrying its baked
-    // absolute `JitCode::index`) into the thread-local
-    // `MetaInterpStaticData.jitcodes` at exactly that index, so `compile_loop`'s
-    // resume reconstruction resolves each recorded frame's `jitcode_index` to
-    // the drain body rather than a stale runtime slot.  The jd1 resume path
-    // reads no `PyJitCodeMetadata` field (only the byte stream + build-time
-    // `liveness_info`), so a degenerate metadata suffices.
-    {
-        let drain_index = jitcode.try_index().unwrap_or(0);
-        let payload = std::sync::Arc::new(pyre_jit_trace::PyJitCode::from_core_degenerate(
-            std::sync::Arc::new(jitcode.clone()),
-            std::ptr::null(),
-            /* has_abort */ false,
-        ));
-        pyre_jit_trace::state::install_build_time_jitcode_at(drain_index, payload);
-    }
 
     // Diagnostic: dump the extracted jd1 body's op layout (pc / opname /
     // argcodes / raw operand bytes) so the merge-point register operands are
     // visible for wiring the merge-point trace entry. Returns before any
     // tracing state is established.
     if std::env::var_os("PYRE_JD1_DUMP").is_some() {
-        for op in pyre_jit_trace::jitcode_runtime::decoded_ops(&canonical.code) {
-            let end = op.next_pc.min(canonical.code.len());
-            let operands = &canonical.code[(op.pc + 1).min(end)..end];
+        for op in pyre_jit_trace::jitcode_runtime::decoded_ops(&jitcode.code) {
+            let end = op.next_pc.min(jitcode.code.len());
+            let operands = &jitcode.code[(op.pc + 1).min(end)..end];
             eprintln!(
                 "[jd1dump] pc={} {} /{} operands={:?}",
                 op.pc, op.opname, op.argcodes, operands
@@ -12276,24 +12237,13 @@ fn drive_list_extend_trace(
 
     let _exc_scope = crate::call_jit::ResidualExceptionScope::park(false);
     pyre_jit_trace::jitcode_runtime::install_global_build_descr_pool();
-    let canonical = match pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key(
-        pyre_jit_trace::extend_state::LIST_EXTEND_PORTAL_KEY,
-    ) {
-        Some(jc) => jc,
-        None => {
-            return;
-        }
-    };
-    let jitcode = majit_metainterp::JitCode::from_canonical((*canonical).clone());
-    {
-        let drain_index = jitcode.try_index().unwrap_or(0);
-        let payload = std::sync::Arc::new(pyre_jit_trace::PyJitCode::from_core_degenerate(
-            std::sync::Arc::new(jitcode.clone()),
-            std::ptr::null(),
-            /* has_abort */ false,
-        ));
-        pyre_jit_trace::state::install_build_time_jitcode_at(drain_index, payload);
-    }
+    let jitcode =
+        match ready_portal_mainjitcode(pyre_jit_trace::extend_state::LIST_EXTEND_PORTAL_KEY) {
+            Some(jc) => jc,
+            None => {
+                return;
+            }
+        };
 
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[greenkey_raw, w_iterator, w_list]);
@@ -12338,8 +12288,7 @@ fn drive_list_extend_trace(
     };
     drop(green_pin);
     if matches!(action, BackEdgeAction::StartedTracing) {
-        let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-        driver.arm_close_on_drop(starting_tracing_key);
+        driver.arm_close_on_drop();
     } else {
         driver.restore_parked_outer();
     }
@@ -12854,24 +12803,12 @@ fn drive_filter_trace(
 
     let _exc_scope = crate::call_jit::ResidualExceptionScope::park(false);
     pyre_jit_trace::jitcode_runtime::install_global_build_descr_pool();
-    let canonical = match pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key(
-        pyre_jit_trace::filter_state::FILTER_PORTAL_KEY,
-    ) {
+    let jitcode = match ready_portal_mainjitcode(pyre_jit_trace::filter_state::FILTER_PORTAL_KEY) {
         Some(jc) => jc,
         None => {
             return None;
         }
     };
-    let jitcode = majit_metainterp::JitCode::from_canonical((*canonical).clone());
-    {
-        let drain_index = jitcode.try_index().unwrap_or(0);
-        let payload = std::sync::Arc::new(pyre_jit_trace::PyJitCode::from_core_degenerate(
-            std::sync::Arc::new(jitcode.clone()),
-            std::ptr::null(),
-            /* has_abort */ false,
-        ));
-        pyre_jit_trace::state::install_build_time_jitcode_at(drain_index, payload);
-    }
 
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[callable_greenkey, greenkey_raw, w_iterable, w_predicate]);
@@ -12919,8 +12856,7 @@ fn drive_filter_trace(
     };
     drop(green_pin);
     if matches!(action, BackEdgeAction::StartedTracing) {
-        let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-        driver.arm_close_on_drop(starting_tracing_key);
+        driver.arm_close_on_drop();
     } else {
         driver.restore_parked_outer();
     }
@@ -13385,24 +13321,13 @@ fn drive_unpack_into_trace(
 
     let _exc_scope = crate::call_jit::ResidualExceptionScope::park(false);
     pyre_jit_trace::jitcode_runtime::install_global_build_descr_pool();
-    let canonical = match pyre_jit_trace::jitcode_runtime::portal_jitcode_for_key(
-        pyre_jit_trace::unpack_into_state::UNPACK_INTO_PORTAL_KEY,
-    ) {
-        Some(jc) => jc,
-        None => {
-            return;
-        }
-    };
-    let jitcode = majit_metainterp::JitCode::from_canonical((*canonical).clone());
-    {
-        let drain_index = jitcode.try_index().unwrap_or(0);
-        let payload = std::sync::Arc::new(pyre_jit_trace::PyJitCode::from_core_degenerate(
-            std::sync::Arc::new(jitcode.clone()),
-            std::ptr::null(),
-            /* has_abort */ false,
-        ));
-        pyre_jit_trace::state::install_build_time_jitcode_at(drain_index, payload);
-    }
+    let jitcode =
+        match ready_portal_mainjitcode(pyre_jit_trace::unpack_into_state::UNPACK_INTO_PORTAL_KEY) {
+            Some(jc) => jc,
+            None => {
+                return;
+            }
+        };
 
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[pycode, w_gen, w_list]);
@@ -13450,8 +13375,7 @@ fn drive_unpack_into_trace(
     };
     drop(green_pin);
     if matches!(action, BackEdgeAction::StartedTracing) {
-        let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-        driver.arm_close_on_drop(starting_tracing_key);
+        driver.arm_close_on_drop();
     } else {
         driver.restore_parked_outer();
     }

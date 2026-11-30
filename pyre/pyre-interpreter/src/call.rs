@@ -1999,7 +1999,7 @@ fn call_builtin_code_many_from_roots(root_base: usize, nargs: usize) -> PyResult
     builtin_code_call_positional(rooted[0], &rooted[1..])
 }
 
-fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
+pub fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
     // `gateway.py BuiltinCode.funcrun` is translated with both its code
     // object and `Arguments.arguments_w` live across gateway dispatch.  A
     // collection between the outer `space.call_function` reload and this
@@ -6367,6 +6367,8 @@ fn call_metaclass_with_kwargs(
 
 /// Pack excess positional args into *args tuple, add empty **kwargs dict.
 /// PyPy: `argument.py` `_match_signature` varargs/varkeywords packing.
+/// `argument.py _match_signature` is `@jit.unroll_safe`.
+#[majit_macros::unroll_safe]
 pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyObjectRef> {
     let nparams = (code.arg_count + code.kwonlyarg_count) as usize;
     let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);

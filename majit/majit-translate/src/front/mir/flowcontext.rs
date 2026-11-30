@@ -4417,14 +4417,14 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
-            // A fat `&dyn Trait` formal, return, Call dest, `Unsize`
-            // dest, or field copy of a registered slot has a metadata
-            // shadow so `{data, vtable}` is the pair ABI (`rtuple.py`
-            // `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
-            if !const_byte_str_unsize
-                && (!tyref_is_fat_dyn(&dest.ty, self.llbc)
-                    || self.rvalue_is_dyn_fat_pair(&rvalue, &dest.ty))
-            {
+            // A pair-ABI dest (`len_shadow`) is `{ptr, len}` or
+            // `{data, vtable}` (`rtuple.py` `TupleRepr`;
+            // `rclass.py` `ClassRepr.getvtable`). A field copy of a
+            // fat `&dyn` slot into that dest is the two-word load
+            // (`W_DictMultiObject.get_strategy`). A one-word dest
+            // without a shadow stays one word
+            // (`dyn_trait_field_vtable_slot_reads_the_metadata_word`).
+            if !const_byte_str_unsize {
                 return self.lower_pair_assign(mir_bb, i as usize, rvalue);
             }
         }
@@ -5121,8 +5121,10 @@ impl<'a> Lowering<'a> {
             // the opaque guard can still name it, and so the residual takes
             // the guard's Int word.  Emit the named residual, not both — a
             // second close would truncate an already-rewound stack.
-            // Other drops keep the legacy goto until their glue bodies and
-            // residual callees are available to the translator.
+            // A Drop whose glue is a paired raw owned-root-guard
+            // destructor (`get` then `pop_to` of one receiver field) is
+            // that call (`pyframe.py` `execute_frame` `finally:
+            // executioncontext.leave`). Other glue keeps the legacy goto.
             TermKind::Drop {
                 place,
                 fn_ptr,
@@ -5149,7 +5151,9 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
-                if !handled && bound_vec_header {
+                if !handled
+                    && (bound_vec_header || drop_glue_body_is_available(&place, &fn_ptr, self.llbc))
+                {
                     return self.lower_drop_as_glue_call(
                         mir_bb,
                         place,

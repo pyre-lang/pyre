@@ -2589,7 +2589,7 @@ pub(crate) fn slot_holds_field(slot: &dyn FieldDescr, field: &dyn FieldDescr) ->
         })
     }
 
-    fn explicit_sum_inherits(slot_owner: &str, field_owner: &str, field_name: &str) -> bool {
+    fn explicit_sum_inherits(slot_owner: &str, field_owner: &str) -> bool {
         let (Some((slot_enum, slot_variant)), Some((field_enum, field_variant))) = (
             shelled_sum_owner(slot_owner),
             shelled_sum_owner(field_owner),
@@ -2668,7 +2668,7 @@ pub(crate) fn slot_holds_field(slot: &dyn FieldDescr, field: &dyn FieldDescr) ->
     }
 
     let owners_agree = |slot_owner: &str, field_owner: &str, parent_keys: Option<(u64, u64)>| {
-        explicit_sum_inherits(slot_owner, field_owner, field.field_key())
+        explicit_sum_inherits(slot_owner, field_owner)
             || variant_inherits_enum_tag(slot_owner, field_owner, field.field_key(), parent_keys)
     };
 

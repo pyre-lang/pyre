@@ -3678,6 +3678,13 @@ fn rust_vec_header_substruct_offset(
 /// for `_gckind == 'raw'`. The interior address does not depend on the
 /// field's `get_type_flag`: a FLAG_POINTER `String` slot is still a
 /// substructure address when `taken_by_address` is set.
+///
+/// A positional Tuple intern is `rtuple.py` `TUPLE_TYPE` (`Ptr(GcStruct)`).
+/// `StructLayout::from_type_strings` still spells that layout `_gckind`
+/// `'raw'`, so a `taken_by_address` item would otherwise become
+/// `cast_ptr_to_int` of the Tuple (`rewrite_raw_substruct_address` of
+/// offset 0). The item is a pointer the Tuple holds
+/// (`TupleRepr.getitem` / `InstanceRepr.getfield`).
 fn raw_field_layout_offset(
     field: &FieldDescriptor,
     cc: Option<&crate::call::CallControl>,
@@ -3685,8 +3692,11 @@ fn raw_field_layout_offset(
     if field.vec_part.is_some() {
         return None;
     }
-    let cc = cc?;
     let owner = field.owner_root.as_deref()?;
+    if majit_ir::descr::positional_shape_id(owner).is_some() {
+        return None;
+    }
+    let cc = cc?;
     if let Some(layout) = cc.struct_layout_for(owner)
         && let Some(row) = layout.fields.iter().find(|row| row.name == field.name)
     {
@@ -24488,6 +24498,79 @@ mod tests {
         assert_eq!(
             raw_taken_by_address_offset(&field, Some(&CallControl::new())),
             None
+        );
+        assert_eq!(
+            raw_field_layout_offset(&field, Some(&CallControl::new())),
+            None,
+            "synthesized Tuple layout is not a raw getsubstruct owner"
+        );
+    }
+
+    /// `&tuple.0` of a `TUPLE_TYPE` intern is `TupleRepr.getitem`
+    /// (`getfield` of the item pointer). Offset 0 of the synthesized
+    /// raw layout would `cast_ptr_to_int` the Tuple itself.
+    #[test]
+    fn positional_tuple_item_borrow_keeps_getfield_of_gc_tuple() {
+        use crate::call::CallControl;
+        use crate::model::FieldDescriptor;
+
+        let owner = "Tuple<core::result::Result<*mut u8,i64>,*mut u8>";
+        assert!(majit_ir::descr::positional_shape_id(owner).is_some());
+        let field = FieldDescriptor::new("__pos_0", Some(owner.into())).with_taken_by_address(true);
+        let mut cc = CallControl::new();
+        assert_eq!(raw_field_layout_offset(&field, Some(&cc)), None);
+
+        let mut graph = FunctionGraph::new("borrow_tuple_item");
+        let tup =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.push_inputarg_var(graph.startblock, tup.clone());
+        let item = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: tup,
+                    field,
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(item));
+
+        let out = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = out
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .collect();
+        let item = ops.iter().find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => op.result.clone(),
+            _ => None,
+        });
+        assert!(
+            item.is_some(),
+            "Tuple item borrow stays getfield; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().all(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => false,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => false,
+                _ => true,
+            }),
+            "offset 0 of a Tuple intern must not cast_ptr_to_int; ops={ops:?}"
+        );
+        let item = item.expect("item");
+        assert_ne!(
+            crate::model::FunctionGraph::concretetype_of(&item),
+            crate::codewriter::type_state::ConcreteType::Signed,
+            "the item pointer stays a GC reference; ops={ops:?}"
         );
     }
 

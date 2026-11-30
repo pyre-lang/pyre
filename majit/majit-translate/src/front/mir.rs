@@ -110,8 +110,10 @@
 //!     become `IndirectCall`, and the residue — `unsafe fn` pointers and
 //!     `dyn` receivers the vtable arm could not resolve — uses synthetic
 //!     `Call(__dyn_call)`.
-//!   - `Drop` — pass-through `Goto` (JIT does not model destructor
-//!     semantics).
+//!   - `Drop` — glue whose body (or the `Drop::drop` it calls) does
+//!     `get` then `pop_to` of one receiver field is that call
+//!     (`execute_frame` `finally: executioncontext.leave`); other glue
+//!     stays pass-through `Goto`.
 //!   - `Assert` — strip and forward to the success target.
 //!
 //! ### Constants
@@ -10619,6 +10621,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
 mod shadow_stack_erase;
 pub use shadow_stack_erase::census as shadow_stack_erase_census;
 pub use shadow_stack_erase::erase_named as shadow_stack_erase_named;
+pub(crate) use shadow_stack_erase::retype_paired_raw_owned_root_guard_fields;
 pub use shadow_stack_erase::{
     discover_depth_neutral_fns, discover_stack_fn_effects, discover_stack_leaves_above_fns,
     discover_stack_param_slots_fns, discover_stack_returns_index_fns, discover_stack_sensitive_fns,

@@ -2708,6 +2708,24 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // Tagged `Option<T>::as_ref` / `as_mut` → null-niche
+                // `Option<&T>`: Charon leaves `core::option::Option::as_ref`
+                // Opaque (`call.py guess_call_kind` residual of a funcobj
+                // without a graph). The same disc / payload / null diamond
+                // `lower_rbigint_option_as_deref` already emits.
+                if args.len() == 1
+                    && self.try_lower_tagged_option_as_ref(
+                        mir_bb,
+                        &reg,
+                        first_arg_ty.as_ref(),
+                        &call.dest.ty,
+                        dest_local,
+                        args[0].clone(),
+                        target,
+                    )?
+                {
+                    return Ok(());
+                }
                 // `slice::Iter::copied` on a `Copy` element. The bytearray
                 // slice assign feeds `Vec<u8>::splice` with
                 // `sequence2.iter().copied()`. The adapter's next value is

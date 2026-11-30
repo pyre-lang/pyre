@@ -10102,6 +10102,21 @@ impl<'a> Lowering<'a> {
         let classdef_less =
             adt_node_class_root_identity(owner_node, self.llbc, self.tombstoned_leaves).is_none();
         if classdef_less {
+            // A GC intern field is a pointer the container holds
+            // (`InstanceRepr.getfield`), not `rewrite_op_getsubstruct`.
+            // Offset 0 of that field is the parent address, so
+            // `&(*tuple).0` of a boxed Result would alias the Tuple as
+            // the Result (`cast_ptr_to_int` of a GC pointer).
+            if container_declared_gc(
+                &place.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) == Some(true)
+            {
+                return None;
+            }
             let field_idx = field_projection_index(payload)?;
             let subst = adt_node_type_subst(owner_node, self.llbc);
             let subst = subst_bind_projected_field(

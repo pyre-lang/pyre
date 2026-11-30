@@ -38,7 +38,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v29";
+const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v30";
 /// Retained cache entries, per version. An entry measures ~36 MB -- 32 MB of
 /// it is `jit_metadata.json` -- so eight covers the configurations one checkout
 /// switches between (native/wasm × with/without `pyre-module`, across a few
@@ -2911,12 +2911,17 @@ fn llbc_layout_sidecars() -> Vec<String> {
     if !majit_translate::layout::is_cross_target(&target, &host) {
         return Vec::new();
     }
-    // `pyre-jit` is absent: it has no sidecar (see the extraction driver's
-    // spec for why), so only the object model gets cross-target layouts.
-    // The naming convention lives in `majit_translate::layout` so it stays in
+    // `pyre-jit` has no sidecar (`extract-llbc.py` `layout_targets=()`):
+    // those types are the compiler's own data. Every other `LLBC_CRATES`
+    // member is the object model the walker reads, including
+    // `pyre-module` when that feature is on. Derived from `LLBC_CRATES`
+    // so a crate added there cannot miss its sidecar. The naming
+    // convention lives in `majit_translate::layout` so it stays in
     // lockstep with `auto_discover_workspace_llbc_paths`.
-    ["majit-rlib", "pyre-object", "pyre-interpreter"]
+    LLBC_CRATES
         .iter()
+        .copied()
+        .filter(|crate_name| *crate_name != "pyre-jit")
         .map(|crate_name| majit_translate::layout::layout_sidecar_filename(crate_name, &target))
         .collect()
 }
