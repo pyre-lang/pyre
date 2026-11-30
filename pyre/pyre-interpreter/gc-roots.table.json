@@ -3428,7 +3428,7 @@
       "live": [
         "obj"
       ],
-      "line": 25825,
+      "line": 25858,
       "col": 19
     },
     {
@@ -3443,7 +3443,7 @@
       "live": [
         "obj"
       ],
-      "line": 25867,
+      "line": 25900,
       "col": 12
     },
     {
@@ -3458,7 +3458,7 @@
       "live": [
         "obj"
       ],
-      "line": 25868,
+      "line": 25901,
       "col": 16
     },
     {
@@ -3473,7 +3473,7 @@
       "live": [
         "obj"
       ],
-      "line": 25879,
+      "line": 25912,
       "col": 22
     },
     {
@@ -3488,13 +3488,13 @@
       "live": [
         "obj"
       ],
-      "line": 25942,
+      "line": 25975,
       "col": 15
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::<Impl>::acquire_buffer_w_memoryview",
-      "func_key": "pyre_interpreter::builtins::<Impl>::acquire_buffer_w_memoryview@25992",
+      "func_key": "pyre_interpreter::builtins::<Impl>::acquire_buffer_w_memoryview@26025",
       "fn_ident": "acquire_buffer_w_memoryview",
       "impl_self": "ReadableBuffer",
       "segment": "memoryview_check_released",
@@ -3503,13 +3503,13 @@
       "live": [
         "r_obj"
       ],
-      "line": 25998,
+      "line": 26031,
       "col": 12
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::<Impl>::acquire_made_view",
-      "func_key": "pyre_interpreter::builtins::<Impl>::acquire_made_view@26113",
+      "func_key": "pyre_interpreter::builtins::<Impl>::acquire_made_view@26146",
       "fn_ident": "acquire_made_view",
       "impl_self": "ReadableBuffer",
       "segment": "memoryview_contiguity",
@@ -3518,7 +3518,7 @@
       "live": [
         "r_view"
       ],
-      "line": 26118,
+      "line": 26151,
       "col": 12
     },
     {
@@ -3533,7 +3533,7 @@
       "live": [
         "obj"
       ],
-      "line": 26288,
+      "line": 26321,
       "col": 12
     },
     {
@@ -3548,7 +3548,7 @@
       "live": [
         "obj"
       ],
-      "line": 26289,
+      "line": 26322,
       "col": 16
     },
     {
@@ -3563,7 +3563,7 @@
       "live": [
         "obj"
       ],
-      "line": 26300,
+      "line": 26333,
       "col": 22
     },
     {
@@ -3578,7 +3578,7 @@
       "live": [
         "obj"
       ],
-      "line": 26359,
+      "line": 26392,
       "col": 46
     },
     {
@@ -3593,7 +3593,7 @@
       "live": [
         "obj"
       ],
-      "line": 26378,
+      "line": 26411,
       "col": 12
     },
     {
@@ -3608,7 +3608,7 @@
       "live": [
         "obj"
       ],
-      "line": 26379,
+      "line": 26412,
       "col": 71
     },
     {
@@ -3623,7 +3623,7 @@
       "live": [
         "obj"
       ],
-      "line": 26387,
+      "line": 26420,
       "col": 25
     },
     {
@@ -3638,7 +3638,7 @@
       "live": [
         "obj"
       ],
-      "line": 26388,
+      "line": 26421,
       "col": 25
     },
     {
@@ -3653,7 +3653,7 @@
       "live": [
         "obj"
       ],
-      "line": 26401,
+      "line": 26434,
       "col": 35
     },
     {
@@ -3668,7 +3668,7 @@
       "live": [
         "obj"
       ],
-      "line": 27335,
+      "line": 27368,
       "col": 12
     },
     {
@@ -3683,13 +3683,13 @@
       "live": [
         "obj"
       ],
-      "line": 27336,
+      "line": 27369,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut",
-      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28128",
+      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28161",
       "fn_ident": "call_mut",
       "impl_self": "closure#5",
       "segment": "w_int_new",
@@ -3698,7 +3698,7 @@
       "live": [
         "buffer_type"
       ],
-      "line": 28174,
+      "line": 28207,
       "col": 48
     },
     {
@@ -3713,7 +3713,7 @@
       "live": [
         "value"
       ],
-      "line": 29820,
+      "line": 29853,
       "col": 8
     },
     {
@@ -8644,7 +8644,7 @@
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::__init__",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4482",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4471",
       "fn_ident": "__init__",
       "impl_self": "PyFrame",
       "segment": "alloc_frame_locals_array_clear",
@@ -8653,13 +8653,13 @@
       "live": [
         "outer_func"
       ],
-      "line": 4498,
+      "line": 4487,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::__init__",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4482",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4471",
       "fn_ident": "__init__",
       "impl_self": "PyFrame",
       "segment": "alloc_frame_locals_array",
@@ -8668,13 +8668,13 @@
       "live": [
         "outer_func"
       ],
-      "line": 4500,
+      "line": 4489,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::__init__",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4482",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4471",
       "fn_ident": "__init__",
       "impl_self": "PyFrame",
       "segment": "set_w_globals",
@@ -8683,13 +8683,13 @@
       "live": [
         "outer_func"
       ],
-      "line": 4534,
+      "line": 4523,
       "col": 12
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::fset_f_trace",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::fset_f_trace@6100",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::fset_f_trace@6090",
       "fn_ident": "fset_f_trace",
       "impl_self": "PyFrame",
       "segment": "getorcreate_debug_data",
@@ -8698,7 +8698,7 @@
       "live": [
         "w_trace"
       ],
-      "line": 6105,
+      "line": 6095,
       "col": 20
     },
     {
@@ -10583,7 +10583,7 @@
       "live": [
         "w_dict"
       ],
-      "line": 6903,
+      "line": 6923,
       "col": 20
     },
     {
@@ -10599,7 +10599,7 @@
         "w_dict",
         "w_value"
       ],
-      "line": 6934,
+      "line": 6954,
       "col": 20
     }
   ]

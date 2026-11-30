@@ -103,6 +103,8 @@ PATTERNS = [
      r"unbracketed calls if host malloc collected: (?P<v>\d+) in (?P<w>\d+) fn"),
     ("inserted_by_table",
      r"inserted_by_table: (?P<v>\d+)"),
+    ("annotated_not_inserted",
+     r"annotated_not_inserted: (?P<v>\d+)"),
     ("unresolved_collecting_calls",
      r"counting unresolved dispatch as collecting too: (?P<v>\d+) in (?P<w>\d+) fn"),
     ("tier1_calls",
@@ -123,7 +125,14 @@ PATTERNS = [
 # whose callee is a dispatch seed is a stale frame, not a backlog entry.
 # `tier1_calls` measures zero and is held there with it.  `tier15_calls`, the
 # alias-closed column, was paid down to zero and is now held there.
-INVARIANT_ZERO = ("frame_tier1_calls", "tier1_calls", "tier15_calls")
+# `annotated_not_inserted` is a host-malloc finding on a `#[gc_roots]` fn
+# whose live-set marker does not match the current live set.
+INVARIANT_ZERO = (
+    "frame_tier1_calls",
+    "tier1_calls",
+    "tier15_calls",
+    "annotated_not_inserted",
+)
 
 # A crate with no `PyFrame` (optional modules) skips the frame scan.
 # That is not a liveness skip: `PyObjectRef` was already measured.
@@ -143,6 +152,7 @@ LIVENESS_KEYS = (
     "stale_pins",
     "unbracketed_if_host_malloc_collects",
     "inserted_by_table",
+    "annotated_not_inserted",
     "unresolved_collecting_calls",
     "tier15_unresolved_calls",
 )
@@ -301,7 +311,9 @@ def run_analysis(host_malloc_json: str | None = None) -> dict:
         donors = [path for path in LLBC if path != subject]
         part = parse(run_one(subject, donors, crates, host_malloc_json))
         inserted = part.pop("inserted_by_table", 0)
+        annotated = part.get("annotated_not_inserted", 0)
         print(f"{pathlib.Path(subject).stem}: inserted_by_table: {inserted}")
+        print(f"{pathlib.Path(subject).stem}: annotated_not_inserted: {annotated}")
         got = part if got is None else merge_counts(got, part)
     assert got is not None
     return got
@@ -608,10 +620,15 @@ def compare(got: dict, want: dict) -> int:
     got.pop("base", None)
     for k in INVARIANT_ZERO:
         if got[k] != 0:
-            bad.append(f"{k} is {got[k]}, and this one is held at zero: a live "
-                       f"pointer addressed as a relocatable object across an "
-                       f"unbracketed collecting call is a use-after-move, not "
-                       f"a backlog entry.")
+            if k == "annotated_not_inserted":
+                reason = ("an annotated fn must root exactly the current "
+                          "live set.")
+            else:
+                reason = ("a live pointer addressed as a relocatable object "
+                          "across an unbracketed collecting call is a "
+                          "use-after-move, not a backlog entry.")
+            bad.append(f"{k} is {got[k]}, and this one is held at zero: "
+                       f"{reason}")
     for k in RATCHET:
         if k not in want:
             bad.append(
