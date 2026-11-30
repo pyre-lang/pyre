@@ -7018,9 +7018,13 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd2.handle_jitexc_from_bh = Some(generatorentry_portal_runner);
     d.meta_interp_mut().register_jitdriver_sd(jd2);
     d.meta_interp_mut()
-        .jitdriver_sd_mut(pyre_jit_trace::genentry_state::GENERATORENTRY_JD_INDEX)
-        .expect("generatorentry jitdrivers_sd slot")
-        .mainjitcode_loader = Some(load_genentry_portal_mainjitcode);
+        .jitdriver_sd_mut(
+            pyre_jit_trace::genentry_state::GENERATORENTRY_JD_INDEX,
+            |jd| {
+                jd.mainjitcode_loader = Some(load_genentry_portal_mainjitcode);
+            },
+        )
+        .expect("generatorentry jitdrivers_sd slot");
     // tupleobject.py `hash_driver`: greens `w_type`, reds='auto', no
     // virtualizable. Registered immediately after jd2 so it is
     // `jitdrivers_sd[3]`. Always on (no `PYRE_JD1` gate). The portal
@@ -7032,9 +7036,10 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd3.handle_jitexc_from_bh = Some(tuple_hash_portal_runner);
     d.meta_interp_mut().register_jitdriver_sd(jd3);
     d.meta_interp_mut()
-        .jitdriver_sd_mut(pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX)
-        .expect("tuple.hash jitdrivers_sd slot")
-        .mainjitcode_loader = Some(load_tuple_hash_portal_mainjitcode);
+        .jitdriver_sd_mut(pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX, |jd| {
+            jd.mainjitcode_loader = Some(load_tuple_hash_portal_mainjitcode);
+        })
+        .expect("tuple.hash jitdrivers_sd slot");
     // rlib/jit.py `set_param(driver, 'threshold', n)` on that driver's
     // `jitdriver_sd.warmstate`; `PYRE_JIT` below is `set_param(None, ...)`.
     // `hash_driver` gets no per-driver threshold: it keeps the global one.
@@ -11930,8 +11935,8 @@ fn publish_kind0_descrs_before_trace() {
 }
 
 /// `pyjitpl.py finish_setup`: opcode ids and `all_liveness` before a trace
-/// clones `staticdata`. `op_live` starts at `-1`. A later trace skips this;
-/// `Arc::get_mut` would fail once a clone exists.
+/// runs. `op_live` starts at `-1`. A later trace skips this once the
+/// shared staticdata already holds the ids.
 ///
 /// jd1's merge-point walk reads the ids while taking snapshots, and a
 /// tracing abort copies them into each `BlackholeInterpreter` so a
@@ -11941,7 +11946,7 @@ fn publish_kind0_descrs_before_trace() {
 fn install_build_time_liveness_before_trace(
     meta: &mut majit_metainterp::MetaInterp<crate::jit::state::PyreMeta>,
 ) {
-    if meta.staticdata.op_live >= 0 {
+    if meta.staticdata.op_live() >= 0 {
         return;
     }
     meta.install_liveness_from_build_parts(
@@ -15546,14 +15551,11 @@ fn execute_assembler(
     // guard failure reaches `compile_bridge` from.
     #[cfg(target_arch = "wasm32")]
     {
-        let tripped = driver
-            .meta_interp_mut()
-            .backend_mut()
-            .take_tripped_inlines();
+        let tripped = driver.meta_interp_mut().backend().take_tripped_inlines();
         for tripped in tripped {
             driver
                 .meta_interp_mut()
-                .backend_mut()
+                .backend()
                 .install_pending_inline(tripped);
         }
     }
@@ -15761,14 +15763,15 @@ enum CompileOnceStart {
 
 /// `warmstate.py` `bound_reached` constructs a fresh `MetaInterp` per
 /// attempt; the outer MetaInterp stays another object on the stack.
-/// pyre reuses one driver, so this guard parks the outer attempt on that
-/// object and restores through the same `&mut JitDriver` the nested
+/// Pyre installs that fresh object in the driver's active slot and restores
+/// the suspended outer object through the same `&mut JitDriver` the nested
 /// attempt already holds. Python-portal `compile_and_run_once`, jd0
 /// `drive_portal_metatrace`, jd1 `drive_unpack_iterable_trace`, and jd2
 /// `drive_generatorentry_trace` all start their attempt under this guard.
 struct NestedTraceGuard<'a> {
     driver: &'a mut JitDriver<PyreJitState>,
     parked: bool,
+    restore_walk: bool,
     /// `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
     /// plus dropping the throwaway MetaInterp. Armed once this attempt
     /// has started tracing so every exit (compile, abort, exception,
@@ -15777,8 +15780,8 @@ struct NestedTraceGuard<'a> {
     close_attempt: Option<std::rc::Rc<majit_metainterp::warmstate::BaseJitCell>>,
 }
 
-/// `warmstate.py bound_reached` builds a fresh `MetaInterp`; pyre reuses
-/// one driver, so a nested attempt parks the outer walk on that object.
+/// `warmstate.py bound_reached` builds a fresh `MetaInterp`; pyre installs
+/// the fresh value in the shared driver's active slot for the attempt.
 /// The park touches `JitDriver` / `MetaInterp` methods that live in
 /// unextracted `majit-metainterp` (no ClassDef, no CallRegistry graph) —
 /// the `register_external` analog of those foreign bodies.
@@ -15790,27 +15793,28 @@ pub(crate) fn park_nested_trace_if_tracing(driver: &mut JitDriver<PyreJitState>)
     // the `pyjitpl.py compile_and_run_once` / `handle_guard_failure`
     // `start_tracing` scope. A residual `can_enter_jit` in that window
     // still `bound_reached`s a nested MetaInterp (`warmstate.py`).
-    if !driver.has_live_metainterp_attempt() {
-        return false;
-    }
+    let had_live_attempt = driver.has_live_metainterp_attempt();
     // `virtualizable.py force_now` on TOKEN_TRACING_RESCALL only clears the
     // token: `_opimpl_setfield_vable` / `_opimpl_setarrayitem_vable` already
     // `write_box_at` the live object. After the residual, changed fields are
     // reloaded (`vable_after_residual_call` / `load_fields_from_virtualizable`).
-    pyre_jit_trace::jitcode_dispatch::park_walk_tls();
-    pyre_jit_trace::trace::park_walk_end();
+    if had_live_attempt {
+        pyre_jit_trace::jitcode_dispatch::park_walk_tls();
+        pyre_jit_trace::trace::park_walk_end();
+    }
     driver.park_nested_trace();
-    true
+    had_live_attempt
 }
 
 impl<'a> NestedTraceGuard<'a> {
     // dont_look_inside: nested-trace park; JIT-support, not interpreter code.
     #[majit_macros::dont_look_inside]
     fn enter(driver: &'a mut JitDriver<PyreJitState>) -> Self {
-        let parked = park_nested_trace_if_tracing(driver);
+        let restore_walk = park_nested_trace_if_tracing(driver);
         Self {
             driver,
-            parked,
+            parked: true,
+            restore_walk,
             close_attempt: None,
         }
     }
@@ -15830,8 +15834,11 @@ impl<'a> NestedTraceGuard<'a> {
             return;
         }
         self.driver.restore_nested_trace();
-        pyre_jit_trace::trace::restore_walk_end();
-        pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
+        if self.restore_walk {
+            pyre_jit_trace::trace::restore_walk_end();
+            pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
+            self.restore_walk = false;
+        }
         self.parked = false;
     }
 }
@@ -20328,22 +20335,22 @@ mod tests {
         let staticdata = &driver.meta_interp().staticdata;
         let insns = pyre_jit_trace::jitcode_runtime::insns_opname_to_byte();
 
-        assert_eq!(staticdata.op_live, i32::from(insns["live/"]));
+        assert_eq!(staticdata.op_live(), i32::from(insns["live/"]));
         assert_eq!(
-            staticdata.op_catch_exception,
+            staticdata.op_catch_exception(),
             i32::from(insns["catch_exception/L"])
         );
         assert_eq!(
-            staticdata.op_rvmprof_code,
+            staticdata.op_rvmprof_code(),
             i32::from(insns["rvmprof_code/ii"])
         );
         let published = pyre_jit_trace::state::liveness_handle();
         assert!(
-            staticdata.liveness_info.same_as(&published),
+            staticdata.liveness_info().same_as(&published),
             "driver liveness must be the lock intern_liveness publishes"
         );
         let baked = pyre_jit_trace::jitcode_runtime::all_liveness();
-        let bytes = staticdata.liveness_info.snapshot_vec();
+        let bytes = staticdata.liveness_info().snapshot_vec();
         assert!(
             bytes.len() >= baked.len(),
             "published liveness {} shorter than baked {}",
@@ -20354,17 +20361,20 @@ mod tests {
 
         let mut builder = staticdata.blackholeinterpbuilder.borrow_mut();
         builder.setup_cached_control_opcodes(
-            staticdata.op_live,
-            staticdata.op_catch_exception,
-            staticdata.op_rvmprof_code,
+            staticdata.op_live(),
+            staticdata.op_catch_exception(),
+            staticdata.op_rvmprof_code(),
         );
         let blackhole = builder.acquire_interp();
-        assert_eq!(blackhole.op_live, staticdata.op_live as u8);
+        assert_eq!(blackhole.op_live, staticdata.op_live() as u8);
         assert_eq!(
             blackhole.op_catch_exception,
-            staticdata.op_catch_exception as u8
+            staticdata.op_catch_exception() as u8
         );
-        assert_eq!(blackhole.op_rvmprof_code, staticdata.op_rvmprof_code as u8);
+        assert_eq!(
+            blackhole.op_rvmprof_code,
+            staticdata.op_rvmprof_code() as u8
+        );
         builder.release_interp(blackhole);
     }
 

@@ -5180,17 +5180,18 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
 /// another slot is the fallback.
 fn portal_runner_call_target() -> Option<(i64, majit_ir::DescrRef)> {
     let (driver, _) = crate::driver::try_driver_pair()?;
-    let jds = &driver.meta_interp().staticdata.jitdrivers_sd;
-    let preferred = crate::jitcode_runtime::portal_jitcode()
-        .and_then(|jc| jc.jitdriver_sd())
-        .and_then(|idx| jds.get(idx));
-    let jd = match preferred {
-        Some(jd) if jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some() => jd,
-        _ => jds.iter().find(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
-        })?,
-    };
-    Some((jd.portal_runner_adr, jd.portal_calldescr.clone()?))
+    driver.meta_interp().staticdata.with_jitdrivers_sd(|jds| {
+        let preferred = crate::jitcode_runtime::portal_jitcode()
+            .and_then(|jc| jc.jitdriver_sd())
+            .and_then(|idx| jds.get(idx));
+        let jd = match preferred {
+            Some(jd) if jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some() => jd,
+            _ => jds.iter().find(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })?,
+        };
+        Some((jd.portal_runner_adr, jd.portal_calldescr.clone()?))
+    })
 }
 
 /// Shared preflight for [`loop_callee_portal_call_can_record`] and
@@ -6119,16 +6120,18 @@ fn residualize_via_driver_portal_runner<Sym: WalkSym>(
         let Some((driver, _)) = crate::driver::try_driver_pair() else {
             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
         };
-        let Some(jd) = driver.meta_interp().staticdata.jitdrivers_sd.get(jd_index) else {
+        let Some(Some(runner)) =
+            driver
+                .meta_interp()
+                .staticdata
+                .with_jitdriver_sd(jd_index, |jd| {
+                    let descr = jd.portal_calldescr.clone()?;
+                    (jd.portal_runner_adr != 0).then_some((jd.portal_runner_adr, descr))
+                })
+        else {
             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
         };
-        let Some(descr) = jd.portal_calldescr.clone() else {
-            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
-        };
-        if jd.portal_runner_adr == 0 {
-            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
-        }
-        (jd.portal_runner_adr, descr)
+        runner
     };
     let setup = inline_fnaddr_call_setup_from_fnaddr_descr(
         ctx, pc, fnaddr, descr, int_args, ref_args, float_args,
@@ -13682,7 +13685,13 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // A skeleton walk has no installed driver, so only that diagnostic path
     // falls back to the upstream default.
     let max_unroll_recursion = crate::driver::try_driver_pair()
-        .map(|(driver, _)| driver.meta_interp().memory_manager.max_unroll_recursion() as usize)
+        .map(|(driver, _)| {
+            driver
+                .meta_interp()
+                .staticdata
+                .memory_manager
+                .max_unroll_recursion() as usize
+        })
         .unwrap_or(FBW_DEFAULT_MAX_INLINE_RECURSION);
     let inline_recursion_count =
         fbw_inline_recursion_count(ctx, callee_code_key, is_being_profiled);

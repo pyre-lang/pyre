@@ -30,7 +30,7 @@
 //! use majit_ir::operand::Operand;
 //! use majit_ir::descr::make_finish_descr;
 //!
-//! fn add_one(cpu: &mut dyn Backend, fresh_token: Arc<JitCellToken>) {
+//! fn add_one(cpu: &dyn Backend, fresh_token: Arc<JitCellToken>) {
 //!     let arena = CompileArena::new();
 //!     let x = InputArg::new_int_rc(0);
 //!     let add = OpRc::new(Op::new(OpCode::IntAdd, &[
@@ -61,11 +61,11 @@ use crate::{AsmInfo, Backend, BackendError, JitCellToken, RawExecResult};
 
 /// An eagerly compiled IR unit, tied to the backend that compiled it.
 ///
-/// The exclusive borrow prevents backend replacement or reconfiguration while
-/// this handle is live. The token keeps code and its backend-owned descriptors
-/// alive. Drop the handle to use the backend's lower-level APIs again; retain
-/// a clone of the supplied token if subsequent bridge compilation is needed.
-/// Like the underlying runtime, this handle is execution-thread-affine.
+/// The shared backend borrow is the same CPU object nested compiles reuse.
+/// The token keeps code and its backend-owned descriptors alive. Drop the
+/// handle to use the backend's lower-level APIs again; retain a clone of the
+/// supplied token if subsequent bridge compilation is needed. Like the
+/// underlying runtime, this handle is execution-thread-affine.
 ///
 /// ```compile_fail
 /// use majit_backend::eager::CompiledIr;
@@ -73,7 +73,7 @@ use crate::{AsmInfo, Backend, BackendError, JitCellToken, RawExecResult};
 /// require_send::<CompiledIr<'static>>();
 /// ```
 pub struct CompiledIr<'backend> {
-    backend: &'backend mut dyn Backend,
+    backend: &'backend dyn Backend,
     token: Arc<JitCellToken>,
     input_types: Vec<Type>,
     asm_info: AsmInfo,
@@ -100,7 +100,7 @@ impl<'backend> CompiledIr<'backend> {
     /// tokens must remain alive for compilation and execution. This API is not
     /// an IR verifier or a sandbox for untrusted machine-level operations.
     pub unsafe fn compile(
-        backend: &'backend mut dyn Backend,
+        backend: &'backend dyn Backend,
         token: Arc<JitCellToken>,
         inputargs: &[InputArgRc],
         operations: &[OpRc],

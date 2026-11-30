@@ -2962,19 +2962,21 @@ pub struct WasmBackend {
     /// Lifetime tokens for the blocks recorded above. The host keeps every
     /// instantiated module for as long as this backend can enter it, so the
     /// tokens are held for the backend's life and give `used` back with it.
-    asm_memory_blocks: std::cell::RefCell<Vec<majit_backend::AsmMemoryBlock>>,
-    trace_counter: u64,
+    asm_memory_blocks: majit_gc::rgil::GilCell<Vec<majit_backend::AsmMemoryBlock>>,
+    trace_counter: std::sync::atomic::AtomicU64,
     /// One-shot header PC the metainterp publishes before `compile_loop`.
-    next_header_pc: u64,
+    next_header_pc: std::sync::atomic::AtomicU64,
     /// llmodel.py:64-69 self.vtable_offset.
-    vtable_offset: Option<usize>,
+    /// `usize::MAX` is None.
+    vtable_offset: std::sync::atomic::AtomicUsize,
     /// Byte offset of the class word beside the type word; see
     /// `Backend::set_w_class_offset`.
-    w_class_offset: Option<usize>,
+    /// `usize::MAX` is None.
+    w_class_offset: std::sync::atomic::AtomicUsize,
     /// Test-path `gc_ll_descr`. Dropping the backend uninstalls the TLS
     /// box so a cargo worker thread does not run MiniMark `Drop` at
     /// pthread TLS teardown.
-    gc_box: Option<ActiveGcBox>,
+    gc_box: majit_gc::rgil::GilCell<Option<ActiveGcBox>>,
     /// `compile.py` `make_and_attach_done_descrs` and `pyjitpl.py`
     /// `propagate_exception_descr`. Heap-pinned so a moved `WasmBackend`
     /// keeps the `jf_descr` immediates compiled modules already baked.
@@ -2982,7 +2984,7 @@ pub struct WasmBackend {
     /// Trips recorded while a bridge was running: the owner's `Weak` plus the
     /// slot address. A later drain upgrades the owner and checks the address
     /// is still in that owner's `asmmemmgr_blocks` before dereferencing it.
-    tripped_inlines: RefCell<Vec<(Weak<JitCellToken>, usize)>>,
+    tripped_inlines: majit_gc::rgil::GilCell<Vec<(Weak<JitCellToken>, usize)>>,
 }
 
 /// GC type id of the `JitFrame`. The single registration authority is `eval.rs`
@@ -3311,7 +3313,8 @@ pub fn record_inline_trip(pending_slot: i64) {
     // Membership is not re-checked: this call is still inside the bridge,
     // so the slot cannot have been freed since the read above.
     unsafe {
-        (*backend).tripped_inlines.borrow_mut().push((owner, slot));
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        (*(*backend).tripped_inlines.get()).push((owner, slot));
         (*backend).install_live_pending_inline(slot);
     }
 }
@@ -3653,20 +3656,31 @@ impl WasmBackend {
         WasmBackend {
             cpu_tracker: std::sync::Arc::new(majit_backend::CpuTotalTracker::default()),
             asm_memory_stats: std::sync::Arc::new(majit_backend::AsmMemoryManagerStats::default()),
-            asm_memory_blocks: std::cell::RefCell::new(Vec::new()),
-            trace_counter: 0,
-            next_header_pc: 0,
-            vtable_offset: None,
-            w_class_offset: None,
-            gc_box: None,
+            asm_memory_blocks: majit_gc::rgil::GilCell::new(Vec::new()),
+            trace_counter: std::sync::atomic::AtomicU64::new(0),
+            next_header_pc: std::sync::atomic::AtomicU64::new(0),
+            vtable_offset: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            w_class_offset: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            gc_box: majit_gc::rgil::GilCell::new(None),
             exit_cells: std::sync::Arc::new(failguard::CpuExitCells::new()),
-            tripped_inlines: RefCell::new(Vec::new()),
+            tripped_inlines: majit_gc::rgil::GilCell::new(Vec::new()),
         }
+    }
+
+    #[inline]
+    fn packed_offset(cell: &std::sync::atomic::AtomicUsize) -> Option<usize> {
+        let v = cell.load(Ordering::Relaxed);
+        (v != usize::MAX).then_some(v)
+    }
+
+    #[inline]
+    fn store_packed_offset(cell: &std::sync::atomic::AtomicUsize, offset: Option<usize>) {
+        cell.store(offset.unwrap_or(usize::MAX), Ordering::Relaxed);
     }
 
     /// Active vtable_offset for wasm codegen.
     pub fn vtable_offset(&self) -> Option<usize> {
-        self.vtable_offset
+        Self::packed_offset(&self.vtable_offset)
     }
 
     // `set_next_trace_id` and `set_next_header_pc` are provided via the
@@ -3679,23 +3693,25 @@ impl WasmBackend {
     /// `ActiveGcGuardHooks` so the backend-agnostic optimizer /
     /// blackhole executor reach the live allocator without taking a
     /// wasm dependency.
-    pub fn set_gc_allocator(&mut self, mut gc: Box<dyn majit_gc::GcAllocator>) {
+    pub fn set_gc_allocator(&self, mut gc: Box<dyn majit_gc::GcAllocator>) {
         gc.freeze_types();
         // Drop the previous `ActiveGcBox` first. Assignment would install
         // the replacement and then run the old guard's `Drop`, which
         // `gc_box::clear`s the just-installed allocator.
-        drop(self.gc_box.take());
-        self.gc_box = Some(install_gc_box(gc));
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let gc_box = unsafe { &mut *self.gc_box.get() };
+        drop(gc_box.take());
+        *gc_box = Some(install_gc_box(gc));
     }
 
     /// No-op: present for API parity with the dynasm backend so
     /// backend-agnostic consumers can call it uniformly. The wasm `New`
     /// allocation path is out of scope for the GC-routed-New opt-in.
-    pub fn set_new_via_gc(&mut self, _enabled: bool) {}
+    pub fn set_new_via_gc(&self, _enabled: bool) {}
 
     /// llmodel.py:64-69 self.vtable_offset configuration.
-    pub fn set_vtable_offset(&mut self, offset: Option<usize>) {
-        self.vtable_offset = offset;
+    pub fn set_vtable_offset(&self, offset: Option<usize>) {
+        Self::store_packed_offset(&self.vtable_offset, offset);
     }
 
     /// llsupport/gc.py GcLLDescr_framework
@@ -3727,7 +3743,7 @@ impl WasmBackend {
     /// GUARD_IS_OBJECT / GUARD_SUBCLASS use a different lookup path.
     fn collect_classptr_typeid_table(&self, ops: &[Op]) -> HashMap<i64, u32> {
         let mut table = HashMap::new();
-        if self.vtable_offset.is_some() {
+        if self.vtable_offset().is_some() {
             return table;
         }
         if with_wasm_active_gc(|_| ()).is_none() {
@@ -3798,7 +3814,7 @@ impl WasmBackend {
     /// Run `rewrite.py` then intern the gcref table. Replaces
     /// [`Self::intern_ref_constants`] on the production compile path.
     fn rewrite_ops_for_gc(
-        &mut self,
+        &self,
         ops: Vec<Op>,
         arena: Rc<CompileArena>,
     ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
@@ -3862,7 +3878,8 @@ impl WasmBackend {
     /// Take the merges whose bridges have tripped since the last call, for a
     /// caller with no compiled trace left on the stack.
     pub fn take_tripped_inlines(&self) -> Vec<(Weak<JitCellToken>, usize)> {
-        std::mem::take(&mut *self.tripped_inlines.borrow_mut())
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { std::mem::take(&mut *self.tripped_inlines.get()) }
     }
 
     /// Merge a deferred region into its owner, for a bridge that has been
@@ -3953,7 +3970,8 @@ impl WasmBackend {
                 work.push((addr, item.region, item.remap));
             }
         }
-        let queued = std::mem::take(&mut *self.tripped_inlines.borrow_mut());
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let queued = unsafe { std::mem::take(&mut *self.tripped_inlines.get()) };
         let mut keep = Vec::new();
         let mut extra_addrs = Vec::new();
         for (weak, addr) in queued {
@@ -3975,7 +3993,10 @@ impl WasmBackend {
                 keep.push((weak, addr));
             }
         }
-        self.tripped_inlines.borrow_mut().extend(keep);
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.tripped_inlines.get()).extend(keep);
+        }
         for addr in extra_addrs {
             diag_bump(55);
             // SAFETY: `addr` passed `pending_slot_is_member` above, and this
@@ -4646,7 +4667,10 @@ impl WasmBackend {
         // Both instances remain resident, so account for the replacement block
         // in the same lifetime ledger as an ordinary compiled module.
         let block = self.asm_memory_stats.record_block(code_size, code_size);
-        self.asm_memory_blocks.borrow_mut().push(block);
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.asm_memory_blocks.get()).push(block);
+        }
         if install_handle != 0 && install_handle != old_handle {
             asm_resources.table_slots.push(install_handle);
         }
@@ -4731,9 +4755,10 @@ impl WasmBackend {
 }
 
 // `Backend: Send` (`model.py` AbstractCPU is stored on MetaInterp).
-// The TLS box is not in this struct; its destructor forgets the MiniMark
-// so a thread hop cannot free the nursery on TLS teardown.
-unsafe impl Send for WasmBackend {}
+// Interior mutability is GilCell / atomics, so this type is Send + Sync
+// without an explicit impl. The TLS box is not in this struct; its
+// destructor forgets the MiniMark so a thread hop cannot free the nursery
+// on TLS teardown.
 
 /// Report why a trace cannot be compiled by the wasm backend, or `None` if it
 /// can. Declined traces fall back to the interpreter (correct, unaccelerated)
@@ -5362,23 +5387,23 @@ impl majit_backend::Backend for WasmBackend {
             majit_backend::write_new_with_vtable_header(
                 ptr as *mut u8,
                 vtable,
-                self.vtable_offset,
-                self.w_class_offset,
+                self.vtable_offset(),
+                Self::packed_offset(&self.w_class_offset),
             );
         }
         ptr
     }
 
     fn vtable_offset(&self) -> Option<usize> {
-        self.vtable_offset
+        Self::packed_offset(&self.vtable_offset)
     }
 
     fn w_class_offset(&self) -> Option<usize> {
-        self.w_class_offset
+        Self::packed_offset(&self.w_class_offset)
     }
 
-    fn set_w_class_offset(&mut self, offset: Option<usize>) {
-        self.w_class_offset = offset;
+    fn set_w_class_offset(&self, offset: Option<usize>) {
+        Self::store_packed_offset(&self.w_class_offset, offset);
     }
 
     /// llmodel.py bh_new_array(length, arraydescr).
@@ -5476,7 +5501,7 @@ impl majit_backend::Backend for WasmBackend {
     }
 
     fn compile_loop(
-        &mut self,
+        &self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         token: &JitCellToken,
@@ -5485,7 +5510,7 @@ impl majit_backend::Backend for WasmBackend {
         // at translation. Close before `collect_guard_gc_type_info` reads it.
         majit_gc::ensure_type_registry_closed();
         diag_bump(23);
-        let _header_pc = std::mem::take(&mut self.next_header_pc);
+        let _header_pc = self.next_header_pc.swap(0, Ordering::Relaxed);
         // `x86/assembler.py:514` parity — bump
         // `cpu.tracker.total_compiled_loops` at the same point PyPy
         // creates the `CompiledLoopToken`.
@@ -5596,8 +5621,7 @@ impl majit_backend::Backend for WasmBackend {
         }
 
         self.collect_constants_from_ops(ops);
-        let trace_id = self.trace_counter;
-        self.trace_counter += 1;
+        let trace_id = self.trace_counter.fetch_add(1, Ordering::Relaxed);
         let trace_entry_census =
             alloc_trace_entry_census(trace_id, codegen::entry_dispatch_key_count(ops));
 
@@ -5627,7 +5651,7 @@ impl majit_backend::Backend for WasmBackend {
             arg_producers: rewrite_keep,
             arg_inputargs: codegen::arg_inputargs(&ops_owned),
             inlined_bridges: Vec::new(),
-            vtable_offset: self.vtable_offset,
+            vtable_offset: self.vtable_offset(),
             classptr_to_typeid: typeid_table,
             guard_gc_type_info,
             alloc,
@@ -5804,7 +5828,10 @@ impl majit_backend::Backend for WasmBackend {
         // the token retained for it would charge its bytes for the backend's
         // whole life.
         let block = self.asm_memory_stats.record_block(code_size, code_size);
-        self.asm_memory_blocks.borrow_mut().push(block);
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.asm_memory_blocks.get()).push(block);
+        }
 
         // A peeled loop carries real work before its (last) LABEL — the
         // unrolled first iteration. codegen emits the `loop` at that LABEL, so
@@ -5955,45 +5982,45 @@ impl majit_backend::Backend for WasmBackend {
         })
     }
 
-    fn set_next_trace_id(&mut self, trace_id: u64) {
-        self.trace_counter = trace_id;
+    fn set_next_trace_id(&self, trace_id: u64) {
+        self.trace_counter.store(trace_id, Ordering::Relaxed);
     }
 
     // `make_and_attach_done_descrs` — the FINISH fast path
     // needs the singletons' identity, so this backend takes the attachment
     // instead of the trait's no-op default. The cell address is what a wasm
     // frame stores in `jf_descr` (`CpuExitCells`).
-    fn set_done_with_this_frame_descr_void(&mut self, descr: Arc<dyn majit_ir::Descr>) {
+    fn set_done_with_this_frame_descr_void(&self, descr: Arc<dyn majit_ir::Descr>) {
         self.exit_cells
             .attach_finish(failguard::FINISH_EXIT_INDEX_VOID, descr);
     }
 
-    fn set_done_with_this_frame_descr_int(&mut self, descr: Arc<dyn majit_ir::Descr>) {
+    fn set_done_with_this_frame_descr_int(&self, descr: Arc<dyn majit_ir::Descr>) {
         self.exit_cells
             .attach_finish(failguard::FINISH_EXIT_INDEX_INT, descr);
     }
 
-    fn set_done_with_this_frame_descr_ref(&mut self, descr: Arc<dyn majit_ir::Descr>) {
+    fn set_done_with_this_frame_descr_ref(&self, descr: Arc<dyn majit_ir::Descr>) {
         self.exit_cells
             .attach_finish(failguard::FINISH_EXIT_INDEX_REF, descr);
     }
 
-    fn set_done_with_this_frame_descr_float(&mut self, descr: Arc<dyn majit_ir::Descr>) {
+    fn set_done_with_this_frame_descr_float(&self, descr: Arc<dyn majit_ir::Descr>) {
         self.exit_cells
             .attach_finish(failguard::FINISH_EXIT_INDEX_FLOAT, descr);
     }
 
-    fn set_exit_frame_with_exception_descr_ref(&mut self, descr: Arc<dyn majit_ir::Descr>) {
+    fn set_exit_frame_with_exception_descr_ref(&self, descr: Arc<dyn majit_ir::Descr>) {
         self.exit_cells
             .attach_finish(failguard::FINISH_EXIT_INDEX_EXC, descr);
     }
 
-    fn set_propagate_exception_descr(&mut self, descr: Arc<dyn majit_ir::Descr>) {
+    fn set_propagate_exception_descr(&self, descr: Arc<dyn majit_ir::Descr>) {
         self.exit_cells.attach_propagate(descr);
     }
 
-    fn set_next_header_pc(&mut self, header_pc: u64) {
-        self.next_header_pc = header_pc;
+    fn set_next_header_pc(&self, header_pc: u64) {
+        self.next_header_pc.store(header_pc, Ordering::Relaxed);
     }
 
     fn bridge_decline_is_terminal(&self) -> bool {
@@ -6015,7 +6042,7 @@ impl majit_backend::Backend for WasmBackend {
     }
 
     fn compile_bridge(
-        &mut self,
+        &self,
         fail_descr: &dyn FailDescr,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
@@ -6423,7 +6450,7 @@ impl majit_backend::Backend for WasmBackend {
             // which is what the trace-entry census counts.
             // By value: the id this compile will take, which the eager arm
             // below consumes before the last `decline` call is out of scope.
-            let bridge_trace_id = self.trace_counter;
+            let bridge_trace_id = self.trace_counter.load(Ordering::Relaxed);
             // Direct position in `fail_descrs`, or the merged-stream ordinal of
             // the same descr once the parent region is attached.
             let merged_source_fail_index = if is_direct {
@@ -6617,7 +6644,7 @@ impl majit_backend::Backend for WasmBackend {
                             source_fail_index: merged_fail_index,
                             external_jump: region_external.clone(),
                             outside_loop,
-                            trace_id: self.trace_counter,
+                            trace_id: self.trace_counter.load(Ordering::Relaxed),
                             inputargs: inputargs.iter().cloned().collect(),
                             ops: ops_owned.clone(),
                             arg_producers: rewrite_keep.clone(),
@@ -6627,7 +6654,7 @@ impl majit_backend::Backend for WasmBackend {
                             arena: Rc::clone(&arena),
                         };
                         if self.install_inline_region(&owner, region) {
-                            self.trace_counter += 1;
+                            self.trace_counter.fetch_add(1, Ordering::Relaxed);
                             if let Some(table) = gc_table {
                                 Self::register_gc_table(original_token, table);
                             }
@@ -6659,8 +6686,7 @@ impl majit_backend::Backend for WasmBackend {
         }
 
         self.collect_constants_from_ops(ops);
-        let trace_id = self.trace_counter;
-        self.trace_counter += 1;
+        let trace_id = self.trace_counter.fetch_add(1, Ordering::Relaxed);
         let trace_entry_census =
             alloc_trace_entry_census(trace_id, codegen::entry_dispatch_key_count(ops));
 
@@ -6754,7 +6780,7 @@ impl majit_backend::Backend for WasmBackend {
             arg_producers: rewrite_keep,
             arg_inputargs: codegen::arg_inputargs(&ops_owned),
             inlined_bridges: Vec::new(),
-            vtable_offset: self.vtable_offset,
+            vtable_offset: self.vtable_offset(),
             classptr_to_typeid: typeid_table,
             guard_gc_type_info,
             alloc,
@@ -7019,7 +7045,10 @@ impl majit_backend::Backend for WasmBackend {
         // `asmmemmgr.py:37`, as in `compile_loop` above: a bridge's module is a
         // block of its own.
         let block = self.asm_memory_stats.record_block(code_size, code_size);
-        self.asm_memory_blocks.borrow_mut().push(block);
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.asm_memory_blocks.get()).push(block);
+        }
 
         Ok(AsmInfo {
             code_addr: 0,
@@ -7384,7 +7413,7 @@ impl majit_backend::Backend for WasmBackend {
         crate::jit_exc_clear();
     }
 
-    fn free_loop(&mut self, token: &JitCellToken) {
+    fn free_loop(&self, token: &JitCellToken) {
         // `llmodel.py` `AbstractLLCPU.free_loop_and_bridges`. Dropping
         // `asmmemmgr_blocks` releases this loop's wasm resources, including
         // the CALL_ASSEMBLER cell whose address is `_ll_function_addr`.
@@ -7667,7 +7696,7 @@ mod tests {
     ) -> (WasmBackend, JitCellToken, Rc<CompileArena>) {
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         let token = JitCellToken::new(token_number as i64);
         let label = majit_ir::make_loop_target_descr(token_number, false);
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -7753,10 +7782,10 @@ mod tests {
         });
         release::push_resources(&token, resources);
         let backend = WasmBackend::new();
-        backend
-            .tripped_inlines
-            .borrow_mut()
-            .push((std::sync::Arc::downgrade(&token), slot));
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*backend.tripped_inlines.get()).push((std::sync::Arc::downgrade(&token), slot));
+        }
         token.compiled_loop_token_expect().free_loop_and_bridges();
 
         let before = bridge_diag(55);
@@ -7778,7 +7807,7 @@ mod tests {
         let _compile_guard = failguard::lock_cpu();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         let token = JitCellToken::new(9_910_001);
         let label = majit_ir::make_loop_target_descr(70, false);
         let label_kept = label.clone();
@@ -7931,7 +7960,7 @@ mod tests {
         let _compile_guard = failguard::lock_cpu();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let token = JitCellToken::new(9_910_101);
         let label = majit_ir::make_loop_target_descr(80, false);
@@ -8045,7 +8074,7 @@ mod tests {
         let _compile_guard = failguard::lock_cpu();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         let token = std::sync::Arc::new(JitCellToken::new(9_910_401));
         let clt = token.compiled_loop_token_expect();
         clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
@@ -8441,7 +8470,7 @@ mod tests {
     #[test]
     fn straightline_trace_defers_host_module_until_execution() {
         let _compile_guard = failguard::lock_cpu();
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         let token = JitCellToken::new(1);
         let finish = Op::new(majit_ir::OpCode::Finish, &[]);
         finish.pos().set(majit_ir::OpRef::void_op(0));
@@ -8691,7 +8720,7 @@ mod tests {
         let _compile_guard = failguard::lock_cpu();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         let token = JitCellToken::new(9_900_071);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let finish = majit_ir::Op::new(
@@ -8766,7 +8795,7 @@ mod tests {
         let int_vtable: usize = 0x3333_4400;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, int_vtable, int_tid);
 
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let resolved = backend.get_typeid_from_classptr_if_gcremovetypeptr(int_vtable);
@@ -8802,7 +8831,7 @@ mod tests {
         let mut gc = MiniMarkGC::new();
         let tid = gc.register_type(TypeInfo::simple(16));
         let obj = majit_gc::GcAllocator::alloc_oldgen_typed(&mut gc, tid, 16);
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let tag = majit_gc::FinalizerQueueTag {
@@ -8833,7 +8862,7 @@ mod tests {
         let type_id = gc.register_type(TypeInfo::simple(16));
         let root = gc.alloc_with_type(type_id, 16);
         unsafe { *(root.0 as *mut u64) = 0xA11C_E701 };
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let constant = majit_ir::Op::new(
@@ -8880,7 +8909,7 @@ mod tests {
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let gc = MiniMarkGC::new();
-        let mut backend = WasmBackend::new();
+        let backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);

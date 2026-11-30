@@ -115,30 +115,39 @@ pub struct SingleFrameBlackholeResult {
 /// so a resume pays one `Arc` clone rather than one `BhCallDescr` per driver.
 fn bh_jitdrivers_sd(
     metainterp_sd: &crate::pyjitpl::MetaInterpStaticData,
-) -> &std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-    let table = metainterp_sd
-        .bh_jitdrivers_sd
-        .get_or_init(|| build_bh_jitdrivers_sd(metainterp_sd));
-    debug_assert!(
-        table.len() == metainterp_sd.jitdrivers_sd.len()
-            && table
-                .iter()
-                .zip(&metainterp_sd.jitdrivers_sd)
-                .all(|(bh, jd)| {
-                    bh.portal_runner_ptr.map_or(0, |f| f as usize as i64) == jd.portal_runner_adr
-                        && bh.result_type as u8 == bh_return_type(jd.result_type) as u8
-                }),
-        "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
-         `finish_setup_descrs_for_jitdrivers`"
-    );
-    table
+) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
+    metainterp_sd.bh_jitdrivers_sd()
 }
 
 impl crate::pyjitpl::MetaInterpStaticData {
     /// `metainterp_sd.jitdrivers_sd` in the blackhole's row type, indexed by
     /// `jdindex` like the static data it is cast from.
-    pub fn bh_jitdrivers_sd(&self) -> &std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-        bh_jitdrivers_sd(self)
+    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
+    pub fn bh_jitdrivers_sd(&self) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
+        let existing = {
+            let cell = unsafe { &*self.bh_jitdrivers_sd.get() };
+            cell.clone()
+        };
+        if let Some(table) = existing {
+            debug_assert!(
+                self.with_jitdrivers_sd(|jds| {
+                    table.len() == jds.len()
+                        && table.iter().zip(jds.iter()).all(|(bh, jd)| {
+                            bh.portal_runner_ptr.map_or(0, |f| f as usize as i64)
+                                == jd.portal_runner_adr
+                                && bh.result_type as u8 == bh_return_type(jd.result_type) as u8
+                        })
+                }),
+                "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
+                 `finish_setup_descrs_for_jitdrivers`"
+            );
+            return table;
+        }
+        let built = build_bh_jitdrivers_sd(self);
+        unsafe {
+            *self.bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
+        }
+        built
     }
 }
 
@@ -155,30 +164,31 @@ fn bh_return_type(result_type: majit_ir::Type) -> crate::blackhole::BhReturnType
 fn build_bh_jitdrivers_sd(
     metainterp_sd: &crate::pyjitpl::MetaInterpStaticData,
 ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-    metainterp_sd
-        .jitdrivers_sd
-        .iter()
-        .map(|jd| {
-            let result_type = bh_return_type(jd.result_type);
-            let portal_runner_ptr = (jd.portal_runner_adr != 0).then(|| unsafe {
-                std::mem::transmute::<usize, extern "C" fn(i64, i64, i64, i64, i64) -> i64>(
-                    jd.portal_runner_adr as usize,
-                )
-            });
-            let mainjitcode_calldescr = jd
-                .portal_calldescr
-                .as_ref()
-                .and_then(|descr| descr.as_call_descr())
-                .map(majit_jitcode::jitcode::BhCallDescr::from_call_descr)
-                .unwrap_or_default();
-            crate::blackhole::BhJitDriverSd {
-                result_type,
-                portal_runner_ptr,
-                mainjitcode_calldescr,
-                handle_jitexc_from_bh: jd.handle_jitexc_from_bh,
-            }
-        })
-        .collect()
+    // GilCell borrow ends before return; this map must not run Python, release the GIL, or re-enter the JIT.
+    metainterp_sd.with_jitdrivers_sd(|jds| {
+        jds.iter()
+            .map(|jd| {
+                let result_type = bh_return_type(jd.result_type);
+                let portal_runner_ptr = (jd.portal_runner_adr != 0).then(|| unsafe {
+                    std::mem::transmute::<usize, extern "C" fn(i64, i64, i64, i64, i64) -> i64>(
+                        jd.portal_runner_adr as usize,
+                    )
+                });
+                let mainjitcode_calldescr = jd
+                    .portal_calldescr
+                    .as_ref()
+                    .and_then(|descr| descr.as_call_descr())
+                    .map(majit_jitcode::jitcode::BhCallDescr::from_call_descr)
+                    .unwrap_or_default();
+                crate::blackhole::BhJitDriverSd {
+                    result_type,
+                    portal_runner_ptr,
+                    mainjitcode_calldescr,
+                    handle_jitexc_from_bh: jd.handle_jitexc_from_bh,
+                }
+            })
+            .collect()
+    })
 }
 
 /// Pick the `bh.virtualizable_info` pointer to seed at a guard-failure deopt, or
@@ -378,7 +388,7 @@ pub fn drive_single_frame_blackhole(
             virtualizable_ptr = packed_ref_roots[index];
         }
 
-        builder.setup_jitdrivers_sd(std::sync::Arc::clone(bh_jitdrivers_sd(metainterp_sd)));
+        builder.setup_jitdrivers_sd(bh_jitdrivers_sd(metainterp_sd));
         builder.acquire_interp()
     };
     if let Some(banks) = abort_banks.as_ref() {
@@ -549,9 +559,9 @@ pub fn drive_multi_frame_blackhole<P: crate::blackhole::BlackholeInterpPool>(
 
     builder.with_builder(|builder| {
         builder.setup_cached_control_opcodes(
-            metainterp_sd.op_live,
-            metainterp_sd.op_catch_exception,
-            metainterp_sd.op_rvmprof_code,
+            metainterp_sd.op_live(),
+            metainterp_sd.op_catch_exception(),
+            metainterp_sd.op_rvmprof_code(),
         );
         if let Some(banks) = abort_banks.as_mut() {
             for ((frame_index, color), forwarded) in ref_locations
@@ -574,9 +584,8 @@ pub fn drive_multi_frame_blackhole<P: crate::blackhole::BlackholeInterpPool>(
             last_exc_value = packed_ref_roots[index];
         }
 
-        builder.setup_jitdrivers_sd(
-            jitdrivers_sd.unwrap_or_else(|| std::sync::Arc::clone(bh_jitdrivers_sd(metainterp_sd))),
-        );
+        builder
+            .setup_jitdrivers_sd(jitdrivers_sd.unwrap_or_else(|| bh_jitdrivers_sd(metainterp_sd)));
     });
 
     let abort_banks_shared = abort_banks.as_deref();
@@ -1995,11 +2004,17 @@ struct PortalEntryCaptures {
 /// Manages the tracing/compilation lifecycle for a single jitdriver.
 /// PyPy names: JitDriver(greens=[...], reds=[...], is_recursive=True).
 pub struct JitDriver<S: JitState> {
-    meta: MetaInterp<S::Meta>,
+    meta: Box<MetaInterp<S::Meta>>,
+    /// Suspended outer MetaInterps.  `warmstate.py bound_reached` and
+    /// `compile.py _trace_and_compile_from_bridge` construct a fresh
+    /// `MetaInterp` and leave the outer object on the native call stack.
+    /// Rust keeps the same ownership shape explicitly because callbacks
+    /// re-enter through the process-global driver.
+    suspended_meta_interps: Vec<Box<MetaInterp<S::Meta>>>,
     sym: Option<Box<S::Sym>>,
-    /// Driver-owned per-attempt fields stacked with
-    /// [`MetaInterp::park_attempt`]. `sym` is boxed so a merge_point
-    /// `&mut S::Sym` into the outer heap allocation stays valid.
+    /// Driver-owned per-attempt fields stacked beside the suspended fresh
+    /// MetaInterp. `sym` is boxed so a merge_point `&mut S::Sym` into the
+    /// outer heap allocation stays valid.
     parked_driver_traces: Vec<ParkedDriverTrace<S>>,
     /// pyjitpl.py reached_loop_header direct compile_trace parity.
     /// The frontend decides whether to call compile_trace(); the driver only
@@ -2093,6 +2108,12 @@ pub struct JitDriver<S: JitState> {
     /// JitCode itself, so this driver stores only the slot; `None` until
     /// `register_dispatch_jitcode` runs.
     portal_jd_index: Option<usize>,
+    /// Portal `jd.mainjitcode` owned by this driver so
+    /// [`Self::dispatch_jitcode`] can return `&Arc` without borrowing
+    /// `MetaInterpStaticData.jitdrivers_sd` (a GilCell). Filled by
+    /// `register_dispatch_jitcode` / `install_extracted_portal_jitcode`,
+    /// or on first read from `mainjitcode_of` when only a loader is bound.
+    portal_mainjitcode: std::cell::OnceCell<std::sync::Arc<crate::jitcode::JitCode>>,
     /// This driver's payload for the process-global `frame_value_count` store,
     /// built once by `register_dispatch_jitcode`. `None` until then.
     state_field_fvc: Option<StateFieldFvcData>,
@@ -2142,8 +2163,8 @@ pub struct JitDriver<S: JitState> {
     liveness_cache: crate::pyjitpl::LivenessCache,
 }
 
-/// Driver half of a parked nested-trace attempt. Lives next to
-/// [`crate::pyjitpl::ParkedTraceAttempt`] on the MetaInterp.
+/// Driver-side per-attempt state suspended beside the boxed outer
+/// `MetaInterp`.
 struct ParkedDriverTrace<S: JitState> {
     sym: Option<Box<S::Sym>>,
     compile_trace_success: bool,
@@ -2228,10 +2249,13 @@ impl SavedVablePtr {
 }
 
 impl<S: JitState> JitDriver<S> {
-    /// `warmstate.py` `bound_reached`: a nested `MetaInterp` run parks the
-    /// outer attempt so its history/framestack/sym stay intact.
+    /// `warmstate.py` `bound_reached` / `compile.py
+    /// _trace_and_compile_from_bridge`: install a fresh `MetaInterp` for the
+    /// new attempt and suspend the complete outer object.
     pub fn park_nested_trace(&mut self) {
-        self.meta.park_attempt();
+        let fresh = self.meta.new_for_attempt();
+        let outer = std::mem::replace(&mut self.meta, Box::new(fresh));
+        self.suspended_meta_interps.push(outer);
         self.parked_driver_traces.push(ParkedDriverTrace {
             sym: self.sym.take(),
             compile_trace_success: std::mem::take(&mut self.compile_trace_success),
@@ -2249,7 +2273,10 @@ impl<S: JitState> JitDriver<S> {
 
     /// Restore the outer attempt parked by [`Self::park_nested_trace`].
     pub fn restore_nested_trace(&mut self) {
-        self.meta.restore_attempt();
+        let Some(outer) = self.suspended_meta_interps.pop() else {
+            return;
+        };
+        self.meta = outer;
         let Some(parked) = self.parked_driver_traces.pop() else {
             return;
         };
@@ -2606,7 +2633,8 @@ impl<S: JitState> JitDriver<S> {
             meta.set_virtualizable_info(info);
         }
         JitDriver {
-            meta,
+            meta: Box::new(meta),
+            suspended_meta_interps: Vec::new(),
             sym: None,
             parked_driver_traces: Vec::new(),
             compile_trace_success: false,
@@ -2625,6 +2653,7 @@ impl<S: JitState> JitDriver<S> {
             // that held one is not a live box after the guard.
             blackhole_allocator: Some(Box::new(crate::resume::LlmodelBlackholeAllocator)),
             portal_jd_index: None,
+            portal_mainjitcode: std::cell::OnceCell::new(),
             state_field_fvc: None,
             state_field_layout: crate::blackhole::StateFieldLayout::default(),
             portal_entry: PortalEntryCaptures {
@@ -2680,9 +2709,9 @@ impl<S: JitState> JitDriver<S> {
     /// `majit_jitcode::codewriter::assembler::Assembler`,
     /// register the canonical
     /// `__JitMeta::canonical_liveness_slots()` triple via
-    /// `Assembler::_encode_liveness`, then pass `&asm` here.  The
-    /// single-owner `Arc::get_mut` invariant (`MetaInterp::finish_setup`)
-    /// applies — call before the first trace.
+    /// `Assembler::_encode_liveness`, then pass `&asm` here.
+    /// Shared staticdata is mutated in place
+    /// (`pyjitpl.py MetaInterpStaticData.finish_setup`).
     pub fn install_canonical_liveness(
         &mut self,
         asm: &majit_jitcode::codewriter::assembler::Assembler,
@@ -2773,10 +2802,14 @@ impl<S: JitState> JitDriver<S> {
         // stopping at its root.  Translation-side jitcodes get it from
         // `codewriter.rs`'s `make_jitcodes`; this is the macro frontend's equivalent.
         dispatch_arc.set_jitdriver_sd(portal_jd_index);
+        let _ = self
+            .portal_mainjitcode
+            .set(std::sync::Arc::clone(&dispatch_arc));
         self.meta
-            .jitdriver_sd_mut(portal_jd_index)
-            .expect("register_dispatch_jitcode: this driver's jitdrivers_sd slot is vacant")
-            .mainjitcode = Some(dispatch_arc);
+            .jitdriver_sd_mut(portal_jd_index, |jd| {
+                jd.mainjitcode = Some(dispatch_arc);
+            })
+            .expect("register_dispatch_jitcode: this driver's jitdrivers_sd slot is vacant");
         self.portal_jd_index = Some(portal_jd_index);
         // warmspot.py:281-282 `metainterp_sd.jitcodes = make_jitcodes()` — the
         // drained list is owned by the staticdata, which is what `resume.py:1051`
@@ -2786,8 +2819,8 @@ impl<S: JitState> JitDriver<S> {
         // Publish the registry + packed liveness for the stateless global
         // `frame_value_count` decode. `install_canonical_liveness` ran just
         // before this call, so staticdata carries the final liveness buffer.
-        let all_liveness = self.meta_interp().staticdata.liveness_info.snapshot_vec();
-        let op_live = self.meta_interp().staticdata.op_live as u8;
+        let all_liveness = self.meta_interp().staticdata.liveness_info().snapshot_vec();
+        let op_live = self.meta_interp().staticdata.op_live() as u8;
         let data = StateFieldFvcData {
             epoch: STATE_FIELD_FVC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             jitcodes: std::sync::Arc::new(registry),
@@ -2803,7 +2836,12 @@ impl<S: JitState> JitDriver<S> {
     /// called; upstream has no such window, since `call.py grab_initial_jitcodes` assigns
     /// every driver's `mainjitcode` before the metainterp ever runs.
     pub fn dispatch_jitcode(&self) -> Option<&std::sync::Arc<crate::jitcode::JitCode>> {
-        self.meta.mainjitcode_of(self.portal_jd_index?)
+        if let Some(jc) = self.portal_mainjitcode.get() {
+            return Some(jc);
+        }
+        let jitcode = self.meta.mainjitcode_of(self.portal_jd_index?)?;
+        let _ = self.portal_mainjitcode.set(jitcode);
+        self.portal_mainjitcode.get()
     }
 
     /// `call.py grab_initial_jitcodes` for a portal the build-time table
@@ -2815,10 +2853,12 @@ impl<S: JitState> JitDriver<S> {
     ) {
         let portal_jd_index = self.index().unwrap_or(0);
         jitcode.set_jitdriver_sd(portal_jd_index);
+        let _ = self.portal_mainjitcode.set(std::sync::Arc::clone(&jitcode));
         self.meta
-            .jitdriver_sd_mut(portal_jd_index)
-            .expect("install_extracted_portal_jitcode: jitdrivers_sd slot is vacant")
-            .mainjitcode = Some(jitcode);
+            .jitdriver_sd_mut(portal_jd_index, |jd| {
+                jd.mainjitcode = Some(jitcode);
+            })
+            .expect("install_extracted_portal_jitcode: jitdrivers_sd slot is vacant");
         self.portal_jd_index = Some(portal_jd_index);
     }
 
@@ -2831,9 +2871,10 @@ impl<S: JitState> JitDriver<S> {
     ) {
         let portal_jd_index = self.index().unwrap_or(0);
         self.meta
-            .jitdriver_sd_mut(portal_jd_index)
-            .expect("install_extracted_portal_jitcode_loader: jitdrivers_sd slot is vacant")
-            .mainjitcode_loader = Some(loader);
+            .jitdriver_sd_mut(portal_jd_index, |jd| {
+                jd.mainjitcode_loader = Some(loader);
+            })
+            .expect("install_extracted_portal_jitcode_loader: jitdrivers_sd slot is vacant");
         self.portal_jd_index = Some(portal_jd_index);
     }
 
@@ -2954,8 +2995,8 @@ impl<S: JitState> JitDriver<S> {
         else {
             return false;
         };
-        let liveness = self.meta.staticdata.liveness_info.snapshot_arc();
-        let op_live = self.meta.staticdata.op_live as u8;
+        let liveness = self.meta.staticdata.liveness_info().snapshot_arc();
+        let op_live = self.meta.staticdata.op_live() as u8;
         let rebuilt = self.meta.rebuild_portal_framestack_from_resumedata(
             &resume_data.frames,
             fail_values,
@@ -3067,12 +3108,12 @@ impl<S: JitState> JitDriver<S> {
         // `jd.index_of_virtualizable` on the very object the table holds — so
         // declaring after registration stays a supported order here too, and
         // the registered copy is brought along rather than left behind.
-        if let Some(index) = registered_index
-            && let Some(registered) = self.meta.jitdriver_sd_mut(index)
-        {
-            registered.virtualizable = Some(virtualizable.to_string());
-            registered.flat_entry = Some(contract);
-            registered.index_of_virtualizable = contract.index_of_virtualizable as i32;
+        if let Some(index) = registered_index {
+            self.meta.jitdriver_sd_mut(index, |registered| {
+                registered.virtualizable = Some(virtualizable.to_string());
+                registered.flat_entry = Some(contract);
+                registered.index_of_virtualizable = contract.index_of_virtualizable as i32;
+            });
         }
     }
 
@@ -3227,21 +3268,26 @@ impl<S: JitState> JitDriver<S> {
         jd: JitDriverStaticData,
         preinstalled_index: Option<usize>,
     ) -> usize {
-        let crate::pyjitpl::MetaInterp {
-            staticdata,
-            backend,
-            ..
-        } = &mut self.meta;
-        let sd_mut = std::sync::Arc::get_mut(staticdata)
-            .expect("MetaInterpStaticData must be uniquely owned at register_descriptor time");
-        let idx = match preinstalled_index {
-            Some(index) => sd_mut.preinstall_jitdriver_sd(jd, index, backend.as_mut()),
-            None => sd_mut.register_jitdriver_sd(jd, backend.as_mut()),
+        let idx = {
+            let crate::pyjitpl::MetaInterp {
+                staticdata,
+                backend,
+                ..
+            } = self.meta.as_mut();
+            match preinstalled_index {
+                Some(index) => staticdata.preinstall_jitdriver_sd(jd, index, &**backend),
+                None => staticdata.register_jitdriver_sd(jd, &**backend),
+            }
         };
         // Mirror onto self.descriptor so JitDriver::index() returns Some(idx)
         // — A.3.1a's accessor reads through descriptor, not the
         // staticdata Vec, so the stamped clone must live on the driver too.
-        self.descriptor = Some(sd_mut.jitdrivers_sd[idx].clone());
+        self.descriptor = Some(
+            self.meta
+                .staticdata
+                .jitdriver_sd(idx)
+                .expect("register_descriptor: slot just written"),
+        );
         self.descriptor_cache = None;
         // warmspot.py `make_enter_functions`: the driver's `warmstate`
         // exists from registration on.
@@ -3285,22 +3331,23 @@ static JITFRAME_GC_INSTALLED: majit_gc::rgil::GilCell<core::cell::Cell<bool>> =
 ///
 /// RPython's `gc_ll_descr.malloc_jitframe` allocates every entry frame as a
 /// typed GC object. The interpreter's compiled tier constructs no heap object
-/// yet, so its collector needs exactly that one type. Installation is once for
-/// the process-global backend. When `gc_sync::is_initialized` is already true,
-/// this installs nothing and lets the process collector serve.
+/// yet, so its collector needs exactly that one type. The backend is
+/// process-global, so its collector is too: one `gc_sync` singleton serves
+/// every thread that later runs the JIT, as RPython's one `gc_ll_descr` does.
+/// A per-thread box would leave a later thread without a collector.
+/// When `gc_sync::is_initialized` is already true, this installs nothing and
+/// lets the process collector serve.
 #[cfg(all(not(target_arch = "wasm32"), feature = "gc_box"))]
 pub fn install_jitframe_gc<S: JitState>(driver: &mut JitDriver<S>) {
     JITFRAME_GC_INSTALLED.with(|installed| {
         if installed.get() {
             return;
         }
-        // Backend trampolines prefer their active box over `gc_sync`'s process
-        // collector (`store_singleton`). Skip the box when that collector is
-        // already installed.
         if !majit_gc::gc_sync::is_initialized() {
             let mut gc = majit_gc::collector::MiniMarkGC::new();
             crate::register_active_backend_jitframe_gc_type(&mut gc);
-            driver.set_gc_allocator(Box::new(gc));
+            majit_gc::gc_sync::store_singleton(Box::new(gc));
+            driver.meta.backend_mut().install_gc_standalone();
         }
         installed.set(true);
     });
@@ -3666,7 +3713,7 @@ impl<S: JitState> JitDriver<S> {
         // pyre keeps it on the interpreter, so the chain — and any child
         // `interpret_unresolved_inline_call` clones from it — must carry the
         // driver's `virtualizable_info` rather than the null resume seed.
-        let vinfo_held = self.meta.virtualizable_info().cloned();
+        let vinfo_held = self.meta.virtualizable_info();
         let vinfo_ptr = vinfo_held
             .as_ref()
             .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
@@ -3892,9 +3939,10 @@ impl<S: JitState> JitDriver<S> {
                 }
                 writeback(state, usize::MAX);
                 self.meta.single_pass_finish = true;
+                let portal = self.dispatch_jitcode();
                 Some(PortalResume::DoneWithThisFrame(Some(
                     greens_from_blackhole_registers(
-                        self.dispatch_jitcode().map(|jc| jc.as_ref()),
+                        portal.map(|jc| jc.as_ref()),
                         terminal.as_ref(),
                     ),
                 )))
@@ -3938,16 +3986,18 @@ impl<S: JitState> JitDriver<S> {
                         .unwrap_or_else(|| "BailToInterpreter".to_owned()),
                 );
                 self.meta.single_pass_finish = true;
+                let portal = self.dispatch_jitcode();
                 Some(PortalResume::BailToInterpreter(Some(
                     greens_from_blackhole_registers(
-                        self.dispatch_jitcode().map(|jc| jc.as_ref()),
+                        portal.map(|jc| jc.as_ref()),
                         terminal.as_ref(),
                     ),
                 )))
             }
             crate::jitexc::JitException::ExitFrameWithExceptionRef(exc) => {
+                let portal = self.dispatch_jitcode();
                 let args = Some(greens_from_blackhole_registers(
-                    self.dispatch_jitcode().map(|jc| jc.as_ref()),
+                    portal.map(|jc| jc.as_ref()),
                     terminal.as_ref(),
                 ));
                 let Some(resume_pc) = state.deliver_blackhole_exception(exc) else {
@@ -5983,9 +6033,7 @@ impl<S: JitState> JitDriver<S> {
         let types = self
             .meta
             .staticdata
-            .jitdrivers_sd
-            .get(jd_no)
-            .map(|jd| jd.green_args_spec())
+            .with_jitdriver_sd(jd_no, |jd| jd.green_args_spec())
             .expect("the driver this trace runs on");
         let key_typed = {
             let warm = self.meta.warm_state_for_driver(jd_no);
@@ -6615,7 +6663,7 @@ impl<S: JitState> JitDriver<S> {
         // Only a state whose machine IS a dispatch jitcode has a guard
         // position to re-enter at; every other JitState resumes through its
         // own frontend.
-        let dispatch = self.dispatch_jitcode().cloned()?;
+        let dispatch = self.dispatch_jitcode()?.clone();
         // The cut below is OFF by default and upstream has no equivalent:
         // `compile.py ResumeGuardDescr.handle_fail` bridges whenever
         // `must_compile` fires, whatever the guard's deferred writes look
@@ -6752,9 +6800,9 @@ impl<S: JitState> JitDriver<S> {
             // jitcode absolutely and no walk of a parent's `descrs` is needed
             // to find it. Taken owned because the seeding below borrows
             // `self.meta.tracing` mutably to intern this bridge's constants.
-            let jitcodes = self.meta.jitcodes().to_vec();
-            let op_live = self.meta.staticdata.op_live as u8;
-            let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
+            let jitcodes = self.meta.jitcodes_snapshot();
+            let op_live = self.meta.staticdata.op_live() as u8;
+            let all_liveness = self.meta.staticdata.liveness_info().snapshot_arc();
             // One entry per encoded resume section, in the stream's own order.
             // `opencoder.py SnapshotIterator.__init__` reverses on the WRITER
             // side, so the sections are already caller-first and
@@ -7532,7 +7580,7 @@ impl<S: JitState> JitDriver<S> {
                 if state.fill_entry_raw_reds(&mut scratch.raw)
                     && procedure_token.inputarg_types().len() <= scratch.raw.len()
                 {
-                    if self.meta.hooks.on_compiled_entry.is_some() {
+                    if self.meta.has_on_compiled_entry() {
                         self.enter_compiled_entry_hook(green_key, target_pc);
                     }
                     if let Some(f) = pre_run.take() {
@@ -7783,9 +7831,7 @@ impl<S: JitState> JitDriver<S> {
             // counted: every decline has already returned, and the compiled
             // body runs on the next statement, so one call here is one entry.
             // Scoped so the borrow ends before `self.meta` is taken mutably.
-            if let Some(ref hook) = self.meta.hooks.on_compiled_entry {
-                hook(green_key, target_pc);
-            }
+            self.meta.fire_on_compiled_entry(green_key, target_pc);
 
             // `warmstate.py execute_assembler` reads `jitdriver_sd.result_type`
             // and returns `DoneWithThisFrameDescrInt` / `DoneWithThisFrameDescrRef`
@@ -7983,13 +8029,16 @@ impl<S: JitState> JitDriver<S> {
             let restore = match self
                 .meta
                 .staticdata
-                .jitdrivers_sd
-                .get(jitdriver_sd)
-                .and_then(|jd| jd.virtualizable_info.as_ref())
+                .with_jitdriver_sd(jitdriver_sd, |jd| {
+                    jd.virtualizable_info
+                        .as_ref()
+                        .map(|info| info.has_vable_token())
+                })
+                .flatten()
             {
                 None => Some(false),
-                Some(info) if !info.has_vable_token() => Some(true),
-                Some(_) => None,
+                Some(false) => Some(true),
+                Some(true) => None,
             };
             if let Some(restore) = restore {
                 if restore {
@@ -8563,7 +8612,7 @@ impl<S: JitState> JitDriver<S> {
         };
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
         let _ = env;
-        let jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>] = self.meta.jitcodes();
+        let jitcodes = self.meta.jitcodes_snapshot();
         let fallback_alloc = crate::resume::NullAllocator;
         let allocator: &dyn crate::resume::BlackholeAllocator = self
             .blackhole_allocator
@@ -8591,28 +8640,31 @@ impl<S: JitState> JitDriver<S> {
                 .state_field_layout = self.state_field_layout.clone();
         }
         let vinfo = self.meta.virtualizable_info();
-        let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo);
+        let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo.as_ref());
         let cpu = self.meta.blackhole_cpu();
         let jitdrivers_sd = bh_jitdrivers_sd(&self.meta.staticdata);
         let all_liveness = self
             .liveness_cache
-            .slice(&self.meta.staticdata.liveness_info);
+            .slice(&self.meta.staticdata.liveness_info());
+        let vrefinfo = self.meta.staticdata.virtualref_info();
         let (mut bh, vable_ptr) = {
             let mut bh_builder = self.meta.staticdata.blackholeinterpbuilder.borrow_mut();
             bh_builder.debug_assert_cpu(cpu);
-            if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
-                bh_builder.setup_jitdrivers_sd(std::sync::Arc::clone(jitdrivers_sd));
+            if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, &jitdrivers_sd) {
+                bh_builder.setup_jitdrivers_sd(std::sync::Arc::clone(&jitdrivers_sd));
             }
             crate::resume::blackhole_from_resumedata(
                 &mut bh_builder,
-                jitcodes,
+                &jitcodes,
                 rd_consts_slice,
                 all_liveness,
                 fail_args,
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
-                Some(&self.meta.staticdata.virtualref_info as &dyn crate::resume::VRefInfo),
-                vinfo.map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
+                Some(&vrefinfo as &dyn crate::resume::VRefInfo),
+                vinfo
+                    .as_ref()
+                    .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
                 None,
                 all_virtuals,
                 allocator,
@@ -8703,8 +8755,11 @@ impl<S: JitState> JitDriver<S> {
         };
         let all_liveness = self
             .liveness_cache
-            .slice(&self.meta.staticdata.liveness_info);
-        let jc = std::sync::Arc::clone(&self.meta.staticdata.jitcodes[jitcode_index]);
+            .slice(&self.meta.staticdata.liveness_info());
+        let jc = self
+            .meta
+            .jitcode(jitcode_index)
+            .expect("terminal jitcode_index");
         let terminal = self
             .meta
             .blackhole_terminal_scratch
@@ -9026,7 +9081,7 @@ impl<S: JitState> JitDriver<S> {
             Some(jc) => jc,
             None => match jitcode_index {
                 Some(index) => {
-                    jc_fallback = std::sync::Arc::clone(&self.meta.staticdata.jitcodes[index]);
+                    jc_fallback = self.meta.jitcode(index).expect("terminal jitcode_index");
                     jc_fallback.as_ref()
                 }
                 None => {
@@ -9836,7 +9891,7 @@ impl<S: JitState> JitDriver<S> {
             Some(virtualizable) => &virtualizable.name,
             None => &info.name,
         };
-        if !state.export_virtualizable_boxes_into(meta, name, info, boxes, array_lengths) {
+        if !state.export_virtualizable_boxes_into(meta, name, &info, boxes, array_lengths) {
             return false;
         }
         let base = live_values.len();
@@ -9899,7 +9954,11 @@ impl<S: JitState> JitDriver<S> {
         meta: &S::Meta,
         virtualizable: Option<&JitDriverVar>,
     ) -> bool {
-        let info_ptr = self.meta.virtualizable_info().map(std::sync::Arc::as_ptr);
+        let info_ptr = self
+            .meta
+            .virtualizable_info()
+            .as_ref()
+            .map(std::sync::Arc::as_ptr);
         // SAFETY: MetaInterp owns this Arc for its lifetime and this function
         // never replaces it.
         let info = info_ptr.map(|ptr| unsafe { &*ptr });
@@ -10008,11 +10067,8 @@ impl<S: JitState> JitDriver<S> {
         let Some(virtualizable) = virtualizable else {
             return;
         };
-        state.sync_named_virtualizable_after_jit(
-            meta,
-            &virtualizable.name,
-            self.meta.virtualizable_info().map(|a| a.as_ref()),
-        );
+        let vinfo = self.meta.virtualizable_info();
+        state.sync_named_virtualizable_after_jit(meta, &virtualizable.name, vinfo.as_deref());
     }
 
     /// Register an additional entry point for this driver.
@@ -10227,14 +10283,22 @@ impl<S: JitState> JitDriver<S> {
         self.meta.walk_active_trace_refs(&mut visitor);
         self.meta.walk_partial_trace_refs(&mut visitor);
         self.meta.walk_compile_snapshot_refs(&mut visitor);
+        for meta in &mut self.suspended_meta_interps {
+            meta.walk_active_trace_refs(&mut visitor);
+            meta.walk_partial_trace_refs(&mut visitor);
+            meta.walk_compile_snapshot_refs(&mut visitor);
+        }
     }
 
     /// framework.py `root_walker.walk_roots` parity: visit every
     /// inline `OpRef::ConstPtr(GcRef)` slot in the stashed
     /// `partial_trace.ops` op-graph (history.py `ConstPtr.value`).
     /// See `MetaInterp::walk_partial_trace_refs`.
-    pub fn walk_partial_trace_refs(&mut self, visitor: impl FnMut(&mut majit_ir::GcRef)) {
-        self.meta.walk_partial_trace_refs(visitor);
+    pub fn walk_partial_trace_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+        self.meta.walk_partial_trace_refs(&mut visitor);
+        for meta in &mut self.suspended_meta_interps {
+            meta.walk_partial_trace_refs(&mut visitor);
+        }
     }
 
     /// See `MetaInterp::settle_young_active_trace_concrete_refs`.
@@ -10245,6 +10309,9 @@ impl<S: JitState> JitDriver<S> {
     ) {
         self.meta
             .settle_young_active_trace_concrete_refs(classify, in_nursery);
+        for meta in &mut self.suspended_meta_interps {
+            meta.settle_young_active_trace_concrete_refs(classify, in_nursery);
+        }
     }
 
     /// See `MetaInterp::settle_active_trace_concrete_refs`.
@@ -10253,19 +10320,28 @@ impl<S: JitState> JitDriver<S> {
         classify: &mut dyn FnMut(usize) -> Option<usize>,
     ) {
         self.meta.settle_active_trace_concrete_refs(classify);
+        for meta in &mut self.suspended_meta_interps {
+            meta.settle_active_trace_concrete_refs(classify);
+        }
     }
 
     /// framework.py `root_walker.walk_roots` parity: visit every
     /// inline `ConstPtr.value` slot in the active recorder's op-graph
     /// (history.py `ConstPtr`). See `MetaInterp::walk_active_trace_refs`.
-    pub fn walk_active_trace_refs(&mut self, visitor: impl FnMut(&mut majit_ir::GcRef)) {
-        self.meta.walk_active_trace_refs(visitor);
+    pub fn walk_active_trace_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+        self.meta.walk_active_trace_refs(&mut visitor);
+        for meta in &mut self.suspended_meta_interps {
+            meta.walk_active_trace_refs(&mut visitor);
+        }
     }
 
     /// GC walker for ConstPtr GcRefs in snapshot maps that are
     /// live during compilation. See `MetaInterp::walk_compile_snapshot_refs`.
-    pub fn walk_compile_snapshot_refs(&mut self, visitor: impl FnMut(&mut majit_ir::GcRef)) {
-        self.meta.walk_compile_snapshot_refs(visitor);
+    pub fn walk_compile_snapshot_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+        self.meta.walk_compile_snapshot_refs(&mut visitor);
+        for meta in &mut self.suspended_meta_interps {
+            meta.walk_compile_snapshot_refs(&mut visitor);
+        }
     }
 
     pub fn run_compiled_detailed_keyed(
@@ -10754,9 +10830,7 @@ impl<S: JitState> JitDriver<S> {
         }
         self.meta
             .staticdata
-            .jitdrivers_sd
-            .get(self.index().unwrap_or(0))
-            .map(|jd| jd.green_args_spec())
+            .with_jitdriver_sd(self.index().unwrap_or(0), |jd| jd.green_args_spec())
             .or_else(|| self.descriptor.as_ref().map(|d| d.green_args_spec()))
             .unwrap_or_default()
     }
@@ -11175,8 +11249,9 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<std::rc::Rc<BaseJitCell>> {
         let jd_index = self.portal_entry.jd_index;
         // `maybe_compile_and_run` reads `warmrunnerdesc.jitcounter`
-        // (`MetaInterp.jitcounter`), not `jitdrivers_sd[jd_no].warmstate`.
-        let head = self.meta.jitcounter.lookup_chain(hash)?;
+        // (`MetaInterpStaticData.jitcounter`), not
+        // `jitdrivers_sd[jd_no].warmstate`.
+        let head = self.meta.staticdata.jitcounter.lookup_chain(hash)?;
         if head.jitdriver_sd == jd_index && head.comparekey(green_values, green_types) {
             return Some(std::rc::Rc::clone(&*head));
         }
@@ -11267,7 +11342,7 @@ impl<S: JitState> JitDriver<S> {
         // vinfo.clear_vable_token(virtualizable)`. Nothing else — no
         // descriptor walk, no field export.
         self.clear_entry_vable_token_raw(&scratch.raw);
-        if self.meta.hooks.on_compiled_entry.is_some() {
+        if self.meta.has_on_compiled_entry() {
             self.enter_compiled_entry_hook(cell_key, target_pc);
         }
         // `warmstate.py execute_assembler` selects the poll from
@@ -11306,9 +11381,7 @@ impl<S: JitState> JitDriver<S> {
     #[cold]
     #[inline(never)]
     fn enter_compiled_entry_hook(&self, cell_key: u64, target_pc: usize) {
-        if let Some(ref hook) = self.meta.hooks.on_compiled_entry {
-            hook(cell_key, target_pc);
-        }
+        self.meta.fire_on_compiled_entry(cell_key, target_pc);
     }
 
     /// Typed reds: `fill_entry_raw_reds` declined, so `execute_assembler`'s
@@ -11364,9 +11437,7 @@ impl<S: JitState> JitDriver<S> {
             );
         }
         self.clear_entry_vable_token(&scratch.live_values);
-        if let Some(ref hook) = self.meta.hooks.on_compiled_entry {
-            hook(cell_key, target_pc);
-        }
+        self.meta.fire_on_compiled_entry(cell_key, target_pc);
         let polled = if self.meta.result_type == Type::Ref {
             self.meta
                 .poll_raw_ref_finish(&token, cell_key, &scratch.live_values)
@@ -11477,7 +11548,7 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         unsafe {
-            crate::virtualizable::bh_clear_vable_token(info, *addr as *mut u8);
+            crate::virtualizable::bh_clear_vable_token(&info, *addr as *mut u8);
         }
     }
 
@@ -11514,7 +11585,7 @@ impl<S: JitState> JitDriver<S> {
         if token == 0 {
             return;
         }
-        self.force_entry_vable_token_raw(info, word as usize as *mut u8);
+        self.force_entry_vable_token_raw(&info, word as usize as *mut u8);
     }
 
     /// `virtualizable.py clear_vable_token` when the token is live:
@@ -12456,7 +12527,7 @@ impl<S: JitState> JitDriver<S> {
         // host red (`state.virtualizable_heap_ptr` / `PyreJitState.frame`):
         // `start_retrace_from_guard` / `rebuild_from_resumedata` already
         // allocated, and a reused nursery slot is a different object.
-        let vable_info = self.meta.virtualizable_info().cloned();
+        let vable_info = self.meta.virtualizable_info();
         // `start_retrace_from_guard` above sets `self.meta.tracing = Some(..)`
         // on success (pyjitpl.py:9415). Fail loud rather than skipping bridge
         // header_pc / is_bridge_trace / has_compiled_targets_fn wiring
@@ -12534,7 +12605,7 @@ impl<S: JitState> JitDriver<S> {
             // there yields empty banks: every register of that frame then
             // resumes unset. The dispatch jitcode is only the fallback for
             // a section without an index.
-            let bridge_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
+            let bridge_liveness = self.meta.staticdata.liveness_info().snapshot_arc();
             let bridge_reg_indices = bfm.frames.first().and_then(|frame| {
                 let Ok(pc) = usize::try_from(frame.pc) else {
                     return Some(crate::resume::FrameLivenessRegIndices::default());
@@ -12542,14 +12613,13 @@ impl<S: JitState> JitDriver<S> {
                 let jc = usize::try_from(frame.jitcode_index)
                     .ok()
                     .and_then(|pos| {
-                        S::resolve_resume_jitcode(pos)
-                            .or_else(|| self.meta.staticdata.jitcodes.get(pos).cloned())
+                        S::resolve_resume_jitcode(pos).or_else(|| self.meta.staticdata.jitcode(pos))
                     })
                     .or_else(|| self.dispatch_jitcode().cloned())?;
                 Some(crate::resume::read_frame_liveness_reg_indices(
                     &jc,
                     pc,
-                    self.meta.staticdata.op_live as u8,
+                    self.meta.staticdata.op_live() as u8,
                     &bridge_liveness,
                 ))
             });
@@ -12700,12 +12770,12 @@ impl<S: JitState> JitDriver<S> {
                     .map(|section| {
                         usize::try_from(section.jitcode_index).ok().and_then(|pos| {
                             S::resolve_resume_jitcode(pos)
-                                .or_else(|| self.meta.staticdata.jitcodes.get(pos).cloned())
+                                .or_else(|| self.meta.staticdata.jitcode(pos))
                         })
                     })
                     .collect();
-                let liveness = self.meta.staticdata.liveness_info.snapshot_arc();
-                let op_live = self.meta.staticdata.op_live as u8;
+                let liveness = self.meta.staticdata.liveness_info().snapshot_arc();
+                let op_live = self.meta.staticdata.op_live() as u8;
                 // `self.meta` directly: `reader` borrows this driver's
                 // allocator for the whole rebuild.
                 let rebuilt = self.meta.rebuild_portal_framestack_from_resumedata(
@@ -13454,13 +13524,16 @@ mod tests {
         }
     }
 
-    /// `warmstate.py` `bound_reached` constructs a fresh MetaInterp; pyre
-    /// parks the outer attempt on the same driver. Nested writes to
-    /// per-attempt fields must not survive restore.
+    /// `warmstate.py` `bound_reached` constructs a fresh MetaInterp. Nested
+    /// writes to per-attempt fields must not survive restoring the boxed
+    /// outer object.
     #[test]
     fn park_nested_trace_restores_outer_attempt() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
+        let outer_metainterp = std::ptr::from_ref(driver.meta.as_ref());
+        let shared_staticdata = std::sync::Arc::as_ptr(&driver.meta.staticdata);
+        let shared_backend = std::sync::Arc::as_ptr(&driver.meta.backend);
         driver.meta.finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
@@ -13482,6 +13555,36 @@ mod tests {
         driver.meta.portal_call_depth = 3;
 
         driver.park_nested_trace();
+        assert_ne!(
+            std::ptr::from_ref(driver.meta.as_ref()),
+            outer_metainterp,
+            "warmstate.py bound_reached constructs a fresh MetaInterp"
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(&driver.meta.staticdata),
+            shared_staticdata,
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(
+                &driver
+                    .suspended_meta_interps
+                    .last()
+                    .expect("suspended outer MetaInterp")
+                    .staticdata,
+            ),
+            shared_staticdata,
+        );
+        assert_eq!(std::sync::Arc::as_ptr(&driver.meta.backend), shared_backend,);
+        assert_eq!(
+            std::sync::Arc::as_ptr(
+                &driver
+                    .suspended_meta_interps
+                    .last()
+                    .expect("suspended outer MetaInterp")
+                    .backend,
+            ),
+            shared_backend,
+        );
         assert!(!driver.is_tracing());
         assert!(!driver.compile_trace_success_pending());
         assert!(!driver.last_bridge_is_exception_guard);
@@ -13494,6 +13597,11 @@ mod tests {
         driver.meta.portal_call_depth = 9;
 
         driver.restore_nested_trace();
+        assert_eq!(std::ptr::from_ref(driver.meta.as_ref()), outer_metainterp);
+        assert_eq!(
+            std::sync::Arc::as_ptr(&driver.meta.staticdata),
+            shared_staticdata,
+        );
         assert!(driver.is_tracing());
         assert!(driver.compile_trace_success_pending());
         assert!(driver.last_bridge_is_exception_guard);
@@ -13839,9 +13947,8 @@ mod tests {
         );
     }
 
-    /// Extra-area `FrontendResrefOwner` captures attempt depth
-    /// (`parked_attempts.len()` at `from_metainterp`). A nested attempt
-    /// must resolve the outer area against the parked recorder
+    /// Extra-area `FrontendResrefOwner` captures the distinct MetaInterp.
+    /// A nested attempt must resolve the outer area against its recorder
     /// (`history.py RefFrontendOp._resref` lives on that attempt's box).
     #[test]
     fn park_nested_trace_resolves_an_outer_area_against_the_outer_recorder() {
@@ -13915,6 +14022,39 @@ mod tests {
         let mut seen_restored = Vec::new();
         owner.forward(outer_opref, &mut |r| seen_restored.push(*r));
         assert_eq!(seen_restored, vec![ref_a]);
+    }
+
+    /// `warmstate.py bound_reached` retains the outer MetaInterp while the
+    /// nested trace runs. Its compile roots and exception fields remain live.
+    #[test]
+    fn suspended_metainterp_compile_and_exception_roots_are_forwarded() {
+        let _test_gil = crate::test_gil();
+        let mut driver = JitDriver::<CountingDoorState>::new(1);
+        driver.meta.last_exc_value = 0xA000;
+        driver.meta.forced_virtualizable = 0xA000;
+        let mut snapshot = OpRef::const_ptr(GcRef(0xB000));
+        driver
+            .meta
+            .compile_snapshot_refs
+            .push((&raw mut snapshot) as usize);
+
+        driver.park_nested_trace();
+        assert_eq!(driver.meta.last_exc_value, 0);
+        driver.walk_active_trace_refs(|slot| {
+            if slot.0 == 0xA000 {
+                slot.0 = 0xA100;
+            }
+        });
+        driver.walk_compile_snapshot_refs(|slot| {
+            if slot.0 == 0xB000 {
+                slot.0 = 0xB100;
+            }
+        });
+        driver.restore_nested_trace();
+
+        assert_eq!(driver.meta.last_exc_value, 0xA100);
+        assert_eq!(driver.meta.forced_virtualizable, 0xA100);
+        assert_eq!(snapshot.as_const_ptr(), Some(GcRef(0xB100)));
     }
 
     /// `with_trace_ctx_and_framestack` parks History in `compile_tracing`
@@ -15121,14 +15261,14 @@ mod tests {
         // differ everywhere the cell's own bucket is compared.
         let mut driver = JitDriver::<CountingDoorState>::new(2);
         driver.meta.finish_setup_descrs_for_jitdrivers();
-        let pair = keys_sharing_index(|h| driver.meta.jitcounter._get_index(h), 2);
+        let pair = keys_sharing_index(|h| driver.meta.staticdata.jitcounter._get_index(h), 2);
         let occupant_key = &pair[0];
         let colliding_key = &pair[1];
         let occupant = occupant_key.get_uhash();
         let colliding = colliding_key.get_uhash();
         assert_eq!(
-            driver.meta.jitcounter._get_index(occupant),
-            driver.meta.jitcounter._get_index(colliding),
+            driver.meta.staticdata.jitcounter._get_index(occupant),
+            driver.meta.staticdata.jitcounter._get_index(colliding),
             "fixture hashes must share one celltable slot",
         );
         let _ = crate::warmstate::GreenRefPin::with(&occupant_key, |__p, __l| {
@@ -15592,16 +15732,20 @@ mod tests {
         // keeps the head lone.
         let mut foreign_val = 1i64 << 21;
         let mut foreign = GreenKey::new(vec![foreign_val]);
-        while driver.meta.jitcounter._get_index(hash)
-            == driver.meta.jitcounter._get_index(foreign.get_uhash())
+        while driver.meta.staticdata.jitcounter._get_index(hash)
+            == driver
+                .meta
+                .staticdata
+                .jitcounter
+                ._get_index(foreign.get_uhash())
         {
             foreign_val += 1;
             foreign = GreenKey::new(vec![foreign_val]);
         }
         let foreign_hash = foreign.get_uhash();
         assert_ne!(
-            driver.meta.jitcounter._get_index(hash),
-            driver.meta.jitcounter._get_index(foreign_hash),
+            driver.meta.staticdata.jitcounter._get_index(hash),
+            driver.meta.staticdata.jitcounter._get_index(foreign_hash),
             "jd0's cell must be the lone head of a different slot"
         );
         let foreign_token = std::sync::Arc::new(majit_backend::JitCellToken::new(75));
@@ -15620,6 +15764,7 @@ mod tests {
         {
             let cell = driver
                 .meta
+                .staticdata
                 .jitcounter
                 .lookup_chain(foreign_hash)
                 .expect("jd0 filed the slot head");
@@ -15734,8 +15879,12 @@ mod tests {
         let hash = key_a.get_uhash();
         assert_eq!(hash, key_b.get_uhash(), "fixture is a full-hash collision");
         assert_eq!(
-            driver.meta.jitcounter._get_index(hash),
-            driver.meta.jitcounter._get_index(key_b.get_uhash()),
+            driver.meta.staticdata.jitcounter._get_index(hash),
+            driver
+                .meta
+                .staticdata
+                .jitcounter
+                ._get_index(key_b.get_uhash()),
             "the two keys share one lookup_chain slot"
         );
 
@@ -15768,6 +15917,7 @@ mod tests {
         {
             let cell = driver
                 .meta
+                .staticdata
                 .jitcounter
                 .lookup_chain(hash)
                 .expect("slot occupied");
@@ -15850,6 +16000,7 @@ mod tests {
             {
                 let cell = driver
                     .meta
+                    .staticdata
                     .jitcounter
                     .lookup_chain(occupant.get_uhash())
                     .expect("occupant filed the slot");
@@ -18155,7 +18306,7 @@ mod tests {
         let key = gk(raw);
 
         compile_once_at(&mut driver, &key, first_adds);
-        let first_opref = driver.meta.next_global_opref;
+        let first_opref = driver.meta.next_global_opref();
 
         driver.meta.warm_state_for_driver(0).invalidate_all();
 
@@ -18165,7 +18316,7 @@ mod tests {
             2,
             "the second compile did not happen"
         );
-        (first_opref, driver.meta.next_global_opref)
+        (first_opref, driver.meta.next_global_opref())
     }
 
     /// A replacing compile must raise the MetaInterp high-water, never lower
@@ -18181,7 +18332,7 @@ mod tests {
         probe.meta.finish_setup_descrs_for_jitdrivers();
         let probe_key = gk(91);
         compile_once_at(&mut probe, &probe_key, 1);
-        let short_alone = probe.meta.next_global_opref;
+        let short_alone = probe.meta.next_global_opref();
 
         let (first, replacement) = compile_twice_at_one_green_key(77, 8, 1);
         assert!(
@@ -18210,12 +18361,12 @@ mod tests {
 
         let key_a = gk(80);
         compile_once_at(&mut driver, &key_a, 8);
-        let high_a = driver.meta.next_global_opref;
+        let high_a = driver.meta.next_global_opref();
         assert!(high_a > 0, "a compiled trace raises the high-water");
 
         let key_b = gk(81);
         compile_once_at(&mut driver, &key_b, 1);
-        let high_b = driver.meta.next_global_opref;
+        let high_b = driver.meta.next_global_opref();
         assert!(
             high_b >= high_a,
             "compiling a second loop must not lower the process-wide high-water"
@@ -18235,7 +18386,7 @@ mod tests {
             ctx.record_op(OpCode::IntAdd, &[i0, c2]);
         }
         let n_bridge_inputs = 1u32;
-        let bridge_inputarg_base = driver.meta.next_global_opref.max(n_bridge_inputs);
+        let bridge_inputarg_base = driver.meta.next_global_opref().max(n_bridge_inputs);
         assert!(
             bridge_inputarg_base >= high_a && bridge_inputarg_base >= high_b,
             "bridge inputarg base {bridge_inputarg_base} must be >= every \
@@ -18248,7 +18399,7 @@ mod tests {
             crate::pyjitpl::BridgeCompileResult::Compiled,
         );
         assert!(
-            driver.meta.next_global_opref >= bridge_inputarg_base,
+            driver.meta.next_global_opref() >= bridge_inputarg_base,
             "compiling the bridge must not lower the high-water"
         );
     }
@@ -18551,7 +18702,11 @@ mod tests {
             .meta
             .register_jitdriver_sd(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
         assert_ne!(host_driver, source_driver);
-        let descriptor = driver.meta.staticdata.jitdrivers_sd[source_driver].clone();
+        let descriptor = driver
+            .meta
+            .staticdata
+            .jitdriver_sd(source_driver)
+            .expect("source driver");
         let green_key = gk(406);
         let key = green_key.clone();
         assert!(matches!(
@@ -18680,7 +18835,11 @@ mod tests {
         assert_eq!(start_a.get_uhash(), minted);
         assert_ne!(start_a, parked);
 
-        let descriptor = driver.meta.staticdata.jitdrivers_sd[source_driver].clone();
+        let descriptor = driver
+            .meta
+            .staticdata
+            .jitdriver_sd(source_driver)
+            .expect("source driver");
         let green_key = GreenKey::new(vec![406, 0]);
         let key = green_key.clone();
         assert!(matches!(
@@ -18785,7 +18944,11 @@ mod tests {
         driver.meta.finish_setup_descrs_for_jitdrivers();
         let source_driver = driver
             .register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
-        let descriptor = driver.meta.staticdata.jitdrivers_sd[source_driver].clone();
+        let descriptor = driver
+            .meta
+            .staticdata
+            .jitdriver_sd(source_driver)
+            .expect("source driver");
         let green_key = gk(407);
         let key = green_key.clone();
         assert!(matches!(
@@ -18882,7 +19045,11 @@ mod tests {
         };
         let leftover_driver = driver.register_descriptor(schema());
         let source_driver = driver.register_descriptor(schema());
-        let descriptor = driver.meta.staticdata.jitdrivers_sd[source_driver].clone();
+        let descriptor = driver
+            .meta
+            .staticdata
+            .jitdriver_sd(source_driver)
+            .expect("source driver");
         let merge_pc = 4242usize;
         let key = majit_ir::GreenKey::with_types(
             vec![0x1111, merge_pc as i64],
@@ -19074,10 +19241,8 @@ mod tests {
         });
         let jitcode = std::sync::Arc::new(jc);
         {
-            let sd = std::sync::Arc::get_mut(&mut driver.meta.staticdata)
-                .expect("staticdata uniquely owned before tracing");
-            sd.op_live = i32::from(BC_LIVE);
-            sd.jitcodes.push(jitcode.clone());
+            driver.meta.staticdata.set_op_live(i32::from(BC_LIVE));
+            driver.meta.staticdata.push_jitcode(jitcode.clone());
         }
         driver.install_extracted_portal_jitcode(jitcode);
 
@@ -19113,7 +19278,7 @@ mod tests {
         let descr = failure.descr_arc.clone().unwrap();
         drop(failure);
 
-        META_PTR.with(|p| p.set(&driver.meta as *const _));
+        META_PTR.with(|p| p.set(driver.meta.as_ref() as *const _));
         let _reset = MetaPtrReset;
         let mut state = BridgePendingOrderState;
         assert!(driver.start_bridge_tracing(&descr, &mut state, &(), &fail_values, 0, false, &[]));
@@ -19237,10 +19402,8 @@ mod tests {
         });
         let jitcode = std::sync::Arc::new(jc);
         {
-            let sd = std::sync::Arc::get_mut(&mut driver.meta.staticdata)
-                .expect("staticdata uniquely owned before tracing");
-            sd.op_live = i32::from(BC_LIVE);
-            sd.jitcodes.push(jitcode.clone());
+            driver.meta.staticdata.set_op_live(i32::from(BC_LIVE));
+            driver.meta.staticdata.push_jitcode(jitcode.clone());
         }
         driver.install_extracted_portal_jitcode(jitcode);
 
@@ -19422,13 +19585,13 @@ mod tests {
         driver.meta.finish_setup_descrs_for_jitdrivers();
         driver.install_canonical_liveness(&asm);
 
-        assert_eq!(driver.meta.staticdata.liveness_info, expected);
+        assert_eq!(driver.meta.staticdata.liveness_info(), expected);
         // `setup_insns(asm.insns())` (`pyjitpl.py`) resolves
         // `op_live` from the `live/` entry the macro registers above
         // — same data flow as RPython where `make_jitcodes()`
         // populates `asm.insns` before `finish_setup(codewriter)`.
         assert_eq!(
-            driver.meta.staticdata.op_live,
+            driver.meta.staticdata.op_live(),
             crate::jitcode::insns::BC_LIVE as i32,
         );
     }
@@ -21175,7 +21338,7 @@ mod jitcode_registry_tests {
 
         assert_eq!(driver.index(), Some(1));
         assert!(Arc::ptr_eq(
-            driver
+            &driver
                 .dispatch_jitcode()
                 .expect("registration installs the seeded portal"),
             &second,

@@ -301,7 +301,7 @@ impl Fixture {
             *slot = obj;
         }
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -576,7 +576,7 @@ impl CollectorBackend {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
         let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
         majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
         Self { backend }
@@ -598,7 +598,7 @@ fn raw_done_success_leaves_root_counts_unchanged() {
     let _serial = SERIAL.lock();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut cpu = CollectorBackend::new();
+    let cpu = CollectorBackend::new();
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::const_int(42))]);
     finish.pos().set(OpRef::void_op(0));
     let ops: Vec<OpRc> = vec![finish].into_iter().map(OpRc::new).collect();
@@ -635,7 +635,7 @@ fn raw_guard_exit_word_slot_root() {
     let _serial = SERIAL.lock();
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut cpu = CollectorBackend::new();
+    let cpu = CollectorBackend::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);
     guard.pos().set(OpRef::void_op(0));

@@ -94,7 +94,7 @@ impl crate::Backend for SyntheticCpu {
     /// `AbstractCPU`.  SyntheticCpu does not produce native code; this method
     /// must never be reached.
     fn compile_loop(
-        &mut self,
+        &self,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
         _token: &crate::JitCellToken,
@@ -103,7 +103,7 @@ impl crate::Backend for SyntheticCpu {
     }
 
     fn compile_bridge(
-        &mut self,
+        &self,
         _fail_descr: &dyn majit_ir::FailDescr,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],

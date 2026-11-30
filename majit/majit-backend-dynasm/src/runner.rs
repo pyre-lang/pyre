@@ -2222,20 +2222,23 @@ pub struct DynasmBackend {
     /// process-owned so worker-backend teardown cannot discard reusable pages.
     asm_memory_manager: Arc<majit_backend::AsmMemoryManager>,
     /// Next unique trace ID.
-    next_trace_id: u64,
+    next_trace_id: std::sync::atomic::AtomicU64,
     /// Next header PC (green key).
-    next_header_pc: u64,
+    next_header_pc: std::sync::atomic::AtomicU64,
     /// llmodel.py:64-69 self.vtable_offset — byte offset of the typeptr
     /// field inside instance objects. None when gcremovetypeptr is enabled.
-    vtable_offset: Option<usize>,
+    /// `usize::MAX` is None.
+    vtable_offset: std::sync::atomic::AtomicUsize,
     /// Byte offset of the class word beside the type word. `None` until
     /// `Backend::set_w_class_offset`. `bh_new_with_vtable` writes
     /// `resolve_w_class_obj(vtable)` there when both are set.
-    w_class_offset: Option<usize>,
+    /// `usize::MAX` is None.
+    w_class_offset: std::sync::atomic::AtomicUsize,
     /// `llmodel.py` `AbstractLLCPU.subclassrange_min_offset`, from
     /// `rclass.OBJECT_VTABLE`. Byte offset of `subclassrange_min` inside
     /// the class object. `None` until the portal configures it.
-    subclassrange_min_offset: Option<usize>,
+    /// `usize::MAX` is None.
+    subclassrange_min_offset: std::sync::atomic::AtomicUsize,
     /// `compile.py:665` `setattr(cpu, name, descr)` per-cpu attachments,
     /// held in a heap-pinned `Arc<CpuDescrCell>` so the
     /// pointer baked into the CALL_ASSEMBLER helper call site
@@ -2261,18 +2264,18 @@ pub struct DynasmBackend {
     /// per-CPU stash lives here instead.  See
     /// `crate::x86::cpu_ext::X86CpuExt` /
     /// `crate::aarch64::cpu_ext::Aarch64CpuExt`.
-    arch_cpu_ext: ArchCpuExt,
+    arch_cpu_ext: majit_gc::rgil::GilCell<ArchCpuExt>,
     /// `llmodel.py` `AbstractLLCPU.gc_ll_descr` answers used by raw DONE
     /// (`make_execute_token` / `malloc_jitframe`). Replaced with the descr
     /// in [`Self::set_gc_allocator`]; [`JitframeDescrFacts::HOST`] when the
     /// descr has no `JITFRAME` type id.
-    jitframe_facts: JitframeDescrFacts,
+    jitframe_facts: majit_gc::rgil::GilCell<JitframeDescrFacts>,
     /// Cell pool reused by `LifetimeManager` across compilations.
-    lifetime_scratch: LifetimeScratch,
+    lifetime_scratch: majit_gc::rgil::GilCell<LifetimeScratch>,
     /// `gc.py GcLLDescription.__init__`: the constant helper/string/malloc
     /// descrs shared across compilations on this CPU instead of re-probing
     /// `gc_cache()` and minting fresh string descrs on every bridge.
-    gc_rewriter_descrs: Option<CachedGcRewriterDescrs>,
+    gc_rewriter_descrs: majit_gc::rgil::GilCell<Option<CachedGcRewriterDescrs>>,
 }
 
 /// Process-invariant descrs built once per CPU (`gc.py GcLLDescription.__init__`),
@@ -2337,6 +2340,33 @@ impl Default for DynasmBackend {
 }
 
 impl DynasmBackend {
+    #[inline]
+    fn packed_offset(cell: &std::sync::atomic::AtomicUsize) -> Option<usize> {
+        let v = cell.load(Ordering::Relaxed);
+        (v != usize::MAX).then_some(v)
+    }
+
+    #[inline]
+    fn store_packed_offset(cell: &std::sync::atomic::AtomicUsize, offset: Option<usize>) {
+        cell.store(offset.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn facts(&self) -> JitframeDescrFacts {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { *self.jitframe_facts.get() }
+    }
+
+    fn take_lifetime_scratch(&self) -> LifetimeScratch {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        std::mem::take(unsafe { &mut *self.lifetime_scratch.get() })
+    }
+
+    fn put_lifetime_scratch(&self, scratch: LifetimeScratch) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { *self.lifetime_scratch.get() = scratch }
+    }
+
     #[inline]
     fn raw_mem_ptr(addr: i64, offset: i64) -> Option<usize> {
         if addr == 0 {
@@ -2414,18 +2444,18 @@ impl DynasmBackend {
         DynasmBackend {
             cpu_tracker: Arc::new(majit_backend::CpuTotalTracker::default()),
             asm_memory_manager: Arc::clone(&asm_memory_manager),
-            next_trace_id: 1,
-            next_header_pc: 0,
-            vtable_offset: None,
-            w_class_offset: None,
-            subclassrange_min_offset: None,
+            next_trace_id: std::sync::atomic::AtomicU64::new(1),
+            next_header_pc: std::sync::atomic::AtomicU64::new(0),
+            vtable_offset: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            w_class_offset: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            subclassrange_min_offset: std::sync::atomic::AtomicUsize::new(usize::MAX),
             descr_attachments: Arc::new(crate::guard::CpuDescrCell::default()),
             done_int_cell: std::sync::atomic::AtomicUsize::new(0),
             done_ref_cell: std::sync::atomic::AtomicUsize::new(0),
-            arch_cpu_ext: ArchCpuExt::new(asm_memory_manager),
-            jitframe_facts: jitframe_facts_at_cpu_init(),
-            lifetime_scratch: LifetimeScratch::default(),
-            gc_rewriter_descrs: None,
+            arch_cpu_ext: majit_gc::rgil::GilCell::new(ArchCpuExt::new(asm_memory_manager)),
+            jitframe_facts: majit_gc::rgil::GilCell::new(jitframe_facts_at_cpu_init()),
+            lifetime_scratch: majit_gc::rgil::GilCell::new(LifetimeScratch::default()),
+            gc_rewriter_descrs: majit_gc::rgil::GilCell::new(None),
         }
     }
 
@@ -2436,7 +2466,7 @@ impl DynasmBackend {
     /// code reaches this state through `MetaInterp::new`; backend-
     /// only unit/integration tests that skip the metainterp call
     /// this to get a populated cpu before running `compile_loop`.
-    pub fn attach_default_test_descrs(&mut self) {
+    pub fn attach_default_test_descrs(&self) {
         // `compile.py make_and_attach_done_descrs` +
         // `pyjitpl.py` `self.cpu.propagate_exception_descr = exc_descr`
         // parity: attach the class-distinct DoneWithThisFrameDescr* /
@@ -2450,7 +2480,7 @@ impl DynasmBackend {
         // (matching PyPy's `setup_once` ordering, which builds
         // trampolines after `finish_setup` has installed every CPU
         // descr).
-        majit_backend::make_and_attach_done_descrs(&mut [self as &mut dyn Backend]);
+        majit_backend::attach_done_descrs_to_backend(self);
         // `compile.py PropagateExceptionDescr` parity: backend-only
         // tests still need the same descr class identity that production
         // `MetaInterpStaticData.finish_setup` installs.
@@ -2469,7 +2499,7 @@ impl DynasmBackend {
 
     /// Active vtable_offset for the assembler to consume during codegen.
     pub fn vtable_offset(&self) -> Option<usize> {
-        self.vtable_offset
+        Self::packed_offset(&self.vtable_offset)
     }
 
     /// `compile.py` `make_and_attach_done_descrs` parity: expose
@@ -2578,7 +2608,7 @@ impl DynasmBackend {
 
     // `set_next_trace_id` and `set_next_header_pc` are provided via the
     // `Backend` trait impl below so `compile_tmp_callback` and other
-    // backend-agnostic consumers can reach them through `&mut dyn Backend`.
+    // backend-agnostic consumers can reach them through `&dyn Backend`.
 
     /// gc.py:525-531 parity: build a GcRewriterImpl from the active GC.
     ///
@@ -2613,22 +2643,26 @@ impl DynasmBackend {
     /// collector is registered at all (the `gc_sync` singleton arm has
     /// already been consulted), and emitting barriers for a program that
     /// has no collector would call through an absent helper.
-    fn ensure_gc_rewriter_descrs(&mut self) -> &CachedGcRewriterDescrs {
+    fn ensure_gc_rewriter_descrs(&self) -> &CachedGcRewriterDescrs {
         let str_tid = majit_gc::lowlevel_str_type_id();
         let uni_tid = majit_gc::lowlevel_unicode_type_id();
-        let needs_rebuild = match &self.gc_rewriter_descrs {
+        // GilCell borrow is used only while `gc_rewriter` copies the descrs
+        // out; nothing in between runs Python, releases the GIL, or re-enters
+        // the JIT.
+        let cached = unsafe { &mut *self.gc_rewriter_descrs.get() };
+        let needs_rebuild = match cached {
             Some(c) => c.str_type_id != str_tid || c.unicode_type_id != uni_tid,
             None => true,
         };
         if needs_rebuild {
-            self.gc_rewriter_descrs = Some(CachedGcRewriterDescrs::build(str_tid, uni_tid));
+            *cached = Some(CachedGcRewriterDescrs::build(str_tid, uni_tid));
         }
-        self.gc_rewriter_descrs
+        cached
             .as_ref()
             .expect("gc_rewriter_descrs initialized above")
     }
 
-    fn gc_rewriter(&mut self) -> majit_gc::rewrite::GcRewriterImpl {
+    fn gc_rewriter(&self) -> majit_gc::rewrite::GcRewriterImpl {
         let collector = with_dynasm_active_gc(|gc| {
             (
                 gc.max_nursery_object_size(),
@@ -2694,7 +2728,7 @@ impl DynasmBackend {
     /// `GcTable`. The list is empty when the trace references no reference
     /// constants.
     fn prepare_ops_for_compile(
-        &mut self,
+        &self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
     ) -> (Vec<OpRc>, Vec<GcRef>, Rc<CompileArena>) {
@@ -2736,30 +2770,48 @@ impl DynasmBackend {
     /// Dynasm does not have cranelift's runtime-id indirection, so it
     /// mirrors wasm: the live allocator is stored in a thread-local and
     /// exposed through backend-agnostic `majit_gc::ActiveGcGuardHooks`.
-    pub fn set_gc_allocator(&mut self, mut gc: Box<dyn majit_gc::GcAllocator>) {
+    pub fn set_gc_allocator(&self, mut gc: Box<dyn majit_gc::GcAllocator>) {
         gc.freeze_types();
-        self.jitframe_facts = install_gc_box(gc);
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            *self.jitframe_facts.get() = install_gc_box(gc);
+        }
         // `setup_once` reads the barrier descr off `gc_ll_descr`. A collector
         // installed after it can be the first whose descr has card marking,
         // so the `withcards` helpers are built here.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        self.arch_cpu_ext.build_wb_slowpaths();
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.arch_cpu_ext.get()).build_wb_slowpaths()
+        }
+    }
+
+    /// `llmodel.py` `AbstractLLCPU.__init__` reads `gc_ll_descr` once the
+    /// process collector exists. A CPU built before `gc_sync::store_singleton`
+    /// starts on the host facts; this installs the standalone hooks and
+    /// rereads the facts from that collector.
+    pub fn install_gc_standalone(&self) {
+        install_gc_standalone();
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            *self.jitframe_facts.get() = jitframe_facts_at_cpu_init();
+        }
     }
 
     /// No-op, as on cranelift and wasm: the GC rewriter lowers every
     /// `New` / `NewWithVtable` (`rewrite.py handle_new`) to the active
     /// collector's allocation, so no compiled allocation is left to route.
-    pub fn set_new_via_gc(&mut self, _enabled: bool) {}
+    pub fn set_new_via_gc(&self, _enabled: bool) {}
 
     /// llmodel.py:64-69 self.vtable_offset configuration.
-    pub fn set_vtable_offset(&mut self, offset: Option<usize>) {
-        self.vtable_offset = offset;
+    pub fn set_vtable_offset(&self, offset: Option<usize>) {
+        Self::store_packed_offset(&self.vtable_offset, offset);
     }
 
     /// `AbstractLLCPU.subclassrange_min_offset`. Published for
     /// `optimizer.py` `_check_subclass` as well as this CPU's assembler.
-    pub fn set_subclassrange_min_offset(&mut self, offset: Option<usize>) {
-        self.subclassrange_min_offset = offset;
+    pub fn set_subclassrange_min_offset(&self, offset: Option<usize>) {
+        Self::store_packed_offset(&self.subclassrange_min_offset, offset);
         majit_backend::set_cpu_subclassrange_min_offset(offset);
     }
 
@@ -2802,7 +2854,9 @@ impl DynasmBackend {
     /// the resolver as a IndexMap up front.
     fn collect_classptr_typeid_table(&self, ops: &[OpRc]) -> indexmap::IndexMap<i64, u32> {
         let mut table = indexmap::IndexMap::new();
-        if self.vtable_offset.is_some() || with_dynasm_active_gc(|_| ()).is_none() {
+        if Self::packed_offset(&self.vtable_offset).is_some()
+            || with_dynasm_active_gc(|_| ()).is_none()
+        {
             // vtable_offset path doesn't need typeid lookups; without a
             // gc_ll_descr there is nothing to resolve anyway.
             return table;
@@ -2969,7 +3023,7 @@ impl DynasmBackend {
         let (jf_ptr, _gc_object, needs_wb, arg_roots) = match args {
             EntryWords::Typed(values) if majit_gc::collector_installed() => {
                 let (ptr, gc_object, needs_wb, roots) =
-                    alloc_entry_jitframe(self.jitframe_facts, frame_bytes, values);
+                    alloc_entry_jitframe(self.facts(), frame_bytes, values);
                 (ptr, gc_object, needs_wb, Some(roots))
             }
             _ => (
@@ -3083,7 +3137,7 @@ impl DynasmBackend {
             debug_validate_oldgen_freeblocks(format_args!("before trace {trace_id}"));
         }
         let result_jf = unsafe { func(jf_ptr, crate::jit_threadlocalref_base()) };
-        let ran = ran_frame_from_func_return(jf_ptr, result_jf, self.jitframe_facts);
+        let ran = ran_frame_from_func_return(jf_ptr, result_jf, self.facts());
         if diag && crate::gc_freelist_diag_enabled() {
             let trace_id = compiled.unwrap().trace_id;
             debug_validate_oldgen_freeblocks(format_args!("after trace {trace_id}"));
@@ -3334,7 +3388,7 @@ impl DynasmBackend {
         let entry = token.ll_function_addr() as *const u8;
         let clt = unsafe { &*token.compiled_loop_token_ptr() };
         let num_slots = unsafe { (*clt.frame_info.data_ptr()).depth() as usize };
-        let facts = self.jitframe_facts;
+        let facts = self.facts();
         let jf_ptr = unsafe {
             prepare_done_raw_entry_frame(token, args, Self::input_slot(0), num_slots, facts)
         };
@@ -3366,15 +3420,15 @@ impl DynasmBackend {
 
 impl Backend for DynasmBackend {
     fn vtable_offset(&self) -> Option<usize> {
-        self.vtable_offset
+        Self::packed_offset(&self.vtable_offset)
     }
 
     fn w_class_offset(&self) -> Option<usize> {
-        self.w_class_offset
+        Self::packed_offset(&self.w_class_offset)
     }
 
-    fn set_w_class_offset(&mut self, offset: Option<usize>) {
-        self.w_class_offset = offset;
+    fn set_w_class_offset(&self, offset: Option<usize>) {
+        Self::store_packed_offset(&self.w_class_offset, offset);
     }
 
     fn cpu_tracker(&self) -> &Arc<majit_backend::CpuTotalTracker> {
@@ -3386,7 +3440,7 @@ impl Backend for DynasmBackend {
     }
 
     fn compile_loop(
-        &mut self,
+        &self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         token: &JitCellToken,
@@ -3408,9 +3462,8 @@ impl Backend for DynasmBackend {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
         token.set_inputarg_types(inputargs.iter().map(|ia| ia.tp.get()).collect());
-        let trace_id = self.next_trace_id;
-        self.next_trace_id += 1;
-        let header_pc = self.next_header_pc;
+        let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
+        let header_pc = self.next_header_pc.load(Ordering::Relaxed);
         // gc.py rewrite_assembler parity: run GC rewriter before regalloc.
         let (prepared_ops, gcrefs, _rewrite_arena) = self.prepare_ops_for_compile(inputargs, ops);
         let pinned_gcrefs = self.pin_rewrite_gcrefs(&gcrefs);
@@ -3437,53 +3490,79 @@ impl Backend for DynasmBackend {
         // CPU" semantics without requiring every trace-start path to
         // remember to call `_setup_once`.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let malloc_slowpath_fixed = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_fixed(&self.descr_attachments);
+        let malloc_slowpath_fixed = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_fixed(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_headerless = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_headerless(&self.descr_attachments);
+        let malloc_slowpath_headerless = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_headerless(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_varsize = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_varsize(&self.descr_attachments);
+        let malloc_slowpath_varsize = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_varsize(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_str = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_str(&self.descr_attachments);
+        let malloc_slowpath_str = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_str(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_unicode = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_unicode(&self.descr_attachments);
+        let malloc_slowpath_unicode = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_unicode(&self.descr_attachments)
+        };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let wb_slowpath = self.arch_cpu_ext.wb_slowpath();
+        let wb_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &*self.arch_cpu_ext.get() }.wb_slowpath()
+        };
         // `setup_once`: `propagate_exception_path`, `_frame_realloc_slowpath`,
         // `stack_check_slowpath`. Passed in like `wb_slowpath`. The stack
         // check stays 0 until `insert_stack_check` is registered; the next
         // compile retries.
         #[cfg(target_arch = "x86_64")]
-        let propagate_exception_path = self
-            .arch_cpu_ext
-            .ensure_propagate_exception_path(&self.descr_attachments);
+        let propagate_exception_path = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_propagate_exception_path(&self.descr_attachments)
+        };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let frame_realloc_slowpath = self.arch_cpu_ext.ensure_frame_realloc_slowpath();
+        let frame_realloc_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_frame_realloc_slowpath()
+        };
         #[cfg(target_arch = "x86_64")]
-        let stack_check_slowpath = self
-            .arch_cpu_ext
-            .ensure_stack_check_slowpath(&self.descr_attachments);
+        let stack_check_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_stack_check_slowpath(&self.descr_attachments)
+        };
         // `setup_once` builds `cond_call_slowpath` after `wb_slowpath`.
         #[cfg(target_arch = "x86_64")]
-        let cond_call_slowpath = self.arch_cpu_ext.ensure_cond_call_slowpath();
+        let cond_call_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_cond_call_slowpath()
+        };
         // `setup_once` builds `failure_recovery_code` before the slow paths.
         #[cfg(target_arch = "x86_64")]
-        let failure_recovery_code = self.arch_cpu_ext.ensure_failure_recovery();
+        let failure_recovery_code = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_failure_recovery()
+        };
         let mut asm = Asm::new(
             Arc::clone(&self.asm_memory_manager),
             trace_id,
             header_pc,
-            self.vtable_offset,
-            self.subclassrange_min_offset,
+            Self::packed_offset(&self.vtable_offset),
+            Self::packed_offset(&self.subclassrange_min_offset),
             typeid_table,
             guard_gc_type_info,
             subclass_range_table,
@@ -3515,13 +3594,13 @@ impl Backend for DynasmBackend {
             inputargs,
             &prepared_ops,
         );
-        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch);
+        asm.lifetime_scratch = self.take_lifetime_scratch();
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
         asm.reserve_gcref_table(gcrefs.len());
         let compiled = asm.assemble_loop()?;
-        self.lifetime_scratch = std::mem::take(&mut asm.lifetime_scratch);
+        self.put_lifetime_scratch(std::mem::take(&mut asm.lifetime_scratch));
         // `assembler.py patch_pending_failure_recoveries`'s
         // `clt.invalidate_positions.append(...)`, deferred to here because the
         // addresses are only absolute once the buffer is materialised.
@@ -3607,19 +3686,19 @@ impl Backend for DynasmBackend {
         })
     }
 
-    fn set_next_trace_id(&mut self, trace_id: u64) {
-        self.next_trace_id = trace_id;
+    fn set_next_trace_id(&self, trace_id: u64) {
+        self.next_trace_id.store(trace_id, Ordering::Relaxed);
     }
 
-    fn set_next_header_pc(&mut self, header_pc: u64) {
-        self.next_header_pc = header_pc;
+    fn set_next_header_pc(&self, header_pc: u64) {
+        self.next_header_pc.store(header_pc, Ordering::Relaxed);
     }
 
-    fn set_done_with_this_frame_descr_void(&mut self, descr: majit_ir::DescrRef) {
+    fn set_done_with_this_frame_descr_void(&self, descr: majit_ir::DescrRef) {
         self.descr_attachments
             .update(|a| a.done_with_this_frame_descr_void = Some(descr));
     }
-    fn set_done_with_this_frame_descr_int(&mut self, descr: majit_ir::DescrRef) {
+    fn set_done_with_this_frame_descr_int(&self, descr: majit_ir::DescrRef) {
         self.descr_attachments
             .update(|a| a.done_with_this_frame_descr_int = Some(descr));
         let ptr = self
@@ -3630,7 +3709,7 @@ impl Backend for DynasmBackend {
         self.done_int_cell
             .store(ptr, std::sync::atomic::Ordering::Release);
     }
-    fn set_done_with_this_frame_descr_ref(&mut self, descr: majit_ir::DescrRef) {
+    fn set_done_with_this_frame_descr_ref(&self, descr: majit_ir::DescrRef) {
         self.descr_attachments
             .update(|a| a.done_with_this_frame_descr_ref = Some(descr));
         let ptr = self
@@ -3641,15 +3720,15 @@ impl Backend for DynasmBackend {
         self.done_ref_cell
             .store(ptr, std::sync::atomic::Ordering::Release);
     }
-    fn set_done_with_this_frame_descr_float(&mut self, descr: majit_ir::DescrRef) {
+    fn set_done_with_this_frame_descr_float(&self, descr: majit_ir::DescrRef) {
         self.descr_attachments
             .update(|a| a.done_with_this_frame_descr_float = Some(descr));
     }
-    fn set_exit_frame_with_exception_descr_ref(&mut self, descr: majit_ir::DescrRef) {
+    fn set_exit_frame_with_exception_descr_ref(&self, descr: majit_ir::DescrRef) {
         self.descr_attachments
             .update(|a| a.exit_frame_with_exception_descr_ref = Some(descr));
     }
-    fn set_propagate_exception_descr(&mut self, descr: majit_ir::DescrRef) {
+    fn set_propagate_exception_descr(&self, descr: majit_ir::DescrRef) {
         // x86/assembler.py `_build_propagate_exception_path` parity:
         // PyPy bakes `propagate_exception_descr` into the per-CPU
         // propagate trampoline at setup time.  Pyre defers the bake to
@@ -3686,7 +3765,8 @@ impl Backend for DynasmBackend {
             return;
         }
         assert!(
-            !self.arch_cpu_ext.has_propagate_dependent_caches(),
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            !unsafe { &*self.arch_cpu_ext.get() }.has_propagate_dependent_caches(),
             "set_propagate_exception_descr called with a fresh Arc after \
              per-CPU propagate/malloc trampolines have already baked the \
              previous descr pointer; bind propagate_exception_descr once \
@@ -3697,7 +3777,7 @@ impl Backend for DynasmBackend {
     }
 
     fn compile_bridge(
-        &mut self,
+        &self,
         fail_descr: &dyn FailDescr,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
@@ -3715,8 +3795,7 @@ impl Backend for DynasmBackend {
         if let Some(clt) = original_token.compiled_loop_token() {
             clt.compiling_a_bridge(&self.cpu_tracker);
         }
-        let trace_id = self.next_trace_id;
-        self.next_trace_id += 1;
+        let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
 
         let arglocs = Asm::rebuild_faillocs_from_descr(fail_descr, inputargs);
         let (prepared_ops, gcrefs, _rewrite_arena) = self.prepare_ops_for_compile(inputargs, ops);
@@ -3747,50 +3826,76 @@ impl Backend for DynasmBackend {
         // CPU" semantics without requiring every trace-start path to
         // remember to call `_setup_once`.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let malloc_slowpath_fixed = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_fixed(&self.descr_attachments);
+        let malloc_slowpath_fixed = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_fixed(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_headerless = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_headerless(&self.descr_attachments);
+        let malloc_slowpath_headerless = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_headerless(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_varsize = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_varsize(&self.descr_attachments);
+        let malloc_slowpath_varsize = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_varsize(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_str = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_str(&self.descr_attachments);
+        let malloc_slowpath_str = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_str(&self.descr_attachments)
+        };
         #[cfg(target_arch = "x86_64")]
-        let malloc_slowpath_unicode = self
-            .arch_cpu_ext
-            .ensure_malloc_slowpath_unicode(&self.descr_attachments);
+        let malloc_slowpath_unicode = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_malloc_slowpath_unicode(&self.descr_attachments)
+        };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let wb_slowpath = self.arch_cpu_ext.wb_slowpath();
+        let wb_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &*self.arch_cpu_ext.get() }.wb_slowpath()
+        };
         // Same once-per-CPU helpers as `compile_loop`.
         #[cfg(target_arch = "x86_64")]
-        let propagate_exception_path = self
-            .arch_cpu_ext
-            .ensure_propagate_exception_path(&self.descr_attachments);
+        let propagate_exception_path = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_propagate_exception_path(&self.descr_attachments)
+        };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let frame_realloc_slowpath = self.arch_cpu_ext.ensure_frame_realloc_slowpath();
+        let frame_realloc_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_frame_realloc_slowpath()
+        };
         #[cfg(target_arch = "x86_64")]
-        let stack_check_slowpath = self
-            .arch_cpu_ext
-            .ensure_stack_check_slowpath(&self.descr_attachments);
+        let stack_check_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
+                .ensure_stack_check_slowpath(&self.descr_attachments)
+        };
         // Same once-per-CPU `cond_call_slowpath` as `compile_loop`.
         #[cfg(target_arch = "x86_64")]
-        let cond_call_slowpath = self.arch_cpu_ext.ensure_cond_call_slowpath();
+        let cond_call_slowpath = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_cond_call_slowpath()
+        };
         // Same once-per-CPU `failure_recovery_code` as `compile_loop`.
         #[cfg(target_arch = "x86_64")]
-        let failure_recovery_code = self.arch_cpu_ext.ensure_failure_recovery();
+        let failure_recovery_code = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_failure_recovery()
+        };
         let mut asm = Asm::new(
             Arc::clone(&self.asm_memory_manager),
             trace_id,
             0,
-            self.vtable_offset,
-            self.subclassrange_min_offset,
+            Self::packed_offset(&self.vtable_offset),
+            Self::packed_offset(&self.subclassrange_min_offset),
             typeid_table,
             guard_gc_type_info,
             subclass_range_table,
@@ -3822,7 +3927,7 @@ impl Backend for DynasmBackend {
             inputargs,
             &prepared_ops,
         );
-        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch);
+        asm.lifetime_scratch = self.take_lifetime_scratch();
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());
@@ -3845,7 +3950,7 @@ impl Backend for DynasmBackend {
         // nothing at all (`RegisterManager.loc: box InputArgInt(1844) not
         // found`).
         let compiled = asm.assemble_bridge(fail_descr, &arglocs)?;
-        self.lifetime_scratch = std::mem::take(&mut asm.lifetime_scratch);
+        self.put_lifetime_scratch(std::mem::take(&mut asm.lifetime_scratch));
         // `llsupport/assembler.py assemble_bridge` keeps `self.current_clt =
         // original_loop_token.compiled_loop_token` for the whole emission, so a
         // bridge's guards join the loop's list.  The list was emptied by any
@@ -4007,7 +4112,7 @@ impl Backend for DynasmBackend {
             debug_assert_eq!(root.get().0, raw.returned as usize);
             Err(self.raw_entry_deadframe_from_root(token, raw.head, root))
         } else {
-            let ran = ran_frame_from_func_return(raw.head, raw.returned, self.jitframe_facts);
+            let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
             Err(self.raw_entry_deadframe(token, ran))
         }
     }
@@ -4048,7 +4153,7 @@ impl Backend for DynasmBackend {
             park_or_free_done_entry_frame(token, raw.head, raw.returned, raw.gc_object);
             return Ok(value);
         }
-        let ran = ran_frame_from_func_return(raw.head, raw.returned, self.jitframe_facts);
+        let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
         Err(self.raw_entry_deadframe(token, ran))
     }
 
@@ -4086,7 +4191,7 @@ impl Backend for DynasmBackend {
             args.len()
         );
         let (jf_ptr, gc_object, needs_wb, arg_roots) =
-            alloc_entry_jitframe(self.jitframe_facts, JitFrame::alloc_size(num_slots), &[]);
+            alloc_entry_jitframe(self.facts(), JitFrame::alloc_size(num_slots), &[]);
         unsafe { JitFrame::init(jf_ptr, fi_ptr, num_slots) };
 
         for (i, &val) in args.iter().enumerate() {
@@ -4105,7 +4210,7 @@ impl Backend for DynasmBackend {
         // `execute_token`). Drop before the returned-frame local so a
         // later `pop_to` cannot steal its word-stack slot.
         drop(arg_roots);
-        let _ll_frame = ran_frame_from_func_return(jf_ptr, result_jf, self.jitframe_facts);
+        let _ll_frame = ran_frame_from_func_return(jf_ptr, result_jf, self.facts());
         let result_jf = _ll_frame.live_tip();
 
         let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(result_jf) };
@@ -4397,8 +4502,8 @@ impl Backend for DynasmBackend {
                 majit_backend::write_new_with_vtable_header(
                     ptr.cast(),
                     vtable,
-                    self.vtable_offset,
-                    self.w_class_offset,
+                    Self::packed_offset(&self.vtable_offset),
+                    Self::packed_offset(&self.w_class_offset),
                 );
             }
         }
@@ -4880,25 +4985,35 @@ impl Backend for DynasmBackend {
     /// PyPy's `llsupport/assembler.py setup_once` builds the
     /// propagate trampoline + every `_build_malloc_slowpath` variant
     /// (`fixed` / `varsize` / `str` / `unicode`).
-    fn setup_once(&mut self) {
+    fn setup_once(&self) {
         #[cfg(target_arch = "x86_64")]
         {
-            self.arch_cpu_ext
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
                 .ensure_propagate_exception_path(&self.descr_attachments);
-            self.arch_cpu_ext
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
                 .ensure_malloc_slowpath_fixed(&self.descr_attachments);
-            self.arch_cpu_ext
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
                 .ensure_malloc_slowpath_headerless(&self.descr_attachments);
-            self.arch_cpu_ext
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
                 .ensure_malloc_slowpath_varsize(&self.descr_attachments);
-            self.arch_cpu_ext
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
                 .ensure_malloc_slowpath_str(&self.descr_attachments);
-            self.arch_cpu_ext
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }
                 .ensure_malloc_slowpath_unicode(&self.descr_attachments);
-            self.arch_cpu_ext.build_wb_slowpaths();
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.build_wb_slowpaths();
         }
         #[cfg(target_arch = "aarch64")]
-        self.arch_cpu_ext.build_wb_slowpaths();
+        {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { &mut *self.arch_cpu_ext.get() }.build_wb_slowpaths();
+        }
     }
 
     /// `backend/<arch>/__init__.py` parity — pyre's dynasm backend
@@ -4918,7 +5033,7 @@ impl Backend for DynasmBackend {
         }
     }
 
-    fn finish_once(&mut self) {}
+    fn finish_once(&self) {}
 }
 
 #[cfg(test)]
@@ -5227,7 +5342,7 @@ mod tests {
         let int_vtable: usize = 0x2222_3300;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, int_vtable, int_tid);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
 
@@ -5243,7 +5358,7 @@ mod tests {
         let obj_tid = gc.register_type(TypeInfo::object(16));
         let obj = gc.alloc_with_type(obj_tid, 16);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
 
@@ -5280,7 +5395,7 @@ mod tests {
         register_jitframe_type(&mut gc);
         let tid = gc.register_type(TypeInfo::simple(16));
         let obj = gc.alloc_oldgen_typed(tid, 16);
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let tag = majit_gc::FinalizerQueueTag {
@@ -5309,7 +5424,7 @@ mod tests {
     #[test]
     fn compile_loop_records_token_inputarg_types() {
         let arena = CompileArena::new();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         // `compile.py make_and_attach_done_descrs` parity:
         // FINISH emission stamps the cpu-attached singleton Arc into
         // `compiled.fail_descrs`; without attachment the backend has
@@ -5337,7 +5452,7 @@ mod tests {
     #[test]
     fn compile_loop_accepts_nonzero_inputarg_indices() {
         let arena = CompileArena::new();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let inputargs = vec![InputArg::new_int_rc(10), InputArg::new_int_rc(20)];
         let ops = vec![
@@ -5377,7 +5492,7 @@ mod tests {
         let rb = |r| bound_operand_from_opref(r, &arena);
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::new();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -5459,7 +5574,7 @@ mod tests {
         let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::new();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -5507,7 +5622,7 @@ mod tests {
         assert_eq!(walked_root_count(), baseline);
         assert_eq!(majit_gc::shadow_stack::depth(), depth0);
 
-        let mut host = DynasmBackend::new();
+        let host = DynasmBackend::new();
         host.attach_default_test_descrs();
         let (inputargs, ops) = failing_guard_ops(&arena);
         let host_token = JitCellToken::new(1626);
@@ -5537,7 +5652,7 @@ mod tests {
         // high multiply, which clobbers EAX and EDX.
         fn product(a: i64, b: i64) -> i64 {
             let arena = CompileArena::new();
-            let mut backend = DynasmBackend::new();
+            let backend = DynasmBackend::new();
             backend.attach_default_test_descrs();
             let ops = vec![
                 mk_op(
@@ -5583,7 +5698,7 @@ mod tests {
         gc.register_type(TypeInfo::simple(16));
         gc.register_type(TypeInfo::simple(24));
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -5715,7 +5830,7 @@ mod tests {
         });
         let array_tid = gc.register_type(TypeInfo::varsize(8, 8, 0, false, Vec::new()));
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -5799,7 +5914,7 @@ mod tests {
         gc.register_type(TypeInfo::simple(16));
         let tid = gc.register_type(TypeInfo::simple(24));
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -5888,7 +6003,7 @@ mod tests {
         let mut gc = MiniMarkGC::new();
         gc.register_type(TypeInfo::simple(24));
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -5982,7 +6097,7 @@ mod tests {
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
@@ -6063,7 +6178,7 @@ mod tests {
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6171,7 +6286,7 @@ mod tests {
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6283,7 +6398,7 @@ mod tests {
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6393,7 +6508,7 @@ mod tests {
     #[test]
     fn test_cond_call_value_passes_a_register_resident_op_result_argument() {
         let arena = CompileArena::new();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
         // arg 0 is the cond-call predicate, passed 0 so the call is taken.
@@ -6451,7 +6566,7 @@ mod tests {
     #[test]
     fn test_cond_call_value_i_hit_and_miss() {
         let arena = CompileArena::new();
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -6500,7 +6615,7 @@ mod tests {
             ia.clear_forwarded();
         }
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let miss = mk_op(
             OpCode::CondCallValueI,
@@ -6550,7 +6665,7 @@ mod tests {
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
         let helper = OpRef::const_int(cond_call_value_r_helper as *const () as usize as i64);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let hit = mk_op(
             OpCode::CondCallValueR,
@@ -6591,7 +6706,7 @@ mod tests {
             ia.clear_forwarded();
         }
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let miss = mk_op(
             OpCode::CondCallValueR,
@@ -6644,7 +6759,7 @@ mod tests {
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6701,7 +6816,7 @@ mod tests {
         install_call_assembler_test_layout(jitframe_tid);
         TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6753,7 +6868,7 @@ mod tests {
         install_call_assembler_test_layout(jitframe_tid);
         TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6811,7 +6926,7 @@ mod tests {
         let jitframe_tid = register_jitframe_type(&mut gc);
         install_call_assembler_test_layout(jitframe_tid);
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
 
@@ -6858,7 +6973,7 @@ mod tests {
         const VTABLE: usize = 0x1111_0000;
         const W_CLASS: i64 = 0x2222_0000;
         majit_ir::descr::set_w_class_obj_resolver(|vtable| (vtable == VTABLE).then_some(W_CLASS));
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.set_vtable_offset(Some(0));
         backend.set_w_class_offset(Some(std::mem::size_of::<usize>()));
         let descr = majit_jitcode::jitcode::BhDescr::Size {

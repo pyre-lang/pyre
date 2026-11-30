@@ -1770,9 +1770,8 @@ fn python_portal_bh_jitdrivers_sd(
         handle_jitexc_from_bh: driver
             .meta_interp()
             .staticdata
-            .jitdrivers_sd
-            .first()
-            .and_then(|jd| jd.handle_jitexc_from_bh),
+            .with_jitdriver_sd(0, |jd| jd.handle_jitexc_from_bh)
+            .flatten(),
         mainjitcode_calldescr: majit_metainterp::blackhole::BhCallDescr::from_arg_classes(
             "iirrr".to_string(),
             'r',
@@ -3419,7 +3418,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // decoder skips `consume_vable_info` entirely.
     let vinfo_arg: Option<&dyn resume::VirtualizableInfo> =
         if novable { None } else { Some(vinfo_dyn) };
-    let vrefinfo_dyn: &dyn resume::VRefInfo = driver.meta_interp().virtualref_info();
+    let vrefinfo = driver.meta_interp().virtualref_info();
+    let vrefinfo_dyn: &dyn resume::VRefInfo = &vrefinfo;
     let allocator = crate::eval::PyreBlackholeAllocator;
     // resume.py `self.metainterp_sd.liveness_info` — the one pool, for
     // every driver. A novable drain frame's `-live-` markers carry offsets
@@ -3545,9 +3545,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             handle_jitexc_from_bh: driver
                 .meta_interp()
                 .staticdata
-                .jitdrivers_sd
-                .first()
-                .and_then(|jd| jd.handle_jitexc_from_bh),
+                .with_jitdriver_sd(0, |jd| jd.handle_jitexc_from_bh)
+                .flatten(),
             mainjitcode_calldescr: {
                 // `get_portal_runner` returns this descr paired with
                 // `bh_portal_runner_c`, and the blackhole recursive-portal resume
@@ -4476,32 +4475,31 @@ fn bridge_bail_stage() -> u32 {
 /// `compile.py AbstractResumeGuardDescr._trace_and_compile_from_bridge`
 /// constructs a fresh `MetaInterp(metainterp_sd, jitdriver_sd)` then
 /// `metainterp.handle_guard_failure`. `warmstate.py bound_reached` uses
-/// the same fresh-MetaInterp shape for a function-entry attempt. pyre
-/// reuses one driver: this parks the outer attempt at entry and restores
-/// it on every return and unwind.
-#[must_use = "drop the guard to restore the parked outer attempt"]
+/// the same fresh-MetaInterp shape for a function-entry attempt. Pyre
+/// installs the fresh value in the driver's active slot and restores the
+/// suspended outer object on every return and unwind.
+#[must_use = "drop the guard to restore the suspended outer MetaInterp"]
 struct BridgeNestedTraceGuard {
-    parked: bool,
+    restore_walk: bool,
 }
 
 impl BridgeNestedTraceGuard {
     fn enter() -> Self {
         let (driver, _) = crate::eval::driver_pair();
-        let parked = crate::eval::park_nested_trace_if_tracing(driver);
-        Self { parked }
+        let restore_walk = crate::eval::park_nested_trace_if_tracing(driver);
+        Self { restore_walk }
     }
 }
 
 impl Drop for BridgeNestedTraceGuard {
     fn drop(&mut self) {
-        if !self.parked {
-            return;
-        }
         let (driver, _) = crate::eval::driver_pair();
         driver.restore_nested_trace();
-        pyre_jit_trace::trace::restore_walk_end();
-        pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
-        self.parked = false;
+        if self.restore_walk {
+            pyre_jit_trace::trace::restore_walk_end();
+            pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
+            self.restore_walk = false;
+        }
     }
 }
 
@@ -5789,7 +5787,7 @@ fn start_novable_bridge_session(
 
     let Some(mainjitcode) = ({
         let (driver, _) = crate::eval::driver_pair();
-        driver.meta_interp().mainjitcode_of(jd_index).cloned()
+        driver.meta_interp().mainjitcode_of(jd_index)
     }) else {
         abort_active_bridge_trace();
         return None;
@@ -5806,7 +5804,7 @@ fn start_novable_bridge_session(
                     <pyre_jit_trace::state::PyreJitState as majit_metainterp::JitState>::resolve_resume_jitcode(
                         pos,
                     )
-                    .or_else(|| meta.staticdata.jitcodes.get(pos).cloned())
+                    .or_else(|| meta.staticdata.jitcode(pos))
                 })
             })
             .collect()
@@ -10301,7 +10299,8 @@ pub fn cranelift_resumedata_deopt(
     let _resume_roots =
         resume::prepare_resume_heap_with_roots(&mut *reader, rd_virtuals_slice, rd_pendingfields);
     let vinfo_dyn: &dyn resume::VirtualizableInfo = driver_vinfo.as_ref();
-    let vrefinfo_dyn: &dyn resume::VRefInfo = driver.meta_interp().virtualref_info();
+    let vrefinfo = driver.meta_interp().virtualref_info();
+    let vrefinfo_dyn: &dyn resume::VRefInfo = &vrefinfo;
     if std::env::var_os("PYRE_DEOPT_PROBE").is_some() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static HITS: AtomicU64 = AtomicU64::new(0);
