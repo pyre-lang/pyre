@@ -1,5 +1,7 @@
 //! Per-block local state and liveness (`rpython/flowspace/framestate.py`).
 
+use std::rc::Rc;
+
 use super::*;
 
 /// Compact `InteriorPtrRepr` dict key (`interior_ptr_repr_dict_key` /
@@ -33,6 +35,8 @@ impl PartialEq for FieldInteriorDictKey {
 /// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
 /// (`lowleveltype = parentptrtype`); `place` is the Field path
 /// getattr/setattr use (`rtype_getattr` / `rtype_setattr`).
+/// Shared by `Rc` on the binding and the Repr column
+/// (`rtyper.getrepr` / `bindingrepr`: one Repr object per key).
 #[derive(Clone)]
 pub(in crate::front::mir) struct FieldInteriorRepr {
     pub(in crate::front::mir) dict_key: FieldInteriorDictKey,
@@ -48,7 +52,7 @@ type InteriorColumn = Vec<(u32, SlotRepr)>;
 #[derive(Clone)]
 pub(in crate::front::mir) enum SlotRepr {
     NonInterior,
-    Interior(FieldInteriorRepr),
+    Interior(Rc<FieldInteriorRepr>),
     ScalarAddress,
 }
 
@@ -63,7 +67,7 @@ pub(in crate::front::mir) enum InteriorMerge {
     /// A predecessor contributed a non-interior binding.
     NonInterior,
     /// A predecessor contributed this field-only interior.
-    Interior(FieldInteriorRepr),
+    Interior(Rc<FieldInteriorRepr>),
     /// A predecessor contributed a raw scalar address
     /// (`cast_ptr_to_adr`).
     ScalarAddress,
@@ -277,7 +281,8 @@ impl PackedLocalRow {
 pub(in crate::front::mir) enum LocalValue {
     One(crate::flowspace::model::Variable),
     /// Parent GC pointer with field-only `InteriorPtrRepr` offsets.
-    FieldInterior(crate::flowspace::model::Variable, FieldInteriorRepr),
+    /// The Repr is the shared object (`rtyper.getrepr` / `bindingrepr`).
+    FieldInterior(crate::flowspace::model::Variable, Rc<FieldInteriorRepr>),
     /// Address of a primitive (`cast_ptr_to_adr`). The word is the
     /// address; a value use loads the pointee.
     ScalarAddress(crate::flowspace::model::Variable),
@@ -402,7 +407,7 @@ impl LocalValue {
 
     pub(in crate::front::mir) fn field_interior(&self) -> Option<&FieldInteriorRepr> {
         match self {
-            LocalValue::FieldInterior(_, repr) => Some(repr),
+            LocalValue::FieldInterior(_, repr) => Some(repr.as_ref()),
             _ => None,
         }
     }

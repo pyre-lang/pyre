@@ -1,5 +1,7 @@
 //! `FlowContext` / `build_flow` (`rpython/flowspace/flowcontext.py`).
 
+use std::rc::Rc;
+
 use majit_charon_reader::{Llbc, ullbc::TyRef};
 
 use super::desugar::std_call::{
@@ -3731,16 +3733,16 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<FieldInteriorRepr> {
+    fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<Rc<FieldInteriorRepr>> {
         let place = match rvalue {
             Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
             _ => return None,
         };
         let dict_key = self.field_interior_dict_key(place)?;
-        Some(FieldInteriorRepr {
+        Some(Rc::new(FieldInteriorRepr {
             dict_key,
             place: clone_place(place),
-        })
+        }))
     }
 
     pub(in crate::front::mir) fn interior_convert_from_to_error(
