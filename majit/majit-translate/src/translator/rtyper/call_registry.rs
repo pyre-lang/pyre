@@ -668,6 +668,29 @@ impl CallRegistry {
         self.two_phase.borrow().prepass_done
     }
 
+    /// `graph.startblock in translator.rtyper.already_seen`
+    /// (`simplify.py has_no_side_effects`) for the prepass subject that the
+    /// GraphStore representative `path` names. An `rtype_skipped` subject
+    /// is published to the legacy walker instead of the rtyper's graph, so
+    /// it counts as unspecialized even when its start block was rtyped.
+    pub fn rtyper_already_seen(&self, path: &CallPath) -> bool {
+        let Some((_, rtyper)) = self.session.borrow().clone() else {
+            return false;
+        };
+        let two_phase = self.two_phase.borrow();
+        let Some(subject) = two_phase.subjects.get(path) else {
+            return false;
+        };
+        if two_phase.rtype_skipped.contains(&subject.graph_key) {
+            return false;
+        }
+        let startblock = subject.graph.borrow().startblock.clone();
+        rtyper
+            .already_seen
+            .borrow()
+            .contains_key(&crate::flowspace::model::BlockKey::of(&startblock))
+    }
+
     /// Thread the program-wide `StructFieldRegistry` into the shared
     /// bookkeeper so `getuniqueclassdef_for_struct_root` /
     /// `project_struct_field_type` can project struct fields onto a classdef.  Called once from

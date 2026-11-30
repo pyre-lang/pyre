@@ -1,17 +1,14 @@
 # pyre-check: max-pypy-ratio=12
 # pyre-check: jitstats-band=guard_failures=232
-# Linux and Windows dynasm, cranelift and wasm, and macOS cranelift and wasm,
-# read guard_failures 8770 (16 loops, 27 bridges; the two function-entry
-# traces `use_int` and `use_contains` are ones PyPy compiles too) at check.py's
-# 4MB PYPY_GC_NURSERY pin. The macOS arm64 wasm-host binary reads 8770 at
-# PYPY_GC_NURSERY=8M and 8809 at 2M (bridges 27 -> 26). macOS dynasm reads
-# 8655 (15 loops, 27 bridges) locally and on CI: its minor-collection
-# schedule gives one loop fewer, and its own baseline records that.
+# Every backend reads guard_failures 8655 (15 loops, 27 bridges) at check.py's
+# 4MB PYPY_GC_NURSERY pin. The function-entry traces include `use_int` and
+# `use_contains`, which PyPy compiles too. `use_subscript`, whose `table[k]` is
+# one residual call, gets no function-entry trace, as in PyPy, whose entry
+# bridges here are `use_contains`, `use_int`, `use_map` and `use_str`.
 # The wasm guest runs the minor-GC schedule off its allocation
 # volume, and moving the builtin module from each ExecutionContext to the
-# object space changed that volume. At the 4MB pin loops and bridges match
-# the baseline; the band covers guard_failures only. The width is the
-# 7522 -> 7754 distance.
+# object space changed that volume. The band covers guard_failures only. The
+# width is the 7522 -> 7754 distance.
 # macOS reads 3.3x on dynasm and 7.0x on cranelift.
 # Regression oracle: a builtin that calls back into Python -- a dict subscript
 # into `__hash__` then `__eq__`, `in` over a list into `__eq__`, `int` into
