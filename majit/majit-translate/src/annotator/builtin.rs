@@ -747,6 +747,8 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "llmemory.cast_adr_to_int",
         llmemory_cast_adr_to_int,
     );
+    analyzer_for(&mut reg, "llmemory.raw_memmove", llmemory_raw_memmove);
+    analyzer_for(&mut reg, "llmemory.raw_memcopy", llmemory_raw_memcopy);
     analyzer_for(
         &mut reg,
         "rpython.rlib.objectmodel.instantiate",
@@ -3148,6 +3150,74 @@ fn llmemory_cast_ptr_to_adr(
     Ok(SomeValue::Address(SomeAddress::new()))
 }
 
+/// `llmemory.py` `RawMemmoveEntry.compute_result_annotation`.
+fn llmemory_raw_memmove(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 3 {
+        return Err(AnnotatorError::new(
+            "raw_memmove expects (source, dest, size)",
+        ));
+    }
+    if !matches!(
+        arg_at(args_s, 0, "llmemory.raw_memmove"),
+        SomeValue::Address(_)
+    ) {
+        return Err(AnnotatorError::new(
+            "raw_memmove: source is not SomeAddress",
+        ));
+    }
+    if !matches!(
+        arg_at(args_s, 1, "llmemory.raw_memmove"),
+        SomeValue::Address(_)
+    ) {
+        return Err(AnnotatorError::new("raw_memmove: dest is not SomeAddress"));
+    }
+    if !matches!(
+        arg_at(args_s, 2, "llmemory.raw_memmove"),
+        SomeValue::Integer(_)
+    ) {
+        return Err(AnnotatorError::new("raw_memmove: size is not SomeInteger"));
+    }
+    Ok(s_none())
+}
+
+/// `llmemory.py` `ann_raw_memcopy`.
+fn llmemory_raw_memcopy(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 3 {
+        return Err(AnnotatorError::new(
+            "raw_memcopy expects (source, dest, size)",
+        ));
+    }
+    if !matches!(
+        arg_at(args_s, 0, "llmemory.raw_memcopy"),
+        SomeValue::Address(_)
+    ) {
+        return Err(AnnotatorError::new(
+            "raw_memcopy: source is not SomeAddress",
+        ));
+    }
+    if !matches!(
+        arg_at(args_s, 1, "llmemory.raw_memcopy"),
+        SomeValue::Address(_)
+    ) {
+        return Err(AnnotatorError::new("raw_memcopy: dest is not SomeAddress"));
+    }
+    if !matches!(
+        arg_at(args_s, 2, "llmemory.raw_memcopy"),
+        SomeValue::Integer(_)
+    ) {
+        return Err(AnnotatorError::new("raw_memcopy: size is not SomeInteger"));
+    }
+    Ok(s_none())
+}
+
 /// Upstream `ann_cast_adr_to_int(s, s_mode=None)` (`llmemory.py`).
 ///
 /// ```python
@@ -5295,6 +5365,8 @@ mod tests {
         assert!(is_registered("std.slice.from_raw_parts_mut"));
         assert!(is_registered("llmemory.cast_ptr_to_adr"));
         assert!(is_registered("llmemory.cast_adr_to_int"));
+        assert!(is_registered("llmemory.raw_memmove"));
+        assert!(is_registered("llmemory.raw_memcopy"));
     }
 
     #[test]
@@ -6420,6 +6492,7 @@ mod tests {
             let pyobj_identity = crate::front::semantic::ClassIdentity {
                 id: pyobj_id,
                 spelling: pyobj.to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::ObjectHeaded,
             };
             let _ids = crate::test_support::register_struct_ids_serialized(
                 std::collections::HashMap::from([(pyobj.to_string(), Some(pyobj_id))]),
@@ -6966,10 +7039,11 @@ mod tests {
         ] {
             reg.class_identity.insert(
                 alias.to_string(),
-                Some(crate::front::semantic::ClassIdentity {
-                    id: entry_id,
-                    spelling: "rordereddict_entries::Entry".to_string(),
-                }),
+                Some(crate::front::semantic::ClassIdentity::new(
+                    entry_id,
+                    "rordereddict_entries::Entry",
+                    crate::front::semantic::LayoutKind::Record,
+                )),
             );
         }
         for alias in [
@@ -6979,10 +7053,11 @@ mod tests {
         ] {
             reg.class_identity.insert(
                 alias.to_string(),
-                Some(crate::front::semantic::ClassIdentity {
-                    id: gc_id,
-                    spelling: "rordereddict_entries::GcEntries".to_string(),
-                }),
+                Some(crate::front::semantic::ClassIdentity::new(
+                    gc_id,
+                    "rordereddict_entries::GcEntries",
+                    crate::front::semantic::LayoutKind::Record,
+                )),
             );
         }
         for name in [
@@ -7671,7 +7746,7 @@ mod tests {
     #[test]
     fn instantiate_of_raw_word_owner_setattr_payload_enum_field() {
         use crate::front::StructFieldRegistry;
-        use crate::front::semantic::{ClassIdentity, FieldRow};
+        use crate::front::semantic::{ClassIdentity, FieldRow, LayoutKind};
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
         let fmt = "module::struct::Fmt";
@@ -7719,17 +7794,11 @@ mod tests {
             .insert(some.to_string(), vec![FieldRow::positional("__pos_0", fmt)]);
         reg.class_identity.insert(
             code.to_string(),
-            Some(ClassIdentity {
-                id: code_id,
-                spelling: code.to_string(),
-            }),
+            Some(ClassIdentity::new(code_id, code, LayoutKind::Record)),
         );
         reg.class_identity.insert(
             eval_code.to_string(),
-            Some(ClassIdentity {
-                id: eval_id,
-                spelling: eval_code.to_string(),
-            }),
+            Some(ClassIdentity::new(eval_id, eval_code, LayoutKind::Record)),
         );
         reg.raw_word_owners.insert(fmt.to_string());
         reg.raw_word_owners.insert(code.to_string());
@@ -8087,10 +8156,11 @@ mod tests {
         let mut reg = StructFieldRegistry::default();
         let pyobj = "pyobject::PyObject";
         let pyobj_id = majit_ir::descr::StructId::from_canonical(pyobj);
-        let pyobj_identity = crate::front::semantic::ClassIdentity {
-            id: pyobj_id,
-            spelling: pyobj.to_string(),
-        };
+        let pyobj_identity = crate::front::semantic::ClassIdentity::new(
+            pyobj_id,
+            pyobj,
+            crate::front::semantic::LayoutKind::ObjectHeaded,
+        );
         reg.fields.insert(
             pyobj.to_string(),
             vec![("type_ptr".to_string(), "usize".to_string())],
@@ -8276,10 +8346,11 @@ mod tests {
         let mut reg = StructFieldRegistry::default();
         let pyobj = "pyobject::PyObject";
         let pyobj_id = majit_ir::descr::StructId::from_canonical(pyobj);
-        let pyobj_identity = crate::front::semantic::ClassIdentity {
-            id: pyobj_id,
-            spelling: pyobj.to_string(),
-        };
+        let pyobj_identity = crate::front::semantic::ClassIdentity::new(
+            pyobj_id,
+            pyobj,
+            crate::front::semantic::LayoutKind::ObjectHeaded,
+        );
         reg.fields.insert(
             pyobj.to_string(),
             vec![("type_ptr".to_string(), "usize".to_string())],
@@ -9361,6 +9432,40 @@ mod tests {
         let out = llmemory_cast_ptr_to_adr(&bk(), &[Some(s_inst)], &no_kwds())
             .expect("non-interior pointer annotates");
         assert!(matches!(out, SomeValue::Address(_)), "got {out:?}");
+    }
+
+    #[test]
+    fn ann_raw_memmove_returns_s_none_for_two_addresses_and_int() {
+        let s_addr = SomeValue::Address(SomeAddress::new());
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let out = llmemory_raw_memmove(
+            &bk(),
+            &[Some(s_addr.clone()), Some(s_addr), Some(s_int)],
+            &no_kwds(),
+        )
+        .expect("RawMemmoveEntry.compute_result_annotation");
+        assert!(
+            matches!(out, SomeValue::None_(_)),
+            "raw_memmove annotates s_None, got {out:?}"
+        );
+        assert!(is_registered("llmemory.raw_memmove"));
+    }
+
+    #[test]
+    fn ann_raw_memcopy_returns_s_none_for_two_addresses_and_int() {
+        let s_addr = SomeValue::Address(SomeAddress::new());
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let out = llmemory_raw_memcopy(
+            &bk(),
+            &[Some(s_addr.clone()), Some(s_addr), Some(s_int)],
+            &no_kwds(),
+        )
+        .expect("ann_raw_memcopy");
+        assert!(
+            matches!(out, SomeValue::None_(_)),
+            "raw_memcopy annotates s_None, got {out:?}"
+        );
+        assert!(is_registered("llmemory.raw_memcopy"));
     }
 
     #[test]
