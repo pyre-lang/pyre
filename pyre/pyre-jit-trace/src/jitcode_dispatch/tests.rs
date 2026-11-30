@@ -610,7 +610,7 @@ fn reconstruct_ctor_tail_recipe(
     struct UnusedCpu;
     impl majit_backend::Backend for UnusedCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -618,7 +618,7 @@ fn reconstruct_ctor_tail_recipe(
             unimplemented!("UnusedCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
@@ -2451,6 +2451,7 @@ fn helper_resume_before_saved_pc_keeps_only_the_callees_effect_fact() {
 /// negative answer, including effects from a native leaf whose body aborts.
 #[test]
 fn helper_resume_recursive_components_memoise_every_member() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::pyjitcode::HelperResumeBodySummary;
     use std::sync::Arc;
 
@@ -5260,8 +5261,10 @@ fn portal_may_force_records_the_callee_execution_context() {
     let pair = crate::state::ensure_trace_test_driver();
     {
         let meta = pair.0.meta_interp_mut();
-        let wired = meta.staticdata.jitdrivers_sd.iter().any(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
         });
         if !wired {
             let mut jd = majit_metainterp::JitDriverStaticData::new(
@@ -5415,8 +5418,10 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
     let pair = crate::state::ensure_trace_test_driver();
     {
         let meta = pair.0.meta_interp_mut();
-        let wired = meta.staticdata.jitdrivers_sd.iter().any(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
         });
         if !wired {
             let mut jd = majit_metainterp::JitDriverStaticData::new(
@@ -5583,8 +5588,10 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
     let pair = crate::state::ensure_trace_test_driver();
     {
         let meta = pair.0.meta_interp_mut();
-        let wired = meta.staticdata.jitdrivers_sd.iter().any(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
         });
         if !wired {
             let mut jd = majit_metainterp::JitDriverStaticData::new(
@@ -5735,7 +5742,7 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
 struct CallTraceFieldLoadCpu;
 impl majit_backend::Backend for CallTraceFieldLoadCpu {
     fn compile_loop(
-        &mut self,
+        &self,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
         _token: &majit_backend::JitCellToken,
@@ -5743,7 +5750,7 @@ impl majit_backend::Backend for CallTraceFieldLoadCpu {
         unimplemented!("CallTraceFieldLoadCpu::compile_loop")
     }
     fn compile_bridge(
-        &mut self,
+        &self,
         _fail_descr: &dyn majit_ir::FailDescr,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
@@ -6656,8 +6663,10 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
         let meta = pair.0.meta_interp_mut();
-        let wired = meta.staticdata.jitdrivers_sd.iter().any(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
         });
         if !wired {
             let mut jd = majit_metainterp::JitDriverStaticData::new(
@@ -6668,13 +6677,21 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
             meta.register_jitdriver_sd(jd);
             meta.finish_setup_descrs_for_jitdrivers();
         } else {
-            let n = meta.staticdata.jitdrivers_sd.len();
+            let n = meta.staticdata.jitdrivers_sd_len();
             for i in 0..n {
-                if let Some(jd) = meta.jitdriver_sd_mut(i)
-                    && jd.portal_runner_adr != 0
+                if let Some(old) = meta
+                    .jitdriver_sd_mut(i, |jd| {
+                        if jd.portal_runner_adr != 0 {
+                            let old = jd.portal_runner_adr;
+                            jd.portal_runner_adr = portal_returns_int as *const () as i64;
+                            Some(old)
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
                 {
-                    saved_runners.push((i, jd.portal_runner_adr));
-                    jd.portal_runner_adr = portal_returns_int as *const () as i64;
+                    saved_runners.push((i, old));
                 }
             }
         }
@@ -6688,9 +6705,9 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
             let pair = crate::state::ensure_trace_test_driver();
             let meta = pair.0.meta_interp_mut();
             for (i, adr) in self.0.drain(..) {
-                if let Some(jd) = meta.jitdriver_sd_mut(i) {
+                meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
-                }
+                });
             }
         }
     }
@@ -6700,10 +6717,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
         let expected = portal_returns_int as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
-            .jitdrivers_sd
-            .iter()
-            .map(|jd| jd.portal_runner_adr)
-            .collect();
+            .with_jitdrivers_sd(|jds| jds.iter().map(|jd| jd.portal_runner_adr).collect());
         assert!(
             adrs.iter().any(|&adr| adr == expected),
             "portal stub not wired, adrs={adrs:?} expected={expected}"
@@ -6851,8 +6865,10 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
         let meta = pair.0.meta_interp_mut();
-        let wired = meta.staticdata.jitdrivers_sd.iter().any(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
         });
         if !wired {
             let mut jd = majit_metainterp::JitDriverStaticData::new(
@@ -6863,13 +6879,21 @@ fn loop_callee_portal_none_init_records_the_none_check() {
             meta.register_jitdriver_sd(jd);
             meta.finish_setup_descrs_for_jitdrivers();
         } else {
-            let n = meta.staticdata.jitdrivers_sd.len();
+            let n = meta.staticdata.jitdrivers_sd_len();
             for i in 0..n {
-                if let Some(jd) = meta.jitdriver_sd_mut(i)
-                    && jd.portal_runner_adr != 0
+                if let Some(old) = meta
+                    .jitdriver_sd_mut(i, |jd| {
+                        if jd.portal_runner_adr != 0 {
+                            let old = jd.portal_runner_adr;
+                            jd.portal_runner_adr = portal_returns_none as *const () as i64;
+                            Some(old)
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
                 {
-                    saved_runners.push((i, jd.portal_runner_adr));
-                    jd.portal_runner_adr = portal_returns_none as *const () as i64;
+                    saved_runners.push((i, old));
                 }
             }
         }
@@ -6883,9 +6907,9 @@ fn loop_callee_portal_none_init_records_the_none_check() {
             let pair = crate::state::ensure_trace_test_driver();
             let meta = pair.0.meta_interp_mut();
             for (i, adr) in self.0.drain(..) {
-                if let Some(jd) = meta.jitdriver_sd_mut(i) {
+                meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
-                }
+                });
             }
         }
     }
@@ -6895,10 +6919,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
         let expected = portal_returns_none as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
-            .jitdrivers_sd
-            .iter()
-            .map(|jd| jd.portal_runner_adr)
-            .collect();
+            .with_jitdrivers_sd(|jds| jds.iter().map(|jd| jd.portal_runner_adr).collect());
         assert!(
             adrs.iter().any(|&adr| adr == expected),
             "portal stub not wired, adrs={adrs:?} expected={expected}"
@@ -7052,8 +7073,10 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
         let meta = pair.0.meta_interp_mut();
-        let wired = meta.staticdata.jitdrivers_sd.iter().any(|jd| {
-            jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
         });
         if !wired {
             let mut jd = majit_metainterp::JitDriverStaticData::new(
@@ -7064,13 +7087,21 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
             meta.register_jitdriver_sd(jd);
             meta.finish_setup_descrs_for_jitdrivers();
         } else {
-            let n = meta.staticdata.jitdrivers_sd.len();
+            let n = meta.staticdata.jitdrivers_sd_len();
             for i in 0..n {
-                if let Some(jd) = meta.jitdriver_sd_mut(i)
-                    && jd.portal_runner_adr != 0
+                if let Some(old) = meta
+                    .jitdriver_sd_mut(i, |jd| {
+                        if jd.portal_runner_adr != 0 {
+                            let old = jd.portal_runner_adr;
+                            jd.portal_runner_adr = portal_returns_none as *const () as i64;
+                            Some(old)
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
                 {
-                    saved_runners.push((i, jd.portal_runner_adr));
-                    jd.portal_runner_adr = portal_returns_none as *const () as i64;
+                    saved_runners.push((i, old));
                 }
             }
         }
@@ -7084,9 +7115,9 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
             let pair = crate::state::ensure_trace_test_driver();
             let meta = pair.0.meta_interp_mut();
             for (i, adr) in self.0.drain(..) {
-                if let Some(jd) = meta.jitdriver_sd_mut(i) {
+                meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
-                }
+                });
             }
         }
     }
@@ -10041,7 +10072,7 @@ impl majit_backend::Backend for AllocTestCpu {
         self.block
     }
     fn compile_loop(
-        &mut self,
+        &self,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
         _token: &majit_backend::JitCellToken,
@@ -10049,7 +10080,7 @@ impl majit_backend::Backend for AllocTestCpu {
         unimplemented!("AllocTestCpu::compile_loop")
     }
     fn compile_bridge(
-        &mut self,
+        &self,
         _fail_descr: &dyn majit_ir::FailDescr,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
@@ -29568,6 +29599,7 @@ fn dest_write_residual_control_outcome_is_not_a_decline() {
 /// residualized (`UnexpectedVoidSubReturn`) and is not declined.
 #[test]
 fn dest_write_sync_helper_subraise_is_finishframe_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
 
     let jc_arc =
@@ -30317,8 +30349,6 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
 /// `pin_roots_jit_abi` to publish.
 #[test]
 fn wrapper_gateway_array_executes_new_array_clear() {
-    let _test_gil =
-        (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     const CHILD: &str = "PYRE_GATEWAY_ARRAY_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -35564,7 +35594,7 @@ fn getarrayitem_gc_r_cache_miss_records_op_and_writes_dst() {
 struct PureArrayTestCpu;
 impl majit_backend::Backend for PureArrayTestCpu {
     fn compile_loop(
-        &mut self,
+        &self,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
         _token: &majit_backend::JitCellToken,
@@ -35572,7 +35602,7 @@ impl majit_backend::Backend for PureArrayTestCpu {
         unimplemented!("PureArrayTestCpu::compile_loop")
     }
     fn compile_bridge(
-        &mut self,
+        &self,
         _fail_descr: &dyn majit_ir::FailDescr,
         _inputargs: &[majit_ir::InputArgRc],
         _ops: &[majit_ir::OpRc],
@@ -36029,6 +36059,7 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
 /// abort rolls it back; residual replay then applies the store once.
 #[test]
 fn setinteriorfield_gc_via_heapcache_fbw_journal_rollback_restores_f_valid() {
+    let _test_gil = crate::TestGilGuard::acquire();
     super::fbw_store_journal_reset();
     let byte = *insns_opname_to_byte()
         .get("setinteriorfield_gc_i/riid")
@@ -38184,23 +38215,31 @@ fn install_generatorentry_driver_descriptor() {
     let _ = meta.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
     let slot_ok = meta
         .staticdata
-        .jitdrivers_sd
-        .get(crate::genentry_state::GENERATORENTRY_JD_INDEX)
-        .is_some_and(|jd| jd.green_kind_counts() == (0, 1, 0) && jd.red_kind_counts() == (0, 2, 0));
+        .with_jitdriver_sd(crate::genentry_state::GENERATORENTRY_JD_INDEX, |jd| {
+            jd.green_kind_counts() == (0, 1, 0) && jd.red_kind_counts() == (0, 2, 0)
+        })
+        .unwrap_or(false);
     if !slot_ok {
         let mut descriptor = crate::state::PyreJitState::generatorentry_driver_descriptor();
         descriptor.index = Some(crate::genentry_state::GENERATORENTRY_JD_INDEX);
-        if let Some(slot) = meta.jitdriver_sd_mut(crate::genentry_state::GENERATORENTRY_JD_INDEX) {
+        meta.jitdriver_sd_mut(crate::genentry_state::GENERATORENTRY_JD_INDEX, |slot| {
             descriptor.warmstate = slot.warmstate.clone();
             *slot = descriptor;
-        }
+        });
         meta.finish_setup_descrs_for_jitdrivers();
     }
     meta.active_jitdriver_sd = Some(crate::genentry_state::GENERATORENTRY_JD_INDEX);
-    let descriptor = &meta.staticdata.jitdrivers_sd[crate::genentry_state::GENERATORENTRY_JD_INDEX];
-    assert_eq!(descriptor.green_kind_counts(), (0, 1, 0));
-    assert_eq!(descriptor.red_kind_counts(), (0, 2, 0));
-    assert!(descriptor.no_loop_header);
+    let shape = meta
+        .staticdata
+        .with_jitdriver_sd(crate::genentry_state::GENERATORENTRY_JD_INDEX, |jd| {
+            (
+                jd.green_kind_counts(),
+                jd.red_kind_counts(),
+                jd.no_loop_header,
+            )
+        })
+        .expect("generatorentry jitdriver_sd slot");
+    assert_eq!(shape, ((0, 1, 0), (0, 2, 0), true));
 }
 
 fn generatorentry_merge_point_bytes() -> [u8; 11] {
@@ -38228,6 +38267,7 @@ fn generatorentry_merge_point_bytes() -> [u8; 11] {
 /// Empty history (`if not any_operation: return`) stays `Continue`.
 #[test]
 fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let code = generatorentry_merge_point_bytes();
     let mut tc = fresh_trace_ctx();
@@ -38274,6 +38314,7 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
 /// (`pyjitpl.py` `if not any_operation: return`), including a top-level walk.
 #[test]
 fn jit_merge_point_generatorentry_empty_history_continues() {
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let code = generatorentry_merge_point_bytes();
     let mut tc = fresh_trace_ctx();
@@ -38323,6 +38364,7 @@ fn jit_merge_point_generatorentry_empty_history_continues() {
 /// with greens `[pycode]` and reds `[gen, w_arg]`, not `Continue`.
 #[test]
 fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let code = generatorentry_merge_point_bytes();
     let pycode_ptr = test_pycode_ptr();
@@ -38386,6 +38428,7 @@ fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
 /// generatorentry loop close treat red 0 (`gen`) as a PyFrame.
 #[test]
 fn generatorentry_loop_close_skips_pypyjit_vable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let code = generatorentry_merge_point_bytes();
     let pycode_ptr = test_pycode_ptr();
@@ -38485,6 +38528,7 @@ fn generatorentry_loop_close_skips_pypyjit_vable() {
 /// Continue then assembler — not unconditional Continue.
 #[test]
 fn jit_merge_point_generatorentry_nested_with_ops_call_assembler() {
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let code = generatorentry_merge_point_bytes();
     let mut tc = fresh_trace_ctx();
@@ -38548,6 +38592,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         0
     }
 
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let jd_index = crate::genentry_state::GENERATORENTRY_JD_INDEX;
     assert!(
@@ -38559,9 +38604,9 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     {
         let (driver, _) = crate::driver::driver_pair();
         let meta = driver.meta_interp_mut();
-        if let Some(slot) = meta.jitdriver_sd_mut(jd_index) {
+        meta.jitdriver_sd_mut(jd_index, |slot| {
             slot.portal_runner_adr = generatorentry_portal_runner_stub as *const () as i64;
-        }
+        });
         meta.finish_setup_descrs_for_jitdrivers();
     }
 
@@ -38660,13 +38705,18 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
 
     let (adr, descr) = {
         let (driver, _) = crate::driver::driver_pair();
-        let jd = &driver.meta_interp().staticdata.jitdrivers_sd[jd_index];
-        (
-            jd.portal_runner_adr,
-            jd.portal_calldescr
-                .clone()
-                .expect("generatorentry portal_calldescr"),
-        )
+        driver
+            .meta_interp()
+            .staticdata
+            .with_jitdriver_sd(jd_index, |jd| {
+                (
+                    jd.portal_runner_adr,
+                    jd.portal_calldescr
+                        .clone()
+                        .expect("generatorentry portal_calldescr"),
+                )
+            })
+            .expect("generatorentry jitdriver_sd slot")
     };
     assert_ne!(adr, 0, "generatorentry portal_runner_adr");
     let call_descr = descr
@@ -38767,6 +38817,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
 /// generatorentry `Continue` return.
 #[test]
 fn jit_merge_point_generatorentry_force_finish_segments_long_trace() {
+    let _test_gil = crate::TestGilGuard::acquire();
     install_generatorentry_driver_descriptor();
     let code = generatorentry_merge_point_bytes();
     let pycode_ptr = test_pycode_ptr();
@@ -42657,6 +42708,7 @@ fn dict_delitem_post_checked_resume_is_blackhole_runnable() {
 /// back onto the already-executed Python CALL.
 #[test]
 fn exception_landing_normalization_sections_are_blackhole_runnable() {
+    let _test_gil = crate::TestGilGuard::acquire();
     for name in [
         "exc_cell_w_value",
         "to_exc_object",

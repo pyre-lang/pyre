@@ -680,29 +680,26 @@ static PORTAL_CRN_HOOK: majit_gc::rgil::GilCell<std::cell::Cell<Option<fn(usize,
 /// area is published, then stored in that area's `data`. The walker uses this
 /// pointer, never TLS: a foreign collector under STW walks another mutator's
 /// areas (`shadow_stack::walk_all_extra_areas`) and must not look up the
-/// collecting thread's driver. The owner names the MetaInterp and the attempt
-/// depth; a parked attempt resolves against its own parked recorder.
+/// collecting thread's driver. The owner names the distinct MetaInterp that
+/// owns the recorder, including while that object is suspended by a nested entry.
 #[derive(Clone, Copy)]
 pub struct FrontendResrefOwner {
     meta: *const (),
-    forward: fn(*const (), usize, OpRef, &mut dyn FnMut(&mut GcRef)),
-    depth: usize,
+    forward: fn(*const (), OpRef, &mut dyn FnMut(&mut GcRef)),
 }
 
-fn forward_frontend_resref_none(_: *const (), _: usize, _: OpRef, _: &mut dyn FnMut(&mut GcRef)) {}
+fn forward_frontend_resref_none(_: *const (), _: OpRef, _: &mut dyn FnMut(&mut GcRef)) {}
 
 fn forward_frontend_resref_via_meta<M: Clone>(
     meta: *const (),
-    depth: usize,
     opref: OpRef,
     visitor: &mut dyn FnMut(&mut GcRef),
 ) {
     // SAFETY: `from_metainterp` captured a MetaInterp that outlives the extra
-    // area (the owning mutator's JIT_DRIVER cell). STW has quiesced that
+    // area (the driver's active or suspended boxed MetaInterp). STW has quiesced that
     // mutator, so this read does not race with tracing.
     unsafe {
-        (*meta.cast::<crate::pyjitpl::MetaInterp<M>>())
-            .forward_frontend_resref(depth, opref, visitor)
+        (*meta.cast::<crate::pyjitpl::MetaInterp<M>>()).forward_frontend_resref(opref, visitor)
     }
 }
 
@@ -710,14 +707,12 @@ impl FrontendResrefOwner {
     pub const NONE: Self = Self {
         meta: std::ptr::null(),
         forward: forward_frontend_resref_none,
-        depth: 0,
     };
 
     pub fn from_metainterp<M: Clone>(meta: &crate::pyjitpl::MetaInterp<M>) -> Self {
         Self {
             meta: std::ptr::from_ref(meta).cast(),
             forward: forward_frontend_resref_via_meta::<M>,
-            depth: meta.parked_attempts.len(),
         }
     }
 
@@ -727,7 +722,7 @@ impl FrontendResrefOwner {
         if self.meta.is_null() || opref.is_constant() || opref.is_none() {
             return;
         }
-        (self.forward)(self.meta, self.depth, opref, visitor);
+        (self.forward)(self.meta, opref, visitor);
     }
 }
 

@@ -155,7 +155,7 @@ fn test_simple_arithmetic() {
     let trace = rec.get_trace();
 
     // Compile directly without optimizer (RPython test_compile_linear_loop parity)
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(0);
     backend
@@ -194,7 +194,7 @@ fn test_sum_loop() {
     // Optimize
 
     // Compile
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(1);
     backend
@@ -265,7 +265,7 @@ fn test_guard_failure_path() {
     // Optimize
 
     // Compile
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(3);
     backend
@@ -321,7 +321,7 @@ fn test_bridge_end_to_end() {
     // Optimize
 
     // Compile main loop
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(10);
     backend
@@ -431,7 +431,7 @@ fn build_magic_div_trace(m: i64, token_id: u64) -> (CraneliftBackend, JitCellTok
     rec.finish(&[result], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(token_id as i64);
     backend
@@ -465,7 +465,7 @@ fn build_magic_mod_trace(m: i64, token_id: u64) -> (CraneliftBackend, JitCellTok
     rec.finish(&[remainder], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(token_id as i64);
     backend
@@ -499,7 +499,7 @@ fn build_power_of_two_div_trace(divisor: i64, token_id: u64) -> (CraneliftBacken
     rec.finish(&[result], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(token_id as i64);
     backend
@@ -684,7 +684,7 @@ fn test_vec_int_add_simd() {
     rec.finish(&[r0, r1], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(300);
     backend
@@ -740,7 +740,7 @@ fn test_vec_int_sub_simd() {
     rec.finish(&[r0, r1], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(301);
     backend
@@ -783,7 +783,7 @@ fn test_vec_int_mul_simd() {
     rec.finish(&[r0, r1], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(302);
     backend
@@ -830,7 +830,7 @@ fn test_vec_expand_add_simd() {
     rec.finish(&[r0, r1], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(303);
     backend
@@ -885,7 +885,7 @@ fn test_vec_float_add_simd() {
     rec.finish(&[r0, r1], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(304);
     backend
@@ -958,7 +958,7 @@ fn test_vec_chained_add_mul_simd() {
     rec.finish(&[r0, r1], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(305);
     backend
@@ -1190,7 +1190,7 @@ fn test_threadlocalref_get_basic() {
     rec.finish(&[result], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(500);
     backend
@@ -1238,7 +1238,7 @@ fn test_threadlocalref_get_multiple_slots() {
     rec.finish(&[result], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(501);
     backend
@@ -1273,7 +1273,7 @@ fn test_threadlocalref_set_and_read_roundtrip() {
     rec.finish(&[result], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(502);
     backend
@@ -1400,7 +1400,7 @@ fn test_call_release_gil_i_compiles_and_executes() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[a, b, result]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(600);
     backend
@@ -1442,7 +1442,7 @@ fn test_call_release_gil_i_no_args() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[dummy, result]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(601);
     backend
@@ -1482,7 +1482,7 @@ fn test_call_release_gil_n_void_return() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[input]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(602);
     backend
@@ -1522,7 +1522,7 @@ fn test_call_release_gil_result_flows_through_trace() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x, tmp]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(603);
     backend
@@ -1630,7 +1630,7 @@ fn test_raw_store_load_int_roundtrip() {
     rec.finish(&[loaded], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(600);
     backend
@@ -1668,7 +1668,7 @@ fn test_raw_store_load_float_roundtrip() {
     rec.finish(&[loaded], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(601);
     backend
@@ -1705,7 +1705,7 @@ fn test_raw_store_load_int_odd_offset() {
     rec.finish(&[loaded], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(606);
     backend
@@ -1743,7 +1743,7 @@ fn test_raw_store_load_float_odd_offset() {
     rec.finish(&[loaded], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(607);
     backend
@@ -1789,7 +1789,7 @@ fn test_raw_ops_different_offsets_no_interference() {
     rec.finish(&[sum], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(602);
     backend
@@ -1832,7 +1832,7 @@ fn test_raw_load_unsigned_byte() {
     rec.finish(&[loaded], make_descr(0));
     let trace = rec.get_trace();
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(603);
     backend
@@ -1932,7 +1932,7 @@ fn test_call_release_gil_with_guard_not_forced() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x, result]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(700);
     backend
@@ -1988,7 +1988,7 @@ fn test_call_may_force_with_forcing_semantics() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[flag, result]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(701);
     backend
@@ -2060,7 +2060,7 @@ fn test_ffi_call_exception_propagation() {
     set_guard_failargs(&trace, not_forced, &[val, result]);
     set_guard_failargs(&trace, no_exc, &[result]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(702);
     backend
@@ -2107,7 +2107,7 @@ fn test_compiled_guard_failure_preserves_fail_args() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(900);
     backend
@@ -2147,7 +2147,7 @@ fn test_compiled_bridge_guard_failure() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[i, sum]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     backend.set_next_trace_id(910);
     backend.set_next_header_pc(1000);
@@ -2234,7 +2234,7 @@ fn test_compiled_callee_guard_failure_preserves_fail_args() {
     let callee_ops_rc: Vec<OpRc> = callee_ops.into_iter().map(OpRc::new).collect();
     rebind_trace_arg_boxes(&callee_inputargs, &callee_ops_rc);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     backend.set_next_trace_id(920);
     backend.set_next_header_pc(3000);
@@ -2273,7 +2273,7 @@ fn test_compiled_guard_failure_preserves_int_and_float_fail_args() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x_int, x_float]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     backend.set_next_trace_id(930);
     backend.set_next_header_pc(5000);
@@ -2367,7 +2367,7 @@ fn test_ffi_exchange_buffer_pattern() {
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[r0, i0]);
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
 
     let token = JitCellToken::new(950);
     backend
@@ -2416,7 +2416,7 @@ fn test_ffi_exchange_buffer_pattern() {
 #[test]
 fn test_redirect_call_assembler_overlays_old_entry() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    fn compile_add(backend: &mut CraneliftBackend, token: &JitCellToken, addend: i64) {
+    fn compile_add(backend: &CraneliftBackend, token: &JitCellToken, addend: i64) {
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
         let k = OpRef::const_int(addend);
@@ -2428,11 +2428,11 @@ fn test_redirect_call_assembler_overlays_old_entry() {
             .expect("compilation should succeed");
     }
 
-    let mut backend = CraneliftBackend::new();
+    let backend = CraneliftBackend::new();
     let old = JitCellToken::new(501);
     let new = JitCellToken::new(502);
-    compile_add(&mut backend, &old, 1);
-    compile_add(&mut backend, &new, 100);
+    compile_add(&backend, &old, 1);
+    compile_add(&backend, &new, 100);
     let old_addr = old.ll_function_addr();
     let new_addr = new.ll_function_addr();
     assert!(old_addr != 0 && new_addr != 0 && old_addr != new_addr);
@@ -2463,7 +2463,7 @@ fn test_redirect_call_assembler_overlays_old_entry() {
     assert_eq!(backend.get_int_value(&frame, 0), 100);
 
     let newer = JitCellToken::new(503);
-    compile_add(&mut backend, &newer, 7);
+    compile_add(&backend, &newer, 7);
     backend
         .redirect_call_assembler(&old, &newer)
         .expect("second redirect of the same token");
@@ -2478,7 +2478,7 @@ fn test_redirect_call_assembler_overlays_old_entry() {
 #[test]
 fn test_call_assembler_follows_redirect_after_caller_compiled() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    fn compile_add(backend: &mut CraneliftBackend, token: &JitCellToken, addend: i64) {
+    fn compile_add(backend: &CraneliftBackend, token: &JitCellToken, addend: i64) {
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
         let k = OpRef::const_int(addend);
@@ -2526,9 +2526,9 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
         backend
     }
 
-    let mut backend = make_call_assembler_backend();
+    let backend = make_call_assembler_backend();
     let callee = Arc::new(JitCellToken::new(1_500_600));
-    compile_add(&mut backend, callee.as_ref(), 1);
+    compile_add(&backend, callee.as_ref(), 1);
 
     let mut caller_rec = Trace::new();
     let i0 = caller_rec.record_input_arg(Type::Int);
@@ -2552,7 +2552,7 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
     assert_eq!(backend.get_int_value(&frame, 0), 1);
 
     let replacement = JitCellToken::new(1_500_602);
-    compile_add(&mut backend, &replacement, 100);
+    compile_add(&backend, &replacement, 100);
     let overlay = callee.ll_function_addr();
     backend
         .redirect_call_assembler(callee.as_ref(), &replacement)
@@ -2562,7 +2562,7 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
     assert_eq!(backend.get_int_value(&frame, 0), 100);
 
     let second = JitCellToken::new(1_500_603);
-    compile_add(&mut backend, &second, 7);
+    compile_add(&backend, &second, 7);
     backend
         .redirect_call_assembler(callee.as_ref(), &second)
         .expect("second redirect of the same token");

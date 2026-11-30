@@ -985,7 +985,7 @@ pub fn make_and_attach_done_descrs(targets: &mut [&mut dyn DescrContainer]) {
 /// a weak handle to it and `alive_loops` is the sole strong owner
 /// (`memmgr.py:9-14`).
 pub fn compile_tmp_callback(
-    backend: &mut dyn Backend,
+    backend: &dyn Backend,
     jitdriver_sd: &crate::jitdriver::JitDriverStaticData,
     green_key: u64,
     greenboxes: &[Value],

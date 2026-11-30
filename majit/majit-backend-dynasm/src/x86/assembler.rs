@@ -132,7 +132,7 @@ mod tests {
     /// jitcounter decay is driven by.
     #[test]
     fn malloc_nursery_result_does_not_grow_frame_depth() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
 
@@ -171,7 +171,7 @@ mod tests {
         trace_id: u64,
         word_addr: usize,
     ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
         let arena = CompileArena::new();
@@ -248,7 +248,7 @@ mod tests {
     /// bytes of the constant are not in the instruction stream.
     #[test]
     fn float_constant_loads_from_literal_pool() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_float_rc(0)];
@@ -388,7 +388,7 @@ mod tests {
         finish.set_fail_arg_types(vec![Type::Float]);
         finish.setfailargs(vec![].into());
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(523);
         let rebind_ops_4 = [call, OpRc::new(finish)];
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn gc_store_float_constant_writes_bits() {
         let mut buf = [0u8; 8];
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_ref_rc(0)];
@@ -452,7 +452,7 @@ mod tests {
     /// records that box and `get_float_value` reads it back.
     #[test]
     fn guard_fail_arg_float_box() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let same = OpRc::new(Op::new(
@@ -514,7 +514,7 @@ mod tests {
     }
 
     fn run_cond_call_gc_wb_array(trace_id: u64, obj: GcRef, index: i64, index_in_register: bool) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
 
