@@ -1,23 +1,14 @@
 //! `rpython/memory/gctransform/framework.py get_livevars_for_roots` —
 //! which GC pointers are live across an operation that can collect.
 //!
-//! Upstream reads the answer straight off the flow graph with
-//! `hop.livevars_after_op()`, then brackets the operation with
-//! `push_roots` / `pop_roots`. The flowspace transformer now performs that
-//! insertion automatically for translated graphs. Native interpreter paths
-//! also run as rustc-compiled Rust, so this audit computes the corresponding
-//! live set over ULLBC and reports where their source bracket is *missing*.
-//!
-//! # One deliberate divergence from upstream
-//!
-//! `get_livevars_for_roots` drops the current operation's own arguments for a
-//! moving GC — *"moving GCs don't borrow, so the caller does not need to keep
-//! the arguments alive"*.  That holds upstream because the shadowstack walks
-//! the caller's frame and rewrites its copy in place.  pyre's shadow stack
-//! holds only what was explicitly pinned, so an argument the caller still uses
-//! after the call is just as stale as any other local.  Arguments are therefore
-//! kept in the live set, and reported in a separate column so the two shapes
-//! stay distinguishable.
+//! Upstream moving GC reads `hop.livevars_after_op()` (`transform.py`):
+//! every var with `var_last_needed_in[var] > self.index`. That set
+//! includes an argument of this call that is used later; only
+//! `current_op_keeps_alive()` (args whose last use is this op) is
+//! dropped. This scan's `after` set is that same answer. It is split
+//! into [`Finding::live_non_arg`] / [`Finding::live_arg`] so the two
+//! shapes stay distinguishable in the audit report; the insertion table
+//! and `#[gc_roots]` use the union.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -35,13 +26,49 @@ pub struct Finding {
     /// file table.
     pub file: String,
     pub line: u64,
+    /// `SpanData.beg.col` of the same call terminator as [`Finding::line`].
+    pub col: u64,
+    /// `SpanData.end.line` of that terminator.
+    pub end_line: u64,
+    /// `SpanData.end.col` of that terminator.
+    pub end_col: u64,
     pub callee_id: u64,
     pub callee_name: String,
+    /// 0-based index of this call among every forward-reachable call
+    /// terminator in the same body whose callee last path segment matches,
+    /// ordered by `(line, col)`. A token-level rewriter counts the same way.
+    pub callee_ordinal: u64,
+    /// How many forward-reachable call terminators in this body share that
+    /// last segment. [`Finding::callee_ordinal`] is in `0..segment_calls`.
+    pub segment_calls: u64,
+    /// How many forward-reachable call terminators share this finding's
+    /// `(line, col)`. Greater than one is a macro expansion or desugaring;
+    /// a token rewriter cannot pick a unique call there.
+    pub span_dups: u64,
+    /// How many of those terminators also share this finding's callee last
+    /// segment. A method chain `a.b().c()` puts every call on `a`'s start
+    /// span, so [`Finding::span_dups`] is the chain length, while this
+    /// stays 1 unless two calls of the same segment share that span.
+    /// The rewriter keys a site by `(segment, ordinal)` and checks
+    /// `segment_calls`; only this count makes that pair ambiguous.
+    pub segment_span_dups: u64,
     /// Live across the call and *not* passed to it — the shape both proven
-    /// defects had.
+    /// defects had. Audit column; the insertion table uses the union with
+    /// [`Finding::live_arg`] (`livevars_after_op`).
     pub live_non_arg: Vec<String>,
-    /// Live across the call because the call itself takes them.
+    /// ULLBC type of each [`Finding::live_non_arg`] entry, same order.
+    /// The scan already classified the local as a GC ref; this is that
+    /// local's type rendered from its TypeDecl `name_path` leaf, keeping
+    /// `Option`, `*mut` / `*const`, and slice wrappers.
+    pub live_non_arg_types: Vec<String>,
+    /// Live across the call because the call itself takes them, and they
+    /// are still needed after it (`livevars_after_op` includes them).
     pub live_arg: Vec<String>,
+    /// ULLBC type of each [`Finding::live_arg`] entry, same order.
+    pub live_arg_types: Vec<String>,
+    /// Live names that are the debug name of more than one distinct local
+    /// in this function. The insertion table drops a row that lists any.
+    pub shadowed_live: Vec<String>,
     /// Of the live pointers, those the function later hands to a callee whose
     /// name says it addresses a kind whose header a minor collection
     /// relocates.  A stale pointer that is only
@@ -282,6 +309,193 @@ fn ty_id(t: &TyRef) -> Option<u64> {
         TyRef::Inline { value: (id, _) } => Some(*id),
         TyRef::Other(_) => None,
     }
+}
+
+/// Source-facing spelling of a local's ULLBC type.
+///
+/// Named ADTs use the TypeDecl `name_path` leaf (`PyObjectRef`,
+/// `PyObject`, `Option`). Wrappers the scan already walks — `Option`,
+/// `RawPtr`, `Ref`, `Slice` — stay on the spelling, so a `PyObjectRef`
+/// alias that Charon hash-conses as `*mut PyObject` reads as that
+/// RawPtr, and `Option<PyObjectRef>` reads as `Option` of it.
+fn ty_spelling(ty: &TyRef, llbc: &majit_charon_reader::Llbc) -> String {
+    match ty_body(ty, llbc) {
+        Some(body) => spell_ty_value(body, llbc, 0),
+        None => match ty_id(ty) {
+            Some(id) => format!("ty#{id}"),
+            None => "?".to_string(),
+        },
+    }
+}
+
+fn cached_ty_spelling(
+    ty: &TyRef,
+    llbc: &majit_charon_reader::Llbc,
+    memo: &mut HashMap<u64, String>,
+) -> String {
+    if let Some(id) = ty_id(ty) {
+        if let Some(s) = memo.get(&id) {
+            return s.clone();
+        }
+        let s = ty_spelling(ty, llbc);
+        memo.insert(id, s.clone());
+        s
+    } else {
+        ty_spelling(ty, llbc)
+    }
+}
+
+fn spell_ty_value<'a>(
+    mut node: &'a serde_json::Value,
+    llbc: &'a majit_charon_reader::Llbc,
+    depth: usize,
+) -> String {
+    if depth > 16 {
+        return "?".to_string();
+    }
+    for _ in 0..24 {
+        if let Some(id) = node.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            match llbc.dedup_body(id) {
+                Some(body) => {
+                    node = body;
+                    continue;
+                }
+                None => return format!("ty#{id}"),
+            }
+        }
+        if let Some(pair) = node.get("Value").and_then(serde_json::Value::as_array)
+            && let Some(body) = pair.get(1)
+        {
+            node = body;
+            continue;
+        }
+        break;
+    }
+    if let Some(s) = node.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = node.get("RawPtr").and_then(serde_json::Value::as_array) {
+        let inner = arr
+            .first()
+            .map(|n| spell_ty_value(n, llbc, depth + 1))
+            .unwrap_or_else(|| "?".to_string());
+        let prefix = match arr.get(1).and_then(serde_json::Value::as_str) {
+            Some(kind) if kind.eq_ignore_ascii_case("Mut") => "*mut ",
+            _ => "*const ",
+        };
+        return format!("{prefix}{inner}");
+    }
+    if let Some(arr) = node.get("Ref").and_then(serde_json::Value::as_array) {
+        let inner = arr
+            .get(1)
+            .map(|n| spell_ty_value(n, llbc, depth + 1))
+            .unwrap_or_else(|| "?".to_string());
+        let prefix = match arr.get(2).and_then(serde_json::Value::as_str) {
+            Some(kind) if kind.eq_ignore_ascii_case("Mut") => "&mut ",
+            _ => "&",
+        };
+        return format!("{prefix}{inner}");
+    }
+    if let Some(elem) = node
+        .get("Slice")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        return format!("[{}]", spell_ty_value(elem, llbc, depth + 1));
+    }
+    if let Some(arr) = node.get("Array").and_then(serde_json::Value::as_array) {
+        let elem = arr
+            .first()
+            .map(|n| spell_ty_value(n, llbc, depth + 1))
+            .unwrap_or_else(|| "?".to_string());
+        return format!("[{elem}]");
+    }
+    if let Some(adt) = node.get("Adt") {
+        return spell_adt(adt, llbc, depth);
+    }
+    if node.get("Scalar").is_some() {
+        return spell_scalar(node.get("Scalar").unwrap());
+    }
+    "?".to_string()
+}
+
+fn spell_adt<'a>(
+    adt: &'a serde_json::Value,
+    llbc: &'a majit_charon_reader::Llbc,
+    depth: usize,
+) -> String {
+    let args: Vec<String> = adt
+        .get("generics")
+        .and_then(|g| g.get("types"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|t| spell_ty_value(t, llbc, depth + 1))
+                .collect()
+        })
+        .unwrap_or_default();
+    match adt.get("builtin").and_then(serde_json::Value::as_str) {
+        Some("Tuple") => {
+            return if args.is_empty() {
+                "()".to_string()
+            } else {
+                format!("({})", args.join(","))
+            };
+        }
+        Some("Box") => return format!("Box<{}>", args.join(",")),
+        Some("Slice") => {
+            let inner = args.first().cloned().unwrap_or_else(|| "?".to_string());
+            return format!("[{inner}]");
+        }
+        Some("Str") => return "str".to_string(),
+        _ => {}
+    }
+    let head = adt_leaf(adt, llbc);
+    if args.is_empty() {
+        head
+    } else {
+        format!("{head}<{}>", args.join(","))
+    }
+}
+
+fn adt_leaf(adt: &serde_json::Value, llbc: &majit_charon_reader::Llbc) -> String {
+    if let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64) {
+        if let Some(td) = llbc.type_by_id(id) {
+            let path = td.item_meta.name_path_str();
+            return path.rsplit("::").next().unwrap_or(path).to_string();
+        }
+        return format!("ty#{id}");
+    }
+    if let Some(path) = adt
+        .get("id")
+        .and_then(|i| i.get("Path"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return path.rsplit("::").next().unwrap_or(path).to_string();
+    }
+    "?".to_string()
+}
+
+fn spell_scalar(lit: &serde_json::Value) -> String {
+    if let Some(s) = lit.as_str() {
+        return match s {
+            "Bool" => "bool".to_string(),
+            "Char" => "char".to_string(),
+            other => other.to_ascii_lowercase(),
+        };
+    }
+    if let Some(int) = lit.get("Integer") {
+        if let Some(s) = int.as_str() {
+            return s.to_ascii_lowercase();
+        }
+        if let Some(signed) = int.get("Signed").and_then(serde_json::Value::as_str) {
+            return signed.to_ascii_lowercase();
+        }
+        if let Some(unsigned) = int.get("Unsigned").and_then(serde_json::Value::as_str) {
+            return unsigned.to_ascii_lowercase();
+        }
+    }
+    "?".to_string()
 }
 
 /// The type ids `PyObjectRef` is spelled with in *this* artefact.
@@ -2175,6 +2389,7 @@ pub fn scan(
 ) -> (Vec<Finding>, ScanStats) {
     let mut findings = Vec::new();
     let mut stats = ScanStats::default();
+    let mut ty_spell_memo: HashMap<u64, String> = HashMap::new();
     // One summary for the artefact: a helper pins into the caller's open
     // scope, so which parameters it publishes is a property of the callee.
     let pin_helpers = pin_helper_summaries(llbc, cg, push_roots, donors);
@@ -2214,20 +2429,42 @@ pub fn scan(
             continue;
         };
         // Locals whose static type is a GC pointer.  Nothing else can go stale.
-        let gc_locals: HashMap<u64, String> = body
+        let mut gc_locals: HashMap<u64, String> = HashMap::new();
+        let mut gc_local_types: HashMap<u64, String> = HashMap::new();
+        for l in &body.locals.locals {
+            if ty_id(&l.ty).is_some_and(|t| gc_tys.contains(&t)) {
+                gc_locals.insert(
+                    l.index,
+                    l.name.clone().unwrap_or_else(|| format!("_{}", l.index)),
+                );
+                gc_local_types.insert(l.index, cached_ty_spelling(&l.ty, llbc, &mut ty_spell_memo));
+            }
+        }
+        if gc_locals.is_empty() {
+            continue;
+        }
+        // Charon debug names: two distinct locals may share one, and
+        // `nearest_binding` then cannot tell them apart. Fail closed.
+        let mut all_local_names: Vec<String> = body
             .locals
             .locals
             .iter()
-            .filter(|l| ty_id(&l.ty).is_some_and(|t| gc_tys.contains(&t)))
-            .map(|l| {
-                (
-                    l.index,
-                    l.name.clone().unwrap_or_else(|| format!("_{}", l.index)),
-                )
-            })
+            .map(|l| l.name.clone().unwrap_or_else(|| format!("_{}", l.index)))
             .collect();
-        if gc_locals.is_empty() {
-            continue;
+        all_local_names.sort_unstable();
+        let mut shadowed_names: HashSet<String> = HashSet::new();
+        let mut name_i = 0;
+        while name_i < all_local_names.len() {
+            let mut name_j = name_i + 1;
+            while name_j < all_local_names.len()
+                && all_local_names[name_j] == all_local_names[name_i]
+            {
+                name_j += 1;
+            }
+            if name_j - name_i > 1 {
+                shadowed_names.insert(all_local_names[name_i].clone());
+            }
+            name_i = name_j;
         }
 
         stats.bodies_scanned += 1;
@@ -3076,6 +3313,13 @@ pub fn scan(
             });
         }
 
+        // Every forward call terminator in this body, so a finding's
+        // ordinal is among those calls, not among the findings list.
+        // `gct_direct_call` sees the same set; a source rewriter counts
+        // last-segment tokens the same way.
+        let body_calls =
+            collect_forward_calls(llbc, &body, &terms, &forward, &fd.item_meta.span, &cg.names);
+
         // Now re-walk, and at every collecting Call read the live-after set.
         for (b, bb) in body.body().iter().enumerate() {
             if !is_forward(&forward, b) {
@@ -3283,18 +3527,29 @@ pub fn scan(
             for a in &call.args {
                 use_operand(a, &mut args);
             }
-            let mut non_arg: Vec<String> = after
+            let mut non_arg_pairs: Vec<(String, String)> = after
                 .iter()
                 .filter(|l| !args.contains(l))
-                .map(|l| gc_locals[l].clone())
+                .map(|l| (gc_locals[l].clone(), gc_local_types[l].clone()))
                 .collect();
-            let mut in_arg: Vec<String> = after
+            non_arg_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let (non_arg, non_arg_types): (Vec<String>, Vec<String>) =
+                non_arg_pairs.into_iter().unzip();
+            let mut arg_pairs: Vec<(String, String)> = after
                 .iter()
                 .filter(|l| args.contains(l))
-                .map(|l| gc_locals[l].clone())
+                .map(|l| (gc_locals[l].clone(), gc_local_types[l].clone()))
                 .collect();
-            non_arg.sort();
-            in_arg.sort();
+            arg_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let (in_arg, in_arg_types): (Vec<String>, Vec<String>) = arg_pairs.into_iter().unzip();
+            let mut shadowed_live: Vec<String> = non_arg
+                .iter()
+                .chain(in_arg.iter())
+                .filter(|n| shadowed_names.contains(*n))
+                .cloned()
+                .collect();
+            shadowed_live.sort();
+            shadowed_live.dedup();
             // Does any live pointer reach a movable-addressing callee in this
             // body?  Anywhere in the body, not only in the dominated
             // successors — this is a ranking signal, not a proof.
@@ -3309,15 +3564,29 @@ pub fn scan(
             // block's last statement names a line that runs after it.
             // A terminator with no span at all falls back to the function's.
             let at = term_span(llbc, &bb.terminator.span, &fd.item_meta.span);
+            let callee_name = cg.names.get(callee).cloned().unwrap_or_default();
+            let last = callee_last_segment(&callee_name);
+            let (callee_ordinal, segment_calls, span_dups, segment_span_dups) =
+                body_call_rank(&body_calls, b, last, at.beg.line, at.beg.col);
             findings.push(Finding {
                 func: id,
                 func_name: fd.item_meta.name_path(),
                 file: llbc.file_path(at.file_id).unwrap_or_default().to_string(),
                 line: at.beg.line,
+                col: at.beg.col,
+                end_line: at.end.line,
+                end_col: at.end.col,
                 callee_id: *callee,
-                callee_name: cg.names.get(callee).cloned().unwrap_or_default(),
+                callee_name,
+                callee_ordinal,
+                segment_calls,
+                span_dups,
+                segment_span_dups,
                 live_non_arg: non_arg,
+                live_non_arg_types: non_arg_types,
                 live_arg: in_arg,
+                live_arg_types: in_arg_types,
+                shadowed_live,
                 movable_use,
             });
         }
@@ -3352,6 +3621,95 @@ fn transfer_stmt(k: &StmtKind, live: &mut HashSet<u64>, tracked: &HashMap<u64, S
         // `get_livevars_for_roots` stops at the last real use.
         StmtKind::PlaceMention(_) | StmtKind::Borrowck(_) | StmtKind::Unknown => {}
     }
+}
+
+fn callee_last_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// One forward-reachable `Call` terminator. `last` is empty when the
+/// callee has no name in the call graph.
+struct BodyCall {
+    block: usize,
+    line: u64,
+    col: u64,
+    last: String,
+}
+
+fn call_callee_last_segment<'a>(
+    func: &CallFunc,
+    names: &'a HashMap<u64, String>,
+) -> Option<&'a str> {
+    let id = match func {
+        CallFunc::Regular(reg) => match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => *id,
+            CallKind::Trait(v) => v.get(2).and_then(|x| x.as_u64())?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    names.get(&id).map(|n| callee_last_segment(n))
+}
+
+fn collect_forward_calls(
+    llbc: &majit_charon_reader::Llbc,
+    body: &Unstructured,
+    terms: &[Option<&TermKind>],
+    forward: &[bool],
+    item_span: &majit_charon_reader::ullbc::SpanRef,
+    names: &HashMap<u64, String>,
+) -> Vec<BodyCall> {
+    let mut calls = Vec::new();
+    for (b, bb) in body.body().iter().enumerate() {
+        if !is_forward(forward, b) {
+            continue;
+        }
+        let Some(TermKind::Call { call, .. }) = terms[b] else {
+            continue;
+        };
+        let at = term_span(llbc, &bb.terminator.span, item_span);
+        calls.push(BodyCall {
+            block: b,
+            line: at.beg.line,
+            col: at.beg.col,
+            last: call_callee_last_segment(&call.func, names)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    calls
+}
+
+fn body_call_rank(
+    calls: &[BodyCall],
+    block: usize,
+    last: &str,
+    line: u64,
+    col: u64,
+) -> (u64, u64, u64, u64) {
+    let mut same: Vec<usize> = (0..calls.len())
+        .filter(|&i| calls[i].last == last)
+        .collect();
+    same.sort_by(|&a, &b| {
+        calls[a]
+            .line
+            .cmp(&calls[b].line)
+            .then(calls[a].col.cmp(&calls[b].col))
+    });
+    let ordinal = same
+        .iter()
+        .position(|&i| calls[i].block == block)
+        .unwrap_or(0) as u64;
+    let segment_calls = same.len() as u64;
+    let span_dups = calls
+        .iter()
+        .filter(|c| c.line == line && c.col == col)
+        .count() as u64;
+    let segment_span_dups = calls
+        .iter()
+        .filter(|c| c.last == last && c.line == line && c.col == col)
+        .count() as u64;
+    (ordinal, segment_calls, span_dups, segment_span_dups)
 }
 
 fn term_span<'a>(
@@ -3718,6 +4076,133 @@ mod tests {
         let mut v: Vec<u64> = out.into_iter().collect();
         v.sort();
         v
+    }
+
+    fn body_call(block: usize, line: u64, col: u64, last: &str) -> BodyCall {
+        BodyCall {
+            block,
+            line,
+            col,
+            last: last.to_string(),
+        }
+    }
+
+    #[test]
+    fn call_ordinal_is_among_all_same_segment_calls_in_source_order() {
+        let calls = [
+            body_call(0, 10, 4, "map"),
+            body_call(1, 10, 20, "len"),
+            body_call(2, 11, 4, "map"),
+        ];
+        let (ord, n, dups, seg_dups) = body_call_rank(&calls, 2, "map", 11, 4);
+        assert_eq!(ord, 1);
+        assert_eq!(n, 2);
+        assert_eq!(dups, 1);
+        assert_eq!(seg_dups, 1);
+        let (ord0, n0, _, _) = body_call_rank(&calls, 0, "map", 10, 4);
+        assert_eq!(ord0, 0);
+        assert_eq!(n0, 2);
+    }
+
+    #[test]
+    fn span_dups_counts_every_call_on_the_same_span() {
+        let calls = [
+            body_call(0, 10, 1, "map"),
+            body_call(1, 10, 1, "ok"),
+            body_call(2, 10, 1, "map"),
+        ];
+        let (ord, n, dups, seg_dups) = body_call_rank(&calls, 0, "map", 10, 1);
+        assert_eq!(ord, 0);
+        assert_eq!(n, 2);
+        assert_eq!(dups, 3);
+        assert_eq!(seg_dups, 2);
+        let (ord2, n2, dups2, seg_dups2) = body_call_rank(&calls, 2, "map", 10, 1);
+        assert_eq!(ord2, 1);
+        assert_eq!(n2, 2);
+        assert_eq!(dups2, 3);
+        assert_eq!(seg_dups2, 2);
+    }
+
+    /// `a.b().c()` — rustc attributes every call to the start of `a`.
+    /// The rewriter still keys each site by `(segment, ordinal)`.
+    #[test]
+    fn segment_span_dups_keeps_a_method_chain_unique_per_segment() {
+        let calls = [
+            body_call(0, 10, 1, "b"),
+            body_call(1, 10, 1, "c"),
+            body_call(2, 10, 1, "into"),
+        ];
+        let (ord, n, dups, seg_dups) = body_call_rank(&calls, 0, "b", 10, 1);
+        assert_eq!(ord, 0);
+        assert_eq!(n, 1);
+        assert_eq!(dups, 3);
+        assert_eq!(seg_dups, 1);
+        let (_, n_c, dups_c, seg_dups_c) = body_call_rank(&calls, 1, "c", 10, 1);
+        assert_eq!(n_c, 1);
+        assert_eq!(dups_c, 3);
+        assert_eq!(seg_dups_c, 1);
+    }
+
+    fn llbc_with_type_decls(type_decls: serde_json::Value) -> majit_charon_reader::Llbc {
+        let file = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": type_decls,
+                "fun_decls": [],
+                "global_decls": [],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        });
+        majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("type-decl fixture parses")
+    }
+
+    fn parse_ty(v: serde_json::Value) -> TyRef {
+        serde_json::from_value(v).expect("TyRef parses")
+    }
+
+    /// `type PyObjectRef = *mut PyObject` hash-conses as that RawPtr at
+    /// use sites; the spelling is the RawPtr, not the alias TypeDecl.
+    /// TypeDecl ids are array indices (`type_by_id`), so the fixture
+    /// puts `PyObject` at slot 0.
+    #[test]
+    fn ty_spelling_of_pointer_alias_body_is_raw_ptr_to_the_pointee_leaf() {
+        let llbc = llbc_with_type_decls(serde_json::json!([struct_decl(
+            0,
+            "PyObject",
+            serde_json::json!([])
+        )]));
+        let ty = parse_ty(inline(
+            232,
+            serde_json::json!({"RawPtr": [inline(178, adt(0, serde_json::json!([]))), "Mut"]}),
+        ));
+        assert_eq!(ty_spelling(&ty, &llbc), "*mut PyObject");
+    }
+
+    #[test]
+    fn ty_spelling_keeps_option_around_a_gc_ref() {
+        let mut option = struct_decl(1, "Option", serde_json::json!([]));
+        option["item_meta"] = item_meta(&["core", "option", "Option"]);
+        let llbc = llbc_with_type_decls(serde_json::json!([
+            struct_decl(0, "PyObject", serde_json::json!([])),
+            option
+        ]));
+        let payload = inline(
+            232,
+            serde_json::json!({"RawPtr": [inline(178, adt(0, serde_json::json!([]))), "Mut"]}),
+        );
+        let ty = parse_ty(inline(10, adt(1, serde_json::json!([payload]))));
+        assert_eq!(ty_spelling(&ty, &llbc), "Option<*mut PyObject>");
+    }
+
+    #[test]
+    fn ty_spelling_of_a_missing_dedup_body_keeps_the_id() {
+        let llbc = llbc_with_type_decls(serde_json::json!([]));
+        let ty = parse_ty(serde_json::json!({"Deduplicated": 100}));
+        assert_eq!(ty_spelling(&ty, &llbc), "ty#100");
     }
 
     /// The set is named by `pin_roots`, never by the opener.  Reading the

@@ -254,6 +254,7 @@ pub fn new_chara_type() -> Result<PyObjectRef, PyError> {
 
 /// `newtype.py _new_pointer_type` — `W_CType._pointer_type`'s memo, which
 /// `convert_from_object` relies on to decide pointer compatibility.
+#[pyre_macros::gc_roots]
 pub fn new_pointer_type(w_ctitem: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ctitem = ctypeobj::ctype_arg(w_ctitem)?;
     let cached =
@@ -324,6 +325,7 @@ fn accept_str_flag(ctitem: &W_CType) -> i64 {
 }
 
 /// `newtype.py _new_array_type`.
+#[pyre_macros::gc_roots]
 pub fn new_array_type(w_ctptr: PyObjectRef, length: i64) -> Result<PyObjectRef, PyError> {
     let ctptr = ctypeobj::ctype_arg(w_ctptr)?;
     if ctptr.kind != ctypeobj::KIND_POINTER {
@@ -556,6 +558,7 @@ struct FieldDescr {
 }
 
 /// `newtype.py complete_struct_or_union`.
+#[pyre_macros::gc_roots]
 pub fn complete_struct_or_union(
     mut w_ctype: PyObjectRef,
     w_fields: PyObjectRef,

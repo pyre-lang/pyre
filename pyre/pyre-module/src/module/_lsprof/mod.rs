@@ -378,6 +378,7 @@ fn module_name_wtf8(w_module: PyObjectRef) -> Option<Wtf8Buf> {
     }
 }
 
+#[pyre_macros::gc_roots]
 fn create_spec_for_method(w_function: PyObjectRef, w_type: PyObjectRef) -> PyObjectRef {
     let name = if !w_function.is_null()
         && unsafe { pyre_interpreter::function::is_function(w_function) }

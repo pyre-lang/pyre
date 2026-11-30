@@ -22,6 +22,7 @@ pub struct W_Allocator {
 }
 
 /// `allocator.py W_Allocator.allocate`.
+#[pyre_macros::gc_roots]
 pub fn allocate(
     allocator: Option<&mut W_Allocator>,
     datasize: i64,

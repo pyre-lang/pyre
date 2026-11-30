@@ -2959,6 +2959,8 @@ version = "0.0.2"
 dependencies = [
  "proc-macro2",
  "quote",
+ "serde",
+ "serde_json",
  "syn 2.0.118",
 ]
 
@@ -2984,6 +2986,7 @@ dependencies = [
  "paste",
  "pymath",
  "pyre-interpreter",
+ "pyre-macros",
  "pyre-native",
  "pyre-object",
  "rustpython-common",

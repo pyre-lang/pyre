@@ -911,6 +911,7 @@ fn semlock_instance(
 /// positional-or-keyword, so each binds by name and each converter reports
 /// its own argument.
 #[cfg(all(any(unix, windows), feature = "host_env"))]
+#[pyre_macros::gc_roots]
 fn semlock_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let Some((&(mut w_subtype), rest)) = args.split_first() else {
         return Err(pyre_interpreter::PyError::type_error(

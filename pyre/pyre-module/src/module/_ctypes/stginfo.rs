@@ -281,6 +281,7 @@ pub(super) fn stginfo_set_pointer_type(info: PyObjectRef, mut ty: PyObjectRef) {
 
 /// Byte size of a ctypes type `t`: its `StgInfo` size, else the simple-type
 /// size derived from `_type_`.
+#[pyre_macros::gc_roots]
 pub(super) fn field_size_of(t: PyObjectRef) -> Option<usize> {
     if let Some(info) = stginfo_of(t) {
         return Some(stginfo_size(info));
@@ -291,6 +292,7 @@ pub(super) fn field_size_of(t: PyObjectRef) -> Option<usize> {
 
 /// Alignment of a ctypes type `t`: its `StgInfo` align, else the simple-type
 /// alignment derived from `_type_`.
+#[pyre_macros::gc_roots]
 pub(super) fn field_align_of(t: PyObjectRef) -> Option<usize> {
     if let Some(info) = stginfo_of(t) {
         return Some(stginfo_align(info));

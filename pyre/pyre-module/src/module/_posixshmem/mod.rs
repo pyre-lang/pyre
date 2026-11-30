@@ -49,6 +49,7 @@ mod ll {
 }
 
 #[cfg(feature = "host_env")]
+#[pyre_macros::gc_roots]
 fn shm_open(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     if !(2..=3).contains(&args.len()) {
         return Err(pyre_interpreter::PyError::type_error(
@@ -100,6 +101,7 @@ fn shm_open(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyErr
 }
 
 #[cfg(feature = "host_env")]
+#[pyre_macros::gc_roots]
 fn shm_unlink(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     if args.is_empty() {
         return Err(pyre_interpreter::PyError::type_error(

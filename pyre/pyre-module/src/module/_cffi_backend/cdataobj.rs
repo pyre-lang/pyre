@@ -246,6 +246,7 @@ pub fn new_cdata_sliced(ptr: usize, w_ctype: PyObjectRef, length: i64) -> PyObje
 
 /// `cdataobj.py W_CDataMem(space, ctype)` — `ctype.size` bytes of raw memory
 /// this cdata owns and frees.
+#[pyre_macros::gc_roots]
 pub fn new_cdata_mem(w_ctype: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let size = ctypeobj::ctype_arg(w_ctype)?.size.max(0);
     let ptr = raw_alloc(size, false)?;
@@ -380,6 +381,7 @@ pub fn new_cdata_nonstd(
 ///
 /// # Safety
 /// `source` must be readable for `size` bytes.
+#[pyre_macros::gc_roots]
 pub unsafe fn new_cdata_copy(
     w_ctype: PyObjectRef,
     source: *const u8,
@@ -411,6 +413,7 @@ pub fn structobj_of(w_cdata: PyObjectRef) -> Option<&'static mut W_CData> {
 
 /// `allocator.py default_allocator.allocate` — zeroed memory owned by the
 /// cdata it hands back.
+#[pyre_macros::gc_roots]
 pub fn new_cdata_owning(
     w_ctype: PyObjectRef,
     datasize: i64,
@@ -893,6 +896,7 @@ fn cdata_exit(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
 }
 
 /// `W_CData.enter_exit` and the overrides of it.
+#[pyre_macros::gc_roots]
 pub fn enter_exit(mut w_cdata: PyObjectRef, exit_now: bool) -> Result<(), PyError> {
     let cdata = pyre_object::with_roots!(w_cdata => cdata_arg(w_cdata))?;
     // `W_CDataPtrToStructOrUnion.enter_exit` reaches the struct it co-owns
@@ -998,6 +1002,7 @@ pub fn maximum_buffer_size(w_cdata: PyObjectRef) -> Result<i64, PyError> {
 }
 
 /// `W_CData.iter`.
+#[pyre_macros::gc_roots]
 fn cdata_iter(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let mut w_self = args[0];
     let cdata = pyre_object::with_roots!(w_self => cdata_arg(w_self))?;
@@ -1061,6 +1066,7 @@ pyre_interpreter::builtin_wrapper_descriptor!(
 );
 
 /// `W_CData.getattr`.
+#[pyre_macros::gc_roots]
 fn cdata_getattr(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let mut w_self = args[0];
     let mut w_name = args[1];
@@ -1101,6 +1107,7 @@ enum CompareMode {
     Objects(PyObjectRef, PyObjectRef),
 }
 
+#[pyre_macros::gc_roots]
 fn compare_mode(w_self: PyObjectRef, mut w_other: PyObjectRef) -> Result<CompareMode, PyError> {
     let cdata = pyre_object::with_roots!(w_other => cdata_arg(w_self))?;
     let self_is_ptr = !cdata.ctype_ref()?.is_primitive();
@@ -1513,6 +1520,7 @@ pub fn cdata_sizeof(w_cdata: PyObjectRef) -> Result<i64, PyError> {
 }
 
 /// `W_CData.unpack`.
+#[pyre_macros::gc_roots]
 pub fn unpack(mut w_cdata: PyObjectRef, length: i64) -> Result<PyObjectRef, PyError> {
     let cdata = pyre_object::with_roots!(w_cdata => cdata_arg(w_cdata))?;
     let ct = cdata.ctype_ref()?;

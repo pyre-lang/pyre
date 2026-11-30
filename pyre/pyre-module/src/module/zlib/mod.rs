@@ -512,6 +512,7 @@ fn make_compress(
     )
 }
 
+#[pyre_macros::gc_roots]
 fn make_compress_for(
     cls: PyObjectRef,
     level: i32,
@@ -817,6 +818,7 @@ fn make_decompress(
     make_decompress_for(decompress_type(), wbits, zdict)
 }
 
+#[pyre_macros::gc_roots]
 fn make_decompress_for(
     cls: PyObjectRef,
     wbits: i32,
@@ -927,6 +929,7 @@ fn zdecompress_getset(
 // gzip calls with wbits=-MAX_WBITS.  `cls` positional-only, `wbits`/`zdict`
 // positional-or-keyword; the Signature-bound call path fills omitted optionals
 // with PY_NULL.
+#[pyre_macros::gc_roots]
 fn zdecompress_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     // args[0] is the type; args[1..] are the constructor arguments.
     let mut w_cls = args.first().copied().unwrap_or(PY_NULL);

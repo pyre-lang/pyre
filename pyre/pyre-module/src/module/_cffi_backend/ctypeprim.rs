@@ -221,6 +221,7 @@ pub unsafe fn convert_from_object(
 }
 
 /// `W_CTypePrimitive.cast` and the two overrides of it.
+#[pyre_macros::gc_roots]
 pub fn cast(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     match ct.kind {
@@ -231,6 +232,7 @@ pub fn cast(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyEr
 }
 
 /// `W_CTypePrimitive.cast` — everything that ends up in an integer slot.
+#[pyre_macros::gc_roots]
 fn cast_integer(mut w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     let value = if let Some(source) = W_CData::from_obj(w_ob)

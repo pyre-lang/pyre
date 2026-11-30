@@ -132,6 +132,7 @@ pub(crate) fn initialize_ffi(
 }
 
 /// `make_plain_ffi_object`.
+#[pyre_macros::gc_roots]
 pub fn make_plain_ffi_object(w_ffitype: PyObjectRef) -> Result<PyObjectRef, PyError> {
     pyre_interpreter::typedef::check_user_subclass(ffi_type_object(), w_ffitype)?;
     initialize_ffi(w_ffitype, std::ptr::null())
@@ -365,6 +366,7 @@ fn ffi_bad_type(w_ffi: PyObjectRef, input_text: &str) -> PyError {
 }
 
 /// `W_FFIObject.parse_string_to_type`.
+#[pyre_macros::gc_roots]
 pub fn parse_string_to_type(
     w_ffi: PyObjectRef,
     string: &str,
@@ -428,6 +430,7 @@ pub fn parse_string_to_type(
 }
 
 /// `W_FFIObject.ffi_type`.
+#[pyre_macros::gc_roots]
 pub fn ffi_type(
     mut w_ffi: PyObjectRef,
     w_x: PyObjectRef,
@@ -1052,6 +1055,7 @@ impl Drop for InitOnceGuard<'_> {
     }
 }
 
+#[pyre_macros::gc_roots]
 fn placeholder_index(ffi: &W_FFIObject, value: PyObjectRef) -> Option<usize> {
     if !unsafe { pyre_object::pyobject::is_tuple(value) }
         || unsafe { pyre_object::tupleobject::w_tuple_len(value) } != 2

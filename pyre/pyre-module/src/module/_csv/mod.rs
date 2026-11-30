@@ -244,6 +244,7 @@ enum BuildOutcome {
 /// was not supplied; a string `w_dialect` is resolved through the registry,
 /// and an unmodified `W_Dialect` short-circuits.
 #[allow(clippy::too_many_arguments)]
+#[pyre_macros::gc_roots]
 fn build_dialect_config(
     w_dialect: PyObjectRef,
     mut w_delimiter: PyObjectRef,
@@ -366,6 +367,7 @@ fn codepoint_obj(cp: i32) -> PyObjectRef {
 /// `interp_csv.py` `_build_dialect` materialises a `W_Dialect`. `cls` is the
 /// requested subtype (`W_Dialect___new__`); reader/writer construction passes
 /// the exact `_csv.Dialect` type.
+#[pyre_macros::gc_roots]
 fn config_to_dialect(cfg: &DialectConfig, cls: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let w_line = pyre_object::w_str_new_managed(&cfg.lineterminator);
     let _roots = gc_roots::push_roots();
@@ -474,6 +476,7 @@ fn csv_dialects() -> Result<PyObjectRef, PyError> {
     Ok(dialects)
 }
 
+#[pyre_macros::gc_roots]
 fn lookup_registered_dialect(name: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let dialects = csv_dialects()?;
     match unsafe { pyre_object::dictmultiobject::w_dict_lookup(dialects, name) } {

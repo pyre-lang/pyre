@@ -36,6 +36,109 @@ fn write_rows(
     opts.open(path)?.write_all(rows.as_bytes())
 }
 
+/// Append rows, creating the file if needed, never truncating.
+///
+/// `write_rows` truncates on the first open in this process. Host-malloc
+/// rows are collected across two subject processes: the gate script deletes
+/// the file once, then each run appends. Truncating here would drop the
+/// first subject's rows.
+fn append_rows(path: &str, rows: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(rows.as_bytes())
+}
+
+fn callgraph_key<'a>(cg: &'a framework::CallGraph, f: &'a liveness::Finding) -> &'a str {
+    cg.keys
+        .get(&f.func)
+        .map(String::as_str)
+        .unwrap_or(&f.func_name)
+}
+
+/// Locals without a Charon name are stored as `_{index}` (`scan`'s
+/// `gc_locals`); those cannot be named by `with_roots!(ident…)`.
+fn is_mir_temporary(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('_') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn live_names_nameable(non_arg: &[String], arg: &[String]) -> bool {
+    non_arg
+        .iter()
+        .chain(arg.iter())
+        .all(|n| !is_mir_temporary(n))
+}
+
+fn last_path_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+fn host_malloc_inserted(llbc: &majit_charon_reader::Llbc, f: &liveness::Finding) -> bool {
+    let want = format!(
+        " gc_roots {} {}",
+        last_path_segment(&f.callee_name),
+        f.callee_ordinal
+    );
+    llbc.fn_by_id(f.func)
+        .is_some_and(|fd| fd.item_meta.attr_info.has_doc_comment(&want))
+}
+
+/// Last path segment of the `impl` self type for a method, else `None`.
+///
+/// `ItemMeta::name_path` renders the impl as `<Impl>` and drops the
+/// receiver type; a later `#[gc_roots]` attribute needs that leaf to
+/// find the method on the right `impl` block.
+fn impl_self_leaf(llbc: &majit_charon_reader::Llbc, func: u64) -> Option<String> {
+    let fd = llbc.fn_by_id(func)?;
+    let seg = fd.item_meta.name.iter().rev().find(|s| s.is_impl())?;
+    let ty = seg.impl_ty_skip_binder().or_else(|| {
+        let id = seg.impl_trait_id()?;
+        llbc.trait_impls_raw()
+            .get(id as usize)?
+            .get("impl_trait")?
+            .get("generics")?
+            .get("types")?
+            .as_array()?
+            .first()
+    })?;
+    impl_adt_leaf(llbc, ty)
+}
+
+fn impl_adt_leaf<'a>(
+    llbc: &'a majit_charon_reader::Llbc,
+    mut node: &'a serde_json::Value,
+) -> Option<String> {
+    for _ in 0..24 {
+        if let Some(id) = node.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            node = llbc.dedup_body(id)?;
+            continue;
+        }
+        if let Some(pair) = node.get("Value").and_then(serde_json::Value::as_array) {
+            node = pair.get(1)?;
+            continue;
+        }
+        break;
+    }
+    let adt = node.get("Adt")?;
+    if let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64) {
+        let path = llbc.type_by_id(id)?.item_meta.name_path_str();
+        return Some(path.rsplit("::").next().unwrap_or(path).to_string());
+    }
+    if let Some(path) = adt
+        .get("id")
+        .and_then(|i| i.get("Path"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return Some(path.rsplit("::").next().unwrap_or(path).to_string());
+    }
+    None
+}
+
 /// Resident set size in MB, or `None` where the platform has no cheap answer.
 ///
 /// A phase trace, not a budget: this run holds a multi-hundred-megabyte
@@ -778,15 +881,23 @@ fn main() {
             "scan if host malloc collected (gc locals) in {:.3}s",
             host_malloc_t0.elapsed().as_secs_f64()
         ));
+        let inserted_flags: Vec<bool> = found_host_malloc
+            .iter()
+            .map(|f| host_malloc_inserted(&llbc, f))
+            .collect();
+        let inserted_n = inserted_flags.iter().filter(|flag| **flag).count();
         let host_malloc_fns: std::collections::BTreeSet<&str> = found_host_malloc
             .iter()
-            .map(|f| f.func_name.as_str())
+            .zip(inserted_flags.iter())
+            .filter(|(_, inserted)| !**inserted)
+            .map(|(f, _)| f.func_name.as_str())
             .collect();
         println!(
             "   unbracketed calls if host malloc collected: {} in {} fn(s)",
-            found_host_malloc.len(),
+            found_host_malloc.len() - inserted_n,
             host_malloc_fns.len()
         );
+        println!("   inserted_by_table: {inserted_n}");
         println!(
             "       counting unresolved dispatch as collecting too: {} in {} fn(s)",
             found_conservative.len(),
@@ -821,10 +932,9 @@ fn main() {
                     "line": f.line,
                     "func": f.func_name,
                     "callee": f.callee_name,
-                    // The two live columns stay apart: upstream's
-                    // `get_livevars_for_roots` drops the call's own arguments
-                    // for a moving GC, and whether pyre may do the same is the
-                    // divergence this module's header records.
+                    // Audit columns of `livevars_after_op` /
+                    // moving-GC `get_livevars_for_roots`. The table uses
+                    // the union; args used later stay in `live_arg`.
                     "live_non_arg": f.live_non_arg,
                     "live_arg": f.live_arg,
                     "movable_use": f.movable_use,
@@ -837,6 +947,50 @@ fn main() {
                 // A report that says it wrote and did not is worse than one
                 // that fails, so this is loud even though the scan itself
                 // succeeded, and the run's exit status carries it too.
+                Err(e) => {
+                    println!("       FAILED to write {path}: {e}");
+                    write_failed = true;
+                }
+            }
+        }
+        // Host-malloc column as data. The printed count above is parsed
+        // positionally by the gate; a later insertion table needs the
+        // site itself. Append-only: two subject processes share the path.
+        if let Ok(path) = std::env::var("GC_HOST_MALLOC_JSON") {
+            let subject = llbc.crate_name();
+            let mut out = String::new();
+            for (f, inserted) in found_host_malloc.iter().zip(inserted_flags.iter()) {
+                let row = serde_json::json!({
+                    "subject": subject,
+                    "file": f.file,
+                    "func": f.func_name,
+                    "func_key": callgraph_key(&cg, f),
+                    "line": f.line,
+                    "col": f.col,
+                    "end_line": f.end_line,
+                    "end_col": f.end_col,
+                    "callee": f.callee_name,
+                    "callee_ordinal": f.callee_ordinal,
+                    "segment_calls": f.segment_calls,
+                    "span_dups": f.span_dups,
+                    "segment_span_dups": f.segment_span_dups,
+                    "live_non_arg": f.live_non_arg,
+                    "live_non_arg_types": f.live_non_arg_types,
+                    "live_arg": f.live_arg,
+                    "live_arg_types": f.live_arg_types,
+                    "shadowed_live": f.shadowed_live,
+                    "nameable": live_names_nameable(&f.live_non_arg, &f.live_arg),
+                    "impl_self": impl_self_leaf(&llbc, f.func),
+                    "inserted": inserted,
+                });
+                out.push_str(&row.to_string());
+                out.push('\n');
+            }
+            match append_rows(&path, &out) {
+                Ok(()) => println!(
+                    "       wrote {} host-malloc finding(s) to {path}",
+                    found_host_malloc.len()
+                ),
                 Err(e) => {
                     println!("       FAILED to write {path}: {e}");
                     write_failed = true;

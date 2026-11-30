@@ -61,6 +61,7 @@ fn slot_u32(w: PyObjectRef, default: u32) -> Result<u32, pyre_interpreter::PyErr
 
 /// `ascii_buffer_converter` — accept a str (ASCII) or any bytes-like and
 /// surface the raw bytes.  Only the `a2b_*` decoders take a str source.
+#[pyre_macros::gc_roots]
 fn as_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
     unsafe {
         if is_str(obj) {
@@ -96,6 +97,7 @@ fn as_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
 
 /// The `Py_buffer` converter — the `b2a_*` encoders and the checksums take a
 /// bytes-like source only, so a str of any kind is rejected by its type.
+#[pyre_macros::gc_roots]
 fn as_buffer_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
     pyre_interpreter::typedef::require_contiguous_buffer(obj)?;
     match { pyre_interpreter::typedef::buffer_as_bytes_like(obj) }? {
@@ -675,6 +677,7 @@ fn hexlify_impl(
     )))
 }
 
+#[pyre_macros::gc_roots]
 fn a2b_hex_impl(
     hexstr: PyObjectRef,
     ignorechars: PyObjectRef,

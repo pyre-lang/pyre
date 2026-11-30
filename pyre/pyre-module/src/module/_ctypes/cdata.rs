@@ -234,6 +234,7 @@ fn init_cdata_type(ns: PyObjectRef) {
 /// bytes, and [`unpickle`] is named as the callable that rebuilds the object
 /// from them.  A value that holds a pointer is refused: the address it carries
 /// means nothing in the process that reads the pickle back.
+#[pyre_macros::gc_roots]
 fn cdata_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let mut obj = args[0];
     let mut cls = unsafe { pyre_object::w_instance_get_type(obj) };
@@ -722,6 +723,7 @@ fn init_simplecdata_type(ns: PyObjectRef) {
     );
 }
 
+#[pyre_macros::gc_roots]
 fn simplecdata_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let mut obj = args[0];
     let mut cls = unsafe { pyre_object::w_instance_get_type(obj) };
@@ -763,6 +765,7 @@ fn simplecdata_from_param(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inte
 
 /// `SimpleType.from_param` / `PyCSimpleType_from_param_impl`: an instance of
 /// `cls` is returned as-is; anything else is converted into a `CArgObject`.
+#[pyre_macros::gc_roots]
 pub(super) fn simple_from_param(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {

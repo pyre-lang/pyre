@@ -871,6 +871,7 @@ fn stats_getattribute(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpre
     pyre_interpreter::baseobjspace::object_getattribute(w_obj, name)
 }
 
+#[pyre_macros::gc_roots]
 fn make_private_stats_type(
     name: &'static str,
     fields: &[(&'static str, pyre_interpreter::gateway::BuiltinCodeFn)],

@@ -81,6 +81,7 @@ fn value_str(w_value: PyObjectRef) -> Result<String, PyError> {
 
 /// `_Mixin_Enum._fget` builds its answer fresh each time, so neither map a
 /// ctype holds is ever handed out for a caller to mutate.
+#[pyre_macros::gc_roots]
 pub fn copy_map(w_dict: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let w_copy = pyre_object::dictmultiobject::w_dict_new();
     if w_dict.is_null() {

@@ -23,6 +23,7 @@ MODULE_NO_FRAME = """\
    pins whose argument the body still reads afterwards: 0 (0 reading a local later addressed as a list/dict)
    unbracketed calls that can collect with a live PyObjectRef: 1 in 1 fn
    unbracketed calls if host malloc collected: 6 in 2 fn
+   inserted_by_table: 0
        counting unresolved dispatch as collecting too: 3 in 2 fn(s)
        tier 1 (callee IS a dispatch seed): 0 call(s) in 0 fn
        tier 1.5 (live ptr later addressed as list/dict): 0 call(s) in 0 fn
@@ -40,6 +41,7 @@ INTERPRETER_WITH_FRAMES = """\
    pins whose argument the body still reads afterwards: 4 (0 reading a local later addressed as a list/dict)
    unbracketed calls that can collect with a live PyObjectRef: 1 in 1 fn(s)
    unbracketed calls if host malloc collected: 9 in 4 fn(s)
+   inserted_by_table: 0
        counting unresolved dispatch as collecting too: 7452 in 1629 fn(s)
        tier 1 (callee IS a dispatch seed): 0 call(s) in 0 fn(s)
        tier 1.5 (live ptr later addressed as list/dict): 0 call(s) in 0 fn(s)
@@ -58,6 +60,7 @@ MODULE_WITH_LIVENESS = """\
    pins whose argument the body still reads afterwards: 0 (0 reading a local later addressed as a list/dict)
    unbracketed calls that can collect with a live PyObjectRef: 3 in 2 fn(s)
    unbracketed calls if host malloc collected: 5 in 3 fn(s)
+   inserted_by_table: 0
        counting unresolved dispatch as collecting too: 3479 in 482 fn(s)
        tier 1 (callee IS a dispatch seed): 0 call(s) in 0 fn(s)
        tier 1.5 (live ptr later addressed as list/dict): 0 call(s) in 0 fn(s)
@@ -92,6 +95,7 @@ class GcRootParseTests(unittest.TestCase):
         self.assertEqual(got["unbracketed_calls"], 1)
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 6)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 2)
+        self.assertEqual(got["inserted_by_table"], 0)
         self.assertEqual(got["frames_across_collecting"], 0)
         self.assertEqual(got["frame_tier1_calls"], 0)
         self.assertEqual(got["frames_unresolved_calls"], 0)
@@ -110,6 +114,7 @@ class GcRootParseTests(unittest.TestCase):
         self.assertEqual(got["unresolved_collecting_calls_fns"], 0)
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 0)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 0)
+        self.assertEqual(got["inserted_by_table"], 0)
         self.assertEqual(got["tier15_unresolved_calls"], 0)
         self.assertEqual(got["frames_unresolved_calls"], 0)
         self.assertEqual(got["unbracketed_calls"], 0)
@@ -128,6 +133,7 @@ class RealReportParseTests(unittest.TestCase):
         self.assertEqual(got["unresolved_collecting_calls_fns"], 1629)
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 9)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 4)
+        self.assertEqual(got["inserted_by_table"], 0)
         self.assertEqual(got["tier15_unresolved_calls"], 3567)
         self.assertEqual(got["frames_unresolved_calls"], 37)
         self.assertEqual(got["frames_across_collecting"], 2)
@@ -144,6 +150,7 @@ class RealReportParseTests(unittest.TestCase):
         self.assertEqual(got["unresolved_collecting_calls_fns"], 482)
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 5)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 3)
+        self.assertEqual(got["inserted_by_table"], 0)
         self.assertEqual(got["tier15_unresolved_calls"], 832)
         self.assertEqual(got["frames_unresolved_calls"], 0)
         self.assertEqual(got["frames_across_collecting"], 0)
@@ -252,13 +259,118 @@ class GateTests(unittest.TestCase):
         original = CHECKER.subprocess.run
         CHECKER.subprocess.run = fake_run
         try:
-            report = CHECKER.run_one("subj.ullbc", ["donor.ullbc"])
+            report = CHECKER.run_one("subj.ullbc", ["donor.ullbc"], "crate_a,crate_b")
         finally:
             CHECKER.subprocess.run = original
         self.assertEqual(report, "report")
         self.assertEqual(seen["env"]["GC_OPTION_REFS"], "1")
         self.assertEqual(seen["env"]["GC_SLICE_ARGS"], "1")
         self.assertEqual(seen["env"]["GC_JOIN_WITH"], "donor.ullbc")
+        self.assertEqual(seen["env"]["GC_WORKSPACE_CRATES"], "crate_a,crate_b")
+        self.assertNotIn("GC_ROOTS_TABLE", seen["env"])
+
+    def test_table_row_impl_method_keeps_fn_ident_and_impl_self(self) -> None:
+        row = CHECKER.table_row(
+            {
+                "file": "pyre/pyre-module/src/module/_random/mod.rs",
+                "func": "pyre_module::module::_random::<Impl>::__new__",
+                "func_key": "pyre_module::module::_random::<Impl>::__new__@167",
+                "impl_self": "W_Random",
+                "callee": "pyre_interpreter::typedef::check_user_subclass",
+                "callee_ordinal": 0,
+                "segment_calls": 1,
+                "live_non_arg": ["cls", "w_anything"],
+                "line": 177,
+                "col": 8,
+            }
+        )
+        self.assertEqual(row["fn_ident"], "__new__")
+        self.assertEqual(row["impl_self"], "W_Random")
+        mmap_row = CHECKER.table_row(
+            {
+                "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
+                "func": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire",
+                "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@852",
+                "impl_self": "MmapPattern",
+                "callee": "pyre_interpreter::builtins::acquire_readbuf",
+                "callee_ordinal": 0,
+                "segment_calls": 1,
+                "live_non_arg": ["obj"],
+                "line": 857,
+                "col": 8,
+            }
+        )
+        self.assertEqual(mmap_row["fn_ident"], "acquire")
+        self.assertEqual(mmap_row["impl_self"], "MmapPattern")
+
+
+def table_src(**overrides: object) -> dict:
+    row: dict = {
+        "file": "a.rs",
+        "func": "crate::f",
+        "func_key": "crate::f",
+        "impl_self": None,
+        "callee": "crate::foo",
+        "callee_ordinal": 0,
+        "segment_calls": 1,
+        "segment_span_dups": 1,
+        "nameable": True,
+        "live_non_arg": ["y"],
+        "live_non_arg_types": [CHECKER.PYOBJECTREF_TYPE],
+        "live_arg": [],
+        "live_arg_types": [],
+        "shadowed_live": [],
+        "line": 10,
+        "col": 1,
+    }
+    row.update(overrides)
+    return row
+
+
+class TableLiveSetTests(unittest.TestCase):
+    def test_table_row_puts_live_arg_used_after_the_call_into_live(self) -> None:
+        row = CHECKER.table_row(
+            table_src(
+                live_non_arg=["y"],
+                live_non_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+                live_arg=["x"],
+                live_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+            )
+        )
+        self.assertEqual(row["live"], ["y", "x"])
+
+    def test_filter_table_rows_drops_shadowed_live_name(self) -> None:
+        kept, dropped = CHECKER.filter_table_rows(
+            [
+                table_src(
+                    live_non_arg=["a"],
+                    live_non_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+                    live_arg=["b"],
+                    live_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+                    shadowed_live=["a"],
+                )
+            ]
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped["shadowed_live"], 1)
+        self.assertEqual(dropped["too_many_live"], 0)
+
+    def test_filter_table_rows_drops_eleven_live_names(self) -> None:
+        names = [f"v{i}" for i in range(11)]
+        types = [CHECKER.PYOBJECTREF_TYPE] * 11
+        kept, dropped = CHECKER.filter_table_rows(
+            [
+                table_src(
+                    live_non_arg=names,
+                    live_non_arg_types=types,
+                    live_arg=[],
+                    live_arg_types=[],
+                )
+            ]
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped["too_many_live"], 1)
+        self.assertEqual(dropped["shadowed_live"], 0)
 
 
 if __name__ == "__main__":

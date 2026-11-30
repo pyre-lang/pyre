@@ -180,6 +180,7 @@ pub unsafe fn array_convert_from_object(
 ///
 /// # Safety
 /// `cdata` must be writable for as many items as `w_ob` supplies.
+#[pyre_macros::gc_roots]
 pub unsafe fn convert_array_from_object(
     ct: &W_CType,
     cdata: *mut u8,
@@ -265,6 +266,7 @@ pub unsafe fn convert_array_from_object(
 }
 
 /// `W_CTypePtrOrArray.cast`.
+#[pyre_macros::gc_roots]
 pub fn cast(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     if ct.size < 0 {
@@ -418,6 +420,7 @@ pub fn array_newp(
 }
 
 /// `W_CTypeArray.get_new_array_length`.
+#[pyre_macros::gc_roots]
 pub fn new_array_length(
     ct: &W_CType,
     mut w_value: PyObjectRef,
@@ -471,6 +474,7 @@ fn array_overflow() -> PyError {
 }
 
 /// `W_CTypePointer.add` and `W_CTypeArray.add`.
+#[pyre_macros::gc_roots]
 pub fn add(w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, PyError> {
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     let item = item_of(ct)?;
@@ -496,6 +500,7 @@ pub fn add(w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, 
 }
 
 /// `W_CTypePtrOrArray.string`.
+#[pyre_macros::gc_roots]
 pub fn string(mut w_cdata: PyObjectRef, maxlen: i64) -> Result<PyObjectRef, PyError> {
     let cdata = pyre_object::with_roots!(w_cdata => cdataobj::cdata_arg(w_cdata))?;
     let ct = ctypeobj::ctype_at(cdata.ctype)
@@ -713,6 +718,7 @@ fn must_be_string_of_zero_or_one(value: &[u8]) -> Result<(), PyError> {
 ///
 /// # Safety
 /// As [`pointer_convert_argument_from_object`].
+#[pyre_macros::gc_roots]
 unsafe fn prepare_pointer_call_argument(
     ct: &W_CType,
     cdata: *mut u8,

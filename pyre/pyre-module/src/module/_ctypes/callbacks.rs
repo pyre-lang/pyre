@@ -178,6 +178,7 @@ mod imp {
         }
     }
 
+    #[pyre_macros::gc_roots]
     fn ffi_type_for_arg(mut at: PyObjectRef) -> Result<FfiType, pyre_interpreter::PyError> {
         if pyre_object::with_roots!(at => funcptr::argtype_is_pointer_kind(at)) {
             return Ok(callproc::ffi_pointer_type());

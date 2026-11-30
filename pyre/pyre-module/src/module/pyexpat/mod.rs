@@ -2777,6 +2777,7 @@ fn parser_pending_raw(mut parser: PyObjectRef) -> Vec<u8> {
     pyre_object::with_roots!(obj => unsafe { pyre_object::bytesobject::bytes_like_data(obj).to_vec() })
 }
 
+#[pyre_macros::gc_roots]
 fn set_parser_pending_raw(mut parser: PyObjectRef, data: &[u8]) {
     let mut raw = pyre_object::bytesobject::w_bytes_from_bytes(data);
     pyre_object::with_roots!(parser, raw => pyre_interpreter::baseobjspace::setdictvalue_native(
@@ -4018,6 +4019,7 @@ const ERROR_NAMES: &[&str] = &[
 
 /// Build a `hasdict` namespace object used for the `model` / `errors`
 /// submodules; constants are written as instance attributes.
+#[pyre_macros::gc_roots]
 fn make_namespace(name: &'static str) -> PyObjectRef {
     let tp = pyre_interpreter::typedef::make_builtin_type(name, |_| {});
     unsafe { pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true) };

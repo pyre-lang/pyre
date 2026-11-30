@@ -431,6 +431,7 @@ fn structure_setattr(args: &[PyObjectRef]) -> PyResult {
     pyre_interpreter::baseobjspace::object_setattr(obj, name, args[2])
 }
 
+#[pyre_macros::gc_roots]
 fn finish_aggregate_base(tp: PyObjectRef, metaclass: PyObjectRef, paramfunc: &'static str) {
     unsafe {
         pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true);
@@ -445,6 +446,7 @@ fn finish_aggregate_base(tp: PyObjectRef, metaclass: PyObjectRef, paramfunc: &'s
 /// metaclass.  Unlike the aggregate bases these get **no** default `StgInfo`, so
 /// a bare `Array()` / `_Pointer()` is abstract until a subtype supplies
 /// `_type_` (`POINTER(T)`) or `_type_`+`_length_` (`T * n`).
+#[pyre_macros::gc_roots]
 fn finish_element_base(tp: PyObjectRef, metaclass: PyObjectRef) {
     unsafe {
         pyre_interpreter::objspace::std::mapdict::set_type_hasdict(tp, true);
@@ -563,6 +565,7 @@ fn init_pointer_base(ns: PyObjectRef) {
     );
 }
 
+#[pyre_macros::gc_roots]
 fn pointer_set_type(args: &[PyObjectRef]) -> PyResult {
     if args.len() < 2 || !unsafe { pyre_object::is_type(args[0]) && pyre_object::is_type(args[1]) }
     {
@@ -609,6 +612,7 @@ fn cuniontype_new(args: &[PyObjectRef]) -> PyResult {
 
 const META_INITIALIZED_KEY: &str = "_ctypes_stginfo_initialized";
 
+#[pyre_macros::gc_roots]
 fn metaclass_init(args: &[PyObjectRef], initialize: fn(PyObjectRef) -> PyResult) -> PyResult {
     if args.len() < 4 {
         return Err(pyre_interpreter::PyError::type_error(
@@ -1008,6 +1012,7 @@ fn seq_items(obj: PyObjectRef) -> Option<Vec<PyObjectRef>> {
 
 /// Mark a field type's `StgInfo` FINAL (creating a minimal one if absent), so
 /// it cannot later gain `_fields_`.
+#[pyre_macros::gc_roots]
 fn mark_type_final(mut ty: PyObjectRef, size: usize, align: usize) {
     match stginfo::stginfo_of(ty) {
         Some(info) => stginfo::stginfo_mark_final(info),
@@ -1022,6 +1027,7 @@ fn mark_type_final(mut ty: PyObjectRef, size: usize, align: usize) {
 
 /// Compute the layout for a struct (`is_union=false`) or union, installing the
 /// `CField` descriptors and the class `StgInfo`.  Port of `process_fields`.
+#[pyre_macros::gc_roots]
 fn struct_union_init_stginfo(mut cls: PyObjectRef, is_union: bool) -> PyResult {
     // `_fields_` directly in the new class dict → process it; else clone the
     // first base's StgInfo (or a default).
@@ -1371,6 +1377,7 @@ fn meta_mul(args: &[PyObjectRef]) -> PyResult {
 /// `_SimpleCData`: `PyCPointerType` has `PyCPointerType_from_param`, and
 /// `PyCStructType`, `UnionType`, `PyCArrayType` and `PyCFuncPtrType` take
 /// `CDataType_from_param` from `CDataType_methods`.
+#[pyre_macros::gc_roots]
 fn meta_from_param(args: &[PyObjectRef]) -> PyResult {
     let (Some(&(mut cls)), Some(&(mut value))) = (args.first(), args.get(1)) else {
         return Err(pyre_interpreter::PyError::type_error(
@@ -1500,6 +1507,7 @@ fn no_storage_info(cls: PyObjectRef) -> pyre_interpreter::PyError {
     ))
 }
 
+#[pyre_macros::gc_roots]
 fn pointer_type_get(args: &[PyObjectRef]) -> PyResult {
     let mut cls = args[1];
     // `ctype_get_pointer_type` splits the two absences: a class with no
@@ -1522,6 +1530,7 @@ fn pointer_type_get(args: &[PyObjectRef]) -> PyResult {
 /// `stginfo_pointer_type` spells absence as `None`, which is what the clear
 /// stores; a raw null would instead read back as a getter that answered
 /// nothing, and the attribute machinery would fall through to the descriptor.
+#[pyre_macros::gc_roots]
 fn pointer_type_del(args: &[PyObjectRef]) -> PyResult {
     let cls = args[1];
     match stginfo::stginfo_of(cls) {
@@ -1533,6 +1542,7 @@ fn pointer_type_del(args: &[PyObjectRef]) -> PyResult {
     }
 }
 
+#[pyre_macros::gc_roots]
 fn pointer_type_set(args: &[PyObjectRef]) -> PyResult {
     let cls = args[1];
     let value = args[2];
@@ -1552,6 +1562,7 @@ fn fields_get(args: &[PyObjectRef]) -> PyResult {
         .ok_or_else(|| pyre_interpreter::PyError::attribute_error("_fields_"))
 }
 
+#[pyre_macros::gc_roots]
 fn fields_set(args: &[PyObjectRef]) -> PyResult {
     let mut cls = args[1];
     let mut value = args[2];
@@ -1572,6 +1583,7 @@ fn fields_set(args: &[PyObjectRef]) -> PyResult {
 
 // ── CField descriptor ──────────────────────────────────────────────────
 
+#[pyre_macros::gc_roots]
 fn cfield_new(
     name: &str,
     proto: PyObjectRef,
@@ -1664,6 +1676,7 @@ fn native_uint_to_bytes(value: u64, size: usize) -> Vec<u8> {
 
 /// The storage kind of a field's `proto`.  A type with no `StgInfo` of its own
 /// is simple when it names a `_type_` code, and nothing otherwise.
+#[pyre_macros::gc_roots]
 fn proto_kind(mut proto: PyObjectRef) -> ParamFunc {
     if let Some(info) = stginfo::stginfo_of(proto) {
         let pf = pyre_object::with_roots!(proto => stginfo::stginfo_paramfunc(info));
@@ -1687,6 +1700,7 @@ fn field_needs_swap(obj: PyObjectRef, proto: PyObjectRef, size: usize) -> bool {
             .is_some()
 }
 
+#[pyre_macros::gc_roots]
 fn cfield_get(args: &[PyObjectRef]) -> PyResult {
     let mut cfield = args[0];
     let mut obj = args.get(1).copied().unwrap_or_else(pyre_object::w_none);
@@ -2147,6 +2161,7 @@ fn cfield_new_internal_from(args: &[PyObjectRef], kwargs: Option<PyObjectRef>) -
 
 // ── Structure / Union instances ────────────────────────────────────────
 
+#[pyre_macros::gc_roots]
 fn structure_new(args: &[PyObjectRef]) -> PyResult {
     if args.is_empty() || !unsafe { pyre_object::is_type(args[0]) } {
         return Err(pyre_interpreter::PyError::type_error(
@@ -2352,6 +2367,7 @@ fn carraytype_init(args: &[PyObjectRef]) -> PyResult {
 
 /// `PyCArrayType` layout: resolve `_length_` + `_type_` and build the array
 /// `StgInfo` (`size = element_size * length`, align = element align).
+#[pyre_macros::gc_roots]
 fn array_init_stginfo(mut cls: PyObjectRef) -> PyResult {
     let length = match own_dict_get(cls, "_length_") {
         Some(v) => {
@@ -2522,6 +2538,7 @@ fn array_meta(obj: PyObjectRef) -> Result<ArrayMeta, pyre_interpreter::PyError> 
     })
 }
 
+#[pyre_macros::gc_roots]
 fn array_new(args: &[PyObjectRef]) -> PyResult {
     if args.is_empty() || !unsafe { pyre_object::is_type(args[0]) } {
         return Err(pyre_interpreter::PyError::type_error(
@@ -2591,6 +2608,7 @@ fn normalize_index(mut i: i64, length: usize) -> Result<usize, pyre_interpreter:
     Ok(i as usize)
 }
 
+#[pyre_macros::gc_roots]
 fn array_getitem(args: &[PyObjectRef]) -> PyResult {
     let mut obj = args[0];
     let mut key = args[1];
@@ -2607,6 +2625,7 @@ fn array_getitem(args: &[PyObjectRef]) -> PyResult {
     ))
 }
 
+#[pyre_macros::gc_roots]
 fn array_get_index(mut obj: PyObjectRef, meta: &ArrayMeta, idx: usize) -> PyResult {
     let offset = idx * meta.element_size;
     match pyre_object::with_roots!(obj => proto_kind(meta.proto)) {
@@ -2628,6 +2647,7 @@ fn array_get_index(mut obj: PyObjectRef, meta: &ArrayMeta, idx: usize) -> PyResu
     }
 }
 
+#[pyre_macros::gc_roots]
 fn array_setitem(args: &[PyObjectRef]) -> PyResult {
     let mut obj = args[0];
     let mut key = args[1];
@@ -2727,6 +2747,7 @@ fn slice_index_list(
     Ok(out)
 }
 
+#[pyre_macros::gc_roots]
 fn array_get_slice(mut obj: PyObjectRef, meta: &ArrayMeta, slice: PyObjectRef) -> PyResult {
     let idxs = pyre_object::with_roots!(obj => slice_index_list(slice, meta.length))?;
     // Character arrays slice to bytes/str; other elements slice to a list.
@@ -2900,6 +2921,7 @@ fn char_array_get_raw(args: &[PyObjectRef]) -> PyResult {
     Ok(pyre_object::bytesobject::w_bytes_from_bytes(buf))
 }
 
+#[pyre_macros::gc_roots]
 fn char_array_set_raw(args: &[PyObjectRef]) -> PyResult {
     let mut obj = args[1];
     let value = args[2];
@@ -2987,6 +3009,7 @@ fn cpointertype_init(args: &[PyObjectRef]) -> PyResult {
 
 /// `PyCPointerType` layout: pointer-sized `StgInfo` with `ISPOINTER`, and
 /// memoise the pointer type on the pointed-to type (`POINTER` identity).
+#[pyre_macros::gc_roots]
 fn pointer_init_stginfo(mut cls: PyObjectRef) -> PyResult {
     let proto = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, "_type_") }
         .filter(|&t| !t.is_null() && unsafe { pyre_object::is_type(t) });
@@ -3153,6 +3176,7 @@ fn pointer_init(args: &[PyObjectRef]) -> PyResult {
 }
 
 /// Store `value`'s buffer address in the pointer and keep `value` alive.
+#[pyre_macros::gc_roots]
 fn pointer_set_contents(mut obj: PyObjectRef, mut value: PyObjectRef) -> PyResult {
     let mut cls = unsafe { pyre_object::w_instance_get_type(obj) };
     let proto = pyre_object::with_roots!(

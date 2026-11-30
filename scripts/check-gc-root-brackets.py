@@ -67,6 +67,21 @@ SUBJECTS = (
     "target/llbc/pyre-module.ullbc",
 )
 
+# One committed insertion table per subject crate. Keys are Charon
+# `crate_name` values as `GC_HOST_MALLOC_JSON` writes them.
+TABLE_PATHS = {
+    "pyre_interpreter": ROOT / "pyre" / "pyre-interpreter" / "gc-roots.table.json",
+    "pyre_module": ROOT / "pyre" / "pyre-module" / "gc-roots.table.json",
+}
+
+# ULLBC spelling of `type PyObjectRef = *mut PyObject`: Charon hash-conses
+# the alias to this RawPtr at use sites (`pin_root`'s first input).
+PYOBJECTREF_TYPE = "*mut PyObject"
+
+# `__with_roots_restore!` in `pyre/pyre-object/src/gc_roots.rs` has one
+# arm per arity through 10 locals; a larger live set cannot expand.
+MAX_LIVE_NAMES = 10
+
 # (key, regex).  Every one of these must match exactly once, in this order.
 # `tier 1` is printed twice, and `counting unresolved dispatch` is printed
 # twice; telling each pair apart is positional.  `short_brackets` ends on the
@@ -86,6 +101,8 @@ PATTERNS = [
      r"unbracketed calls that can collect with a live PyObjectRef: (?P<v>\d+) in (?P<w>\d+) fn"),
     ("unbracketed_if_host_malloc_collects",
      r"unbracketed calls if host malloc collected: (?P<v>\d+) in (?P<w>\d+) fn"),
+    ("inserted_by_table",
+     r"inserted_by_table: (?P<v>\d+)"),
     ("unresolved_collecting_calls",
      r"counting unresolved dispatch as collecting too: (?P<v>\d+) in (?P<w>\d+) fn"),
     ("tier1_calls",
@@ -125,6 +142,7 @@ LIVENESS_KEYS = (
     "unread_brackets",
     "stale_pins",
     "unbracketed_if_host_malloc_collects",
+    "inserted_by_table",
     "unresolved_collecting_calls",
     "tier15_unresolved_calls",
 )
@@ -230,7 +248,12 @@ def workspace_crates() -> str:
     return ",".join(names)
 
 
-def run_one(subject: str, donors: list[str], crates: str) -> str:
+def run_one(
+    subject: str,
+    donors: list[str],
+    crates: str,
+    host_malloc_json: str | None = None,
+) -> str:
     # Option<PyObjectRef> and &[PyObjectRef] locals count as GC pointers.
     env = dict(
         os.environ,
@@ -239,6 +262,8 @@ def run_one(subject: str, donors: list[str], crates: str) -> str:
         GC_SLICE_ARGS="1",
         GC_WORKSPACE_CRATES=crates,
     )
+    if host_malloc_json is not None:
+        env["GC_HOST_MALLOC_JSON"] = host_malloc_json
     proc = subprocess.run(
         [str(EXAMPLE), subject],
         cwd=ROOT,
@@ -252,7 +277,7 @@ def run_one(subject: str, donors: list[str], crates: str) -> str:
     return proc.stdout
 
 
-def run_analysis() -> dict:
+def run_analysis(host_malloc_json: str | None = None) -> dict:
     if not EXAMPLE.exists():
         sys.exit(
             f"error: {EXAMPLE.relative_to(ROOT)} is not built.\n"
@@ -267,10 +292,16 @@ def run_analysis() -> dict:
             "pyre-interpreter pyre-module pyre-jit"
         )
     crates = workspace_crates()
+    if host_malloc_json is not None:
+        # One file for both subjects. Each analyzer process appends; truncating
+        # per process would drop the first subject's rows.
+        pathlib.Path(host_malloc_json).unlink(missing_ok=True)
     got: dict | None = None
     for subject in SUBJECTS:
         donors = [path for path in LLBC if path != subject]
-        part = parse(run_one(subject, donors, crates))
+        part = parse(run_one(subject, donors, crates, host_malloc_json))
+        inserted = part.pop("inserted_by_table", 0)
+        print(f"{pathlib.Path(subject).stem}: inserted_by_table: {inserted}")
         got = part if got is None else merge_counts(got, part)
     assert got is not None
     return got
@@ -322,16 +353,200 @@ def parse(report: str) -> dict:
     return got
 
 
+def last_segment(path: str) -> str:
+    return path.rsplit("::", 1)[-1] if path else path
+
+
+def is_pyobjectref_type(spelling: str) -> bool:
+    return spelling == PYOBJECTREF_TYPE
+
+
+def live_after(row: dict) -> tuple[list[str], list[str]]:
+    """Names and types live after the call.
+
+    `get_livevars_for_roots` (moving GC) is `hop.livevars_after_op()`:
+    every var with `var_last_needed_in[var] > self.index`, which includes
+    an argument of this call that is used later.
+    """
+    names: list[str] = []
+    types: list[str] = []
+    seen: set[str] = set()
+
+    def take(ns, ts) -> None:
+        ns = list(ns or [])
+        ts = list(ts or [])
+        for i, name in enumerate(ns):
+            if name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+            if i < len(ts):
+                types.append(ts[i])
+
+    take(row.get("live_non_arg"), row.get("live_non_arg_types"))
+    take(row.get("live_arg"), row.get("live_arg_types"))
+    return names, types
+
+
+def filter_table_rows(rows: list[dict]) -> tuple[list[dict], dict[str, int]]:
+    """Keep rows a `#[gc_roots]` rewriter can wrap with `with_roots!`.
+
+    Filters are applied in order. `segment_span_dups` is the count of
+    same-segment calls that share the start span; a method chain that
+    shares one start across different segments stays 1. Duplicate
+    `(func_key, segment, ordinal)` keys are judged among the rows that
+    passed the earlier filters: two sites that share that key cannot be
+    told apart in the function body. The live set is `live_after`
+    (`livevars_after_op`).
+    """
+    dropped = {
+        "not_nameable": 0,
+        "segment_span_dups": 0,
+        "empty_live": 0,
+        "not_pyobjectref": 0,
+        "shadowed_live": 0,
+        "too_many_live": 0,
+        "duplicate_key": 0,
+    }
+    kept = []
+    for row in rows:
+        if not row.get("nameable"):
+            dropped["not_nameable"] += 1
+            continue
+        if row.get("segment_span_dups") != 1:
+            dropped["segment_span_dups"] += 1
+            continue
+        live, types = live_after(row)
+        if not live:
+            dropped["empty_live"] += 1
+            continue
+        if len(types) != len(live) or not all(is_pyobjectref_type(t) for t in types):
+            dropped["not_pyobjectref"] += 1
+            continue
+        if row.get("shadowed_live"):
+            dropped["shadowed_live"] += 1
+            continue
+        if len(live) > MAX_LIVE_NAMES:
+            dropped["too_many_live"] += 1
+            continue
+        kept.append(row)
+
+    keys = [
+        (row["func_key"], last_segment(row.get("callee") or ""), row.get("callee_ordinal"))
+        for row in kept
+    ]
+    counts: dict[tuple, int] = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
+    unique = []
+    for row, key in zip(kept, keys):
+        if counts[key] != 1:
+            dropped["duplicate_key"] += 1
+            continue
+        unique.append(row)
+    return unique, dropped
+
+
+def table_row(row: dict) -> dict:
+    func = row.get("func") or ""
+    return {
+        "file": row.get("file") or "",
+        "func": func,
+        "func_key": row.get("func_key") or "",
+        "fn_ident": last_segment(func),
+        "impl_self": row.get("impl_self"),
+        "segment": last_segment(row.get("callee") or ""),
+        "ordinal": row.get("callee_ordinal"),
+        "segment_calls": row.get("segment_calls"),
+        "live": live_after(row)[0],
+        "line": row.get("line"),
+        "col": row.get("col"),
+    }
+
+
+def write_tables(jsonl_path: pathlib.Path) -> None:
+    """Write one insertion table per subject from the host-malloc JSONL.
+
+    The filter does not read `inserted`. It keeps rows a `#[gc_roots]`
+    rewriter can wrap: nameable, unique same-segment start span, a
+    non-empty `*mut PyObject` live set (`livevars_after_op` /
+    `get_livevars_for_roots`), no shadowed live name, at most
+    `MAX_LIVE_NAMES` live names (`__with_roots_restore!`), and a unique
+    `(func_key, segment, ordinal)` key.
+    """
+    if not jsonl_path.is_file():
+        sys.exit(
+            f"error: --write-table needs host-malloc JSONL at {jsonl_path}, "
+            "but the analysis did not write it."
+        )
+    by_subject: dict[str, list[dict]] = {name: [] for name in TABLE_PATHS}
+    with jsonl_path.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            subject = row.get("subject")
+            if subject in by_subject:
+                by_subject[subject].append(row)
+            elif subject:
+                sys.exit(
+                    f"error: host-malloc JSONL has unknown subject {subject!r}; "
+                    f"expected one of {', '.join(TABLE_PATHS)}"
+                )
+    for subject, rows in by_subject.items():
+        kept_src, dropped = filter_table_rows(rows)
+        table_rows = [table_row(row) for row in kept_src]
+        table_rows.sort(key=lambda r: (r["file"], r["line"], r["col"]))
+        path = TABLE_PATHS[subject]
+        payload = {"schema": 1, "subject": subject, "rows": table_rows}
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"gc-roots table [{subject}]: kept {len(table_rows)} of {len(rows)}; "
+            f"dropped not_nameable={dropped['not_nameable']} "
+            f"segment_span_dups={dropped['segment_span_dups']} "
+            f"empty_live={dropped['empty_live']} "
+            f"not_pyobjectref={dropped['not_pyobjectref']} "
+            f"shadowed_live={dropped['shadowed_live']} "
+            f"too_many_live={dropped['too_many_live']} "
+            f"duplicate_key={dropped['duplicate_key']}"
+        )
+        print(f"  wrote {path.relative_to(ROOT)}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from this run")
+    ap.add_argument(
+        "--host-malloc-json",
+        metavar="PATH",
+        help="write one JSONL row per unbracketed host-malloc call; "
+             "appended across subjects",
+    )
+    ap.add_argument(
+        "--write-table",
+        action="store_true",
+        help="write per-subject gc-roots.table.json from --host-malloc-json",
+    )
     args = ap.parse_args()
+    if args.write_table and args.host_malloc_json is None:
+        ap.error("--write-table requires --host-malloc-json")
 
-    got = run_analysis()
+    host_malloc_json = args.host_malloc_json
+    if host_malloc_json is not None:
+        path = pathlib.Path(host_malloc_json)
+        if not path.is_absolute():
+            path = ROOT / path
+        host_malloc_json = str(path)
+
+    got = run_analysis(host_malloc_json)
     got["base"] = merge_base()
     key = platform_key()
+
+    if args.write_table:
+        write_tables(pathlib.Path(host_malloc_json))
 
     recorded = json.loads(BASELINE.read_text()) if BASELINE.is_file() else {}
 

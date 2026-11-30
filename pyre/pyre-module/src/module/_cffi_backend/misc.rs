@@ -633,6 +633,7 @@ fn bigint_mask_u64(w_int: PyObjectRef) -> u64 {
 }
 
 /// `misc.py object_as_bool` — an `int`, a `float`, or a cdata holding one.
+#[pyre_macros::gc_roots]
 pub fn object_as_bool(w_ob: PyObjectRef) -> Result<bool, PyError> {
     if let Some(value) = standard_object_as_bool(w_ob) {
         return Ok(value);
@@ -755,6 +756,7 @@ fn adopt_raw_handle(_handle: *mut u8) -> Result<usize, PyError> {
 /// `rdynload.dlopen` and `wrap_dlopenerror`. On Windows a str name reaches
 /// the loader as `space.utf8_w`; every other name is `space.fsencode_w`.
 #[cfg(any(unix, windows))]
+#[pyre_macros::gc_roots]
 fn open_library(
     w_filename: PyObjectRef,
     is_none: bool,

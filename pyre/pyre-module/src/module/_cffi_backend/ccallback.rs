@@ -255,6 +255,7 @@ unsafe fn prepare_args_tuple(
     Ok(pyre_object::w_tuple_new(args_w))
 }
 
+#[pyre_macros::gc_roots]
 unsafe fn convert_result(
     w_callback: PyObjectRef,
     ll_res: *mut u8,

@@ -572,6 +572,7 @@ fn array_descr_new_args(
 }
 
 /// `fromunicode` — append code points of a str to a `'u'` array.
+#[pyre_macros::gc_roots]
 fn array_fromunicode(obj: PyObjectRef, w_str: PyObjectRef) -> Result<(), PyError> {
     // [3.14-spec] Argument Clinic's `unicode` converter runs before
     // `array_array_fromunicode_impl`, whereas PyPy's `descr_fromunicode`
@@ -1434,6 +1435,7 @@ fn array_fromlist_method(args: &[PyObjectRef]) -> PyResult {
     Ok(pyre_object::w_none())
 }
 
+#[pyre_macros::gc_roots]
 fn array_restore_fromlist(obj: PyObjectRef, old_bytes: &[u8]) -> Result<(), PyError> {
     // PyPy `W_ArrayBase.descr_fromlist` calls `setlen(s)` on every conversion
     // failure.  pyre's logical length is the Vec byte length, so restore the
@@ -1936,6 +1938,7 @@ fn array_repeat_bytes(obj: PyObjectRef, count: i64) -> PyResult {
 /// `nb_multiply`, so the binary operator reaches the repeat with whatever it
 /// was handed: an operand with no `__index__` at all is refused as a repeat,
 /// naming its own type, rather than by the conversion behind that check.
+#[pyre_macros::gc_roots]
 fn array_repeat_count(w_count: PyObjectRef) -> Result<i64, PyError> {
     if unsafe { pyre_interpreter::baseobjspace::lookup(w_count, "__index__") }.is_none() {
         return Err(PyError::type_error(format!(
