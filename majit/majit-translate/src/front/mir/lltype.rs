@@ -18110,6 +18110,17 @@ pub(in crate::front::mir) fn spelling_has_class_identity(
         .any(|key| matches!(reg.class_identity.get(key), Some(Some(_))))
 }
 
+/// Harvested low-level struct whose fields annotate as `SomePtr`
+/// (`gcarray_item_struct_ptr_annotation` / `raw_struct_ptr_annotation`).
+/// Shared by the mix-level `OBJECTPTR` and `STRPTR` field predicates.
+fn harvested_ll_struct_container(
+    reg: &crate::front::StructFieldRegistry,
+    owner_root: &str,
+) -> bool {
+    crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, owner_root)
+        || reg.is_raw_word_struct_owner(owner_root)
+}
+
 /// Mix-level boundary of a harvested `OBJECTPTR` field: store emits
 /// `cast_instance_to_base_ptr` (`annlowlevel.py`; `rclass.py`
 /// `ll_cast_to_object`); load emits `__cast_instance_intrinsic`
@@ -18132,9 +18143,7 @@ pub(in crate::front::mir) fn harvested_ll_objectptr_field(
 ) -> bool {
     use crate::translator::rtyper::rclass::OBJECTPTR;
 
-    if !crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, owner_root)
-        && !reg.is_raw_word_struct_owner(owner_root)
-    {
+    if !harvested_ll_struct_container(reg, owner_root) {
         return false;
     }
     let Some(ll) = field_row_lltype(
@@ -18145,6 +18154,34 @@ pub(in crate::front::mir) fn harvested_ll_objectptr_field(
         return false;
     };
     ll == *OBJECTPTR && spelling_is_classed_instance(reg, field_ty_spelling)
+}
+
+/// Mix-level boundary of a harvested `STRPTR` field: load emits `hlstr`,
+/// store emits `llstr` (`annlowlevel.py` `HLStrEntry` / `LLStrEntry`).
+/// `SomePtr.getattr` / `setattr` (`lltype.py`) stay on the field word;
+/// the frontend crosses the high-level string boundary with those
+/// entries. The container is [`harvested_ll_struct_container`]. The
+/// field row is `rstr.STRPTR` (`field_row_lltype`). The declared
+/// spelling is a high-level string (`is_str_family_class_root` after
+/// the same pointer / transparent peel as [`spelling_is_classed_instance`]).
+pub(in crate::front::mir) fn harvested_ll_strptr_field(
+    reg: &crate::front::StructFieldRegistry,
+    owner_root: &str,
+    field_ty_spelling: &str,
+) -> bool {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+    if !harvested_ll_struct_container(reg, owner_root) {
+        return false;
+    }
+    let Some(ll) = field_row_lltype(
+        reg,
+        field_ty_spelling,
+        &mut std::collections::HashSet::new(),
+    ) else {
+        return false;
+    };
+    ll == *STRPTR && spelling_is_high_level_string(reg, field_ty_spelling)
 }
 
 /// Pointer whose pointee has class identity, or a by-value
@@ -18162,6 +18199,24 @@ fn spelling_is_classed_instance(reg: &crate::front::StructFieldRegistry, spellin
         return spelling_is_classed_instance(reg, &inner);
     }
     false
+}
+
+/// Declared field spelling of a high-level string (`SomeString`): a
+/// pointer to a str-family class root, a by-value str-family type, or
+/// a `#[repr(transparent)]` wrapper peeled to one (`StrKey` /
+/// `BytesKey`). STRPTR itself is decided from [`field_row_lltype`].
+fn spelling_is_high_level_string(reg: &crate::front::StructFieldRegistry, spelling: &str) -> bool {
+    let spelling = spelling.trim();
+    if let Some(pointee) = crate::front::typestr::peel_pointer_prefix(spelling) {
+        let pointee = pointee.trim().trim_start_matches("mut ");
+        return is_str_family_class_root(pointee);
+    }
+    if let Some(inner) = reg.transparent_inner_field(spelling)
+        && inner != spelling
+    {
+        return spelling_is_high_level_string(reg, &inner);
+    }
+    is_str_family_class_root(spelling)
 }
 
 /// Format a Charon builtin ADT id (`Box`/`Slice`/`Str`/`Array`).

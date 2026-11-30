@@ -25647,6 +25647,74 @@ fn field_row_scalar_pointer_is_address() {
     assert_eq!(got, LowLevelType::Address);
 }
 
+fn harvested_entry_strptr_registry() -> crate::front::StructFieldRegistry {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "fixture::GcEntries".to_string(),
+        vec![
+            ("length".to_string(), "usize".to_string()),
+            ("items".to_string(), "[fixture::Entry; 0]".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "fixture::Entry".to_string(),
+        vec![
+            ("hash".to_string(), "usize".to_string()),
+            (
+                "key".to_string(),
+                "*mut pyre_object::unicodeobject::Utf8Str".to_string(),
+            ),
+        ],
+    );
+    reg.note_declared_gc_name("fixture::GcEntries");
+    reg
+}
+
+#[test]
+fn harvested_ll_strptr_field_is_type_based() {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+    let reg = harvested_entry_strptr_registry();
+    let spelling = "*mut pyre_object::unicodeobject::Utf8Str";
+    let ll = super::field_row_lltype(&reg, spelling, &mut field_row_visited())
+        .expect("Utf8Str pointer field is STRPTR");
+    assert_eq!(ll, *STRPTR);
+    assert_ne!(ll, *OBJECTPTR);
+    assert!(
+        super::harvested_ll_strptr_field(&reg, "fixture::Entry", spelling),
+        "GcArray ITEM Entry.key whose row is STRPTR and spelling is a high-level string"
+    );
+    assert!(
+        !super::harvested_ll_objectptr_field(&reg, "fixture::Entry", spelling),
+        "STRPTR row is not OBJECTPTR"
+    );
+    assert!(
+        !super::harvested_ll_strptr_field(&reg, "fixture::Entry", "*mut u8"),
+        "integer/address field is not STRPTR mix-level"
+    );
+}
+
+#[test]
+fn harvested_ll_strptr_field_skips_high_level_instance() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "fixture::Holder".to_string(),
+        vec![(
+            "key".to_string(),
+            "*mut pyre_object::unicodeobject::Utf8Str".to_string(),
+        )],
+    );
+    reg.note_declared_gc_name("fixture::Holder");
+    assert!(
+        !super::harvested_ll_strptr_field(
+            &reg,
+            "fixture::Holder",
+            "*mut pyre_object::unicodeobject::Utf8Str"
+        ),
+        "a declared-GC instance is not a harvested low-level struct"
+    );
+}
+
 #[test]
 fn raw_struct_array_item_interns_instantiation_name() {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;

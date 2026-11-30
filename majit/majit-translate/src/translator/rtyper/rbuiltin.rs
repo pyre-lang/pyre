@@ -401,6 +401,10 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "cast_instance_to_base_ptr",
             rtype_cast_instance_to_base_ptr,
         ),
+        // `HLStrEntry.specialize_call` / `LLStrEntry.specialize_call`
+        // (`annlowlevel.py` `make_string_entries`).
+        ("rpython.rtyper.annlowlevel", "hlstr", rtype_hlstr),
+        ("rpython.rtyper.annlowlevel", "llstr", rtype_llstr),
         // rbuiltin.py:471-477
         (
             "rpython.rtyper.lltypesystem.lltype",
@@ -3490,6 +3494,60 @@ pub fn rtype_cast_instance_to_base_ptr(
     }
     let v_arg = hop.inputarg(r_arg.as_ref(), 0)?;
     Ok(hop.genop("cast_pointer", vec![v_arg], GenopResult::LLType(lltype)))
+}
+
+/// `HLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
+/// then `same_as` of `hop.inputargs(*hop.args_r)` onto
+/// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
+pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    hop.exception_cannot_occur()?;
+    let r_arg = arg_repr(hop, 0)?;
+    let lltype = {
+        let r_result_borrow = hop.r_result.borrow();
+        r_result_borrow
+            .as_ref()
+            .ok_or_else(|| TyperError::message("rtype_hlstr: r_result missing".to_string()))?
+            .lowleveltype()
+            .clone()
+    };
+    if r_arg.lowleveltype() != &lltype {
+        return Err(TyperError::message(format!(
+            "rtype_hlstr: argument lowleveltype {:?} != result {lltype:?}",
+            r_arg.lowleveltype()
+        )));
+    }
+    let mut vlist = hop.inputargs_source_reprs()?;
+    if vlist.len() != 1 {
+        return Err(TyperError::message(format!(
+            "rtype_hlstr: expected one argument, got {}",
+            vlist.len()
+        )));
+    }
+    let v_ll_str = vlist.remove(0);
+    Ok(hop.genop("same_as", vec![v_ll_str], GenopResult::LLType(lltype)))
+}
+
+/// `LLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
+/// then `same_as` of `hop.inputarg(string_repr, 0)` onto
+/// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
+pub fn rtype_llstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::rstr::string_repr;
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    hop.exception_cannot_occur()?;
+    let r_str = string_repr();
+    let v_ll_str = hop.inputarg(r_str.as_ref(), 0)?;
+    let lltype = {
+        let r_result_borrow = hop.r_result.borrow();
+        r_result_borrow
+            .as_ref()
+            .ok_or_else(|| TyperError::message("rtype_llstr: r_result missing".to_string()))?
+            .lowleveltype()
+            .clone()
+    };
+    Ok(hop.genop("same_as", vec![v_ll_str], GenopResult::LLType(lltype)))
 }
 
 /// RPython `_cast_to_Signed` table (rbuiltin.py) — opname that
@@ -7832,6 +7890,22 @@ mod tests {
     }
 
     #[test]
+    fn install_default_typers_registers_hlstr_llstr_from_annlowlevel_module() {
+        let module = HOST_ENV
+            .import_module("rpython.rtyper.annlowlevel")
+            .expect("HOST_ENV missing rpython.rtyper.annlowlevel");
+        for attr in ["hlstr", "llstr"] {
+            let host = module
+                .module_get(attr)
+                .unwrap_or_else(|| panic!("HOST_ENV missing annlowlevel.{attr}"));
+            assert!(
+                lookup_typer(&host).is_some(),
+                "BUILTIN_TYPER missing entry for `annlowlevel.{attr}`"
+            );
+        }
+    }
+
+    #[test]
     fn install_default_typers_registers_rffi_cast() {
         // `ForceCastEntry` (`ll2ctypes.py`); `rffi.cast = force_cast`.
         let rffi = HOST_ENV
@@ -9322,6 +9396,81 @@ mod tests {
             msg.contains("Ptr"),
             "TyperError names the Ptr assert, got {msg}"
         );
+    }
+
+    fn strptr_ptr_repr() -> std::sync::Arc<dyn crate::translator::rtyper::rmodel::Repr> {
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        use crate::translator::rtyper::rmodel::{PtrRepr, Repr};
+        let LowLevelType::Ptr(ptr) = &*STRPTR else {
+            panic!("STRPTR must be a Ptr");
+        };
+        std::sync::Arc::new(PtrRepr::new((**ptr).clone())) as std::sync::Arc<dyn Repr>
+    }
+
+    #[test]
+    fn rtype_hlstr_specializes_to_one_same_as() {
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rstr::string_repr;
+
+        let hop = dummy_hop();
+        let v_ll = Variable::new();
+        v_ll.set_concretetype(Some(STRPTR.clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v_ll));
+        hop.args_s
+            .borrow_mut()
+            .push(lltype_to_annotation(STRPTR.clone()));
+        hop.args_r.borrow_mut().push(Some(strptr_ptr_repr()));
+        *hop.r_result.borrow_mut() = Some(string_repr() as std::sync::Arc<dyn Repr>);
+
+        let out = rtype_hlstr(&hop, &HashMap::new())
+            .expect("HLStrEntry.specialize_call")
+            .expect("same_as result");
+        let ops = hop.llops.borrow();
+        let same_as: Vec<_> = ops.ops.iter().filter(|op| op.opname == "same_as").collect();
+        assert_eq!(
+            same_as.len(),
+            1,
+            "hlstr rtypes as one same_as, ops={:?}",
+            ops.ops.iter().map(|op| &op.opname).collect::<Vec<_>>()
+        );
+        assert_eq!(ops.ops.last().map(|op| op.result.clone()), Some(out));
+    }
+
+    #[test]
+    fn rtype_llstr_specializes_to_one_same_as() {
+        use crate::annotator::model::SomeString;
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rstr::string_repr;
+
+        let hop = dummy_hop();
+        let v_s = Variable::new();
+        v_s.set_concretetype(Some(STRPTR.clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v_s));
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::String(SomeString::new(true, false)));
+        hop.args_r
+            .borrow_mut()
+            .push(Some(string_repr() as std::sync::Arc<dyn Repr>));
+        *hop.r_result.borrow_mut() = Some(strptr_ptr_repr());
+
+        let out = rtype_llstr(&hop, &HashMap::new())
+            .expect("LLStrEntry.specialize_call")
+            .expect("same_as result");
+        let ops = hop.llops.borrow();
+        let same_as: Vec<_> = ops.ops.iter().filter(|op| op.opname == "same_as").collect();
+        assert_eq!(
+            same_as.len(),
+            1,
+            "llstr rtypes as one same_as, ops={:?}",
+            ops.ops.iter().map(|op| &op.opname).collect::<Vec<_>>()
+        );
+        assert_eq!(ops.ops.last().map(|op| op.result.clone()), Some(out));
     }
 
     #[test]

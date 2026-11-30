@@ -849,6 +849,13 @@ impl crate::rordereddict::EntryDummy for IdentitySetKey {
     }
 }
 
+impl crate::rordereddict::DirectCompare for IdentitySetKey {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        std::ptr::eq(self.obj, key.obj)
+    }
+}
+
 impl crate::rordereddict::GcRefOffsets for IdentitySetKey {
     const GC_REF_OFFSETS: &'static [usize] = &[std::mem::offset_of!(IdentitySetKey, obj)];
 }
@@ -951,6 +958,7 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
         + std::hash::Hash
         + crate::rordereddict::EntryDummy
         + crate::rordereddict::GcRefOffsets
+        + crate::rordereddict::DirectCompare
         + 'static;
     type Hasher: std::hash::BuildHasher + Clone + Default + 'static;
 

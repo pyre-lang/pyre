@@ -2894,6 +2894,28 @@ pub fn cast_instance_to_base_ptr_call(operand: crate::flowspace::model::Variable
     }
 }
 
+/// `hlstr(ll_str)` (`annlowlevel.py` `HLStrEntry`). A harvested
+/// `STRPTR` field load stays `SomePtr` (`lltype.py` `SomePtr.getattr`);
+/// the frontend emits this so the dest annotates `SomeString`.
+pub fn hlstr_call(operand: crate::flowspace::model::Variable) -> OpKind {
+    OpKind::Call {
+        target: CallTarget::function_path(["rpython", "rtyper", "annlowlevel", "hlstr"]),
+        args: call_args(vec![operand]),
+        result_ty: ValueType::Str,
+    }
+}
+
+/// `llstr(s)` (`annlowlevel.py` `LLStrEntry`). A high-level string
+/// stored into a harvested `STRPTR` field is converted first so
+/// `SomePtr.setattr` (`lltype.py`) sees `SomePtr(STRPTR)`.
+pub fn llstr_call(operand: crate::flowspace::model::Variable) -> OpKind {
+    OpKind::Call {
+        target: CallTarget::function_path(["rpython", "rtyper", "annlowlevel", "llstr"]),
+        args: call_args(vec![operand]),
+        result_ty: ValueType::Ref(None),
+    }
+}
+
 /// `cast_pointer(PTRTYPE, ptr)` marker (`lltype.py cast_pointer`).
 /// The target class is a trailing `ByteStr` Constant; the adapter
 /// interns it through the bookkeeper.

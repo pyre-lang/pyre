@@ -47,6 +47,13 @@ impl crate::rordereddict::EntryDummy for IdentityKey {
     }
 }
 
+impl crate::rordereddict::DirectCompare for IdentityKey {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        std::ptr::eq(self.0, key.0)
+    }
+}
+
 /// `IdentityDictStrategy` backing — erased identity-keyed `{}`
 /// (`identitydict.py`). GC-managed storage box (mirrors the other
 /// dict strategies; see `dictmultiobject::ObjectDictStorage`).

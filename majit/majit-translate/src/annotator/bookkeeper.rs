@@ -2557,33 +2557,50 @@ impl Bookkeeper {
 
     /// Dest class-root of `__cast_instance_intrinsic` onto `root`.
     ///
-    /// A by-value `#[repr(transparent)]` wrapper whose unique non-ZST
-    /// field (`transparent_inner_field`) is a pointer `*mut X` /
-    /// `GCREF` / `PyObjectRef` is the cast onto `X` (`rclass.py`
-    /// `ll_cast_to_object` / `lltype.py` `cast_pointer` of the same
-    /// pointer). Nested by-value wrappers walk until that pointer.
-    /// The wrapper itself has no ClassDef
+    /// A by-value `#[repr(transparent)]` wrapper chain whose innermost
+    /// payload is exactly one pointer onto a struct root this registry
+    /// knows (`*mut X` / `*const X` / `&mut X` / `&X`) is the cast onto
+    /// `X` (`rclass.py` `ll_cast_to_object`; `lltype.py` `cast_pointer` /
+    /// `ann_cast_pointer` / `castable`). `GCREF` is kept as-is
+    /// (`llmemory.py` `GCREF`). Nested by-value wrappers walk until that
+    /// payload; a cycle of root spellings returns the named root. The
+    /// wrapper itself has no ClassDef
     /// ([`Self::getuniqueclassdef_for_struct_root`]).
     ///
-    /// A scalar inner (`TypeIdCell` → `AtomicU32`) keeps the named
-    /// root: that dest has a ClassDef, and peeling it to the integer
-    /// cell would retarget `GcType::type_id`'s CAST.
+    /// Harvest peels `type T = U` (`type_node_peel_aliases`) before
+    /// recording the inner (`note_transparent_inner`), so a
+    /// `PyObjectRef` payload is already `*mut pyobject::PyObject`.
+    ///
+    /// A scalar inner (`TypeIdCell` → `AtomicU32`), a pointer onto a
+    /// scalar (`*mut u8`), a pointer-to-pointer, or a pointee this
+    /// registry does not know, keeps the named root: that dest has a
+    /// ClassDef, and peeling it would retarget `GcType::type_id`'s CAST.
     pub fn peel_transparent_cast_root(&self, root: &str) -> String {
         let named = root.trim().to_string();
+        let registry = self.struct_fields.borrow();
+        let Some(reg) = registry.as_ref() else {
+            return named;
+        };
         let mut current = named.clone();
-        for _ in 0..8 {
-            let Some(inner) = self.transparent_inner_field(&current) else {
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(current.clone()) {
+                return named;
+            }
+            let Some(inner) = reg.transparent_inner_field(&current) else {
                 return named;
             };
             if inner == current {
                 return named;
             }
-            if is_pointer_cast_inner(&inner) {
-                return peel_pointer_cast_inner(&inner);
+            if let Some(dest) = pointer_cast_dest(reg, &inner) {
+                return dest;
+            }
+            if crate::front::typestr::peel_pointer_prefix(&inner).is_some() {
+                return named;
             }
             current = inner;
         }
-        named
     }
 
     /// `getrepr` of a declared-Gc MiniMark container `Ptr` (`rptr.py` `PtrRepr`).
@@ -8718,28 +8735,25 @@ fn transparent_pointer_wrapper_root(reg: &crate::front::StructFieldRegistry, roo
     })
 }
 
-/// Pointer / `GCREF` / `PyObjectRef` payload of a transparent wrapper.
-fn is_pointer_cast_inner(inner: &str) -> bool {
-    crate::front::typestr::peel_pointer_prefix(inner).is_some()
-        || is_gcref_type_spelling(inner)
-        || inner == "PyObjectRef"
-        || inner.ends_with("::PyObjectRef")
-}
-
-/// Pointee of a transparent pointer inner (`*mut X` / `PyObjectRef` /
-/// `GCREF`). `__cast_instance_intrinsic` dest is that class, not the
-/// wrapper (`rclass.py` `ll_cast_to_object`).
-fn peel_pointer_cast_inner(inner: &str) -> String {
+/// Cast dest of a transparent wrapper's `inner`: `GCREF` as-is
+/// (`llmemory.py` `GCREF`), or the pointee of exactly one pointer onto
+/// a struct root `reg` knows (`lltype.py` `castable` requires
+/// `isinstance(PTRTYPE.TO, Struct)`; `ann_cast_pointer`). `None` when
+/// `inner` is not a `cast_pointer` payload.
+fn pointer_cast_dest(reg: &crate::front::StructFieldRegistry, inner: &str) -> Option<String> {
     if is_gcref_type_spelling(inner) {
-        return inner.to_string();
+        return Some(inner.to_string());
     }
-    let pointee = crate::front::typestr::peel_pointer_prefix(inner)
-        .unwrap_or(inner)
-        .trim();
-    if pointee == "PyObjectRef" || pointee.ends_with("::PyObjectRef") {
-        return "pyobject::PyObject".to_string();
+    let pointee = crate::front::typestr::peel_pointer_prefix(inner)?.trim();
+    if crate::front::typestr::peel_pointer_prefix(pointee).is_some() {
+        return None;
     }
-    pointee.to_string()
+    if scalar_lltype(pointee).is_some() {
+        return None;
+    }
+    reg.field_rows(pointee)
+        .is_some()
+        .then(|| pointee.to_string())
 }
 
 /// Walk `field_ty`'s type-string structure and collect every bare-named
@@ -17280,6 +17294,10 @@ mod tests {
         );
         for wrapper in ["identitydict::IdentityKey", "dictmultiobject::ObjectKey"] {
             let mut keyed = StructFieldRegistry::default();
+            keyed.fields.insert(
+                "pyobject::PyObject".to_string(),
+                vec![("type_ptr".to_string(), "usize".to_string())],
+            );
             keyed
                 .note_transparent_inner(wrapper.to_string(), "*mut pyobject::PyObject".to_string());
             bk.set_struct_fields(Rc::new(keyed));
@@ -17299,6 +17317,39 @@ mod tests {
             bk.peel_transparent_cast_root("lltype::TypeIdCell"),
             "lltype::TypeIdCell",
             "scalar wrapper dest stays the named ClassDef"
+        );
+        let mut raw_byte = StructFieldRegistry::default();
+        raw_byte.note_transparent_inner("RawByteKey".to_string(), "*mut u8".to_string());
+        bk.set_struct_fields(Rc::new(raw_byte));
+        assert_eq!(
+            bk.peel_transparent_cast_root("RawByteKey"),
+            "RawByteKey",
+            "transparent wrapper over *mut u8 keeps the wrapper root"
+        );
+        let mut ptr_ptr = StructFieldRegistry::default();
+        ptr_ptr
+            .fields
+            .insert("X".to_string(), vec![("f".to_string(), "i64".to_string())]);
+        ptr_ptr.note_transparent_inner("PtrPtrKey".to_string(), "*mut *mut X".to_string());
+        bk.set_struct_fields(Rc::new(ptr_ptr));
+        assert_eq!(
+            bk.peel_transparent_cast_root("PtrPtrKey"),
+            "PtrPtrKey",
+            "transparent wrapper over a pointer-to-pointer keeps the wrapper root"
+        );
+        let mut nested = StructFieldRegistry::default();
+        nested
+            .fields
+            .insert("X".to_string(), vec![("f".to_string(), "i64".to_string())]);
+        nested.note_transparent_inner("W0".to_string(), "*mut X".to_string());
+        for i in 1..=8 {
+            nested.note_transparent_inner(format!("W{i}"), format!("W{}", i - 1));
+        }
+        bk.set_struct_fields(Rc::new(nested));
+        assert_eq!(
+            bk.peel_transparent_cast_root("W8"),
+            "X",
+            "nine nested by-value transparent wrappers peel to the registered pointee"
         );
     }
 

@@ -277,7 +277,7 @@ impl SomePtr {
                     return Ok(carray_item_field_annotation(field_t));
                 }
                 match example.getattr(attr) {
-                    Ok(v) => Ok(highlevel_of_ptr_field_annotation(ll_to_annotation(v))),
+                    Ok(v) => Ok(ll_to_annotation(v)),
                     // A raw-pointer `p.is_null()` whose receiver keeps its
                     // `SomePtr` tag (e.g. the `*mut u8` opaque GCREF from
                     // `try_gc_alloc_stable_raw`, `TO: Opaque(GCREF)`) reaches
@@ -550,7 +550,7 @@ fn carray_item_field_annotation(field_t: lltype::LowLevelType) -> SomeValue {
             std::collections::BTreeMap::new(),
         ));
     }
-    highlevel_of_ptr_field_annotation(lltype_to_annotation(field_t))
+    lltype_to_annotation(field_t)
 }
 
 fn is_pointer_word_lltype(ty: &lltype::LowLevelType) -> bool {
@@ -737,7 +737,7 @@ impl SomeInteriorPtr {
         match example._lookup_adtmeth(attr) {
             Err(lltype::AttributeError) => {
                 let v = example.getattr(attr).map_err(AnnotatorError::new)?;
-                Ok(highlevel_of_ptr_field_annotation(ll_to_annotation(v)))
+                Ok(ll_to_annotation(v))
             }
             Ok(lltype::LowLevelAdtMember::Method { ll_ptrtype, func }) => {
                 Ok(SomeValue::LLADTMeth(SomeLLADTMeth::new(ll_ptrtype, func)))
@@ -1987,9 +1987,9 @@ mod tests {
         let _ = ll_to_annotation(value);
     }
 
-    /// A raw struct field pointing at a registered GC class root reads as
-    /// that class's nullable instance; a GC struct with no registry rows
-    /// stays `SomePtr`.
+    /// A raw struct field pointing at a registered GC class root stays
+    /// `SomePtr` (`lltype.py` `SomePtr.getattr` / `ll_to_annotation`).
+    /// Mix-level code converts with `cast_base_ptr_to_instance`.
     #[test]
     fn raw_struct_field_to_gc_class_root_reads_as_instance() {
         use crate::annotator::bookkeeper::Bookkeeper;
@@ -2024,16 +2024,12 @@ mod tests {
             crate::annotator::bookkeeper::immutablevalue(&ConstValue::byte_str(name)).unwrap()
         };
 
-        let SomeValue::Instance(w_cls) = terminator.getattr(&attr("w_cls")).unwrap() else {
-            panic!("w_cls must read as an instance");
-        };
-        assert!(w_cls.can_be_none);
-        let root = bk.getuniqueclassdef_for_struct_root("PyObject").unwrap();
         assert!(
-            w_cls
-                .classdef
-                .as_ref()
-                .is_some_and(|cd| Rc::ptr_eq(cd, &root))
+            matches!(
+                terminator.getattr(&attr("w_cls")).unwrap(),
+                SomeValue::Ptr(_)
+            ),
+            "w_cls stays SomePtr (`lltype.py` SomePtr.getattr)"
         );
 
         assert!(matches!(
@@ -2043,8 +2039,8 @@ mod tests {
     }
 
     /// An ENTRY-shaped raw struct whose `key` field is `rstr.STRPTR`
-    /// reads as nullable SomeString (`project_struct_field_type` of
-    /// `*mut Utf8Str`). A neighbouring OBJECTPTR field is not String.
+    /// stays SomePtr (`lltype.py` `SomePtr.getattr` / `ll_to_annotation`).
+    /// Mix-level code converts with `hlstr`.
     #[test]
     fn raw_struct_strptr_field_reads_as_somestring() {
         use crate::annotator::bookkeeper::Bookkeeper;
@@ -2068,15 +2064,15 @@ mod tests {
             crate::annotator::bookkeeper::immutablevalue(&ConstValue::byte_str(name)).unwrap()
         };
 
-        let SomeValue::String(key) = entry.getattr(&attr("key")).unwrap() else {
-            panic!("STRPTR key must read as SomeString");
+        let SomeValue::Ptr(key) = entry.getattr(&attr("key")).unwrap() else {
+            panic!("STRPTR key stays SomePtr (`lltype.py` SomePtr.getattr)");
         };
-        assert!(key.inner.can_be_none, "a STR pointer can be NULL");
+        assert_eq!(lltype::LowLevelType::from(key.ll_ptrtype.clone()), *STRPTR);
 
         let value = entry.getattr(&attr("value")).unwrap();
         assert!(
-            !matches!(value, SomeValue::String(_)),
-            "OBJECTPTR value must not read as SomeString, got {value:?}"
+            matches!(value, SomeValue::Ptr(_)),
+            "OBJECTPTR value stays SomePtr, got {value:?}"
         );
     }
 
@@ -2106,15 +2102,15 @@ mod tests {
             crate::annotator::bookkeeper::immutablevalue(&ConstValue::byte_str(name)).unwrap()
         };
 
-        let SomeValue::String(key) = interior.getattr(&attr("key")).unwrap() else {
-            panic!("interior STRPTR key must read as SomeString");
+        let SomeValue::Ptr(key) = interior.getattr(&attr("key")).unwrap() else {
+            panic!("interior STRPTR key stays SomePtr (`lltype.py` SomePtr.getattr)");
         };
-        assert!(key.inner.can_be_none);
+        assert_eq!(lltype::LowLevelType::from(key.ll_ptrtype.clone()), *STRPTR);
 
         let value = interior.getattr(&attr("value")).unwrap();
         assert!(
-            !matches!(value, SomeValue::String(_)),
-            "interior OBJECTPTR value must not read as SomeString, got {value:?}"
+            matches!(value, SomeValue::Ptr(_)),
+            "interior OBJECTPTR value stays SomePtr, got {value:?}"
         );
     }
 }

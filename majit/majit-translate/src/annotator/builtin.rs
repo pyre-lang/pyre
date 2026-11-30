@@ -315,6 +315,9 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "annlowlevel.cast_instance_to_base_ptr",
         cast_instance_to_base_ptr,
     );
+    // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
+    analyzer_for(&mut reg, "annlowlevel.hlstr", hlstr);
+    analyzer_for(&mut reg, "annlowlevel.llstr", llstr);
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out
@@ -2333,10 +2336,12 @@ fn cast_instance_intrinsic(
         }
     };
     // Every arm below sees this peeled root. A by-value
-    // `#[repr(transparent)]` wrapper whose inner is a pointer
+    // `#[repr(transparent)]` wrapper whose innermost payload is one
+    // pointer onto a registered struct
     // (`Bookkeeper::peel_transparent_cast_root`) is the pointee
-    // (`rclass.py` `ll_cast_to_object` / `lltype.py` `cast_pointer`).
-    // A scalar inner keeps the named dest.
+    // (`rclass.py` `ll_cast_to_object` / `lltype.py` `cast_pointer` /
+    // `ann_cast_pointer`). `GCREF` is kept as-is. A scalar inner,
+    // extra pointer level, or unknown pointee keeps the named dest.
     let root = bk.peel_transparent_cast_root(&root);
     let operand = arg_at(args_s, 0, crate::runtime_names::shims::CAST_INSTANCE);
     // Nullability travels with the value, not with the target spelling: a
@@ -3484,6 +3489,42 @@ fn cast_instance_to_base_ptr(
     Ok(lltype_to_annotation(OBJECTPTR.clone()))
 }
 
+/// `HLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
+/// `hlstr(ll_str)` → `SomeString(can_be_None=True)`. The argument is
+/// ignored, including `s_None`.
+fn hlstr(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "hlstr() expects one positional argument",
+        ));
+    }
+    let _ = arg_at(args_s, 0, "hlstr");
+    Ok(SomeValue::String(SomeString::new(true, false)))
+}
+
+/// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
+/// `llstr(s)` → `lltype_to_annotation(Ptr(STR))`. The argument is
+/// ignored, including `s_None`.
+fn llstr(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "llstr() expects one positional argument",
+        ));
+    }
+    let _ = arg_at(args_s, 0, "llstr");
+    Ok(lltype_to_annotation(STRPTR.clone()))
+}
+
 /// Analyzer for `pyre_object::lltype::malloc[_typed]::<T>(value: T) -> *mut T`
 /// — the GC allocation intrinsics (`lltype.malloc(STRUCT, flavor='gc')`
 /// parity). Registered as builtins so their allocator implementations are
@@ -4027,6 +4068,38 @@ mod tests {
         assert!(
             matches!(out, SomeValue::Ptr(_)),
             "cast_instance_to_base_ptr(None) annotates as SomePtr(OBJECTPTR), got {out:?}"
+        );
+    }
+
+    #[test]
+    fn hlstr_annotates_as_nullable_somestring() {
+        use crate::annotator::model::SomeObjectTrait;
+        let out = super::hlstr(&bk(), &[Some(s_none())], &HashMap::new())
+            .expect("HLStrEntry.compute_result_annotation ignores the argument");
+        let SomeValue::String(s) = &out else {
+            panic!("hlstr annotates as SomeString, got {out:?}");
+        };
+        assert!(
+            s.can_be_none(),
+            "hlstr is SomeString(can_be_None=True), got {s:?}"
+        );
+        assert!(!s.inner.no_nul);
+    }
+
+    #[test]
+    fn llstr_annotates_as_strptr() {
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        let out = super::llstr(
+            &bk(),
+            &[Some(SomeValue::String(SomeString::new(false, false)))],
+            &HashMap::new(),
+        )
+        .expect("LLStrEntry.compute_result_annotation ignores the argument");
+        assert_eq!(
+            out,
+            lltype_to_annotation(STRPTR.clone()),
+            "llstr annotates as lltype_to_annotation(STRPTR)"
         );
     }
 
@@ -5202,6 +5275,9 @@ mod tests {
         assert!(is_registered("rpython.rlib.objectmodel.instantiate"));
         assert!(is_registered("rpython.rlib.objectmodel.hlinvoke"));
         assert!(is_registered("rffi.cast"));
+        assert!(is_registered("annlowlevel.cast_instance_to_base_ptr"));
+        assert!(is_registered("annlowlevel.hlstr"));
+        assert!(is_registered("annlowlevel.llstr"));
         assert!(is_registered("weakref.ref"));
         assert!(is_registered("pdb.set_trace"));
         assert!(is_registered("std.alloc.alloc"));

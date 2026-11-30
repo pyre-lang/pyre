@@ -534,6 +534,13 @@ impl crate::rordereddict::EntryDummy for StrKey {
     }
 }
 
+impl crate::rordereddict::DirectCompare for StrKey {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        std::ptr::eq(self.0, key.0)
+    }
+}
+
 impl std::fmt::Debug for StrKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(self.as_str(), f)

@@ -90,6 +90,13 @@ impl crate::rordereddict::EntryDummy for ObjectKey {
     }
 }
 
+impl crate::rordereddict::DirectCompare for ObjectKey {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        std::ptr::eq(self.0, key.0)
+    }
+}
+
 /// `BytesDictStrategy` key: the `str` the `W_BytesObject` holds.
 ///
 /// `unerase` yields that block; `wrap` builds a `bytes` object on it
@@ -128,6 +135,13 @@ impl Eq for BytesKey {}
 impl crate::rordereddict::EntryDummy for BytesKey {
     fn dummy() -> Self {
         Self(std::ptr::null_mut())
+    }
+}
+
+impl crate::rordereddict::DirectCompare for BytesKey {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        std::ptr::eq(self.0, key.0)
     }
 }
 
@@ -305,6 +319,11 @@ impl std::hash::Hash for StrLookupKey<'_> {
 }
 
 impl crate::rordereddict::Equivalent<ObjectKey> for StrLookupKey<'_> {
+    #[inline]
+    fn direct_compare(&self, _key: &ObjectKey) -> bool {
+        false
+    }
+
     #[inline]
     fn equivalent(&self, k: &ObjectKey) -> bool {
         // `ll_dict_lookup` already matched `entries.entry_hash(d, i) == hash`.
@@ -4845,7 +4864,8 @@ unsafe fn typed_move_to_end<
         + Eq
         + Copy
         + crate::rordereddict::EntryDummy
-        + crate::rordereddict::GcRefOffsets,
+        + crate::rordereddict::GcRefOffsets
+        + crate::rordereddict::DirectCompare,
     S: std::hash::BuildHasher,
 >(
     dict: *mut W_DictObject,

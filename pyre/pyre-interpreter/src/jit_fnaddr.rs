@@ -6776,7 +6776,8 @@ where
         + Eq
         + Copy
         + pyre_object::rordereddict::EntryDummy
-        + pyre_object::rordereddict::GcRefOffsets,
+        + pyre_object::rordereddict::GcRefOffsets
+        + pyre_object::rordereddict::DirectCompare,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
     S: std::hash::BuildHasher,
     (K, V): pyre_object::rordereddict::GcEntriesType,

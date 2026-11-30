@@ -310,16 +310,51 @@ pub(crate) fn replace_value<V>(slot: &mut V, value: V) -> V {
 
 /// A borrowed key that can be compared against a `K` without building one.
 ///
-/// The same shape as `indexmap::Equivalent`, so a lookup type written for the
-/// `IndexMap` storage carries over unchanged.
+/// The lookup-key trait for [`ll_dict_lookup`]: `direct_compare` is
+/// `checkingkey == key` with no hash gate, and `equivalent` is `d.keyeq`
+/// after `entries.entry_hash(...) == hash`.
 pub trait Equivalent<K: ?Sized> {
     fn equivalent(&self, key: &K) -> bool;
+    fn direct_compare(&self, key: &K) -> bool;
 }
 
-impl<Q: ?Sized + Eq, K: ?Sized + Borrow<Q>> Equivalent<K> for Q {
+/// `checkingkey == key` in `ll_dict_lookup` when ENTRIES has no
+/// `no_direct_compare` (`get_ll_dict`). Pointer identity of the key word
+/// for a GC-pointer key; value equality for an integer key.
+pub trait DirectCompare {
+    fn direct_compare(&self, key: &Self) -> bool;
+}
+
+impl DirectCompare for i64 {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        *self == *key
+    }
+}
+
+impl DirectCompare for u64 {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        *self == *key
+    }
+}
+
+impl DirectCompare for str {
+    #[inline]
+    fn direct_compare(&self, _key: &Self) -> bool {
+        // A borrowed `str` probe shares no key word with a stored key.
+        false
+    }
+}
+
+impl<Q: ?Sized + Eq + DirectCompare, K: ?Sized + Borrow<Q>> Equivalent<K> for Q {
     #[inline]
     fn equivalent(&self, key: &K) -> bool {
         *self == *key.borrow()
+    }
+    #[inline]
+    fn direct_compare(&self, key: &K) -> bool {
+        DirectCompare::direct_compare(self, key.borrow())
     }
 }
 
@@ -1120,6 +1155,9 @@ where
             let slot = (index - VALID_OFFSET) as usize;
             if slot < d.num_ever_used_items && d.entry_valid(slot) {
                 let e = d.entry_at(slot);
+                if key.direct_compare(&e.key) {
+                    return slot as isize;
+                }
                 if e.f_hash == hash && key.equivalent(&e.key) {
                     return slot as isize;
                 }
@@ -1634,6 +1672,9 @@ where
                 let slot = (index - VALID_OFFSET) as usize;
                 if slot < self.num_ever_used_items && self.entry_valid(slot) {
                     let e = self.entry_at(slot);
+                    if key.direct_compare(&e.key) {
+                        return Ok(slot);
+                    }
                     if e.f_hash == hash && key.equivalent(&e.key) {
                         return Ok(slot);
                     }
@@ -1828,7 +1869,7 @@ where
     /// (`__hash__`) cannot move an unrooted word.
     pub fn insert(&mut self, key: K, value: V) -> Option<V>
     where
-        K: GcRefOffsets,
+        K: GcRefOffsets + DirectCompare,
         V: GcRefOffsets,
     {
         let _roots = crate::gc_roots::push_roots();
@@ -1847,7 +1888,7 @@ where
     /// probe's answer to [`Self::setitem_lookup_done`].
     pub fn insert_with_hash(&mut self, hash: u64, key: K, value: V) -> Option<V>
     where
-        K: GcRefOffsets,
+        K: GcRefOffsets + DirectCompare,
         V: GcRefOffsets,
     {
         let _roots = crate::gc_roots::push_roots();
@@ -2058,7 +2099,7 @@ where
     /// the dict, so this does too.
     pub fn move_slot_to_end(&mut self, slot: usize, last: bool) -> bool
     where
-        K: EntryDummy + GcRefOffsets,
+        K: EntryDummy + GcRefOffsets + DirectCompare,
         V: EntryDummy + GcRefOffsets,
     {
         if slot >= self.num_ever_used_items {
@@ -2113,7 +2154,7 @@ where
     /// [`Self::move_slot_to_end`] by key; answers `None` when the key is absent.
     pub fn move_to_end<Q>(&mut self, key: &Q, last: bool) -> Option<bool>
     where
-        K: EntryDummy + GcRefOffsets,
+        K: EntryDummy + GcRefOffsets + DirectCompare,
         V: EntryDummy + GcRefOffsets,
         Q: Hash + Equivalent<K> + ?Sized,
     {
@@ -2347,7 +2388,7 @@ fn pinned_entries<K, V>(slot: usize) -> *mut GcEntries<K, V> {
 
 impl<K, V, S> FromIterator<(K, V)> for RDict<K, V, S>
 where
-    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets + DirectCompare,
     V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher + Default,
     (K, V): GcEntriesType,
@@ -2363,7 +2404,7 @@ where
 
 impl<K, V, S> Extend<(K, V)> for RDict<K, V, S>
 where
-    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets + DirectCompare,
     V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
@@ -3197,6 +3238,12 @@ mod tests {
     }
     impl Eq for Nasty {}
 
+    impl DirectCompare for Nasty {
+        fn direct_compare(&self, key: &Self) -> bool {
+            self.0 == key.0
+        }
+    }
+
     #[test]
     fn a_reshaping_comparison_leaves_the_table_consistent() {
         let mut d: RDict<Nasty, u64> = RDict::new();
@@ -3262,5 +3309,89 @@ mod tests {
             let want = if i == 50 { None } else { Some(i) };
             assert_eq!(d.get(&Nasty(i)).copied(), want, "colliding key {i}");
         }
+    }
+
+    /// Probe/stored key whose `Eq` is the payload and whose key word is `word`.
+    /// `ll_dict_lookup` direct-compares `word` and hash-gates `equivalent`.
+    #[derive(Clone, Copy, Debug)]
+    struct SplitKey {
+        word: u64,
+        payload: u64,
+    }
+
+    impl EntryDummy for SplitKey {
+        fn dummy() -> Self {
+            SplitKey {
+                word: 0,
+                payload: 0,
+            }
+        }
+    }
+
+    impl GcEntriesType for (SplitKey, u64) {
+        fn entries_gc_type_id() -> u32 {
+            0
+        }
+    }
+
+    impl GcRefOffsets for SplitKey {
+        const GC_REF_OFFSETS: &'static [usize] = &[];
+    }
+
+    impl Hash for SplitKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.word.hash(state);
+        }
+    }
+
+    impl PartialEq for SplitKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.payload == other.payload
+        }
+    }
+
+    impl Eq for SplitKey {}
+
+    impl DirectCompare for SplitKey {
+        fn direct_compare(&self, key: &Self) -> bool {
+            self.word == key.word
+        }
+    }
+
+    fn same_bucket_hash(hash: u64) -> u64 {
+        hash ^ 16
+    }
+
+    #[test]
+    fn direct_compare_finds_same_key_word_when_lookup_hash_differs() {
+        let mut d: RDict<SplitKey, u64> = RDict::new();
+        let key = SplitKey {
+            word: 1,
+            payload: 99,
+        };
+        assert_eq!(d.insert_with_hash(3, key, 42), None);
+        let lookup_hash = same_bucket_hash(3);
+        assert_ne!(lookup_hash, 3);
+        assert_eq!(ll_dict_lookup(&d, lookup_hash, &key), 0);
+        assert_eq!(d.lookup_for_store(lookup_hash, &key), Ok(0));
+    }
+
+    #[test]
+    fn keyeq_stays_hash_gated_when_key_word_differs() {
+        let mut d: RDict<SplitKey, u64> = RDict::new();
+        let stored = SplitKey {
+            word: 1,
+            payload: 99,
+        };
+        let probe = SplitKey {
+            word: 2,
+            payload: 99,
+        };
+        assert_eq!(d.insert_with_hash(3, stored, 42), None);
+        assert_eq!(ll_dict_lookup(&d, 3, &probe), 0);
+        assert_eq!(d.lookup_for_store(3, &probe), Ok(0));
+        let lookup_hash = same_bucket_hash(3);
+        assert_eq!(ll_dict_lookup(&d, lookup_hash, &probe), -1);
+        assert!(d.lookup_for_store(lookup_hash, &probe).is_err());
     }
 }

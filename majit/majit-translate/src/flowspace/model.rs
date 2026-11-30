@@ -2170,6 +2170,15 @@ impl HostEnv {
             "cast_instance_to_base_ptr",
             HostObject::new_builtin_callable("annlowlevel.cast_instance_to_base_ptr"),
         );
+        // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
+        annlowlevel.module_set(
+            "hlstr",
+            HostObject::new_builtin_callable("annlowlevel.hlstr"),
+        );
+        annlowlevel.module_set(
+            "llstr",
+            HostObject::new_builtin_callable("annlowlevel.llstr"),
+        );
 
         // `rpython.rtyper.lltypesystem.llmemory` — address-arithmetic
         // and weakref typing callables routed through
