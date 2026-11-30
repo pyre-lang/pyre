@@ -646,7 +646,8 @@ impl MirrorStackImage {
 /// One FBW abort frame: jitcode/pc on the MIFrame, typed `setarg_*` words
 /// on the banks. `_copy_data_from_miframe` (`blackhole.py`) reads
 /// `box.getint()` / `getref_base()` / `getfloatstorage()`; these banks
-/// are those raw words. The MIFrame register slots stay `None`.
+/// are those raw words. A colour with a box but no recoverable concrete
+/// refuses the image: an unstamped FrontendOp's `getint` is 0.
 pub(crate) struct AbortHandoffFrame {
     pub(crate) miframe: majit_metainterp::MIFrame,
     pub(crate) banks: majit_metainterp::BlackholeAbortBanks,
@@ -841,7 +842,7 @@ pub(crate) fn publish_latched_abort_framestack(ctx: &mut majit_metainterp::Trace
     if ctx.aborted_framestack.is_some() {
         return true;
     }
-    let Some(image) = take_latched_abort_framestack() else {
+    let Some(mut image) = take_latched_abort_framestack() else {
         return false;
     };
     ctx.aborted_walk = Some(majit_metainterp::AbortedWalkImage {
@@ -849,6 +850,13 @@ pub(crate) fn publish_latched_abort_framestack(ctx: &mut majit_metainterp::Trace
         last_exc_value: image.last_exc_value,
         raising_exception: image.raising_exception,
     });
+    for frame in image.framestack.frames.iter_mut() {
+        // Stamp `box_bits` onto Const boxes so `_copy_data_from_miframe` /
+        // `getref_base` (`blackhole.py`) read the word after the recorder
+        // is dropped, the same freeze `abort_trace` applies to a guard's
+        // resume image.
+        frame.freeze_values_into_const_boxes(ctx);
+    }
     ctx.aborted_framestack = Some(image.framestack);
     true
 }
@@ -1516,27 +1524,60 @@ fn latch_test_helper_without_snapshot<Sym: WalkSym>(
 /// is populated (`make_result_of_lastop`).
 pub(crate) fn note_residual_pc_advanced<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
+    call_pc: usize,
     next_pc: usize,
 ) {
-    ctx.frame_state.borrow_mut().residual_call_next_pc = Some(next_pc);
+    let mut state = ctx.frame_state.borrow_mut();
+    state.residual_call_next_pc = Some(next_pc);
+    state.residual_call_pc = Some(call_pc);
 }
 
 pub(crate) fn clear_residual_pc_advanced<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) {
     let mut state = ctx.frame_state.borrow_mut();
+    // `live/` (and any other op that is not a new residual) must not
+    // drop the unpopulated CALL: the missing-value abort is the next
+    // opcode that reads dest (`setarrayitem_vable`).
+    if let Some(pc) = state.residual_call_pc.take() {
+        state.unpopulated_residual_call_pc = Some(pc);
+    }
     state.residual_call_next_pc = None;
     state.residual_dest_written = false;
+}
+
+pub(crate) fn abort_latch_resume_pc_from_state(
+    state: &WalkFrameStateData,
+    opcode_position: usize,
+) -> usize {
+    if state.residual_dest_written {
+        state.residual_call_next_pc.unwrap_or(opcode_position)
+    } else if let Some(call_pc) = state.residual_call_pc {
+        call_pc
+    } else if let Some(call_pc) = state.unpopulated_residual_call_pc {
+        call_pc
+    } else {
+        opcode_position
+    }
 }
 
 pub(crate) fn abort_latch_resume_pc<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     opcode_position: usize,
 ) -> usize {
-    let state = ctx.frame_state.borrow();
-    if state.residual_dest_written {
-        state.residual_call_next_pc.unwrap_or(opcode_position)
-    } else {
-        opcode_position
+    let resume = abort_latch_resume_pc_from_state(&ctx.frame_state.borrow(), opcode_position);
+    if fbw_debug_abort_enabled() {
+        let state = ctx.frame_state.borrow();
+        eprintln!(
+            "[abort-latch-resume] dest_written={} next={:?} call={:?} unpopulated={:?} \
+             opcode={} resume={}",
+            state.residual_dest_written,
+            state.residual_call_next_pc,
+            state.residual_call_pc,
+            state.unpopulated_residual_call_pc,
+            opcode_position,
+            resume,
+        );
     }
+    resume
 }
 
 /// Whether a helper abort / `blackhole_if_trace_too_long` (`pyjitpl.py`)
@@ -1568,6 +1609,20 @@ pub(crate) fn helper_blackhole_resumes_at_call<Sym: WalkSym>(
             || ctx.fbw_mode.call_entry_helper_chain)
 }
 
+/// Snapshot the live meta-interpreter framestack for an abort at `resume_pc`.
+/// RPython's `run_blackhole_interp_to_cancel_tracing` routes every
+/// `SwitchToBlackhole` through `convert_and_run_from_pyjitpl`, which copies the
+/// current frame and all paused callers at their current program counters.
+/// [`WalkContext`] and [`WalkSession::framestack`] own the corresponding banks.
+///
+/// The caller must supply the next instruction for a completed step, or the
+/// stopped instruction for a capability gap.  Propagation through enclosing
+/// `walk()` calls must preserve the first image; otherwise the caller would
+/// replace the innermost frame where execution stopped.
+///
+/// Return `false` without publishing a partial image when any live value is
+/// unresolved.  `blackhole_if_trace_too_long` still raises; convert then
+/// declines to entry replay when no image is representable.
 pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     resume_pc: usize,
@@ -1621,8 +1676,8 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
         // `walk()` has already executed this step, so returning TraceTooLong
         // is safe only when every pre-drive adopter gate is known to pass.
         // RPython's `run_blackhole_interp_to_cancel_tracing()` cannot return
-        // to entry replay. Keep the same boundary: incomplete images merely
-        // keep recording until a later step supplies a complete handoff.
+        // to entry replay. An incomplete image still raises `ABORT_TOO_LONG`;
+        // convert then declines to entry replay.
         let Some(jitcode_index) = i32::try_from(miframe.jitcode.index()).ok() else {
             latchdbg!("origin={origin} sf-jitcode-index");
             return false;
@@ -1766,15 +1821,13 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
     }
 }
 
-/// Helper crossed `trace_limit` with a Continue snapshot, no latched
-/// image, and zero executed effects across the walk.
+/// Helper crossed `trace_limit` with a Continue snapshot.
 ///
-/// `convert_and_run_from_pyjitpl` (`blackhole.py`) copies the live helper
-/// frame; unit tests and a declined preflight cannot. Returning
-/// `TraceTooLong` lets the enclosing Python CALL latch at that CALL
-/// (`latch_abort_blackhole`, origin `mod2730-too-long`). Journals stay
-/// applied: the leftover is only the 0-effect case, so there is no suffix
-/// to undo and no CALL to restart.
+/// `blackhole_if_trace_too_long` (`pyjitpl.py`) always raises
+/// `SwitchToBlackhole(ABORT_TOO_LONG)`. `convert_and_run_from_pyjitpl`
+/// (`blackhole.py`) copies the live helper frame when the latch published
+/// one; a declined preflight lets the enclosing Python CALL latch at that
+/// CALL (`latch_abort_blackhole`, origin `mod2730-too-long`).
 pub(crate) fn helper_too_long_result<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     pc: usize,
@@ -2100,15 +2153,15 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
             return false;
         };
         let frame_reg = crate::state::portal_red_regs_at(jitcode_index).0;
+        // Codeless continuation (`ctor_continuation`, `OperatorTail`):
+        // `PyJitCode::from_core_degenerate` leaves `portal_frame_reg` at
+        // `u16::MAX`. Skip PyFrame / virtualizable validation; keep the
+        // MIFrame so `_setup_return_value_r` (`blackhole.py`) lands the
+        // callee return in this level. `convert_and_run_from_pyjitpl`
+        // copies every framestack level, including one without a
+        // virtualizable. The remaining-body scan runs innermost-first
+        // below, once every Python level has been checked.
         if frame_reg == u16::MAX {
-            // Codeless continuation (`ctor_continuation`, `OperatorTail`):
-            // `PyJitCode::from_core_degenerate` leaves `portal_frame_reg` at
-            // `u16::MAX`. Skip PyFrame / virtualizable validation; keep the
-            // MIFrame so `_setup_return_value_r` (`blackhole.py`) lands the
-            // callee return in this level. `convert_and_run_from_pyjitpl`
-            // copies every framestack level, including one without a
-            // virtualizable. The remaining-body scan runs innermost-first
-            // below, once every Python level has been checked.
             continue;
         }
         let Some(frame_ptr) = banks
@@ -2146,7 +2199,13 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
             || (index > 0 && frame_ptr == root)
             || seen.contains(&frame_ptr)
         {
-            latchdbg!("origin={origin} pf-shape");
+            latchdbg!(
+                "origin={origin} pf-shape index={index}/{} jitcode={} \
+                 frame_ptr={frame_ptr:#x} root={root:#x} stack_depth={stack_depth} \
+                 stack_base={stack_base} array_len={array_len}",
+                framestack.frames.len(),
+                frame.jitcode.name()
+            );
             return false;
         }
         seen.push(frame_ptr);
@@ -2456,9 +2515,9 @@ pub(crate) fn build_trace_too_long_single_frame_miframe<Sym: WalkSym>(
     // spanning pc 8..19, and no build emits byte 5 as an opcode at all.
     //
     // `build_multi_frame_miframe` already declines this class for its own
-    // innermost frame. A declined fill is not a rollback: the walk either
-    // keeps executing (`mc_diag_bump(26)`) or, with zero effects, lets the
-    // enclosing CALL latch.
+    // innermost frame. A declined fill is not a rollback: `_interpret`
+    // still raises `SwitchToBlackhole(ABORT_TOO_LONG)`
+    // (`blackhole_if_trace_too_long`) so the enclosing CALL can latch.
     if !instruction_starts_at(&jitcode, resume_pc) {
         if fbw_debug_abort_enabled() {
             eprintln!(
@@ -2516,7 +2575,8 @@ fn instruction_starts_at(jitcode: &majit_metainterp::jitcode::JitCode, pc: usize
 /// colour with no box is not copied: that is how a dead colour kept an
 /// already-materialized `W_ListObject` in the slot `newlist_from_array`
 /// reads as an array length. A colour that has a box but no concrete
-/// refuses the frame.
+/// refuses the frame (`blackhole.py` `_copy_data_from_miframe` copies
+/// `box.getint()` / `getref_base()` / `getfloatstorage()`).
 fn fill_trace_too_long_register_banks<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     banks: &mut majit_metainterp::BlackholeAbortBanks,
@@ -2533,13 +2593,17 @@ fn fill_trace_too_long_register_banks<Sym: WalkSym>(
     )
 }
 
-/// Seed the abort MIFrame from the walker's boxes.
+/// Seed the abort banks from the walker's boxes.
 ///
 /// Walk `0..bank len` for every colour that still holds a box
 /// (`_copy_data_from_miframe` walks `range(num_regs_i/r/f())`).
 /// `skip_result` is the dest of a CALL this paused parent sits on:
 /// `_setup_return_value_*` writes that color when the callee finishes.
-fn fill_abort_miframe_register_banks(
+/// A colour with a box but no recoverable concrete refuses the image:
+/// `_copy_data_from_miframe` (`blackhole.py`) copies `box.getint()` /
+/// `getref_base()` / `getfloatstorage()`, and an unstamped FrontendOp
+/// reads as 0 / NULL / 0.0.
+pub(crate) fn fill_abort_miframe_register_banks(
     trace_ctx: &TraceCtx,
     banks: &mut majit_metainterp::BlackholeAbortBanks,
     registers_i: &RegisterBank,
@@ -3365,90 +3429,20 @@ fn build_parent_miframe_from_live_banks<Sym: WalkSym>(
         .and_then(|pc| parent_call_result_color(pjc, pc));
     let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
-    for color in 0..banks.registers_i.len() {
-        if result == Some(('i', color)) {
-            continue;
+    if !fill_abort_miframe_register_banks(
+        ctx.trace_ctx,
+        &mut banks,
+        registers_i,
+        registers_r,
+        registers_f,
+        &[],
+        frame_state,
+        result,
+    ) {
+        if fbw_debug_abort_enabled() {
+            eprintln!("[s2-build-decline] origin={origin} frame {index}: live banks fill declined");
         }
-        let Some(opref) = registers_i.get(color) else {
-            continue;
-        };
-        if opref == OpRef::NONE {
-            continue;
-        }
-        let Some(majit_ir::Value::Int(value)) = ctx.trace_ctx.concrete_of_opref(opref) else {
-            if fbw_debug_abort_enabled() {
-                eprintln!(
-                    "[s2-build-decline] origin={origin} frame {index}: live int color \
-                     {color} opref={opref:?} has no concrete"
-                );
-            }
-            return None;
-        };
-        banks.registers_i[color] = Some(value);
-    }
-    for color in 0..banks.registers_r.len() {
-        if result == Some(('r', color)) {
-            continue;
-        }
-        let Some(opref) = registers_r.get(color) else {
-            continue;
-        };
-        if opref.is_none() {
-            continue;
-        }
-        let from_shadow = {
-            let borrowed = frame_state.borrow();
-            borrowed
-                .concrete_registers_r
-                .get(color)
-                .copied()
-                .and_then(|value| match value {
-                    ConcreteValue::Ref(value) => Some(value as i64),
-                    _ => None,
-                })
-        };
-        let forwarded = match ctx
-            .trace_ctx
-            .lookup_opref_concrete(opref)
-            .or_else(|| ctx.trace_ctx.recover_ref_value(opref, 8))
-        {
-            Some(majit_ir::Value::Ref(gc)) => Some(gc.0 as i64),
-            _ => None,
-        };
-        if let Some(value) = forwarded.or(from_shadow) {
-            let pin = owner_root_if_gc(value as usize);
-            let live = pin.as_ref().map_or(value as usize, |p| p.get().0);
-            banks.registers_r[color] = Some(live as i64);
-        } else {
-            if fbw_debug_abort_enabled() {
-                eprintln!(
-                    "[s2-build-decline] origin={origin} frame {index}: live ref color \
-                     {color} opref={opref:?} has no concrete"
-                );
-            }
-            return None;
-        }
-    }
-    for color in 0..banks.registers_f.len() {
-        if result == Some(('f', color)) {
-            continue;
-        }
-        let Some(opref) = registers_f.get(color) else {
-            continue;
-        };
-        if opref == OpRef::NONE {
-            continue;
-        }
-        let Some(majit_ir::Value::Float(value)) = ctx.trace_ctx.concrete_of_opref(opref) else {
-            if fbw_debug_abort_enabled() {
-                eprintln!(
-                    "[s2-build-decline] origin={origin} frame {index}: live float color \
-                     {color} opref={opref:?} has no concrete"
-                );
-            }
-            return None;
-        };
-        banks.registers_f[color] = Some(value.to_bits() as i64);
+        return None;
     }
     Some(AbortHandoffFrame { miframe, banks })
 }
@@ -5091,10 +5085,8 @@ pub(crate) fn residual_callee_is_walk_self_recursive<Sym: WalkSym>(
         if sym.jitcode().is_null() {
             return false;
         }
-        let caller_code =
-            pyre_interpreter::live_code_wrapper((*sym.jitcode()).raw_code() as *const ())
-                as *const ();
-        w_code as usize == caller_code as usize
+        let caller_code = (&(*sym.jitcode()).payload).w_code.get();
+        caller_code != 0 && w_code as usize == caller_code as usize
     }
 }
 
@@ -5122,43 +5114,6 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
         let raw = pyre_interpreter::w_code_get_ptr(w_code as pyre_object::PyObjectRef);
         !raw.is_null() && pyre_interpreter::ncells(&*raw) != 0
     }
-}
-
-/// `dont_look_inside_cannot_raise` helpers whose descr stays
-/// `EF_RANDOM_EFFECTS`. Recording the call inside a transparent helper
-/// is sound: they do not call Python, so `GUARD_NOT_FORCED` does not fail.
-/// `module_spec_get_initializing` answers `-1` instead of running `__eq__`,
-/// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
-/// `default_importlib_import_word` are the same kind of lookup: a miss is
-/// null, and neither calls `_handle_fromlist`.
-fn records_inside_transparent_helper(addr: i64) -> bool {
-    if addr <= 0 {
-        return false;
-    }
-    pyre_interpreter::jit_trace_fnaddrs()
-        .iter()
-        .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
-}
-
-fn transparent_helper_recordable_leaf(path: &str) -> bool {
-    path.rsplit("::").next().is_some_and(|leaf| {
-        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-        matches!(
-            leaf,
-            "tuple_from_exact_list"
-                | "dict_get_plain"
-                | "exc_init_one_positional"
-                | "value_error_one_arg"
-                | "extend_from_frame_locals_proxy"
-                | "proxy_list_new"
-                | "proxy_list_append"
-                | "append_extra_locals"
-                | "append_extra_locals_items"
-                | "module_spec_get_initializing"
-                | "bootstrap_handle_fromlist"
-                | "default_importlib_import_word"
-        )
-    })
 }
 
 /// `jit_portal_call_3` is `space.call_method` (`baseobjspace.py`) as five
@@ -5507,6 +5462,43 @@ fn may_force_call_value(
     }
 }
 
+/// `dont_look_inside_cannot_raise` helpers whose descr stays
+/// `EF_RANDOM_EFFECTS`. Recording the call inside a transparent helper
+/// is sound: they do not call Python, so `GUARD_NOT_FORCED` does not fail.
+/// `module_spec_get_initializing` answers `-1` instead of running `__eq__`,
+/// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
+/// `default_importlib_import_word` are the same kind of lookup: a miss is
+/// null, and neither calls `_handle_fromlist`.
+fn records_inside_transparent_helper(addr: i64) -> bool {
+    if addr <= 0 {
+        return false;
+    }
+    pyre_interpreter::jit_trace_fnaddrs()
+        .iter()
+        .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
+}
+
+fn transparent_helper_recordable_leaf(path: &str) -> bool {
+    path.rsplit("::").next().is_some_and(|leaf| {
+        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+        matches!(
+            leaf,
+            "tuple_from_exact_list"
+                | "dict_get_plain"
+                | "exc_init_one_positional"
+                | "value_error_one_arg"
+                | "extend_from_frame_locals_proxy"
+                | "proxy_list_new"
+                | "proxy_list_append"
+                | "append_extra_locals"
+                | "append_extra_locals_items"
+                | "module_spec_get_initializing"
+                | "bootstrap_handle_fromlist"
+                | "default_importlib_import_word"
+        )
+    })
+}
+
 /// Conjuncts of the transparent-helper may-force gate other than
 /// `helper_may_force_resumes_in_frame`. True means the residual is declined
 /// unless that pre-check reports the post-call guards resume in the helper.
@@ -5723,7 +5715,13 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         // unnameable.
         if fbw_debug_abort_enabled() {
             let path = majit_metainterp::resolve_symbolic_fnaddr_path(addr);
-            eprintln!("[subwalk-unsupported] pc={op_pc} {reason}={addr:#x} path={path:?}");
+            let live = pyre_interpreter::jit_trace_fnaddrs()
+                .into_iter()
+                .find(|(_, registered)| *registered == addr)
+                .map(|(p, _)| p);
+            eprintln!(
+                "[subwalk-unsupported] pc={op_pc} {reason}={addr:#x} path={path:?} live={live:?}"
+            );
         }
         return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
             pc: op_pc,
@@ -6073,6 +6071,18 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         } else {
             None
         };
+    // `execute_residual_call` and the `last_instr` publish ahead of it can
+    // minor-collect (`gctransform/shadowstack.py` `push_roots` / `pop_roots`).
+    // The copies in `inplace_list_journal` / `list_append_journal` are not
+    // roots; these owner roots are. The Ok arm re-reads from them before
+    // `fbw_list_journal_push_append`, the way the result slot is re-read
+    // from `residual_result_scope`.
+    let inplace_list_root = inplace_list_journal
+        .as_ref()
+        .and_then(|(lhs, _)| owner_root_if_gc(*lhs as usize));
+    let list_append_root = list_append_journal
+        .as_ref()
+        .and_then(|(list, _)| owner_root_if_gc(*list as usize));
     // `do_residual_call` (pyjitpl.py for CALL_MAY_FORCE_N /
     // CALL_LOOPINVARIANT_N / CALL_N) runs `executor.execute_varargs` for a void
     // call exactly like the value-returning shapes, applying the side effect
@@ -7471,12 +7481,24 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     match exec_result {
         Ok(mut result_i64) => {
             fbw_count_executed_residual(is_void, is_may_force);
+            // `residual_locals_roots` is already closed. Re-read the slot
+            // reserved above that bracket. The `i64` taken at `set` is
+            // not a root across a minor inside that close. The in-place
+            // list identity check below compares this live word to the
+            // receiver re-read from `inplace_list_root`.
+            if call_descr.result_type() == majit_ir::Type::Ref
+                && let (Some(scope), Some(index)) =
+                    (residual_result_scope.as_ref(), residual_result_index)
+            {
+                result_i64 = scope.get(index) as i64;
+            }
             // #57 (Finding #1): the in-place int-list extend committed; journal
             // its pre-extend length so an aborting walk's rollback rewinds it and
             // the deliver re-applies it exactly once.  `result_i64 == lhs`
             // confirms the in-place mutation (list `__iadd__`/`__imul__` return
             // self) rather than a fresh-object op that merely shared the slot.
             if let Some((lhs, len_before)) = inplace_list_journal {
+                let lhs = fbw_list_journal_live_receiver(lhs, &inplace_list_root);
                 if result_i64 as usize == lhs as usize {
                     fbw_list_journal_push_append(lhs, len_before);
                 }
@@ -7486,17 +7508,12 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             // the abort rollback rewinds it and the deliver re-applies exactly
             // once.  The append always mutates its receiver (void `0` result),
             // so no in-place `result == lhs` re-check is needed.
+            // Re-read the receiver from the owner root taken at capture:
+            // `execute_residual_call` is the realloc that can collect, and
+            // the copy is from-space (`gctransform/shadowstack.py`
+            // `push_roots` / `pop_roots`).
             if let Some((list, len_before)) = list_append_journal {
-                fbw_list_journal_push_append(list, len_before);
-            }
-            // `residual_locals_roots` is already closed. Re-read the slot
-            // reserved above that bracket. The `i64` taken at `set` is
-            // not a root across a minor inside that close.
-            if call_descr.result_type() == majit_ir::Type::Ref
-                && let (Some(scope), Some(index)) =
-                    (residual_result_scope.as_ref(), residual_result_index)
-            {
-                result_i64 = scope.get(index) as i64;
+                fbw_list_journal_push_append_from_root(list, len_before, &list_append_root);
             }
             // `result_box.value = result`. The hook births the op with this
             // value (`history.record_nospec` / `execute_and_record_varargs`).
@@ -7776,6 +7793,12 @@ pub(crate) fn do_not_in_trace_call_result<Sym: WalkSym>(
 /// and `resbox is not None` skips the `CALL_MAY_FORCE_*`. `None` falls
 /// through to the may-force residual, which is the non-standard vref path
 /// `optimize_jit_force_virtual` later folds when the box is a trace Virtual.
+///
+/// A NULL / `vref_None` argument is not a recording-time fold:
+/// `_do_jit_force_virtual` still `PTR_EQ`s against `standard_box` and
+/// `implement_guard_value`s that result. `virtualref.py`
+/// `force_virtual_if_necessary` tests `if not inst: return inst` at
+/// execution of the residual helper.
 ///
 /// Missing concrete pointers for the `PTR_EQ` still fail loud: recording
 /// `CALL_MAY_FORCE_*` while PyPy would have returned `standard_box` is
@@ -8611,8 +8634,9 @@ pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
     );
     let info = crate::frame_layout::build_pyframe_virtualizable_info();
     let idx = info.static_field_index_by_name("last_instr")?;
-    // Listed `cpu.fielddescrof` row, matching the publish in
-    // `try_execute_residual_call_via_executor_inner`.
+    // Listed `cpu.fielddescrof(VTYPE, name)` row that
+    // `VirtualizableInfo.__init__` stores in `static_field_descrs`, the same
+    // descr an ordinary `setfield_gc` of this field carries.
     let descr = info.static_field_struct_descr(idx);
     ctx.trace_ctx
         .vable_setfield_descr(vable_ref, last_instr, descr);
@@ -8721,12 +8745,54 @@ pub(crate) fn write_residual_call_result_to_dst<Sym: WalkSym>(
         'v' => {}
         _ => unreachable!("dst_bank validated by caller"),
     }
-    // `make_result_of_lastop` has populated dest; abort convert resumes
-    // at the already-advanced `MIFrame.pc` (`_get_opimpl_method`).
-    if ctx.frame_state.borrow().residual_call_next_pc.is_some() {
-        ctx.frame_state.borrow_mut().residual_dest_written = true;
-    }
+    note_residual_dest_populated(
+        ctx,
+        dst_bank == 'v' || dest_concrete_is_reconstructable(concrete_for_shadow),
+    );
     Ok(())
+}
+
+/// `make_result_of_lastop` (`pyjitpl.py`) after `_get_opimpl_method`
+/// advanced `MIFrame.pc`. Abort convert (`blackhole.py`
+/// `_copy_data_from_miframe`) copies that pc only once dest is populated.
+///
+/// An inlined residual CALL writes dest through `write_ref_reg` rather
+/// than [`write_residual_call_result_to_dst`]. Without this stamp the
+/// next opcode's `clear_residual_pc_advanced` parks the CALL as
+/// unpopulated, and a later abort (`ForceQuasiImmutable` in a STORE_GLOBAL
+/// of `C()`'s result) rewinds to the CALL. The instance already occupies
+/// dest (often the callable colour), so the interpreter calls the instance.
+pub(crate) fn note_residual_dest_populated<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    dest_reconstructable: bool,
+) {
+    note_residual_dest_populated_in_state(&mut ctx.frame_state.borrow_mut(), dest_reconstructable);
+}
+
+pub(crate) fn note_residual_dest_populated_in_state(
+    state: &mut WalkFrameStateData,
+    dest_reconstructable: bool,
+) {
+    if state.residual_call_next_pc.is_some() {
+        state.residual_dest_written = true;
+    }
+    // `_copy_data_from_miframe` copies `getref_base()` / `getint()`, which
+    // may be NULL: `jit_next` (`runtime_ops.rs`) returns `PY_NULL` for
+    // StopIteration, and that dest is populated. `ConcreteValue::Null` is
+    // the walker's unknown sentinel, not that executed NULL. Keep
+    // `residual_call_pc` only then so the next opcode's missing-value
+    // abort re-runs a CALL that did not produce a reconstructable dest.
+    if dest_reconstructable {
+        state.residual_call_pc = None;
+        state.unpopulated_residual_call_pc = None;
+    }
+}
+
+/// Whether dest holds a value `_copy_data_from_miframe` can copy.
+/// `ConcreteValue::Ref` includes executed `PY_NULL` (`jit_next`
+/// StopIteration). `ConcreteValue::Null` is "no concrete known".
+pub(crate) fn dest_concrete_is_reconstructable(value: ConcreteValue) -> bool {
+    !matches!(value, ConcreteValue::Null)
 }
 
 /// What [`record_operator_tail_residual`] recorded.
@@ -9498,7 +9564,7 @@ fn try_walker_force_quasi_immut_mapdict_write<Sym: WalkSym>(
         if code_ptr.is_null() {
             return None;
         }
-        &*(code_ptr as *const pyre_interpreter::CodeObject)
+        &*code_ptr
     };
     let name = pyre_interpreter::pyframe::load_name_from_code(code, name_idx as usize)?;
     // `descr_set__name__` stores `name?`. The residual setattr hides
@@ -10082,6 +10148,13 @@ fn try_perform_call<Sym: WalkSym>(
         // another `MIFrame`; the walker is one walk with a reentry flag.
         return Ok(None);
     }
+    if jitcode.jitdriver_sd().is_some() {
+        // Portal jitcode. `pyjitpl.py` `newframe` increments
+        // `portal_call_depth`; this helper walk cannot host that frame.
+        // `recursive_call_*` rebuilds greens/reds through
+        // `_opimpl_recursive_call`.
+        return Ok(None);
+    }
     let Some(sub_body) = crate::jitcode_dispatch::sub_jitcode_body_by_index(jitcode.index()) else {
         // A jitcode with no body cannot `perform_call`.
         return Ok(None);
@@ -10489,6 +10562,13 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
             Some(&mut record_call),
         ) {
             Ok(exec) => exec,
+            Err(error @ DispatchError::SubWalkSuspended { .. }) => {
+                // `MetaInterp.perform_call` from a helper residual yields a
+                // portal Python `MIFrame` onto the explicit driver. Recording
+                // a symbolic CALL here would bake a fnaddr into the cut
+                // preamble the driver rewinds.
+                return Err(error);
+            }
             Err(error) => {
                 // The hook did not run. A non-forces refusal still owes the
                 // symbolic call (`execute_varargs` records, and this gate
@@ -10645,7 +10725,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         code[op.pc + 1 + descr_offset + 2] as usize
     };
     // `_get_opimpl_method` has already advanced `MIFrame.pc` past dest.
-    note_residual_pc_advanced(ctx, op.next_pc);
+    note_residual_pc_advanced(ctx, op.pc, op.next_pc);
 
     let ei = call_descr.get_extra_info();
     // Resolve LOAD_GLOBAL's semantic namespace before any specialization reads
@@ -10775,19 +10855,67 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
+    // `s.add(x)` on an exact `set` and zero-arg `super()` are substitutions
+    // of this CallFn residual (`try_walker_specialize_set_add_method` /
+    // `try_walker_specialize_bare_super_call`), not builtin-wrapper
+    // descents. They sit immediately before `try_walker_inline_builtin_call`
+    // the way `_code_of_sys_exc_info` does: `Method.__call__` is a
+    // look-inside-able `BuiltinCode.func`, so a later consult never sees
+    // the bound-method CALL. A decline leaves `direct_subst` empty and the
+    // descent runs. Elided integer-strategy `set.add` does not reach the
+    // generic tail.
+    //
+    // The substituted descr carries `RuntimeHelperKind::SetAddMethod` so
+    // `writes_live_heap` below still bumps the executed-effect odometer —
+    // the generic call it replaces arrived tagged `CallFn`. An untagged
+    // `MOST_GENERAL` descr with a `Ref` result matches neither, so a nested
+    // walk that aborted behind a completed insert would rewind and run it
+    // again. The set table survives that; a cpyext `tp_hash` need not.
+    //
+    // The two arms are mutually exclusive by callable (`set.add` bound
+    // method against the `super` type). `set_add` is asked first because it
+    // is the cheaper recognition. An integer-strategy hit is not this tail:
+    // the contains check does not insert and does not run `__hash__`, so it
+    // is not tagged `SetAddMethod` and must not be concrete-executed as
+    // `jit_set_add_method`. `spec_gate` still counts that `Some` as the
+    // same row.
+    let mut direct_subst = None;
+    if ctx.is_authoritative_executor
+        && dst_bank == 'r'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
+    {
+        match spec_gate(SpecFold::SetAddMethod, || {
+            try_walker_specialize_set_add_method(ctx, code, op, &r_args, dst)
+        })? {
+            Some(SetAddMethodSpec::Elided) => {
+                return Ok((DispatchOutcome::Continue, op.next_pc));
+            }
+            Some(SetAddMethodSpec::Subst(subst)) => direct_subst = Some(subst),
+            None => {
+                direct_subst = spec_gate(SpecFold::BareSuperCall, || {
+                    try_walker_specialize_bare_super_call(ctx, code, op, &r_args)
+                })?;
+            }
+        }
+    }
+
     // BuiltinCode.func is an indirect PBC target exactly like RPython's
     // gateway wrappers.  Enter its generated JitCode before considering the
-    // user-function-only full-body walk below.
-    if let Some(inlined) = try_walker_inline_builtin_call(
-        ctx,
-        op,
-        code,
-        1,
-        &r_args,
-        foldable_runtime_helper,
-        dst_bank,
-        dst,
-    )? {
+    // user-function-only full-body walk below. A substitution already
+    // matched above skips this descent so `Method.__call__` cannot swallow
+    // the bound-method CALL.
+    if direct_subst.is_none()
+        && let Some(inlined) = try_walker_inline_builtin_call(
+            ctx,
+            op,
+            code,
+            1,
+            &r_args,
+            foldable_runtime_helper,
+            dst_bank,
+            dst,
+        )?
+    {
         return Ok(inlined);
     }
 
@@ -11158,21 +11286,15 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         }
     }
 
-    // Range GET_ITER: virtualize exact machine-word `range` into the same
-    // `W_IntRangeIterator` shape PyPy's inlined `descr_iter` would trace.
+    // GET_ITER records `W_Range.descr_iter` (`RANGE_ITER_DESCENT`) for
+    // exact `range`, `iter_w` for exact `zip` / `map` / `filter`,
+    // `descr_iter` for exact sequence iterators,
+    // `W_AbstractRangeIterator.descr_iter` for exact range iterators,
+    // and `GeneratorIterator.descr__iter` for exact generators.
+    // Not a spec-fold row — HelperDescent, the `newdict` twin.
     if ctx.is_authoritative_executor
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::GetIter
     {
-        if let Some(iter_op) = spec_gate(SpecFold::GetIter, || {
-            try_walker_specialize_get_iter(ctx, op.pc, &r_args, dst, dst_bank)
-        })? {
-            write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, iter_op)?;
-            return Ok((DispatchOutcome::Continue, op.next_pc));
-        }
-        // `W_Range.descr_iter`. The hand fold above needs a non-inlined
-        // concrete box and declines the virtual `range` that the same outer
-        // trace just allocated; this walks the interpreter body instead.
-        // Not a spec-fold row.
         if let Some(outcome) = try_walker_orthodox_get_iter(ctx, op.pc, &r_args, dst, dst_bank)? {
             return Ok((outcome, op.next_pc));
         }
@@ -11213,6 +11335,12 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
             try_walker_orthodox_list_iter_next(ctx, op.pc, &r_args, dst, dst_bank)?
         {
             write_no_driver_finishframe_dest(ctx, op.pc, op.next_pc, dst, dst_bank, item_op)?;
+            return Ok((DispatchOutcome::Continue, op.next_pc));
+        }
+        // Exact `zip` records `W_Zip.next_w` (`zip_two_tuple_next` /
+        // `zip_next_method`). Not a spec-fold row.
+        if let Some(item_op) = try_walker_orthodox_zip_next(ctx, op.pc, &r_args, dst, dst_bank)? {
+            write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, item_op)?;
             return Ok((DispatchOutcome::Continue, op.next_pc));
         }
         if let Some(inlined) = spec_gate(SpecFold::InstanceNext, || {
@@ -11309,6 +11437,19 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
             Ok(Some(outcome)) => return Ok((outcome, op.next_pc)),
             Ok(None) => {}
             Err(error) => return Err(error),
+        }
+    }
+
+    // BUILD_MAP 0 (`{}`) is `space.newdict()` (`pyopcode.py BUILD_MAP`).
+    // Descend `newdict_empty` (`allocate_and_init_instance` empty-dict arm)
+    // so the trace records `new_with_vtable` + dstorage/dstrategy, matching
+    // PyPy.  Not a spec-fold row — HelperDescent, the `newfloat` twin.
+    if ctx.is_authoritative_executor
+        && dst_bank == 'r'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::NewEmptyDict
+    {
+        if let Some(outcome) = try_walker_orthodox_newdict(ctx, op, dst, dst_bank)? {
+            return Ok((outcome, op.next_pc));
         }
     }
 
@@ -11434,18 +11575,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // An exact `range(...)` constructor call becomes a virtual W_Range whose
-    // four wrapped-int fields can fold directly into GET_ITER virtualization.
-    // Non-canonical callables and arguments fall through to the residual.
+    // An exact `range(...)` records `W_Range.descr_new` (`RANGE_NEW_*_DESCENT`)
+    // with the raw bound boxes. The leaf applies `space.index` and the
+    // zero-step `ValueError`. Not a spec-fold row — HelperDescent, the
+    // `newfloat` twin. `HelperReturn::CallResult` like GET_ITER: a
+    // raising `__index__` is `finishframe_exception`, not a residualized
+    // CALL whose dest was never written.
     if ctx.is_authoritative_executor
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
+        && let Some(outcome) = try_walker_orthodox_range_new(ctx, code, op, &r_args, dst)?
     {
-        if let Some(outcome) = spec_gate(SpecFold::BuiltinRange, || {
-            try_walker_specialize_builtin_range(ctx, code, op, &r_args, dst)
-        })? {
-            return Ok((outcome, op.next_pc));
-        }
+        return Ok((outcome, op.next_pc));
     }
 
     // Zero-argument `locals()` / `vars()` / `dir()` on the walk's own portal
@@ -11653,59 +11794,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // `s.add(x)` on an exact `set`: swap the generic `bh_call_fn` target for
-    // the direct `set_add` store the SET_ADD accumulator opcode records
-    // (`try_walker_specialize_set_add_method`).  This is a substitution, not a
-    // fold — the call is still a MayForce residual, still guarded and still
-    // concrete-executed by the shared tail below, so the force/exception
-    // guards, the heapcache invalidation and the `None` writeback are the ones
-    // the generic path already emits.  A decline leaves every binding
-    // untouched.
-    //
-    // The substituted descr carries `RuntimeHelperKind::SetAddMethod` for one
-    // reason: `writes_live_heap` below reads the helper tag and the result
-    // type, and the generic call it replaces arrived tagged `CallFn`.  An
-    // untagged `MOST_GENERAL` descr with a `Ref` result matches neither, so the
-    // substitution would quietly stop bumping the executed-effect odometer and
-    // stop setting `body_effect_candidate` -- and a nested walk that aborted
-    // behind a completed insert would rewind and run it again.  The set table
-    // survives that (adding the same element twice is one insert), but the
-    // element's `__hash__` need not be Python: a cpyext `tp_hash` runs native
-    // code, moves no frame-entry odometer, and can do anything.  Keeping the
-    // marker is what makes the substitution invisible to the rollback rules
-    // rather than merely survivable by them.
-    //
-    // The zero-argument `super()` re-route is the second arm of the same shape
-    // and is spelled here rather than with the folds above precisely so it can
-    // reuse this tail: its leaf can run a `__class__` property, so it needs the
-    // concrete execution, the raise transcription and the force bracket that
-    // only the generic path performs.  The two arms are mutually exclusive by
-    // callable -- `set.add` bound method against the `super` type -- so the
-    // order between them is free; `set_add` is asked first only because it is
-    // the cheaper recognition.
-    //
-    // An integer-strategy hit is not this tail.  The contains check does not
-    // insert and does not run `__hash__`, so it is not tagged `SetAddMethod`
-    // and must not be concrete-executed as `jit_set_add_method`.  `spec_gate`
-    // still counts that `Some` as the same row.
-    let direct_subst = if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-    {
-        match spec_gate(SpecFold::SetAddMethod, || {
-            try_walker_specialize_set_add_method(ctx, code, op, &r_args, dst)
-        })? {
-            Some(SetAddMethodSpec::Elided) => {
-                return Ok((DispatchOutcome::Continue, op.next_pc));
-            }
-            Some(SetAddMethodSpec::Subst(subst)) => Some(subst),
-            None => spec_gate(SpecFold::BareSuperCall, || {
-                try_walker_specialize_bare_super_call(ctx, code, op, &r_args)
-            })?,
-        }
-    } else {
-        None
-    };
+    // Reuse the `set.add` / `super()` substitution consulted before the
+    // builtin-wrapper descent. A second `spec_gate` would double the
+    // consulted count.
     let skip_indirect = direct_subst.is_some();
     let (funcptr, descr, allboxes) = match direct_subst {
         Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
@@ -11957,7 +12048,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     } else {
         code[op.pc + 1 + descr_offset + 2] as usize
     };
-    note_residual_pc_advanced(ctx, op.next_pc);
+    note_residual_pc_advanced(ctx, op.pc, op.next_pc);
 
     // RootScope::get remains a residual unless the translator proves its
     // slot/value pairing. `shadowcolor.expand_one_pop_roots` reconstructs a
@@ -13357,7 +13448,7 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     } else {
         code[op.pc + 1 + descr_offset + 2] as usize
     };
-    note_residual_pc_advanced(ctx, op.next_pc);
+    note_residual_pc_advanced(ctx, op.pc, op.next_pc);
 
     // Flat argboxes = i_args ++ r_args ++ f_args (`boxes3` argcode order).
     let mut argboxes: Vec<OpRef> = Vec::with_capacity(i_args.len() + r_args.len() + f_args.len());
@@ -14119,6 +14210,44 @@ mod tests {
         );
     }
 
+    /// A live colour whose box has no recoverable concrete refuses the
+    /// image. `_copy_data_from_miframe` (`blackhole.py`) copies
+    /// `box.getref_base()`; an unstamped FrontendOp reads as NULL.
+    #[test]
+    fn fill_abort_miframe_refuses_a_virtual_ref_box() {
+        pyre_interpreter::module::thread::ensure_runtime_thread();
+        let mut builder = majit_metainterp::JitCodeBuilder::new();
+        builder.load_const_r_value(0, 0);
+        let jitcode = std::sync::Arc::new(builder.finish());
+        assert!(jitcode.num_regs_r() >= 1, "the fixture needs a live colour");
+
+        let miframe = majit_metainterp::MIFrame::new(jitcode, 0);
+        let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
+        let live_box = OpRef::input_arg_ref(0);
+        let regs_r = RegisterBank::new([live_box]);
+        let regs_i = RegisterBank::default();
+        let regs_f = RegisterBank::default();
+        let tc = TraceCtx::for_test_types(&[Type::Ref]);
+        let frame_state = WalkFrameState::new(WalkFrameStateData::default());
+        assert!(
+            !fill_abort_miframe_register_banks(
+                &tc,
+                &mut banks,
+                &regs_i,
+                &regs_r,
+                &regs_f,
+                &[],
+                &frame_state,
+                None,
+            ),
+            "a live colour with no recoverable concrete must refuse the image"
+        );
+        assert!(
+            banks.registers_r[0].is_none(),
+            "a refused colour must not leave a zeroed bank word"
+        );
+    }
+
     /// `_copy_data_from_miframe` copies every colour that holds a box, not
     /// only the resume marker's live set. A leftover concrete on a colour
     /// with `OpRef::NONE` is not a box and stays unset.
@@ -14216,12 +14345,117 @@ mod tests {
             "decoding dest does not populate it"
         );
         state.borrow_mut().residual_dest_written = true;
-        let resume = if state.borrow().residual_dest_written {
-            state.borrow().residual_call_next_pc.unwrap_or(453)
-        } else {
-            453
-        };
-        assert_eq!(resume, 460);
+        assert_eq!(abort_latch_resume_pc_from_state(&state.borrow(), 453), 460);
+    }
+
+    /// `jit_next` StopIteration is `ConcreteValue::Ref(PY_NULL)`, a populated
+    /// dest. `ConcreteValue::Null` is the unknown sentinel.
+    #[test]
+    fn dest_concrete_executed_null_is_reconstructable() {
+        assert!(dest_concrete_is_reconstructable(ConcreteValue::Ref(
+            pyre_object::PY_NULL
+        )));
+        assert!(dest_concrete_is_reconstructable(ConcreteValue::Int(0)));
+        assert!(!dest_concrete_is_reconstructable(ConcreteValue::Null));
+    }
+
+    /// After dest write of an executed NULL, `residual_call_pc` is cleared
+    /// (`write_residual_call_result_to_dst`). The next opcode's abort resumes
+    /// past the CALL (`pyjitpl.py` `_get_opimpl_method` already advanced
+    /// `MIFrame.pc`).
+    #[test]
+    fn abort_latch_does_not_rerun_executed_null_residual_on_next_opcode() {
+        let state = WalkFrameState::default();
+        state.borrow_mut().residual_call_next_pc = Some(1137);
+        state.borrow_mut().residual_call_pc = Some(1134);
+        state.borrow_mut().residual_dest_written = true;
+        assert!(dest_concrete_is_reconstructable(ConcreteValue::Ref(
+            pyre_object::PY_NULL
+        )));
+        {
+            let mut data = state.borrow_mut();
+            data.residual_call_pc = None;
+            data.unpopulated_residual_call_pc = None;
+        }
+        {
+            let mut data = state.borrow_mut();
+            if let Some(pc) = data.residual_call_pc.take() {
+                data.unpopulated_residual_call_pc = Some(pc);
+            }
+            data.residual_call_next_pc = None;
+            data.residual_dest_written = false;
+        }
+        assert_eq!(
+            abort_latch_resume_pc_from_state(&state.borrow(), 1137),
+            1137,
+            "executed NULL dest must resume past the CALL"
+        );
+    }
+
+    /// An inlined residual CALL writes dest through `write_ref_reg`.
+    /// `make_result_of_lastop` (`pyjitpl.py`) still populated dest, so the
+    /// next opcode's abort must not rewind to the CALL
+    /// (`_get_opimpl_method` already advanced `MIFrame.pc`).
+    #[test]
+    fn abort_latch_does_not_rerun_inlined_residual_after_dest_write() {
+        let state = WalkFrameState::default();
+        state.borrow_mut().residual_call_next_pc = Some(326);
+        state.borrow_mut().residual_call_pc = Some(318);
+        note_residual_dest_populated_in_state(&mut state.borrow_mut(), true);
+        {
+            let mut data = state.borrow_mut();
+            if let Some(pc) = data.residual_call_pc.take() {
+                data.unpopulated_residual_call_pc = Some(pc);
+            }
+            data.residual_call_next_pc = None;
+            data.residual_dest_written = false;
+        }
+        assert_eq!(
+            abort_latch_resume_pc_from_state(&state.borrow(), 370),
+            370,
+            "inlined CALL dest populated; later opcode abort must not rewind"
+        );
+    }
+
+    /// A dest without `getref_base` is not populated. The following opcode's
+    /// missing-value abort re-runs the CALL (`_copy_data_from_miframe`).
+    #[test]
+    fn abort_latch_resume_pc_reruns_unpopulated_residual_on_next_opcode() {
+        let state = WalkFrameState::default();
+        state.borrow_mut().current_op_pc = Some(CurrentOpPc {
+            pc: 1134,
+            effects_at_step: 0,
+        });
+        state.borrow_mut().residual_call_next_pc = Some(1137);
+        state.borrow_mut().residual_call_pc = Some(1134);
+        state.borrow_mut().residual_dest_written = true;
+        assert_eq!(
+            abort_latch_resume_pc_from_state(&state.borrow(), 1134),
+            1137
+        );
+        {
+            let mut data = state.borrow_mut();
+            data.unpopulated_residual_call_pc = data.residual_call_pc.take();
+            data.residual_call_next_pc = None;
+            data.residual_dest_written = false;
+        }
+        assert_eq!(
+            abort_latch_resume_pc_from_state(&state.borrow(), 1137),
+            1134
+        );
+        {
+            let mut data = state.borrow_mut();
+            if let Some(pc) = data.residual_call_pc.take() {
+                data.unpopulated_residual_call_pc = Some(pc);
+            }
+            data.residual_call_next_pc = None;
+            data.residual_dest_written = false;
+        }
+        assert_eq!(
+            abort_latch_resume_pc_from_state(&state.borrow(), 1137),
+            1134,
+            "live/ must not drop the unpopulated CALL"
+        );
     }
 
     /// A banks-only latch publishes one raw `AbortedWalkImage` and leaves the

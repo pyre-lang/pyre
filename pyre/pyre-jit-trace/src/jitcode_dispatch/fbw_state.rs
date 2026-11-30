@@ -1233,13 +1233,40 @@ pub(crate) fn fbw_note_locals_mirror_undo(frame: usize, nlocals: usize) {
 /// replay re-derives them from the frame's entry state instead of compounding
 /// onto the walk's.  Newest first, matching the store journal.
 pub(crate) fn fbw_locals_mirror_rollback() {
-    let undo = FBW_LOCALS_MIRROR_UNDO.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    for entry in undo.into_iter().rev() {
-        let frame = live_frame_addr(entry.frame);
-        // SAFETY: as in the capture — the frame is live for the whole walk.
+    // Pop one entry at a time so remaining frames stay in the extra-area
+    // root list (`gctransform/shadowstack.py` `push_roots`). `take()` of
+    // the whole vec unroots them; a restore write-barrier can collect and
+    // leave a later entry's nursery frame as a forwarding stub or poison.
+    loop {
+        let Some(entry) = FBW_LOCALS_MIRROR_UNDO.with(|c| c.borrow_mut().pop()) else {
+            break;
+        };
+        let _roots = pyre_object::gc_roots::push_roots();
+        let frame = if entry.frame == 0 {
+            0
+        } else {
+            live_frame_addr(
+                pyre_object::gc_roots::pin_root(entry.frame as pyre_object::PyObjectRef) as usize,
+            )
+        };
+        for &slot in &entry.slots {
+            if !slot.is_null() {
+                let _ = pyre_object::gc_roots::pin_root(slot);
+            }
+        }
+        if frame == 0 {
+            continue;
+        }
+        // SAFETY: as in the capture — the frame is live for the whole walk
+        // while extra-area + the pin above grey it. A torn-down frame
+        // (Drop of a non-GC snapshot) nulls `locals_cells_stack_w`; skip
+        // rather than `locals_w_mut!` through NULL.
         unsafe {
             let pf = &mut *(frame as *mut pyre_interpreter::PyFrame);
             let arr_ptr = pf.locals_cells_stack_w;
+            if arr_ptr.is_null() {
+                continue;
+            }
             let dst = pyre_interpreter::locals_w_mut!(pf);
             // The array cannot be reallocated mid-walk, but clamp anyway: a
             // short write is recoverable, a write past the end is not.
@@ -1365,6 +1392,9 @@ pub(crate) fn fbw_durable_frame_rollback_one(frame: usize) {
             unsafe {
                 let pf = &mut *(frame as *mut pyre_interpreter::PyFrame);
                 let arr_ptr = pf.locals_cells_stack_w;
+                if arr_ptr.is_null() {
+                    return;
+                }
                 let dst = pyre_interpreter::locals_w_mut!(pf);
                 let n = entry.slots.len().min(dst.as_slice().len());
                 for (j, &value) in entry.slots.iter().take(n).enumerate() {
@@ -1457,6 +1487,35 @@ pub(crate) fn fbw_list_journal_push_append(list: pyre_object::PyObjectRef, lengt
     });
     // gh#467: see `fbw_store_journal_push`.
     fbw_bump_executed_effect("list_append");
+}
+
+/// The receiver a residual `jit_list_append` / in-place extend journals.
+///
+/// `captured` is the copy taken before `execute_residual_call`. That call
+/// (and the `last_instr` publish ahead of it) can minor-collect, so the
+/// copy is from-space. `root` is the owner root taken at capture
+/// (`gctransform/shadowstack.py` `push_roots` / `pop_roots`); a collection
+/// forwards the slot. An immortal / non-GC receiver has no root and does
+/// not move.
+pub(crate) fn fbw_list_journal_live_receiver(
+    captured: pyre_object::PyObjectRef,
+    root: &Option<majit_gc::shadow_stack::OwnerRootGuard>,
+) -> pyre_object::PyObjectRef {
+    root.as_ref()
+        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+        .unwrap_or(captured)
+}
+
+/// Journal an append undo using [`fbw_list_journal_live_receiver`].
+pub(crate) fn fbw_list_journal_push_append_from_root(
+    captured: pyre_object::PyObjectRef,
+    length_before: usize,
+    root: &Option<majit_gc::shadow_stack::OwnerRootGuard>,
+) {
+    fbw_list_journal_push_append(
+        fbw_list_journal_live_receiver(captured, root),
+        length_before,
+    );
 }
 
 /// Record an eagerly executed Integer-strategy end-pop and its boxed displaced
@@ -2280,10 +2339,12 @@ pub fn fbw_foriter_any_body_effect_signal() -> bool {
 ///   a future caller takes before the rollback.
 /// Any signal set → refuse delivery (drop the stash → the legacy bypass keeps
 /// the prior drop-on-abort behaviour for that shape, never a double).
-/// `fbw_has_unjournaled_effect()` is the converse: the residual was recorded
-/// but NOT executed, and only the legacy replay applies it. It prevents an
-/// end-state commit, but it must not suppress delivery of the consumed item
-/// or that replay starts at the next iteration and drops this one.
+/// `fbw_has_unjournaled_effect()` is the converse for abort-path delivery: a
+/// declined residual is recorded symbolically. CloseLoop treats that flag
+/// as a flush veto (`pyjitpl.py` `execute_and_record_varargs` /
+/// [`loop_end_may_commit_walk_frame`]); this take still must not suppress
+/// delivery of the consumed item or a remaining abort-path replay starts
+/// at the next iteration and drops this one.
 /// `for_mutate` aborts BEFORE the append's effect, so both signal classes are
 /// clear at the abort point — the clean continuation case.
 /// Which stash entry a take removes, given the indices of the portal frame's
@@ -2806,6 +2867,36 @@ mod foriter_delivery_tests {
         fbw_store_journal_reset();
     }
 
+    /// `reached_loop_header` may publish the end frame only when every
+    /// recorded residual actually ran (`pyjitpl.py`
+    /// `execute_and_record_varargs` / `do_residual_call`). A `Symbolic`
+    /// or `ValueUnavailable` decline is still on the tape; committing
+    /// would skip it.
+    #[test]
+    fn loop_end_may_commit_walk_frame_refuses_an_unjournaled_residual() {
+        fbw_store_journal_reset();
+        assert!(loop_end_may_commit_walk_frame());
+
+        fbw_mark_unjournaled_effect(ResidualDecline::Symbolic);
+        assert!(fbw_has_unjournaled_effect());
+        assert!(!loop_end_may_commit_walk_frame());
+
+        fbw_store_journal_reset();
+        assert!(loop_end_may_commit_walk_frame());
+
+        fbw_mark_unjournaled_effect(ResidualDecline::ValueUnavailable);
+        assert!(!loop_end_may_commit_walk_frame());
+
+        fbw_store_journal_reset();
+        fbw_mark_unjournaled_effect(ResidualDecline::PureUnfolded);
+        assert!(
+            loop_end_may_commit_walk_frame(),
+            "PureUnfolded applies no effect, so the veto stays clear"
+        );
+
+        fbw_store_journal_reset();
+    }
+
     /// Two FOR_ITERs of one frame can be in flight at once (an outer `list`
     /// loop through the residual leg, a `range` body inside it through the
     /// specialised leg). The deliver site can only push at the header the
@@ -3065,10 +3156,11 @@ mod foriter_delivery_tests {
 /// place, sampled before a descent that may later decline to a residual.
 #[derive(Clone, Copy)]
 pub(crate) struct FbwEffectJournalMark {
-    stores: usize,
+    pub(crate) stores: usize,
     list_effects: usize,
     promotes: usize,
     cells: usize,
+    pub(crate) executed: usize,
 }
 
 pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
@@ -3077,6 +3169,7 @@ pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
         promotes: fbw_append_promote_journal_len(),
         cells: FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
+        executed: fbw_executed_effect_count(),
     }
 }
 
@@ -3782,6 +3875,16 @@ pub(crate) fn fbw_innermost_inline_callee_key<Sym: WalkSym>(
 pub(crate) fn fbw_has_unjournaled_effect() -> bool {
     let (value_unavailable, symbolic) = fbw_unjournaled_kinds();
     value_unavailable || symbolic
+}
+
+/// Whether `reached_loop_header` may publish the walk's end frame.
+///
+/// `pyjitpl.py` `execute_and_record_varargs` / `do_residual_call` run the
+/// residual before recording. A `ResidualExecOutcome::Declined` call is
+/// recorded symbolically (`fbw_mark_unjournaled_effect`) and has not
+/// executed; committing the loop-end frame would skip it.
+pub(crate) fn loop_end_may_commit_walk_frame() -> bool {
+    !fbw_has_unjournaled_effect()
 }
 
 pub(crate) fn fbw_unjournaled_kinds() -> (bool, bool) {

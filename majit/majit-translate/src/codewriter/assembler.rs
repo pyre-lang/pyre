@@ -7761,12 +7761,11 @@ fn arraydescrof(
             }
         };
     // `symbolic.get_array_token` itemsize is `sizeof(ARRAY.OF)` on the
-    // target (`descr.py get_array_descr`).
-    if let Some(arr) = array
-        && let Some(sz) = crate::call::array_item_size_of_lltype(&arr.OF)
-    {
-        itemsize = sz;
-    }
+    // target (`descr.py get_array_descr`) for a GC ARRAY. A raw
+    // `CArray` keeps the spelling size: `rffi.sizeof(Unsigned)` is
+    // `target_signed_size()` on wasm32, which is not the `Vec` item
+    // word (`arraydescr_item_size`).
+    itemsize = crate::call::arraydescr_item_size(array.as_ref(), itemsize);
     // descr.py:354/359-362 + symbolic.get_array_token — basesize follows
     // the lltype's nolength flag: nolength → items at offset 0;
     // length-prefixed → items past the header at len_offset + WORD.
