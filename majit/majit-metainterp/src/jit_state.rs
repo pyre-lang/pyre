@@ -329,6 +329,14 @@ pub trait JitState: Sized {
     /// before a portal signature is known). `Some` is applied once there.
     const PORTAL_RESULT_TYPE: Option<Type> = None;
 
+    /// Whether `restore_banked3` plus `recover_after_compiled_run` on this
+    /// state can reach a GC allocation or collection.
+    ///
+    /// `framework.py` `CollectAnalyzer` / `BaseFrameworkGCTransformer.gct_direct_call`
+    /// emit `push_roots` / `pop_roots` only around a call that can collect.
+    /// Default `true` so a hand-written impl keeps today's rooting.
+    const CRN_RESTORE_CAN_COLLECT: bool = true;
+
     /// Whether this frontend's own guard-failure recovery already filled the
     /// virtualizable from the resume stream.
     ///

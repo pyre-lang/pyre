@@ -839,6 +839,9 @@ fn host_fixed_list_alloc(payload: usize) -> *mut u8 {
 /// `get(i)` matches `refs[i]`; `walk_stack_root` skips a null content
 /// the same way `if content:` does.
 pub struct ListRootGuard {
+    /// Resolved once (`shadowstack.py` `gc_enter_roots_frame`). Push, get,
+    /// depth and pop all go through this handle.
+    slot: majit_gc::shadow_stack::ShadowStackSlot,
     /// Shadow-stack depth before the push; the livevars are `base .. base + len`.
     base: usize,
     len: usize,
@@ -850,13 +853,15 @@ pub struct ListRootGuard {
 impl ListRootGuard {
     #[inline]
     pub fn push(refs: &[GcRef]) -> Self {
-        let base = majit_gc::shadow_stack::depth();
+        let slot = majit_gc::shadow_stack::shadow_stack_slot();
+        let base = slot.depth();
         for &g in refs {
             // Nulls are pushed too so `get(i)` matches `refs[i]`;
             // `walk_stack_root` skips a null content (`if content:`).
-            majit_gc::shadow_stack::push(g);
+            slot.push(g);
         }
         Self {
+            slot,
             base,
             len: refs.len(),
             _not_send: PhantomData,
@@ -868,7 +873,7 @@ impl ListRootGuard {
     #[inline]
     pub fn get(&self, i: usize) -> GcRef {
         if i < self.len {
-            majit_gc::shadow_stack::get(self.base + i)
+            self.slot.get(self.base + i)
         } else {
             GcRef(0)
         }
@@ -881,13 +886,13 @@ impl Drop for ListRootGuard {
         // `gc_pop_roots`: these livevars are the top of the stack again. Root
         // scopes nest (`push_roots` / `pop_roots` pair up around one call); a
         // guard dropped under a newer one would unregister that one's roots.
-        let depth = majit_gc::shadow_stack::depth();
+        let depth = self.slot.depth();
         if depth != self.base + self.len {
             if std::thread::panicking() {
                 // Unwinding: an inner scope may not have popped. Saturate to
                 // this span's base so a second assert does not hide the
                 // original report.
-                majit_gc::shadow_stack::try_pop_to(self.base);
+                self.slot.try_pop_to(self.base);
                 return;
             }
             panic!(
@@ -896,7 +901,7 @@ impl Drop for ListRootGuard {
                 self.base + self.len
             );
         }
-        majit_gc::shadow_stack::try_pop_to(self.base);
+        self.slot.try_pop_to(self.base);
     }
 }
 

@@ -21,7 +21,7 @@ pub use frame::{MIFrame, MIFrameStack};
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use crate::jitprof::Instant;
@@ -3142,6 +3142,13 @@ pub struct HostHooks {
     pub assertion_error_typeptr: Option<AssertionErrorTypeptr>,
 }
 
+/// `rstack.py stack_almost_full` is a stack-pointer compare. The hook table
+/// lives behind a mutex; compiled-code exits call this on every guard
+/// failure (`compile.py handle_fail`). While no host has installed a
+/// hook, every thread's answer is `false` (`if not we_are_translated:
+/// return False`), so skip the lock.
+static STACK_ALMOST_FULL_INSTALLED: AtomicBool = AtomicBool::new(false);
+
 static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(HostHooks {
     stack_almost_full: None,
     criticalcode_start: None,
@@ -3166,6 +3173,7 @@ pub fn host_hooks() -> HostHooks {
 /// Install the host hook table. Called once from the driver constructor
 /// (`eval.rs` / `call_jit.rs`).
 pub fn publish_host_hooks(hooks: HostHooks) {
+    STACK_ALMOST_FULL_INSTALLED.store(hooks.stack_almost_full.is_some(), Ordering::Release);
     *HOST_HOOKS.lock() = hooks;
 }
 
@@ -14851,6 +14859,9 @@ impl<M: Clone> MetaInterp<M> {
     /// space is tight.
     #[inline]
     pub fn stack_almost_full() -> bool {
+        if !STACK_ALMOST_FULL_INSTALLED.load(Ordering::Relaxed) {
+            return false;
+        }
         crate::stack_almost_full()
     }
 
@@ -15717,6 +15728,15 @@ impl<M: Clone> MetaInterp<M> {
     /// The plain `handle_fail` path already selected `ResumeGuardDescr` /
     /// `ResumeAtPositionDescr`. Forced and loop-version descrs override
     /// `handle_fail` and never enter this function.
+    ///
+    /// `compile.py AbstractResumeGuardDescr.must_compile` /
+    /// `ResumeGuardDescr.store_hash`: `store_hash` writes
+    /// `hash & ST_SHIFT_MASK` (TY_NONE). That arm uses `status` as the
+    /// jitcounter hash and ignores the guard-value operand and
+    /// `rd_loop_token`. `cpu.get_value_direct` runs only on the
+    /// `ST_TYPE_MASK` arm (`make_a_counter_per_value`). `deadframe` is
+    /// the live frame for that arm; `guard_value_operand` is the
+    /// already-decoded word for tests and the dense-vector backends.
     pub fn must_compile_resume_guard(
         &mut self,
         rgd: &crate::compile::ResumeGuardDescr,
@@ -15724,6 +15744,7 @@ impl<M: Clone> MetaInterp<M> {
         guard_value_operand: Option<i64>,
         owning_key: u64,
         jitdriver_sd: usize,
+        deadframe: Option<&majit_backend::DeadFrame>,
     ) -> (bool, u64) {
         let descr_addr = rgd as *const crate::compile::ResumeGuardDescr as usize;
         if rgd.bridge_declined_terminally.load(Ordering::Acquire) {
@@ -15731,6 +15752,16 @@ impl<M: Clone> MetaInterp<M> {
             return (false, owning_key);
         }
         let status = rgd.status.load(Ordering::Acquire);
+        // `compile.py must_compile`: `get_value_direct` only when
+        // `ST_TYPE_MASK` is set and `ST_BUSY_FLAG` is clear.
+        let guard_value_operand = if guard_value_operand.is_none()
+            && status & (Self::ST_BUSY_FLAG | Self::ST_TYPE_MASK) == Self::ST_TYPE_MASK
+        {
+            let index = (status >> Self::ST_SHIFT) as usize;
+            deadframe.map(|frame| self.backend.get_value_direct(frame, index))
+        } else {
+            guard_value_operand
+        };
         let hash =
             match Self::guard_status_hash(status, descr_addr, fail_values, guard_value_operand) {
                 Some(hash) => hash,
@@ -22491,11 +22522,26 @@ impl<'a> SharedBlackholeInterpPool<'a> {
 }
 
 impl crate::blackhole::BlackholeInterpPool for SharedBlackholeInterpPool<'_> {
+    #[inline(always)]
     fn with_builder<R>(
         &mut self,
         f: impl FnOnce(&mut crate::blackhole::BlackholeInterpBuilder) -> R,
     ) -> R {
         f(&mut *self.shared.borrow_mut())
+    }
+
+    /// `blackhole.py` `BlackholeInterpBuilder.acquire_interp` on the
+    /// GIL-serialised builder field.
+    #[inline(always)]
+    fn acquire_interp(&mut self) -> Box<crate::blackhole::BlackholeInterpreter> {
+        self.shared.borrow_mut().acquire_interp()
+    }
+
+    /// `blackhole.py` `BlackholeInterpBuilder.release_interp` as
+    /// `_run_forever` invokes it on `blackholeinterp.builder`.
+    #[inline(always)]
+    fn release_interp(&mut self, interp: Box<crate::blackhole::BlackholeInterpreter>) {
+        self.shared.borrow_mut().release_interp(interp)
     }
 }
 
@@ -36628,16 +36674,27 @@ mod tests {
         fd.store_hash(hash);
         let rgd = crate::compile::resume_guard_from_fail(fd).expect("plain ResumeGuardDescr");
 
-        assert!(!meta.must_compile_resume_guard(rgd, &[], None, 1, idx0).0);
         assert!(
-            !meta.must_compile_resume_guard(rgd, &[], None, 1, idx0).0,
+            !meta
+                .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
+                .0
+        );
+        assert!(
+            !meta
+                .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
+                .0,
             "handle_fail's jitdriver_sd is idx0 (eagerness 8), so two ticks do not fire"
         );
         for _ in 0..5 {
-            assert!(!meta.must_compile_resume_guard(rgd, &[], None, 1, idx0).0);
+            assert!(
+                !meta
+                    .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
+                    .0
+            );
         }
         assert!(
-            meta.must_compile_resume_guard(rgd, &[], None, 1, idx0).0,
+            meta.must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
+                .0,
             "eighth tick on handle_fail's jitdriver_sd fires"
         );
         assert!(
@@ -36694,7 +36751,11 @@ mod tests {
         let rgd = crate::compile::resume_guard_from_fail(fd).expect("plain ResumeGuardDescr");
 
         let before = meta.make_enter_function_calls;
-        assert!(!meta.must_compile_resume_guard(rgd, &[], None, 1, idx0).0);
+        assert!(
+            !meta
+                .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
+                .0
+        );
         assert_eq!(
             meta.make_enter_function_calls, before,
             "must_compile_resume_guard must not enter make_enter_function"
@@ -36724,7 +36785,7 @@ mod tests {
             .expect("staticdata uniquely owned")
             .jitdrivers_sd[idx0]
             .warmstate = None;
-        let _ = meta.must_compile_resume_guard(rgd, &[], None, 1, idx0);
+        let _ = meta.must_compile_resume_guard(rgd, &[], None, 1, idx0, None);
     }
 
     #[test]

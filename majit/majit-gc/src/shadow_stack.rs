@@ -1377,8 +1377,9 @@ pub struct ShadowStackSlot(*const ShadowStack);
 
 /// Resolve this thread's `SHADOW_STACK` cell once.
 ///
-/// [`ShadowStackSlot::push`], [`ShadowStackSlot::get`], [`ShadowStackSlot::pop_to`]
-/// and [`ShadowStackSlot::depth`] reuse the handle. [`slot_get`] is the
+/// [`ShadowStackSlot::push`], [`ShadowStackSlot::get`], [`ShadowStackSlot::set`],
+/// [`ShadowStackSlot::depth`], [`ShadowStackSlot::pop_to`] and
+/// [`ShadowStackSlot::try_pop_to`] reuse the handle. [`slot_get`] is the
 /// unsafe free-function form of [`ShadowStackSlot::get`].
 #[inline]
 pub fn shadow_stack_slot() -> ShadowStackSlot {
@@ -1435,6 +1436,13 @@ impl ShadowStackSlot {
             "shadow stack pop_to({depth}) above depth {len}"
         );
         stack.truncate(depth);
+    }
+
+    /// [`try_pop_to`]: saturate, no balance assert.
+    #[inline]
+    pub fn try_pop_to(&self, depth: usize) {
+        // SAFETY: same cell lifetime as [`Self::push`].
+        unsafe { &*self.0 }.truncate(depth)
     }
 }
 

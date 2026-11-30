@@ -1330,6 +1330,10 @@ fn generate_state_fields_jit_state(
     } else {
         quote! {}
     };
+    // `CollectAnalyzer` / `gct_direct_call`: generated restore is assignment
+    // or an offset skip (scalar, ref-scalar, plain-array, vable identity,
+    // restore_banked_override). `recover =` calls user code.
+    let crn_restore_can_collect = config.recover.is_some();
     // Emit the virt-array write-back override only for consumers that declare a
     // `[.. ; virt]` array; 0-array interps (tlr, tinyframe, i64env) keep
     // the trait default no-op, leaving their generated impl byte-identical.
@@ -2115,6 +2119,7 @@ fn generate_state_fields_jit_state(
             type Env = #env_type;
 
             #portal_result_type
+            const CRN_RESTORE_CAN_COLLECT: bool = #crn_restore_can_collect;
 
             fn can_trace(&self) -> bool {
                 true
