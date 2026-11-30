@@ -12,7 +12,6 @@
 use crate::regloc::ebp_loc_pat;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
-use std::rc::Rc;
 use std::sync::Arc;
 
 // x86/assembler.py parity: x86_64-only backend.
@@ -61,6 +60,7 @@ fn multibyte_nop(len: usize) -> &'static [u8] {
     NOPS[len]
 }
 
+use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{
     AsmMemoryBlock, AsmMemoryManager, BackendError, JitCellToken, MachineDataBlockWrapper,
 };
@@ -76,9 +76,7 @@ use crate::jitframe::{
     JF_GUARD_EXC_OFS,
 };
 use crate::jump::RegallocMoves;
-use crate::regalloc::{
-    Lifetime, LifetimeManager, RegAlloc, RegAllocAssembler, visit_boxes_with_frame_loc,
-};
+use crate::regalloc::{LifetimeManager, RegAlloc, RegAllocAssembler, visit_boxes_with_frame_loc};
 use crate::regloc::Loc;
 use crate::runner::GuardGcTypeInfo;
 
@@ -2219,7 +2217,7 @@ pub struct Assembler386<'a> {
     /// the instruction stream.
     datablockwrapper: MachineDataBlockWrapper,
     /// Cell pool handed across compilations for `LifetimeManager::with_lifetime_scratch`.
-    pub(crate) lifetime_scratch: Vec<Rc<Lifetime>>,
+    pub(crate) lifetime_scratch: LifetimeScratch,
 }
 
 /// assembler.py GuardToken — represents a pending guard needing
@@ -2432,7 +2430,7 @@ impl<'a> Assembler386<'a> {
             gcref_table: Vec::new(),
             finish_descr_words: Vec::new(),
             datablockwrapper,
-            lifetime_scratch: Vec::new(),
+            lifetime_scratch: LifetimeScratch::default(),
         }
     }
 

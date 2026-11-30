@@ -3457,13 +3457,13 @@ impl Backend for DynasmBackend {
             inputargs,
             &prepared_ops,
         );
-        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch.0);
+        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch);
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
         asm.reserve_gcref_table(gcrefs.len());
         let compiled = asm.assemble_loop()?;
-        self.lifetime_scratch.0 = std::mem::take(&mut asm.lifetime_scratch);
+        self.lifetime_scratch = std::mem::take(&mut asm.lifetime_scratch);
         // `assembler.py patch_pending_failure_recoveries`'s
         // `clt.invalidate_positions.append(...)`, deferred to here because the
         // addresses are only absolute once the buffer is materialised.
@@ -3764,7 +3764,7 @@ impl Backend for DynasmBackend {
             inputargs,
             &prepared_ops,
         );
-        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch.0);
+        asm.lifetime_scratch = std::mem::take(&mut self.lifetime_scratch);
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());
@@ -3787,7 +3787,7 @@ impl Backend for DynasmBackend {
         // nothing at all (`RegisterManager.loc: box InputArgInt(1844) not
         // found`).
         let compiled = asm.assemble_bridge(fail_descr, &arglocs)?;
-        self.lifetime_scratch.0 = std::mem::take(&mut asm.lifetime_scratch);
+        self.lifetime_scratch = std::mem::take(&mut asm.lifetime_scratch);
         // `llsupport/assembler.py assemble_bridge` keeps `self.current_clt =
         // original_loop_token.compiled_loop_token` for the whole emission, so a
         // bridge's guards join the loop's list.  The list was emptied by any

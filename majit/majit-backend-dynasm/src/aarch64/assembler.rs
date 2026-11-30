@@ -12,7 +12,6 @@
 use crate::regloc::ebp_loc_pat;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
-use std::rc::Rc;
 use std::sync::Arc;
 
 // aarch64/assembler.py parity: aarch64-only backend.
@@ -22,6 +21,7 @@ use std::sync::Arc;
 pub(crate) type Assembler = dynasmrt::VecAssembler<dynasmrt::aarch64::Aarch64Relocation>;
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 
+use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{
     AsmMemoryBlock, AsmMemoryManager, BackendError, JitCellToken, MachineDataBlockWrapper,
     ResumeGuardDescr,
@@ -39,8 +39,7 @@ use crate::jitframe::{
 };
 use crate::jump::RegallocMoves;
 use crate::regalloc::{
-    Lifetime, LifetimeManager, RegAlloc, RegAllocAssembler, park_float_const,
-    visit_boxes_with_frame_loc,
+    LifetimeManager, RegAlloc, RegAllocAssembler, park_float_const, visit_boxes_with_frame_loc,
 };
 use crate::regloc::{Loc, RegLoc};
 use crate::runner::GuardGcTypeInfo;
@@ -1001,7 +1000,7 @@ pub struct AssemblerARM64<'a> {
     /// the instruction stream.
     datablockwrapper: MachineDataBlockWrapper,
     /// Cell pool handed across compilations for `LifetimeManager::with_lifetime_scratch`.
-    pub(crate) lifetime_scratch: Vec<Rc<Lifetime>>,
+    pub(crate) lifetime_scratch: LifetimeScratch,
 }
 
 /// `NOP` (`HINT #0`), the placeholder `_emit_guard` leaves at a
@@ -1186,7 +1185,7 @@ impl<'a> AssemblerARM64<'a> {
             wb_slowpath,
             frame_realloc_slowpath,
             datablockwrapper,
-            lifetime_scratch: Vec::new(),
+            lifetime_scratch: LifetimeScratch::default(),
         }
     }
 

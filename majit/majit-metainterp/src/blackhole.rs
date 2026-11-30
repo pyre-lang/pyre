@@ -3671,10 +3671,7 @@ pub(crate) fn root_jitexception_payload(
     let scope = crate::resume::ResumeRefRootsScope::enter();
     match exc {
         JitException::DoneWithThisFrameRef(r) | JitException::ExitFrameWithExceptionRef(r) => unsafe {
-            majit_gc::shadow_stack::push_resume_ref_roots(std::slice::from_raw_parts_mut(
-                std::ptr::addr_of_mut!(r.0).cast::<i64>(),
-                1,
-            ));
+            majit_gc::shadow_stack::push_resume_ref_root(r);
         },
         JitException::ContinueRunningNormally(args) => unsafe {
             majit_gc::shadow_stack::push_resume_ref_roots(&mut args.green_ref);

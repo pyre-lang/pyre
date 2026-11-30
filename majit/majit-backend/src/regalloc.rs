@@ -97,12 +97,25 @@ pub struct LifetimeManager<R = ()> {
 /// Cell pool a backend keeps between compilations for
 /// [`LifetimeManager::with_lifetime_scratch`].
 #[derive(Default)]
-pub struct LifetimeScratch(pub Vec<Rc<Lifetime>>);
+pub struct LifetimeScratch(Vec<Rc<Lifetime>>);
 
 // Safety: the cells are only touched by the thread compiling on this
 // backend, the same single-JIT-thread contract `JitCellToken` and
-// `RdPayload` rely on for their `Rc` fields.
+// `RdPayload` rely on for their `Rc` fields. They are reachable only
+// through `LifetimeManager::with_lifetime_scratch` /
+// `LifetimeManager::take_lifetime_scratch`.
 unsafe impl Send for LifetimeScratch {}
+
+#[cfg(test)]
+impl LifetimeScratch {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, Rc<Lifetime>> {
+        self.0.iter()
+    }
+}
 
 impl<R> Default for LifetimeManager<R> {
     fn default() -> Self {
@@ -121,18 +134,18 @@ impl<R> LifetimeManager<R> {
 
     /// `new` seeded with the cells a previous manager handed back through
     /// [`Self::take_lifetime_scratch`].
-    pub fn with_lifetime_scratch(lifetime_scratch: Vec<Rc<Lifetime>>) -> Self {
+    pub fn with_lifetime_scratch(scratch: LifetimeScratch) -> Self {
         LifetimeManager {
             fixed_register_use: IndexMap::with_hasher(FxBuildHasher),
-            lifetime_scratch,
+            lifetime_scratch: scratch.0,
             lifetime_cursor: 0,
         }
     }
 
     /// Hand the cell pool to the next compilation.
-    pub fn take_lifetime_scratch(&mut self) -> Vec<Rc<Lifetime>> {
+    pub fn take_lifetime_scratch(&mut self) -> LifetimeScratch {
         self.lifetime_cursor = 0;
-        std::mem::take(&mut self.lifetime_scratch)
+        LifetimeScratch(std::mem::take(&mut self.lifetime_scratch))
     }
 
     pub fn contains(&self, v: &Operand) -> bool {

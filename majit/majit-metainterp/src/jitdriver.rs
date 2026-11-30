@@ -7268,11 +7268,14 @@ impl<S: JitState> JitDriver<S> {
     /// - FINISH → `Some(target_pc)` (loop completed, re-enter at header)
     /// - Guard failure → `Some(resume_pc)` (resume from failure point)
     ///   Returns `None` when no compiled code exists or tracing started.
+    ///
+    /// Generated portals (`back_edge_portal_control`) use this entry so they
+    /// do not capture the compiled-entry metadata snapshot.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
     )]
-    #[inline(never)]
+    #[inline]
     fn back_edge_internal_control(
         &mut self,
         green_key_hash: u64,
@@ -7286,6 +7289,46 @@ impl<S: JitState> JitDriver<S> {
         direct_live_values: Option<Vec<Value>>,
         pre_run: impl FnOnce(),
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
+    ) -> Option<PortalControl> {
+        self.back_edge_internal_control_capture(
+            green_key_hash,
+            greenargs,
+            confirmed,
+            door_checked,
+            carried_procedure_token,
+            target_pc,
+            state,
+            env,
+            direct_live_values,
+            pre_run,
+            pin_live,
+            None,
+        )
+    }
+
+    /// `warmstate.py maybe_compile_and_run` / `execute_assembler`. When
+    /// `compiled_meta_out` is `Some`, a compiled-entry fail stores the
+    /// metadata `JitState::build_meta` produced before `func_execute_token`
+    /// so `warmspot.py handle_jitexception` restores from that snapshot.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
+    )]
+    #[inline(never)]
+    fn back_edge_internal_control_capture(
+        &mut self,
+        green_key_hash: u64,
+        greenargs: Option<(&[i64], &[GreenType])>,
+        confirmed: bool,
+        door_checked: bool,
+        carried_procedure_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        direct_live_values: Option<Vec<Value>>,
+        pre_run: impl FnOnce(),
+        pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
+        mut compiled_meta_out: Option<&mut Option<S::Meta>>,
     ) -> Option<PortalControl> {
         // **Resolve once, then carry.** The parameter is a raw bucket hash;
         // from here down `green_key` names ONE cell, not a celltable bucket —
@@ -7483,7 +7526,7 @@ impl<S: JitState> JitDriver<S> {
                         }
                         Err(frame) => {
                             let live_meta = state.build_meta(target_pc, env);
-                            self.dispatch_handle_fail_control(
+                            let control = self.dispatch_handle_fail_control(
                                 green_key,
                                 target_pc,
                                 state,
@@ -7494,7 +7537,11 @@ impl<S: JitState> JitDriver<S> {
                                 0,
                                 portal_rca_enabled(),
                                 None,
-                            )
+                            );
+                            if let Some(slot) = compiled_meta_out.as_mut() {
+                                **slot = Some(live_meta);
+                            }
+                            control
                         }
                     };
                 }
@@ -7739,7 +7786,7 @@ impl<S: JitState> JitDriver<S> {
                 }
                 Err(frame) => {
                     self.entry_scratch_out(scratch);
-                    return self.dispatch_handle_fail_control(
+                    let control = self.dispatch_handle_fail_control(
                         green_key,
                         target_pc,
                         state,
@@ -7751,6 +7798,10 @@ impl<S: JitState> JitDriver<S> {
                         portal_rca,
                         saved_vable_ptr,
                     );
+                    if let Some(slot) = compiled_meta_out.as_mut() {
+                        **slot = Some(live_meta);
+                    }
+                    return control;
                 }
             }
         }
@@ -7814,7 +7865,8 @@ impl<S: JitState> JitDriver<S> {
                 live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs),
             ),
         };
-        let mut control = self.back_edge_internal_control(
+        let mut compiled_meta_holder = None;
+        let mut control = self.back_edge_internal_control_capture(
             green_key_hash,
             greenargs,
             confirmed,
@@ -7826,6 +7878,7 @@ impl<S: JitState> JitDriver<S> {
             direct_live_values,
             pre_run,
             pin_live,
+            Some(&mut compiled_meta_holder),
         )?;
         // `warmspot.py handle_jitexception` keeps the exception and its
         // lists traced while rebuilding portal arguments. A handwritten
@@ -7851,7 +7904,10 @@ impl<S: JitState> JitDriver<S> {
                         );
                     }
                 }
-                state.build_meta(target_pc, env)
+                match compiled_meta_holder {
+                    Some(meta) => meta,
+                    None => state.build_meta(target_pc, env),
+                }
             }
         };
         self.finish_portal_control(control, state, &compiled_meta_holder, target_pc, green_key)
