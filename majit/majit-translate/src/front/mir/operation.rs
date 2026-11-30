@@ -2306,7 +2306,7 @@ impl<'a> Lowering<'a> {
     /// argument's origin under the same rules. The remaining callee must
     /// have a body the flow space lowers; the pointer's annotation then
     /// decides interior vs raw lowering.
-    fn deref_base_is_call_result(&self, mut local: usize) -> bool {
+    pub(in crate::front::mir) fn deref_base_is_call_result(&self, mut local: usize) -> bool {
         for _ in 0..32 {
             if let Some(call) = defining_call(self.llbc, self.body, local) {
                 if let Some(path) = call_regular_name_path(&call, self.llbc)
@@ -3161,6 +3161,15 @@ impl<'a> Lowering<'a> {
                 Ok((None, v))
             }
             Rvalue::BinaryOp(op_json, lhs, rhs) => {
+                // `InteriorPtrRepr` has no `rtype_eq`. Pointer identity,
+                // compare, or integer add of a GC field address is
+                // `direct_fieldptr` (`ann_direct_fieldptr`); `jtransform`
+                // does not rewrite it. Deref of the interior is getattr.
+                if self.operand_is_whole_field_interior(&lhs)
+                    || self.operand_is_whole_field_interior(&rhs)
+                {
+                    return Err(self.refuse_direct_fieldptr_address(mir_bb));
+                }
                 // Peek kinds before `resolve_operand` consumes the
                 // operands. Ordered pointer compares must emit
                 // `lltype.cast_ptr_to_int` first (`rbuiltin.py
@@ -3376,6 +3385,9 @@ impl<'a> Lowering<'a> {
                 // encodes the conversion.  Genuine `Neg` / `Not` arithmetic
                 // keeps a real scalar `OpKind::UnaryOp`.
                 if unary_op_is_cast(&op_json) {
+                    if self.operand_is_whole_field_interior(&operand) {
+                        return Err(self.refuse_direct_fieldptr_address(mir_bb));
+                    }
                     // A constant `usize as i64` (`#receiver_slots as i64`)
                     // has no place type, so the unsigned→signed arm below
                     // never sees it and the alias keeps `ConstUInt`.
@@ -4265,9 +4277,10 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok((None, address));
                 }
-                // Owner representation is `Rvalue::Ref` only
-                // (`ann_cast_ptr_to_adr` refuses an interior pointer as
-                // an address). RawPtr of a GC field keeps the field value.
+                // A GC scalar field RawPtr is field-only `InteriorPtrRepr`
+                // (`apply_field_interior_rvalue`); this arm is raw memory
+                // (`cast_ptr_to_adr` / `rewrite_op_getsubstruct`).
+                // `ann_direct_fieldptr` is not a jitcode address.
                 let address = self.place_borrow_takes_address(&place, dest_ty);
                 let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
                 let v = self.resolve_place(mir_bb, place)?;
@@ -4343,6 +4356,9 @@ impl<'a> Lowering<'a> {
             // same as the operand Variable. `as` casts that do not
             // change the JIT-visible kind collapse this way.
             Rvalue::Cast(kind, operand, ty) => {
+                if self.operand_is_whole_field_interior(&operand) {
+                    return Err(self.refuse_direct_fieldptr_address(mir_bb));
+                }
                 // Classify the source BEFORE `resolve_operand` consumes
                 // `operand` (mirrors the `UnaryOp::Cast` twin above): only a
                 // Ref source may narrow or erase below.
@@ -8016,7 +8032,8 @@ impl<'a> Lowering<'a> {
         let local = local as usize;
         if !self.is_scalar_address_local(local)
             || self.atomic_ref_place.contains_key(&local)
-            || function_local_primitive_cell_descr(&place.ty, self.llbc).is_none()
+            || function_local_primitive_cell_descr(&place.ty, self.llbc, self.gc_struct_ids)
+                .is_none()
         {
             return None;
         }
@@ -8381,15 +8398,21 @@ impl<'a> Lowering<'a> {
 
     /// Field-only interior identity: the Repr's Field place, its inner
     /// (GC owner), and field payload (`scalar_gc_field_interior_parts`).
-    /// The dest local holds the parent (`InteriorPtrRepr` `parentptrtype`);
-    /// a `RawPtr` dest keeps the captured field value.
+    /// The dest local holds the parent (`InteriorPtrRepr` `parentptrtype`).
+    /// Dest may be `&T` / `&mut T` or `*const T` / `*mut T` of the scalar;
+    /// load/store is getattr/setattr. An address of that dest is
+    /// `direct_fieldptr`, declined at the use.
     pub(in crate::front::mir) fn field_interior_access(
         &self,
         local: usize,
     ) -> Option<(Place, Place, serde_json::Value, TyRef)> {
         let recorded = clone_place(self.field_interior_place(local)?);
         let dest_ty = self.mir_local_ty(local)?;
-        tyref_peel_one_ref_node(&dest_ty, self.llbc)?;
+        if tyref_peel_one_ref_node(&dest_ty, self.llbc).is_none()
+            && tyref_peel_one_raw_ptr_node(&dest_ty, self.llbc).is_none()
+        {
+            return None;
+        }
         let (inner, field_payload) = self.scalar_gc_field_interior_parts(&recorded)?;
         let inner = clone_place(inner);
         let field_payload = field_payload.clone();
@@ -9271,11 +9294,16 @@ impl<'a> Lowering<'a> {
 
     fn scalar_address_pointee_descr(&self, local: usize) -> Option<(ValueType, usize, bool)> {
         let ty = self.mir_local_ty(local)?;
-        if let Some(descr) = function_local_primitive_cell_descr(&ty, self.llbc) {
+        if let Some(descr) = function_local_primitive_cell_descr(&ty, self.llbc, self.gc_struct_ids)
+        {
             return Some(descr);
         }
         let pointee = tyref_peel_one_ref_node(&ty, self.llbc)?;
-        function_local_primitive_cell_descr(&TyRef::Other(pointee.clone().into()), self.llbc)
+        function_local_primitive_cell_descr(
+            &TyRef::Other(pointee.clone().into()),
+            self.llbc,
+            self.gc_struct_ids,
+        )
     }
 
     /// Load the pointee of a `cast_ptr_to_adr` binding (`rewrite_op_raw_load`).
@@ -10709,9 +10737,12 @@ impl<'a> Lowering<'a> {
                 // disagrees with its CFG. A reference `Rvalue::Ref` already
                 // aliased is that word, and loading through it would treat
                 // the word as an address — those locals sit on
-                // `atomic_ref_place` and are excluded. A call result is not
-                // that alias: it is a `LocalValue::ScalarAddress` binding.
-                // `&raw const *p` of an address is not recorded as an alias.
+                // `atomic_ref_place` and are excluded. A host/opaque call
+                // result is a `LocalValue::ScalarAddress` binding. A
+                // lowerable callee (`deref_base_is_call_result`) returns
+                // an exposed interior (`InteriorPtrRepr`); `*dest` is
+                // `LoadThroughPtr`. `&raw const *p` of an address is not
+                // recorded as an alias.
                 //
                 // A `TypedItemsBlock` word is `GcArray(Signed|Float)`
                 // `getarrayitem`, the same op [`Self::typed_items_elem_ptr_add`]
@@ -10733,10 +10764,11 @@ impl<'a> Lowering<'a> {
                     PlaceKind::Local(local)
                         if self.is_scalar_address_local(local as usize)
                 );
-                let call_result_scalar_address = matches!(
+                let call_result_interior = matches!(
                     inner.kind,
                     PlaceKind::Local(local)
-                        if scalar_address && self.deref_base_is_call_result(local as usize)
+                        if !tyref_is_raw_pointer(&inner.ty, self.llbc)
+                            && self.deref_base_is_call_result(local as usize)
                 );
                 let deref_local = match &inner.kind {
                     PlaceKind::Local(local) => Some(*local as usize),
@@ -10888,6 +10920,7 @@ impl<'a> Lowering<'a> {
                     && (tyref_is_raw_pointer(&inner.ty, self.llbc)
                         || tyref_cell_pointer_lltype(&inner.ty, self.llbc).is_some()
                         || scalar_address
+                        || call_result_interior
                         || self
                             .closure_env_cell_address_field_pointee(&inner)
                             .is_some())
@@ -10919,7 +10952,7 @@ impl<'a> Lowering<'a> {
                         crate::model::ConcreteType::Unknown
                     };
                     let loaded = self.graph.alloc_value_var_with_type(loaded_ct);
-                    if call_result_scalar_address {
+                    if call_result_interior {
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(loaded.clone()),
                             kind: OpKind::LoadThroughPtr {

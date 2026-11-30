@@ -8413,9 +8413,16 @@ impl<'a> Lowering<'a> {
         // raw-pointer arm and is not recorded here.
         // The destination local stays bound to the previous value until
         // after copy-in, so `p = f(&mut p)` still reads that value.
+        //
+        // A callee the flow space can lower (`deref_base_is_call_result`)
+        // returns an exposed interior (`InteriorPtrRepr` /
+        // `_interior_ptr_type_with_index`). `*dest` is then
+        // `LoadThroughPtr` / `StoreThroughPtr`. Only a host/opaque
+        // result is a raw scalar address.
         let dest_is_scalar_address = matches!(op_kind, OpKind::Call { .. })
             && !tyref_is_raw_pointer(&call.dest.ty, self.llbc)
-            && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some();
+            && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some()
+            && !self.deref_base_is_call_result(dest_local);
         // Last-write-wins: a residual Call is not `as_bytes` /
         // `w_str_get_wtf8`.  Those arms mark dest and return above.
         // A STR-view receiver whose dest is still a string or a shared

@@ -3732,8 +3732,9 @@ impl<'a> Lowering<'a> {
     }
 
     fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<FieldInteriorRepr> {
-        let Rvalue::Ref { place, .. } = rvalue else {
-            return None;
+        let place = match rvalue {
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
+            _ => return None,
         };
         let dict_key = self.field_interior_dict_key(place)?;
         Some(FieldInteriorRepr {
@@ -3752,6 +3753,30 @@ impl<'a> Lowering<'a> {
         ))
     }
 
+    /// Whole-local operand whose current binding is field-only
+    /// `InteriorPtrRepr`. A Deref of that local is getattr, not this.
+    pub(in crate::front::mir) fn operand_is_whole_field_interior(&self, op: &Operand) -> bool {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => matches!(
+                place.kind,
+                PlaceKind::Local(i) if self.is_field_interior_local(i as usize)
+            ),
+            Operand::Const(_) => false,
+        }
+    }
+
+    /// `ann_direct_fieldptr` is `SomePtr(Ptr(FixedSizeArray(FIELD, 1)))`.
+    /// `jtransform` has no `rewrite_op_direct_fieldptr`, so a GC field
+    /// address cannot exist in jitcode.
+    pub(in crate::front::mir) fn refuse_direct_fieldptr_address(
+        &self,
+        mir_bb: usize,
+    ) -> LowerError {
+        LowerError::Unsupported(format!(
+            "bb{mir_bb}: address of a GC scalar field (direct_fieldptr unsupported by jtransform)"
+        ))
+    }
+
     /// Stamp `InteriorPtrRepr` on the dest binding (`STORE_FAST`). The
     /// interior result is the parent (`rtype_getattr`). A copy inherits
     /// the Repr. Sequential reuse overwrites; conversion happens only at
@@ -3766,8 +3791,9 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         }
         if let Some(repr) = self.field_interior_repr_from_ref(rvalue) {
-            let Rvalue::Ref { place, .. } = rvalue else {
-                return Ok(false);
+            let place = match rvalue {
+                Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
+                _ => return Ok(false),
             };
             let (inner, _) = self.scalar_gc_field_interior_parts(place).ok_or_else(|| {
                 LowerError::Unsupported(format!(
@@ -3845,8 +3871,9 @@ impl<'a> Lowering<'a> {
     /// (`cast_ptr_to_adr`); it is not a recorded place. A field-only
     /// interior still records the Field place; Deref of the interior is
     /// getattr (`InteriorPtrRepr.rtype_getattr`) and `q = &*p` inherits
-    /// the current binding. A RawPtr field borrow keeps main's filters
-    /// (`direct_fieldptr`). An ordinary `&mut local` uses main's
+    /// the current binding. A RawPtr of a GC scalar field stamps the
+    /// same interior (`ann_direct_fieldptr` is not a jitcode address).
+    /// An ordinary `&mut local` uses main's
     /// predicate: not a raw-primitive reborrow of a currently unrecorded
     /// pointer (`current_raw_address_reborrow_inner` / `atomic_ref_place`),
     /// and `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
@@ -4345,6 +4372,15 @@ impl<'a> Lowering<'a> {
                 Ok(())
             }
             PlaceKind::Projection(inner, elem) => {
+                // Storing an interior as a raw pointer word is
+                // `direct_fieldptr` (`ann_direct_fieldptr`). Deref of
+                // the interior itself is setattr (`rtype_setattr`).
+                if let Some(src) = whole_local_copy_source(&rvalue)
+                    && self.is_field_interior_local(src)
+                    && tyref_is_raw_pointer(&dest_ty, self.llbc)
+                {
+                    return Err(self.refuse_direct_fieldptr_address(mir_bb));
+                }
                 // `place.field = val` / `*p = val` / `p[i] = val`.
                 // Compute the rvalue, then emit a write op keyed by the
                 // projection element. The destination local is NOT

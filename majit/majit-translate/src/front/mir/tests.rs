@@ -48832,13 +48832,13 @@ fn deref_through_opaque_owner_scalar_field_borrow() {
     );
 }
 
-/// `&raw const obj.x` / `&raw const obj.y` are not the GC owner. A
-/// non-deref-only RawPtr of a GC field keeps main's existing value
-/// representation. Preserving the field pointers is out of scope for
-/// this PR (needs an owner+offset interior representation).
+/// `&raw const obj.x` / `&raw const obj.y` bind field-only interiors.
+/// Pointer identity of those RawPtrs is `direct_fieldptr`, which
+/// `jtransform` does not rewrite.
 #[test]
 fn raw_const_of_two_gc_fields_are_not_the_owner() {
     let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
     let obj_ty = interior_adt(0);
     let mut_obj = mut_ref(&obj_ty);
     let raw_i64 = serde_json::json!({"RawPtr": [i64_ty.clone(), "Const"]});
@@ -48848,9 +48848,9 @@ fn raw_const_of_two_gc_fields_are_not_the_owner() {
         "raw_const_two_fields",
         1,
         vec![mut_obj.clone()],
-        i64_ty.clone(),
+        bool_ty.clone(),
         vec![
-            interior_local(0, None, &i64_ty),
+            interior_local(0, None, &bool_ty),
             interior_local(1, Some("obj"), &mut_obj),
             interior_local(2, Some("px"), &raw_i64),
             interior_local(3, Some("py"), &raw_i64),
@@ -48860,9 +48860,9 @@ fn raw_const_of_two_gc_fields_are_not_the_owner() {
                 assign_raw_const_field(interior_place(2, &raw_i64), x_place),
                 assign_raw_const_field(interior_place(3, &raw_i64), y_place),
                 interior_assign(
-                    interior_place(0, &i64_ty),
+                    interior_place(0, &bool_ty),
                     serde_json::json!({"BinaryOp": [
-                        "Add",
+                        "Eq",
                         interior_copy(interior_place(2, &raw_i64)),
                         interior_copy(interior_place(3, &raw_i64))
                     ]}),
@@ -48872,47 +48872,28 @@ fn raw_const_of_two_gc_fields_are_not_the_owner() {
         )],
     );
     let llbc = llbc_with_types("fixture", vec![gc_obj_xy_decl()], vec![caller]);
-    let graph = crate::test_support::lower_function(&llbc, "raw_const_two_fields")
-        .expect("lower &raw const of two fields");
-    let ops = graph_ops(&graph);
-    let obj = graph
-        .block(graph.startblock)
-        .inputargs
-        .first()
-        .expect("obj is the first inputarg");
-    let add = ops.iter().find_map(|op| match &op.kind {
-        OpKind::BinOp {
-            op: name, lhs, rhs, ..
-        } if name == "add" => Some((lhs, rhs)),
-        _ => None,
-    });
-    let (lhs, rhs) =
-        add.unwrap_or_else(|| panic!("Add of the two field pointers is missing; ops={ops:?}"));
-    assert_ne!(
-        lhs, obj,
-        "&raw const obj.x must not leak the GC owner; ops={ops:?}"
-    );
-    assert_ne!(
-        rhs, obj,
-        "&raw const obj.y must not leak the GC owner; ops={ops:?}"
-    );
-    assert_ne!(
-        lhs, rhs,
-        "two &raw const of different fields must be distinct operands; ops={ops:?}"
-    );
+    let err = crate::test_support::lower_function(&llbc, "raw_const_two_fields")
+        .expect_err("px == py of two GC field RawPtrs must be Unsupported");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("direct_fieldptr") && msg.contains("jtransform"),
+                "expected direct_fieldptr/jtransform refusal, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
 }
 
-/// `p = &raw const obj.field; q = p; return *q`. A RawPtr dest is not a
-/// field-only interior (`field_interior_access`); Use must not inherit
-/// `atomic_ref_place`. A non-deref-only copy keeps main's existing value
-/// representation. Preserving the field pointer through the copy is out
-/// of scope for this PR (needs an owner+offset interior representation).
+/// `p = &raw mut obj.field; q = p; *q = v; return *p`. The copy inherits
+/// the interior; setattr then getattr both hit the live owner
+/// (`InteriorPtrRepr.rtype_setattr` / `rtype_getattr`).
 #[test]
 fn copy_of_raw_const_field_does_not_inherit_interior() {
     let i64_ty = interior_i64();
     let obj_ty = interior_adt(0);
     let mut_obj = mut_ref(&obj_ty);
-    let raw_i64 = serde_json::json!({"RawPtr": [i64_ty.clone(), "Const"]});
+    let raw_i64 = interior_raw_mut(i64_ty.clone());
     let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
     let caller = interior_caller(
         "copy_raw_const_field",
@@ -48924,17 +48905,30 @@ fn copy_of_raw_const_field_does_not_inherit_interior() {
             interior_local(1, Some("obj"), &mut_obj),
             interior_local(2, Some("p"), &raw_i64),
             interior_local(3, Some("q"), &raw_i64),
+            interior_local(4, Some("v"), &i64_ty),
         ],
         vec![interior_bb(
             vec![
-                assign_raw_const_field(interior_place(2, &raw_i64), field_place),
+                assign_raw_mut_field(interior_place(2, &raw_i64), field_place),
                 interior_assign(
                     interior_place(3, &raw_i64),
                     interior_use(interior_place(2, &raw_i64)),
                 ),
                 interior_assign(
+                    interior_place(4, &i64_ty),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("7", &i64_ty), "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_deref(3, &raw_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(4, &i64_ty)}, "No"]
+                    }),
+                ),
+                interior_assign(
                     interior_place(0, &i64_ty),
-                    interior_use(interior_deref(3, &raw_i64, &i64_ty)),
+                    interior_use(interior_deref(2, &raw_i64, &i64_ty)),
                 ),
             ],
             interior_return(),
@@ -48942,27 +48936,40 @@ fn copy_of_raw_const_field_does_not_inherit_interior() {
     );
     let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
     let graph = crate::test_support::lower_function(&llbc, "copy_raw_const_field")
-        .expect("lower q = copy of &raw const obj.field; *q");
+        .expect("lower p = &raw mut obj.field; q = p; *q = v; *p");
     let ops = graph_ops(&graph);
     let obj = graph
         .block(graph.startblock)
         .inputargs
         .first()
         .expect("obj is the first inputarg");
-    let ret = returned_word(&graph).expect("startblock returns *q");
-    assert_ne!(
-        ret, obj,
-        "copied RawPtr must not leak the GC owner; ops={ops:?}"
-    );
-    assert!(
-        ops.iter().all(|op| match &op.kind {
-            OpKind::FieldRead { field, base, .. } if field.name == "field" => {
-                op.result.as_ref() != Some(ret) || base != obj
+    let field_write_idx = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, base, .. } if field.name == "field" && base == obj
+        )
+    });
+    let field_write_idx =
+        field_write_idx.unwrap_or_else(|| panic!("*q = v must FieldWrite obj.field; ops={ops:?}"));
+    let ret = returned_word(&graph).expect("startblock returns *p");
+    let post_write_read = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if field.name == "field" && base == obj && i > field_write_idx =>
+            {
+                op.result.as_ref()
             }
-            _ => true,
-        }),
-        "copied RawPtr must not inherit the field-interior owner; ops={ops:?}"
+            _ => None,
+        })
+        .next()
+        .expect("post-write FieldRead of obj.field");
+    assert_eq!(
+        ret, post_write_read,
+        "*p after *q = v must return the new field value; ops={ops:?}"
     );
+    assert_ne!(ret, obj, "*p must not leak the GC owner; ops={ops:?}");
 }
 
 /// `p = &mut block.capacity; *p = n` of a declared two-field GcArray
@@ -51254,11 +51261,9 @@ fn raw_reborrow_of_field_interior_does_not_inherit() {
     );
 }
 
-/// `p = &raw mut obj.field; *p = v; return *p`. A RawPtr dest is not a
-/// deref-only representation (`ann_cast_ptr_to_adr` refuses an interior
-/// pointer as an address). Main records the field place
-/// (`direct_fieldptr`) so the store and the later read are setfield /
-/// getfield.
+/// `p = &raw mut obj.field; *p = v; return *p`. A RawPtr of a GC
+/// scalar field is field-only `InteriorPtrRepr`; setattr then getattr
+/// at the use (`InteriorPtrRepr.rtype_setattr` / `rtype_getattr`).
 #[test]
 fn raw_mut_field_borrow_deref_is_field_read_write() {
     let i64_ty = interior_i64();
