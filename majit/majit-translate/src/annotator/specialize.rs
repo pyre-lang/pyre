@@ -1694,19 +1694,23 @@ fn rebind_memo_native_leaf(
         return Ok(ConstValue::HostObject(host.clone()));
     }
     // Harvested `__pos_0` of a tuple variant is an Instance classdef
-    // (`bookkeeper.py` `immutablevalue` of `getattr(pyobj, attr)`). A
-    // non-Instance field leaves the Native leaf as `host_call` built it.
-    let Some(SomeValue::Instance(field_inst)) = parent_field else {
-        return Ok(ConstValue::HostObject(host.clone()));
-    };
-    let Some(field_cd) = field_inst.classdef.as_ref() else {
-        return Ok(ConstValue::HostObject(host.clone()));
-    };
-    let interned = bk.intern_prebuilt_instance(addr, field_cd)?;
-    interned
-        .const_()
-        .cloned()
-        .ok_or_else(|| AnnotatorError::new("memo intern_prebuilt_instance produced a non-constant"))
+    // (`bookkeeper.py` `immutablevalue` of `getattr(pyobj, attr)`) or a
+    // `SomePtr` header (`lltype.py` `_ptrEntry` / `rptr.py`
+    // `PtrRepr.convert_const`). A field that is neither leaves the
+    // Native leaf as `host_call` built it.
+    match parent_field {
+        Some(SomeValue::Ptr(s_ptr)) => Ok(bk.intern_prebuilt_llptr(addr, s_ptr)),
+        Some(SomeValue::Instance(field_inst)) => {
+            let Some(field_cd) = field_inst.classdef.as_ref() else {
+                return Ok(ConstValue::HostObject(host.clone()));
+            };
+            let interned = bk.intern_prebuilt_instance(addr, field_cd)?;
+            interned.const_().cloned().ok_or_else(|| {
+                AnnotatorError::new("memo intern_prebuilt_instance produced a non-constant")
+            })
+        }
+        _ => Ok(ConstValue::HostObject(host.clone())),
+    }
 }
 
 fn intern_class_for_qualname(bk: &Rc<Bookkeeper>, qualname: &str) -> HostObject {

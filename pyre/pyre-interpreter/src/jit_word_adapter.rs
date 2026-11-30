@@ -243,6 +243,36 @@ where
     }
 }
 
+/// Copy a one-word-item GcArray into a local `Vec<T>`.
+///
+/// A residual `&[T]` of machine-word `T` arrives as one Ref word: the
+/// length-headed array `emit_object_vec_gcarray_value` materializes via
+/// `gcarray_from_pyobject_vec` (`ItemsBlock` / `ITEMS_BLOCK_LEN_OFFSET` /
+/// `ITEMS_BLOCK_ITEMS_OFFSET`). A sub-slice is a fresh array
+/// (`try_lower_object_vec_shared_subslice` → `rtype_getslice` /
+/// `ll_listslice_startonly`), not an interior pointer plus a separate
+/// length.
+///
+/// The callee may collect, a nursery array can move, and a native
+/// caller's slice is non-moving memory; the copy gives the callee the
+/// same contract a native caller gives.
+///
+/// A null word is empty: `gcarray_from_pyobject_vec_jit_abi` returns
+/// null for a null vec pointer, and `gcarray_len` reads that as 0.
+pub unsafe fn gcarray_copy_items<T: Copy>(word: i64) -> Vec<T> {
+    let array = word as usize as *const pyre_object::GcTypedArray;
+    let len = pyre_object::gcarray_len(array);
+    if len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: `len != 0` so the word is a live `ItemsBlock` / `GcTypedArray`;
+    // items start at `ITEMS_BLOCK_ITEMS_OFFSET` and are `len` words of `T`.
+    let items = (array as *const u8)
+        .add(pyre_object::ITEMS_BLOCK_ITEMS_OFFSET)
+        .cast::<T>();
+    core::slice::from_raw_parts(items, len).to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{JitWordArg, JitWordRet};

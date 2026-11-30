@@ -5323,13 +5323,6 @@ pub fn call_function_impl_result(
     // entry roots but not this native view, so the override arms rebuild it
     // from the roots before dispatching, as the `user_call_slot` arm does.
     let arg_count = args.len();
-    let reloaded_args = || {
-        let mut reloaded = Vec::with_capacity(arg_count);
-        for i in 0..arg_count {
-            reloaded.push(_roots.get(root_base + 1 + i));
-        }
-        reloaded
-    };
 
     unsafe {
         if pyre_object::is_method(callable) {
@@ -5380,10 +5373,19 @@ pub fn call_function_impl_result(
         // PyPy: typeobject.py descr_call → lookup __new__, call, then __init__
         if pyre_object::is_type(callable) {
             if let Some(bound) = metaclass_call_override(callable)? {
-                return call_function_impl_result(bound, &reloaded_args());
+                let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+                for i in 0..arg_count {
+                    current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+                }
+                return call_function_impl_result(bound, &current_args);
             }
             // The override lookup can collect: dispatch from the roots.
-            return type_descr_call_impl(_roots.get(root_base), &reloaded_args(), &[], &[]);
+            let current_callable = _roots.get(root_base);
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            return type_descr_call_impl(current_callable, &current_args, &[], &[]);
         }
         // staticmethod → unwrap and call the wrapped function
         // PyPy: function.py StaticMethod.descr_staticmethod__call__
@@ -5392,10 +5394,18 @@ pub fn call_function_impl_result(
             return call_function_impl_result(func, args);
         }
         if let Some(bound) = staticmethod_call_override(callable)? {
-            return call_function_impl_result(bound, &reloaded_args());
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            return call_function_impl_result(bound, &current_args);
         }
         if let Some(bound) = classmethod_call_override(_roots.get(root_base))? {
-            return call_function_impl_result(bound, &reloaded_args());
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            return call_function_impl_result(bound, &current_args);
         }
         // ClassMethod has no descr_call (function.py; CPython 3.14
         // `PyClassMethod_Type.tp_call = 0`), so a raw wrapper falls through
@@ -5407,7 +5417,11 @@ pub fn call_function_impl_result(
         let callable = _roots.get(root_base);
         if pyre_object::is_generic_alias(callable) {
             let origin = pyre_object::w_generic_alias_get_origin(callable);
-            let result = call_function_impl_result(origin, &reloaded_args())?;
+            let mut current_args: Vec<PyObjectRef> = Vec::with_capacity(arg_count);
+            for i in 0..arg_count {
+                current_args.push(pyre_object::gc_roots::shadow_stack_get(root_base + 1 + i));
+            }
+            let result = call_function_impl_result(origin, &current_args)?;
             let result_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(result);
             set_orig_class(
@@ -5696,52 +5710,14 @@ pub fn type_call_instantiate_with_kwargs(
     type_descr_call_impl(w_type, args, keyword_names_w, keywords_w)
 }
 
-/// Shadow-stack slots for `descr_call`'s `self` and `__args__`.
+/// Reload a rooted range into a `Vec`.
 ///
-/// Publish then one `normalize_roots` so a collection cannot run between
-/// slices (`gc_roots::pin_roots`). `#[inline(never)]` keeps the item loops
-/// out of [`type_descr_call_impl`]'s graph. Rooting helper with no
-/// upstream counterpart; `dont_look_inside` keeps it residual.
-struct DescrCallLivevars {
-    type_slot: usize,
-    args_base: usize,
-    args_len: usize,
-    names_base: usize,
-    values_base: usize,
-    nkw: usize,
-}
-
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-fn pin_descr_call_livevars(
-    w_type: PyObjectRef,
-    args: &[PyObjectRef],
-    keyword_names_w: &[PyObjectRef],
-    keywords_w: &[PyObjectRef],
-) -> DescrCallLivevars {
-    debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
-    let type_slot = pyre_object::gc_roots::publish_roots(&[w_type]);
-    let args_len = args.len();
-    let nkw = keyword_names_w.len();
-    let args_base = pyre_object::gc_roots::publish_roots(args);
-    let names_base = pyre_object::gc_roots::publish_roots(keyword_names_w);
-    let values_base = pyre_object::gc_roots::publish_roots(keywords_w);
-    pyre_object::gc_roots::normalize_roots(type_slot, 1 + args_len + nkw + nkw);
-    DescrCallLivevars {
-        type_slot,
-        args_base,
-        args_len,
-        names_base,
-        values_base,
-        nkw,
-    }
-}
-
-/// Reload a rooted slice. `#[inline(never)]` so the copy stays out of
-/// [`type_descr_call_impl`]. Rooting copy with no upstream counterpart;
-/// `dont_look_inside` keeps it residual.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
+/// `gctransform` / `shadowstack.py` `pop_roots` reloads livevars as one
+/// generated block; `shadow_stack_copy_range` is that bulk copy. No
+/// upstream function. `W_TypeObject.descr_call` forwards one traced
+/// `Arguments` `__args__`; these slices are copies, so they are re-read
+/// after a collecting call. Convergence is carrying `__args__` as that
+/// traced object.
 fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
     let mut items = vec![pyre_object::PY_NULL; len];
     pyre_object::gc_roots::shadow_stack_copy_range(base, &mut items);
@@ -5754,6 +5730,12 @@ fn rooted_object_slice(base: usize, len: usize) -> Vec<PyObjectRef> {
 /// `space.get`, `space.call_obj_args`, `isinstance_w`, skip `__init__` only
 /// for one-argument `type(x)`, `space.lookup('__init__')`,
 /// `get_and_call_args`, `check_init_returned_none`, return the instance.
+///
+/// Incoming slices are not a traced `Arguments` (`descr_call` forwards
+/// `__args__`). Pin with `RootScope::publish` then `RootScope::normalize`
+/// (`gc_roots::pin_roots`). Reload after collecting calls through
+/// `rooted_object_slice` (`shadowstack.py` `pop_roots`). Convergence is
+/// carrying `__args__` as that traced object.
 fn type_descr_call_impl(
     w_type: PyObjectRef,
     args: &[PyObjectRef],
@@ -5761,19 +5743,25 @@ fn type_descr_call_impl(
     keywords_w: &[PyObjectRef],
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let live = pin_descr_call_livevars(w_type, args, keyword_names_w, keywords_w);
-    let current_type = || pyre_object::gc_roots::shadow_stack_get(live.type_slot);
+    debug_assert_eq!(keyword_names_w.len(), keywords_w.len());
+    let type_slot = _roots.publish(&[w_type]);
+    let args_len = args.len();
+    let nkw = keyword_names_w.len();
+    let args_base = _roots.publish(args);
+    let names_base = _roots.publish(keyword_names_w);
+    let values_base = _roots.publish(keywords_w);
+    _roots.normalize(type_slot, 1 + args_len + nkw + nkw);
 
     // typeobject.py `W_TypeObject.descr_call`: `promote(self)`.
-    let _ = majit_metainterp::jit::promote(current_type());
+    let _ = majit_metainterp::jit::promote(_roots.get(type_slot));
 
     // One-argument `type(x)` is `type_call` / `type_vectorcall`, not
     // `type.__new__` (`type_descr_new` requires three arguments). Moving
     // the shortcut past `__new__` would raise `type.__new__() takes exactly
     // 3 arguments`.
-    if std::ptr::eq(current_type(), crate::typedef::w_type()) {
-        let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-        if let Some(result) = type_call_special_case(current_type(), &pinned_args, live.nkw > 0) {
+    if std::ptr::eq(_roots.get(type_slot), crate::typedef::w_type()) {
+        let pinned_args = rooted_object_slice(args_base, args_len);
+        if let Some(result) = type_call_special_case(_roots.get(type_slot), &pinned_args, nkw > 0) {
             return result;
         }
     }
@@ -5781,27 +5769,29 @@ fn type_descr_call_impl(
     // `Py_tp_vectorcall` on a C-extension class answers `Type(...)` ahead of
     // `__new__` / `__init__`. `descr_call` has no equivalent; dropping this
     // would change those types.
-    if type_declares_vectorcall(current_type()) {
-        let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-        let names = rooted_object_slice(live.names_base, live.nkw);
-        let values = rooted_object_slice(live.values_base, live.nkw);
-        if let Some(result) = type_call_vectorcall(current_type(), &pinned_args, &names, &values) {
+    if type_declares_vectorcall(_roots.get(type_slot)) {
+        let pinned_args = rooted_object_slice(args_base, args_len);
+        let names = rooted_object_slice(names_base, nkw);
+        let values = rooted_object_slice(values_base, nkw);
+        if let Some(result) =
+            type_call_vectorcall(_roots.get(type_slot), &pinned_args, &names, &values)
+        {
             return result;
         }
     }
 
-    if live.nkw > 0 && type_constructor_rejects_keywords(current_type()) {
-        return Err(type_constructor_keyword_error(current_type()));
+    if nkw > 0 && type_constructor_rejects_keywords(_roots.get(type_slot)) {
+        return Err(type_constructor_keyword_error(_roots.get(type_slot)));
     }
 
-    check_type_instantiable(current_type())?;
+    check_type_instantiable(_roots.get(type_slot))?;
 
     // typeobject.py `lookup_where('__new__')`; the value half is
     // `lookup_in_type`. Missing descriptor: `cannot create '%N' instances`.
     let Some(new_descr) =
-        (unsafe { crate::baseobjspace::lookup_in_type(current_type(), "__new__") })
+        (unsafe { crate::baseobjspace::lookup_in_type(_roots.get(type_slot), "__new__") })
     else {
-        return Err(cannot_create_instances_error(current_type()));
+        return Err(cannot_create_instances_error(_roots.get(type_slot)));
     };
 
     // typeobject.py: `w_newfunc = space.get(w_newdescr, space.w_None, w_type=self)`.
@@ -5810,15 +5800,16 @@ fn type_descr_call_impl(
     let new_fn = descr_call_get(
         pyre_object::gc_roots::shadow_stack_get(new_descr_slot),
         pyre_object::PY_NULL,
-        current_type(),
+        _roots.get(type_slot),
     )?
     .unwrap_or_else(|| pyre_object::gc_roots::shadow_stack_get(new_descr_slot));
 
     // typeobject.py: `w_newobject = space.call_obj_args(w_newfunc, self, __args__)`.
-    let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-    let names = rooted_object_slice(live.names_base, live.nkw);
-    let values = rooted_object_slice(live.values_base, live.nkw);
-    let instance = descr_call_call_obj_args(new_fn, current_type(), &pinned_args, &names, &values)?;
+    let pinned_args = rooted_object_slice(args_base, args_len);
+    let names = rooted_object_slice(names_base, nkw);
+    let values = rooted_object_slice(values_base, nkw);
+    let instance =
+        descr_call_call_obj_args(new_fn, _roots.get(type_slot), &pinned_args, &names, &values)?;
     let instance_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instance);
 
@@ -5826,15 +5817,15 @@ fn type_descr_call_impl(
     let call_init = unsafe {
         crate::baseobjspace::isinstance_w(
             pyre_object::gc_roots::shadow_stack_get(instance_slot),
-            current_type(),
+            _roots.get(type_slot),
         )
     };
 
     // Skip `__init__` only for one-argument `type(x)` with no keywords.
     if call_init
-        && !(std::ptr::eq(current_type(), crate::typedef::w_type())
-            && live.nkw == 0
-            && live.args_len == 1)
+        && !(std::ptr::eq(_roots.get(type_slot), crate::typedef::w_type())
+            && nkw == 0
+            && args_len == 1)
         && let Some(init_descr) = unsafe {
             crate::baseobjspace::lookup(
                 pyre_object::gc_roots::shadow_stack_get(instance_slot),
@@ -5842,9 +5833,9 @@ fn type_descr_call_impl(
             )
         }
     {
-        let pinned_args = rooted_object_slice(live.args_base, live.args_len);
-        let names = rooted_object_slice(live.names_base, live.nkw);
-        let values = rooted_object_slice(live.values_base, live.nkw);
+        let pinned_args = rooted_object_slice(args_base, args_len);
+        let names = rooted_object_slice(names_base, nkw);
+        let values = rooted_object_slice(values_base, nkw);
         let init_result = descr_call_get_and_call_args(
             init_descr,
             pyre_object::gc_roots::shadow_stack_get(instance_slot),
@@ -5916,8 +5907,8 @@ fn descr_call_call_obj_args(
 /// `space.call_args(w_impl, args)` half of `get_and_call_args`.
 /// `Arguments.with_kw` is `argument.py Arguments.__init__` and copies the
 /// lists; pin the callable and the slices so `call_args` never sees a
-/// pre-collection pointer.
-#[majit_macros::dont_look_inside]
+/// pre-collection pointer. Like `ObjSpace.call_args`, this call remains
+/// look-inside; its `PyResult` and argument slices have no native word ABI.
 fn descr_call_invoke(
     callable: PyObjectRef,
     pos: &[PyObjectRef],
@@ -6382,6 +6373,8 @@ fn call_metaclass_with_kwargs(
 
 /// Pack excess positional args into *args tuple, add empty **kwargs dict.
 /// PyPy: `argument.py` `_match_signature` varargs/varkeywords packing.
+/// `argument.py _match_signature` is `@jit.unroll_safe`.
+#[majit_macros::unroll_safe]
 pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyObjectRef> {
     let nparams = (code.arg_count + code.kwonlyarg_count) as usize;
     let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);

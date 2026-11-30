@@ -197,8 +197,8 @@ pub fn install_current_frame(frame: &mut PyFrame) -> CurrentFrameGuard {
         pyre_object::gc_hook::try_gc_write_barrier(
             frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
         );
-        majit_gc::bh_probe_note_store(
-            frame as *mut PyFrame as usize,
+        majit_gc::bh_probe_note_gc_store(
+            frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
             crate::pyframe::PYFRAME_F_BACKREF_OFFSET,
             3,
         );

@@ -81,6 +81,7 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // fill of a user function, and the argument roots of the builtin
     // `BuiltinCode.funcrun` path that reaches it.
     ("fill_user_function_args", "argument.py _match_signature"),
+    ("pack_varargs", "argument.py _match_signature"),
     (
         "call_builtin_code_positional",
         "argument.py _match_signature",

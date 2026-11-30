@@ -7764,6 +7764,92 @@ fn trait_assoc_pred_generics_ambiguous_or_open_stay_unresolved() {
     );
 }
 
+/// A generic impl whose `impl_trait` types are TypeVars unifies with a
+/// concrete predicate; the impl's own generics are substituted into the
+/// associated-type binding (`getuniqueclassdef`). A fully substituted
+/// impl of the same trait still wins when its args match exactly.
+#[test]
+fn trait_assoc_generic_impl_unifies_and_substitutes() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let tv0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let tv1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let binding = |ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": ty}
+        })
+    };
+    let row = |args: Vec<&serde_json::Value>, bound: &serde_json::Value| {
+        serde_json::json!({
+            "impl_trait": {"id": 0, "generics": {"types": args}},
+            "types": [binding(bound)],
+            "implied_trait_refs": []
+        })
+    };
+    let llbc = llbc_with_trait_impls(serde_json::json!([
+        row(vec![&tv0, &tv1], &tv0),
+        row(vec![&i64_ty, &char_ty], &bool_ty),
+        row(vec![&char_ty, &i64_ty], &i64_ty)
+    ]));
+    let assoc = serde_json::json!(0);
+    let clause = |self_ty: &serde_json::Value, arg_ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [self_ty, arg_ty],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        })
+    };
+    let projection = |self_ty: &serde_json::Value, arg_ty: &serde_json::Value| {
+        serde_json::json!({
+            "TraitType": [
+                clause(self_ty, arg_ty),
+                0,
+                {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+            ]
+        })
+    };
+    assert_eq!(
+        charon_type_value_to_ast_string(&projection(&u32_ty, &u32_ty), &llbc, 0),
+        "u32"
+    );
+    assert_eq!(
+        charon_type_value_to_ast_string(&projection(&i64_ty, &char_ty), &llbc, 0),
+        "bool"
+    );
+    assert_eq!(
+        super::resolve_trait_assoc_type_value(&clause(&i64_ty, &char_ty), &assoc, &llbc),
+        Some(&bool_ty)
+    );
+    assert_eq!(
+        super::enum_instantiation_suffix_from_args(&[
+            "u32".into(),
+            charon_type_value_to_ast_string(&projection(&u32_ty, &u32_ty), &llbc, 0),
+        ])
+        .as_deref(),
+        Some("<u32,u32>")
+    );
+    let two_generic = llbc_with_trait_impls(serde_json::json!([
+        row(vec![&tv0, &tv1], &tv0),
+        row(vec![&tv0, &tv1], &bool_ty)
+    ]));
+    assert_eq!(
+        charon_type_value_to_ast_string(&projection(&u32_ty, &u32_ty), &two_generic, 0),
+        "??TraitType"
+    );
+}
+
 #[test]
 fn zero_sized_fields_are_payload_free_but_mixed_fields_are_not() {
     let span = || {
@@ -10073,6 +10159,47 @@ fn option_of_ref_to_raw_storage_keeps_ampersand() {
         charon_type_value_to_ast_string(&option_shared_ref(i64_ty), &llbc, 0),
         "i64",
         "top-level &T still strips for class-root lookup"
+    );
+}
+
+/// `&RootScope` is the save_point word (`tyref_is_borrowed_rootscope_word`).
+/// `Rvalue::Ref` is identity on that one-word ADT, so a residual `fn f(&self)`
+/// receives the int (`history.py` `getkind` of a raw `Ptr` / `llmemory.Address`).
+#[test]
+fn borrowed_rootscope_is_the_save_point_int() {
+    let scope = struct_decl(
+        0,
+        ident_path(&["pyre_object", "gc_roots", "RootScope"]),
+        serde_json::json!([{
+            "name": "save_point",
+            "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let llbc = llbc_with_types("pyre_object", vec![scope], vec![]);
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let tomb = no_tombstoned_leaves();
+    let by_value = adt_ty(0);
+    let borrowed = TyRef::Other(
+        serde_json::json!({
+            "Ref": ["Erased", adt_node(0), "Shared"]
+        })
+        .into(),
+    );
+    assert!(super::tyref_is_rootscope_word(&by_value, &llbc, tomb, &gc));
+    assert!(super::tyref_is_borrowed_rootscope_word(
+        &borrowed, &llbc, tomb, &gc
+    ));
+    assert_eq!(
+        tyref_to_value_type(&by_value, &llbc),
+        ValueType::Unsigned,
+        "RootScope peels to save_point: usize"
+    );
+    assert_eq!(
+        tyref_to_value_type(&borrowed, &llbc),
+        ValueType::Unsigned,
+        "&RootScope is the same save_point word, not an address"
     );
 }
 
@@ -29322,5 +29449,100 @@ fn interpreter_pyframe_identity_survives_frame_anchor_class_root() {
         bk.classdef_for_known_struct_root("pyframe::PyFrame")
             .is_some(),
         "intern of pyframe::PyFrame must yield a ClassDef"
+    );
+}
+
+#[test]
+fn refcount_header_follows_ptr_field_without_allocator_argument() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "sync::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<sync::ArcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "sync::ArcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("data".to_string(), "??TypeVar#0".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "Payload".to_string(),
+        vec![("value".to_string(), "usize".to_string())],
+    );
+    let handle =
+        super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload,alloc::alloc::Global>")
+            .expect("the handle's declared ptr field identifies its header");
+    let header = super::refcount_header_struct_ptr_lltype(&reg, "sync::ArcInner<Payload>")
+        .expect("header TYPE");
+    assert_eq!(handle, header, "allocator is not a header type argument");
+    assert!(!super::is_refcount_header_or_thin_handle_path(
+        "Arc<Payload>"
+    ));
+    assert!(!super::is_refcount_header_or_thin_handle_path(
+        "user::ArcInner<Payload>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "&sync::ArcInner<Payload>"
+    ));
+    assert!(super::is_refcount_header_or_thin_handle_path(
+        "NonNull<sync::ArcInner<Payload>>"
+    ));
+    assert!(super::refcount_header_struct_ptr_lltype(&reg, "Arc<Payload>").is_none());
+
+    // Harvest preserves the actual header TYPE, including its namespace.
+    reg.fields.insert(
+        "sync::Arc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "*mut sync::ArcInner<??TypeVar#0>".to_string(),
+        )],
+    );
+    let harvested = super::refcount_header_struct_ptr_lltype(&reg, "sync::Arc<Payload>")
+        .expect("qualified header from one_word_handle_field_spelling");
+    assert_eq!(harvested, header);
+    for unrelated in [
+        "ArcInner<Payload>",
+        "user::ArcInner<Payload>",
+        "*mut *mut sync::ArcInner<Payload>",
+    ] {
+        assert!(
+            super::refcount_header_struct_ptr_lltype(&reg, unrelated).is_none(),
+            "neither user owners nor an extra pointer level are the header TYPE: {unrelated}"
+        );
+    }
+}
+
+#[test]
+fn refcount_header_rc_uses_declared_header_name() {
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "rc::Rc".to_string(),
+        vec![(
+            "ptr".to_string(),
+            "NonNull<rc::RcInner<??TypeVar#0>>".to_string(),
+        )],
+    );
+    reg.fields.insert(
+        "rc::RcInner".to_string(),
+        vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "usize".to_string()),
+            ("value".to_string(), "usize".to_string()),
+        ],
+    );
+    let handle = super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>")
+        .expect("declared RcInner pointee");
+    let header =
+        super::refcount_header_struct_ptr_lltype(&reg, "rc::RcInner<usize>").expect("header TYPE");
+    assert_eq!(handle, header);
+    reg.fields.remove("rc::Rc");
+    assert!(
+        super::refcount_header_struct_ptr_lltype(&reg, "rc::Rc<usize>").is_none(),
+        "a header name cannot be guessed when the handle declaration is absent"
     );
 }

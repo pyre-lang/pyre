@@ -609,6 +609,85 @@ fn w_dict_len_indirect_call_receiver_kind_matches_zst_length_self() {
     }
 }
 
+/// `w_dict_get_strategy` is a field read of stored fat `DictStrategyRef.imp`
+/// (`W_DictMultiObject.get_strategy`). The return is the pair ABI
+/// (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+#[test]
+fn w_dict_get_strategy_returns_fat_pair_from_imp_field() {
+    let llbc = object_llbc();
+    let graph = lower_function(llbc, "w_dict_get_strategy")
+        .unwrap_or_else(|err| panic!("lower w_dict_get_strategy: {err}"));
+    let inputs: Vec<_> = graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { name, param, .. } => Some((name.as_str(), *param)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        inputs.iter().any(|(name, _)| *name == "ret_len_slot"),
+        "fat-dyn return takes a trailing metadata slot; inputs={inputs:?}\n{}",
+        graph.dump()
+    );
+    let mut saw_fat_data = false;
+    let mut saw_fat_meta = false;
+    let mut saw_meta_store = false;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            match &op.kind {
+                OpKind::FieldRead { field, .. }
+                    if field.name == "imp" && field.vec_part == Some(VecFieldPart::FatData) =>
+                {
+                    saw_fat_data = true;
+                }
+                OpKind::FieldRead { field, ty, .. }
+                    if field.name == "imp"
+                        && field.vec_part == Some(VecFieldPart::FatMeta)
+                        && *ty == ValueType::Int =>
+                {
+                    saw_fat_meta = true;
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("ll_dyn_meta_slot_store") => {
+                    saw_meta_store = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_fat_data && saw_fat_meta && saw_meta_store,
+        "getter must load imp as {{FatData, FatMeta}} and store the vtable word; \
+         data={saw_fat_data} meta={saw_fat_meta} store={saw_meta_store}\n{}",
+        graph.dump()
+    );
+    let segments: Vec<String> = graph.name.split("::").map(str::to_string).collect();
+    let path = majit_translate::CallPath::from_segments(segments);
+    let mut callcontrol = majit_translate::codewriter::call::CallControl::new();
+    callcontrol.set_struct_fields(with_shared_lowering(llbc, |ctx| {
+        ctx.struct_field_registry()
+    }));
+    callcontrol.register_function_graph(path.clone(), graph.clone());
+    let mut codewriter = majit_translate::codewriter::codewriter::CodeWriter::new();
+    let jitcode = std::sync::Arc::new(majit_translate::codewriter::jitcode::JitCode::new(
+        "w_dict_get_strategy",
+    ));
+    let cfg = majit_translate::GraphTransformConfig::default();
+    codewriter.transform_graph_to_jitcode(
+        &graph,
+        &path,
+        &mut callcontrol,
+        &cfg,
+        &jitcode,
+        false,
+        0,
+    );
+}
+
 fn producer(graph: &FunctionGraph, var_id: u64) -> Option<(BlockId, &SpaceOperation)> {
     graph.blocks.iter().find_map(|block| {
         block

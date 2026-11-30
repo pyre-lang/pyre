@@ -19549,11 +19549,11 @@ impl<M: Clone> MetaInterp<M> {
     ///
     /// Resume sections are the inlined MIFrame chain
     /// (`resume.py rebuild_from_resumedata`). A pair that is not a
-    /// matching `BC_INLINE_CALL` is not a valid edge: `interpret` needs
-    /// every `return_*` slot, so a failed `inline_resume_site_for`
-    /// declines the rebuilt stack. `false` is the same abort
-    /// `trace_bridge_via_interpret` used when the innermost frame is not
-    /// an inlined call.
+    /// matching `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is not a
+    /// valid edge: `interpret` needs every `return_*` slot, so a failed
+    /// `inline_resume_site_for` declines the rebuilt stack. `false` is
+    /// the same abort `trace_bridge_via_interpret` used when the
+    /// innermost frame is not an inlined call.
     pub fn wire_rebuilt_inline_framestack(&mut self) -> bool {
         let n = self.framestack.frames.len();
         for i in 0..n {
@@ -22726,14 +22726,13 @@ pub struct MetaInterpStaticData {
     pub jitlog: parking_lot::Mutex<Option<crate::logger::Logger>>,
     /// pyjitpl.py `setup_insns(insns)` table — opcode-id ↔ name.
     pub opcode_names: Vec<String>,
-    /// pyjitpl.py:2229, 2235 `opcode_implementations[opcode_id] = opimpl`.
+    /// pyjitpl.py `opcode_implementations[opcode_id] = _get_opimpl_method`.
     ///
-    /// TODO: RPython looks up an opimpl bound method
-    /// per opcode id and dispatches `MIFrame.run_one_step` through it.
-    /// Pyre dispatches by `BC_*` constant inside
-    /// `JitCodeMachine::dispatch_one`, so the implementation table is
-    /// kept as a stub that's parallel-sized to `opcode_names` for
-    /// invariant checks but never indexed.
+    /// Static `BC_*` bytes stay `None` and use `JitCodeMachine`'s
+    /// `OPCODE_IMPLEMENTATIONS`. Assembler keys with no `BC_*`
+    /// (`record_quasiimmut_field/idd`, `getfield_raw_r/id>r`,
+    /// `current_trace_length/>i`) store an `OPIMPL_TAG_*` filled once
+    /// by [`Self::setup_insns`].
     pub opcode_implementations: Vec<Option<usize>>,
     /// pyjitpl.py `setup_descrs(descrs)` — descriptor index table.
     pub opcode_descrs: Vec<u64>,
@@ -22973,6 +22972,24 @@ fn unique_effect_info_snapshots(
         }
     }
     (owned_eis, writeback_descrs)
+}
+
+/// `pyjitpl.py` `_get_opimpl_method` tags for assembler keys with no
+/// `BC_*`. `setup_insns` writes them into
+/// `MetaInterpStaticData.opcode_implementations`.
+pub(crate) const OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD: usize = 1;
+pub(crate) const OPIMPL_TAG_GETFIELD_RAW_R: usize = 2;
+pub(crate) const OPIMPL_TAG_CURRENT_TRACE_LENGTH: usize = 3;
+
+/// `pyjitpl.py` `_get_opimpl_method(name, argcodes)` for keys the
+/// assembler numbered with `setdefault` rather than a `BC_*`.
+fn dynamic_opimpl_tag(key: &str) -> Option<usize> {
+    match key {
+        "record_quasiimmut_field/idd" => Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD),
+        "getfield_raw_r/id>r" => Some(OPIMPL_TAG_GETFIELD_RAW_R),
+        "current_trace_length/>i" => Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH),
+        _ => None,
+    }
 }
 
 impl MetaInterpStaticData {
@@ -23361,8 +23378,9 @@ impl MetaInterpStaticData {
     /// Stores the opcode-id → name table and the cached opcode-id
     /// lookups (`op_live` / `op_goto` / `op_catch_exception` /
     /// `op_rvmprof_code` / `op_*_return`) the dispatch loop checks
-    /// against without re-hashing.  `opcode_implementations` is left
-    /// as a parallel-sized stub — see the field doc.
+    /// against without re-hashing.  `opcode_implementations` gets an
+    /// `OPIMPL_TAG_*` for assembler keys that have no `BC_*`
+    /// (`_get_opimpl_method`).
     ///
     /// Pyre's blackhole-side `setup_insns` lives separately in
     /// `crate::blackhole::BlackholeInterpBuilder::setup_insns`.
@@ -23383,13 +23401,14 @@ impl MetaInterpStaticData {
             .map(|m| m as usize + 1)
             .unwrap_or(0);
         let mut names = vec![String::from("?"); table_len];
-        // pyjitpl.py:2230-2235: opcode_implementations[value] = opimpl.
-        // Pyre dispatches by BC_* match, so
-        // the slot is left as None — the table only carries the size
-        // for parity with `opcode_names`.
-        let implementations = vec![None; table_len];
+        // pyjitpl.py setup_insns: opcode_implementations[value] =
+        // _get_opimpl_method(name, argcodes). Static BC_* bytes stay
+        // None and use OPCODE_IMPLEMENTATIONS; dynamically numbered
+        // keys store an OPIMPL_TAG_* resolved once from the key.
+        let mut implementations = vec![None; table_len];
         for (key, &value) in insns.iter() {
             names[value as usize] = key.clone();
+            implementations[value as usize] = dynamic_opimpl_tag(key);
         }
         self.opcode_names = names;
         self.opcode_implementations = implementations;
@@ -31225,6 +31244,30 @@ mod metainterp_static_data_tests {
         assert_eq!(sd.opcode_names, vec!["foo".to_string(), "bar".to_string()]);
         assert_eq!(sd.opcode_implementations.len(), 2);
         assert!(sd.opcode_implementations.iter().all(|slot| slot.is_none()));
+    }
+
+    #[test]
+    fn setup_insns_binds_dynamic_opimpl_tags() {
+        let mut sd = MetaInterpStaticData::new();
+        let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
+        insns.insert("current_trace_length/>i".to_string(), 7);
+        insns.insert("record_quasiimmut_field/idd".to_string(), 8);
+        insns.insert("getfield_raw_r/id>r".to_string(), 9);
+        insns.insert("live/".to_string(), 1);
+        sd.setup_insns(&insns);
+        assert_eq!(
+            sd.opcode_implementations[7],
+            Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH)
+        );
+        assert_eq!(
+            sd.opcode_implementations[8],
+            Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD)
+        );
+        assert_eq!(
+            sd.opcode_implementations[9],
+            Some(OPIMPL_TAG_GETFIELD_RAW_R)
+        );
+        assert_eq!(sd.opcode_implementations[1], None);
     }
 
     #[test]

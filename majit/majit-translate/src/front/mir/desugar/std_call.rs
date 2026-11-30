@@ -6057,68 +6057,6 @@ impl<'a> Lowering<'a> {
         Ok((base, field))
     }
 
-    /// `(ptr, meta)` of a fat `&dyn Trait` field: the ordinary field
-    /// read (`resolve_place`), then `FatData` / `FatMeta` of that same
-    /// descriptor (`pair_field_parts`; `rtuple.py` `TupleRepr`;
-    /// `rclass.py` `InstanceRepr.getfield` / `ClassRepr.getvtable`).
-    pub(in crate::front::mir) fn dyn_fat_field_parts(
-        &mut self,
-        mir_bb: usize,
-        place: &Place,
-    ) -> Result<Option<(Variable, Variable)>, LowerError> {
-        let PlaceKind::Projection(_, elem) = &place.kind else {
-            return Ok(None);
-        };
-        let is_field = matches!(
-            elem,
-            ProjectionElem::Tagged(v) if v.get("Field").is_some()
-        );
-        if !is_field {
-            return Ok(None);
-        }
-        let bb_id = self.emit_bb(mir_bb);
-        let ptr = self.resolve_place(mir_bb, place.clone())?;
-        let block = self.graph.block_mut(bb_id);
-        let Some(SpaceOperation {
-            result: Some(result),
-            kind:
-                OpKind::FieldRead {
-                    base,
-                    field,
-                    ty,
-                    pure,
-                },
-        }) = block.operations.last_mut()
-        else {
-            return Ok(None);
-        };
-        if *result != ptr {
-            return Ok(None);
-        }
-        let owner_declared_gc = field.owner_declared_gc;
-        *ty = fat_part_value_type(crate::model::VecFieldPart::FatData, owner_declared_gc);
-        *field = field
-            .clone()
-            .with_vec_part(crate::model::VecFieldPart::FatData);
-        let meta_ty = fat_part_value_type(crate::model::VecFieldPart::FatMeta, owner_declared_gc);
-        let meta_read = OpKind::FieldRead {
-            base: base.clone(),
-            field: field
-                .clone()
-                .with_vec_part(crate::model::VecFieldPart::FatMeta),
-            ty: meta_ty.clone(),
-            pure: *pure,
-        };
-        let meta = self
-            .graph
-            .alloc_value_var_with_type(fat_part_concretetype(&meta_ty));
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(meta.clone()),
-            kind: meta_read,
-        });
-        Ok(Some((ptr, meta)))
-    }
-
     fn emit_fat_pair_field_write(
         &mut self,
         mir_bb: usize,
@@ -8826,6 +8764,151 @@ impl<'a> Lowering<'a> {
             return false;
         };
         self.tyref_is_niche_option_ptr(&receiver_ty) && self.tyref_is_niche_option_ptr(dest_ty)
+    }
+
+    /// True when an `Option` payload is a string-family value (`String` /
+    /// `&str` / `Wtf8` / `PathBuf`) or a nested `Option` of one. Heap
+    /// `String` paints `Ref` (`option_niche_null_cast`) while the rtyper
+    /// annotates the payload FieldRead as `Str`, which is
+    /// `pairtype(SomeObject, SomeObject).union` of `Ref ∪ Str`.
+    fn option_as_ref_payload_is_string_family(&self, ty: &TyRef) -> bool {
+        let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, self.llbc) else {
+            return false;
+        };
+        let payload = self.tyref_peel_ref_to_pointee(&payload).unwrap_or(payload);
+        if tyref_is_string_value(&payload, self.llbc)
+            || tyref_is_cow_str(&payload, self.llbc)
+            || tyref_is_rust_heap_string(&payload, self.llbc)
+            || tyref_is_string_or_os_path_family(&payload, self.llbc)
+        {
+            return true;
+        }
+        crate::front::result_exc::tyref_is_option(&payload, self.llbc)
+            && self.option_as_ref_payload_is_string_family(&payload)
+    }
+
+    /// Tagged `Option<T>::as_ref` / `as_mut` → null-niche `Option<&T>`.
+    ///
+    /// `core::option::Option::as_ref` is an Opaque FunDecl (no unstructured
+    /// body), so `call.py guess_call_kind` residualizes it. A pointer-niche
+    /// receiver is identity ([`Self::is_option_value_identity`]). Int-bank
+    /// dest (`ty_is_raw_address`, `Option<&RawStruct>`) is
+    /// `rewrite_op_getsubstruct`. Ref-bank dest of a non-string payload is
+    /// the disc / payload / null diamond `lower_rbigint_option_as_deref`
+    /// already emits.
+    pub(in crate::front::mir) fn try_lower_tagged_option_as_ref(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+        dest_local: usize,
+        recv: Variable,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(false);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(false);
+        };
+        let np = fd.item_meta.name_path_str();
+        let Some(leaf) = np.rsplit("::").next() else {
+            return Ok(false);
+        };
+        if !matches!(leaf, "as_ref" | "as_mut") {
+            return Ok(false);
+        }
+        let receiver_is_option = first_arg_ty.is_some_and(|ty| {
+            crate::front::result_exc::tyref_is_option(ty, self.llbc)
+                || crate::front::result_exc::tyref_is_option_ref(ty, self.llbc)
+        });
+        if !receiver_is_option {
+            return Ok(false);
+        }
+        let Some(receiver_ty) = first_arg_ty.and_then(|ty| self.tyref_peel_ref_to_pointee(ty))
+        else {
+            return Ok(false);
+        };
+        if self.tyref_is_niche_option_ptr(&receiver_ty) {
+            return Ok(false);
+        }
+        if !self.tyref_is_niche_option_ptr(dest_ty) {
+            return Ok(false);
+        }
+        let Some((option_owner, some_owner, payload_ty)) =
+            self.resolve_option_consumer_owners(&receiver_ty)
+        else {
+            return Ok(false);
+        };
+        if self.option_as_ref_payload_is_string_family(&receiver_ty)
+            || self.option_as_ref_payload_is_string_family(dest_ty)
+        {
+            return Ok(false);
+        }
+        let take_addr = self.option_niche_is_int_bank(dest_ty);
+        if !take_addr {
+            let dest_vt = self.value_type_of(dest_ty);
+            if !matches!(
+                (&payload_ty, &dest_vt),
+                (ValueType::Ref(_), ValueType::Ref(_))
+            ) {
+                return Ok(false);
+            }
+        }
+        let some_ty = if take_addr {
+            ValueType::Int
+        } else {
+            payload_ty
+        };
+        let int_null = self.option_niche_int_null(dest_ty);
+        let null_cast = self.option_niche_null_cast(dest_ty);
+        let none_vsid = self.stamp_variant_vsid(&receiver_ty, "None");
+        let some_vsid = self.stamp_variant_vsid(&receiver_ty, "Some");
+        let bb_id = self.emit_bb(mir_bb);
+        let disc = emit_enum_disc_read(
+            &mut self.graph,
+            bb_id,
+            recv.clone(),
+            &option_owner,
+            none_vsid.or(some_vsid),
+        );
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            disc,
+            false,
+            false,
+            std::slice::from_ref(&recv),
+            &[],
+            |this, some_bb, mapped| {
+                if take_addr {
+                    emit_payload_addr(
+                        &mut this.graph,
+                        some_bb,
+                        mapped[0].clone(),
+                        &some_owner,
+                        some_vsid,
+                        some_ty.clone(),
+                    )
+                } else {
+                    emit_payload_read(
+                        &mut this.graph,
+                        some_bb,
+                        mapped[0].clone(),
+                        &some_owner,
+                        some_vsid,
+                        some_ty.clone(),
+                        false,
+                    )
+                }
+            },
+            |this, none_bb, _| {
+                emit_niche_null(&mut this.graph, none_bb, int_null.as_ref(), &null_cast)
+            },
+        )?;
+        Ok(true)
     }
 
     /// `alloc::fmt::format(args)` (the `format!` macro's String producer)

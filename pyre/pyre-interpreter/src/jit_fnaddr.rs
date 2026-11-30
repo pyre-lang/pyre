@@ -66,6 +66,9 @@ impl ResidualSlot for crate::objspace::descroperation::BinopDunder {}
 impl ResidualSlot for crate::objspace::descroperation::UnaryDunder {}
 impl ResidualSlot for crate::objspace::descroperation::SeqBase {}
 impl ResidualSlot for crate::objspace::descroperation::RepeatDunder {}
+/// `ContextSource` is a fieldless enum (`tyref_is_fieldless_enum_free`), so
+/// it fills one integer argument slot.
+impl ResidualSlot for crate::eval::ContextSource {}
 
 impl<T> ResidualSlot for &T {}
 impl<T> ResidualSlot for &mut T {}
@@ -222,10 +225,14 @@ extern "C" fn handle_alloc_error_word_jit_abi(layout: i64) {
     std::alloc::handle_alloc_error(layout);
 }
 
-/// Word ABI for `majit_gc::bh_probe_note_store(usize, usize, u32)`; the
+/// Word ABI for `majit_gc::bh_probe_note_gc_store(GCREF, usize, u32)`; the
 /// interpreter's traced frame-enter paths call it beside the write barrier.
-extern "C" fn bh_probe_note_store_word(obj: i64, offset: i64, site: i64) {
-    majit_gc::bh_probe_note_store(obj as usize, offset as usize, site as u32);
+extern "C" fn bh_probe_note_gc_store_word(obj: i64, offset: i64, site: i64) {
+    majit_gc::bh_probe_note_gc_store(
+        obj as usize as majit_gc::GCREF,
+        offset as usize,
+        site as u32,
+    );
 }
 
 /// One-word residual ABI for `w_list_pop_end`. Empty is NULL; the generated
@@ -734,6 +741,14 @@ extern "C" fn bh_w_type_is_cpython_immutabletype(w_type: i64) -> i64 {
     }
 }
 
+/// Widen the mutable instantiation flag just like the other type predicates.
+extern "C" fn bh_w_type_disallows_instantiation(w_type: i64) -> i64 {
+    let result = unsafe {
+        pyre_object::w_type_disallows_instantiation(w_type as usize as pyre_object::PyObjectRef)
+    };
+    result as i64
+}
+
 /// `w_type_get_flag_map_or_seq` returns `u8`. Residual calls read a whole word, so
 /// zero-extend it (`descr.py CallDescr.create_call_stub`).
 extern "C" fn bh_w_type_get_flag_map_or_seq(w_type: i64) -> i64 {
@@ -814,6 +829,32 @@ override_enum_arg!(
     MulPair,
     IMul
 );
+override_enum_arg!(
+    context_source_arg,
+    crate::eval::ContextSource,
+    GeneratorChain,
+    ResumedFrameOnly
+);
+
+/// Residual ABI for `eval::handle_exception_with_context`.
+/// `dont_look_inside` (`pyopcode.py handle_operation_error`) residual-calls
+/// it from `handle_exception`. `ContextSource` is a fieldless enum (one
+/// int slot) and the result is `bool`; the residual dispatcher reads a
+/// whole word (`descr.py CallDescr.create_call_stub`).
+extern "C" fn handle_exception_with_context_word(
+    frame: i64,
+    err: i64,
+    next_instr: i64,
+    context_source: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::handle_exception_with_context_word");
+    crate::eval::handle_exception_with_context(
+        unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) },
+        unsafe { &mut *(err as usize as *mut crate::PyError) },
+        unsafe { &mut *(next_instr as usize as *mut usize) },
+        context_source_arg(context_source),
+    ) as i64
+}
 
 macro_rules! override_call_stub {
     ($stub:ident, $helper:ident, $($arg:ident => $value:expr),+ $(,)?) => {
@@ -1084,6 +1125,18 @@ pub mod word_publish {
         /// See [`WordAbi::from_reg`].
         unsafe fn from_reg(reg: i64) -> Self {
             super::repeat_dunder_arg(reg)
+        }
+        fn into_reg(self) -> i64 {
+            self as i64
+        }
+    }
+    impl WordAbi for crate::eval::ContextSource {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            super::context_source_arg(reg)
         }
         fn into_reg(self) -> i64 {
             self as i64
@@ -2614,8 +2667,8 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     );
     cp3!(
         &mut entries,
-        "majit_gc::bh_probe_note_store",
-        bh_probe_note_store_word,
+        "majit_gc::bh_probe_note_gc_store",
+        bh_probe_note_gc_store_word,
     );
     // Residual `malloc_varsize` / `init_gc_object_immortal` leaves the
     // translator emits as `functionptr_with_external_name`. Publish the
@@ -3525,6 +3578,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::w_type_is_cpython_immutabletype",
         bh_w_type_is_cpython_immutabletype,
     );
+    // Mutable per-type instantiation flag; widen the boolean result.
+    cpa1!(
+        &mut entries,
+        "pyre_object::typeobject::w_type_disallows_instantiation",
+        "pyre_object::w_type_disallows_instantiation",
+        bh_w_type_disallows_instantiation,
+    );
     // `flag_map_or_seq` read for `is_iterable` / mapping checks; one-byte result widened.
     cpa1!(
         &mut entries,
@@ -3636,6 +3696,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::gc_roots::copy_object_slice_range_into_vec",
         "pyre_object::copy_object_slice_range_into_vec",
         pyre_object::gc_roots::copy_object_slice_range_into_vec_jit_abi,
+    );
+    // `pop_roots` into a `Vec` header: `(usize, &mut Vec<PyObjectRef>) -> ()`.
+    // `ResidualSlot` `impl<T> for &mut T` and `WordAbi` `impl<'a, T> for &'a mut T`
+    // already cover `&mut Vec`; no wrapper. `gc_roots` is not `#[jit_module]`,
+    // so this is not in `__majit_helper_trace_fnaddrs`.
+    pa2!(
+        &mut entries,
+        "pyre_object::gc_roots::shadow_stack_copy_range_into_vec",
+        "pyre_object::shadow_stack_copy_range_into_vec",
+        pyre_object::gc_roots::shadow_stack_copy_range_into_vec,
     );
     // `mark_prebuilt_roots_dirty` sets the static `PREBUILT_ROOTS_DIRTY` bit,
     // and `try_gc_add_root` dispatches the TLS `GC_ADD_ROOT_HOOK` — both through
@@ -4054,6 +4124,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::gc_hook::try_gc_alloc_nursery_raw",
         "pyre_object::try_gc_alloc_nursery_raw",
         pyre_object::gc_hook::try_gc_alloc_nursery_raw,
+    );
+    pa2!(
+        &mut entries,
+        "pyre_object::gc_hook::try_gc_alloc_collecting_raw",
+        "pyre_object::try_gc_alloc_collecting_raw",
+        pyre_object::gc_hook::try_gc_alloc_collecting_raw,
     );
     // `w_int_gc_alloc` is the collector-heap arm of `w_int_new`, reached from
     // inside a descended body whenever a fold boxes an int. Bind the
@@ -4541,6 +4617,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::eval::set_in_flight_exception",
         "pyre_interpreter::set_in_flight_exception",
         crate::eval::set_in_flight_exception,
+    );
+    // `handle_exception_with_context` is `dont_look_inside`; without a
+    // host address the residual from `handle_exception` stays a
+    // symbolic path. Bind the word-ABI bridge: enum discriminant in,
+    // bool widened to a word out (`CallDescr.create_call_stub`).
+    cpa4!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_exception_with_context",
+        "pyre_interpreter::handle_exception_with_context",
+        handle_exception_with_context_word,
     );
     // `mmap_type` / `cdata_bytes_object` residuals live on the optional-module
     // hook after those modules moved.
@@ -6455,99 +6541,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::dictmultiobject::w_dict_unicode_key_hash",
         "pyre_object::w_dict_unicode_key_hash",
         pyre_object::dictmultiobject::__majit_call_target_w_dict_unicode_key_hash,
-    );
-    // `_ll_dictnext` (`rordereddict.py`) residual: signed slot or -1.
-    // `support.py _ll_1_odictiter_next`. The trampoline is the word ABI
-    // `dont_look_inside` emits for each monomorphic storage.
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::object_dict_ll_dictnext",
-        "pyre_object::object_dict_ll_dictnext",
-        pyre_object::dictmultiobject::__majit_call_target_object_dict_ll_dictnext,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::int_dict_ll_dictnext",
-        "pyre_object::int_dict_ll_dictnext",
-        pyre_object::dictmultiobject::__majit_call_target_int_dict_ll_dictnext,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::bytes_dict_ll_dictnext",
-        "pyre_object::bytes_dict_ll_dictnext",
-        pyre_object::dictmultiobject::__majit_call_target_bytes_dict_ll_dictnext,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::identity_dict_ll_dictnext",
-        "pyre_object::identity_dict_ll_dictnext",
-        pyre_object::dictmultiobject::__majit_call_target_identity_dict_ll_dictnext,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::module_dict_ll_dictnext",
-        "pyre_object::module_dict_ll_dictnext",
-        pyre_object::dictmultiobject::__majit_call_target_module_dict_ll_dictnext,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::object_dict_live_key_obj",
-        "pyre_object::object_dict_live_key_obj",
-        pyre_object::dictmultiobject::__majit_call_target_object_dict_live_key_obj,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::object_dict_live_value",
-        "pyre_object::object_dict_live_value",
-        pyre_object::dictmultiobject::__majit_call_target_object_dict_live_value,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::int_dict_live_key",
-        "pyre_object::int_dict_live_key",
-        pyre_object::dictmultiobject::__majit_call_target_int_dict_live_key,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::int_dict_live_value",
-        "pyre_object::int_dict_live_value",
-        pyre_object::dictmultiobject::__majit_call_target_int_dict_live_value,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::bytes_dict_live_key",
-        "pyre_object::bytes_dict_live_key",
-        pyre_object::dictmultiobject::__majit_call_target_bytes_dict_live_key,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::bytes_dict_live_value",
-        "pyre_object::bytes_dict_live_value",
-        pyre_object::dictmultiobject::__majit_call_target_bytes_dict_live_value,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::identity_dict_live_key",
-        "pyre_object::identity_dict_live_key",
-        pyre_object::dictmultiobject::__majit_call_target_identity_dict_live_key,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::identity_dict_live_value",
-        "pyre_object::identity_dict_live_value",
-        pyre_object::dictmultiobject::__majit_call_target_identity_dict_live_value,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::module_dict_live_key_obj",
-        "pyre_object::module_dict_live_key_obj",
-        pyre_object::dictmultiobject::__majit_call_target_module_dict_live_key_obj,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dictmultiobject::module_dict_live_value",
-        "pyre_object::module_dict_live_value",
-        pyre_object::dictmultiobject::__majit_call_target_module_dict_live_value,
     );
     // A runtime-mutable global counter, not a build-time constant: bind the
     // read seam by address so the JIT calls it instead of folding whatever

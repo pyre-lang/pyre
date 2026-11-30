@@ -10217,6 +10217,21 @@ impl<'a> Lowering<'a> {
         let classdef_less =
             adt_node_class_root_identity(owner_node, self.llbc, self.tombstoned_leaves).is_none();
         if classdef_less {
+            // A GC intern field is a pointer the container holds
+            // (`InstanceRepr.getfield`), not `rewrite_op_getsubstruct`.
+            // Offset 0 of that field is the parent address, so
+            // `&(*tuple).0` of a boxed Result would alias the Tuple as
+            // the Result (`cast_ptr_to_int` of a GC pointer).
+            if container_declared_gc(
+                &place.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) == Some(true)
+            {
+                return None;
+            }
             let field_idx = field_projection_index(payload)?;
             let subst = adt_node_type_subst(owner_node, self.llbc);
             let subst = subst_bind_projected_field(
@@ -12037,6 +12052,10 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
 
+        if tyref_is_host_tagged_option_of_raw_ptr(dest_ty, self.llbc) {
+            emit_tagged_raw_option_field_writes(&mut self.graph, bb_id, base, field, value)?;
+            return Ok(());
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -15029,6 +15048,8 @@ impl<'a> Lowering<'a> {
                         || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty),
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
+                    tagged_raw_option: declared_ty
+                        .is_some_and(|ty| tyref_is_host_tagged_option_of_raw_ptr(ty, self.llbc)),
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
                         || field_ty == "*mut u8"
                         || field_ty == "*const u8",

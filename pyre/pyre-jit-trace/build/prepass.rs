@@ -38,7 +38,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v29";
+const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v30";
 /// Retained cache entries, per version. An entry measures ~36 MB -- 32 MB of
 /// it is `jit_metadata.json` -- so eight covers the configurations one checkout
 /// switches between (native/wasm × with/without `pyre-module`, across a few
@@ -299,11 +299,13 @@ fn space_cache_variant_qualname(key: pyre_interpreter::SpaceCacheClass) -> &'sta
 /// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
 /// Decodes the receiver cache PBC and its positional constant
 /// `SpaceCacheClass` key and returns the rustc value
-/// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as nested HostObjects
-/// (`description.py` `MemoDesc.pycall`). The live leaf is interned by the
-/// active bookkeeper using the enum field's declared type; the two Owned
-/// levels carry qualname-only classes and `specialize.py` `memo` rebinds them
-/// through `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
+/// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as Owned enum
+/// HostObjects around a `ConstValue::LLPtr` header
+/// (`description.py` `MemoDesc.pycall`; `lltype.py` `_ptrEntry`).
+/// The live leaf is interned by the active bookkeeper using the enum
+/// field's declared SomePtr; the two Owned levels carry qualname-only
+/// classes and `specialize.py` `memo` rebinds them through
+/// `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
 /// PREBUILT live address and are refused.
 fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
     use majit_translate::flowspace::model::{ConstValue, HostCall, HostObject};
@@ -336,23 +338,25 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
         let bk = majit_translate::annotator::bookkeeper::getbookkeeper()
             .ok_or_else(|| "specialize:memo host_call: no active bookkeeper".to_string())?;
         let leaf = bk
-            .intern_prebuilt_field(header, space_cache_variant_qualname(key), "__pos_0")
+            .intern_prebuilt_field_value(header, space_cache_variant_qualname(key), "__pos_0")
             .map_err(|err| format!("specialize:memo host_call: {err}"))?
             .ok_or_else(|| {
                 format!(
-                    "specialize:memo host_call: no ClassDef for {}.__pos_0",
+                    "specialize:memo host_call: no intern for {}.__pos_0",
                     space_cache_variant_qualname(key)
                 )
             })?;
-        for (name, field_addr) in inst.immortal_ptr_fields() {
-            let name = name.rsplit("::").next().expect("prebuilt field symbol");
-            bk.intern_prebuilt_ptr_field(&leaf, key.jit_ref_name(), name, field_addr)
-                .map_err(|err| format!("specialize:memo host_call: {err}"))?;
+        if let ConstValue::HostObject(host) = &leaf {
+            for (name, field_addr) in inst.immortal_ptr_fields() {
+                let name = name.rsplit("::").next().expect("prebuilt field symbol");
+                bk.intern_prebuilt_ptr_field(host, key.jit_ref_name(), name, field_addr)
+                    .map_err(|err| format!("specialize:memo host_call: {err}"))?;
+            }
         }
         let variant_cls = HostObject::new_class(space_cache_variant_qualname(key), Vec::new());
         let variant = HostObject::new_instance(variant_cls, Vec::new());
         variant
-            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .instance_set("__pos_0", leaf)
             .map_err(|e| format!("specialize:memo host_call variant __pos_0: {e:?}"))?;
         let ok_cls = HostObject::new_class("result::Result::Ok", Vec::new());
         let ok = HostObject::new_instance(ok_cls, Vec::new());
@@ -2962,12 +2966,17 @@ fn llbc_layout_sidecars() -> Vec<String> {
     if !majit_translate::layout::is_cross_target(&target, &host) {
         return Vec::new();
     }
-    // `pyre-jit` is absent: it has no sidecar (see the extraction driver's
-    // spec for why), so only the object model gets cross-target layouts.
-    // The naming convention lives in `majit_translate::layout` so it stays in
+    // `pyre-jit` has no sidecar (`extract-llbc.py` `layout_targets=()`):
+    // those types are the compiler's own data. Every other `LLBC_CRATES`
+    // member is the object model the walker reads, including
+    // `pyre-module` when that feature is on. Derived from `LLBC_CRATES`
+    // so a crate added there cannot miss its sidecar. The naming
+    // convention lives in `majit_translate::layout` so it stays in
     // lockstep with `auto_discover_workspace_llbc_paths`.
-    ["majit-rlib", "pyre-object", "pyre-interpreter"]
+    LLBC_CRATES
         .iter()
+        .copied()
+        .filter(|crate_name| *crate_name != "pyre-jit")
         .map(|crate_name| majit_translate::layout::layout_sidecar_filename(crate_name, &target))
         .collect()
 }

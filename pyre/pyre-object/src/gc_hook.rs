@@ -519,6 +519,30 @@ pub fn try_gc_alloc_collecting(type_id: u32, payload_size: usize) -> Option<GCRE
     Some(collecting(type_id, payload_size))
 }
 
+/// [`try_gc_alloc_nursery_raw`]'s collecting twin — `malloc_fixedsize`
+/// (`incminimark.py`) running `collect_and_reserve` when the nursery is full.
+///
+/// The two answer the same `null`-means-no-hook contract. This one collects,
+/// so a caller holds its roots in its own `push_roots` bracket across the call
+/// (`framework.py` `gct_fv_gc_malloc`).
+///
+/// Residualised (`@dont_look_inside`, `rlib/jit.py`) for the same reason as its
+/// twin: the hook dispatch is process-global state the trace carries nothing by
+/// recording.
+#[majit_macros::dont_look_inside]
+pub fn try_gc_alloc_collecting_raw(type_id: u32, payload_size: usize) -> GCREF {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if !hook_test_effects_visible() {
+        return core::ptr::null_mut();
+    }
+    if GC_ALLOC_COLLECTING_HOOK.get().is_some() {
+        assert_gil_held_for_alloc();
+    }
+    GcAllocOutcome::from_hook(try_gc_alloc_collecting(type_id, payload_size))
+        .allocated_or_raise()
+        .unwrap_or(core::ptr::null_mut())
+}
+
 /// Signature of the host-side collection callback. Used by
 /// `pypy/module/gc/interp_gc.py collect` ports — i.e. user-level
 /// `gc.collect(n)` reaches the live GC through this hook, carrying the

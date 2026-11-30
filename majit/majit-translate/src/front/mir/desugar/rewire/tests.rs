@@ -1770,3 +1770,85 @@ fn format_obj_name_and_then_join_is_a_result() {
         "{name}: text_wtf8_w catch link must reach the \"?\" path"
     );
 }
+
+fn scalar_aggregate_field(name: &str) -> super::AggregateField {
+    super::AggregateField {
+        name: name.to_string(),
+        void: false,
+        harvested_llptr: None,
+        narrow_root: None,
+        window: false,
+        dyn_fat: false,
+        tagged_raw_option: false,
+        raw_u8: false,
+        str_value: false,
+        list_of_str: false,
+        raw_owned_root: None,
+        owner_root: None,
+        cell_address: false,
+        peeled_shared_primitive: false,
+        by_value_struct: None,
+    }
+}
+
+#[test]
+fn emit_aggregate_ctor_splits_tagged_raw_option_field() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_raw_option_ctor");
+    let block = graph.startblock;
+    let w_type = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("w_type");
+    let w_value = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("w_value");
+    let none = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("none");
+    let mut traceback = scalar_aggregate_field("_application_traceback");
+    traceback.tagged_raw_option = true;
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(
+            vec!["error".into()],
+            "ExceptionNormalization",
+        ),
+        result_owner: "error::ExceptionNormalization".into(),
+        owner_id: None,
+        owner_path: vec!["error".into()],
+        ctor_name: "ExceptionNormalization".into(),
+        fields: vec![
+            scalar_aggregate_field("w_type"),
+            scalar_aggregate_field("w_value"),
+            traceback,
+        ],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[w_type, w_value, none]).expect("ctor");
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. } => Some((field.name.as_str(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes.iter().any(
+            |(name, ty)| *name == "_application_traceback.__discriminant" && *ty == ValueType::Int
+        ),
+        "discriminant write: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| *name == "_application_traceback" && matches!(ty, ValueType::Ref(_))),
+        "payload write: {writes:?}"
+    );
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|(name, _)| name.contains("application_traceback"))
+            .count(),
+        2
+    );
+}

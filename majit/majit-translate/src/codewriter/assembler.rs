@@ -6808,6 +6808,51 @@ fn bh_nested_struct_to_flatten(cc: &CallControl, type_str: &str) -> bool {
     !crate::vec_layout::field_layout_is_inline_vec(type_str) && cc.is_known_struct(type_str)
 }
 
+fn bh_push_tagged_raw_option_specs(
+    specs: &mut Vec<crate::jitcode::BhFieldSpec>,
+    root_owner: &str,
+    field_prefix: &str,
+    field_name: &str,
+    field_offset: usize,
+    is_immutable: bool,
+    is_quasi: bool,
+    is_atomic: bool,
+) {
+    let word = crate::layout::target_word_size();
+    let disc_name = crate::front::mir::tagged_raw_option_disc_field_name(field_name);
+    for (name, offset, field_type, field_flag) in [
+        (
+            disc_name.as_str(),
+            field_offset,
+            majit_ir::value::Type::Int,
+            majit_ir::descr::ArrayFlag::Signed,
+        ),
+        (
+            field_name,
+            field_offset + word,
+            majit_ir::value::Type::Ref,
+            majit_ir::descr::ArrayFlag::Pointer,
+        ),
+    ] {
+        let index_in_parent = specs.len();
+        let field_key = format!("{field_prefix}{name}");
+        specs.push(bh_field_spec_from_parts(
+            index_in_parent as u32,
+            root_owner,
+            &field_key,
+            offset,
+            word,
+            field_type,
+            field_flag,
+            is_immutable,
+            is_quasi,
+            index_in_parent,
+            is_quasi && is_atomic,
+            is_quasi && is_atomic,
+        ));
+    }
+}
+
 /// Build the variant-owned portion of the explicit `Result<T, PyError>` /
 /// `Option<T>` shell.  The front end deliberately represents these as one
 /// inherited tag word followed by one-word payload fields (`front/mir.rs`'s
@@ -6927,6 +6972,29 @@ fn bh_all_field_specs_for_struct_into(
             {
                 continue;
             }
+            let row_ty = entries
+                .iter()
+                .find(|row| row.name == fl.name)
+                .map(|row| row.ty.as_str());
+            if fl.flag == majit_ir::descr::ArrayFlag::Struct
+                && fl.size > crate::layout::target_word_size()
+                && row_ty.is_some_and(crate::front::result_exc::option_of_thin_raw_ptr_spelling)
+            {
+                let is_atomic = entries
+                    .iter()
+                    .any(|row| row.is_atomic && row.name == fl.name);
+                bh_push_tagged_raw_option_specs(
+                    specs,
+                    root_owner,
+                    field_prefix,
+                    &fl.name,
+                    base_offset + fl.offset,
+                    fl.is_immutable(),
+                    fl.is_quasi_immutable(),
+                    is_atomic,
+                );
+                continue;
+            }
             if fl.flag == majit_ir::descr::ArrayFlag::Struct {
                 // `heaptracker.py:68-69 isinstance(FIELD, lltype.Struct):
                 //  all_fielddescrs(gccache, FIELD, only_gc, res, get_field_descr)`.
@@ -7025,6 +7093,22 @@ fn bh_all_field_specs_for_struct_into(
         }
         if !is_skipped_field {
             if field_flag == majit_ir::descr::ArrayFlag::Struct
+                && field_size > crate::layout::target_word_size()
+                && crate::front::result_exc::option_of_thin_raw_ptr_spelling(field_type_str)
+            {
+                let rank = cc.field_immutability(Some(owner), field_name);
+                let is_quasi = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
+                bh_push_tagged_raw_option_specs(
+                    specs,
+                    root_owner,
+                    field_prefix,
+                    field_name,
+                    base_offset + offset,
+                    rank.is_some(),
+                    is_quasi,
+                    is_quasi && row.is_atomic,
+                );
+            } else if field_flag == majit_ir::descr::ArrayFlag::Struct
                 && bh_nested_struct_to_flatten(cc, field_type_str)
             {
                 // `heaptracker.py` recursive flatten for nested structs.
@@ -8391,6 +8475,60 @@ mod tests {
                 .any(|k| k == "ob_header.ob_type" || k == "ob_type"),
             "first-field-chain typeptr stays out of flatten: {float_keys:?}"
         );
+    }
+
+    /// A host-tagged `Option<*mut T>` field is two word descrs, never a
+    /// single-register store wider than a word.
+    #[test]
+    fn flatten_splits_tagged_raw_option_field_into_word_leaves() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "error::ExceptionNormalization".to_string(),
+            vec![
+                ("w_type".to_string(), "*mut PyObject".to_string()),
+                ("w_value".to_string(), "*mut PyObject".to_string()),
+                (
+                    "_application_traceback".to_string(),
+                    "core::option::Option<*mut PyObject>".to_string(),
+                ),
+            ],
+        );
+        cc.set_struct_fields(fields);
+
+        let specs = bh_all_field_specs_for_struct(&cc, "error::ExceptionNormalization");
+        let word = crate::layout::target_word_size();
+        assert!(
+            specs.iter().all(|spec| spec.field_size <= word),
+            "no single-register store wider than a word: {:?}",
+            specs
+                .iter()
+                .map(|s| (s.field_key().to_string(), s.field_size))
+                .collect::<Vec<_>>()
+        );
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter()
+                .any(|k| k == "_application_traceback.__discriminant"),
+            "discriminant leaf: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "_application_traceback"),
+            "payload leaf: {keys:?}"
+        );
+        let disc = specs
+            .iter()
+            .find(|s| s.field_key() == "_application_traceback.__discriminant")
+            .expect("disc");
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "_application_traceback")
+            .expect("payload");
+        assert_eq!(disc.field_size, word);
+        assert_eq!(disc.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_size, word);
+        assert_eq!(payload.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(payload.offset, disc.offset + word);
     }
 
     /// `descr.py get_type_flag` of the canonical RustVec header-pointer

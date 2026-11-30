@@ -3054,10 +3054,33 @@ fn dependency_tracker_joins_member_reached_after_it_left() {
     let r = t
         .leave_with(DescentBlockerSummary::default())
         .expect("outermost completes");
-    let mut members = t.members[r].clone();
+    let mut members = t.members_of(r).to_vec();
     members.sort_unstable();
     assert_eq!(members, vec![0, 1, 2]);
     assert_eq!(t.find(2), t.find(0));
+}
+
+/// Two roots that both `inline_call` the same leaf: the first fill publishes
+/// the leaf, and the second fill must not decode it again.
+#[test]
+fn descent_blocker_two_roots_sharing_a_callee_scan_once() {
+    use super::inline_call::{
+        CountingDescentBodies, DependencyTracker, DescentBodies, analyze_direct_call_in,
+    };
+    let mut root = inline_call_with_descr(0);
+    root.extend(void_return());
+    let callee = void_return();
+    let bodies = CountingDescentBodies::new(
+        vec![root.clone(), root, callee],
+        vec![vec![Some(2)], vec![Some(2)], vec![]],
+    );
+    let first = analyze_direct_call_in(0, &mut DependencyTracker::with_len(3), &bodies);
+    let second = analyze_direct_call_in(1, &mut DependencyTracker::with_len(3), &bodies);
+    assert_eq!(first, second);
+    assert_eq!(bodies.scan_count(0), 1);
+    assert_eq!(bodies.scan_count(1), 1);
+    assert_eq!(bodies.scan_count(2), 1);
+    assert_eq!(DescentBodies::summary_if_computed(&bodies, 2), Some(first));
 }
 
 #[test]
@@ -31639,6 +31662,29 @@ fn residual_call_refused_up_front_records_exc_materialize_may_force_in_transpare
     assert_eq!(
         refused, None,
         "pyerror_to_exc_object must record inside a transparent helper: {refused:?}"
+    );
+}
+
+#[test]
+fn residual_call_refused_up_front_records_filter_portal_residual_in_transparent_helper() {
+    // `W_Filter.next_w` residual of `_filter_jitdriver`. `do_recursive_call`
+    // records that portal call from a helper MIFrame; the ABI wrapper is
+    // the codewriter's residual of the same call.
+    let addr = pyre_interpreter::jit_trace_fnaddrs()
+        .into_iter()
+        .find(|(path, _)| path.ends_with("filter_jitdriver_jit_abi"))
+        .map(|(_, addr)| addr)
+        .expect("filter_jitdriver_jit_abi is published");
+    let refused = residual_call_refused_up_front_probe_at(
+        majit_ir::OpCode::CallMayForceR,
+        majit_ir::ExtraEffect::RandomEffects,
+        true,
+        true,
+        addr,
+    );
+    assert_eq!(
+        refused, None,
+        "filter portal residual must record inside a transparent helper: {refused:?}"
     );
 }
 

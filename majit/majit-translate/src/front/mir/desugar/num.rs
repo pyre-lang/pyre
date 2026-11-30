@@ -1615,6 +1615,7 @@ impl<'a> Lowering<'a> {
                     narrow_root: None,
                     window: false,
                     dyn_fat: false,
+                    tagged_raw_option: false,
                     raw_u8: false,
                     str_value: false,
                     list_of_str: false,
