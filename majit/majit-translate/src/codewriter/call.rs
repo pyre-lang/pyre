@@ -13031,8 +13031,16 @@ impl CallControl {
     /// `call.py getcalldescr` reads `FUNC.RESULT`, including the pointee's
     /// `_gckind`. A frontend `ref` token also needs its declared class root
     /// to distinguish a raw Struct pointer from a GC reference.
+    /// Look-inside aggregate graphs leave `return_type` unstamped
+    /// (`func_result_kind` follows the CFG) while `residual_return_type`
+    /// still holds the FUNC.RESULT token; fall back the same way
+    /// [`Self::declared_result_argclass`] does so a Void-stamped dest
+    /// (`rpbc.py SingleFrozenPBCRepr`) still sees the native Ref RESULT.
     fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
-        let declared = graph.return_type.as_ref()?;
+        let declared = graph
+            .return_type
+            .as_ref()
+            .or(graph.residual_return_type.as_ref())?;
         self.declared_graph_result_type_of(graph, declared)
     }
 
@@ -16518,10 +16526,12 @@ impl CallControl {
                     // call.py `getcalldescr`: RESULT != FUNC.RESULT raises.
                     // `return_type` stays `None` for ordinary aggregate fns
                     // (`front::mir` leaves the Charon `TyRef::Deduplicated`
-                    // unresolved). That absence is not `lltype.Void`; treating
-                    // it as Void panics `compare_slot_rest` (call result `Ref`,
-                    // stamp missing). Unit and scalar stamps, when present,
-                    // are checked.
+                    // unresolved). `declared_graph_result_type` then reads
+                    // `residual_return_type` (`FUNC.RESULT`). Absence of
+                    // both is not `lltype.Void`; treating that as Void
+                    // panics `compare_slot_rest` (call result `Ref`, stamp
+                    // missing). Unit, scalar, and residual stamps, when
+                    // present, are checked.
                     // `Result<T, E>` is the success type `T` (`FUNC.RESULT`).
                     if let Some(expected_result) = self.declared_graph_result_type(&graph)
                         && result_type != expected_result
@@ -16554,11 +16564,12 @@ impl CallControl {
                              kinds {arg_types:?}",
                         );
                     }
-                    // Same conditional as the Direct arm: an unstamped
-                    // `return_type` is not `FUNC.RESULT`. Ordinary aggregate
-                    // graphs and the prebuilt eval hook (`register_eval_override`,
-                    // `plain_eval_fn_addr`) stay unstamped; mapping that
-                    // absence to `Void` disagrees with the call's `Ref`.
+                    // Same conditional as the Direct arm: absence of both
+                    // `return_type` and `residual_return_type` is not
+                    // `FUNC.RESULT`. Ordinary aggregate graphs and the
+                    // prebuilt eval hook (`register_eval_override`,
+                    // `plain_eval_fn_addr`) stay unstamped on
+                    // `return_type`; the residual token is FUNC.RESULT.
                     if let Some(expected_result) = self.declared_graph_result_type(&witness_graph)
                         && result_type != expected_result
                     {
@@ -19269,6 +19280,24 @@ pub(crate) fn get_type_flag_known(
                 crate::layout::target_word_size(),
             )
         }
+        // `RustVecRepr`: `Option` of a one-word-item Vec is the nullable
+        // header address (`None` is 0). `descr.py get_type_flag` of that
+        // raw Ptr is FLAG_UNSIGNED. Qualified
+        // `core::option::Option<Vec<…>>` misses the `Option<` prefix the
+        // same way `core::option::Option<*mut T>` did, and must not fall
+        // through to FLAG_STRUCT of the host 24-byte niche.
+        s if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+            s,
+            crate::layout::target_word_size(),
+        )
+        .is_some() =>
+        {
+            (
+                ArrayFlag::Unsigned,
+                majit_ir::value::Type::Int,
+                crate::layout::target_word_size(),
+            )
+        }
         // A `&dyn Trait` / `Box<dyn Trait>` field is two words: the data
         // pointer and the vtable (metadata) pointer. A one-word descr would
         // keep only the data word, and `ptr_metadata` would then load a
@@ -19297,6 +19326,20 @@ pub(crate) fn get_type_flag_known(
         // `Option<Never>` / `Option<Infallible>` is Void;
         // `Option<*const T>` keeps FLAG_POINTER (`get_type_flag`).
         s if type_str_leaf_is_void_zst(s) => (ArrayFlag::Void, majit_ir::value::Type::Void, 0),
+        // Host `Option<*mut T>` of a thin ADT pointer is a tagged two-word
+        // enum. Unqualified `Option<` stays the one-word overlay
+        // (`FrameAnchor` is spelled `Option<*mut PyFrame>`). Qualified
+        // `core::option::Option<*mut T>` missed that arm and became a
+        // 16-byte Int store of one pointer word.
+        s if crate::front::result_exc::option_of_thin_raw_ptr_spelling(s)
+            && !s.starts_with("Option<") =>
+        {
+            (
+                ArrayFlag::Struct,
+                majit_ir::value::Type::Int,
+                2 * crate::layout::target_word_size(),
+            )
+        }
         // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
         s if s.starts_with('&')
             || s.starts_with("Box<")
@@ -23303,6 +23346,76 @@ mod tests {
             .expect("len");
         assert_eq!(len.flag, ArrayFlag::Unsigned);
         assert_eq!(len.size, word);
+    }
+
+    /// Charon host offsets of `Arguments` keep `keyword_names_w` at 24
+    /// when the classified field is the one-word header address. The
+    /// sequential pack of three 8-byte words would place the bools at 24.
+    #[test]
+    fn apply_exact_layout_keeps_option_of_rust_vec_at_host_offsets() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let rows = [
+            ("arguments_w".into(), "Vec<PyObjectRef>".into()),
+            (
+                "keyword_names_w".into(),
+                "core::option::Option<alloc::vec::Vec<PyObjectRef>>".into(),
+            ),
+            (
+                "keywords_w".into(),
+                "core::option::Option<alloc::vec::Vec<PyObjectRef>>".into(),
+            ),
+            ("has_keywords".into(), "bool".into()),
+            ("has_starstar".into(), "bool".into()),
+        ];
+        let empty_known = std::collections::HashSet::new();
+        let empty_sizes = std::collections::HashMap::new();
+        let mut layout = StructLayout::from_type_strings(
+            &rows,
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        layout.apply_exact_layout(
+            &rows,
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [
+                    ("arguments_w".to_string(), 0u64),
+                    ("keyword_names_w".to_string(), 24),
+                    ("keywords_w".to_string(), 48),
+                    ("has_keywords".to_string(), 72),
+                    ("has_starstar".to_string(), 73),
+                ],
+            )),
+            Some(80),
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        let field = |name: &str| {
+            layout
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let names = field("keyword_names_w");
+        assert_eq!(names.offset, 24);
+        assert_eq!(names.size, word);
+        assert_eq!(names.flag, ArrayFlag::Unsigned);
+        assert_eq!(names.field_type, majit_ir::value::Type::Int);
+        let keywords = field("keywords_w");
+        assert_eq!(keywords.offset, 48);
+        assert_eq!(keywords.size, word);
+        assert_eq!(keywords.flag, ArrayFlag::Unsigned);
+        let has_keywords = field("has_keywords");
+        assert_eq!(has_keywords.offset, 72);
+        assert_eq!(layout.size, 80);
     }
 
     /// `char` is `lltype.UniChar`: unsigned, int-banked, 4 bytes.
@@ -32151,6 +32264,11 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_argclass(&path), Some('r'));
         assert_eq!(cc.calldescr_abi_for_path(&path), Some("ww>w".into()));
+        assert_eq!(
+            cc.declared_result_type_for_target(&CallTarget::function_path(["str_repeat"])),
+            Some(Type::Ref),
+            "unstamped return_type still publishes residual FUNC.RESULT"
+        );
 
         let none_path = CallPath::from_segments(["unstamped_no_result"]);
         cc.register_function_graph(none_path.clone(), simple_graph("unstamped_no_result"));
@@ -36022,6 +36140,36 @@ mod tests {
         assert_eq!(ptr_ty, Type::Ref);
     }
 
+    /// Unqualified `Option<*mut T>` stays the one-word overlay. Qualified
+    /// `core::option::Option<*mut T>` is the host-tagged two-word enum.
+    #[test]
+    fn get_type_flag_qualified_option_of_thin_raw_ptr_is_two_word_struct() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let overlay = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(
+            get_type_flag_known("Option<*mut PyObject>", &empty),
+            Some(overlay)
+        );
+        assert_eq!(
+            get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
+            Some(overlay)
+        );
+        let tagged = (ArrayFlag::Struct, Type::Int, 2 * word);
+        assert_eq!(
+            get_type_flag_known("core::option::Option<*mut PyObject>", &empty),
+            Some(tagged)
+        );
+        assert_eq!(
+            get_type_flag_known("option::Option<*mut object::PyObject>", &empty),
+            Some(tagged)
+        );
+        assert!(get_type_flag_known("core::option::Option<*mut u8>", &empty).is_none());
+    }
+
     /// A one-word-item Vec field is `Ptr(Struct(raw) "RustVec")`
     /// (`rrustvec.rs rust_vec_lltype`). `descr.py get_type_flag` of a raw
     /// Ptr is FLAG_UNSIGNED; the header address is int-banked, one word.
@@ -36042,6 +36190,36 @@ mod tests {
                 "{spelling}"
             );
         }
+    }
+
+    /// `Option` of a one-word-item Vec is the nullable `RustVec` header
+    /// address. Qualified `core::option::Option<Vec<…>>` misses the
+    /// `Option<` prefix the same way `core::option::Option<*mut T>` did.
+    /// `Option<Vec<ObjectRef>>` stays the one-word overlay.
+    #[test]
+    fn option_of_rust_vec_is_int_banked_header_address() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let expected = (ArrayFlag::Unsigned, Type::Int, word);
+        let empty = HashSet::new();
+        for spelling in [
+            "Option<Vec<PyObjectRef>>",
+            "core::option::Option<alloc::vec::Vec<PyObjectRef>>",
+            "option::Option<Vec<PyObjectRef>>",
+        ] {
+            assert_eq!(
+                get_type_flag_known(spelling, &empty),
+                Some(expected),
+                "{spelling}"
+            );
+            assert_eq!(get_type_flag(spelling, &empty), expected, "{spelling}");
+        }
+        assert_eq!(
+            get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
+            Some((ArrayFlag::Pointer, Type::Ref, word))
+        );
     }
 
     /// `StructLayout::from_type_strings` / `fielddescrof` consume the

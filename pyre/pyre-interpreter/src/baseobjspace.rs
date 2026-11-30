@@ -13204,12 +13204,24 @@ pub(crate) unsafe fn lookup_in_type_where_wtf8(
 /// bake a type-dict resident as a constant ask this and decline when the
 /// resident is a `MutableCell`: an in-place cell write does not move
 /// `_version_tag`, so the unwrapped snapshot would go stale.
+///
+/// `mapdict.py` reads this entry as `_pure_lookup_where_with_method_cache`
+/// (`_, w_descr = ...`). The interpreter probes
+/// [`_cached_lookup_where_name`] with the borrowed WTF-8 name; the JIT
+/// residual is the elidable STR projection, the same split
+/// [`lookup_in_type_where_wtf8`] uses. The pair-returning cache reader is
+/// not a residual (`descr.py` `CallDescr.create_call_stub` is one register).
 pub(crate) unsafe fn type_attr_stored(w_type: PyObjectRef, name: &Wtf8) -> Option<PyObjectRef> {
     let version_tag = unsafe { w_type_version_tag(w_type) };
     if version_tag == 0 {
         return unsafe { lookup_where_wtf8(w_type, name) }.map(|(_, value)| value);
     }
-    let value = unsafe { _cached_lookup_where_name(w_type, name, version_tag) }.1;
+    if !majit_metainterp::jit::we_are_jitted() {
+        let value = unsafe { _cached_lookup_where_name(w_type, name, version_tag) }.1;
+        return if value.is_null() { None } else { Some(value) };
+    }
+    let name_str = pyre_object::unicodeobject::prebuilt_wtf8_storage(name);
+    let value = unsafe { _pure_lookup_where_with_method_cache(w_type, name_str, version_tag) };
     if value.is_null() { None } else { Some(value) }
 }
 

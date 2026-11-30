@@ -191,6 +191,16 @@ pub fn rust_vec_item_kind_for_spelling(ty: &str, word: usize) -> Option<VecItemK
     vec_item_kind_for_spelling(item, word)
 }
 
+/// Item kind of `Option<Vec<T>>` whose `Vec` items are one word, or `None`.
+///
+/// A one-word-item `Vec` is `Ptr(Struct(raw) "RustVec")`
+/// (`rrustvec.rs rust_vec_lltype`); `descr.py get_type_flag` of that raw
+/// Ptr is `FLAG_UNSIGNED`. `Option` of the header is the nullable
+/// header address (`None` is integer 0), the same int-banked word.
+pub fn option_of_rust_vec_item_kind_for_spelling(ty: &str, word: usize) -> Option<VecItemKind> {
+    rust_vec_item_kind_for_spelling(crate::descr::option_payload_spelling(ty)?, word)
+}
+
 /// The item spelling of a slice spelling `[item]`, behind any `&` / `&mut `
 /// borrow or `*mut ` / `*const ` raw pointer, all of which are the same
 /// `(ptr, len)` pair. A fixed-size array `[item; N]` is not a slice.
@@ -827,6 +837,48 @@ mod tests {
         );
         assert_eq!(rust_vec_item_kind_for_spelling("Vec<String>", 8), None);
         assert_eq!(rust_vec_item_kind_for_spelling("[usize]", 8), None);
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling(
+                "core::option::Option<alloc::vec::Vec<PyObjectRef>>",
+                8
+            ),
+            Some(VecItemKind::Ref)
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("Option<Vec<PyObjectRef>>", 8),
+            Some(VecItemKind::Ref)
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("Option<Vec<ObjectRef>>", 8),
+            None
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("Option<*mut PyObject>", 8),
+            None
+        );
+    }
+
+    #[test]
+    fn option_of_rust_vec_item_kind_is_one_word_vec_payload() {
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling(
+                "core::option::Option<alloc::vec::Vec<PyObjectRef>>",
+                8
+            ),
+            Some(VecItemKind::Ref)
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("Option<Vec<PyObjectRef>>", 8),
+            Some(VecItemKind::Ref)
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("Option<Vec<ObjectRef>>", 8),
+            None
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("Option<*mut PyObject>", 8),
+            None
+        );
     }
 
     #[test]

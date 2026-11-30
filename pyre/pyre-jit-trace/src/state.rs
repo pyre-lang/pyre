@@ -965,8 +965,7 @@ pub fn ensure_build_time_jitcode_at(index: usize) -> Option<std::sync::Arc<crate
         return Some(payload);
     }
 
-    let canonical = crate::jitcode_runtime::get_jitcode_by_index(index)?;
-    let runtime = majit_metainterp::JitCode::from_canonical((*canonical).clone());
+    let runtime = crate::jitcode_runtime::get_runtime_jitcode_by_index(index)?;
     // Assembler `has_abort_flag` is not serialized on frozen helper
     // JitCode. Scan the body so the published flag matches `abort/`
     // in the bytecode (`ssa_emitter.rs` `has_abort_flag`). Capture
@@ -976,7 +975,7 @@ pub fn ensure_build_time_jitcode_at(index: usize) -> Option<std::sync::Arc<crate
     let has_abort =
         crate::jitcode_runtime::decoded_ops(runtime.code.as_slice()).any(|op| op.opname == "abort");
     let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
-        std::sync::Arc::new(runtime),
+        runtime,
         std::ptr::null(),
         has_abort,
     ));
@@ -1782,7 +1781,6 @@ fn walk_jitcode_constant_pool(
     let Some(jc) = sd.jitcodes.get(jitcode_index) else {
         return;
     };
-    let pool_len = jc.payload.jitcode.constants_r.len();
     // The pool cell, not a copy of it. Upstream reaches a run-time write into
     // a prebuilt structure through the write barrier —
     // `_remember_young_pointer_inlined` puts the written-to object on
@@ -1808,16 +1806,7 @@ fn walk_jitcode_constant_pool(
     // `seed_major_root` reject them before any deref, which is what makes
     // handing them the whole pool safe; a fast path that pre-filtered the
     // slots would have to reproduce those gates.
-    let pool = jc.payload.jitcode.constants_r.as_slice();
-    for pool_slot in 0..pool_len {
-        let cell = &pool[pool_slot];
-        let mut gcref = majit_ir::GcRef(cell.get() as usize);
-        let before = gcref.0;
-        visitor(&mut gcref);
-        if gcref.0 != before {
-            cell.set(gcref.0 as i64);
-        }
-    }
+    jc.payload.jitcode.walk_constants_r_slots(visitor);
     // Operand-stack Ref constants captured at codewrite
     // (`const_ref_slots_at_pc`). They are the same GCREFs `constants_r`
     // holds, stored again for registerless rematerialize. A raw `i64`
@@ -1846,12 +1835,7 @@ fn walk_const_ref_slot_table(
 ) {
     for (_off, slots) in table {
         for (_slot, cell) in slots {
-            let mut gcref = majit_ir::GcRef(cell.get() as usize);
-            let before = gcref.0;
-            visitor(&mut gcref);
-            if gcref.0 != before {
-                cell.set(gcref.0 as i64);
-            }
+            cell.walk_as_gcref(visitor);
         }
     }
 }
@@ -8327,6 +8311,9 @@ impl PyreSym {
             |v| ctx.const_int(v),
         );
         // Each slot is read right before its `ConstPtr` is minted (`MIFrame.copy_constants`).
+        // `JitCode.constants_r` is a GC field: intern may collect, so pin the
+        // pool (`shadowstack.py` `push_roots` / `id_or_identityhash`).
+        let _constants_r_root = runtime_jc.pin_constants_r();
         let box_indexes = jc.payload.const_r_box_indexes();
         copy_constants(
             &mut self.registers_r,

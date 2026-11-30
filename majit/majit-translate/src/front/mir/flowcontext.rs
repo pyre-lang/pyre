@@ -864,6 +864,44 @@ pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) return_merge: InteriorMerge,
 }
 
+/// Two startblock Inputs for a residual tagged `Option<*mut T>` formal:
+/// discriminant then payload (`descr.py get_call_descr` one register per
+/// lltype word). The MIR local binds the payload (niched overlay).
+fn emit_tagged_raw_option_startblock_inputs(
+    graph: &mut FunctionGraph,
+    input_ops: &mut Vec<SpaceOperation>,
+    startblock_args: &mut Vec<Variable>,
+    name: &str,
+    local_index: usize,
+    payload: Variable,
+    payload_ty: ValueType,
+    payload_class_root: Option<String>,
+) {
+    let disc = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    let disc_name = format!("{name}__discriminant");
+    graph.name_value_var(&disc, disc_name.clone());
+    input_ops.push(SpaceOperation {
+        result: Some(disc.clone()),
+        kind: OpKind::Input {
+            name: disc_name,
+            ty: ValueType::Int,
+            class_root: None,
+            param: Some(crate::model::InputParam::TaggedOptionDisc(local_index)),
+        },
+    });
+    startblock_args.push(disc);
+    input_ops.push(SpaceOperation {
+        result: Some(payload.clone()),
+        kind: OpKind::Input {
+            name: name.to_string(),
+            ty: payload_ty,
+            class_root: payload_class_root,
+            param: Some(crate::model::InputParam::TaggedOptionPayload(local_index)),
+        },
+    });
+    startblock_args.push(payload);
+}
+
 /// `PyGraph.__init__` (`flowspace/pygraph.py`): the startblock of a
 /// declared function, one named inputarg per formal parameter, built from
 /// the code object's locals alone. Returns the local-to-Variable table
@@ -883,6 +921,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     block_u8: &[bool],
     error_carrier: crate::ErrorCarrierSpec<'_>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+    split_tagged_raw_option: bool,
 ) -> Vec<Option<Variable>> {
     let n_locals = locals.locals.len();
     let mut local_var: Vec<Option<Variable>> = vec![None; n_locals];
@@ -921,6 +960,11 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     // the length, the two words the fat reference arrives in.
     let mut startblock_args: Vec<Variable> = Vec::with_capacity(arg_count);
     let mut input_ops: Vec<SpaceOperation> = Vec::with_capacity(arg_count);
+    let trampoline_tagged = if split_tagged_raw_option {
+        tagged_formals_from_call_target_trampoline_leaf(llbc, &graph.name, arg_count)
+    } else {
+        Vec::new()
+    };
     for (i, (local, slot)) in locals
         .locals
         .iter()
@@ -1182,6 +1226,23 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         };
         if class_root.as_deref() == Some("CCHARP") {
             stamp_as_ccharp(&var);
+        }
+        if split_tagged_raw_option
+            && len_slot.is_none()
+            && (tyref_is_host_tagged_option_of_raw_ptr(&local.ty, llbc)
+                || trampoline_tagged.get(i - 1).copied().unwrap_or(false))
+        {
+            emit_tagged_raw_option_startblock_inputs(
+                graph,
+                &mut input_ops,
+                &mut startblock_args,
+                &name,
+                i,
+                var,
+                ty,
+                class_root,
+            );
+            continue;
         }
         let param = if len_slot.is_some() {
             crate::model::InputParam::Data(i)
@@ -1901,6 +1962,11 @@ impl<'a> Lowering<'a> {
         let mut startblock_args: Vec<Variable> = Vec::with_capacity(arg_count);
         let mut input_ops: Vec<SpaceOperation> = Vec::with_capacity(arg_count);
         let mut len_params: Vec<(usize, Variable)> = Vec::new();
+        let trampoline_tagged = if self_dont_look_inside {
+            tagged_formals_from_call_target_trampoline_leaf(llbc, &graph.name, arg_count)
+        } else {
+            Vec::new()
+        };
         for (i, (local, slot)) in body
             .locals
             .locals
@@ -2154,6 +2220,23 @@ impl<'a> Lowering<'a> {
             };
             if class_root.as_deref() == Some("CCHARP") {
                 stamp_as_ccharp(&var);
+            }
+            if self_dont_look_inside
+                && len_slot.is_none()
+                && (tyref_is_host_tagged_option_of_raw_ptr(&local.ty, llbc)
+                    || trampoline_tagged.get(i - 1).copied().unwrap_or(false))
+            {
+                emit_tagged_raw_option_startblock_inputs(
+                    &mut graph,
+                    &mut input_ops,
+                    &mut startblock_args,
+                    &name,
+                    i,
+                    var,
+                    ty,
+                    class_root,
+                );
+                continue;
             }
             let param = if len_slot.is_some() {
                 crate::model::InputParam::Data(i)
@@ -5036,14 +5119,14 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
-            // A fat `&dyn Trait` formal, return, Call dest, `Unsize`
-            // dest, or field copy of a registered slot has a metadata
-            // shadow so `{data, vtable}` is the pair ABI (`rtuple.py`
-            // `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
-            if !const_byte_str_unsize
-                && (!tyref_is_fat_dyn(&dest.ty, self.llbc)
-                    || self.rvalue_is_dyn_fat_pair(&rvalue, &dest.ty))
-            {
+            // A pair-ABI dest (`len_shadow`) is `{ptr, len}` or
+            // `{data, vtable}` (`rtuple.py` `TupleRepr`;
+            // `rclass.py` `ClassRepr.getvtable`). A field copy of a
+            // fat `&dyn` slot into that dest is the two-word load
+            // (`W_DictMultiObject.get_strategy`). A one-word dest
+            // without a shadow stays one word
+            // (`dyn_trait_field_vtable_slot_reads_the_metadata_word`).
+            if !const_byte_str_unsize {
                 return self.lower_pair_assign(mir_bb, i as usize, rvalue);
             }
         }
@@ -5789,7 +5872,9 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
-                if !handled && bound_vec_header {
+                if !handled
+                    && (bound_vec_header || drop_glue_body_is_available(&place, &fn_ptr, self.llbc))
+                {
                     return self.lower_drop_as_glue_call(
                         mir_bb,
                         place,

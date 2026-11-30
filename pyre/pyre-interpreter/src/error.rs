@@ -3240,6 +3240,7 @@ impl PyError {
             std::ptr::NonNull::new_unchecked(make_pyerror_from_exc_object(
                 PyErrorKind::StopIteration,
                 pyre_object::PY_NULL,
+                pyre_object::PY_NULL,
                 true,
                 false,
                 -1,

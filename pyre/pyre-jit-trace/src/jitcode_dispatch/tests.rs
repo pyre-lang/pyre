@@ -3414,10 +3414,68 @@ fn dependency_tracker_joins_member_reached_after_it_left() {
     let r = t
         .leave_with(DescentBlockerSummary::default())
         .expect("outermost completes");
-    let mut members = t.members[r].clone();
+    let mut members = t.members_of(r).to_vec();
     members.sort_unstable();
     assert_eq!(members, vec![0, 1, 2]);
     assert_eq!(t.find(2), t.find(0));
+}
+
+/// Two roots that both `inline_call` the same leaf: the first fill publishes
+/// the leaf, and the second fill must not decode it again.
+#[test]
+fn descent_blocker_two_roots_sharing_a_callee_scan_once() {
+    use super::inline_call::{
+        CountingDescentBodies, DependencyTracker, DescentBodies, analyze_direct_call_in,
+    };
+    let mut root = inline_call_with_descr(0);
+    root.extend(void_return());
+    let callee = void_return();
+    let bodies = CountingDescentBodies::new(
+        vec![root.clone(), root, callee],
+        vec![vec![Some(2)], vec![Some(2)], vec![]],
+    );
+    let first = analyze_direct_call_in(0, &mut DependencyTracker::with_len(3), &bodies);
+    let second = analyze_direct_call_in(1, &mut DependencyTracker::with_len(3), &bodies);
+    assert_eq!(first, second);
+    assert_eq!(bodies.scan_count(0), 1);
+    assert_eq!(bodies.scan_count(1), 1);
+    assert_eq!(bodies.scan_count(2), 1);
+    assert_eq!(DescentBodies::summary_if_computed(&bodies, 2), Some(first));
+}
+
+/// `summarize_body_blockers_from` follows `inline_call` into the callee, so a
+/// root whose chain ends at a symbolic residual (`Arguments::new` / `"new"`)
+/// reports that residual as the root's blocker.
+#[test]
+fn descent_blocker_inline_call_chain_sees_callees_symbolic_residual() {
+    use super::inline_call::{CountingDescentBodies, DependencyTracker, analyze_direct_call_in};
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+        "argument",
+        "copy_object_slice",
+    ]);
+    assert!(majit_jitcode::codewriter::call::is_symbolic_fnaddr(
+        symbolic
+    ));
+
+    let mut leaf = residual_call_with_funcbox(0);
+    leaf.extend(void_return());
+    let mut mid = inline_call_with_descr(0);
+    mid.extend(void_return());
+    let mut root = inline_call_with_descr(0);
+    root.extend(void_return());
+    let bodies = CountingDescentBodies::new(
+        vec![root, mid, leaf],
+        vec![vec![Some(1)], vec![Some(2)], vec![]],
+    )
+    .with_constants(vec![vec![], vec![], vec![symbolic]]);
+    let summary = analyze_direct_call_in(0, &mut DependencyTracker::with_len(3), &bodies);
+    assert_eq!(
+        summary.blocker_effect_free,
+        Some(symbolic),
+        "root must name the leaf's symbolic residual through two inline_call hops"
+    );
+    assert_eq!(summary.blocker_after_effect, None);
+    assert!(!summary.body_not_walked);
 }
 
 #[test]
@@ -32788,6 +32846,28 @@ fn pyerror_to_exc_object_jitcode_is_looked_inside() {
     );
 }
 
+#[test]
+fn residual_call_refused_up_front_records_filter_portal_residual_in_transparent_helper() {
+    // `W_Filter.next_w` residual of `_filter_jitdriver`. `do_recursive_call`
+    // records that portal call from a helper MIFrame; the ABI wrapper is
+    // the codewriter's residual of the same call.
+    let addr = pyre_interpreter::jit_trace_fnaddrs()
+        .into_iter()
+        .find(|(path, _)| path.ends_with("filter_jitdriver_jit_abi"))
+        .map(|(_, addr)| addr)
+        .expect("filter_jitdriver_jit_abi is published");
+    let refused = residual_call_refused_up_front_probe_at(
+        majit_ir::OpCode::CallMayForceR,
+        majit_ir::ExtraEffect::RandomEffects,
+        true,
+        true,
+        addr,
+    );
+    assert_eq!(
+        refused, None,
+        "filter portal residual must record inside a transparent helper: {refused:?}"
+    );
+}
 fn numbered_helper_parent(jitcode_index: u32, resume_pc: usize) -> InlineParentFrame {
     InlineParentFrame {
         jitcode_index,
@@ -44265,4 +44345,53 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
     fbw_locals_mirror_commit();
     fbw_exit_last_instr_commit();
     std::hint::black_box((&mut frame, result));
+}
+
+/// c86 R1: `flatten.py getcolor` of a residual funcptr Constant +
+/// `assembler.py emit_const` leave a `constants_i` slot. Blackhole
+/// starting at the residual reads `copy_constants` of that slot, so
+/// the operand must be `>= num_regs_i` rather than a working register
+/// filled by `int_copy` of `ConstFnAddr` after the previous `-live-`.
+#[test]
+fn arguments_new_residual_funcptrs_are_constant_window() {
+    use majit_jitcode::jitcode::ConstIRelocKind;
+
+    let mut found = false;
+    for jc in crate::jitcode_runtime::all_jitcodes() {
+        let Some(ConstIRelocKind::FnAddr { path, .. }) = &jc.fnaddr_reloc else {
+            continue;
+        };
+        if path != "argument::Arguments::new" {
+            continue;
+        }
+        found = true;
+        let Some(body) = jc.try_body() else {
+            panic!("argument::Arguments::new has no body");
+        };
+        let num_i = body.c_num_regs_i as usize;
+        let mut residual_count = 0usize;
+        for op in crate::jitcode_runtime::decoded_ops(&body.code) {
+            if !op.opname.starts_with("residual_call") {
+                continue;
+            }
+            residual_count += 1;
+            assert!(
+                op.argcodes.starts_with('i'),
+                "residual at pc={} argcodes {}",
+                op.pc,
+                op.argcodes
+            );
+            let funcptr = body.code[op.pc + 1] as usize;
+            assert!(
+                funcptr >= num_i,
+                "residual_call at pc={} funcptr i{funcptr} is a working register \
+                 (num_regs_i={num_i}); assembler.py emit_const leaves a constants_i slot",
+            );
+        }
+        assert!(
+            residual_count > 0,
+            "argument::Arguments::new has no residual_call"
+        );
+    }
+    assert!(found, "argument::Arguments::new jitcode missing");
 }

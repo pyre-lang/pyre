@@ -197,8 +197,8 @@ pub fn install_current_frame(frame: &mut PyFrame) -> CurrentFrameGuard {
         pyre_object::gc_hook::try_gc_write_barrier(
             frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
         );
-        majit_gc::bh_probe_note_store(
-            frame as *mut PyFrame as usize,
+        majit_gc::bh_probe_note_gc_store(
+            frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
             crate::pyframe::PYFRAME_F_BACKREF_OFFSET,
             3,
         );
@@ -6858,11 +6858,14 @@ impl OpcodeStepExecutor for PyFrame {
     #[majit_macros::unroll_safe]
     fn build_string(&mut self, count: usize) -> Result<(), PyError> {
         // pyopcode.py BUILD_STRING: peekvalue, dropvalues, space.newutf8,
-        // pushvalue. `peekvalue` is index-from-top; reversing walks source
-        // order (first pushed = index 0), the order `build_string_from_refs`
-        // reports. newutf8 collects; shadowstack.py pop_roots rewrites `self`.
+        // pushvalue. `peekvalue` is index-from-top; `range(itemcount-1, -1, -1)`
+        // walks source order (first pushed = index 0), the order
+        // `build_string_from_refs` reports. newutf8 collects; shadowstack.py
+        // pop_roots rewrites `self`.
         let mut parts = Vec::with_capacity(count);
-        for i in (0..count).rev() {
+        let mut i = count;
+        while i > 0 {
+            i -= 1;
             parts.push(self.peekvalue(i));
         }
         let anchor = FrameAnchor::new(self);

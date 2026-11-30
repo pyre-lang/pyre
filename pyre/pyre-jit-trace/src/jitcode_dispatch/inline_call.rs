@@ -756,6 +756,12 @@ fn linear_decoded_ops(code: &[u8]) -> Option<Vec<DecodedOp>> {
     Some(ops)
 }
 
+fn decoded_op_at_pc(ops: &[DecodedOp], pc: usize) -> Option<&DecodedOp> {
+    ops.binary_search_by_key(&pc, |op| op.pc)
+        .ok()
+        .map(|i| &ops[i])
+}
+
 fn body_descr_at(descr_refs: &[DescrRef], descr_index: usize) -> Option<DescrRef> {
     if descr_refs.is_empty() {
         crate::jitcode_runtime::descr_ref_table().at(descr_index)
@@ -1767,7 +1773,12 @@ pub(crate) fn exception_string_override_straight_line(
 /// carrying whether an effect has executed plus the Int/array-length facts it
 /// can prove.  A known condition follows one successor exactly; a red
 /// condition conservatively joins both.  It reports the two kinds of blocker
-/// separately, and only `blocker_after_effect` is a decline.
+/// separately. `blocker_after_effect` is always a decline. `blocker_effect_free`
+/// is a decline when the walk has already executed an effect
+/// (`fbw_executed_effect_count`): residualizing that callee after an effect
+/// leaves a journal whose residual the blackhole declines
+/// (`reject_unresolved_call`). With no effect yet the descent still rolls
+/// back, so an arity-error formatter on a reject arm is not a decline.
 ///
 /// The other decline is the scan admitting it did not read the whole body.
 /// Everything the walk concludes rests on having seen every path, so a body it
@@ -1808,7 +1819,17 @@ fn descent_decline(
     if summary.body_not_walked {
         return Some(DescentDecline::BodyNotWalked);
     }
-    summary.blocker_after_effect.map(DescentDecline::Helper)
+    if let Some(blocker) = summary.blocker_after_effect {
+        return Some(DescentDecline::Helper(blocker));
+    }
+    // A symbolic residual the blackhole would decline is known from the
+    // JitCode (`summarize_body_blockers_from` follows `inline_call` into
+    // `Arguments::new`). After an effect the CALL cannot be rewound, so
+    // refuse here and residualize the callee instead of entering it.
+    if fbw_executed_effect_count() > 0 {
+        return summary.blocker_effect_free.map(DescentDecline::Helper);
+    }
+    None
 }
 
 /// Whether the blackhole, resuming the helper body `jitcode_index` at `pc`,
@@ -1832,7 +1853,7 @@ fn descent_decline(
 /// with their whole-body summary. An inline callee with a callable `fnaddr`
 /// contributes no body blockers: the blackhole calls it natively
 /// (`bhimpl_inline_call_*`). The facts are specific to this resume and
-/// entry argument array, and are recomputed at the admission boundary.
+/// entry argument array, and the answer is stored on the JitCode.
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
@@ -1857,6 +1878,7 @@ pub(crate) fn helper_resume_must_execute_reaches_blocker(
         pc,
         entry_array_len,
         HelperResumeScan::MustExecute,
+        None,
     )
 }
 
@@ -1935,39 +1957,63 @@ fn helper_resume_reaches_blocker_scan(
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
-    let scan = || {
-        // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
-        // read this jitcode's own `exec.descrs`.
-        let descr_refs = helper_resume_descr_refs(jitcode_index, &pjc);
-        let entry_array_lengths: Vec<(usize, usize)> =
-            entry_array_len.map(|len| (0, len)).into_iter().collect();
-        // The memoised whole-body facts are the `Cfg` scan from entry;
-        // the other modes stop at the first branch and are scanned per query.
-        let blocked =
-            if pc == 0 && entry_array_len.is_none() && matches!(scan_mode, HelperResumeScan::Cfg) {
-                helper_resume_whole_body_summary(&pjc).blocked
-            } else {
-                let summary = helper_resume_blocker_summary(
-                    &pjc,
-                    Some(pc),
-                    &entry_array_lengths,
-                    helper_resume_whole_body_summary,
-                    scan_mode,
-                );
-                summary.body_not_walked
-                    || summary.blocker_effect_free.is_some()
-                    || summary.blocker_after_effect.is_some()
-            };
-        // The dataflow scan starts at entry and may prune a `goto_if` /
-        // `switch` arm (`known_goto_if_taken`). A red discriminant at deopt
-        // can take any legal arm, so an `abort` still reachable from `pc`
-        // is a blocker even when encoded entry constants excluded its arm.
-        blocked || abort_reachable_from_in(pjc.jitcode.code.as_slice(), pc, descr_refs)
-    };
     if pc >= pjc.jitcode.code.len() {
         return true;
     }
-    scan()
+    let entry_tag = matches!(scan_mode, HelperResumeScan::Cfg)
+        .then(|| helper_resume_entry_tag(entry_array_len))
+        .flatten();
+    if let Some(tag) = entry_tag
+        && let Some(cached) = pjc.jitcode.cached_helper_resume_blocker(pc as u32, tag)
+    {
+        return cached;
+    }
+    // `JitCode.descr_at` / `blackhole.py` `read_descr` (`self.descrs[index]`)
+    // read this jitcode's own `exec.descrs`.
+    let descr_refs = helper_resume_descr_refs(jitcode_index, &pjc);
+    let entry_array_lengths: Vec<(usize, usize)> =
+        entry_array_len.map(|len| (0, len)).into_iter().collect();
+    // The memoised whole-body facts are the `Cfg` scan from entry;
+    // the other modes stop at the first branch and are scanned per query.
+    let blocked =
+        if pc == 0 && entry_array_len.is_none() && matches!(scan_mode, HelperResumeScan::Cfg) {
+            helper_resume_whole_body_summary(&pjc).blocked
+        } else {
+            let summary = helper_resume_blocker_summary(
+                &pjc,
+                Some(pc),
+                &entry_array_lengths,
+                helper_resume_whole_body_summary,
+                scan_mode,
+            );
+            summary.body_not_walked
+                || summary.blocker_effect_free.is_some()
+                || summary.blocker_after_effect.is_some()
+        };
+    // The dataflow scan starts at entry and may prune a `goto_if` /
+    // `switch` arm (`known_goto_if_taken`). A red discriminant at deopt
+    // can take any legal arm, so an `abort` still reachable from `pc`
+    // is a blocker even when encoded entry constants excluded its arm.
+    let blocked = blocked
+        || abort_reachable_from_in(
+            pjc.jitcode.code.as_slice(),
+            pc,
+            descr_refs,
+            Some(pjc.decoded_ops()),
+        );
+    if let Some(tag) = entry_tag {
+        pjc.jitcode
+            .store_helper_resume_blocker(pc as u32, tag, blocked);
+    }
+    blocked
+}
+
+fn helper_resume_entry_tag(entry_array_len: Option<usize>) -> Option<u8> {
+    match entry_array_len {
+        None => Some(0),
+        Some(len) if len < 255 => Some(len as u8 + 1),
+        Some(_) => None,
+    }
 }
 
 /// Whether a blackhole seated at `pc` can reach an `abort` opcode in this
@@ -1984,7 +2030,12 @@ pub(crate) fn helper_resume_can_reach_abort(jitcode_index: usize, pc: usize) -> 
     };
     let payload = std::sync::Arc::clone(&pjc);
     let descr_refs = helper_resume_descr_refs(jitcode_index, &payload);
-    abort_reachable_from_in(payload.jitcode.code.as_slice(), pc, descr_refs)
+    abort_reachable_from_in(
+        payload.jitcode.code.as_slice(),
+        pc,
+        descr_refs,
+        Some(payload.decoded_ops()),
+    )
 }
 
 /// `bhimpl_unreachable` (`blackhole.py`) panics; a no-default switch miss
@@ -1995,19 +2046,39 @@ fn op_is_unreachable(code: &[u8], pc: usize) -> bool {
     crate::jitcode_runtime::decode_op_at(code, pc).is_some_and(|d| d.opname == "unreachable")
 }
 
-fn abort_reachable_from_in(code: &[u8], pc: usize, descr_refs: &[DescrRef]) -> bool {
-    let mut starts = Vec::new();
-    let mut p = 0usize;
-    while let Some(d) = crate::jitcode_runtime::decode_op_at(code, p) {
-        starts.push(p);
-        p = d.next_pc;
-        if p >= code.len() {
-            break;
+fn abort_reachable_from_in(
+    code: &[u8],
+    pc: usize,
+    descr_refs: &[DescrRef],
+    decoded: Option<&[DecodedOp]>,
+) -> bool {
+    let owned_ops;
+    let ops: &[DecodedOp] = match decoded {
+        Some(ops) => {
+            let covered = ops.last().map(|d| d.next_pc).unwrap_or(0);
+            if covered < code.len() {
+                return true;
+            }
+            ops
         }
-    }
-    if p < code.len() {
-        return true;
-    }
+        None => {
+            let mut acc = Vec::new();
+            let mut p = 0usize;
+            while let Some(d) = crate::jitcode_runtime::decode_op_at(code, p) {
+                p = d.next_pc;
+                acc.push(d);
+                if p >= code.len() {
+                    break;
+                }
+            }
+            if p < code.len() {
+                return true;
+            }
+            owned_ops = acc;
+            &owned_ops
+        }
+    };
+    let starts: Vec<usize> = ops.iter().map(|d| d.pc).collect();
     if starts.binary_search(&pc).is_err() {
         return true;
     }
@@ -2018,13 +2089,13 @@ fn abort_reachable_from_in(code: &[u8], pc: usize, descr_refs: &[DescrRef]) -> b
             continue;
         }
         seen[cur] = true;
-        let Some(d) = crate::jitcode_runtime::decode_op_at(code, cur) else {
+        let Some(d) = decoded_op_at_pc(ops, cur) else {
             return true;
         };
         if d.opname == "abort" || d.opname == "unreachable" {
             return true;
         }
-        let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
+        let label = label_operand_offset(d.argcodes).map(|off| read_label(code, d, off));
         let mut succs: Vec<usize> = match d.opname {
             "ref_return" | "int_return" | "float_return" | "void_return" => Vec::new(),
             "goto" => label.into_iter().collect(),
@@ -2036,7 +2107,7 @@ fn abort_reachable_from_in(code: &[u8], pc: usize, descr_refs: &[DescrRef]) -> b
             // remaining-body raising predecessor, so its handler is not
             // seeded from this opcode.
             "catch_exception" => vec![d.next_pc],
-            "switch" => match descr_operand_index(code, &d)
+            "switch" => match descr_operand_index(code, d)
                 .and_then(|index| switch_targets_for_body(descr_refs, index))
             {
                 Some(mut targets) => {
@@ -2068,7 +2139,7 @@ fn abort_reachable_from_in(code: &[u8], pc: usize, descr_refs: &[DescrRef]) -> b
         // walk starts at `pc`, so a completed call before `pc` is not
         // visited and cannot seed that catch.
         if d.opname != "catch_exception"
-            && !scan_op_cannot_raise(code, &d, descr_refs)
+            && !scan_op_cannot_raise(code, d, descr_refs)
             && let Some(target) = crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
         {
             succs.push(target);
@@ -2217,6 +2288,7 @@ fn helper_resume_blocker_summary(
         &mut callee_fnaddr,
         descr_refs,
         scan_mode,
+        Some(payload.decoded_ops()),
     )
 }
 
@@ -3321,53 +3393,70 @@ fn known_goto_if_taken(
 
 /// `graphanalyze.py` `DependencyTracker`, local to one top-level analysis.
 ///
-/// Indexed by jitcode index (the table is dense, `jitcode_runtime::jitcode_count()`).
+/// Slots exist only for graphs this pass has entered, looked up by binary
+/// search on the visited set. A completed SCC publishes every member onto
+/// that body's `OnceLock`, so a later root does not allocate for them.
 pub(crate) struct DependencyTracker {
     /// `current_stack`: the bodies being walked, outermost first.
     current_stack: Vec<usize>,
-    /// Union-find parent per jitcode index; `NOT_ENTERED` = `graph not in graph_results`.
-    parent: Vec<usize>,
-    /// Per representative: `Dependency._result`, the raw join of every
-    /// member's `leave_with` result (the closure is applied on read).
-    result: Vec<DescentBlockerSummary>,
-    /// Per representative: whether the dependency is a cycle (a member
-    /// re-entered while its dependency was still open, including a self call).
-    cyclic: Vec<bool>,
-    /// Per representative: the lowest `current_stack` position of a member
-    /// still on the stack; `None` once the dependency is complete.
-    stack_low: Vec<Option<usize>>,
-    /// Per representative: its members.
-    pub(crate) members: Vec<Vec<usize>>,
+    slots: Vec<DepSlot>,
+    /// Graph ids of `slots`, sorted; `slot_of[i]` is the slot for `order[i]`.
+    order: Vec<usize>,
+    slot_of: Vec<usize>,
     /// Bodies being walked with entry facts (identity trampolines); not
     /// dependency members.
     entry_stack: Vec<usize>,
 }
 
-const NOT_ENTERED: usize = usize::MAX;
+struct DepSlot {
+    /// Union-find parent as a graph id.
+    parent: usize,
+    /// `Dependency._result`, the raw join of every member's `leave_with`.
+    result: DescentBlockerSummary,
+    /// Whether the dependency is a cycle (a member re-entered while its
+    /// dependency was still open, including a self call).
+    cyclic: bool,
+    /// Lowest `current_stack` position of a member still on the stack;
+    /// `None` once the dependency is complete.
+    stack_low: Option<usize>,
+    members: Vec<usize>,
+}
 
 impl DependencyTracker {
     fn new() -> Self {
-        Self::with_len(crate::jitcode_runtime::jitcode_count())
+        Self::with_len(0)
     }
 
-    pub(crate) fn with_len(n: usize) -> Self {
+    pub(crate) fn with_len(_n: usize) -> Self {
         Self {
             current_stack: Vec::new(),
-            parent: vec![NOT_ENTERED; n],
-            result: vec![DescentBlockerSummary::default(); n],
-            cyclic: vec![false; n],
-            stack_low: vec![None; n],
-            members: vec![Vec::new(); n],
+            slots: Vec::new(),
+            order: Vec::new(),
+            slot_of: Vec::new(),
             entry_stack: Vec::new(),
         }
     }
 
+    fn slot_index(&self, g: usize) -> Option<usize> {
+        self.order.binary_search(&g).ok().map(|i| self.slot_of[i])
+    }
+
+    fn slot_index_entered(&self, g: usize) -> usize {
+        self.slot_index(g).expect("graph was entered")
+    }
+
+    pub(crate) fn members_of(&self, r: usize) -> &[usize] {
+        self.slot_index(r)
+            .map(|s| self.slots[s].members.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub(crate) fn find(&mut self, g: usize) -> usize {
-        let p = self.parent[g];
-        debug_assert_ne!(p, NOT_ENTERED);
+        let s = self.slot_index_entered(g);
+        let p = self.slots[s].parent;
         if p != g {
             let r = self.find(p);
-            self.parent[g] = r;
+            self.slots[s].parent = r;
             r
         } else {
             g
@@ -3380,37 +3469,58 @@ impl DependencyTracker {
         if ra == rb {
             return ra;
         }
-        let (keep, drop) = if self.members[ra].len() >= self.members[rb].len() {
-            (ra, rb)
-        } else {
-            (rb, ra)
-        };
-        self.parent[drop] = keep;
-        self.result[keep] = self.result[keep].join(self.result[drop]);
-        let mut dropped = std::mem::take(&mut self.members[drop]);
-        self.members[keep].append(&mut dropped);
+        let sa = self.slot_index_entered(ra);
+        let sb = self.slot_index_entered(rb);
+        let (keep, keep_slot, drop_slot) =
+            if self.slots[sa].members.len() >= self.slots[sb].members.len() {
+                (ra, sa, sb)
+            } else {
+                (rb, sb, sa)
+            };
+        self.slots[drop_slot].parent = keep;
+        self.slots[keep_slot].result = self.slots[keep_slot]
+            .result
+            .join(self.slots[drop_slot].result);
+        let mut dropped = std::mem::take(&mut self.slots[drop_slot].members);
+        self.slots[keep_slot].members.append(&mut dropped);
         // Both sides are Some while a cycle is being formed
         // (`graphanalyze.py` `DependencyTracker.enter`).
-        self.stack_low[keep] = match (self.stack_low[keep], self.stack_low[drop]) {
+        self.slots[keep_slot].stack_low = match (
+            self.slots[keep_slot].stack_low,
+            self.slots[drop_slot].stack_low,
+        ) {
             (Some(x), Some(y)) => Some(x.min(y)),
             (Some(x), None) => Some(x),
             (None, Some(y)) => Some(y),
             (None, None) => None,
         };
-        self.cyclic[keep] = true;
+        self.slots[keep_slot].cyclic = true;
         keep
     }
 
     pub(crate) fn enter(&mut self, g: usize) -> bool {
-        if self.parent[g] == NOT_ENTERED {
-            self.parent[g] = g;
-            self.members[g] = vec![g];
-            self.stack_low[g] = Some(self.current_stack.len());
+        if self.slot_index(g).is_none() {
+            let slot = self.slots.len();
+            self.slots.push(DepSlot {
+                parent: g,
+                result: DescentBlockerSummary::default(),
+                cyclic: false,
+                stack_low: Some(self.current_stack.len()),
+                members: vec![g],
+            });
+            match self.order.binary_search(&g) {
+                Ok(_) => unreachable!("slot_index said absent"),
+                Err(i) => {
+                    self.order.insert(i, g);
+                    self.slot_of.insert(i, slot);
+                }
+            }
             self.current_stack.push(g);
             return true;
         }
         let r = self.find(g);
-        if let Some(j) = self.stack_low[r] {
+        let rs = self.slot_index_entered(r);
+        if let Some(j) = self.slots[rs].stack_low {
             // `graphanalyze.py` `DependencyTracker.enter`: union
             // `current_stack[i]` from the matching stack position down to
             // `graph`. Positions `j..` are the path from that member to the
@@ -3422,7 +3532,8 @@ impl DependencyTracker {
                 self.union(other, r);
             }
             let r = self.find(r);
-            self.cyclic[r] = true;
+            let rs = self.slot_index_entered(r);
+            self.slots[rs].cyclic = true;
         }
         false
     }
@@ -3431,9 +3542,10 @@ impl DependencyTracker {
         let g = self.current_stack.pop().unwrap();
         let pos = self.current_stack.len();
         let r = self.find(g);
-        self.result[r] = self.result[r].join(local);
-        if self.stack_low[r] == Some(pos) {
-            self.stack_low[r] = None;
+        let rs = self.slot_index_entered(r);
+        self.slots[rs].result = self.slots[rs].result.join(local);
+        if self.slots[rs].stack_low == Some(pos) {
+            self.slots[rs].stack_low = None;
             Some(r)
         } else {
             None
@@ -3442,10 +3554,11 @@ impl DependencyTracker {
 
     pub(crate) fn get_cached_result(&mut self, g: usize) -> DescentBlockerSummary {
         let r = self.find(g);
-        if self.cyclic[r] {
-            self.result[r].close_over_cycle()
+        let rs = self.slot_index_entered(r);
+        if self.slots[rs].cyclic {
+            self.slots[rs].result.close_over_cycle()
         } else {
-            self.result[r]
+            self.slots[rs].result
         }
     }
 
@@ -3456,46 +3569,122 @@ impl DependencyTracker {
     }
 }
 
+/// Call-graph and memo owner for one descent-blocker fill.
+pub(crate) trait DescentBodies {
+    fn has_body(&self, index: usize) -> bool;
+    fn summary_if_computed(&self, index: usize) -> Option<DescentBlockerSummary>;
+    fn publish_summary(&self, index: usize, summary: DescentBlockerSummary);
+    fn note_scan(&self, index: usize) {
+        let _ = index;
+    }
+    fn inline_callee(&self, caller: usize, descr_index: usize) -> Option<usize>;
+    fn call_effect_free(&self, descr_index: usize) -> bool {
+        let _ = descr_index;
+        false
+    }
+    fn switch_targets(&self, descr_index: usize) -> Option<Vec<usize>> {
+        let _ = descr_index;
+        None
+    }
+    fn static_body(&self, index: usize) -> Option<LoadedDescentBody<'static>> {
+        let _ = index;
+        None
+    }
+    fn owned_body(&self, index: usize) -> Option<(Vec<u8>, usize, Vec<i64>)> {
+        let _ = index;
+        None
+    }
+}
+
+pub(crate) struct LoadedDescentBody<'a> {
+    code: &'a [u8],
+    num_regs_i: usize,
+    constants_i: &'a [i64],
+    descr_refs: &'a [DescrRef],
+    decoded: Option<&'a [DecodedOp]>,
+}
+
+struct ProductionDescentBodies;
+
+impl DescentBodies for ProductionDescentBodies {
+    fn has_body(&self, index: usize) -> bool {
+        crate::jitcode_runtime::get_jitcode_ref_by_index(index).is_some()
+    }
+
+    fn summary_if_computed(&self, index: usize) -> Option<DescentBlockerSummary> {
+        crate::jitcode_runtime::get_jitcode_ref_by_index(index)
+            .and_then(|jc| jc.descent_blocker_summary_if_computed())
+    }
+
+    fn publish_summary(&self, index: usize, summary: DescentBlockerSummary) {
+        if let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) {
+            jc.descent_blocker_summary(|| summary);
+        }
+    }
+
+    fn inline_callee(&self, _caller: usize, descr_index: usize) -> Option<usize> {
+        crate::jitcode_runtime::descr_ref_table()
+            .at(descr_index)
+            .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+    }
+
+    fn call_effect_free(&self, descr_index: usize) -> bool {
+        residual_call_is_effect_free(descr_index)
+    }
+
+    fn switch_targets(&self, descr_index: usize) -> Option<Vec<usize>> {
+        switch_descr_targets(descr_index)
+    }
+
+    fn static_body(&self, index: usize) -> Option<LoadedDescentBody<'static>> {
+        let jc = crate::jitcode_runtime::get_jitcode_ref_by_index(index)?;
+        Some(LoadedDescentBody {
+            code: jc.code.as_slice(),
+            num_regs_i: jc.num_regs_i(),
+            constants_i: jc.constants_i.as_slice(),
+            descr_refs: descr_refs_for_jitcode_index(index),
+            decoded: crate::jitcode_runtime::decoded_ops_for_jitcode_index(index),
+        })
+    }
+}
+
 /// `graphanalyze.py` `GraphAnalyzer.analyze_direct_call`.
 fn analyze_direct_call(
     jitcode_index: usize,
     tracker: &mut DependencyTracker,
 ) -> DescentBlockerSummary {
-    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
+    analyze_direct_call_in(jitcode_index, tracker, &ProductionDescentBodies)
+}
+
+pub(crate) fn analyze_direct_call_in(
+    jitcode_index: usize,
+    tracker: &mut DependencyTracker,
+    bodies: &impl DescentBodies,
+) -> DescentBlockerSummary {
+    if let Some(cached) = bodies.summary_if_computed(jitcode_index) {
+        return cached;
+    }
+    if !bodies.has_body(jitcode_index) {
         // A body the scan cannot obtain is a callee it holds nothing about, so
         // it answers the same way as an `inline_call` whose descr names no
         // JitCode.  Returning the default instead would say "executes no
         // effect, holds no blocker" — the most permissive answer there is,
         // reached by not looking — and would also let the blocker behind such a
         // call read as effect-free, which asserts a rewind covers it.
-        //
-        // Unreachable in a consistent build, and not for the reason the entry
-        // point's own lookup suggests: `descent_blocker_summary` resolves the
-        // index before calling here, so at the top level this repeats a lookup
-        // that just succeeded and only the `inline_call` descent can arrive
-        // with an index of its own.  `get_jitcode_ref_by_index` answers `None`
-        // only past the end of the table — inside it, the cell is loaded on
-        // demand — and every `JitCode` descr names an index inside it: 2335 of
-        // 2335 in this build, over a table of 2905 whose indices are dense.
         return body_not_walked();
-    };
-    if let Some(cached) = jitcode.descent_blocker_summary_if_computed() {
-        return cached;
     }
     if !tracker.enter(jitcode_index) {
         return tracker.get_cached_result(jitcode_index);
     }
-    let local = walk_descent_body(jitcode_index, &[], tracker);
+    let local = walk_descent_body_in(jitcode_index, &[], tracker, bodies);
     if let Some(r) = tracker.leave_with(local) {
         // Publish only on completion: the `OnceLock` cannot hold a partial
         // result, unlike upstream's shared `_analyzed_calls`
         // (`graphanalyze.py` `DependencyTracker` /
         // `Dependency.merge_with_result`).
         let merged = tracker.get_cached_result(r);
-        for &m in &tracker.members[r] {
-            if let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(m) {
-                jc.descent_blocker_summary(|| merged);
-            }
+        for &m in tracker.members_of(r) {
+            bodies.publish_summary(m, merged);
         }
     }
     // `GraphAnalyzer.analyze_direct_call` returns the local result. Inside a
@@ -3510,33 +3699,60 @@ fn analyze_direct_call(
     }
 }
 
-fn walk_descent_body(
+fn walk_descent_body_in(
     idx: usize,
     entry_array_lengths: &[(usize, usize)],
     tracker: &mut DependencyTracker,
+    bodies: &impl DescentBodies,
 ) -> DescentBlockerSummary {
-    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(idx) else {
+    bodies.note_scan(idx);
+    if let Some(loaded) = bodies.static_body(idx) {
+        return scan_loaded_body(idx, loaded, entry_array_lengths, tracker, bodies);
+    }
+    let Some((code, num_regs_i, constants_i)) = bodies.owned_body(idx) else {
         return body_not_walked();
     };
-    let descrs = crate::jitcode_runtime::descr_ref_table();
-    summarize_body_blockers_with(
-        jitcode.code.as_slice(),
-        jitcode.num_regs_i(),
-        jitcode.constants_i.as_slice(),
+    scan_loaded_body(
+        idx,
+        LoadedDescentBody {
+            code: &code,
+            num_regs_i,
+            constants_i: &constants_i,
+            descr_refs: &[],
+            decoded: None,
+        },
+        entry_array_lengths,
+        tracker,
+        bodies,
+    )
+}
+
+fn scan_loaded_body(
+    idx: usize,
+    loaded: LoadedDescentBody<'_>,
+    entry_array_lengths: &[(usize, usize)],
+    tracker: &mut DependencyTracker,
+    bodies: &impl DescentBodies,
+) -> DescentBlockerSummary {
+    summarize_body_blockers_from(
+        None,
+        loaded.code,
+        loaded.num_regs_i,
+        loaded.constants_i,
         |descr_index, _caller_effect, entry_lens| {
-            let callee = descrs
-                .at(descr_index)
-                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))?;
+            let callee = bodies.inline_callee(idx, descr_index)?;
             match entry_lens {
-                [] => Some(analyze_direct_call(callee, tracker)),
-                other => Some(walk_with_entry_facts(callee, other, tracker)),
+                [] => Some(analyze_direct_call_in(callee, tracker, bodies)),
+                other => Some(walk_with_entry_facts_in(callee, other, tracker, bodies)),
             }
         },
         &mut |_blocker, _effect| true,
-        &mut residual_call_is_effect_free,
-        &mut switch_descr_targets,
+        &mut |descr_index| bodies.call_effect_free(descr_index),
+        &mut |descr_index| bodies.switch_targets(descr_index),
         entry_array_lengths,
-        descr_refs_for_jitcode_index(idx),
+        &mut jitcode_fnaddr_for_descr,
+        loaded.descr_refs,
+        loaded.decoded,
     )
 }
 
@@ -3545,6 +3761,15 @@ fn walk_with_entry_facts(
     entry_array_lengths: &[(usize, usize)],
     tracker: &mut DependencyTracker,
 ) -> DescentBlockerSummary {
+    walk_with_entry_facts_in(idx, entry_array_lengths, tracker, &ProductionDescentBodies)
+}
+
+fn walk_with_entry_facts_in(
+    idx: usize,
+    entry_array_lengths: &[(usize, usize)],
+    tracker: &mut DependencyTracker,
+    bodies: &impl DescentBodies,
+) -> DescentBlockerSummary {
     // A trampoline that re-enters itself with entry facts answers with the
     // body's fact-free summary: entry facts only narrow the walk, so that
     // summary covers this occurrence, and recursion alone does not make the
@@ -3552,12 +3777,87 @@ fn walk_with_entry_facts(
     // callee frame). The fact-free walk is a dependency member, so its own
     // cycles go through the tracker.
     if tracker.entry_stack.contains(&idx) {
-        return analyze_direct_call(idx, tracker);
+        return analyze_direct_call_in(idx, tracker, bodies);
     }
     tracker.entry_stack.push(idx);
-    let summary = walk_descent_body(idx, entry_array_lengths, tracker);
+    let summary = walk_descent_body_in(idx, entry_array_lengths, tracker, bodies);
     tracker.entry_stack.pop();
     summary
+}
+
+/// Test double: per-index bodies plus a scan counter. Two roots that share a
+/// callee go through [`analyze_direct_call_in`] and the callee is scanned once.
+#[cfg(test)]
+pub(crate) struct CountingDescentBodies {
+    codes: Vec<Vec<u8>>,
+    edges: Vec<Vec<Option<usize>>>,
+    constants: Vec<Vec<i64>>,
+    summaries: Vec<std::sync::OnceLock<DescentBlockerSummary>>,
+    scans: Vec<std::cell::Cell<u32>>,
+}
+
+#[cfg(test)]
+impl CountingDescentBodies {
+    pub(crate) fn new(codes: Vec<Vec<u8>>, edges: Vec<Vec<Option<usize>>>) -> Self {
+        let n = codes.len();
+        Self {
+            codes,
+            edges,
+            constants: vec![Vec::new(); n],
+            summaries: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+            scans: (0..n).map(|_| std::cell::Cell::new(0)).collect(),
+        }
+    }
+
+    pub(crate) fn with_constants(mut self, constants: Vec<Vec<i64>>) -> Self {
+        self.constants = constants;
+        self
+    }
+
+    pub(crate) fn scan_count(&self, index: usize) -> u32 {
+        self.scans.get(index).map(|c| c.get()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+impl DescentBodies for CountingDescentBodies {
+    fn has_body(&self, index: usize) -> bool {
+        index < self.codes.len()
+    }
+
+    fn summary_if_computed(&self, index: usize) -> Option<DescentBlockerSummary> {
+        self.summaries
+            .get(index)
+            .and_then(|cell| cell.get().copied())
+    }
+
+    fn publish_summary(&self, index: usize, summary: DescentBlockerSummary) {
+        if let Some(cell) = self.summaries.get(index) {
+            let _ = cell.set(summary);
+        }
+    }
+
+    fn note_scan(&self, index: usize) {
+        if let Some(cell) = self.scans.get(index) {
+            cell.set(cell.get() + 1);
+        }
+    }
+
+    fn inline_callee(&self, caller: usize, descr_index: usize) -> Option<usize> {
+        self.edges
+            .get(caller)
+            .and_then(|edges| edges.get(descr_index).copied().flatten())
+    }
+
+    fn owned_body(&self, index: usize) -> Option<(Vec<u8>, usize, Vec<i64>)> {
+        self.codes.get(index).map(|code| {
+            (
+                code.clone(),
+                0,
+                self.constants.get(index).cloned().unwrap_or_default(),
+            )
+        })
+    }
 }
 
 /// The dataflow of [`walk_descent_body`] over one body's bytes.
@@ -3634,6 +3934,7 @@ pub(crate) fn summarize_body_blockers_resume_must_execute(
         &mut |_| None,
         &[],
         HelperResumeScan::MustExecute,
+        None,
     )
 }
 
@@ -3664,6 +3965,7 @@ pub(crate) fn summarize_body_blockers_resume_fnaddr(
         &mut callee_fnaddr,
         &[],
         HelperResumeScan::Cfg,
+        None,
     )
 }
 
@@ -3721,6 +4023,7 @@ pub(crate) fn summarize_body_blockers_with(
         &mut jitcode_fnaddr_for_descr,
         descr_refs,
         HelperResumeScan::Cfg,
+        None,
     )
 }
 
@@ -3743,6 +4046,7 @@ fn summarize_body_blockers_from(
     callee_fnaddr: &mut dyn FnMut(usize) -> Option<i64>,
     descr_refs: &[DescrRef],
     scan_mode: HelperResumeScan,
+    decoded: Option<&[DecodedOp]>,
 ) -> DescentBlockerSummary {
     let mut summary = DescentBlockerSummary::default();
 
@@ -3752,32 +4056,50 @@ fn summarize_body_blockers_from(
     // all, ascending.  `switch` enumerates this as its successor set, so the
     // order has to be the body's own rather than a hash order: which of
     // several blockers the answer names would otherwise change per process.
-    let mut starts = Vec::new();
+    let owned_ops;
+    let ops: &[DecodedOp] = match decoded {
+        Some(ops) => {
+            let covered = ops.last().map(|d| d.next_pc).unwrap_or(0);
+            if covered < code.len() {
+                return body_not_walked();
+            }
+            ops
+        }
+        None => {
+            let mut acc = Vec::new();
+            let mut pc = 0usize;
+            while let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) {
+                pc = d.next_pc;
+                acc.push(d);
+                if pc >= code.len() {
+                    break;
+                }
+            }
+            if pc < code.len() {
+                // The decode stopped inside the body, so `starts` names a prefix of it
+                // and the `push!` gate below would drop every target past that point
+                // as "not a start".  A dropped successor removes a region from the
+                // graph, and a region the scan never enters reports no blocker, so
+                // walking a graph already known to be partial can only produce an
+                // answer that admits for the wrong reason.  Say what is actually
+                // known instead.
+                return body_not_walked();
+            }
+            owned_ops = acc;
+            &owned_ops
+        }
+    };
+    let mut starts = Vec::with_capacity(ops.len());
     let mut folded_debugdata_goto = vec![false; code.len().max(1)];
-    let mut pc = 0usize;
     let mut prev_non_live: Option<DecodedOp> = None;
-    while let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) {
-        starts.push(pc);
-        if is_fresh_frame_debugdata_null_goto(code, &d, prev_non_live.as_ref(), descr_refs) {
-            folded_debugdata_goto[pc] = true;
+    for d in ops {
+        starts.push(d.pc);
+        if is_fresh_frame_debugdata_null_goto(code, d, prev_non_live.as_ref(), descr_refs) {
+            folded_debugdata_goto[d.pc] = true;
         }
         if !is_live_marker(d.opname) {
             prev_non_live = Some(d.clone());
         }
-        pc = d.next_pc;
-        if pc >= code.len() {
-            break;
-        }
-    }
-    if pc < code.len() {
-        // The decode stopped inside the body, so `starts` names a prefix of it
-        // and the `push!` gate below would drop every target past that point
-        // as "not a start".  A dropped successor removes a region from the
-        // graph, and a region the scan never enters reports no blocker, so
-        // walking a graph already known to be partial can only produce an
-        // answer that admits for the wrong reason.  Say what is actually
-        // known instead.
-        return body_not_walked();
     }
 
     let mut entry_known = vec![None; num_regs_i + constants_i.len()];
@@ -3891,7 +4213,7 @@ fn summarize_body_blockers_from(
         let Some(point) = points.get(&pc).cloned() else {
             continue;
         };
-        let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) else {
+        let Some(d) = decoded_op_at_pc(ops, pc).cloned() else {
             // Every queued point is one of `starts`, and the guard above
             // established that those cover the body, so this does not happen.
             // It is still the same missing-region shape if it ever does.
@@ -26053,6 +26375,16 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
     let walk = if operator_residual_decline {
         Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
+    } else if let Some(decline) = descent_decline(sub_index, &[]) {
+        // Refuse before this callee records anything. The summary already
+        // sees through `inline_call` chains (`Arguments::new` / `"new"`).
+        // Residualize the CALL the same way `OrthodoxSubWalkTraceUnsupported`
+        // does when the subwalk is still rewindable.
+        let symbolic = match decline {
+            DescentDecline::Helper(fnaddr) => fnaddr,
+            DescentDecline::BodyNotWalked => 0,
+        };
+        Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic })
     } else if !uses_global_descr_pool {
         run_sub_jitcode_walk(
             ctx,

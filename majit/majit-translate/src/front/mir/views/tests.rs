@@ -415,6 +415,84 @@ fn signed_byte_vec_as_ptr_converts_the_header_and_wraps_ccharp() {
     }
 }
 
+/// `Vec<&str>::new()` (`fill_user_function_args` `missing_positional` /
+/// `missing_kwonly`) is `ll_vec_newemptylist_r`: the item is a one-word
+/// STR view, so the constructor is the Ref-bank empty header, not a
+/// residual `vec::Vec::new`.
+#[test]
+fn str_view_item_vec_new_retargets_to_the_vec_helper() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let str_ref = serde_json::json!({
+        "Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Shared"]
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![str_ref])}
+    });
+    let vec_decl = {
+        let name: Vec<serde_json::Value> = ["alloc", "vec", "Vec"]
+            .iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect();
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": {
+                "name": name,
+                "span": {"data": {
+                    "file_id": 0,
+                    "beg": {"line": 1, "col": 0},
+                    "end": {"line": 1, "col": 1}
+                }},
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [], "inline": null, "rename": null, "public": true
+                },
+                "is_local": false
+            },
+            "kind": {"Struct": []}
+        })
+    };
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_str_new",
+        &["alloc", "vec", "<Impl>", "new"],
+        &[],
+        vec_ty,
+        vec![vec_decl],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "vec_str_new").expect("lower Vec<&str>::new");
+    let expected: Vec<String> = vec_helper_path(VecOp::NewEmpty, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if *segments == expected
+        )),
+        "Vec::new on Vec<&str> must call {expected:?}; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments == &["vec".to_string(), "Vec".to_string(), "new".to_string()]
+        )),
+        "Vec::new on Vec<&str> must not stay residual vec::Vec::new; ops={ops:?}"
+    );
+}
+
 /// `code.varnames.len()` and `code.localspluskinds[i]` share one field
 /// read. Each use gets its own fat-pointer word; the shared read is
 /// not a `Vec` component and is not rewritten in place.
@@ -1100,5 +1178,130 @@ fn user_alloc_vec_helpers_index_is_not_window_subslice() {
         has_user_index,
         "user::alloc::vec_helpers::index must remain a Call; graph={}",
         graph.dump()
+    );
+}
+
+#[test]
+fn splice_tagged_option_discs_inserts_before_payload() {
+    use crate::model::FunctionGraph;
+
+    let mut graph = FunctionGraph::new("splice");
+    let self_arg = graph.alloc_value_var();
+    let payload = graph.alloc_value_var();
+    let last = graph.alloc_value_var();
+    let disc = graph.alloc_value_var();
+    let out = super::splice_tagged_option_discs(
+        vec![self_arg.clone(), payload.clone(), last.clone()],
+        vec![(1, disc.clone())],
+    );
+    assert_eq!(out, vec![self_arg, disc, payload, last]);
+}
+
+#[test]
+fn splice_call_arg_words_tags_then_pair_len() {
+    use crate::model::FunctionGraph;
+
+    let mut graph = FunctionGraph::new("splice_words");
+    let self_arg = graph.alloc_value_var();
+    let payload = graph.alloc_value_var();
+    let pair_ptr = graph.alloc_value_var();
+    let disc = graph.alloc_value_var();
+    let pair_len = graph.alloc_value_var();
+    let out = super::splice_call_arg_words(
+        vec![self_arg.clone(), payload.clone(), pair_ptr.clone()],
+        vec![(2, pair_len.clone())],
+        vec![(1, disc.clone())],
+    );
+    assert_eq!(out, vec![self_arg, disc, payload, pair_ptr, pair_len]);
+}
+
+#[test]
+fn tagged_formals_from_trampoline_arg_names_marks_payload_slots() {
+    let names = [
+        Some("__majit_arg_0"),
+        Some("__majit_arg_1"),
+        Some("__majit_arg_1_payload"),
+        Some("__majit_arg_2"),
+        Some("__majit_arg_2_payload"),
+        Some("__majit_arg_3"),
+    ];
+    assert_eq!(
+        super::tagged_formals_from_trampoline_arg_names(4, &names),
+        vec![false, true, true, false]
+    );
+}
+
+#[test]
+fn collapsed_rawptr_formals_recover_tags_from_trampoline() {
+    use crate::front::mir::tests::{fixture_item_meta, llbc_with_types};
+
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let i64_ty = serde_json::json!("I64");
+    let raw = serde_json::json!({"RawPtr": [{"Tuple": []}, "Mut"]});
+    let impl_seg = serde_json::json!({"Impl": {"kind": "InherentImplBlock"}});
+    let orig_name = serde_json::json!([
+        {"Ident": ["fixture", 0]},
+        impl_seg.clone(),
+        {"Ident": ["f", 0]}
+    ]);
+    let trampoline_name = serde_json::json!([
+        {"Ident": ["fixture", 0]},
+        impl_seg,
+        {"Ident": ["__majit_call_target_f", 0]}
+    ]);
+    let named_local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let orig = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(orig_name),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [raw.clone(), raw.clone(), raw.clone(), raw.clone()],
+            "output": {"Tuple": []}
+        },
+        "body": "Opaque"
+    });
+    let trampoline = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(trampoline_name),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [
+                i64_ty.clone(), i64_ty.clone(), i64_ty.clone(),
+                i64_ty.clone(), i64_ty.clone(), i64_ty.clone()
+            ],
+            "output": {"Tuple": []}
+        },
+        "body": {"Unstructured": {
+            "locals": {
+                "arg_count": 6,
+                "locals": [
+                    named_local(0, None, &i64_ty),
+                    named_local(1, Some("__majit_arg_0"), &i64_ty),
+                    named_local(2, Some("__majit_arg_1"), &i64_ty),
+                    named_local(3, Some("__majit_arg_1_payload"), &i64_ty),
+                    named_local(4, Some("__majit_arg_2"), &i64_ty),
+                    named_local(5, Some("__majit_arg_2_payload"), &i64_ty),
+                    named_local(6, Some("__majit_arg_3"), &i64_ty)
+                ]
+            }
+        }}
+    });
+    let llbc = llbc_with_types("fixture", vec![], vec![orig, trampoline]);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| fd.item_meta.name_path_str().ends_with("::f"))
+        .expect("original FunDecl");
+    assert_eq!(
+        super::tagged_formals_from_dont_look_inside_trampoline(&llbc, fd, 4),
+        vec![false, true, true, false]
     );
 }

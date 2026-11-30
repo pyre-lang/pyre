@@ -259,12 +259,13 @@ impl GraphBodyProvider {
     /// duplicate-leaf verdict across that set.
     pub(crate) fn lower_prelinked_crate(
         &mut self,
-        llbc: Llbc,
+        mut llbc: Llbc,
         module_paths: &[&str],
         cross_tombstoned_leaves: &HashSet<String>,
         gc_struct_ids: &HashSet<majit_ir::descr::StructId>,
         raw_alloc_flavor_structs: &HashSet<String>,
     ) -> SemanticProgram {
+        mir::retype_paired_raw_owned_root_guard_fields(&mut llbc);
         let module_filter = mir::normalize_module_filter(module_paths);
         let paint_tombstones =
             mir::prelink_crate(&llbc, cross_tombstoned_leaves, raw_alloc_flavor_structs);
@@ -319,9 +320,10 @@ impl GraphBodyProvider {
     #[cfg(test)]
     pub(crate) fn lower_named_for_test(
         &mut self,
-        llbc: Llbc,
+        mut llbc: Llbc,
         function_names: &[&str],
     ) -> SemanticProgram {
+        mir::retype_paired_raw_owned_root_guard_fields(&mut llbc);
         let function_filter: HashSet<String> = function_names
             .iter()
             .map(|name| (*name).to_string())

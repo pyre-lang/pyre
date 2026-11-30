@@ -226,6 +226,46 @@ mod tests {
     use pyre_interpreter::pyframe::PyFrame;
 
     #[test]
+    fn cancelled_novable_portal_is_done_only_for_empty_non_panic_walks() {
+        // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` /
+        // `compile.py ResumeGuardDescr.handle_fail`: an empty stack is
+        // finishframe. A refused residual with no committed call may
+        // replay the guard; a committed `next` must not
+        // (`note_residual_committed` / `ITER_NEXT`).
+        assert!(super::cancelled_novable_portal_is_done(true, false, false));
+        assert!(super::cancelled_novable_portal_is_done(true, false, true));
+        assert!(!super::cancelled_novable_portal_is_done(true, true, false));
+        assert!(super::cancelled_novable_portal_is_done(true, true, true));
+        assert!(!super::cancelled_novable_portal_is_done(
+            false, false, false
+        ));
+        assert!(!super::cancelled_novable_portal_is_done(false, true, true));
+    }
+
+    #[test]
+    fn novable_finish_concrete_keeps_int_and_ref() {
+        // `warmspot.py handle_jitexception` `DoneWithThisFrameInt` /
+        // `DoneWithThisFrameRef`. A Ref-only reader would map the
+        // list_extend count onto `Finished(Null)`.
+        assert!(matches!(
+            super::novable_finish_concrete(Some(majit_ir::Value::Int(3))),
+            pyre_jit_trace::state::ConcreteValue::Int(3)
+        ));
+        assert!(matches!(
+            super::novable_finish_concrete(Some(majit_ir::Value::Ref(majit_ir::GcRef(0x20)))),
+            pyre_jit_trace::state::ConcreteValue::Ref(ptr) if ptr == 0x20 as pyre_object::PyObjectRef
+        ));
+        assert!(matches!(
+            super::novable_finish_concrete(Some(majit_ir::Value::Ref(majit_ir::GcRef(0)))),
+            pyre_jit_trace::state::ConcreteValue::Null
+        ));
+        assert!(matches!(
+            super::novable_finish_concrete(None),
+            pyre_jit_trace::state::ConcreteValue::Null
+        ));
+    }
+
+    #[test]
     fn jitframe_layout_descrs_uses_frame_relative_offsets() {
         let descrs = jitframe_layout_descrs();
         assert_eq!(descrs.jf_frame_baseitemofs, FIRST_ITEM_OFFSET);
@@ -6591,31 +6631,28 @@ fn apply_bridge_interpret_action(
             exc_value,
         } => {
             // `pyjitpl.py MetaInterp.finishframe` compiles first, then
-            // reads `resultbox.getref_base()`. Root the concrete across
-            // `compile_finish_from_active_session` so a moving collection
-            // cannot leave a stale address in the returned resolution.
+            // reads the result box. `listobject.py`
+            // `_do_extend_from_iterable` is `DoneWithThisFrameInt`
+            // (`warmspot.py` `handle_jitexception`); a Ref-only read
+            // turned that integer into `Finished(Null)` and parked the
+            // list by length-delta.
             if exit_with_exception {
                 drain_backend_jit_exc();
             }
-            let mut result_obj: PyObjectRef = if exit_with_exception {
-                exc_value as PyObjectRef
+            let finish_ir = if exit_with_exception {
+                Some(majit_ir::Value::Ref(majit_ir::GcRef(exc_value as usize)))
             } else {
                 let (driver, _) = crate::eval::driver_pair();
-                finish_args
-                    .first()
-                    .and_then(|op| {
-                        driver
-                            .meta_interp_mut()
-                            .trace_ctx()
-                            .and_then(|ctx| ctx.concrete_of_opref(*op))
-                    })
-                    .and_then(|value| match value {
-                        majit_ir::Value::Ref(majit_ir::GcRef(ptr)) if ptr != 0 => {
-                            Some(ptr as PyObjectRef)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(PY_NULL)
+                finish_args.first().and_then(|op| {
+                    driver
+                        .meta_interp_mut()
+                        .trace_ctx()
+                        .and_then(|ctx| ctx.concrete_of_opref(*op))
+                })
+            };
+            let mut result_obj: PyObjectRef = match finish_ir {
+                Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => ptr as PyObjectRef,
+                _ => PY_NULL,
             };
             let compile_result = if result_obj.is_null() {
                 let (driver, _) = crate::eval::driver_pair();
@@ -6642,10 +6679,8 @@ fn apply_bridge_interpret_action(
                 BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
                     result_obj,
                 ))
-            } else if result_obj.is_null() {
-                BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Null)
             } else {
-                BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Ref(result_obj))
+                BridgeResolution::Finished(novable_finish_concrete(finish_ir))
             }
         }
         majit_metainterp::TraceAction::CloseLoop => {
@@ -6746,6 +6781,35 @@ fn cancel_tuple_hash_bridge_walk(stb: majit_metainterp::SwitchToBlackhole) -> Br
     })
 }
 
+/// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` needs a live
+/// portal frame. An empty stack is `finishframe` / `finishframe_exception`
+/// already draining the portal (`blackhole.py convert_and_run_from_pyjitpl`).
+///
+/// A refused residual (`symbolic_residual_abort`) is not finishframe, but
+/// `compile.py ResumeGuardDescr.handle_fail`'s else-arm must not
+/// `resume_in_blackhole` from the guard deadframe after a mutating
+/// residual has already run (`note_residual_committed` / `ITER_NEXT`):
+/// list_extend would `space.next` again and append the collapsed
+/// StopIteration as `None`.
+fn cancelled_novable_portal_is_done(empty: bool, panicked: bool, residual_committed: bool) -> bool {
+    empty && (!panicked || residual_committed)
+}
+
+/// `pyjitpl.py finishframe` result box as a novable portal resolution.
+///
+/// `warmspot.py handle_jitexception` `DoneWithThisFrameInt` carries the
+/// portal integer (`listobject.py` `_do_extend_from_iterable` `return i`).
+fn novable_finish_concrete(value: Option<majit_ir::Value>) -> pyre_jit_trace::state::ConcreteValue {
+    match value {
+        Some(majit_ir::Value::Int(i)) => pyre_jit_trace::state::ConcreteValue::Int(i),
+        Some(majit_ir::Value::Float(f)) => pyre_jit_trace::state::ConcreteValue::Float(f),
+        Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => {
+            pyre_jit_trace::state::ConcreteValue::Ref(ptr as PyObjectRef)
+        }
+        _ => pyre_jit_trace::state::ConcreteValue::Null,
+    }
+}
+
 fn cancel_novable_bridge_walk_with(
     stb: majit_metainterp::SwitchToBlackhole,
     map_crn: impl FnOnce(majit_metainterp::jitexc::ContinueRunningNormallyArgs) -> BridgeResolution,
@@ -6759,18 +6823,55 @@ fn cancel_novable_bridge_walk_with(
             stb.reason, stb.raising_exception
         );
     }
-    let no_continuation = {
+    let (no_continuation, empty, last_exc, panicked, residual_committed, finish_ir) = {
         let (driver, _) = crate::eval::driver_pair();
         let meta = driver.meta_interp_mut();
-        // A walk that stopped inside a failed instruction (a caught panic, a
-        // refused symbolic residual) has no blackhole continuation.
-        meta.framestack.frames.is_empty()
-            || meta
-                .trace_ctx()
-                .is_none_or(|ctx| ctx.abort_after_panic || ctx.symbolic_residual_abort)
+        // A failed instruction (`abort_after_panic`, a refused symbolic
+        // residual) has no blackhole continuation. Missing `trace_ctx` is
+        // not that: `jitdriver.rs` stages the abort handoff with
+        // `is_some_and` on the same two flags, so a drained finishframe
+        // whose recorder is already gone still counts as portal-done.
+        let panicked = meta
+            .trace_ctx()
+            .is_some_and(|ctx| ctx.abort_after_panic || ctx.symbolic_residual_abort);
+        let empty = meta.framestack.frames.is_empty();
+        // Empty-abort skips `publish_walk_abort_handoff`'s
+        // `take_residual_committed`, so the latch is still here.
+        let residual_committed = majit_metainterp::take_residual_committed();
+        let finish_ir = meta
+            .trace_ctx()
+            .and_then(|ctx| ctx.walk_finish_values.first().copied());
+        (
+            empty || panicked,
+            empty,
+            meta.last_exc_value,
+            panicked,
+            residual_committed,
+            finish_ir,
+        )
     };
+    if majit_metainterp::majit_log_enabled() {
+        eprintln!(
+            "[jit] cancel novable empty={} panicked={} committed={} last_exc={:#x}",
+            empty, panicked, residual_committed, last_exc
+        );
+    }
     if no_continuation {
         abort_active_bridge_trace("no blackhole continuation");
+        // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` converts the
+        // walk's MIFrames (`blackhole.py convert_and_run_from_pyjitpl`)
+        // and does not resume the guard. An empty stack is
+        // `finishframe` / `finishframe_exception` already draining the
+        // portal; ResumeBlackhole would repeat the walk's heap writes
+        // (list_extend appending the next Ok after an exhausted iterator).
+        if cancelled_novable_portal_is_done(empty, panicked, residual_committed) {
+            if last_exc != 0 {
+                return BridgeResolution::FinishedException(ConcreteValue::Ref(
+                    last_exc as PyObjectRef,
+                ));
+            }
+            return BridgeResolution::Finished(novable_finish_concrete(finish_ir));
+        }
         return BridgeResolution::ResumeBlackhole;
     }
     let (driver, _) = crate::eval::driver_pair();

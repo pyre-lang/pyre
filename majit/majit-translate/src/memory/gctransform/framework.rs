@@ -452,6 +452,7 @@ pub const COLLECTING_SEEDS: &[&str] = &[
     "majit_gc::collect_nursery_with_major_progress",
     // The host hook the interpreter reaches them through.
     "gc_hook::try_gc_alloc_collecting",
+    "gc_hook::try_gc_alloc_collecting_raw",
     // A requested collection, which is the one collection point an interpreter
     // body reaches without running Python at all (`gc.collect()`).
     "gc_hook::try_gc_collect",
@@ -529,6 +530,10 @@ pub const HOOK_CALL_FAMILIES: &[(&str, &[&str])] = &[
     ),
     (
         "gc_hook::try_gc_alloc_collecting",
+        &["eval::pyre_object_gc_alloc_collecting_trampoline"],
+    ),
+    (
+        "gc_hook::try_gc_alloc_collecting_raw",
         &["eval::pyre_object_gc_alloc_collecting_trampoline"],
     ),
     (

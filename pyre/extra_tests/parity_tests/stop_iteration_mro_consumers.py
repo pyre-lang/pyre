@@ -38,6 +38,52 @@ def collect_args(*args):
     return args
 
 
+# Hot `list()` of a user `__next__` that raises a StopIteration subclass.
+# A compiled list_extend bridge that aborts empty after `next` has already
+# run must not resume the guard (`resume_in_blackhole` would `next` again).
+for i in range(1200):
+    got = list(MixedStop(3, SV))
+    assert got == [2, 1, 0], (i, got)
+
+
+def keep_all(_value):
+    return True
+
+
+# Hot `list(filter(...))` is `unittest.loader.getTestCaseNames`
+# (`list(filter(shouldIncludeMethod, dir(testCaseClass)))`). A first
+# filter-portal trace that cancels after `space.next` must resume from
+# the live framestack (`blackhole.py convert_and_run_from_pyjitpl`) and
+# deliver `ContinueRunningNormally` reds through the portal runner
+# (`warmspot.py handle_jitexception`).
+for i in range(1200):
+    got = list(filter(keep_all, MixedStop(3, SV)))
+    assert got == [2, 1, 0], (i, got)
+
+
+class DirFilterT:
+    def test_a(self):
+        pass
+
+    def test_b(self):
+        pass
+
+    def helper(self):
+        pass
+
+    def test_c(self):
+        pass
+
+
+def should_test_name(n):
+    return n.startswith("test")
+
+
+_dir_filter_expected = [n for n in dir(DirFilterT) if n.startswith("test")]
+for i in range(3000):
+    got = list(filter(should_test_name, dir(DirFilterT)))
+    assert got == _dir_filter_expected, (i, got)
+
 for _ in range(3000):
     for stop_type in (SV, VS):
         assert list(MixedStop(3, stop_type)) == [2, 1, 0]

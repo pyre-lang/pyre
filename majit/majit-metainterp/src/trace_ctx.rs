@@ -6920,6 +6920,45 @@ impl TraceCtx {
         op
     }
 
+    /// `_opimpl_getarrayitem_vable` nonstandard is `opimpl_getfield_gc_r`
+    /// then `opimpl_getarrayitem_gc_*`. Both go through `execute_with_descr`,
+    /// so the array box carries the heap pointer. A heapcache-forwarded
+    /// `GetfieldGcR` can arrive unstamped; fill it from the live vable
+    /// object (`stamp_vable_array_base`) without recording another op.
+    fn stamp_nonstandard_vable_array_base_if_missing(
+        &mut self,
+        vable_opref: OpRef,
+        array_opref: OpRef,
+        fdescr: &DescrRef,
+    ) {
+        if self.live_ptr_of(array_opref).is_some() {
+            return;
+        }
+        let vable = self.concrete_of_opref(vable_opref);
+        let record_descr = self.vable_array_record_descr(fdescr);
+        self.stamp_vable_array_base(array_opref, vable, &record_descr);
+    }
+
+    /// `_do_getarrayitem_gc_any` miss: `executor.execute` then the result
+    /// box carries `resvalue`. The descr helper already stamps a constant
+    /// index; a non-constant index still has `index_runtime_value` from the
+    /// walker register.
+    fn nonstandard_getarrayitem_live(
+        &mut self,
+        array_opref: OpRef,
+        item: OpRef,
+        index_runtime_value: i64,
+        adescr: &DescrRef,
+        kind: Type,
+    ) -> Option<Value> {
+        if let Some(v) = self.box_value(item) {
+            return Some(v);
+        }
+        let live = self.array_live_value(array_opref, index_runtime_value, adescr, kind)?;
+        self.set_opref_concrete(item, live);
+        Some(live)
+    }
+
     /// pyjitpl.py `opimpl_getfield_vable_i(box, fielddescr, pc)`.
     ///
     /// ```text
@@ -7598,11 +7637,17 @@ impl TraceCtx {
             // arraybox = self.opimpl_getfield_gc_r(box, fdescr)
             // return self.opimpl_getarrayitem_gc_i(arraybox, indexbox, adescr)
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
+            self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            return (
-                self.vable_getarrayitem_int_descr(array_opref, index, adescr),
-                None,
+            let item = self.vable_getarrayitem_int_descr(array_opref, index, adescr.clone());
+            let live = self.nonstandard_getarrayitem_live(
+                array_opref,
+                item,
+                index_runtime_value,
+                &adescr,
+                Type::Int,
             );
+            return (item, live);
         }
         // pyjitpl.py:1170,1177,1184,1228 — the reader asserts the shadow is
         // coherent; it never repairs it.
@@ -7846,9 +7891,19 @@ impl TraceCtx {
                 adescr.index(),
             );
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
+            self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr);
-            if let Some(v) = fwd {
+            let item = self.vable_getarrayitem_ref_descr(array_opref, index, adescr.clone());
+            let live = fwd.or_else(|| {
+                self.nonstandard_getarrayitem_live(
+                    array_opref,
+                    item,
+                    index_runtime_value,
+                    &adescr,
+                    Type::Ref,
+                )
+            });
+            if let Some(v) = live {
                 self.set_opref_concrete(item, v);
                 return (item, Some(v));
             }
@@ -7932,11 +7987,17 @@ impl TraceCtx {
         let concrete = self.concrete_of_opref(vable_opref);
         if nonstandard {
             let array_opref = self.nonstandard_vable_array_base(vable_opref, &fdescr);
+            self.stamp_nonstandard_vable_array_base_if_missing(vable_opref, array_opref, &fdescr);
             let array_opref = self.vable_embedded_items_base_descr(array_opref, &fdescr);
-            return (
-                self.vable_getarrayitem_float_descr(array_opref, index, adescr),
-                None,
+            let item = self.vable_getarrayitem_float_descr(array_opref, index, adescr.clone());
+            let live = self.nonstandard_getarrayitem_live(
+                array_opref,
+                item,
+                index_runtime_value,
+                &adescr,
+                Type::Float,
             );
+            return (item, live);
         }
         if let Some(flat_idx) =
             self.get_arrayitem_vable_index(pc, index, index_runtime_value, &fdescr)
@@ -9315,6 +9376,65 @@ mod tests {
             adescr,
         );
         assert_eq!(ctx.concrete_of_opref(result), Some(Value::Int(4)));
+    }
+
+    /// `_opimpl_getarrayitem_vable` nonstandard miss: the frame is a live
+    /// heap object the heapcache does not track. `opimpl_getfield_gc_r`
+    /// then `opimpl_getarrayitem_gc_*` still stamp the result box
+    /// (`_do_getarrayitem_gc_any` / `array_live_value`).
+    #[test]
+    fn nonstandard_getarrayitem_stamps_the_executed_item_on_a_cache_miss() {
+        let items: [usize; 2] = [0x1111, 0x2222];
+        let cpu = SanityTestCpu {
+            int_value: 10,
+            ref_value: majit_ir::GcRef(items.as_ptr() as usize),
+            float_value: 1.5,
+        };
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Int]);
+        ctx.set_cpu(Some(&cpu));
+        let frame = OpRef::input_arg_ref(0);
+        ctx.set_opref_concrete(frame, Value::Ref(GcRef(0x1000)));
+        let fdescr = majit_ir::make_field_descr(
+            8,
+            std::mem::size_of::<usize>(),
+            Type::Ref,
+            majit_ir::ArrayFlag::Pointer,
+        );
+        let adescr = majit_ir::descr::make_array_descr_full(1, 0, 8, 8, Type::Ref);
+        // Non-constant index: the descr helper cannot see a ConstInt, so
+        // the live load must use `index_runtime_value`.
+        let index = OpRef::input_arg_int(1);
+
+        let (item, live) =
+            ctx.vable_getarrayitem_ref_checked(true, 0, frame, index, 0, fdescr, adescr);
+        assert_eq!(live, Some(Value::Ref(GcRef(0x1111))));
+        assert_eq!(ctx.concrete_of_opref(item), Some(Value::Ref(GcRef(0x1111))));
+    }
+
+    #[test]
+    fn nonstandard_getarrayitem_int_stamps_the_executed_item_on_a_cache_miss() {
+        let items: [i64; 2] = [10, 20];
+        let cpu = SanityTestCpu {
+            int_value: 10,
+            ref_value: majit_ir::GcRef(items.as_ptr() as usize),
+            float_value: 0.0,
+        };
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        ctx.set_cpu(Some(&cpu));
+        let frame = OpRef::input_arg_ref(0);
+        ctx.set_opref_concrete(frame, Value::Ref(GcRef(0x1000)));
+        let fdescr = majit_ir::make_field_descr(
+            8,
+            std::mem::size_of::<usize>(),
+            Type::Ref,
+            majit_ir::ArrayFlag::Pointer,
+        );
+        let adescr = majit_ir::descr::make_array_descr_full(1, 0, 8, 8, Type::Int);
+        let index = ctx.const_int(0);
+        let (item, live) =
+            ctx.vable_getarrayitem_int_checked(true, 0, frame, index, 0, fdescr, adescr);
+        assert_eq!(live, Some(Value::Int(10)));
+        assert_eq!(ctx.concrete_of_opref(item), Some(Value::Int(10)));
     }
 
     /// `heapcache.new_array` answers before any live load, including when

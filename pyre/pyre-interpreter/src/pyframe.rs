@@ -1944,7 +1944,7 @@ impl FrameBox {
     /// `pyframe.py class PyFrame(W_Root)` — an executing frame is a normal
     /// GC object whose lifetime is its reachability.  When the GC hook is
     /// installed this allocates a nursery `PYFRAME_GC_TYPE_ID` block
-    /// (`malloc_fixedsize`, through `try_gc_alloc_collecting`); the
+    /// (`malloc_fixedsize`, through `try_gc_alloc_collecting_raw`); the
     /// collector reclaims the frame and its GC-managed locals and debug data
     /// once no root
     /// (the handle's own owner root while it lives, then `walk_pyframe_roots`
@@ -2082,14 +2082,10 @@ impl FrameBox {
             // `collect_and_reserve` only when the nursery is full. Every input
             // is already on `frame_root`, and the read-back below goes through
             // that bracket after the ordinary collecting allocation.
-            pyre_object::gc_hook::GcAllocOutcome::from_hook(
-                pyre_object::gc_hook::try_gc_alloc_collecting(
-                    PYFRAME_GC_TYPE_ID,
-                    std::mem::size_of::<PyFrame>(),
-                ),
+            pyre_object::gc_hook::try_gc_alloc_collecting_raw(
+                PYFRAME_GC_TYPE_ID,
+                std::mem::size_of::<PyFrame>(),
             )
-            .allocated_or_raise()
-            .unwrap_or(std::ptr::null_mut())
         };
         if !raw.is_null() {
             // Pin first: `pin_roots` may wait behind a foreign collection that

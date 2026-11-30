@@ -5974,11 +5974,25 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         // and runs in compiled code before the guard as well.
         let (sections_have_markers, _, trailing_blocker) =
             numbered_helper_sections_blocker_free(ctx, &parent_frames);
+        // `_establish_nullity` `generate_guard(GUARD_NONNULL, resumepc=orgpc)`:
+        // the trailing_blocker is the not-taken arm of `goto_if_not_ptr_iszero`
+        // after a recorded may-force residual. Number the live helper anyway.
+        let nullity_guard = matches!(
+            ctx.trace_ctx.last_guard_opcode(),
+            Some(OpCode::GuardNonnull | OpCode::GuardIsnull)
+        );
         if python_chain_complete
             && sections_have_markers
-            && !(ctx.fbw_mode.carrier_resume && trailing_blocker)
+            && (nullity_guard || !(ctx.fbw_mode.carrier_resume && trailing_blocker))
         {
             return Ok(NumberedHelperGuard::Frames(parent_frames));
+        }
+        if fbw_debug_abort_enabled() {
+            eprintln!(
+                "[numbered-helper-guard] refuse op_pc={op_pc} carrier={} \
+                 trailing_blocker={trailing_blocker} nullity={nullity_guard}",
+                ctx.fbw_mode.carrier_resume
+            );
         }
         return Err(refused);
     }

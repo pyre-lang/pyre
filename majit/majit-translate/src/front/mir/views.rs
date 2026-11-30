@@ -1693,7 +1693,7 @@ impl<'a> Lowering<'a> {
                                     .and_then(|value| value.one().ok())
                             }) {
                             Some(meta) => Ok(Some((data.clone(), meta))),
-                            None => Ok(None),
+                            None => self.dyn_fat_one_word_local_parts(mir_bb, *local as usize),
                         }
                     }
                     Some(LocalValue::One(_)) if self.pair_slice_kind(&place.ty).is_some() => Err(
@@ -1714,6 +1714,9 @@ impl<'a> Lowering<'a> {
             }
             PlaceKind::Local(local) if self.local_holds_str_view(*local as usize) => Ok(None),
             PlaceKind::Local(local) if self.local_holds_list_view(*local as usize) => Ok(None),
+            PlaceKind::Local(local) if tyref_is_fat_dyn(&place.ty, self.llbc) => {
+                self.dyn_fat_one_word_local_parts(mir_bb, *local as usize)
+            }
             // `*s` of a window / pair slice is the fat value `s` already
             // holds: the referent is unsized, so the borrow is the pair.
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
@@ -1829,6 +1832,142 @@ impl<'a> Lowering<'a> {
             kind: len_read,
         });
         Ok(Some((ptr, len)))
+    }
+
+    /// `{data, vtable}` of a fat `&dyn Trait` field place.
+    /// `rclass.py` `ClassRepr.getvtable`; `rtuple.py` `TupleRepr`.
+    /// The projection's FieldRead becomes the data word; a sibling
+    /// read is the metadata word. A one-word dest of the same field
+    /// is unchanged (`dyn_trait_field_vtable_slot_reads_the_metadata_word`).
+    pub(in crate::front::mir) fn dyn_fat_field_parts(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        let bb_id = self.emit_bb(mir_bb);
+        let data = self.resolve_place_as(mir_bb, place.clone(), true, true, true)?;
+        let (base, mut field, pure) = {
+            let block = self.graph.block_mut(bb_id);
+            let Some(SpaceOperation {
+                result: Some(result),
+                kind:
+                    OpKind::FieldRead {
+                        base, field, pure, ..
+                    },
+            }) = block.operations.last_mut()
+            else {
+                return Ok(None);
+            };
+            if *result != data {
+                return Ok(None);
+            }
+            (base.clone(), field.clone(), *pure)
+        };
+        field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+        field.inline_vec = false;
+        let data_ty =
+            fat_part_value_type(crate::model::VecFieldPart::FatData, field.owner_declared_gc);
+        FunctionGraph::set_concretetype_of_inline(&data, fat_part_concretetype(&data_ty));
+        if let Some(SpaceOperation {
+            kind:
+                OpKind::FieldRead {
+                    field: last_field,
+                    ty,
+                    ..
+                },
+            ..
+        }) = self.graph.block_mut(bb_id).operations.last_mut()
+        {
+            *last_field = field.clone();
+            *ty = data_ty;
+        }
+        let mut meta_field = field.with_vec_part(crate::model::VecFieldPart::FatMeta);
+        meta_field.inline_vec = false;
+        let meta_ty = fat_part_value_type(
+            crate::model::VecFieldPart::FatMeta,
+            meta_field.owner_declared_gc,
+        );
+        let meta = self
+            .graph
+            .alloc_value_var_with_type(fat_part_concretetype(&meta_ty));
+        FunctionGraph::set_concretetype_of_inline(&meta, fat_part_concretetype(&meta_ty));
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(meta.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field: meta_field,
+                ty: meta_ty,
+                pure,
+            },
+        });
+        Ok(Some((data, meta)))
+    }
+
+    /// `{data, vtable}` of a one-word fat `&dyn` local whose producer
+    /// is a fat field. New reads; the original one-word FieldRead
+    /// stays for its other uses (`rclass.py` `ClassRepr.getvtable`).
+    fn dyn_fat_one_word_local_parts(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        let Some(LocalValue::One(data)) = self
+            .local_var
+            .get(local)
+            .and_then(|slot| slot.as_ref())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some((base, field, pure)) = fat_field_producer_of(&self.graph, &data) else {
+            return Ok(None);
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let base = self
+            .graph
+            .try_ensure_variable_at_block_local(bb_id, &base)
+            .unwrap_or(base);
+        let data_word = self.emit_fat_part_field_read(
+            bb_id,
+            base.clone(),
+            field.clone(),
+            crate::model::VecFieldPart::FatData,
+            pure,
+        );
+        let meta_word = self.emit_fat_part_field_read(
+            bb_id,
+            base,
+            field,
+            crate::model::VecFieldPart::FatMeta,
+            pure,
+        );
+        Ok(Some((data_word, meta_word)))
+    }
+
+    fn emit_fat_part_field_read(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        mut field: crate::model::FieldDescriptor,
+        part: crate::model::VecFieldPart,
+        pure: bool,
+    ) -> Variable {
+        field = field.with_vec_part(part);
+        field.inline_vec = false;
+        let ty = fat_part_value_type(part, field.owner_declared_gc);
+        let concretetype = fat_part_concretetype(&ty);
+        let res = self.graph.alloc_value_var_with_type(concretetype);
+        FunctionGraph::set_concretetype_of_inline(&res, concretetype);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field,
+                ty,
+                pure,
+            },
+        });
+        res
     }
 
     /// Bind `dest_local` to the object array copied from a `Vec<PyObjectRef>`.
@@ -3166,6 +3305,10 @@ impl<'a> Lowering<'a> {
         } else {
             ptr
         };
+        if tyref_is_fat_dyn(&dest_ty, self.llbc) {
+            self.bind_fat_dyn_pair(dest, ptr, len);
+            return Ok(());
+        }
         let owner = self
             .owner_for_window_source(&ptr)
             .or_else(|| match &rvalue {
@@ -3770,6 +3913,18 @@ impl<'a> Lowering<'a> {
             {
                 return false;
             }
+        }
+        // Object GcArray `to_vec` into a rust-vec header is
+        // `ll_newemptylist` then `ll_extend` (`desugar/call`
+        // `regular_call_is_slice_to_vec`). A `&[PyObjectRef]` parameter
+        // may still carry a length shadow; taking the pair arm residualizes
+        // the helper and the walk `raw_load`s a null window pointer.
+        if let CallFunc::Regular(reg) = &call.func
+            && regular_call_is_slice_to_vec(reg, self.llbc)
+            && tyref_rust_vec_item_kind(&call.dest.ty, self.llbc)
+                == Some(majit_ir::rvec::VecItemKind::Ref)
+        {
+            return false;
         }
         // A length slot means this dest is a pair in this frame only when
         // its MIR type is a pair slice, an option of one, a slice
@@ -5263,6 +5418,79 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// Residual `dont_look_inside` formals that are host-tagged
+    /// `Option<*mut T>`: two ABI words (tag, payload). Look-inside
+    /// keeps one niched overlay word.
+    ///
+    /// Charon may collapse `Option<*mut T>` to the payload `RawPtr`
+    /// (`*mut T` has no niche in rustc; Charon still records a
+    /// pointer-niche overlay). The `__majit_call_target_*` trampoline
+    /// keeps `__majit_arg_{i}_payload` names for those formals, the
+    /// same two-word ABI `descr.py get_call_descr` gives one register
+    /// per lltype word.
+    pub(in crate::front::mir) fn tagged_raw_option_fun_inputs(
+        &self,
+        fd: &FunDecl,
+        generics: &serde_json::Value,
+    ) -> Vec<bool> {
+        if !self.callee_is_dont_look_inside(fd) {
+            return Vec::new();
+        }
+        let substituted = crate::front::clause_spec::decl_has_unstructured_body(fd)
+            .then(|| crate::front::clause_spec::concrete_type_args(generics, self.llbc))
+            .flatten()
+            .map(|(types, consts)| {
+                crate::front::clause_spec::substituted_signature(
+                    &fd.signature,
+                    self.llbc,
+                    &types,
+                    &consts,
+                )
+            });
+        let inputs = substituted
+            .as_ref()
+            .map(|sig| sig.inputs.as_slice())
+            .unwrap_or(fd.signature.inputs.as_slice());
+        let from_types: Vec<bool> = inputs
+            .iter()
+            .map(|ty| tyref_is_host_tagged_option_of_raw_ptr(ty, self.llbc))
+            .collect();
+        if from_types.iter().any(|tagged| *tagged) {
+            return from_types;
+        }
+        let from_trampoline =
+            tagged_formals_from_dont_look_inside_trampoline(self.llbc, fd, inputs.len());
+        if from_trampoline.iter().any(|tagged| *tagged) {
+            return from_trampoline;
+        }
+        // Startblock recovery keys the trampoline by leaf; sibling-path
+        // lookup misses when Charon nests the helper under a different
+        // impl Ident than the FunDecl.
+        tagged_formals_from_call_target_trampoline_leaf(
+            self.llbc,
+            fd.item_meta.name_path_str(),
+            inputs.len(),
+        )
+    }
+
+    /// Home-crate `dont_look_inside` may live only in the unioned
+    /// `func_hints` bag (`CrateLoweringState` / `with_merged_func_hints`).
+    fn callee_is_dont_look_inside(&self, fd: &FunDecl) -> bool {
+        if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
+            return true;
+        }
+        let Some(hints) = self.func_hints else {
+            return false;
+        };
+        crate::front::llbc_hints::fun_decl_hint_keys(self.llbc, fd)
+            .iter()
+            .any(|key| {
+                hints
+                    .get(key)
+                    .is_some_and(|hs| hs.iter().any(|hint| hint == "dont_look_inside"))
+            })
+    }
+
     /// The declaration of a callee that takes or returns pair slices: its
     /// declared parameters must be pair slices exactly where the call passes
     /// one, and its result one when `returns_pair`.  A generic callee, whose
@@ -6112,9 +6340,9 @@ pub(in crate::front::mir) fn stamp_rust_vec_header(
     var.set_concretetype(Some(rust_vec_header_lltype(kind, spelling.as_deref())));
 }
 
-/// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
-/// borrow, or behind a raw pointer. `None` when the items are not one word.
-pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+/// The `alloc::vec::Vec` ADT node of `ty`, by value, behind a borrow, or
+/// behind a raw pointer. `None` when `ty` is not that Vec.
+fn tyref_alloc_vec_adt_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_json::Value> {
     let mut node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
     if let Some(pointee) = node
         .get("RawPtr")
@@ -6127,6 +6355,13 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
     if llbc.type_by_id(id)?.item_meta.name_path_str() != "alloc::vec::Vec" {
         return None;
     }
+    Some(node)
+}
+
+/// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
+/// borrow, or behind a raw pointer. `None` when the items are not one word.
+pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
     let ast = charon_type_value_to_ast_string(node, llbc, 0);
     majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())?;
     Some(ast)
@@ -6135,13 +6370,48 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
 /// Item kind of an `alloc::vec::Vec<T>` whose items are one word — by value,
 /// behind a borrow, or behind a raw pointer, all of which the translator
 /// represents as the address of the raw `{ptr, len, cap}` header
-/// (`RustVecRepr`).  `None` for every other type.
+/// (`RustVecRepr`). A `Vec` of one-word STR views (`&str` / `&Wtf8` /
+/// `&[u8]`, [`tyref_is_one_word_str_view`]) is the same header of `GCREF`
+/// items (`ll_vec_newemptylist_r`); the host fat pointer is one rstr word.
+/// A by-value `Vec<String>` / `Vec<Wtf8Buf>` is `RPY_LIST_OF_STR`, not this
+/// header. `None` for every other type.
+pub(in crate::front::mir) fn tyref_option_of_rust_vec_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .and_then(|payload| tyref_rust_vec_item_kind(&payload, llbc))
+}
+
 pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
-    let ast = tyref_one_word_vec_ast(ty, llbc)?;
-    majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())
+    if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {
+        return majit_ir::rvec::rust_vec_item_kind_for_spelling(
+            &ast,
+            crate::layout::target_word_size(),
+        );
+    }
+    tyref_vec_one_word_str_view_item_kind(ty, llbc)
+}
+
+/// `Vec<&str>` and the other one-word STR-view items: the item is a `Ref`
+/// whose pointee is rstr `STR` ([`tyref_is_one_word_str_view`]). Requiring
+/// the `Ref` wrapper keeps by-value `String` / `Wtf8Buf` on
+/// `RPY_LIST_OF_STR`.
+fn tyref_vec_one_word_str_view_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let item = adt_node_type_subst(node, llbc).into_iter().next()?;
+    let item_ty = TyRef::Other(item.into());
+    let item_node = tyref_node(&item_ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
+    if item_node.get("Ref").is_none() {
+        return None;
+    }
+    tyref_is_one_word_str_view(&item_ty, llbc).then_some(majit_ir::rvec::VecItemKind::Ref)
 }
 
 /// Item spelling of [`tyref_rust_vec_item_kind`]'s `Vec` (`usize`, `i64`, …).
@@ -6225,6 +6495,47 @@ pub(in crate::front::mir) fn spliced_param_positions(
     positions
 }
 
+/// Insert the discriminant word before each residual tagged
+/// `Option<*mut T>` payload. `discs` is `(mir_index, disc)`.
+pub(in crate::front::mir) fn splice_tagged_option_discs(
+    args: Vec<Variable>,
+    discs: Vec<(usize, Variable)>,
+) -> Vec<Variable> {
+    let mut discs = discs.into_iter().peekable();
+    let mut out = Vec::with_capacity(args.len() + discs.len());
+    for (index, arg) in args.into_iter().enumerate() {
+        if let Some((_, disc)) = discs.next_if(|(at, _)| *at == index) {
+            out.push(disc);
+        }
+        out.push(arg);
+    }
+    out
+}
+
+fn shift_pair_lens_for_tagged(
+    pair_lens: Vec<(usize, Variable)>,
+    tagged: &[(usize, Variable)],
+) -> Vec<(usize, Variable)> {
+    pair_lens
+        .into_iter()
+        .map(|(at, len)| {
+            let shift = tagged.iter().filter(|(i, _)| *i < at).count();
+            (at + shift, len)
+        })
+        .collect()
+}
+
+/// Residual tagged-option discs, then pair-slice lengths.
+pub(in crate::front::mir) fn splice_call_arg_words(
+    args: Vec<Variable>,
+    pair_lens: Vec<(usize, Variable)>,
+    tagged_discs: Vec<(usize, Variable)>,
+) -> Vec<Variable> {
+    let pair_lens = shift_pair_lens_for_tagged(pair_lens, &tagged_discs);
+    let args = splice_tagged_option_discs(args, tagged_discs);
+    splice_pair_lens(args, pair_lens)
+}
+
 /// Item kinds whose `&[T]` / `&mut [T]` locals the front end carries as the
 /// `(ptr, len)` pair: the pointer in the local itself and the length in its
 /// shadow slot (see [`pair_len_shadows`]).
@@ -6242,6 +6553,113 @@ pub(in crate::front::mir) const PAIR_SLICE_ITEM_KINDS: &[majit_ir::rvec::VecItem
 /// word an aggregate stores under `field`.
 pub(crate) fn pair_len_field_name(field: &str) -> String {
     format!("{field}.len")
+}
+
+/// Discriminant word of a host-tagged `Option<*mut T>` / `Option<*const T>`
+/// field. The payload keeps the original field name at `+word`.
+pub(crate) fn tagged_raw_option_disc_field_name(field: &str) -> String {
+    format!("{field}.__discriminant")
+}
+
+/// Generated residual trampoline (`helper_call_target_fn_name`).
+const HELPER_CALL_TARGET_PREFIX: &str = "__majit_call_target_";
+
+/// Original FunDecl formals that the trampoline splits into tag +
+/// payload (`__majit_arg_{i}_payload`). `n_inputs` is the source
+/// arity; trampoline locals are the word list.
+pub(in crate::front::mir) fn tagged_formals_from_trampoline_arg_names(
+    n_inputs: usize,
+    arg_names: &[Option<&str>],
+) -> Vec<bool> {
+    let mut tagged = vec![false; n_inputs];
+    for name in arg_names {
+        let Some(name) = name else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("__majit_arg_") else {
+            continue;
+        };
+        let Some(idx) = rest.strip_suffix("_payload") else {
+            continue;
+        };
+        if let Ok(i) = idx.parse::<usize>()
+            && i < n_inputs
+        {
+            tagged[i] = true;
+        }
+    }
+    tagged
+}
+
+fn trampoline_arg_names(fd: &FunDecl) -> Vec<Option<String>> {
+    let Some(locals) = fd.unstructured_locals() else {
+        return Vec::new();
+    };
+    locals
+        .locals
+        .iter()
+        .skip(1)
+        .take(locals.arg_count as usize)
+        .map(|local| local.name.clone())
+        .collect()
+}
+
+/// `__majit_call_target_{leaf}` sibling of `fd` in the same impl or
+/// module. The leaf is `fd`'s own last segment, not a helper-name
+/// special case.
+pub(in crate::front::mir) fn helper_call_target_trampoline<'a>(
+    llbc: &'a Llbc,
+    fd: &'a FunDecl,
+) -> Option<&'a FunDecl> {
+    let path = fd.item_meta.name_path_str();
+    let leaf = path.rsplit("::").next()?;
+    if leaf.starts_with(HELPER_CALL_TARGET_PREFIX) {
+        return Some(fd);
+    }
+    let suffix = format!("::{leaf}");
+    let prefix = path.strip_suffix(suffix.as_str())?;
+    let trampoline_path = format!("{prefix}::{HELPER_CALL_TARGET_PREFIX}{leaf}");
+    llbc.iter_local_fns()
+        .find(|other| other.item_meta.name_path_str() == trampoline_path)
+}
+
+fn tagged_formals_from_trampoline_fun_decl(trampoline: &FunDecl, n_inputs: usize) -> Vec<bool> {
+    let owned = trampoline_arg_names(trampoline);
+    let names: Vec<Option<&str>> = owned.iter().map(|name| name.as_deref()).collect();
+    tagged_formals_from_trampoline_arg_names(n_inputs, &names)
+}
+
+/// rustc two-word `Option<*mut T>` formals recovered from the generated
+/// trampoline when Charon folded those formals to `RawPtr`.
+pub(crate) fn tagged_formals_from_dont_look_inside_trampoline(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    n_inputs: usize,
+) -> Vec<bool> {
+    helper_call_target_trampoline(llbc, fd)
+        .map(|trampoline| tagged_formals_from_trampoline_fun_decl(trampoline, n_inputs))
+        .unwrap_or_else(|| vec![false; n_inputs])
+}
+
+/// Same recovery keyed by the graph name's last segment, for startblock
+/// emit that has the graph but not the FunDecl.
+pub(in crate::front::mir) fn tagged_formals_from_call_target_trampoline_leaf(
+    llbc: &Llbc,
+    graph_name: &str,
+    n_inputs: usize,
+) -> Vec<bool> {
+    let leaf = graph_name.rsplit("::").next().unwrap_or(graph_name);
+    if leaf.starts_with(HELPER_CALL_TARGET_PREFIX) {
+        return vec![false; n_inputs];
+    }
+    let want = format!("{HELPER_CALL_TARGET_PREFIX}{leaf}");
+    let Some(trampoline) = llbc
+        .iter_local_fns()
+        .find(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(want.as_str()))
+    else {
+        return vec![false; n_inputs];
+    };
+    tagged_formals_from_trampoline_fun_decl(trampoline, n_inputs)
 }
 
 /// The enabled item kind of an aggregate field of type `ty` that holds a

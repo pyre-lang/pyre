@@ -54,7 +54,7 @@ pub(super) fn type_node_is_frame_box(node: &serde_json::Value, llbc: &Llbc) -> b
     super::adt_node_def_id(node).is_some_and(|id| type_id_is_frame_box(id, llbc))
 }
 
-fn tyref_is_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
+pub(super) fn tyref_is_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(mut node) = super::tyref_node(ty, llbc) else {
         return false;
     };

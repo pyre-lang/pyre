@@ -103,6 +103,7 @@ pub(crate) mod slice_index;
 pub(crate) mod std_identity;
 pub(crate) mod str_find;
 pub mod typestr;
+pub(crate) mod vec_copy;
 pub(crate) mod vec_pop;
 pub(crate) mod wtf8_nth;
 

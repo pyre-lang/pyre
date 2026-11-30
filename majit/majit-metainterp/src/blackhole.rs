@@ -3645,6 +3645,13 @@ impl PortalRunnerFailure {
             terminal: Some(terminal),
         }
     }
+
+    /// `warmspot.py handle_jitexception` re-dispatch: the portal runner's
+    /// `ExitFrameWithExceptionRef` (or a pyre-only bail) is the exception
+    /// the caller matches after `portal_ptr(*args)`.
+    pub fn into_exception(self) -> JitException {
+        self.exception
+    }
 }
 
 impl BlackholeTerminalImage {
@@ -11640,19 +11647,17 @@ fn debug_assert_constant_slot_untouched(index: usize, num_regs: usize, who: &str
 }
 
 fn reject_unresolved_call(bh: &mut BlackholeInterpreter, func: i64) -> DispatchError {
-    if crate::majit_log_enabled() {
-        eprintln!(
-            "[bh] residual_call declined: funcptr {func:#x} is not a callable code address; \
-             register the callee's path in the host's fnaddr bindings (jitcode {:?} pos {} last \
-             {})",
-            bh.jitcode.name, bh.position, bh.last_opcode_position,
-        );
-    }
-    bh.bail_residual = Some(
-        crate::pyjitpl::resolve_symbolic_fnaddr_path(func)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("fnaddr {func:#x}")),
+    let residual = crate::pyjitpl::resolve_symbolic_fnaddr_path(func)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("fnaddr {func:#x}"));
+    // Unresolved residuals abort the blackhole (`abort_permanent_bail`).
+    // `majit_log_enabled` is `have_debug_prints()` and is only true inside an
+    // accepted `debug_start` section, so MAJIT_LOG=1 alone never prints this.
+    eprintln!(
+        "[bh] residual_call declined: {residual} (funcptr {func:#x}) jitcode {:?} pos {} last {}",
+        bh.jitcode.name, bh.position, bh.last_opcode_position,
     );
+    bh.bail_residual = Some(residual);
     // `convert_and_run_from_pyjitpl` turns every abort into one resume.
     // Consumers accept that resume only when `abort_permanent_bail` is set
     // (`bhimpl_abort_permanent` is the other producer of this pair).

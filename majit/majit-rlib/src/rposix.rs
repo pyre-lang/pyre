@@ -4224,8 +4224,16 @@ mod tests {
             #[cfg_attr(target_vendor = "apple", link_name = "getgroups$DARWIN_EXTSN")]
             fn getgroups(size: libc::c_int, groups: *mut GID_T) -> libc::c_int;
         }
+        // `c_kill(pid, -1)` already saved EINVAL, which is this host's
+        // getgroups error. Clear native errno so the oracle captures
+        // getgroups's own result.
+        unsafe { _set_errno(0) };
         let expected = unsafe { getgroups(0, std::ptr::null_mut()) };
         let expected_errno = unsafe { _get_errno() };
+        // Clear both slots so a wrapper that skips `RFFI_SAVE_ERRNO`
+        // cannot pass on leftover 22.
+        set_saved_errno(0);
+        unsafe { _set_errno(0) };
         let n = unsafe { c_getgroups(0, std::ptr::null_mut()) };
         assert_eq!(n, expected);
         if n < 0 {

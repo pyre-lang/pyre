@@ -696,6 +696,10 @@ impl MIFrame {
             self.int_regs[slot] = Some(ctx.const_int(value));
         }
         let num_regs_r = self.jitcode.c_num_regs_r as usize;
+        // `jitcode.py` `JitCode.constants_r` is a GC field. `ConstPtr`
+        // construction (`id_or_identityhash`) can collect; pin the pool
+        // so remaining slots stay live (`shadowstack.py` `push_roots`).
+        let _constants_r_root = self.jitcode.pin_constants_r();
         for i in 0..self.jitcode.constants_r.len() {
             let value = self.jitcode.constants_r[i].get();
             let slot = num_regs_r + i;

@@ -699,6 +699,11 @@ pub struct JitCode {
     /// [`JitCode::blackhole_may_reject_unresolved_call`], memoized on the
     /// JitCode it describes for the reason `reachable_symbolic_residuals` is.
     blackhole_may_reject_unresolved_call: std::sync::OnceLock<bool>,
+    /// Answers of a helper-resume blocker query for this body, one row per
+    /// asked `(pc, entry_tag)`. `entry_tag` 0 is no array-length fact;
+    /// `len + 1` is a known length that fits in a byte. A later ask at the
+    /// same key reuses the stored bool instead of walking the body again.
+    helper_resume_blocker_at_pc: std::sync::Mutex<Vec<(u32, u8, bool)>>,
 }
 
 /// The static residual-call refusal facts reachable from one JitCode.
@@ -719,6 +724,11 @@ pub struct ReachableSymbolicResiduals {
 unsafe impl Send for JitCode {}
 unsafe impl Sync for JitCode {}
 
+unsafe fn walk_pinned_constants_r(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    let jc = unsafe { &*(data as *const JitCode) };
+    jc.walk_constants_r_slots(visitor);
+}
+
 impl JitCode {
     /// Construct a fresh runtime jitcode wrapping a canonical
     /// `majit_jitcode::jitcode::JitCode::new(name)` core with an
@@ -731,6 +741,7 @@ impl JitCode {
             uses_global_descr_pool: false,
             reachable_symbolic_residuals: std::sync::OnceLock::new(),
             blackhole_may_reject_unresolved_call: std::sync::OnceLock::new(),
+            helper_resume_blocker_at_pc: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -738,6 +749,24 @@ impl JitCode {
     /// source-only core for diagnostic / parity-validator messages.
     pub fn name(&self) -> &str {
         &self.core.name
+    }
+
+    /// Root `constants_r` across a collecting `ConstPtr` intern
+    /// (`copy_constants`). `jitcode.py` `JitCode.constants_r` is a GC
+    /// field; `shadowstack.py` `push_roots` keeps the array live while
+    /// `id_or_identityhash` may collect.
+    pub fn pin_constants_r(&self) -> Option<majit_gc::shadow_stack::MutatorExtraAreaGuard> {
+        if self.constants_r.is_empty() || !majit_gc::shadow_stack::mutator_is_registered() {
+            return None;
+        }
+        let data = self as *const Self as *const ();
+        Some(unsafe {
+            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
+                walk_pinned_constants_r,
+                data,
+                "jitcode_constants_r",
+            )
+        })
     }
 
     /// Wrap a pre-built canonical `JitCode` (e.g. one produced by
@@ -762,6 +791,7 @@ impl JitCode {
             uses_global_descr_pool: true,
             reachable_symbolic_residuals: std::sync::OnceLock::new(),
             blackhole_may_reject_unresolved_call: std::sync::OnceLock::new(),
+            helper_resume_blocker_at_pc: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -824,6 +854,12 @@ impl Clone for JitCode {
             uses_global_descr_pool: self.uses_global_descr_pool,
             reachable_symbolic_residuals: self.reachable_symbolic_residuals.clone(),
             blackhole_may_reject_unresolved_call: self.blackhole_may_reject_unresolved_call.clone(),
+            helper_resume_blocker_at_pc: std::sync::Mutex::new(
+                self.helper_resume_blocker_at_pc
+                    .lock()
+                    .map(|rows| rows.clone())
+                    .unwrap_or_default(),
+            ),
         }
     }
 }
@@ -879,6 +915,32 @@ impl JitCode {
     /// at their start, so they keep the whole-body answer.
     pub fn blackhole_may_reject_unresolved_call_at(&self, starts: &[usize]) -> bool {
         compute_blackhole_may_reject_unresolved_call(self, Some(starts))
+    }
+
+    /// The stored helper-resume blocker answer for `(pc, entry_tag)`, if this
+    /// body has already been asked that question.
+    pub fn cached_helper_resume_blocker(&self, pc: u32, entry_tag: u8) -> Option<bool> {
+        self.helper_resume_blocker_at_pc
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(stored_pc, stored_tag, _)| *stored_pc == pc && *stored_tag == entry_tag)
+            .map(|(_, _, blocked)| *blocked)
+    }
+
+    /// Record the helper-resume blocker answer for `(pc, entry_tag)`. A row
+    /// already stored for that key is left unchanged.
+    pub fn store_helper_resume_blocker(&self, pc: u32, entry_tag: u8, blocked: bool) {
+        let Ok(mut rows) = self.helper_resume_blocker_at_pc.lock() else {
+            return;
+        };
+        if rows
+            .iter()
+            .any(|(stored_pc, stored_tag, _)| *stored_pc == pc && *stored_tag == entry_tag)
+        {
+            return;
+        }
+        rows.push((pc, entry_tag, blocked));
     }
 }
 
@@ -1297,8 +1359,8 @@ impl JitCode {
         Some(site)
     }
 
-    /// Caller frame suspended in `BC_INLINE_CALL` at `end_pc`, checked
-    /// against the stacked callee.
+    /// Caller frame suspended in `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*`
+    /// at `end_pc`, checked against the stacked callee.
     ///
     /// `resume.py rebuild_from_resumedata` seats each section with
     /// `newframe` + `setup_resume_at_op`; `pyjitpl.py
@@ -1306,33 +1368,90 @@ impl JitCode {
     /// the bytecode. The resume stream does not carry either
     /// (`opencoder.py _ensure_parent_resumedata` blanks the result
     /// register).
+    ///
+    /// A `BC_RECURSIVE_CALL_*` is the same suspended-call shape:
+    /// `pyjitpl.py _opimpl_recursive_call` `perform_call(portal_code)`
+    /// inlines the portal, and `make_result_of_lastop` still reads
+    /// `ord(self.bytecode[self.pc-1])`. The portal is not in the
+    /// caller's descrs pool; `sub_idx` is the jitdriver index and the
+    /// stacked callee must carry that `jitdriver_sd`.
     pub fn inline_resume_site_for(
         &self,
         end_pc: usize,
         callee: &JitCode,
     ) -> Result<InlineCallSite, InlineResumeSiteError> {
-        let site = self
-            .inline_call_ending_at(end_pc)
-            .ok_or(InlineResumeSiteError::NoInlineCallSite)?;
-        let named = self
-            .descr_at(site.sub_idx)
-            .and_then(RuntimeBhDescr::as_jitcode_owned)
-            .ok_or(InlineResumeSiteError::CallSiteNotAJitcode)?;
-        if named.try_index() != callee.try_index() {
-            return Err(InlineResumeSiteError::CallSiteCalleeMismatch);
+        if let Some(site) = self.inline_call_ending_at(end_pc) {
+            let named = self
+                .descr_at(site.sub_idx)
+                .and_then(RuntimeBhDescr::as_jitcode_owned)
+                .ok_or(InlineResumeSiteError::CallSiteNotAJitcode)?;
+            if named.try_index() != callee.try_index() {
+                return Err(InlineResumeSiteError::CallSiteCalleeMismatch);
+            }
+            return check_callee_return_slot(site, callee);
         }
-        let returns = callee.trailing_return_info().map(|(kind, _)| kind);
-        if returns.is_some() && site.result_slot().map(|(kind, _)| kind) != returns {
-            return Err(InlineResumeSiteError::CalleeReturnSlotMismatch);
+        if let Some(site) = self.recursive_call_ending_at(end_pc) {
+            if callee.jitdriver_sd() != Some(site.sub_idx) {
+                return Err(InlineResumeSiteError::CallSiteCalleeMismatch);
+            }
+            return check_callee_return_slot(site, callee);
         }
-        Ok(site)
+        Err(InlineResumeSiteError::NoInlineCallSite)
     }
+
+    /// Caller frame suspended in `BC_RECURSIVE_CALL_*` at `end_pc`.
+    ///
+    /// `jtransform.py handle_recursive_call` encodes
+    /// `recursive_call_{kind}(jd_index, G_I, G_R, G_F, R_I, R_R, R_F)`
+    /// then the dest byte. Resume `pc` is the far side, the same
+    /// post-call `-live-` `make_result_of_lastop` keys. `sub_idx` is
+    /// the jitdriver index resolved from the const-pool `i` operand
+    /// (`blackhole.py bhimpl_recursive_call_*` `@arguments("i")`).
+    pub fn recursive_call_ending_at(&self, end_pc: usize) -> Option<InlineCallSite> {
+        let body = self.try_body()?;
+        let code = &body.code;
+        if end_pc > code.len() {
+            return None;
+        }
+        let starts = self.startpoints.as_ref()?;
+        for &start in starts {
+            if start >= end_pc {
+                continue;
+            }
+            let Some((mut site, end, jd_reg)) = decode_recursive_call(code, start) else {
+                continue;
+            };
+            if end != end_pc {
+                continue;
+            }
+            let n = self.num_regs_i();
+            if jd_reg < n {
+                continue;
+            }
+            let jd_index = usize::try_from(*body.constants_i.get(jd_reg - n)?).ok()?;
+            site.sub_idx = jd_index;
+            return Some(site);
+        }
+        None
+    }
+}
+
+fn check_callee_return_slot(
+    site: InlineCallSite,
+    callee: &JitCode,
+) -> Result<InlineCallSite, InlineResumeSiteError> {
+    let returns = callee.trailing_return_info().map(|(kind, _)| kind);
+    if returns.is_some() && site.result_slot().map(|(kind, _)| kind) != returns {
+        return Err(InlineResumeSiteError::CalleeReturnSlotMismatch);
+    }
+    Ok(site)
 }
 
 /// Why [`JitCode::inline_resume_site_for`] declined a caller/callee pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineResumeSiteError {
-    /// The caller pc is not the far side of a `BC_INLINE_CALL`.
+    /// The caller pc is not the far side of a `BC_INLINE_CALL` or
+    /// `BC_RECURSIVE_CALL_*`.
     NoInlineCallSite,
     /// The call site's `j` operand does not resolve to a JitCode.
     CallSiteNotAJitcode,
@@ -1436,12 +1555,83 @@ fn decode_typed_inline_call(code: &[u8], start: usize) -> Option<(InlineCallSite
     Some((site, cursor))
 }
 
+fn decode_recursive_call(code: &[u8], start: usize) -> Option<(InlineCallSite, usize, usize)> {
+    let opcode = *code.get(start)?;
+    let return_kind = match opcode {
+        insns::BC_RECURSIVE_CALL_INT => Some(JitArgKind::Int),
+        insns::BC_RECURSIVE_CALL_REF => Some(JitArgKind::Ref),
+        insns::BC_RECURSIVE_CALL_FLOAT => Some(JitArgKind::Float),
+        insns::BC_RECURSIVE_CALL_VOID => None,
+        _ => return None,
+    };
+    let mut cursor = start + 1;
+    let jd_reg = *code.get(cursor)? as usize;
+    cursor += 1;
+    let mut skip_list = || {
+        let count = *code.get(cursor)? as usize;
+        cursor = cursor.checked_add(1 + count)?;
+        if cursor > code.len() {
+            return None;
+        }
+        Some(())
+    };
+    skip_list()?;
+    skip_list()?;
+    skip_list()?;
+    skip_list()?;
+    skip_list()?;
+    skip_list()?;
+    let dest = if return_kind.is_some() {
+        let reg = *code.get(cursor)? as usize;
+        cursor += 1;
+        if reg == NO_RETURN_REG as usize {
+            None
+        } else {
+            Some(reg)
+        }
+    } else {
+        None
+    };
+    let site = match (return_kind, dest) {
+        (Some(JitArgKind::Int), dest) => InlineCallSite {
+            sub_idx: jd_reg,
+            return_i: dest,
+            return_r: None,
+            return_f: None,
+        },
+        (Some(JitArgKind::Ref), dest) => InlineCallSite {
+            sub_idx: jd_reg,
+            return_i: None,
+            return_r: dest,
+            return_f: None,
+        },
+        (Some(JitArgKind::Float), dest) => InlineCallSite {
+            sub_idx: jd_reg,
+            return_i: None,
+            return_r: None,
+            return_f: dest,
+        },
+        (None, None) => InlineCallSite {
+            sub_idx: jd_reg,
+            return_i: None,
+            return_r: None,
+            return_f: None,
+        },
+        _ => return None,
+    };
+    Some((site, cursor, jd_reg))
+}
+
 /// The operands of one `BC_INLINE_CALL`, as [`JitCode::inline_call_ending_at`]
 /// recovers them from the instruction's far side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineCallSite {
     /// The caller `descrs` slot holding the callee JitCode — the `j` argcode
-    /// `blackhole.py` resolves through `self.descrs[idx]`.
+    /// `blackhole.py` resolves through `self.descrs[idx]`. For a
+    /// `BC_RECURSIVE_CALL_*` recovered by
+    /// [`JitCode::recursive_call_ending_at`], the jitdriver index
+    /// (`pyjitpl.py _opimpl_recursive_call` `jdindex`) instead: the
+    /// portal is not in the descrs pool.
     pub sub_idx: usize,
     /// The caller register the callee's int result lands in, if it returns one.
     pub return_i: Option<usize>,

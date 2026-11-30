@@ -16681,6 +16681,119 @@ fn trait_as_ref_str_of_string_is_identity() {
     );
 }
 
+/// Tagged `Option<RawStruct>::as_ref` is the disc / payload / null diamond,
+/// not a residual `option::Option::as_ref`. The FunDecl is Opaque
+/// (`call.py guess_call_kind` residual of a funcobj without a graph).
+#[test]
+fn tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond() {
+    use crate::model::OpKind;
+
+    let raw_adt = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": window_empty_generics()
+        }
+    });
+    let mut raw = struct_decl(
+        1,
+        ident_path(&["fixture", "RawPins"]),
+        serde_json::json!([
+            {
+                "name": "save_point",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            },
+            {
+                "name": "arg_slot",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    raw["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"repr_algo": "C", "transparent": false}
+        }
+    }]);
+    let option_ty = option_adt_node(0, raw_adt.clone());
+    let option_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Shared"]});
+    let dest_ty = option_adt_node(
+        0,
+        serde_json::json!({"Ref": ["Erased", raw_adt.clone(), "Shared"]}),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_ref = window_opaque_fun(
+        1,
+        &["core", "option", "<Impl>", "as_ref"],
+        vec![option_ref.clone()],
+        dest_ty.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "tagged_option_as_ref"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_ref.clone()], "output": dest_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &option_ref)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &option_ref)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![option_enum(0), raw], vec![caller, as_ref]);
+    let graph = crate::test_support::lower_function(&llbc, "tagged_option_as_ref")
+        .expect("lower tagged Option::as_ref");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "as_ref"),
+        "tagged Option::as_ref must not residualize; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let ops = window_graph_ops(&graph);
+    let disc_reads = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )
+        })
+        .count();
+    let payload_reads = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+            )
+        })
+        .count();
+    assert!(
+        disc_reads >= 1 && payload_reads >= 1,
+        "tagged Option::as_ref is disc + payload; disc={disc_reads} payload={payload_reads} graph={}",
+        graph.dump()
+    );
+}
+
 #[test]
 fn trait_default_of_build_hasher_default_is_unit() {
     let hasher = named_adt(0, vec![named_adt(1, vec![])]);
@@ -19543,6 +19656,460 @@ fn a_vec_extends_from_a_gcarray_word_through_ll_extend() {
             } if segments.last().map(String::as_str) == Some("extend_from_slice")
         )),
         "extend_from_slice must not remain as a residual; ops={ops:?}"
+    );
+}
+
+const VEC_EXTEND_TRAIT_IDENTITY: &str =
+    "<impl core::iter::traits::collect::Extend<alloc::vec::Vec<v0,v1>,v0>>";
+
+fn object_pointer_owned_vec_tys() -> (
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    Vec<serde_json::Value>,
+) {
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 1, "generics": {"types": [objptr.clone()]}}
+    });
+    let recv = serde_json::json!({"Ref": ["'_", vec_ty.clone(), "Mut"]});
+    (
+        recv,
+        vec_ty,
+        serde_json::json!({"Tuple": []}),
+        vec![named(&["PyObject"], 0), named(&["alloc", "vec", "Vec"], 1)],
+    )
+}
+
+fn lower_vec_extend_call(
+    caller: &str,
+    callee: &[&str],
+    recv: serde_json::Value,
+    src: serde_json::Value,
+    unit: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+) -> crate::model::FunctionGraph {
+    let llbc = std_extern_call_fixture_with_types(caller, callee, &[recv, src], unit, type_decls);
+    crate::test_support::lower_function(&llbc, caller)
+        .unwrap_or_else(|e| panic!("lower {caller}: {e}"))
+}
+
+fn call_is_leaf(op: &SpaceOperation, leaf: &str) -> bool {
+    matches!(
+        &op.kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().map(String::as_str) == Some(leaf)
+    )
+}
+
+/// Production `Extend<Vec<T>>` identity and `alloc::vec::<Impl>::extend`
+/// both project `pair_of_vec` into `ll_vec_extend_from_slice_*` (`rlist.py`
+/// `ll_extend`). They must not feed a Vec header to `ll_vec_extend_r`.
+#[test]
+fn vec_extend_of_a_vec_projects_the_pair_through_ll_extend() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+    let (recv, src, unit, types) = object_pointer_owned_vec_tys();
+    let expected: Vec<String> = vec_helper_path(VecOp::ExtendFromSlice, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let items = vec_helper_path(VecOp::Items, VecItemKind::Ref)
+        .rsplit("::")
+        .next()
+        .unwrap();
+    let length = vec_helper_path(VecOp::Length, VecItemKind::Ref)
+        .rsplit("::")
+        .next()
+        .unwrap();
+    let gcarray = vec_helper_path(VecOp::Extend, VecItemKind::Ref)
+        .rsplit("::")
+        .next()
+        .unwrap();
+    for (caller, callee) in [
+        (
+            "extend_trait_identity_vec",
+            ["vec", "Vec", VEC_EXTEND_TRAIT_IDENTITY, "extend"].as_slice(),
+        ),
+        (
+            "extend_alloc_impl_vec",
+            ["alloc", "vec", "<Impl>", "extend"].as_slice(),
+        ),
+    ] {
+        let graph = lower_vec_extend_call(
+            caller,
+            callee,
+            recv.clone(),
+            src.clone(),
+            unit.clone(),
+            types.clone(),
+        );
+        let ops = graph_ops(&graph);
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if *segments == expected && args.len() == 3
+            )),
+            "{caller}: Vec::extend(Vec) must call {expected:?} with three args; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| call_is_leaf(op, items)),
+            "{caller}: pair_of_vec must emit {items}; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| call_is_leaf(op, length)),
+            "{caller}: pair_of_vec must emit {length}; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| call_is_leaf(op, gcarray)),
+            "{caller}: must not retarget two Vec headers through {gcarray}; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| call_is_leaf(op, "extend")),
+            "{caller}: Extend::extend must not remain residual; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| call_is_leaf(op, "ll_vec_free_r") || call_is_leaf(op, "ll_vec_free_i")),
+            "{caller}: function-input source is not this graph's allocation; ops={ops:?}"
+        );
+    }
+}
+
+/// One-word `Vec<T>` header `to_vec` is `rlist.py` `ll_copy`: `pair_of_vec`
+/// then `ll_slice_to_vec_*`. Dest is a rust vec header, so the call must
+/// not stay `alloc::slice::<Impl>::to_vec` and must not retarget to `list`.
+#[test]
+fn rust_vec_dest_to_vec_is_ll_slice_to_vec() {
+    use majit_ir::rvec::{VecItemKind, VecOp, slice_to_vec_helper_path, vec_helper_path};
+    let (_recv, src, _unit, types) = object_pointer_owned_vec_tys();
+    let llbc = std_extern_call_fixture_with_types(
+        "to_vec_of_a_vec_header",
+        &["alloc", "slice", "<Impl>", "to_vec"],
+        &[src.clone()],
+        src.clone(),
+        types,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "to_vec_of_a_vec_header")
+        .expect("lower Vec header to_vec");
+    let expected: Vec<String> = slice_to_vec_helper_path(VecItemKind::Ref, false)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let items = vec_helper_path(VecOp::Items, VecItemKind::Ref)
+        .rsplit("::")
+        .next()
+        .unwrap();
+    let length = vec_helper_path(VecOp::Length, VecItemKind::Ref)
+        .rsplit("::")
+        .next()
+        .unwrap();
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if *segments == expected && args.len() == 2
+        )),
+        "Vec header to_vec must call {expected:?} with two args; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| call_is_leaf(op, items)),
+        "pair_of_vec must emit {items}; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| call_is_leaf(op, length)),
+        "pair_of_vec must emit {length}; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "to_vec")),
+        "to_vec must not remain residual; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "list")),
+        "rust-vec dest must not retarget to list; ops={ops:?}"
+    );
+}
+
+/// One-word `&[PyObjectRef]` `to_vec` is `rlist.py` `ll_copy` of a
+/// `FixedSizeListRepr` GcArray: `ll_newemptylist` then `ll_extend`
+/// (`ll_vec_extend_r`). The source is the array word, not a CCHARP
+/// window (`rgc.nonmoving_raw_ptr_for_resizable_list`).
+#[test]
+fn object_gcarray_to_vec_is_ll_copy_via_extend() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let slice = serde_json::json!({
+        "Ref": ["_", {"Slice": [objptr, null]}, "Shared"]
+    });
+    let llbc = std_extern_call_fixture_with_types(
+        "to_vec_of_object_gcarray",
+        &["alloc", "slice", "<Impl>", "to_vec"],
+        &[slice],
+        vec_ty,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "to_vec_of_object_gcarray")
+        .expect("lower object GcArray to_vec");
+    let empty: Vec<String> = vec_helper_path(VecOp::NewEmpty, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let extend: Vec<String> = vec_helper_path(VecOp::Extend, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if *segments == empty && args.is_empty()
+        )),
+        "GcArray to_vec must call {empty:?}; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if *segments == extend && args.len() == 2
+        )),
+        "GcArray to_vec must call {extend:?} with two args; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "to_vec")),
+        "to_vec must not remain residual; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "list")),
+        "rust-vec dest must not retarget to list; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(
+            |op| call_is_leaf(op, "__majit_nonmoving_raw_ptr_for_resizable_list")
+                || call_is_leaf(op, "nonmoving_raw_ptr_for_resizable_list")
+        ),
+        "GcArray to_vec must not emit a CCHARP window; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "ll_slice_to_vec_r")
+            || call_is_leaf(op, "ll_vec_items_r")
+            || call_is_leaf(op, "ll_vec_length_r")),
+        "GcArray to_vec must not project a rust-vec pair; ops={ops:?}"
+    );
+}
+
+/// `Option<Vec<PyObjectRef>>::as_deref` is the nullable object GcArray
+/// `Vec::as_slice` already copies into (`gcarray_from_pyobject_vec`).
+/// Header 0 is None (`convert_const(None)` on `FixedSizeListRepr`); a
+/// live header is the Some arm. `ll_vec_items_r` is the buffer address
+/// and must not be the dest word.
+#[test]
+fn option_of_object_vec_as_deref_is_items_or_null_gcarray() {
+    use crate::model::cast_instance_root;
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let option_of_vec = option_adt_node(2, vec_ty);
+    let recv = serde_json::json!({"Ref": ["_", option_of_vec, "Shared"]});
+    let slice = serde_json::json!({
+        "Ref": ["_", {"Slice": [objptr, null]}, "Shared"]
+    });
+    let dest = option_adt_node(2, slice);
+    let llbc = std_extern_call_fixture_with_types(
+        "option_vec_as_deref",
+        &["core", "option", "<Impl>", "as_deref"],
+        &[recv],
+        dest,
+        vec![
+            named(&["alloc", "vec", "Vec"], 0),
+            named(&["PyObject"], 1),
+            option_enum(2),
+        ],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "option_vec_as_deref")
+        .expect("lower Option<Vec<PyObjectRef>>::as_deref");
+    let ops = graph_ops(&graph);
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "as_deref")),
+        "as_deref must not remain residual; ops={ops:?}"
+    );
+    let gcarray = ops.iter().find(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.join("::") == "pyre_object::gc_roots::gcarray_from_pyobject_vec"
+        )
+    });
+    let Some(gcarray) = gcarray else {
+        panic!("Some arm must call gcarray_from_pyobject_vec; ops={ops:?}");
+    };
+    let view = gcarray
+        .result
+        .as_ref()
+        .expect("gcarray_from_pyobject_vec produces a value");
+    assert!(
+        ops.iter().any(|op| {
+            cast_instance_root(&op.kind) == Some("[PyObject]")
+                && matches!(
+                    &op.kind,
+                    OpKind::Call { args, .. }
+                        if args.first().and_then(LinkArg::as_variable) == Some(view)
+                )
+        }),
+        "gcarray_from_pyobject_vec must be narrowed through the position ListDef; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| call_is_leaf(op, "ll_vec_items_r") || call_is_leaf(op, "ll_vec_items")),
+        "as_deref dest is the GcArray, not ll_vec_items; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::BinOp { op, .. } if op == "ne"
+            )
+        }),
+        "FLAG_UNSIGNED overlay disc is ne(header, 0); ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. }
+                    if field.name == "__discriminant" || field.name == "__pos_0"
+            )
+        }),
+        "overlay is one header word, not a tagged Option; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::RawLoad { .. })),
+        "interior &Option<Vec> as_deref loads the overlay word; ops={ops:?}"
+    );
+}
+
+/// `I = Vec::IntoIter<T>` and a mismatched item kind are not `ll_extend`.
+#[test]
+fn vec_extend_rejects_iterator_and_item_mismatch() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+    let (recv, _src, unit, mut types) = object_pointer_owned_vec_tys();
+    let identity = ["vec", "Vec", VEC_EXTEND_TRAIT_IDENTITY, "extend"];
+    let pair = vec_helper_path(VecOp::ExtendFromSlice, VecItemKind::Ref)
+        .rsplit("::")
+        .next()
+        .unwrap();
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    types.push(named(&["alloc", "vec", "IntoIter"], 2));
+    let into_iter = serde_json::json!({
+        "Adt": {"id": 2, "generics": {"types": [{
+            "RawPtr": [{"Adt": {"id": 0, "generics": {"types": []}}}, "Mut"]
+        }]}}
+    });
+    let iter_graph = lower_vec_extend_call(
+        "extend_into_iter",
+        &identity,
+        recv.clone(),
+        into_iter,
+        unit.clone(),
+        types,
+    );
+    let iter_ops = graph_ops(&iter_graph);
+    assert!(
+        iter_ops.iter().any(|op| call_is_leaf(op, "extend")),
+        "IntoIter source must remain residual extend; ops={iter_ops:?}"
+    );
+    assert!(
+        !iter_ops.iter().any(|op| call_is_leaf(op, pair)),
+        "IntoIter source must not take ll_extend; ops={iter_ops:?}"
+    );
+
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let (recv, _src, unit, types) = object_pointer_owned_vec_tys();
+    let src_i64 = serde_json::json!({
+        "Adt": {"id": 1, "generics": {"types": [i64_ty]}}
+    });
+    let mismatch = lower_vec_extend_call(
+        "extend_item_mismatch",
+        &identity,
+        recv,
+        src_i64,
+        unit,
+        types,
+    );
+    let mismatch_ops = graph_ops(&mismatch);
+    assert!(
+        mismatch_ops.iter().any(|op| call_is_leaf(op, "extend")),
+        "item-kind mismatch must remain residual extend; ops={mismatch_ops:?}"
+    );
+    assert!(
+        !mismatch_ops.iter().any(|op| call_is_leaf(op, pair)),
+        "item-kind mismatch must not take ll_extend; ops={mismatch_ops:?}"
     );
 }
 
@@ -29192,6 +29759,151 @@ fn map_or_plus_one_fn_item_calls_the_function() {
         branches, 1,
         "the core body branches to Some/None arms, got {branches}"
     );
+}
+
+/// `opt.map(plus_one)` with a local function item: the caller rewrites
+/// to a discriminant switch and a direct call of `plus_one` (`if x is
+/// not None: f(x)`). `map_or` stays an extracted core body.
+fn option_map_typed_fn_item_llbc(
+    opt_ty: serde_json::Value,
+    dest_opt_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    fn_item: serde_json::Value,
+) -> Llbc {
+    let fn_id = fn_item
+        .get("def_id")
+        .and_then(serde_json::Value::as_u64)
+        .expect("fn item def_id");
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": fn_id},
+            "generics": empty_generics()
+        }
+    });
+    let map_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "option", "<Impl>", "map"], false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [opt_ty.clone(), fn_ty.clone()],
+            "output": dest_opt_ty.clone()
+        },
+        "body": "Missing"
+    });
+    let caller = interior_caller(
+        "map_fn_item",
+        1,
+        vec![opt_ty.clone()],
+        dest_opt_ty.clone(),
+        vec![
+            interior_local(0, None, &dest_opt_ty),
+            interior_local(1, Some("opt"), &opt_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &opt_ty)),
+                        serde_json::json!({"Const": [{
+                            "FnDef": {
+                                "kind": {"Fun": fn_id},
+                                "generics": empty_generics()
+                            }
+                        }, fn_ty]}),
+                    ],
+                    interior_place(0, &dest_opt_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    llbc_with_types("fixture", type_decls, vec![caller, map_decl, fn_item])
+}
+
+#[test]
+fn option_map_fn_item_lowers_to_discriminant_and_direct_call() {
+    use crate::model::ExitSwitch;
+    let plus_one = interior_opaque(
+        2,
+        &["fixture", "plus_one"],
+        vec![interior_i64()],
+        interior_i64(),
+    );
+    let opt_ty = option_i64_ty();
+    let llbc =
+        option_map_typed_fn_item_llbc(opt_ty.clone(), opt_ty, vec![option_enum(0)], plus_one);
+    let caller = lower_interior(&llbc, "map_fn_item");
+    let ops = graph_ops(&caller);
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } if name == "map"
+        ) || matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("map")
+        )),
+        "caller must not keep a residual map call; ops={ops:?}"
+    );
+    assert_eq!(
+        count_method_calls(&caller, "call_once"),
+        0,
+        "function item is a direct call, not call_once; ops={ops:?}"
+    );
+    let named: Vec<_> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("plus_one")
+            )
+        })
+        .collect();
+    assert_eq!(named.len(), 1, "the Some arm calls plus_one; ops={ops:?}");
+    let OpKind::Call { args, .. } = &named[0].kind else {
+        panic!("plus_one call");
+    };
+    assert_eq!(args.len(), 1, "the Some arm calls plus_one(payload)");
+    let branches = caller
+        .blocks
+        .iter()
+        .filter(|block| {
+            block.exits.len() == 2 || matches!(block.exitswitch, Some(ExitSwitch::Value(_)))
+        })
+        .count();
+    assert!(
+        branches >= 1,
+        "caller branches on the Option tag, got {branches}; dump={}",
+        caller.dump()
+    );
+    let some_ctors = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "Some"
+            )
+        })
+        .count();
+    assert_eq!(some_ctors, 1, "Some arm rebuilds Some(f(x)); ops={ops:?}");
+    let (_, called) = some_ctor_ops(&caller);
+    assert_eq!(called, 0, "Some is not a residual constructor call");
 }
 
 fn map_or_null_targets(graph: &FunctionGraph) -> Vec<String> {
@@ -53991,16 +54703,13 @@ fn bool_singleton_accessor_lowers_to_prebuilt_constants() {
 #[test]
 fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     use crate::annotator::model::SomeObjectTrait;
-    use crate::flowspace::model::{
-        ConstValue, HostCall, HostGetAttrError, HostObject, NativeInstanceDict,
-    };
+    use crate::flowspace::model::{ConstValue, HostCall, HostObject};
     use crate::parse::CallPath;
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::cutover::{
         DualGateOutcome, apply_rtyper_const_results, dual_gate_check_with_registry,
         populate_call_registry_from_call_graphs, specialize_test_lock,
     };
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     let Some(llbc) = crate::test_support::load_ullbc_if_present(
@@ -54019,39 +54728,19 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         ("baseobjspace::OBJECT_SPACE", SPACE),
     ];
 
-    struct LiveRef {
-        addr: i64,
-        fields: HashMap<String, ConstValue>,
-    }
-    impl NativeInstanceDict for LiveRef {
-        fn get(&self, name: &str) -> Result<ConstValue, HostGetAttrError> {
-            self.fields
-                .get(name)
-                .cloned()
-                .ok_or(HostGetAttrError::Missing)
-        }
-        fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
-            Ok(self.fields.keys().cloned().collect())
-        }
-        fn live_addr(&self) -> Option<i64> {
-            Some(self.addr)
-        }
-    }
-
     let prebuilt = [SPACE, CACHE, INSTANCE, HOLDER, HEADER];
     // Production `specialize_memo_host_call` matches
     // `SpaceCacheClass::from_discriminant` / `jit_ref_name` / `type_leaf`
     // and returns `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))`:
     // Owned `result::Result::Ok` / Owned
     // `baseobjspace::SpaceCacheInstance::ClassDictStrategy` around a
-    // Native `sync::ArcInner` at the header (`specialize.py` `memo`
-    // rebinds classes via `bookkeeper.py` `getuniqueclassdef`).
+    // `ConstValue::LLPtr` of `Ptr(ArcInner<T>)` at the header
+    // (`lltype.py` `_ptrEntry` / `rptr.py` `PtrRepr.convert_const`).
     // `fromcache` yields `SpaceCacheInstance::ClassDictStrategy(Arc<ClassDictStrategy>)`;
     // `class_dict_strategy_from_space` returns that `Arc`; `strategy_ref`
-    // reads `holder` through `<Arc<T> as Deref>::deref`.
+    // reads `holder` through `<Arc<T> as Deref>::deref` (`FunctionPath`).
     const CLASS_DICT_JIT_REF: &str = "objspace::std::classdict::ClassDictStrategy";
     const CLASS_DICT_LEAF: &str = "ClassDictStrategy";
-    let intern = std::sync::Mutex::new(HashMap::<i64, HostObject>::new());
     let memo_host_call = HostCall(Arc::new(move |args: &[ConstValue]| {
         let has_prebuilt = args.iter().any(|arg| match arg {
             ConstValue::HostObject(h) => h.live_ref_addr().is_some_and(|a| prebuilt.contains(&a)),
@@ -54077,42 +54766,25 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         if !key_is_class_dict {
             return Err("specialize:memo host_call: no fromcache key".into());
         }
-        let leaf = {
-            let mut intern = intern.lock().expect("memo intern");
-            if let Some(existing) = intern.get(&HEADER).cloned() {
-                existing
-            } else {
-                let holder_class = HostObject::new_class(
-                    "objspace::std::classdict::ClassDictStrategy::holder",
-                    Vec::new(),
-                );
-                let holder = HostObject::new_native_instance(
-                    holder_class,
-                    Arc::new(LiveRef {
-                        addr: HOLDER,
-                        fields: HashMap::new(),
-                    }),
-                );
-                let mut fields = HashMap::new();
-                fields.insert("holder".to_string(), ConstValue::HostObject(holder));
-                let class = HostObject::new_class("sync::ArcInner", Vec::new());
-                let host = HostObject::new_native_instance(
-                    class,
-                    Arc::new(LiveRef {
-                        addr: HEADER,
-                        fields,
-                    }),
-                );
-                intern.entry(HEADER).or_insert(host).clone()
-            }
-        };
+        let bk = crate::annotator::bookkeeper::getbookkeeper()
+            .ok_or_else(|| "specialize:memo host_call: no active bookkeeper".to_string())?;
+        let leaf = bk
+            .intern_prebuilt_field_value(
+                HEADER,
+                "baseobjspace::SpaceCacheInstance::ClassDictStrategy",
+                "__pos_0",
+            )
+            .map_err(|err| format!("specialize:memo host_call: {err}"))?
+            .ok_or_else(|| {
+                "specialize:memo host_call: no intern for ClassDictStrategy.__pos_0".to_string()
+            })?;
         let variant_cls = HostObject::new_class(
             "baseobjspace::SpaceCacheInstance::ClassDictStrategy",
             Vec::new(),
         );
         let variant = HostObject::new_instance(variant_cls, Vec::new());
         variant
-            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .instance_set("__pos_0", leaf)
             .map_err(|e| format!("specialize:memo host_call variant __pos_0: {e:?}"))?;
         let ok_cls = HostObject::new_class("result::Result::Ok", Vec::new());
         let ok = HostObject::new_instance(ok_cls, Vec::new());
@@ -54125,7 +54797,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         (SPACE, "fromcache", CACHE),
         (CACHE, "base", CACHE),
         (INSTANCE, "holder", HOLDER),
-        (HEADER, "holder", HOLDER),
     ];
     let static_addrs = crate::HostStaticAddrs {
         refs: &refs,
@@ -54444,22 +55115,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                 graphs.insert(key, graph.clone());
             }
         }
-        // Thin `Arc<T>` annotates as `ArcInner` (`tyref_class_root`
-        // peels the handle). `getattr(v1, "deref")` reads that
-        // classdef; seed the spec copy onto it
-        // (`seed_struct_root_method_members`).
-        let leaf = crate::front::clause_spec::unspecialized_leaf(path_leaf(path));
-        if leaf == "deref" {
-            graphs.insert(CallPath::for_impl_method("ArcInner", leaf), graph.clone());
-            graphs.insert(
-                CallPath::for_impl_method("alloc::sync::ArcInner", leaf),
-                graph.clone(),
-            );
-            graphs.insert(
-                CallPath::for_impl_method("sync::ArcInner", leaf),
-                graph.clone(),
-            );
-        }
     }
 
     let mut graphs = crate::codewriter::call::GraphStore::default();
@@ -54533,6 +55188,22 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         } else {
             func.name.clone()
         };
+        // `CallPath` segments of a `::<impl …>` token contain `::`.
+        // Insert the live FunctionPath key from the harvested segments
+        // (`rpbc.py` `FunctionsPBCRepr`); joining then splitting that
+        // spelling would break the registry lookup.
+        if !func.harvest_segments.is_empty() {
+            graphs.insert(
+                CallPath::from_segments(func.harvest_segments.clone()),
+                func.graph().clone(),
+            );
+        }
+        if !func.call_segments.is_empty() {
+            graphs.insert(
+                CallPath::from_segments(func.call_segments.clone()),
+                func.graph().clone(),
+            );
+        }
         insert_graph_aliases(
             &mut graphs,
             &path,
@@ -54552,7 +55223,20 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
             );
         }
     }
-    for (name, id) in call_targets(&graph) {
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        let OpKind::Call {
+            target:
+                CallTarget::FunctionPath {
+                    segments,
+                    fun_decl_id,
+                    ..
+                },
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        let name = segments.join("::");
         if !is_arc_deref(&name) {
             continue;
         }
@@ -54562,7 +55246,18 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         else {
             continue;
         };
-        insert_graph_aliases(&mut graphs, &name, func.graph().clone(), llbc, rlib, id);
+        graphs.insert(
+            CallPath::from_segments(segments.clone()),
+            func.graph().clone(),
+        );
+        insert_graph_aliases(
+            &mut graphs,
+            &name,
+            func.graph().clone(),
+            llbc,
+            rlib,
+            *fun_decl_id,
+        );
     }
     let mut pending: Vec<(String, Option<u64>)> = call_targets(&graph);
     pending.extend(memo_paths.iter().cloned().map(|path| (path, None)));
@@ -54683,8 +55378,8 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                         .iter()
                         .any(|seg| seg.contains("ArcInner") || seg.contains("Arc")))
         }),
-        "Arc Deref::deref spec copy must be in the closure so getattr(ArcInner, deref) \
-         resolves to that graph; keys: {:?}",
+        "Arc Deref::deref spec copy must be in the closure so FunctionPath lookup \
+         reaches that graph; keys: {:?}",
         graphs
             .iter_declared()
             .into_iter()
@@ -54745,8 +55440,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     ann.bookkeeper.note_prebuilt_ptr_field(CACHE, "base", CACHE);
     ann.bookkeeper
         .note_prebuilt_ptr_field(INSTANCE, "holder", HOLDER);
-    ann.bookkeeper
-        .note_prebuilt_ptr_field(HEADER, "holder", HOLDER);
     populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
         .expect("populate CallRegistry");
     let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
@@ -54774,16 +55467,29 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     // live addr is ConstRefAddr. Overlay the memo Call dest when this
     // graph names `Cache.getorbuild`; otherwise the constant lives on
     // the caller's annotated dest / interned descs.
-    fn const_live_addr(cv: &ConstValue) -> Option<i64> {
+    fn collect_live_addrs(cv: &ConstValue, out: &mut Vec<i64>) {
         match cv {
-            ConstValue::HostObject(h) => h.live_ref_addr(),
-            ConstValue::LLPtr(p) => match p._obj0_value() {
-                Ok(Some(crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(n))) => {
-                    Some(n)
+            ConstValue::HostObject(h) => {
+                if let Some(addr) = h.live_ref_addr() {
+                    out.push(addr);
                 }
-                _ => None,
-            },
-            _ => None,
+                if let Ok(keys) = h.instance_dict_keys() {
+                    for key in keys {
+                        if let Ok(child) = h.instance_get(&key) {
+                            collect_live_addrs(&child, out);
+                        }
+                    }
+                }
+            }
+            ConstValue::LLPtr(p) => {
+                if let Ok(Some(
+                    crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(n),
+                )) = p._obj0_value()
+                {
+                    out.push(n);
+                }
+            }
+            _ => {}
         }
     }
     let mut folded: Vec<i64> = Vec::new();
@@ -54793,9 +55499,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         folded.extend([HOLDER, INSTANCE, HEADER]);
     }
     for c in const_results.values() {
-        if let Some(addr) = const_live_addr(&c.value) {
-            folded.push(addr);
-        }
+        collect_live_addrs(&c.value, &mut folded);
     }
     for typed in real_value_to_var.values() {
         let ann = typed.annotation.borrow();
@@ -54805,8 +55509,18 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         if !s.is_constant() {
             continue;
         }
-        if let Some(addr) = s.const_().and_then(const_live_addr) {
-            folded.push(addr);
+        if let Some(cv) = s.const_() {
+            collect_live_addrs(cv, &mut folded);
+        }
+    }
+    // `_ptrEntry` annotations carry the pointer TYPE, not an instance
+    // descriptor. Its prebuilt value belongs to `MemoTable.table`
+    // (`specialize.py`), rather than Bookkeeper's class-instance intern.
+    for family in ann.bookkeeper.all_specializations.borrow().values() {
+        for table in family.borrow().infos() {
+            for value in table.borrow().table.values() {
+                collect_live_addrs(value, &mut folded);
+            }
         }
     }
     folded.extend(ann.bookkeeper.interned_prebuilt_live_addrs());
@@ -56250,6 +56964,7 @@ pub(in crate::front::mir) fn disc_site(
         result_payload1_class: None,
         call_once_owner: "test::closure".into(),
         fn_item_segments: None,
+        fn_item_resolved_path: None,
         fn_item_ctor: None,
         args_tuple_suffix: String::new(),
         call_result_ty: ValueType::Int,
@@ -56259,6 +56974,7 @@ pub(in crate::front::mir) fn disc_site(
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,
+        result_option_of_rust_vec: false,
         niche_null_cast: None,
         int_null: None,
         recv_tag0_vsid: None,
@@ -56732,6 +57448,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             narrow_root: None,
             window: false,
             dyn_fat: false,
+            tagged_raw_option: false,
             raw_u8: false,
             str_value: false,
             list_of_str: false,
@@ -56740,6 +57457,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
+            option_of_rust_vec: false,
         }],
     })
 }
@@ -56788,6 +57506,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             narrow_root: None,
             window: false,
             dyn_fat: false,
+            tagged_raw_option: false,
             raw_u8: false,
             str_value: false,
             list_of_str: false,
@@ -56796,6 +57515,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
+            option_of_rust_vec: false,
         }],
     })
 }
@@ -79740,6 +80460,261 @@ fn raw_repr_c_substruct_borrow_emits_int_add() {
     assert_eq!(
         ops.iter()
             .filter(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+            .count(),
+        0
+    );
+}
+
+/// `&(*p).__pos_0` on a classdef-less container whose field 0 is a
+/// data-carrying Result intern. That field is a GC pointer the
+/// container holds (`InstanceRepr.getfield`), not
+/// `rewrite_op_getsubstruct`. Offset 0 of the getsubstruct path would
+/// alias the parent as the Result.
+#[test]
+fn classdef_less_gc_enum_field_borrow_emits_field_read() {
+    let ptr_ty =
+        serde_json::json!({"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]});
+    let i64_ty = interior_i64();
+    let result_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [ptr_ty.clone(), i64_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let typevar0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let typevar1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let inner = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["alloc", "sync", "Inner"], true),
+        "kind": {"Struct": [
+            {"name": "__pos_0", "ty": typevar0, "attr_info": null},
+            {"name": "__pos_1", "ty": typevar1, "attr_info": null}
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0, 8]}],
+                "repr": {
+                    "repr_algo": "C",
+                    "align_modif": null,
+                    "transparent": false
+                }
+            }
+        }]
+    });
+    let result_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{"name": "_0", "is_positional": true, "ty": ptr_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [{"name": "_0", "is_positional": true, "ty": i64_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [
+                    {"field_offsets": [8], "tag": 0},
+                    {"field_offsets": [8], "tag": 1}
+                ],
+                "repr": {"repr_algo": "Rust", "align_modif": null, "transparent": false}
+            }
+        }]
+    });
+    let inner_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [result_ty.clone(), ptr_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let ptr = interior_raw_mut(inner_ty.clone());
+    let ret = interior_shared(result_ty.clone());
+    let field = interior_field(1, &ptr, &inner_ty, &result_ty, 0);
+    let caller = interior_caller(
+        "borrow_pos_0",
+        1,
+        vec![ptr.clone()],
+        ret.clone(),
+        vec![
+            interior_local(0, None, &ret),
+            interior_local(1, Some("p"), &ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &ret),
+                serde_json::json!({
+                    "Ref": {"place": field, "kind": "Shared", "ptr_metadata": null}
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![inner, result_decl], vec![caller]);
+    let graph = lower_interior(&llbc, "borrow_pos_0");
+    let ops = graph_ops(&graph);
+    let field_names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_names, vec!["__pos_0"]);
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(&op.kind, OpKind::Abort { .. }))
+            .count(),
+        0
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => true,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => true,
+                _ => false,
+            })
+            .count(),
+        0
+    );
+}
+
+/// Live `eval_frame_plain_with_resume` `combined.0.is_ok()`: `&tuple.0`
+/// is Field of a by-value Tuple local (no Deref). Field 0 is a
+/// data-carrying Result intern, a GC pointer the Tuple holds
+/// (`TupleRepr.getitem`). Aliasing the Tuple as the Result would
+/// `cast_ptr_to_int` the Tuple.
+#[test]
+fn by_value_tuple_result_field_borrow_emits_field_read() {
+    let ptr_ty =
+        serde_json::json!({"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]});
+    let i64_ty = interior_i64();
+    let result_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [ptr_ty.clone(), i64_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [result_ty.clone(), ptr_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let result_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{"name": "_0", "is_positional": true, "ty": ptr_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [{"name": "_0", "is_positional": true, "ty": i64_ty.clone(), "attr_info": null}],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 16,
+                "align": 8,
+                "variant_layouts": [
+                    {"field_offsets": [8], "tag": 0},
+                    {"field_offsets": [8], "tag": 1}
+                ],
+                "repr": {"repr_algo": "Rust", "align_modif": null, "transparent": false}
+            }
+        }]
+    });
+    let ret = interior_shared(result_ty.clone());
+    let field = interior_local_field(1, &tuple_ty, &result_ty, 0);
+    let caller = interior_caller(
+        "borrow_tuple_pos_0",
+        1,
+        vec![tuple_ty.clone()],
+        ret.clone(),
+        vec![
+            interior_local(0, None, &ret),
+            interior_local(1, Some("combined"), &tuple_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &ret),
+                serde_json::json!({
+                    "Ref": {"place": field, "kind": "Shared", "ptr_metadata": null}
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![result_decl], vec![caller]);
+    let graph = lower_interior(&llbc, "borrow_tuple_pos_0");
+    let ops = graph_ops(&graph);
+    let field_names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        field_names,
+        vec!["__pos_0"],
+        "Field of a by-value Tuple local must getfield the item; ops={ops:?}"
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| match &op.kind {
+                OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int" => true,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => true,
+                _ => false,
+            })
             .count(),
         0
     );

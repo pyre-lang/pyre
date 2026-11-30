@@ -211,20 +211,59 @@ pub enum TyShape {
     RawPtr {
         mutable: bool,
         sized: bool,
+        /// Set when `sized` is false so `&[T]` / `&str` / `&dyn` differ.
+        #[serde(default)]
+        pointee: UnsizedPointee,
     },
     /// `&T` / `&mut T`; `sized` is false for `str`, slices, `dyn`.
-    /// `pointee` is the shape of `T`.
+    /// `pointee` is the shape of `T` (`lltype.py` `Ptr.TO` / `getfunctionptr`
+    /// `FuncType` from the graph's full argument types).
     Ref {
         mutable: bool,
         sized: bool,
         pointee: Box<TyShape>,
+    },
+    /// `&T` / `&mut T` of a one-word transparent scope
+    /// (`tyref_is_borrowed_rootscope_word` / `is_root_scope_class_root`).
+    /// The register is the payload word (`save_point`), not an address.
+    /// `Rvalue::Ref` is identity on that word (`history.py` `getkind` of a
+    /// raw `Ptr` / `llmemory.Address`).
+    BorrowedScalarAdt {
+        mutable: bool,
+        path: String,
     },
     /// An ADT: its `name_path()` and the shapes of its type arguments.
     Adt {
         path: String,
         args: Vec<TyShape>,
     },
-    /// Anything else (tuple, array, fn pointer, never, type parameter, ...).
+    /// `[T]`. A DST recorded as a `Ref` pointee so `&[T]` keeps the item
+    /// (`tyref_is_object_pointer_gcarray_slice`).
+    Slice {
+        item: Box<TyShape>,
+    },
+    /// `str`. A DST recorded as a `Ref` pointee.
+    Str,
+    /// `dyn Trait`. A DST recorded as a `Ref` pointee.
+    Dyn,
+    /// Anything else (tuple, array, fn pointer, never, type parameter, other DST, ...).
+    Other,
+}
+
+/// Pointee of an unsized `RawPtr`. Thin (sized) pointees use [`None`].
+/// Unsized `Ref` pointees keep the full [`TyShape`] of `T` (`Slice` / `Str` /
+/// `Dyn` / `Other`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum UnsizedPointee {
+    #[default]
+    None,
+    /// `[T]`; `item` is `T`.
+    Slice { item: Box<TyShape> },
+    /// `str`.
+    Str,
+    /// `dyn Trait`.
+    Dyn,
+    /// Other DST (`Wtf8`, `InheritFrom`, …).
     Other,
 }
 

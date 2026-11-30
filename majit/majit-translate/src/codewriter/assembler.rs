@@ -614,6 +614,13 @@ trait AssemblerEncode {
         callcontrol: Option<&CallControl>,
     ) -> u8;
 
+    fn emit_residual_funcptr_operand(
+        &mut self,
+        funcptr: &crate::model::CallFuncPtr,
+        regallocs: &HashMap<RegKind, RegAllocator>,
+        state: &mut AssemblyState,
+    ) -> (u8, char);
+
     fn emit_vtable_const(
         &mut self,
         impl_key: &str,
@@ -904,6 +911,7 @@ impl AssemblerExt for Assembler {
             alllabels: indexmap::IndexSet::new(),
             resulttypes: indexmap::IndexMap::new(),
             var_producers: HashMap::new(),
+            fnaddr_by_var: HashMap::new(),
         };
 
         // RPython assembler.py:41-44:
@@ -925,6 +933,7 @@ impl AssemblerExt for Assembler {
                     .insert(result.clone(), describe_space_op_producer(space_op));
             }
         }
+        record_const_fnaddr_operands(&ops, &mut state);
         let debug_enabled = std::env::var("MAJIT_COVERAGE_PANIC").is_ok();
         for op in &ops {
             insns_pos.push(state.code.len());
@@ -1901,20 +1910,17 @@ impl AssemblerEncode for Assembler {
                 // RPython `jtransform.py` `rewrite_call` emits args
                 // by kind (I, R, F) first, then the calldescr, producing
                 // keys like `residual_call_ir_r/iIRd>r`. jtransform now
-                // materializes direct-call funcptrs as `ConstFnAddr` values,
-                // so every post-jtransform call op reaches the assembler
-                // as `CallFuncPtr::Value(...)` and encodes the orthodox
-                // leading `i` operand.
-                match funcptr {
-                    crate::model::CallFuncPtr::Value(var) => {
-                        let (reg, kc) = self.lookup_reg_with_kind_var(var, regallocs);
-                        state.code.push(reg);
-                        argcodes.push(kc);
-                    }
-                    crate::model::CallFuncPtr::Target(target) => {
-                        panic!("call op reached assembler without materialized funcptr: {target}");
-                    }
-                }
+                // materializes direct-call funcptrs as `ConstFnAddr` values.
+                // `flatten.py getcolor` returns a Constant as-is, and
+                // `assembler.py emit_const` writes a `constants_i` slot
+                // (`>= num_regs_i`). Encoding the working register that
+                // `int_copy` of ConstFnAddr fills leaves the operand
+                // undefined when blackhole starts at the residual
+                // (`convert_and_run_from_pyjitpl` copies the previous
+                // `-live-`, which does not include that copy).
+                let (func_byte, kc) = self.emit_residual_funcptr_operand(funcptr, regallocs, state);
+                state.code.push(func_byte);
+                argcodes.push(kc);
                 // RPython `assembler.py:197-203`: resolve the descriptor
                 // through `_descr_dict` before writing the two bytes. The
                 // bytes are still written AFTER the I/R/F lists to match
@@ -2000,6 +2006,16 @@ impl AssemblerEncode for Assembler {
                 path,
                 symbolic,
             } => {
+                if let Some(result) = op.result.as_ref() {
+                    state.fnaddr_by_var.insert(
+                        result.clone(),
+                        FnAddrConst {
+                            value: *value,
+                            path: path.clone(),
+                            symbolic: *symbolic,
+                        },
+                    );
+                }
                 // `assembler.py emit_const`: a function pointer is a
                 // symbolic (`AddressAsInt` / `lltype` funcptr), never the
                 // short `c` form (`"Symbolics cannot be compared!"`).
@@ -4566,6 +4582,39 @@ impl AssemblerEncode for Assembler {
         self.emit_const_i_reloc(fnaddr, ConstIRelocKind::FnAddr { path, symbolic }, state)
     }
 
+    /// `assembler.py emit_const` of the residual_call funcptr Constant
+    /// (`flatten.py getcolor` returns the Constant). A `ConstFnAddr`
+    /// result is that Constant: emit the `constants_i` slot, not the
+    /// working register `int_copy` would fill. A true indirect funcptr
+    /// stays a register (`CallFuncPtr::Value` with no ConstFnAddr def).
+    fn emit_residual_funcptr_operand(
+        &mut self,
+        funcptr: &crate::model::CallFuncPtr,
+        regallocs: &HashMap<RegKind, RegAllocator>,
+        state: &mut AssemblyState,
+    ) -> (u8, char) {
+        match funcptr {
+            crate::model::CallFuncPtr::Value(var) => {
+                if let Some(fnaddr) = state.fnaddr_by_var.get(var).cloned() {
+                    let func_byte = self.emit_const_i_reloc(
+                        fnaddr.value,
+                        ConstIRelocKind::FnAddr {
+                            path: fnaddr.path,
+                            symbolic: fnaddr.symbolic,
+                        },
+                        state,
+                    );
+                    (func_byte, 'i')
+                } else {
+                    self.lookup_reg_with_kind_var(var, regallocs)
+                }
+            }
+            crate::model::CallFuncPtr::Target(target) => {
+                panic!("call op reached assembler without materialized funcptr: {target}");
+            }
+        }
+    }
+
     /// `assembler.py emit_const` of `CLASSTYPE` / `getvtable`: the
     /// constant object is the reloc key, never a short `c` byte.
     fn emit_vtable_const(
@@ -5483,6 +5532,45 @@ struct AssemblyState {
     /// Result Variable → defining SpaceOperation summary, for mutate-field
     /// panics that name the `v_inst` producer. Diagnostic only.
     var_producers: HashMap<crate::flowspace::model::Variable, String>,
+    /// `ConstFnAddr` result → the funcptr Constant `assembler.py emit_const`
+    /// would store. Residual-call encoding reads this so the operand is a
+    /// `constants_i` slot (`flatten.py getcolor` of a Constant).
+    fnaddr_by_var: HashMap<crate::flowspace::model::Variable, FnAddrConst>,
+}
+
+/// `assembler.py emit_const` payload of a function-pointer Constant.
+#[derive(Clone)]
+struct FnAddrConst {
+    value: i64,
+    path: String,
+    symbolic: bool,
+}
+
+fn record_const_fnaddr_operands(ops: &[FlatOp], state: &mut AssemblyState) {
+    for op in ops {
+        let FlatOp::Op(space_op) = op else {
+            continue;
+        };
+        let crate::model::OpKind::ConstFnAddr {
+            value,
+            path,
+            symbolic,
+        } = &space_op.kind
+        else {
+            continue;
+        };
+        let Some(result) = space_op.result.as_ref() else {
+            continue;
+        };
+        state.fnaddr_by_var.insert(
+            result.clone(),
+            FnAddrConst {
+                value: *value,
+                path: path.clone(),
+                symbolic: *symbolic,
+            },
+        );
+    }
 }
 
 impl AssemblyState {
@@ -6929,6 +7017,52 @@ fn bh_skip_flattened_field(
         || local_name.starts_with("c__pad")
 }
 
+fn bh_push_tagged_raw_option_specs(
+    specs: &mut Vec<crate::jitcode::BhFieldSpec>,
+    root_owner: &str,
+    field_prefix: &str,
+    field_name: &str,
+    declaring_struct_key: u64,
+    field_offset: usize,
+    is_immutable: bool,
+    is_quasi: bool,
+    is_atomic: bool,
+) {
+    let word = crate::layout::target_word_size();
+    let disc_name = crate::front::mir::tagged_raw_option_disc_field_name(field_name);
+    for (name, offset, field_type, field_flag) in [
+        (
+            disc_name.as_str(),
+            field_offset,
+            majit_ir::value::Type::Int,
+            majit_ir::descr::ArrayFlag::Signed,
+        ),
+        (
+            field_name,
+            field_offset + word,
+            majit_ir::value::Type::Ref,
+            majit_ir::descr::ArrayFlag::Pointer,
+        ),
+    ] {
+        let index_in_parent = specs.len();
+        let field_key = format!("{field_prefix}{name}");
+        specs.push(bh_field_spec_from_parts(
+            index_in_parent as u32,
+            root_owner,
+            &field_key,
+            declaring_struct_key,
+            offset,
+            word,
+            field_type,
+            field_flag,
+            is_immutable,
+            is_quasi,
+            index_in_parent,
+            is_quasi && is_atomic,
+            is_quasi && is_atomic,
+        ));
+    }
+}
 /// Build the variant-owned portion of the explicit `Result<T, PyError>` /
 /// `Option<T>` shell.  The front end deliberately represents these as one
 /// inherited tag word followed by one-word payload fields (`front/mir.rs`'s
@@ -7064,6 +7198,30 @@ fn bh_all_field_specs_for_struct_into(
             {
                 continue;
             }
+            let row_ty = entries
+                .iter()
+                .find(|row| row.name == fl.name)
+                .map(|row| row.ty.as_str());
+            if fl.flag == majit_ir::descr::ArrayFlag::Struct
+                && fl.size > crate::layout::target_word_size()
+                && row_ty.is_some_and(crate::front::result_exc::option_of_thin_raw_ptr_spelling)
+            {
+                let is_atomic = entries
+                    .iter()
+                    .any(|row| row.is_atomic && row.name == fl.name);
+                bh_push_tagged_raw_option_specs(
+                    specs,
+                    root_owner,
+                    field_prefix,
+                    &fl.name,
+                    declaring_struct_key,
+                    base_offset + fl.offset,
+                    fl.is_immutable(),
+                    fl.is_quasi_immutable(),
+                    is_atomic,
+                );
+                continue;
+            }
             if fl.flag == majit_ir::descr::ArrayFlag::Struct {
                 // `heaptracker.py:68-69 isinstance(FIELD, lltype.Struct):
                 //  all_fielddescrs(gccache, FIELD, only_gc, res, get_field_descr)`.
@@ -7168,6 +7326,23 @@ fn bh_all_field_specs_for_struct_into(
         }
         if !is_skipped_field {
             if field_flag == majit_ir::descr::ArrayFlag::Struct
+                && field_size > crate::layout::target_word_size()
+                && crate::front::result_exc::option_of_thin_raw_ptr_spelling(field_type_str)
+            {
+                let rank = cc.field_immutability(Some(owner), field_name);
+                let is_quasi = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
+                bh_push_tagged_raw_option_specs(
+                    specs,
+                    root_owner,
+                    field_prefix,
+                    field_name,
+                    declaring_struct_key,
+                    base_offset + offset,
+                    rank.is_some(),
+                    is_quasi,
+                    is_quasi && row.is_atomic,
+                );
+            } else if field_flag == majit_ir::descr::ArrayFlag::Struct
                 && bh_nested_struct_to_flatten(cc, field_type_str)
             {
                 // `heaptracker.py` recursive flatten for nested structs.
@@ -8631,6 +8806,59 @@ mod tests {
         assert_eq!(specs[1].index_in_parent, 1);
     }
 
+    /// A host-tagged `Option<*mut T>` field is two word descrs, never a
+    /// single-register store wider than a word.
+    #[test]
+    fn flatten_splits_tagged_raw_option_field_into_word_leaves() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "error::ExceptionNormalization".to_string(),
+            vec![
+                ("w_type".to_string(), "*mut PyObject".to_string()),
+                ("w_value".to_string(), "*mut PyObject".to_string()),
+                (
+                    "_application_traceback".to_string(),
+                    "core::option::Option<*mut PyObject>".to_string(),
+                ),
+            ],
+        );
+        cc.set_struct_fields(fields);
+
+        let specs = bh_all_field_specs_for_struct(&cc, "error::ExceptionNormalization");
+        let word = crate::layout::target_word_size();
+        assert!(
+            specs.iter().all(|spec| spec.field_size <= word),
+            "no single-register store wider than a word: {:?}",
+            specs
+                .iter()
+                .map(|s| (s.field_key().to_string(), s.field_size))
+                .collect::<Vec<_>>()
+        );
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter()
+                .any(|k| k == "_application_traceback.__discriminant"),
+            "discriminant leaf: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "_application_traceback"),
+            "payload leaf: {keys:?}"
+        );
+        let disc = specs
+            .iter()
+            .find(|s| s.field_key() == "_application_traceback.__discriminant")
+            .expect("disc");
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "_application_traceback")
+            .expect("payload");
+        assert_eq!(disc.field_size, word);
+        assert_eq!(disc.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_size, word);
+        assert_eq!(payload.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(payload.offset, disc.offset + word);
+    }
     /// `descr.py get_type_flag` of the canonical RustVec header-pointer
     /// spellings is FLAG_UNSIGNED / Int / word, matching `get_type_flag`.
     #[test]
@@ -11008,6 +11236,7 @@ mod tests {
             alllabels: indexmap::IndexSet::new(),
             resulttypes: indexmap::IndexMap::new(),
             var_producers: HashMap::new(),
+            fnaddr_by_var: HashMap::new(),
         }
     }
 
@@ -11483,6 +11712,90 @@ mod tests {
                 ConstIRelocKind::FnAddr { symbolic: true, .. }
             ),
             "conditional_call funcptr must take the FnAddr constant channel, got {:?}",
+            state.reloc_consts_i[0].kind
+        );
+    }
+
+    /// `flatten.py getcolor` of the residual_call funcptr Constant +
+    /// `assembler.py emit_const`: the operand is a `constants_i` slot
+    /// (`>= num_regs_i`), not the working register `int_copy` of
+    /// `ConstFnAddr` fills. Blackhole starting at the residual reads
+    /// `copy_constants` of that slot (`blackhole.py copy_constants`).
+    #[test]
+    fn residual_call_funcptr_from_const_fnaddr_uses_constant_window() {
+        use crate::call::CallDescriptor;
+        use crate::model::{CallFuncPtr, FunctionGraph, OpKind, SpaceOperation};
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let funcptr = crate::flowspace::model::Variable::new();
+        let arg = crate::flowspace::model::Variable::new();
+        FunctionGraph::set_concretetype_of_inline(&funcptr, crate::model::ConcreteType::Signed);
+        FunctionGraph::set_concretetype_of_inline(&arg, crate::model::ConcreteType::GcRef);
+
+        let mut regallocs = empty_regallocs();
+        let int_ra = regallocs.get_mut(&RegKind::Int).unwrap();
+        int_ra.coloring.insert(funcptr.clone(), 0);
+        int_ra.num_regs = 1;
+        let ref_ra = regallocs.get_mut(&RegKind::Ref).unwrap();
+        ref_ra.coloring.insert(arg.clone(), 0);
+        ref_ra.num_regs = 1;
+
+        let const_op = SpaceOperation {
+            result: Some(funcptr.clone()),
+            kind: OpKind::ConstFnAddr {
+                value: 0x1111,
+                path: "helpers::foo".into(),
+                symbolic: false,
+            },
+        };
+        let residual = SpaceOperation {
+            result: None,
+            kind: OpKind::CallResidual {
+                funcptr: CallFuncPtr::Value(funcptr),
+                descriptor: CallDescriptor::from_signature(
+                    &[Type::Ref],
+                    Type::Void,
+                    EffectInfo::default(),
+                ),
+                args_i: vec![],
+                args_r: vec![arg],
+                args_f: vec![],
+                result_kind: 'v',
+                indirect_targets: None,
+            },
+        };
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        asm.encode_op(&const_op, &regallocs, &mut state, None);
+        let residual_at = state.code.len();
+        asm.encode_op(&residual, &regallocs, &mut state, None);
+
+        let key = "residual_call_r_v/iRd";
+        assert!(
+            asm.insns.contains_key(key),
+            "expected {key}, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(state.code[residual_at], asm.insns[key]);
+        let funcptr_byte = state.code[residual_at + 1];
+        assert!(
+            funcptr_byte as usize >= state.num_regs_i,
+            "residual funcptr {funcptr_byte} must be a constants_i slot (num_regs_i={})",
+            state.num_regs_i
+        );
+        assert_eq!(funcptr_byte, state.num_regs_i as u8);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(
+            matches!(
+                &state.reloc_consts_i[0].kind,
+                ConstIRelocKind::FnAddr {
+                    path,
+                    symbolic: false,
+                } if path == "helpers::foo"
+            ),
+            "residual funcptr must take the FnAddr constant channel, got {:?}",
             state.reloc_consts_i[0].kind
         );
     }

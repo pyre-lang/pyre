@@ -6963,6 +6963,13 @@ pub(crate) fn derive_subject_inputcells(
                         cells.push(projected);
                         continue;
                     }
+                    // Instantiated `ArcInner<T>` / thin `Arc<T>` intern as
+                    // `SomePtr` above. The unsuffixed template has no `T`
+                    // (`Impossible`); do not mint a ClassDef for getattr.
+                    if crate::front::mir::is_refcount_header_or_thin_handle_path(&root) {
+                        cells.push(projected);
+                        continue;
+                    }
                     // `lookup_fields` drops a `<…>` suffix and reads the
                     // harvested template rows. A `RangeInclusive<i64>`
                     // receiver is that instantiation's class

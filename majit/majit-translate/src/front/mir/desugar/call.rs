@@ -916,7 +916,15 @@ impl<'a> Lowering<'a> {
             };
         let callee_output_is_fat_dyn = callee_output_is_pair && dest_is_fat_dyn;
         let callee_output_is_window = callee_output_is_pair && !dest_is_fat_dyn;
+        let tagged_option_inputs: Vec<bool> = match &call.func {
+            CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
+                .and_then(|id| self.llbc.fn_by_id(id))
+                .map(|fd| self.tagged_raw_option_fun_inputs(fd, &reg.generics))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let mut pair_lens: Vec<(usize, Variable)> = Vec::new();
+        let mut tagged_discs: Vec<(usize, Variable)> = Vec::new();
         let from_bytes_identity = match &call.func {
             CallFunc::Regular(reg) => self.is_wtf8_from_bytes_identity(reg, &call.dest.ty),
             _ => false,
@@ -955,12 +963,13 @@ impl<'a> Lowering<'a> {
             &call.func,
             CallFunc::Regular(reg) if regular_call_is_slice_to_vec(reg, self.llbc)
         );
-        for op in call.args {
-            let index = args.len();
+        for (mir_i, op) in call.args.into_iter().enumerate() {
+            let index = mir_i;
             let decl_wants_pair = pair_input_is_pair_or_window
-                .get(index)
+                .get(mir_i)
                 .copied()
                 .unwrap_or(false);
+            let decl_wants_tagged = tagged_option_inputs.get(mir_i).copied().unwrap_or(false);
             // A one-word `&mut [u8]` formal is the list header. Pair-consuming
             // calls (`as_mut_ptr` / `copy_from_slice`) take `lower_pair_call`
             // before this loop.
@@ -1024,6 +1033,14 @@ impl<'a> Lowering<'a> {
                 let (ptr, len) = self.emit_list_view_to_window(mir_bb, var)?;
                 pair_lens.push((index, len));
                 args.push(self.ensure_window_ccharp(mir_bb, ptr));
+                continue;
+            }
+            if decl_wants_tagged {
+                let operand = self.resolve_operand(mir_bb, op)?;
+                let bb = self.emit_bb(mir_bb);
+                let disc = emit_niche_some_tag(&mut self.graph, bb, operand.clone(), None, &None);
+                tagged_discs.push((mir_i, disc));
+                args.push(operand);
                 continue;
             }
             // Look-inside BindingKey args are `bindinputargs` words
@@ -1196,6 +1213,149 @@ impl<'a> Lowering<'a> {
             }
             _ => None,
         };
+        // `v.extend(src)` when `src` is a concrete `Vec<T>` of the same
+        // one-word item kind is `rlist.py` `ll_extend` /
+        // `AbstractListRepr.rtype_method_extend`. Project `(items, length)`
+        // with `pair_of_vec` and emit `ll_vec_extend_from_slice_*`. A Trait
+        // `Extend::extend` and the FunDecl identity spelling
+        // `vec::Vec::<impl Extend<Vec<v0,v1>,v0>>::extend` both match;
+        // `regular_call_name_path` is `None` for Trait and the pair-slice
+        // bridges key on `extend_from_slice`. An iterator `I` stays residual.
+        let vec_extend_from_vec_kind = match &call.func {
+            CallFunc::Regular(_)
+                if pair_lens.is_empty()
+                    && args.len() == 2
+                    && matches!(class, CallClass::Direct | CallClass::Trait) =>
+            {
+                regular_call_vec_extend_same_item_kind(
+                    &call.func,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    self.llbc,
+                )
+            }
+            _ => None,
+        };
+        if let Some(kind) = vec_extend_from_vec_kind {
+            let src = args[1].clone();
+            let (items, len) = self.pair_of_vec(mir_bb, kind, src.clone());
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: rust_vec_helper_segments(
+                            majit_ir::rvec::VecOp::ExtendFromSlice,
+                            kind,
+                        ),
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: crate::model::call_args(vec![args[0].clone(), items, len]),
+                    result_ty: ValueType::Void,
+                },
+            });
+            // std `Extend<Vec<T>>` consumes `src`. Items have no drop glue
+            // (`ll_arraycopy` of raw words; GC refs stay untraced in the
+            // buffer). The leftover obligation is the header and buffer.
+            // `ll_vec_free_*` is only valid for a header this graph allocated
+            // (`emit_rust_vec_drop_if_allocated`); a function input or call
+            // result keeps its owner's Drop glue. A borrowed `&Vec` is not
+            // consumed.
+            if second_arg_ty
+                .as_ref()
+                .is_some_and(|ty| !tyref_ptr_pointee_is_vec(ty, self.llbc))
+                && crate::front::mir::rust_vec_header_allocated_in_graph(&self.graph, &src)
+            {
+                crate::front::mir::emit_rust_vec_drop_if_allocated(
+                    &mut self.graph,
+                    bb_id,
+                    &src,
+                    kind,
+                );
+            }
+            self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(());
+        }
+        // `<[T]>::to_vec` into a one-word `Vec<T>` header is `rlist.py`
+        // `ll_copy`. Pair slices already take `lower_pair_call`. A Vec
+        // header projects `(items, length)` into `ll_slice_to_vec_*`. A
+        // one-word object GcArray (`FixedObjectArray::to_vec` /
+        // `&[PyObjectRef]`) is `ll_newemptylist` then `ll_extend`
+        // (`ll_vec_extend_r` / `vec_extend_gcarray_kind`): the array
+        // word is `l2`, not a CCHARP window.
+        if let CallFunc::Regular(reg) = &call.func
+            && args.len() == 1
+            && regular_call_is_slice_to_vec(reg, self.llbc)
+            && let Some(kind) = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc)
+        {
+            let src = args[0].clone();
+            let src_is_rust_vec = first_arg_ty
+                .as_ref()
+                .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
+                .is_some();
+            if kind == majit_ir::rvec::VecItemKind::Ref
+                && window_recv_len.is_none()
+                && !src_is_rust_vec
+            {
+                let result = self.emit_path_call(
+                    mir_bb,
+                    majit_ir::rvec::vec_helper_path(majit_ir::rvec::VecOp::NewEmpty, kind),
+                    vec![],
+                    self.value_type_of(&call.dest.ty),
+                );
+                stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
+                let bb_id = self.emit_bb(mir_bb);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::Call {
+                        target: CallTarget::FunctionPath {
+                            segments: rust_vec_helper_segments(majit_ir::rvec::VecOp::Extend, kind),
+                            resolved_path: None,
+                            fun_decl_id: None,
+                            specialization: crate::parse::GraphSpecialization::Regular,
+                        },
+                        args: crate::model::call_args(vec![result.clone(), src]),
+                        result_ty: ValueType::Void,
+                    },
+                });
+                self.local_var[dest_local] = Some(LocalValue::One(result));
+                let target_bb = self.block_id[target];
+                let link_args = self.edge_args(mir_bb, target)?;
+                self.graph.set_goto(bb_id, target_bb, link_args);
+                return Ok(());
+            }
+            let (items, len) = if let Some(len) = window_recv_len.clone() {
+                (src, len)
+            } else if src_is_rust_vec {
+                self.pair_of_vec(mir_bb, kind, src)
+            } else {
+                // Int/Float one-word leftover: a CCHARP window is
+                // `rgc.nonmoving_raw_ptr_for_resizable_list` of a char
+                // list, not `ll_items` of a word array.
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: to_vec: one-word rust-vec dest with a non-vec source"
+                )));
+            };
+            let item = tyref_rust_vec_item_spelling(&call.dest.ty, self.llbc);
+            let signed_word = matches!(item.as_deref(), Some("isize" | "i64"));
+            let result = self.emit_path_call(
+                mir_bb,
+                majit_ir::rvec::slice_to_vec_helper_path(kind, signed_word),
+                vec![items, len],
+                self.value_type_of(&call.dest.ty),
+            );
+            stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
+            self.local_var[dest_local] = Some(LocalValue::One(result));
+            let bb_id = self.emit_bb(mir_bb);
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(());
+        }
         // An indirect call through a fn pointer or a vtable slot passes each
         // pair slice as its two words, the way the callee's signature
         // spells a `&[T]` parameter.
@@ -1328,7 +1488,7 @@ impl<'a> Lowering<'a> {
             (CallClass::Direct | CallClass::Trait, CallFunc::Regular(_))
                 if let Some(kind) = vec_extend_kind =>
             {
-                let args = splice_pair_lens(args, pair_lens);
+                let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                 OpKind::Call {
                     target: CallTarget::FunctionPath {
                         // `ll_extend` from the `(items, length)` pair
@@ -1410,7 +1570,11 @@ impl<'a> Lowering<'a> {
                 if self.is_wtf8_from_bytes_checked(&reg, &call.dest.ty)
                     || self.is_string_from_utf8_lossy(&reg, &call.dest.ty)
                 {
-                    let spliced = splice_pair_lens(args.clone(), pair_lens.clone());
+                    let spliced = splice_call_arg_words(
+                        args.clone(),
+                        pair_lens.clone(),
+                        tagged_discs.clone(),
+                    );
                     if self.try_lower_wtf8_from_bytes_checked(
                         mir_bb,
                         &reg,
@@ -1436,7 +1600,11 @@ impl<'a> Lowering<'a> {
                 // `unicodehelper.py str_decode_utf8` replace, not a residual
                 // 2-arg host `from_utf8_lossy` (`try_lower_from_utf8_lossy`).
                 if self.is_string_from_utf8_lossy(&reg, &call.dest.ty) {
-                    let spliced = splice_pair_lens(args.clone(), pair_lens.clone());
+                    let spliced = splice_call_arg_words(
+                        args.clone(),
+                        pair_lens.clone(),
+                        tagged_discs.clone(),
+                    );
                     if self.try_lower_from_utf8_lossy(
                         mir_bb,
                         &reg,
@@ -1451,7 +1619,11 @@ impl<'a> Lowering<'a> {
                 // `CStr` / `OsStr` / `Path::to_string_lossy` of a window
                 // pair (`unicodehelper.py str_decode_utf8` replace).
                 if self.is_ffi_to_string_lossy(&reg, &call.dest.ty) {
-                    let spliced = splice_pair_lens(args.clone(), pair_lens.clone());
+                    let spliced = splice_call_arg_words(
+                        args.clone(),
+                        pair_lens.clone(),
+                        tagged_discs.clone(),
+                    );
                     if self.try_lower_to_string_lossy(
                         mir_bb,
                         &reg,
@@ -1470,7 +1642,7 @@ impl<'a> Lowering<'a> {
                 let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
                 // Stamp before splice so FunDecl input indices still match.
                 let args = self.coerce_ccharp_call_args(mir_bb, &reg, args, &call_arg_tys);
-                let args = splice_pair_lens(args, pair_lens);
+                let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                 OpKind::Call {
                     target,
                     args: crate::model::call_args(args),
@@ -2885,6 +3057,40 @@ impl<'a> Lowering<'a> {
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // Tagged `Option<T>::as_ref` / `as_mut` → null-niche
+                // `Option<&T>`: Charon leaves `core::option::Option::as_ref`
+                // Opaque (`call.py guess_call_kind` residual of a funcobj
+                // without a graph). The same disc / payload / null diamond
+                // `lower_rbigint_option_as_deref` already emits.
+                if args.len() == 1
+                    && self.try_lower_tagged_option_as_ref(
+                        mir_bb,
+                        &reg,
+                        first_arg_ty.as_ref(),
+                        &call.dest.ty,
+                        dest_local,
+                        args[0].clone(),
+                        target,
+                    )?
+                {
+                    return Ok(());
+                }
+                // `Option<Vec<PyObjectRef>>::as_deref` → nullable object
+                // GcArray. The Option word is the header address (0 =
+                // None); dest is `FixedSizeListRepr` (`rlist.py`).
+                if args.len() == 1
+                    && self.try_lower_option_of_rust_vec_as_deref(
+                        mir_bb,
+                        &reg,
+                        first_arg_ty.as_ref(),
+                        &call.dest.ty,
+                        dest_local,
+                        args[0].clone(),
+                        target,
+                    )?
+                {
                     return Ok(());
                 }
                 // `slice::Iter::copied` on a `Copy` element. The bytearray
@@ -7961,13 +8167,14 @@ impl<'a> Lowering<'a> {
                             )?;
                             callee_name_path = Some(name);
                             let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
-                            let args = splice_pair_lens(args, pair_lens);
+                            let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                             OpKind::Call {
                                 target,
                                 args: crate::model::call_args(args),
                                 result_ty,
                             }
                         } else {
+                            let args = splice_tagged_option_discs(args, tagged_discs.clone());
                             OpKind::Call {
                                 target,
                                 args: crate::model::call_args(args),
@@ -8050,7 +8257,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 let passes_pairs = !pair_lens.is_empty();
-                let mut args = splice_pair_lens(args, pair_lens);
+                let mut args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                 if let Some((trait_root, method_name)) = indirect {
                     // `SetStrategy::{add,remove,has_key}` take
                     // `(&self, w_set, ObjectKey, hash)`. The flow graph drops
@@ -10510,10 +10717,10 @@ impl<'a> Lowering<'a> {
         }
         // Discriminant-switch combinators whose opaque core body is an
         // if/else on the receiver tag (plus `call_once` of a closure
-        // argument when there is one).  Option `map`/`and_then`/
-        // `unwrap_or_else`/`or_else`/`is_some_and`/`map_or` are extracted
-        // core bodies (`CHARON_CORE_INCLUDE`); this records the remaining
-        // Option/Result methods whose semantics are the same shape.
+        // argument when there is one). Option `unwrap_or_else`/`or_else`/
+        // `is_some_and`/`map_or` stay extracted core bodies
+        // (`CHARON_CORE_INCLUDE`); `map`/`and_then` rewrite at the caller
+        // like Result (`if x is not None: f(x)`).
         let combinator = match &op_kind {
             OpKind::Call {
                 target: CallTarget::Method { name, .. },
@@ -11969,6 +12176,13 @@ impl<'a> Lowering<'a> {
                 if matches!(td.kind, TypeDeclKind::Opaque) || td.published_struct_copy {
                     return None;
                 }
+                // A thin `Arc<T>` / `Rc<T>` handle or `ArcInner` header intern's
+                // `lltype.py` `SomePtr`. `SomePtr.getattr` is struct fields
+                // and `_adtmeths`; `Deref::deref` is a registered function
+                // (`rpbc.py` `FunctionsPBCRepr` → `direct_call`).
+                if is_refcount_header_or_thin_handle_path(td.item_meta.name_path_str()) {
+                    return None;
+                }
                 // A FunDecl with no unstructured body cannot be getattr'd
                 // off the receiver: Charon left the method Opaque, so
                 // Method's `getattr(recv, leaf)` + simple_call finds no
@@ -12550,6 +12764,61 @@ impl Lowering<'_> {
         );
         res
     }
+}
+
+/// `Extend::extend` of a one-word `Vec` receiver from a concrete `Vec` of
+/// the same item kind. `tyref_is_vec_value` is `I = Vec<T>`; an `IntoIter`
+/// / Map / Range source is not that ADT and stays residual.
+fn regular_call_vec_extend_same_item_kind(
+    func: &CallFunc,
+    first_arg_ty: Option<&TyRef>,
+    second_arg_ty: Option<&TyRef>,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let CallFunc::Regular(reg) = func else {
+        return None;
+    };
+    if !regular_call_is_vec_extend_leaf(reg, llbc) {
+        return None;
+    }
+    let dest_kind = tyref_rust_vec_item_kind(first_arg_ty?, llbc)?;
+    let src_ty = second_arg_ty?;
+    if !tyref_is_vec_value(src_ty, llbc) {
+        return None;
+    }
+    let src_kind = tyref_rust_vec_item_kind(src_ty, llbc)?;
+    (dest_kind == src_kind).then_some(dest_kind)
+}
+
+/// Leaf `extend` of `alloc::vec::Vec`, including a trait-impl identity
+/// segment (`rust_vec_std_leaf`) and `CallKind::Trait` `Extend::extend`.
+fn regular_call_is_vec_extend_leaf(reg: &RegularCall, llbc: &Llbc) -> bool {
+    match &reg.kind {
+        CallKind::Fun(FunId::Regular { id }) => llbc
+            .fn_by_id(*id)
+            .is_some_and(|fd| rust_vec_std_leaf(&fun_decl_name_segments(fd)) == Some("extend")),
+        CallKind::Trait(payload) => {
+            trait_payload_path_and_method(payload, llbc).is_some_and(|(path, method)| {
+                method == "extend" && path.rsplit("::").next() == Some("Extend")
+            })
+        }
+        _ => false,
+    }
+}
+
+/// FunDecl template segments: Idents plus Charon's `"<Impl>"` token.
+/// A trait-impl identity stored as one Ident (`"<impl Extend<…>>"`) stays
+/// one segment so `rust_vec_std_leaf` can peel it. `name_path().split("::")`
+/// would split inside the identity.
+fn fun_decl_name_segments(fd: &FunDecl) -> Vec<String> {
+    fd.item_meta
+        .template_name()
+        .filter_map(|seg| match seg {
+            majit_charon_reader::ullbc::NameSeg::Ident { ident: (s, _) } => Some(s.clone()),
+            majit_charon_reader::ullbc::NameSeg::Impl { .. } => Some("<Impl>".to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Exclusive `Range { start, end }` bounds for a dropped `Vec::drain`.

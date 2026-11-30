@@ -3203,6 +3203,71 @@ mod tests {
         }
     }
 
+    /// Overlay `Option<Vec>` dest: both arms write Signed (header / 0).
+    /// Flatten must copy `int`, so the None arm does not read an unwritten
+    /// ref register (`liveness.py` live-in of a phi that only the Some arm
+    /// defined).
+    #[test]
+    fn flatten_option_vec_overlay_join_is_int_copy() {
+        use crate::model::ConcreteType;
+
+        let mut graph = FunctionGraph::new("option_vec_overlay_join");
+        let disc = graph
+            .push_op_var(graph.startblock, OpKind::ConstInt(1), true)
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, disc.clone());
+        FunctionGraph::set_concretetype_of_inline(&disc, ConcreteType::Signed);
+
+        let (then_bb, _) = graph.create_block_with_arg_vars(0);
+        let (else_bb, _) = graph.create_block_with_arg_vars(0);
+        let (join_bb, join_ins) = graph.create_block_with_arg_vars(1);
+        let phi = join_ins[0].clone();
+        FunctionGraph::set_concretetype_of_inline(&phi, ConcreteType::Signed);
+
+        let header = graph
+            .push_op_var(then_bb, OpKind::ConstInt(8), true)
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&header, ConcreteType::Signed);
+        let none = graph
+            .push_op_var(else_bb, OpKind::ConstInt(0), true)
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&none, ConcreteType::Signed);
+
+        graph.set_branch(graph.startblock, disc, then_bb, vec![], else_bb, vec![]);
+        if let Some(crate::model::ExitSwitch::Value(cond)) =
+            &graph.block(graph.startblock).exitswitch
+        {
+            FunctionGraph::set_concretetype_of_inline(cond, ConcreteType::Signed);
+        }
+        graph.set_goto(then_bb, join_bb, vec![header]);
+        graph.set_goto(else_bb, join_bb, vec![none]);
+        graph.set_return(join_bb, Some(phi.clone()));
+
+        crate::codewriter::type_state::stamp_unknown_call_args(&mut graph);
+        crate::codewriter::type_state::align_gc_link_args(&mut graph);
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&graph);
+        assert_eq!(FunctionGraph::concretetype_of(&phi), ConcreteType::Signed);
+        if let Some(ra) = regallocs.get(&RegKind::Ref) {
+            assert!(
+                ra.color_for_variable(&phi).is_none(),
+                "overlay join must not occupy a ref color"
+            );
+        }
+        let flat = flatten_graph(&graph, &mut regallocs);
+        let ref_move = flat.insns.iter().any(|op| {
+            matches!(
+                op,
+                FlatOp::Move { dst, .. } if dst.kind == RegKind::Ref
+            )
+        });
+        assert!(
+            !ref_move,
+            "None arm must not ref_copy into the overlay join; insns={:?}",
+            flat.insns
+        );
+    }
+
     // ────────────────────────────────────────────────────────────────────
     // Phase 1 parity fixtures.
     //

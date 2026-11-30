@@ -1611,6 +1611,26 @@ pub(in crate::front::mir) fn user_drop_call_for_place(
     None
 }
 
+/// Charon wrote drop glue whose unstructured body (or the `Drop::drop`
+/// it immediately calls) does `get` then `pop_to` of one receiver
+/// field. `TermKind::Drop` of that local is the glue call, the same
+/// `finally` `execute_frame` runs `executioncontext.leave` through.
+/// Other glue keeps the legacy goto.
+pub(in crate::front::mir) fn drop_glue_body_is_available(
+    place: &Place,
+    fn_ptr: &RegularCall,
+    llbc: &Llbc,
+) -> bool {
+    if !matches!(place.kind, PlaceKind::Local(_)) {
+        return false;
+    }
+    match &fn_ptr.kind {
+        CallKind::Fun(FunId::Regular { id }) => llbc.fn_by_id(*id).is_some_and(|fd| {
+            super::shadow_stack_erase::fun_is_paired_raw_owned_root_guard_drop(fd, llbc)
+        }),
+        _ => false,
+    }
+}
 /// Match the lowered RootScope close used by result/exception rewrites.
 ///
 /// #1689 hoists Charon's `drop_in_place` glue; this branch emits the named
@@ -1645,7 +1665,7 @@ pub(crate) fn is_shadow_stack_bracket_close(kind: &OpKind) -> bool {
 
 /// A user `Drop::drop` or Charon drop-glue call `lower_drop_as_glue_call`
 /// emitted. Leaf `drop` is the Drop trait method (`drop_method_id`);
-/// leaf `drop_in_place` is Charon's Builtin DropGlue
+/// leaf `drop_in_place` / `drop_glue` is Charon's Builtin DropGlue
 /// (`builtin_path_label`). Result/exception rewrites replay it on the
 /// raise edge (`FinallyBlock.handle`).
 pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
@@ -1655,12 +1675,12 @@ pub(crate) fn is_user_drop_glue_call(kind: &OpKind) -> bool {
             ..
         } => {
             let leaf = segments.last().map(String::as_str);
-            leaf == Some("drop") || leaf == Some("drop_in_place")
+            matches!(leaf, Some("drop" | "drop_in_place" | "drop_glue"))
         }
         OpKind::Call {
             target: CallTarget::Method { name, .. },
             ..
-        } => name == "drop" || name == "drop_in_place",
+        } => matches!(name.as_str(), "drop" | "drop_in_place" | "drop_glue"),
         _ => false,
     }
 }
@@ -1917,6 +1937,7 @@ pub(in crate::front::mir) fn glue_call_drop_blocks(
             || match glue {
                 Some(fn_ptr) => {
                     drop_lowers_as_glue_call(place, fn_ptr, llbc)
+                        || drop_glue_body_is_available(place, fn_ptr, llbc)
                         || user_drop_call_for_place(place, Some(fn_ptr), llbc).is_some()
                 }
                 None => {

@@ -7130,6 +7130,14 @@ impl<'a> Lowering<'a> {
                         ) {
                             return Ok((None, self.cast_ref_word(mir_bb, value, &root)));
                         }
+                        // Overlay word: the Vec header address as int, so
+                        // None (`UnsignedZero`) and Some share the int bank.
+                        if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
+                            let bb_id = self.emit_bb(mir_bb);
+                            let stored =
+                                option_rust_vec_store_operand(&mut self.graph, bb_id, &value);
+                            return Ok((None, stored));
+                        }
                         Ok(self.retag_error_carrier(dest_ty, value))
                     }
                     AggregateShape::Ctor(mut ctor) => {
@@ -10510,11 +10518,13 @@ impl<'a> Lowering<'a> {
     ) -> Option<InputCcharpKind> {
         match self.input_param_origin(var)? {
             crate::model::InputParam::Length(_) => Some(InputCcharpKind::CastIntToPtr),
+            crate::model::InputParam::TaggedOptionDisc(_) => None,
             crate::model::InputParam::Data(local) => {
                 let ty = clone_tyref(&self.body.locals.locals.get(local)?.ty);
                 tyref_slice_elem_is_u8(&ty, self.llbc).then_some(InputCcharpKind::AlreadyCcharp)
             }
-            crate::model::InputParam::Whole(local) => {
+            crate::model::InputParam::Whole(local)
+            | crate::model::InputParam::TaggedOptionPayload(local) => {
                 let ty = clone_tyref(&self.body.locals.locals.get(local)?.ty);
                 self.ccharp_kind_of_declared_ty(&ty)
             }
@@ -10713,6 +10723,21 @@ impl<'a> Lowering<'a> {
         let classdef_less =
             adt_node_class_root_identity(owner_node, self.llbc, self.tombstoned_leaves).is_none();
         if classdef_less {
+            // A GC intern field is a pointer the container holds
+            // (`InstanceRepr.getfield`), not `rewrite_op_getsubstruct`.
+            // Offset 0 of that field is the parent address, so
+            // `&(*tuple).0` of a boxed Result would alias the Tuple as
+            // the Result (`cast_ptr_to_int` of a GC pointer).
+            if container_declared_gc(
+                &place.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) == Some(true)
+            {
+                return Ok(None);
+            }
             let Some(field_idx) = field_projection_index(payload) else {
                 return Ok(None);
             };
@@ -11938,14 +11963,20 @@ impl<'a> Lowering<'a> {
             &owner_root,
             inner,
         )?;
-        let field_vt = tyref_to_value_type_with(
-            &place_ty,
-            self.llbc,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
+        let field_vt = if tyref_option_of_rust_vec_item_kind(&place_ty, self.llbc).is_some()
+            || tyref_option_of_rust_vec_item_kind(&field_ty, self.llbc).is_some()
+        {
+            ValueType::Unsigned
+        } else {
+            tyref_to_value_type_with(
+                &place_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+        };
         let owner_declared_gc =
             self.container_owner_declared_gc(inner, value_type_is_int_bank(&field_vt));
         // Captured before `resolve_place` moves `inner`. A
@@ -12064,6 +12095,16 @@ impl<'a> Lowering<'a> {
                 self.struct_fields,
             ),
         );
+        if tyref_option_of_rust_vec_item_kind(&place_ty, self.llbc).is_some()
+            || tyref_option_of_rust_vec_item_kind(&field_ty, self.llbc).is_some()
+        {
+            // FLAG_UNSIGNED overlay (`rrustvec.rs rust_vec_lltype`). The
+            // matching store already uses Unsigned
+            // (`emit_resolved_adt_field_write`). A Ref load is
+            // `getfield_gc_r` of that int word; `as_deref` then
+            // `raw_load`s None=0.
+            ty = ValueType::Unsigned;
+        }
         if read_rstr_attr {
             ty = ValueType::Str;
         } else if read_list_of_str {
@@ -12607,6 +12648,31 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
 
+        if tyref_is_charon_tagged_option_of_raw_ptr(dest_ty, self.llbc) {
+            emit_tagged_raw_option_field_writes(&mut self.graph, bb_id, base, field, value)?;
+            return Ok(());
+        }
+        let (value, ty) = if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
+            let stored = match value {
+                LinkArg::Value(var) => option_rust_vec_store_operand(&mut self.graph, bb_id, &var),
+                LinkArg::Const(constant) => match &constant.value {
+                    crate::flowspace::model::ConstValue::None
+                    | crate::flowspace::model::ConstValue::Int(0)
+                    | crate::flowspace::model::ConstValue::UInt(0) => self
+                        .graph
+                        .push_op_var(bb_id, OpKind::ConstInt(0), true)
+                        .expect("ConstInt"),
+                    _ => {
+                        return Err(LowerError::Unsupported(
+                            "Option<Vec> field store of a non-null constant".to_string(),
+                        ));
+                    }
+                },
+            };
+            (LinkArg::Value(stored), ValueType::Unsigned)
+        } else {
+            (value, ty)
+        };
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -15391,6 +15457,21 @@ impl<'a> Lowering<'a> {
                 ))),
             };
         }
+        // `Option<Vec<T>>` is the nullable `RustVec` header address
+        // (`rrustvec.rs rust_vec_lltype`; FLAG_UNSIGNED overlay). None is
+        // integer 0; Some is that header. A tagged Option instance is a
+        // GC object; `as_deref`'s `ne(header, 0)` would then treat the
+        // object as a live header (`gcarray_from_pyobject_vec`).
+        if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
+            return match n_operands {
+                0 => Ok(AggregateShape::Discriminant(0)),
+                1 => Ok(AggregateShape::Operand {
+                    index: 0,
+                    transparent: false,
+                }),
+                n => Err(format!("Option<Vec> aggregate has {n} operands")),
+            };
+        }
         // A `repr(transparent)` aggregate is its one sized field.
         // Zero-sized markers are not stored, so the operand is that
         // field rather than whichever single operand arrived. An
@@ -15668,6 +15749,8 @@ impl<'a> Lowering<'a> {
                         || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty),
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
+                    tagged_raw_option: declared_ty
+                        .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
                         || field_ty == "*mut u8"
                         || field_ty == "*const u8",
@@ -15728,6 +15811,14 @@ impl<'a> Lowering<'a> {
                         )
                         .map(|nested| struct_copy_owner_keys(nested, self.tombstoned_leaves).0)
                     }),
+                    option_of_rust_vec: declared_ty.is_some_and(|ty| {
+                        tyref_option_of_rust_vec_item_kind(ty, self.llbc).is_some()
+                    })
+                        || majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+                            &field_ty,
+                            crate::layout::target_word_size(),
+                        )
+                        .is_some(),
                 }
             })
             .collect();

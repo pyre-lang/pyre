@@ -1338,6 +1338,11 @@ pub enum InputParam {
     Data(usize),
     /// The integer length word of an expanded fat/slice parameter at local `n`.
     Length(usize),
+    /// Discriminant word of a residual tagged `Option<*mut T>` formal at
+    /// local `n` (`descr.py get_call_descr`: one register per lltype word).
+    TaggedOptionDisc(usize),
+    /// Payload word of that formal. The MIR local binds this overlay pointer.
+    TaggedOptionPayload(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

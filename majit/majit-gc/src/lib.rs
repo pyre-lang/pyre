@@ -5825,6 +5825,14 @@ pub fn bh_probe_note_store(obj: usize, offset: usize, site: u32) {
     });
 }
 
+/// [`bh_probe_note_store`] for a caller holding the object as a GC
+/// reference. JIT-seen interpreter code passes the reference itself:
+/// `rewrite_op_cast_ptr_to_adr` rejects the address of a GC object, and
+/// `bhimpl_cast_ptr_to_int` accepts only a tagged immediate.
+pub fn bh_probe_note_gc_store(obj: GCREF, offset: usize, site: u32) {
+    bh_probe_note_store(obj as usize, offset, site);
+}
+
 pub fn bh_probe_store_sites(obj: usize, offset: usize) -> u32 {
     BH_PROBE_STORES
         .try_with(|m| m.borrow().get(&(obj, offset)).copied().unwrap_or(0))

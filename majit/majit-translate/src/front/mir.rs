@@ -4501,11 +4501,6 @@ impl CrateLoweringState {
         // way `fun_decl_hint_keys` looks it up.
         let harvested =
             crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
-        let dont_look_inside: std::collections::HashSet<String> = harvested
-            .iter()
-            .filter(|(_, hints)| hints.iter().any(|h| h == "dont_look_inside"))
-            .map(|(path, _)| path.clone())
-            .collect();
         let always_inline: std::collections::HashSet<String> = harvested
             .iter()
             .filter(|(_, hints)| hints.iter().any(|h| h == "always_inline"))
@@ -4544,6 +4539,11 @@ impl CrateLoweringState {
         } else {
             func_hints
         };
+        // Residual tagged-`Option<*mut T>` CALL sites splice tag+payload
+        // only when the callee is `dont_look_inside`. That marker lives
+        // on the defining crate; `getcalldescr` types the call against
+        // the home graph, so this set must be the unioned bag.
+        let dont_look_inside = dont_look_inside_from_hints(&func_hints);
         let specialize_memo = specialize_memo_from_hints(&func_hints);
         let oopspec_fns = func_hints
             .iter()
@@ -5034,6 +5034,7 @@ impl<'l> CrateLowering<'l> {
             &block_u8,
             self.static_addrs.error_carrier,
             Some(&self.state.struct_fields),
+            residual,
         );
         let len_shadow = pair_len_shadows_of(
             locals,
@@ -5528,6 +5529,7 @@ impl<'l> CrateLowering<'l> {
             &block_u8,
             self.static_addrs.error_carrier,
             Some(&self.state.struct_fields),
+            residual,
         );
         // Local 0 is the return place. A clause-spec body is the FunDecl
         // with type arguments substituted, so that local is the instantiated
@@ -5741,6 +5743,11 @@ impl DeclaredSpec {
 }
 
 impl CrateLoweringState {
+    #[cfg(test)]
+    pub(crate) fn dont_look_inside_contains(&self, key: &str) -> bool {
+        self.dont_look_inside.contains(key)
+    }
+
     /// The program.
     ///
     /// The program takes the tables only it reads. `known_trait_names`,
@@ -7127,6 +7134,35 @@ fn field_decl_name(index: usize, field: &FieldDecl) -> String {
         .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(index))
 }
 
+/// Discriminant + payload rows of a host-tagged `Option<*mut T>` field.
+fn tagged_raw_option_field_rows(
+    index: usize,
+    field: &FieldDecl,
+    fname: &str,
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<Vec<crate::front::semantic::FieldRow>> {
+    let payload_ty = tyref_tagged_raw_option_payload_spelling(ty, llbc)?;
+    let disc = tagged_raw_option_disc_field_name(fname);
+    Some(vec![
+        crate::front::semantic::FieldRow::named(disc, "isize"),
+        field_decl_row(index, field, payload_ty),
+    ])
+}
+
+fn record_tagged_raw_option_field_offsets(
+    field_offsets: &mut crate::front::semantic::ExactFieldMap,
+    fname: &str,
+    off: u64,
+) {
+    let word = crate::layout::target_word_size() as u64;
+    let disc = tagged_raw_option_disc_field_name(fname);
+    field_offsets.insert(disc.clone(), off);
+    field_offsets.set_type_size(&disc, word);
+    field_offsets.insert(fname.to_string(), off + word);
+    field_offsets.set_type_size(fname, word);
+}
+
 /// `IntArray::as_slice` / `FloatArray::as_slice` items-view spelling
 /// (`rlist.py` `GcArray(Signed)` / `GcArray(Float)`). The wrapper's
 /// ITEM is recovered here (`numeric_array_slice_view_owner`), not by
@@ -7433,6 +7469,8 @@ fn record_exact_field_offset(
         let words = crate::vec_layout::slice_probe();
         field_offsets.insert(pair_len_field_name(&fname), off + words.len_offset as u64);
         field_offsets.insert(fname, off + words.ptr_offset as u64);
+    } else if tyref_is_charon_tagged_option_of_raw_ptr(ty, llbc) {
+        record_tagged_raw_option_field_offsets(field_offsets, &fname, off);
     } else {
         if let Some(size) = explicit_size.filter(|&s| s > 0) {
             field_offsets.set_type_size(&fname, size);
@@ -7709,6 +7747,9 @@ fn alias_instance_field_rows(
                     field_decl_row(i, f, "usize"),
                     crate::front::semantic::FieldRow::named(len, "usize"),
                 ];
+            }
+            if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &f.ty, llbc) {
+                return rows;
             }
             vec![field_row_from_decl(
                 i,
@@ -8704,6 +8745,13 @@ fn struct_decl_field_attr_rows(
                     (len, ValueType::Unsigned),
                 ];
             }
+            if tyref_is_charon_tagged_option_of_raw_ptr(ty, llbc) {
+                let disc = tagged_raw_option_disc_field_name(fname);
+                return vec![
+                    (disc, ValueType::Int),
+                    (fname.clone(), ValueType::Ref(None)),
+                ];
+            }
             let handle_ty = if handle_field_index == Some(i) {
                 handle_attr.clone()
             } else {
@@ -8971,6 +9019,10 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 field_decl_row(i, f, "usize"),
                                 crate::front::semantic::FieldRow::named(len, "usize"),
                             ];
+                        }
+                        if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &f.ty, llbc)
+                        {
+                            return rows;
                         }
                         let layout = match (handle_field_index == Some(i), handle_payload.as_ref())
                         {
@@ -11300,6 +11352,7 @@ impl<'a> LowerContext<'a> {
                 }
             }
         }
+        self.dont_look_inside = dont_look_inside_from_hints(&self.func_hints);
         self.specialize_memo = specialize_memo_from_hints(&self.func_hints);
         self
     }
@@ -11848,6 +11901,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
 mod shadow_stack_erase;
 pub use shadow_stack_erase::census as shadow_stack_erase_census;
 pub use shadow_stack_erase::erase_named as shadow_stack_erase_named;
+pub(crate) use shadow_stack_erase::retype_paired_raw_owned_root_guard_fields;
 pub use shadow_stack_erase::{
     discover_depth_neutral_fns, discover_stack_fn_effects, discover_stack_leaves_above_fns,
     discover_stack_param_slots_fns, discover_stack_returns_index_fns, discover_stack_sensitive_fns,
@@ -11951,14 +12005,16 @@ pub(crate) use self::lltype::{
     host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
     is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
-    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
+    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_refcount_header_instantiation,
+    is_refcount_header_or_thin_handle_path, is_rstr_str_family_spelling,
     is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
     is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
-    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
-    seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_ref_adt_id,
-    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
+    refcount_header_struct_ptr_annotation, same_nominal_adt, seed_program_exception_class_hints,
+    stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
+    type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics,
+    tyref_is_fat_dyn, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -11973,7 +12029,12 @@ pub(crate) use self::removeassert::bind_array_view_len_in_block;
 pub(crate) use self::strformat::{
     interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string,
 };
-pub(crate) use self::views::{fat_part_concretetype, fat_part_value_type, pair_len_field_name};
+#[cfg(feature = "mir-frontend")]
+pub(crate) use self::views::tagged_formals_from_dont_look_inside_trampoline;
+pub(crate) use self::views::{
+    fat_part_concretetype, fat_part_value_type, pair_len_field_name,
+    tagged_raw_option_disc_field_name,
+};
 
 /// Graphs that pass a pointer to `OwnerRootGuard` (or to an aggregate that
 /// contains one) into a callee that stays residual. Each row is
@@ -13191,6 +13252,16 @@ fn lower_unstructured_body(
                 &expand_inline_struct,
                 func_hints,
             )?;
+        }
+        // `rlist.py` `ll_copy`: a `NewHint(len(src))` + `for i in 0..n { push(src[i]) }`
+        // loop is the counted append `look_inside_graph` declines. Fold it to
+        // `NewEmpty` + `Extend` (the object-GcArray `to_vec` residual) so the
+        // callee is loop-free. Fail-safe: a mismatch leaves the loop.
+        let vec_copy_rewritten =
+            crate::front::vec_copy::rewire_indexed_gcarray_copy_loops(&mut lo.graph);
+        if vec_copy_rewritten > 0 {
+            crate::model::clear_unreachable_blocks(&mut lo.graph);
+            crate::model::prune_dead_phis(&mut lo.graph);
         }
         crate::front::dyn_fat::retarget_fat_dyn_method_bases(&mut lo.graph, llbc);
         // Field reads emitted while blocks were still being closed name a

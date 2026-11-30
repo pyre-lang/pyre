@@ -1799,6 +1799,7 @@ fn rewire_one_map_collect_site(
             None,
             "",
             site.fn_item_segments.as_deref(),
+            None,
             site.fn_item_ctor.as_ref(),
             mapped_arg,
             site.call_result_ty.clone(),

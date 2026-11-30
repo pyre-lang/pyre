@@ -2340,17 +2340,15 @@ impl NativeInstanceDict for InternedPrebuilt {
             } else {
                 (unsafe { (address as *const *const ()).read_unaligned() }) as usize
             };
-            if child == 0 {
+            let bk = getbookkeeper()
+                .filter(|bk| Arc::ptr_eq(&bk.prebuilt_owner, &self.bookkeeper_owner));
+            if child == 0 && bk.is_none() {
                 ConstValue::None
             } else {
-                let bk = getbookkeeper()
-                    .filter(|bk| Arc::ptr_eq(&bk.prebuilt_owner, &self.bookkeeper_owner))
-                    .ok_or(HostGetAttrError::Unsupported)?;
-                ConstValue::HostObject(
-                    bk.intern_prebuilt_field(child as i64, &self.owner, name)
-                        .map_err(|_| HostGetAttrError::Unsupported)?
-                        .ok_or(HostGetAttrError::Missing)?,
-                )
+                let bk = bk.ok_or(HostGetAttrError::Unsupported)?;
+                bk.intern_prebuilt_field_value(child as i64, &self.owner, name)
+                    .map_err(|_| HostGetAttrError::Unsupported)?
+                    .ok_or(HostGetAttrError::Missing)?
             }
         } else {
             macro_rules! read {
@@ -3023,12 +3021,13 @@ impl Bookkeeper {
     /// declared class (`classdesc.py` `InstanceSource.s_get_value` calls
     /// `immutablevalue(getattr(obj, name))`). Unknown field types have no
     /// class object to pass to `getuniqueclassdef`, so they remain absent.
-    pub fn intern_prebuilt_field(
+    /// A SomePtr field is `lltype.py` `_ptrEntry` (`PtrRepr.convert_const`).
+    pub fn intern_prebuilt_field_value(
         self: &Rc<Self>,
         addr: i64,
         owner: &str,
         field: &str,
-    ) -> Result<Option<HostObject>, AnnotatorError> {
+    ) -> Result<Option<ConstValue>, AnnotatorError> {
         let owner_key = self.intern_class_key(owner);
         let field_row = {
             let guard = self.struct_fields.borrow();
@@ -3053,20 +3052,70 @@ impl Bookkeeper {
         } else {
             self.project_struct_field_type(&field_row.ty)
         };
+        if let SomeValue::Ptr(s_ptr) = &annotation {
+            return Ok(Some(self.intern_prebuilt_llptr(addr, s_ptr)));
+        }
+        // A null class-instance pointer is None (`rclass.py`
+        // InstanceRepr.convert_const); a SomePtr above keeps its typed null.
+        if addr == 0 {
+            return Ok(Some(ConstValue::None));
+        }
         if let SomeValue::Instance(instance) = annotation
             && let Some(classdef) = instance.classdef
         {
-            return self.intern_prebuilt_host(addr, &classdef).map(Some);
+            return self
+                .intern_prebuilt_host(addr, &classdef)
+                .map(|host| Some(ConstValue::HostObject(host)));
         }
         let field_ty = field_row.ty;
         let root = peel_pointer_and_generics(&field_ty);
         if root.is_empty() {
             return Ok(None);
         }
+        // Unsuffixed / instantiated header is SomePtr above. Do not
+        // intern a ClassDef of the peeled template (`data: ??TypeVar`).
+        if crate::front::mir::is_refcount_header_or_thin_handle_path(root)
+            || crate::front::mir::is_refcount_header_or_thin_handle_path(&field_ty)
+        {
+            return Ok(None);
+        }
         let Some(classdef) = self.classdef_for_known_struct_root(root) else {
             return Ok(None);
         };
-        self.intern_prebuilt_host(addr, &classdef).map(Some)
+        self.intern_prebuilt_host(addr, &classdef)
+            .map(|host| Some(ConstValue::HostObject(host)))
+    }
+
+    /// `rptr.py` `PtrRepr.convert_const`: a prebuilt address of a
+    /// `SomePtr` field is `_ptr` of that lltype (`lltype.py` `_ptrEntry`).
+    pub(crate) fn intern_prebuilt_llptr(
+        &self,
+        addr: i64,
+        s_ptr: &crate::translator::rtyper::lltypesystem::lltype::SomePtr,
+    ) -> ConstValue {
+        use crate::translator::rtyper::lltypesystem::lltype::{_ptr, _ptr_obj};
+        if addr == 0 {
+            return ConstValue::LLPtr(Box::new(s_ptr.ll_ptrtype._defl()));
+        }
+        ConstValue::LLPtr(Box::new(_ptr::new_with_solid(
+            s_ptr.ll_ptrtype.clone(),
+            Ok(Some(_ptr_obj::IntCast(addr))),
+            true,
+        )))
+    }
+
+    /// Intern the live object stored in `owner.field` as a classed
+    /// HostObject. A SomePtr field is [`Self::intern_prebuilt_field_value`].
+    pub fn intern_prebuilt_field(
+        self: &Rc<Self>,
+        addr: i64,
+        owner: &str,
+        field: &str,
+    ) -> Result<Option<HostObject>, AnnotatorError> {
+        match self.intern_prebuilt_field_value(addr, owner, field)? {
+            Some(ConstValue::HostObject(host)) => Ok(Some(host)),
+            Some(_) | None => Ok(None),
+        }
     }
 
     /// Project one real pointer field onto an already interned live parent.
@@ -3079,7 +3128,7 @@ impl Bookkeeper {
         field: &str,
         child_addr: i64,
     ) -> Result<bool, AnnotatorError> {
-        let Some(child) = self.intern_prebuilt_field(child_addr, owner, field)? else {
+        let Some(child) = self.intern_prebuilt_field_value(child_addr, owner, field)? else {
             return Ok(false);
         };
         let source = self
@@ -3095,7 +3144,7 @@ impl Bookkeeper {
             .fields
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(field.to_string(), ConstValue::HostObject(child));
+            .insert(field.to_string(), child);
         Ok(true)
     }
 
@@ -3925,6 +3974,11 @@ impl Bookkeeper {
     fn struct_instance_annotation(self: &Rc<Self>, field_ty: &str) -> Option<SomeValue> {
         let stripped = Self::pointee_spelling(field_ty);
         let named_root = majit_ir::descr::strip_generic_args(stripped);
+        if crate::front::mir::is_refcount_header_or_thin_handle_path(stripped)
+            || crate::front::mir::is_refcount_header_or_thin_handle_path(named_root.as_ref())
+        {
+            return None;
+        }
         if crate::front::semantic::is_list_family_spelling(stripped)
             || crate::front::semantic::is_list_family_spelling(named_root.as_ref())
         {
@@ -4022,7 +4076,10 @@ impl Bookkeeper {
     /// Positional origin is the harvested `FieldDecl::name == None` flag
     /// on the registry row, not the `__pos_N` spelling.
     fn payload_ptr_promotes_to_instance(&self, ty: &str, s_value: &SomeValue) -> bool {
+        let stripped = Self::pointee_spelling(ty);
         matches!(s_value, SomeValue::Ptr(_))
+            && !crate::front::mir::is_refcount_header_or_thin_handle_path(stripped)
+            && !crate::front::mir::is_refcount_header_or_thin_handle_path(ty)
             && !self.field_ty_is_nullable_ptr(ty)
             && !self.struct_ty_has_raw_pointer_field(ty)
             && !self.ty_is_raw_word_owner(ty)
@@ -7690,6 +7747,32 @@ impl Bookkeeper {
                 Err(_) => SomeValue::Impossible,
             };
         }
+        // Instantiated `ArcInner<T>` / thin `Arc<T>` (and Rc) is
+        // `lltype.py` `Struct` (`SomePtr.getattr` of `data` /
+        // getsubstruct). Intern before any peel-to-`T` wrapper arm:
+        // `peel_transparent_slot_wrapper` used to treat `Arc<T>` as a
+        // slot of `T` and project the payload ClassDef
+        // (`lltype.py` `cast_pointer` needs the header pointee).
+        {
+            let item = crate::front::typestr::peel_pointer_prefix(t).unwrap_or(t);
+            let item = item.trim().trim_start_matches("mut ");
+            {
+                let guard = self.struct_fields.borrow();
+                if let Some(reg) = guard.as_ref()
+                    && let Some(s_ptr) =
+                        crate::front::mir::refcount_header_struct_ptr_annotation(reg, t)
+                {
+                    return s_ptr;
+                }
+            }
+            // Harvested `*mut NonNull<ArcInner<T>>` keeps the ADT leaf
+            // `ArcInner`; intern still maps it through the registered
+            // template. A recognized family that cannot intern fails
+            // closed (`??TypeVar`, unsuffixed).
+            if crate::front::mir::is_refcount_header_or_thin_handle_path(item) {
+                return SomeValue::Impossible;
+            }
+        }
         // rlist.py ListRepr / listdef.py ListDef: every Vec spelling
         // (bare `Vec<…>` and `vec::Vec<…>` / `alloc::vec::Vec<…>`) is
         // one list projector. Rewrite the qualified template onto the
@@ -10343,6 +10426,7 @@ pub(crate) fn struct_root_refuses_classdef_intern(
         || is_owner_root_handle(root)
         || struct_root_is_core_option_or_result(root, registry)
         || struct_root_is_gcarray_ptr_wrapper(root, registry)
+        || crate::front::mir::is_refcount_header_or_thin_handle_path(root)
         || registry.is_some_and(|reg| {
             struct_root_is_raw_word_c_struct(root, reg)
                 || reg.is_list_items_gcarray_owner(root)
@@ -10372,6 +10456,7 @@ fn struct_root_refuses_classdef_new(
         || struct_root_is_string_family(root)
         || struct_root_is_core_option_or_result_template(root, registry)
         || struct_root_is_gcarray_ptr_wrapper(root, registry)
+        || crate::front::mir::is_refcount_header_or_thin_handle_path(root)
         || registry.is_some_and(|reg| {
             struct_root_is_gcarray_item(reg, root)
                 || struct_root_template_is_gcarray_item(reg, root)
@@ -11084,12 +11169,12 @@ fn is_thin_arrow_gt(bytes: &[u8], i: usize) -> bool {
 /// ClassDef (`nestedscope.py CellFamily.ever_mutated`). `RefCell<T>` is
 /// not in this list: it is the cell class `RefCell::borrow` FieldReads
 /// (`std_identity.rs` layout-present; same intern as `MutRef<T>`).
+/// Thin `Arc<T>` / `Rc<T>` intern as the refcount header pointer
+/// (`lltype.py` `Ptr(Struct)`), not as a slot of `T`.
 fn peel_transparent_slot_wrapper(field_ty: &str) -> Option<&str> {
     crate::fat_ptr_layout::wrapper_inner(
         field_ty,
         &[
-            "Rc",
-            "Arc",
             "Box",
             "Cell",
             "Pin",
@@ -12082,24 +12167,47 @@ mod tests {
         let bk = bk();
         bk.set_struct_fields(Rc::new(registry));
         let annotation = bk.by_value_payload_annotation(&row.ty);
-        let SomeValue::Instance(instance) = annotation else {
-            panic!(
-                "declared payload {:?} has no Instance class: {annotation:?}",
-                row.ty
-            );
-        };
-        let classdef = instance.classdef.expect("header ClassDef");
         let payload = bk
-            .intern_prebuilt_field(0x2000, owner, "__pos_0")
+            .intern_prebuilt_field_value(0x2000, owner, "__pos_0")
             .expect("payload intern")
-            .expect("payload host");
-        let expected = bk
-            .intern_prebuilt_host(0x2000, &classdef)
-            .expect("header intern");
-        assert_eq!(
-            payload, expected,
-            "memo payload and declared header class share Arc identity"
-        );
+            .expect("payload const");
+        match annotation {
+            SomeValue::Ptr(s_ptr) => {
+                let ConstValue::LLPtr(leaf) = &payload else {
+                    panic!(
+                        "memo payload of declared header SomePtr is LLPtr, got {payload:?}; ty={:?}",
+                        row.ty
+                    );
+                };
+                assert_eq!(
+                    leaf._TYPE, s_ptr.ll_ptrtype,
+                    "memo payload and declared header SomePtr share the intern; ty={:?}",
+                    row.ty
+                );
+                assert_eq!(
+                    leaf._obj0_value(),
+                    Ok(Some(
+                        crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(0x2000)
+                    )),
+                    "memo payload keeps the header address; ty={:?}",
+                    row.ty
+                );
+            }
+            SomeValue::Instance(instance) => {
+                panic!(
+                    "declared payload {:?} interned ClassDef {:?}; want SomePtr of the header",
+                    row.ty,
+                    instance
+                        .classdef
+                        .as_ref()
+                        .map(|cd| cd.borrow().name.clone())
+                );
+            }
+            other => panic!(
+                "declared payload {:?} has no header intern: {other:?}",
+                row.ty
+            ),
+        }
     }
 
     #[test]
@@ -16765,6 +16873,243 @@ mod tests {
                 other => panic!("{spelling} must be SomePtr, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn project_struct_field_type_refcount_header_instantiation_is_someptr() {
+        // Instantiated `ArcInner<T>` / thin `Arc<T>` is `lltype.py`
+        // `Struct` / `llannotation.py` `lltype_to_annotation` of
+        // `Ptr(STRUCT)`. `data: T` is the inlined nested Struct
+        // (`_ptr._expose` / getsubstruct), not a GCREF load of T.
+        // Unsubstituted TypeVar fails closed. A user `foo::ArcInner`
+        // is not this family.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        let rows = vec![
+            ("strong".to_string(), "usize".to_string()),
+            ("weak".to_string(), "sync::atomic::AtomicUsize".to_string()),
+            ("data".to_string(), "??TypeVar#0".to_string()),
+        ];
+        for owner in ["alloc::sync::ArcInner", "sync::ArcInner", "ArcInner"] {
+            reg.fields.insert(owner.to_string(), rows.clone());
+        }
+        let strategy = "objspace::std::classdict::ClassDictStrategy";
+        reg.fields.insert(
+            strategy.to_string(),
+            vec![("space".to_string(), "usize".to_string())],
+        );
+        note_declared_gc(&mut reg, &[strategy, "ClassDictStrategy"]);
+        harvest_class_identity(
+            &mut reg,
+            strategy,
+            &[strategy, "ClassDictStrategy"],
+            crate::front::semantic::LayoutKind::Record,
+        );
+        // The harvested TYPE now retains T's declaration owner, so it
+        // cannot be confused with the same-leaf cache enum variant.
+        let spelling = "sync::ArcInner<objspace::std::classdict::ClassDictStrategy>";
+        let handle_spelling = "sync::Arc<objspace::std::classdict::ClassDictStrategy>";
+        // Thin Arc's harvested ptr row names the actual header TYPE.
+        // The allocator is not a header type argument.
+        reg.fields.insert(
+            "sync::Arc".to_string(),
+            vec![(
+                "ptr".to_string(),
+                "*mut sync::ArcInner<??TypeVar#0>".to_string(),
+            )],
+        );
+        // Production also has a cache variant with the same leaf.
+        // The qualified T declaration keeps that variant distinct.
+        reg.fields.insert(
+            "baseobjspace::SpaceCacheInstance".to_string(),
+            vec![("__discriminant".to_string(), "isize".to_string())],
+        );
+        reg.fields.insert(
+            "baseobjspace::SpaceCacheInstance::ClassDictStrategy".to_string(),
+            vec![("__pos_0".to_string(), handle_spelling.to_string())],
+        );
+        // Harvested memo payload is this pointer spelling, not `Arc<T>`.
+        let harvested_payload = "*mut sync::ArcInner<objspace::std::classdict::ClassDictStrategy>";
+        reg.fields.insert(
+            "MemoHeaderPayload".to_string(),
+            vec![("__pos_0".to_string(), harvested_payload.to_string())],
+        );
+        reg.fields.insert(
+            "HeaderOwner".to_string(),
+            vec![
+                ("tag".to_string(), "usize".to_string()),
+                ("header".to_string(), harvested_payload.to_string()),
+            ],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let got = bk.project_struct_field_type(spelling);
+        let SomeValue::Ptr(ref ptr) = got else {
+            panic!("{spelling} must be SomePtr, got {got:?}");
+        };
+        match &ptr.ll_ptrtype.TO {
+            PtrTarget::Struct(st) => {
+                assert!(
+                    st._name == spelling,
+                    "{spelling} intern name must keep <T>, got {}",
+                    st._name
+                );
+                assert!(
+                    matches!(st._flds.get("strong"), Some(LowLevelType::Unsigned)),
+                    "strong is Unsigned, got {:?}",
+                    st._flds.get("strong")
+                );
+                assert!(
+                    matches!(st._flds.get("weak"), Some(LowLevelType::Unsigned)),
+                    "leftover AtomicUsize weak is Unsigned, got {:?}",
+                    st._flds.get("weak")
+                );
+                match st._flds.get("data") {
+                    Some(LowLevelType::Struct(inner)) => {
+                        assert!(
+                            inner._name.contains("ClassDictStrategy"),
+                            "data is inlined ClassDictStrategy, got {}",
+                            inner._name
+                        );
+                    }
+                    other => panic!("data must be nested Struct, got {other:?}"),
+                }
+            }
+            other => panic!("{spelling} must be Ptr(Struct), got {other:?}"),
+        }
+
+        let mut s_attr = crate::annotator::model::SomeString::new(false, false);
+        s_attr.inner.base.const_box = Some(crate::flowspace::model::Constant::new(
+            ConstValue::byte_str("data"),
+        ));
+        let s_data = ptr
+            .getattr(&SomeValue::String(s_attr))
+            .expect("getattr data");
+        let SomeValue::Ptr(data_ptr) = s_data else {
+            panic!("getattr data is getsubstruct SomePtr, got {s_data:?}");
+        };
+        match &data_ptr.ll_ptrtype.TO {
+            PtrTarget::Struct(inner) => {
+                assert!(
+                    inner._name.contains("ClassDictStrategy"),
+                    "getsubstruct dest is ClassDictStrategy, got {}",
+                    inner._name
+                );
+            }
+            other => panic!("getsubstruct dest must be Struct, got {other:?}"),
+        }
+
+        let handle = bk.project_struct_field_type(handle_spelling);
+        match (&handle, &got) {
+            (SomeValue::Ptr(h), SomeValue::Ptr(inner)) => {
+                assert_eq!(
+                    h.ll_ptrtype, inner.ll_ptrtype,
+                    "Arc<T> and ArcInner<T> share the header pointer"
+                );
+            }
+            _ => {
+                panic!("Arc<T> handle must intern the same SomePtr as ArcInner<T>, got {handle:?}")
+            }
+        }
+        let harvested = bk.project_struct_field_type(harvested_payload);
+        match (&harvested, &got) {
+            (SomeValue::Ptr(h), SomeValue::Ptr(inner)) => {
+                assert_eq!(
+                    h.ll_ptrtype, inner.ll_ptrtype,
+                    "*mut qualified ArcInner<T> intern is the header pointer, got {harvested:?}"
+                );
+            }
+            _ => panic!(
+                "*mut qualified ArcInner<T> must intern the same SomePtr as ArcInner<T>, got {harvested:?}"
+            ),
+        }
+
+        let payload = bk
+            .intern_prebuilt_field_value(0x2000, "MemoHeaderPayload", "__pos_0")
+            .expect("payload intern")
+            .expect("payload const");
+        let ConstValue::LLPtr(leaf) = &payload else {
+            panic!("memo __pos_0 intern of Arc<T> is LLPtr, got {payload:?}");
+        };
+        assert_eq!(
+            leaf._TYPE, ptr.ll_ptrtype,
+            "memo __pos_0 intern of Arc<T> is the header pointer"
+        );
+        assert_eq!(
+            leaf._obj0_value(),
+            Ok(Some(
+                crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(0x2000)
+            )),
+            "memo __pos_0 intern keeps the header address"
+        );
+        let owner_class = bk.intern_class_by_qualname("HeaderOwner");
+        let owner_def = bk.getuniqueclassdef(&owner_class).expect("owner ClassDef");
+        let owner = bk.intern_prebuilt_host(0x1000, &owner_def).expect("owner");
+        for address in [0x2000, 0] {
+            assert!(
+                bk.intern_prebuilt_ptr_field(&owner, "HeaderOwner", "header", address)
+                    .expect("intern typed pointer field")
+            );
+            let ConstValue::LLPtr(value) = owner.instance_get("header").expect("header") else {
+                panic!("a prebuilt SomePtr field must retain its pointer TYPE");
+            };
+            assert_eq!(value._TYPE, ptr.ll_ptrtype);
+            assert_eq!(
+                value._obj0_value(),
+                Ok((address != 0).then_some(
+                    crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::IntCast(address)
+                ))
+            );
+        }
+        assert!(crate::front::mir::is_refcount_header_instantiation(
+            spelling
+        ));
+        assert!(!crate::front::mir::is_refcount_header_instantiation(
+            "sync::ArcInner"
+        ));
+
+        let missing = bk.project_struct_field_type("sync::ArcInner<??TypeVar#0>");
+        assert!(
+            matches!(missing, SomeValue::Impossible),
+            "unsubstituted TypeVar fails closed, got {missing:?}"
+        );
+
+        let user = bk.project_struct_field_type("foo::ArcInner<ClassDictStrategy>");
+        assert!(
+            !matches!(user, SomeValue::Ptr(_)),
+            "user ArcInner is not the alloc header family, got {user:?}"
+        );
+
+        let unsuffixed = bk.project_struct_field_type("sync::ArcInner");
+        assert!(
+            matches!(unsuffixed, SomeValue::Impossible),
+            "unsuffixed ArcInner without T fails closed, got {unsuffixed:?}"
+        );
+        assert!(
+            struct_root_refuses_classdef_intern(
+                "sync::ArcInner",
+                bk.struct_fields.borrow().as_deref()
+            ),
+            "unsuffixed ArcInner must not intern as ClassDef"
+        );
+        assert!(
+            struct_root_refuses_classdef_intern("sync::Arc", bk.struct_fields.borrow().as_deref()),
+            "unsuffixed Arc must not intern as ClassDef"
+        );
+        assert!(
+            struct_root_refuses_classdef_intern(spelling, bk.struct_fields.borrow().as_deref()),
+            "instantiated ArcInner must not intern as ClassDef"
+        );
+        assert!(
+            struct_root_refuses_classdef_intern(
+                handle_spelling,
+                bk.struct_fields.borrow().as_deref()
+            ),
+            "thin Arc<T> handle must not intern as ClassDef"
+        );
     }
 
     #[test]
