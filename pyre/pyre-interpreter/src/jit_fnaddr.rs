@@ -6622,24 +6622,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     );
     p2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::ll_int_py_div",
-        crate::objspace::descroperation::ll_int_py_div,
+        "pyre_object::rint::ll_int_py_div",
+        pyre_object::rint::ll_int_py_div,
     );
     p2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::ll_int_py_mod",
-        crate::objspace::descroperation::ll_int_py_mod,
-    );
-    // `dict_count_py_div` carries `#[oopspec("int.py_div(x, y)")]`.
-    // `register_macro_helper_trace_fnaddr` binds the crate-qualified
-    // path `target_to_path` emits, and the stripped / `crate::`
-    // spellings beside it. The blackhole executes this pointer to
-    // learn the quotient before `optimize_call_int_py_div` removes
-    // the call.
-    p2!(
-        &mut entries,
-        "pyre_object::rordereddict::dict_count_py_div",
-        pyre_object::rordereddict::dict_count_py_div,
+        "pyre_object::rint::ll_int_py_mod",
+        pyre_object::rint::ll_int_py_mod,
     );
     // `ll_dict_resize.oopspec = 'odict.resize(d)'` residual. Oopspec is
     // not `dont_look_inside`, so the residual path stays the template.

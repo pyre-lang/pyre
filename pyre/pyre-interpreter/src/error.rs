@@ -5903,16 +5903,28 @@ pub fn get_converted_unexpected_exception(
         }
     }
     let name = {
-        #[cfg(all(unix, feature = "sandbox"))]
+        if error
+            .downcast_ref::<majit_rlib::rstruct::error::StructError>()
+            .is_some()
         {
-            error
-                .downcast_ref::<majit_rlib::rsandbox::SandboxError>()
-                .map(majit_rlib::rsandbox::SandboxError::rpython_exception_class_name)
-                .unwrap_or("Exception")
-        }
-        #[cfg(not(all(unix, feature = "sandbox")))]
+            "StructError"
+        } else if error
+            .downcast_ref::<majit_rlib::rstruct::error::StructOverflowError>()
+            .is_some()
         {
-            "Exception"
+            "StructOverflowError"
+        } else {
+            #[cfg(all(unix, feature = "sandbox"))]
+            {
+                error
+                    .downcast_ref::<majit_rlib::rsandbox::SandboxError>()
+                    .map(majit_rlib::rsandbox::SandboxError::rpython_exception_class_name)
+                    .unwrap_or("Exception")
+            }
+            #[cfg(not(all(unix, feature = "sandbox")))]
+            {
+                "Exception"
+            }
         }
     };
     let addr = error as *const dyn std::error::Error as *const () as usize;

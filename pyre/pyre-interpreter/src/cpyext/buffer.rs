@@ -13,6 +13,7 @@ use super::object::{argument, result};
 use super::pyobject::{self, CPyObject};
 use super::typeobject::{CPyTypeObject, pending_or, slot_of};
 use pyre_object::PyObjectRef;
+use pyre_object::rint::ll_int_py_div;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::hash::BuildHasherDefault;
@@ -171,13 +172,12 @@ unsafe fn shape_and_strides(
         return (Vec::new(), Vec::new());
     }
     if ndim == 1 {
-        let elements = if itemsize == 0 {
-            0
-        } else {
-            crate::objspace::descroperation::ll_int_py_div(length, itemsize)
-        };
         let shape = if shape_ptr.is_null() {
-            vec![elements]
+            vec![if itemsize == 0 {
+                0
+            } else {
+                ll_int_py_div(length, itemsize)
+            }]
         } else {
             dims(shape_ptr, 1)
         };

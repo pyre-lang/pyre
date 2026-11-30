@@ -28457,12 +28457,12 @@ mod tests {
     #[test]
     fn lazy_oopspec_hint_classifies_crate_qualified_call_builtin() {
         let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["pyre_object", "rordereddict", "dict_count_py_div"]);
+        let path = CallPath::from_segments(["pyre_object", "rint", "ll_int_py_div"]);
         let hints = vec!["oopspec:int.py_div(x, y)".to_string()];
         cc.register_function_graph_with_hints(
             path,
             GraphSource::Lazy {
-                graph: crate::model::LazyGraph::built(FunctionGraph::new("dict_count_py_div")),
+                graph: crate::model::LazyGraph::built(FunctionGraph::new("ll_int_py_div")),
                 transform: GraphTransform {
                     return_type: Some("i64".to_string()),
                     hints: hints.clone(),
@@ -28472,11 +28472,10 @@ mod tests {
             hints.clone(),
         );
         cc.mark_decorator_hints(
-            &CallPath::from_segments(["pyre_object", "rordereddict", "dict_count_py_div"]),
+            &CallPath::from_segments(["pyre_object", "rint", "ll_int_py_div"]),
             &hints,
         );
-        let target =
-            CallTarget::function_path(["pyre_object", "rordereddict", "dict_count_py_div"]);
+        let target = CallTarget::function_path(["pyre_object", "rint", "ll_int_py_div"]);
         assert_eq!(
             cc.guess_call_kind(&direct_call_op(target.clone())),
             CallKind::Builtin,
@@ -28491,12 +28490,12 @@ mod tests {
     #[test]
     fn lazy_oopspec_hint_projects_onto_func_without_explicit_mark() {
         let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["pyre_object", "rordereddict", "dict_count_py_div"]);
+        let path = CallPath::from_segments(["pyre_object", "rint", "ll_int_py_div"]);
         let hints = vec!["oopspec:int.py_div(x, y)".to_string()];
         cc.register_function_graph_with_hints(
             path,
             GraphSource::Lazy {
-                graph: crate::model::LazyGraph::built(FunctionGraph::new("dict_count_py_div")),
+                graph: crate::model::LazyGraph::built(FunctionGraph::new("ll_int_py_div")),
                 transform: GraphTransform {
                     return_type: Some("i64".to_string()),
                     hints: hints.clone(),
@@ -28505,8 +28504,7 @@ mod tests {
             },
             hints,
         );
-        let target =
-            CallTarget::function_path(["pyre_object", "rordereddict", "dict_count_py_div"]);
+        let target = CallTarget::function_path(["pyre_object", "rint", "ll_int_py_div"]);
         assert_eq!(
             cc.guess_call_kind(&direct_call_op(target.clone())),
             CallKind::Builtin,
@@ -28521,11 +28519,10 @@ mod tests {
     fn guess_call_kind_oopspec_follows_crate_stripped_alias() {
         let mut cc = CallControl::new();
         cc.mark_oopspec(
-            CallPath::from_segments(["rordereddict", "dict_count_py_div"]),
+            CallPath::from_segments(["rint", "ll_int_py_div"]),
             "int.py_div(x, y)".to_string(),
         );
-        let target =
-            CallTarget::function_path(["pyre_object", "rordereddict", "dict_count_py_div"]);
+        let target = CallTarget::function_path(["pyre_object", "rint", "ll_int_py_div"]);
         crate::local_crates::with_local_crate_root("pyre_object", || {
             assert_eq!(
                 cc.guess_call_kind(&direct_call_op(target.clone())),

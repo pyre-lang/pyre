@@ -49,6 +49,7 @@ pub mod rsignal;
 #[cfg(any(unix, windows))]
 pub mod rsocket;
 pub mod rstring;
+pub mod rstruct;
 #[cfg(unix)]
 pub mod rtermios;
 pub mod rthread;

@@ -10,6 +10,7 @@
 use majit_rlib::rbigint::{RBigInt as BigInt, RBigIntGcRoot, live_rbigint};
 use num_traits::ToPrimitive;
 
+use pyre_object::rint::{ll_int_py_div, ll_int_py_mod};
 use pyre_object::unicodeobject::is_str;
 use pyre_object::*;
 use rustpython_wtf8::Wtf8Buf;
@@ -1246,35 +1247,6 @@ unsafe fn int_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         return Ok(bigint_result(bigint_modulo_nonzero(&va, &vb)));
     }
     Ok(w_int_new(ll_int_py_mod(va, vb)))
-}
-
-/// rint.py `ll_int_py_div`: the floor quotient, from the truncating machine
-/// quotient plus a sign correction.  The `int.py_div` oopspec makes the call
-/// an elidable residual the optimizer strength-reduces for a constant
-/// divisor (`rewrite.py optimize_call_int_py_div`), which is what the
-/// generated `//` descent needs to match the retired hand fold's trace.
-/// Both callers check `y != 0` and `x != INT_MIN || y != -1` first, so the
-/// `wrapping_*` never wrap.
-#[majit_macros::oopspec("int.py_div(x, y)")]
-pub(crate) fn ll_int_py_div(x: i64, y: i64) -> i64 {
-    let r = x.wrapping_div(y);
-    let p = r.wrapping_mul(y);
-    let u = if y < 0 {
-        p.wrapping_sub(x)
-    } else {
-        x.wrapping_sub(p)
-    };
-    // INT_BITS_1 (rarithmetic)
-    r.wrapping_add(u >> 63)
-}
-
-/// rint.py `ll_int_py_mod`, the remainder companion of [`ll_int_py_div`].
-#[majit_macros::oopspec("int.py_mod(x, y)")]
-pub(crate) fn ll_int_py_mod(x: i64, y: i64) -> i64 {
-    let r = x.wrapping_rem(y);
-    let u = if y < 0 { r.wrapping_neg() } else { r };
-    // INT_BITS_1 (rarithmetic)
-    r.wrapping_add(y & (u >> 63))
 }
 
 /// `support.py` `_ll_1_int_abs`. No-branch; the shift is `LONG_BIT - 1`

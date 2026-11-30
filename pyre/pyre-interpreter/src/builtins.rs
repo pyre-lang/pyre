@@ -962,6 +962,16 @@ fn memoryview_adjust_fmt(fmt: &str) -> Result<(), crate::PyError> {
     }
 }
 
+/// `buffer.py BufferView.value_from_bytes` lets StructError escape, and
+/// `error.py get_converted_unexpected_exception` converts it. `PyResult` carries
+/// only application-level errors, so the conversion that
+/// `gateway.py BuiltinCode.handle_exception` performs at the gateway happens
+/// here, as at the other `get_converted_unexpected_exception` callers.
+fn unpack_struct_error(msg: impl Into<String>) -> crate::PyError {
+    let error = majit_rlib::rstruct::error::StructError::new(msg);
+    crate::error::get_converted_unexpected_exception(pyre_object::PY_NULL, &error)
+}
+
 /// Box one `itemsize`-wide element at byte offset `base` per the view's
 /// format. PyPy's `BufferView.w_getitem` supplies the item-sized window,
 /// and `buffer.py value_from_bytes` supplies the numeric decoding
@@ -983,20 +993,16 @@ unsafe fn memoryview_unpack_element(
     let buf = base
         .checked_add(itemsize)
         .and_then(|end| data.get(base..end))
-        .ok_or_else(|| {
-            crate::module::r#struct::struct_error("unpack str size too short for format")
-        })?;
+        .ok_or_else(|| unpack_struct_error("unpack str size too short for format"))?;
     // `UnpackFormatIterator.advance` / `finished` require exactly the
-    // native format's size within the exporter's item-sized window.
+    // native format's size within the exporter's item-sized window. StructError
+    // escapes `BufferView.value_from_bytes` uncaught and the interpreter
+    // converts it.
     if buf.len() < size {
-        return Err(crate::module::r#struct::struct_error(
-            "unpack str size too short for format",
-        ));
+        return Err(unpack_struct_error("unpack str size too short for format"));
     }
     if buf.len() > size {
-        return Err(crate::module::r#struct::struct_error(
-            "unpack str size too long for format",
-        ));
+        return Err(unpack_struct_error("unpack str size too long for format"));
     }
     Ok(match memoryview_format_code(fmt) {
         b'c' => pyre_object::bytesobject::w_bytes_from_bytes(buf),
@@ -1395,9 +1401,8 @@ unsafe fn memoryview_unpack_at(
     fmt: &str,
     itemsize: i64,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let itemsize = usize::try_from(itemsize).map_err(|_| {
-        crate::module::r#struct::struct_error("unpack str size too short for format")
-    })?;
+    let itemsize = usize::try_from(itemsize)
+        .map_err(|_| unpack_struct_error("unpack str size too short for format"))?;
     unsafe {
         let element = pyre_object::memoryview::w_memoryview_view(mv).element_ptr(indices);
         let bytes = std::slice::from_raw_parts(element, itemsize);

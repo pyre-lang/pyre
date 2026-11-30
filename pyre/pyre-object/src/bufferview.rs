@@ -14,6 +14,7 @@
 
 use crate::buffer::Buffer;
 use crate::pyobject::PyObjectRef;
+use crate::rint::ll_int_py_div;
 
 /// `_copy_base` — push one `isz`-wide element at byte offset `base`, dropping
 /// it when the address falls outside the backing (a reversed / strided slice
@@ -514,16 +515,7 @@ impl BufferView {
                         vec![if *itemsize == 0 {
                             0
                         } else {
-                            // `RawBufferView.getshape`, via rint.py
-                            // `ll_int_py_div`: wrapping machine arithmetic.
-                            let r = length.wrapping_div(*itemsize);
-                            let p = r.wrapping_mul(*itemsize);
-                            let u = if *itemsize < 0 {
-                                p.wrapping_sub(*length)
-                            } else {
-                                length.wrapping_sub(p)
-                            };
-                            r.wrapping_add(u >> 63)
+                            ll_int_py_div(*length, *itemsize)
                         }]
                     }
                 }

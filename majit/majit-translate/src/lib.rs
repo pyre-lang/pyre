@@ -7122,11 +7122,11 @@ mod harvested_funcobj_hints_tests {
         let mut cc = CallControl::new();
         let mut harvested = std::collections::HashMap::new();
         harvested.insert(
-            "rordereddict::dict_count_py_div".to_string(),
+            "rint::ll_int_py_div".to_string(),
             vec!["oopspec:int.py_div(x, y)".to_string()],
         );
         apply_harvested_funcobj_hints(&mut cc, &harvested);
-        let target = CallTarget::function_path(["rordereddict", "dict_count_py_div"]);
+        let target = CallTarget::function_path(["rint", "ll_int_py_div"]);
         assert_eq!(cc.get_oopspec(&target).as_deref(), Some("int.py_div(x, y)"));
     }
 
