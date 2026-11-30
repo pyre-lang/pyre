@@ -11,6 +11,8 @@
 mod call_spec;
 #[path = "../src/codegen_cache.rs"]
 mod codegen_cache;
+#[path = "fingerprint_oracle.rs"]
+mod fingerprint_oracle;
 #[path = "../src/llbc_fingerprint.rs"]
 mod llbc_fingerprint;
 #[path = "../src/pypyjit_driver_layout.rs"]
@@ -532,90 +534,8 @@ fn preflight_llbc_or_fail() {
 // rather than once per reader here.  `tests/llbc_fingerprint_format_test.rs`
 // pins that module against the driver's real output.
 use llbc_fingerprint::{
-    FingerprintFields, FreshnessMode, freshness_policy, parse_fingerprint_fields, platform_key,
-    stamp_field,
+    FingerprintFields, FreshnessMode, freshness_policy, platform_key, stamp_field,
 };
-
-/// Wait for the fingerprint oracle with a deadline.
-///
-/// A build script that blocks forever is strictly worse than a missing
-/// warning, and `std` has no `wait_timeout`, so the child is polled until the
-/// deadline. A timed-out or otherwise unobservable child is killed and reaped;
-/// it must not retain Cargo locks after the build proceeds. Every non-answer —
-/// spawn failure, non-zero exit, unparseable stdout — collapses to `None`. The
-/// caller reports freshness as unknown without breaking offline, hermetic or
-/// vendored builds.
-fn llbc_fingerprint_output(mut child: std::process::Child) -> Option<FingerprintFields> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    parse_fingerprint_fields(&stdout)
-}
-
-/// Ask the extraction driver what the current inputs hash to.
-///
-/// `scripts/llbc_extract.py` prints the same `key=value` lines it writes into
-/// the stamp, and its `source=` / `closure=` / `external=` fields are the same
-/// calls `stamp_for` records, so there is one implementation of each digest
-/// and it is not this one.
-/// Parsed by `llbc_fingerprint::parse_fingerprint_fields`, which reads the
-/// fields by name. The driver may add more, as it did for `external=`; a
-/// reader that models the output as one bare value stops answering as soon as
-/// that happens.
-///
-/// All fields are parsed. `source=` is authoritative for in-repository inputs,
-/// `closure=` is a conservative residual signal, and `external=` covers inputs
-/// outside the repository.
-///
-/// `CARGO_FEATURES` and `LLBC_LAYOUT_TARGETS` are replayed out of the stamp:
-/// `fingerprint_inputs` in `scripts/llbc_extract.py` walks the
-/// dependency closure under the feature set and the cross-target layout set in
-/// force at extraction time, so recomputing under this build's defaults would
-/// report a difference the sources do not have.
-fn llbc_current_fingerprint(
-    repo_root: &std::path::Path,
-    driver: &std::path::Path,
-    crate_name: &str,
-    features: &str,
-    layout_targets: &str,
-) -> Option<FingerprintFields> {
-    for python in ["python3", "python"] {
-        let spawned = std::process::Command::new(python)
-            .arg(driver)
-            .arg("--fingerprint")
-            .arg(crate_name)
-            .current_dir(repo_root)
-            .env("CARGO_FEATURES", features)
-            .env("LLBC_LAYOUT_TARGETS", layout_targets)
-            .env("LLBC_DEST", repo_root.join("target").join(LLBC_SUBDIR))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let Ok(child) = spawned else {
-            continue;
-        };
-        return llbc_fingerprint_output(child);
-    }
-    None
-}
 
 /// Compare every `.ullbc` against the sources it was extracted from.
 ///
@@ -724,6 +644,7 @@ fn fail_if_llbc_stale(repo_root: &std::path::Path) {
     // build script -- not `CARGO_CFG_TARGET_*`, which names what is being built
     // FOR: a wasm or cross build legitimately reads this host's artefacts.
     let host_platform = platform_key(std::env::consts::OS, std::env::consts::ARCH);
+    let mut checks = Vec::new();
     for &crate_name in LLBC_CRATES {
         // An absent artefact is the bootstrap case, already reported by the
         // prepass; only an artefact that EXISTS can be silently trusted, so
@@ -778,8 +699,31 @@ fn fail_if_llbc_stale(repo_root: &std::path::Path) {
         }
         let features = stamp_field(&stamp, "features=").unwrap_or_default();
         let layout_targets = stamp_field(&stamp, "layout_targets=").unwrap_or_default();
-        let current =
-            llbc_current_fingerprint(repo_root, &driver, crate_name, &features, &layout_targets);
+        checks.push((
+            fingerprint_oracle::OracleRequest {
+                crate_name,
+                features,
+                layout_targets,
+            },
+            FingerprintFields {
+                source: recorded_source,
+                closure: recorded_closure,
+                external: recorded_external,
+                artefacts: recorded_artefacts,
+            },
+        ));
+    }
+    let requests: Vec<_> = checks.iter().map(|(request, _)| request.clone()).collect();
+    let currents =
+        fingerprint_oracle::current_fingerprints(repo_root, &driver, &llbc_dir, &requests);
+    for ((request, recorded), current) in checks.into_iter().zip(currents) {
+        let crate_name = request.crate_name;
+        let FingerprintFields {
+            source: recorded_source,
+            closure: recorded_closure,
+            external: recorded_external,
+            artefacts: recorded_artefacts,
+        } = recorded;
         let Some(current) = current else {
             unknown.push((crate_name, "the fingerprint oracle did not answer"));
             continue;

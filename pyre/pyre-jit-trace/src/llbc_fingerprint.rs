@@ -219,3 +219,16 @@ pub fn parse_fingerprint_fields(stdout: &str) -> Option<FingerprintFields> {
         artefacts: stamp_field(stdout, "artefacts=")?,
     })
 }
+
+/// Read one crate's four fields from the driver's `--fingerprint --per-crate`
+/// output. Reuse the single-crate validation, including required empty fields;
+/// another crate's complete answer must not fill a missing field here.
+pub fn parse_fingerprint_batch_fields(stdout: &str, crate_name: &str) -> Option<FingerprintFields> {
+    use std::fmt::Write;
+    let mut fields = String::new();
+    for field in ["source", "closure", "external", "artefacts"] {
+        let value = stamp_field(stdout, &format!("{field}[{crate_name}]="))?;
+        writeln!(fields, "{field}={value}").ok()?;
+    }
+    parse_fingerprint_fields(&fields)
+}
