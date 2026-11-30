@@ -790,7 +790,7 @@ pub extern "C" fn jit_bigint_pow_nomod(
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
-                pyre_object::interp_exceptions::memory_error_singleton(),
+                crate::error::memory_error_carrier_for_raise(),
             );
             pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
         }
@@ -816,7 +816,7 @@ pub extern "C" fn jit_bigint_int_pow_nomod(
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
-                pyre_object::interp_exceptions::memory_error_singleton(),
+                crate::error::memory_error_carrier_for_raise(),
             );
             pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
         }
@@ -840,7 +840,7 @@ pub extern "C" fn jit_bigint_lshift_count(
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
-                pyre_object::interp_exceptions::memory_error_singleton(),
+                crate::error::memory_error_carrier_for_raise(),
             );
             pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
         }
@@ -860,7 +860,7 @@ pub extern "C" fn jit_bigint_lshift_int_int_result(
         ),
         Err(_) => {
             crate::runtime_ops::jit_publish_exception(
-                pyre_object::interp_exceptions::memory_error_singleton(),
+                crate::error::memory_error_carrier_for_raise(),
             );
             pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
         }
@@ -932,7 +932,7 @@ pub extern "C" fn jit_bigint_shl(
             ),
             Err(_) => {
                 crate::runtime_ops::jit_publish_exception(
-                    pyre_object::interp_exceptions::memory_error_singleton(),
+                    crate::error::memory_error_carrier_for_raise(),
                 );
                 pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
             }
@@ -961,7 +961,7 @@ pub extern "C" fn jit_bigint_shr(
             ),
             Err(_) => {
                 crate::runtime_ops::jit_publish_exception(
-                    pyre_object::interp_exceptions::memory_error_singleton(),
+                    crate::error::memory_error_carrier_for_raise(),
                 );
                 pyre_object::longobject::encode_jit_bigint_result(std::ptr::null_mut())
             }

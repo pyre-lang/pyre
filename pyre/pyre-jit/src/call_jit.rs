@@ -2516,12 +2516,13 @@ pub fn install_jit_call_bridge() {
         pyre_object::interp_exceptions::register_residual_exc_fetch(jit_exc_fetch_shim);
         // compile.py `memory_error = MemoryError()` parity — give
         // the backend malloc helpers a way to set `JIT_EXC_VALUE` to
-        // the prebuilt `W_BaseException(MemoryError, "")` singleton
+        // the prebuilt `OperationError` carrier memoising the immortal
+        // `W_BaseException(MemoryError, "")` singleton
         // before propagating NULL on OOM.  Backend-shared (mirrors
         // RPython where the same `memory_error` instance is reachable
         // from both the x86 and aarch64 backends).
         majit_backend::register_memory_error_provider(|| {
-            pyre_object::interp_exceptions::memory_error_singleton() as i64
+            pyre_interpreter::error::memory_error_carrier_for_raise() as i64
         });
         publish_pyre_host_hooks();
         #[cfg(feature = "cranelift")]

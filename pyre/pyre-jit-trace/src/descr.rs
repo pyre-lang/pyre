@@ -16853,6 +16853,12 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 false,
             ),
             int(
+                "prebuilt",
+                std::mem::offset_of!(PyErrorObject, prebuilt),
+                std::mem::size_of::<bool>(),
+                false,
+            ),
+            int(
                 "reraise_lasti",
                 std::mem::offset_of!(PyErrorObject, reraise_lasti),
                 std::mem::size_of::<i32>(),

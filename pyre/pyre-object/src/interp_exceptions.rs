@@ -3011,8 +3011,9 @@ pub fn install_test_rpyexc() {
 /// JIT reads it after a residual call (`llmodel.py` `_store_exception`,
 /// `pyjitpl.py` `handle_possible_exception`).
 ///
-/// With a publisher this writes `memory_error_singleton` into that pair
-/// (`JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`). With none, do nothing: the
+/// Hands `memory_error_singleton` to the installed publisher, which publishes
+/// its paired low-level carrier into `JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`.
+/// With no publisher, do nothing: the
 /// null return is the interpreter's carrier (`runtime_ops::obj_or_memory_error`).
 pub fn publish_memory_error() {
     if let Some(publish) = RESIDUAL_EXC_PUBLISHER.get() {
@@ -3076,6 +3077,23 @@ pub fn for_each_immortal_exception_singleton(mut visit: impl FnMut(PyObjectRef))
 pub fn standard_exc_instance(kind: ExcKind) -> PyObjectRef {
     let slot = &STANDARD_EXC_INSTANCES[kind as u8 as usize];
     *slot.get_or_init(|| w_exception_new_empty_immortal(kind) as usize) as PyObjectRef
+}
+
+/// Identify an already-materialised reusable exception instance without
+/// creating any missing singleton.
+///
+/// `rpython/rtyper/exceptiondata.py ExceptionData.get_standard_ll_exc_instance`
+/// stores one reusable prebuilt instance on each `InstanceRepr`.  The
+/// interpreter-side `OperationError` prebuilt cache uses this read-only lookup
+/// to select the carrier paired with that exact W instance.  `get()` is
+/// required here: this predicate is also used by the MemoryError publication
+/// path, where discovering the value must never allocate.
+pub fn standard_exc_instance_kind_prebuilt(value: PyObjectRef) -> Option<ExcKind> {
+    STANDARD_EXC_INSTANCES.iter().find_map(|slot| {
+        slot.get()
+            .filter(|&&raw| raw == value as usize)
+            .map(|_| unsafe { w_exception_get_kind(value) })
+    })
 }
 
 static PREBUILT_EXC_WITH_MESSAGE: std::sync::Mutex<Vec<(u8, String, usize)>> =
