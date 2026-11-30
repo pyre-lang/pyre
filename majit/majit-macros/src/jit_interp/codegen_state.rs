@@ -16,7 +16,59 @@ fn vable_ir_type(field_type: &syn::Ident) -> TokenStream {
     }
 }
 
-fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStream {
+/// `descr.py get_array_descr(gccache, ARRAY)` for a virtualizable array.
+///
+/// Macro sites have no backing type `B`. ARRAY identity is the item type
+/// plus payload offset (`ArrayDescr.base_size`); two fields of the same
+/// ARRAY share one descr (`virtualizable.py VirtualizableInfo.__init__`
+/// keys `cpu.arraydescrof` on the ARRAY, never the field name).
+/// Assumes `__gc: &mut GcCache` is in scope.
+pub(crate) fn vable_interned_array_descr_tokens(
+    items_offset: &TokenStream,
+    item_size: &TokenStream,
+    tp: &TokenStream,
+    item_type: &syn::Ident,
+) -> TokenStream {
+    let item_tag = item_type.to_string();
+    quote! {
+        __gc.get_array_descr(
+            majit_ir::descr::LLType::Array(
+                majit_ir::descr::array_identity_hash(
+                    &::std::format!(
+                        concat!("vable::GcArray<", #item_tag, ">@{}"),
+                        #items_offset,
+                    ),
+                ),
+            ),
+            #items_offset,
+            #item_size,
+            majit_ir::descr::ArrayFlag::from_item_type(#tp, false),
+            #tp,
+            true,
+            0usize,
+            false,
+            '\x00',
+        )
+    }
+}
+
+/// `cpu.sizeof(VTYPE)` → `descr.py get_size_descr(gccache, STRUCT)`.
+/// No existing STRUCT key for a generated heap Frame / stack state;
+/// identity is `path_hash(stringify!(T))`. Assumes `__gc` is in scope.
+fn interned_size_descr_tokens(ty: &impl quote::ToTokens) -> TokenStream {
+    quote! {
+        __gc.get_size_descr(
+            majit_ir::descr::LLType::Struct(
+                majit_ir::descr::path_hash(stringify!(#ty)),
+            ),
+            ::std::mem::size_of::<#ty>(),
+            0,
+            false,
+        )
+    }
+}
+
+pub(crate) fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStream {
     let aname = array.name.to_string();
     let tp = vable_ir_type(&array.item_type);
     let item_size = quote! { majit_metainterp::virtualizable::item_size_for_type(#tp) };
@@ -32,6 +84,13 @@ fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStream {
             let items_offset = items_offset
                 .clone()
                 .unwrap_or_else(|| syn::parse_quote!(0usize));
+            let items_offset_ts = quote! { #items_offset };
+            let array_descr = vable_interned_array_descr_tokens(
+                &items_offset_ts,
+                &item_size,
+                &tp,
+                &array.item_type,
+            );
             quote! {
                 __info.add_array_field(
                     #aname,
@@ -39,7 +98,7 @@ fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStream {
                     #field_offset,
                     #length_offset,
                     #items_offset,
-                    majit_ir::make_array_descr(#items_offset, #item_size, #tp),
+                    #array_descr,
                 );
             }
         }
@@ -48,17 +107,26 @@ fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStream {
             ptr_offset,
             length_offset,
             items_offset,
-        } => quote! {
-            __info.add_embedded_array_field(
-                #aname,
-                #tp,
-                #field_offset,
-                #ptr_offset,
-                #length_offset,
-                #items_offset,
-                majit_ir::make_array_descr(#items_offset, #item_size, #tp),
+        } => {
+            let items_offset_ts = quote! { #items_offset };
+            let array_descr = vable_interned_array_descr_tokens(
+                &items_offset_ts,
+                &item_size,
+                &tp,
+                &array.item_type,
             );
-        },
+            quote! {
+                __info.add_embedded_array_field(
+                    #aname,
+                    #tp,
+                    #field_offset,
+                    #ptr_offset,
+                    #length_offset,
+                    #items_offset,
+                    #array_descr,
+                );
+            }
+        }
     }
 }
 
@@ -91,6 +159,7 @@ fn heap_frame_virtualizable_methods(
         })
         .collect();
     let array_adds: Vec<TokenStream> = decl.arrays.iter().map(vable_array_add_tokens).collect();
+    let size_descr = interned_size_descr_tokens(struct_path);
     quote! {
         #[allow(non_snake_case)]
         fn __build_virtualizable_info()
@@ -106,10 +175,9 @@ fn heap_frame_virtualizable_methods(
             __info.identity_live_index = Some(#identity_live_index);
             __info.identity_ref_bank_index = Some(#identity_ref_bank_index);
             #(#field_adds)*
+            let mut __gc = majit_ir::descr::gc_cache().lock();
             #(#array_adds)*
-            Some(__info.finalize_arc(
-                majit_ir::descr::make_size_descr(::std::mem::size_of::<#struct_path>()),
-            ))
+            Some(__info.finalize_arc(#size_descr))
         }
 
         fn virtualizable_heap_ptr(
@@ -1643,6 +1711,7 @@ fn generate_state_fields_jit_state(
         // it up instead of searching the reds for a matching pointer.
         let identity_live_index_stmt: TokenStream =
             quote! { __info.identity_live_index = Some(#num_int_identity); };
+        let size_descr = interned_size_descr_tokens(state_type);
         quote! {
             #[allow(non_snake_case)]
             fn __build_virtualizable_info()
@@ -1668,9 +1737,8 @@ fn generate_state_fields_jit_state(
                 #identity_live_index_stmt
                 #(#scalar_field_parts)*
                 #(#virt_array_field_parts)*
-                Some(__info.finalize_arc(
-                    majit_ir::descr::make_size_descr(::std::mem::size_of::<#state_type>()),
-                ))
+                let mut __gc = majit_ir::descr::gc_cache().lock();
+                Some(__info.finalize_arc(#size_descr))
             }
 
             fn virtualizable_heap_ptr(

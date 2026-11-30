@@ -8,6 +8,7 @@
 pub(crate) mod call_policy_byte;
 mod classify;
 mod codegen_state;
+pub(crate) use codegen_state::vable_array_add_tokens;
 pub(crate) mod codegen_trace;
 mod green_type_tag;
 pub(crate) mod jitcode_lower;

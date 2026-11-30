@@ -162,6 +162,32 @@ fn heap_vable_live_index_sits_past_the_plain_int_array() {
     assert_eq!(contract.index_of_virtualizable, 4);
 }
 
+/// Two generated heap-vable builders share the interned parent SizeDescr
+/// (`cpu.sizeof` → `get_size_descr`).
+#[test]
+fn generated_heap_vable_info_interns_parent_size_descr_in_gc_cache() {
+    let first = <HeapVableAndCells as majit_metainterp::JitState>::__build_virtualizable_info()
+        .expect("virtualizable_fields builds a vinfo");
+    let second = <HeapVableAndCells as majit_metainterp::JitState>::__build_virtualizable_info()
+        .expect("a second build shares the interned SizeDescr");
+    let parent = first
+        .parent_descr
+        .as_ref()
+        .expect("finalize_arc sets parent SizeDescr");
+    let parent_again = second
+        .parent_descr
+        .as_ref()
+        .expect("finalize_arc sets parent SizeDescr");
+    assert!(std::sync::Arc::ptr_eq(parent, parent_again));
+    let cached = majit_ir::descr::gc_cache().lock().get_size_descr(
+        majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(stringify!(Frame))),
+        std::mem::size_of::<Frame>(),
+        0,
+        false,
+    );
+    assert!(std::sync::Arc::ptr_eq(parent, &cached));
+}
+
 #[test]
 fn heap_vable_beside_plain_int_array_compiles_and_matches_the_interpreter() {
     let mut cold_frame = Frame { token: 0, acc: 0 };

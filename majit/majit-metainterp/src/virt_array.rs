@@ -29,6 +29,7 @@ use std::alloc::Layout;
 use std::marker::PhantomData;
 
 use majit_ir::Type;
+use majit_ir::descr::DescrRef;
 
 use crate::virtualizable::VirtualizableInfo;
 
@@ -405,8 +406,30 @@ pub fn register_virt_array_field<S, B: VirtArrayBacking>(
         field_offset,
         B::LENGTH_OFFSET,
         B::ITEMS_OFFSET,
-        majit_ir::descr::make_array_descr(B::ITEMS_OFFSET, item_size, item_type),
+        intern_virt_array_descr::<B>(item_type, item_size),
     );
+}
+
+/// `descr.py get_array_descr(gccache, ARRAY)` for a `VirtArray` backing.
+///
+/// ARRAY identity is `type_name::<B>()` (`cpu.arraydescrof` keys on the
+/// ARRAY type). `nolength=true` matches `SimpleArrayDescr::new`
+/// (`lendescr` absent).
+fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usize) -> DescrRef {
+    let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+        std::any::type_name::<B>(),
+    ));
+    majit_ir::descr::gc_cache().lock().get_array_descr(
+        key,
+        B::ITEMS_OFFSET,
+        item_size,
+        majit_ir::descr::ArrayFlag::from_item_type(item_type, false),
+        item_type,
+        true,
+        0,
+        false,
+        '\x00',
+    )
 }
 
 #[cfg(test)]
@@ -541,6 +564,66 @@ mod tests {
         let descr = descr.as_array_descr().expect("an array descr");
         assert_eq!(descr.base_size(), VirtArray::<i64>::ITEMS_OFFSET);
         assert_eq!(descr.item_size(), 8);
+    }
+
+    /// `cpu.arraydescrof` / `get_array_descr`: two registrations of the same
+    /// ARRAY type share one descr Arc.
+    #[test]
+    fn register_virt_array_field_interns_array_descrs_in_gc_cache() {
+        #[repr(C)]
+        struct State {
+            regs: VirtArray<i64>,
+        }
+
+        let mut first = VirtualizableInfo::without_vable_token();
+        let mut second = VirtualizableInfo::without_vable_token();
+        register_virt_array_field(
+            &mut first,
+            "regs",
+            Type::Int,
+            8,
+            std::mem::offset_of!(State, regs),
+            |s: &State| &s.regs,
+        );
+        register_virt_array_field(
+            &mut second,
+            "regs",
+            Type::Int,
+            8,
+            std::mem::offset_of!(State, regs),
+            |s: &State| &s.regs,
+        );
+
+        assert!(
+            std::sync::Arc::ptr_eq(&first.array_descrs[0], &second.array_descrs[0]),
+            "same ARRAY type shares one interned ArrayDescr"
+        );
+
+        let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+            std::any::type_name::<VirtArray<i64>>(),
+        ));
+        let cached = majit_ir::descr::gc_cache().lock().get_array_descr(
+            key,
+            VirtArray::<i64>::ITEMS_OFFSET,
+            8,
+            majit_ir::descr::ArrayFlag::from_item_type(Type::Int, false),
+            Type::Int,
+            true,
+            0,
+            false,
+            '\x00',
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first.array_descrs[0], &cached),
+            "registered descr is gc_cache.get_array_descr of type_name::<B>()"
+        );
+        let descr = first.array_descrs[0]
+            .as_array_descr()
+            .expect("an array descr");
+        assert!(
+            descr.len_descr().is_none(),
+            "SimpleArrayDescr::new left lendescr absent; nolength=true preserves that"
+        );
     }
 
     /// The heap-side readers the blackhole and the resume writer use reach the
