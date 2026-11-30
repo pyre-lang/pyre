@@ -45823,6 +45823,16 @@ fn assert_reborrow_is_address(graph: &crate::model::FunctionGraph, label: &str) 
     );
 }
 
+fn raw_load_of<'a>(
+    ops: &'a [&'a crate::model::SpaceOperation],
+    base: &Variable,
+) -> Option<&'a Variable> {
+    ops.iter().find_map(|op| match &op.kind {
+        OpKind::RawLoad { base: b, .. } if b == base => op.result.as_ref(),
+        _ => None,
+    })
+}
+
 fn assert_deref_after_reborrow_is_raw_load(graph: &crate::model::FunctionGraph, label: &str) {
     let ops = graph_ops(graph);
     let p = graph
@@ -45852,13 +45862,24 @@ fn raw_mut_deref_reborrow_of_transparent_wrapper_ptr_is_address() {
     );
 }
 
-/// `&mut *p` of `p: *mut Wrap(i64)` is `p`; `*q` is a RawLoad.
+/// `&mut *p` of `p: *mut Wrap(i64)` is a ScalarAddress binding; a
+/// value use (return of `q`) loads the pointee. `*q` is a RawLoad.
 #[test]
 fn mut_deref_reborrow_of_transparent_wrapper_ptr_is_address() {
-    assert_reborrow_is_address(
-        &wrap_ptr_reborrow_graph(false, false),
-        "&mut *p of *mut Wrap(i64)",
+    let returned = wrap_ptr_reborrow_graph(false, false);
+    assert_deref_after_reborrow_is_raw_load(
+        &returned,
+        "return of `&mut *p` of *mut Wrap(i64) loads the pointee",
     );
+    let p = returned
+        .block(returned.startblock)
+        .inputargs
+        .first()
+        .expect("p is the first inputarg");
+    let ops = graph_ops(&returned);
+    let loaded = raw_load_of(&ops, p).expect("return of q RawLoads p");
+    let ret = returned_word(&returned).expect("startblock returns the loaded pointee");
+    assert_eq!(ret, loaded, "return of q is the loaded Wrap word");
     assert_deref_after_reborrow_is_raw_load(
         &wrap_ptr_reborrow_graph(false, true),
         "*q after &mut *p of *mut Wrap(i64)",
@@ -46647,8 +46668,9 @@ fn deref_read_through_field_borrow_temp_in_later_block() {
     );
 }
 
-/// Residual `fn(&mut i64)` of a field interior is `ann_cast_ptr_to_adr`
-/// of `SomeInteriorPtr`. The residual ABI cannot take an interior.
+/// Residual `fn(&mut i64)` of a field interior is `direct_fieldptr`,
+/// which `jtransform` does not rewrite. The residual ABI cannot take
+/// an interior.
 #[test]
 fn residual_call_of_field_borrow_temp_is_unsupported() {
     let i64_ty = interior_i64();
@@ -46706,8 +46728,8 @@ fn residual_call_of_field_borrow_temp_is_unsupported() {
     match err {
         super::LowerError::Unsupported(msg) => {
             assert!(
-                msg.contains("ann_cast_ptr_to_adr"),
-                "expected ann_cast_ptr_to_adr refusal, got {msg}"
+                msg.contains("direct_fieldptr") && msg.contains("jtransform"),
+                "expected direct_fieldptr/jtransform refusal, got {msg}"
             );
         }
         other => panic!("expected Unsupported, got {other:?}"),
@@ -46715,7 +46737,7 @@ fn residual_call_of_field_borrow_temp_is_unsupported() {
 }
 
 /// Residual `fn(*mut i64)` of a field interior is the same forbidden
-/// `ann_cast_ptr_to_adr` of `SomeInteriorPtr`.
+/// `direct_fieldptr` (unsupported by `jtransform`).
 #[test]
 fn residual_raw_mut_ptr_of_field_borrow_temp_is_unsupported() {
     let i64_ty = interior_i64();
@@ -46763,8 +46785,8 @@ fn residual_raw_mut_ptr_of_field_borrow_temp_is_unsupported() {
     match err {
         super::LowerError::Unsupported(msg) => {
             assert!(
-                msg.contains("ann_cast_ptr_to_adr"),
-                "expected ann_cast_ptr_to_adr refusal, got {msg}"
+                msg.contains("direct_fieldptr") && msg.contains("jtransform"),
+                "expected direct_fieldptr/jtransform refusal, got {msg}"
             );
         }
         other => panic!("expected Unsupported, got {other:?}"),
@@ -48429,9 +48451,11 @@ fn look_inside_of_raw_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("look-inside `&*p` must RawLoad p; ops={ops:?}"));
     assert_eq!(
-        arg0, p,
-        "look-inside `&i64` of `&*p` must receive the address; ops={ops:?}"
+        arg0, loaded,
+        "look-inside `&i64` of `&*p` must receive the loaded pointee; ops={ops:?}"
     );
 }
 
@@ -48614,12 +48638,14 @@ fn residual_call_of_raw_ptr_reborrow_receives_the_address() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("read arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("residual `&*p` must RawLoad p; ops={ops:?}"));
     assert!(
         ops.iter().any(|op| match &op.kind {
-            OpKind::RawStore { value, .. } => value == p,
+            OpKind::RawStore { value, .. } => value == loaded,
             _ => false,
         }),
-        "residual cell must RawStore the address p; ops={ops:?}"
+        "residual cell must RawStore the loaded pointee; ops={ops:?}"
     );
     assert_ne!(
         arg0, p,
@@ -48911,9 +48937,11 @@ fn look_inside_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("trait impl arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("look-inside trait `&*p` must RawLoad p; ops={ops:?}"));
     assert_eq!(
-        arg0, p,
-        "look-inside trait `&i64` of `&*p` must receive the address; ops={ops:?}"
+        arg0, loaded,
+        "look-inside trait `&i64` of `&*p` must receive the loaded pointee; ops={ops:?}"
     );
 }
 
@@ -49054,9 +49082,11 @@ fn look_inside_of_wrap_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_wrap arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("look-inside wrap `&*p` must RawLoad p; ops={ops:?}"));
     assert_eq!(
-        arg0, p,
-        "look-inside `&Wrap<i64>` of `&*p` must receive the address; ops={ops:?}"
+        arg0, loaded,
+        "look-inside `&Wrap<i64>` of `&*p` must receive the loaded pointee; ops={ops:?}"
     );
 }
 
@@ -49164,9 +49194,11 @@ fn look_inside_generic_trait_impl_of_raw_ptr_reborrow_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("generic trait impl arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("look-inside generic trait `&*p` must RawLoad p; ops={ops:?}"));
     assert_eq!(
-        arg0, p,
-        "look-inside generic trait `&T` of `&*p` must receive the address; ops={ops:?}"
+        arg0, loaded,
+        "look-inside generic trait `&T` of `&*p` must receive the loaded pointee; ops={ops:?}"
     );
 }
 
@@ -49463,9 +49495,11 @@ fn nested_ref_of_raw_ptr_reborrow_look_inside_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("look-inside nested `&q` of `&*p` must RawLoad p; ops={ops:?}"));
     assert_eq!(
-        arg0, p,
-        "look-inside `&&i64` of `&q` of `&*p` must receive the address; ops={ops:?}"
+        arg0, loaded,
+        "look-inside `&&i64` of `&q` of `&*p` must receive the loaded pointee; ops={ops:?}"
     );
 }
 
@@ -49515,16 +49549,18 @@ fn closure_capture_of_raw_ptr_reborrow_stores_the_word() {
         .inputargs
         .first()
         .expect("p is the first inputarg");
+    let loaded = raw_load_of(&ops, p)
+        .unwrap_or_else(|| panic!("closure capture of `&*p` must RawLoad p; ops={ops:?}"));
     assert!(
         ops.iter().any(|op| match &op.kind {
             OpKind::FieldWrite {
                 field,
                 value: LinkArg::Value(v),
                 ..
-            } if field.name == "n" => v == p,
+            } if field.name == "n" => v == loaded,
             _ => false,
         }),
-        "closure env field must store the address p; ops={ops:?}"
+        "closure env field must store the loaded pointee; ops={ops:?}"
     );
 }
 
@@ -49724,17 +49760,20 @@ fn copy_then_nested_ref_of_raw_ptr_reborrow_look_inside_receives_the_word() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
+    let loaded = raw_load_of(&ops, raw).unwrap_or_else(|| {
+        panic!("look-inside `&q` of `q = a = &*raw` must RawLoad raw; ops={ops:?}")
+    });
     assert_eq!(
-        arg0, raw,
-        "look-inside `&&i64` of `&q` of `q = a = &*raw` must receive the address; ops={ops:?}"
+        arg0, loaded,
+        "look-inside `&&i64` of `&q` of `q = a = &*raw` must receive the loaded pointee; ops={ops:?}"
     );
 }
 
 /// `q = get_ref(); Holder { reference: q, tag: 0 }` of a call-returned
-/// `&i64`. Ordinary reference fields keep the pointer (`getfieldrepr` /
-/// `adt_field_read_value_type`); the aggregate operand must not load.
+/// `&i64`. The dest is `ScalarAddress`; aggregate capture loads the
+/// pointee (`callparse` / consumer representation).
 #[test]
-fn aggregate_of_call_returned_ref_stores_the_address() {
+fn aggregate_of_call_returned_ref_stores_the_word() {
     let i64_ty = interior_i64();
     let shared_i64 = shared_ref(&i64_ty);
     let holder_ty = interior_adt(0);
@@ -49800,26 +49839,28 @@ fn aggregate_of_call_returned_ref_stores_the_address() {
     });
     let stored =
         stored.unwrap_or_else(|| panic!("Holder.reference FieldWrite missing; ops={ops:?}"));
-    let flowed = graph
-        .blocks
+    let loaded = ops
         .iter()
-        .any(|block| block.inputargs.iter().any(|ia| ia == stored));
-    assert!(
-        stored == &call_res || flowed,
-        "Holder.reference must store the call-returned address; ops={ops:?}"
+        .find_map(|op| match &op.kind {
+            OpKind::RawLoad { .. } => op.result.as_ref(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("aggregate of call-returned `&T` must RawLoad; ops={ops:?}"));
+    assert_eq!(
+        stored, loaded,
+        "Holder.reference must store the loaded pointee; ops={ops:?}"
     );
-    assert!(
-        ops.iter()
-            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
-        "ordinary reference field must not RawLoad the call-returned address; ops={ops:?}"
+    assert_ne!(
+        stored, &call_res,
+        "Holder.reference must not store the raw address; ops={ops:?}"
     );
 }
 
 /// `q = get_ref(); load(q)` of a call-returned `&i64` into look-inside
-/// `f(x: &i64)`. Main passes the address (`HighLevelOp.inputarg`). The
-/// r39 look-inside formal conversion RawLoads that address.
+/// `f(x: &i64)`. The dest is `ScalarAddress`; the call argument is the
+/// loaded pointee (`callparse`).
 #[test]
-fn look_inside_of_call_returned_ref_receives_the_address() {
+fn look_inside_of_call_returned_ref_receives_the_word() {
     let i64_ty = interior_i64();
     let shared_i64 = shared_ref(&i64_ty);
     let q_place = interior_place(1, &shared_i64);
@@ -49893,28 +49934,28 @@ fn look_inside_of_call_returned_ref_receives_the_address() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("load_word arg0 {other:?}; ops={ops:?}"),
     };
-    let flowed = graph
-        .blocks
+    let loaded = ops
         .iter()
-        .any(|block| block.inputargs.iter().any(|ia| ia == arg0));
-    assert!(
-        arg0 == &call_res || flowed,
-        "look-inside `&i64` of a call-returned `&T` must receive the address; ops={ops:?}"
+        .find_map(|op| match &op.kind {
+            OpKind::RawLoad { .. } => op.result.as_ref(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("look-inside of call-returned `&T` must RawLoad; ops={ops:?}"));
+    assert_eq!(
+        arg0, loaded,
+        "look-inside `&i64` of a call-returned `&T` must receive the loaded pointee; ops={ops:?}"
     );
-    assert!(
-        ops.iter().all(|op| match &op.kind {
-            OpKind::RawLoad { .. } => op.result.as_ref() != Some(arg0),
-            _ => true,
-        }),
-        "look-inside `&i64` must not receive a RawLoad of the call-returned address; ops={ops:?}"
+    assert_ne!(
+        arg0, &call_res,
+        "look-inside `&i64` must not receive the raw address; ops={ops:?}"
     );
 }
 
 /// `q = get_mut_ref(); set(q)` of a call-returned `&mut i64` into
-/// look-inside `f(x: &mut i64)` that stores through `x`. Main passes the
-/// address so the callee `RawStore` writes through `q`.
+/// look-inside `f(x: &mut i64)`. The dest is `ScalarAddress`; the call
+/// argument is the loaded pointee (`callparse`).
 #[test]
-fn look_inside_of_call_returned_mut_ref_receives_the_address() {
+fn look_inside_of_call_returned_mut_ref_receives_the_word() {
     let i64_ty = interior_i64();
     let mut_i64 = mut_ref(&i64_ty);
     let q_place = interior_place(1, &mut_i64);
@@ -49998,20 +50039,22 @@ fn look_inside_of_call_returned_mut_ref_receives_the_address() {
         Some(LinkArg::Value(v)) => v,
         other => panic!("set_word arg0 {other:?}; ops={ops:?}"),
     };
-    let flowed = graph
-        .blocks
+    let loaded = ops
         .iter()
-        .any(|block| block.inputargs.iter().any(|ia| ia == arg0));
-    assert!(
-        arg0 == &call_res || flowed,
-        "look-inside `&mut i64` of a call-returned `&mut T` must receive the address; ops={ops:?}"
+        .find_map(|op| match &op.kind {
+            OpKind::RawLoad { .. } => op.result.as_ref(),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!("look-inside of call-returned `&mut T` must RawLoad; ops={ops:?}")
+        });
+    assert_eq!(
+        arg0, loaded,
+        "look-inside `&mut i64` of a call-returned `&mut T` must receive the loaded pointee; ops={ops:?}"
     );
-    assert!(
-        ops.iter().all(|op| match &op.kind {
-            OpKind::RawLoad { .. } => op.result.as_ref() != Some(arg0),
-            _ => true,
-        }),
-        "look-inside `&mut i64` must not receive a RawLoad of the call-returned address; ops={ops:?}"
+    assert_ne!(
+        arg0, &call_res,
+        "look-inside `&mut i64` must not receive the raw address; ops={ops:?}"
     );
 }
 
@@ -50307,6 +50350,253 @@ fn deref_read_through_raw_reborrow_when_use_block_precedes_def() {
         add_uses_load,
         "use-block Add must use the RawLoad; graph={}",
         graph.dump()
+    );
+}
+
+/// `q = &*raw; q = incoming_ref; return *q`. `STORE_FAST` replaces the
+/// address binding; `*q` is the incoming scalar, not a load through it.
+#[test]
+fn address_classification_does_not_survive_reassignment() {
+    let i64_ty = interior_i64();
+    let ptr_ty = interior_raw_mut(i64_ty.clone());
+    let shared_i64 = shared_ref(&i64_ty);
+    let q_place = interior_place(3, &shared_i64);
+    let caller = interior_caller(
+        "rebind_away_from_address",
+        2,
+        vec![ptr_ty.clone(), shared_i64.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("raw"), &ptr_ty),
+            interior_local(2, Some("incoming"), &shared_i64),
+            interior_local(3, Some("q"), &shared_i64),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_shared_deref_reborrow(q_place.clone(), interior_deref(1, &ptr_ty, &i64_ty)),
+                interior_assign(q_place, interior_use(interior_place(2, &shared_i64))),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(3, &shared_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "rebind_away_from_address")
+        .expect("lower q = &*raw; q = incoming; *q");
+    let ops = graph_ops(&graph);
+    let inputs = &graph.block(graph.startblock).inputargs;
+    let incoming = inputs.get(1).expect("incoming is the second inputarg");
+    let ret = returned_word(&graph).expect("startblock returns *q");
+    assert_eq!(
+        ret, incoming,
+        "*q after rebinding to incoming_ref must be that word; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().all(|op| match &op.kind {
+            OpKind::RawLoad { base, .. } => base != incoming,
+            _ => true,
+        }),
+        "*q must not RawLoad through the incoming scalar; ops={ops:?}"
+    );
+}
+
+/// `if cond { q = &*raw }; *q` with `q` a parameter. Address vs
+/// non-address at the join is `convert_from_to` (`FrameState.union`).
+#[test]
+fn address_vs_param_join_is_unsupported() {
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let ptr_ty = interior_raw_mut(i64_ty.clone());
+    let shared_i64 = shared_ref(&i64_ty);
+    let q_place = interior_place(2, &shared_i64);
+    let caller = interior_caller(
+        "address_vs_param",
+        3,
+        vec![bool_ty.clone(), shared_i64.clone(), ptr_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("q"), &shared_i64),
+            interior_local(3, Some("raw"), &ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 2, 1),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(2, &shared_i64, &i64_ty)),
+                )],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![assign_shared_deref_reborrow(
+                    q_place,
+                    interior_deref(3, &ptr_ty, &i64_ty),
+                )],
+                interior_goto(1),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller]);
+    let err = crate::test_support::lower_function(&llbc, "address_vs_param")
+        .expect_err("join of parameter and address must be convert_from_to");
+    assert_interior_convert_from_to(err);
+    for order in [
+        super::BlockOrder::Linear,
+        super::BlockOrder::ReversePostorder,
+    ] {
+        let err = lower_unstructured_order(&llbc, "address_vs_param", order)
+            .expect_err("monotonic join of parameter and address must be convert_from_to");
+        assert_interior_convert_from_to(err);
+    }
+}
+
+/// `bb0 → bb2 (q = &obj.field) → bb1 (*q)` on the fallback lowerer.
+/// Reverse-postorder visits the definition first (`mergeblock`).
+#[test]
+fn fallback_lowerer_reads_field_borrow_when_use_block_precedes_def() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "use_before_def_field_fallback",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("q"), &mut_i64),
+            interior_local(3, Some("k"), &i64_ty),
+            interior_local(4, Some("a"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &i64_ty),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("1", &i64_ty), "No"]
+                    }),
+                )],
+                interior_goto(2),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(4, &i64_ty),
+                        interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        serde_json::json!({"BinaryOp": [
+                            "Add",
+                            interior_copy(interior_place(4, &i64_ty)),
+                            interior_copy(interior_place(3, &i64_ty))
+                        ]}),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place, field_place)],
+                interior_goto(1),
+            ),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = lower_unstructured_order(
+        &llbc,
+        "use_before_def_field_fallback",
+        super::BlockOrder::Linear,
+    )
+    .expect("fallback RPO still getfields *q when the use block precedes the def");
+    let use_block = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add"))
+        })
+        .unwrap_or_else(|| panic!("Add of *q is missing; graph={}", graph.dump()));
+    let reads: Vec<_> = use_block
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, base, .. } if field.name == "field" => {
+                Some((base, op.result.as_ref()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "fallback use-block Deref must FieldRead the owner; graph={}",
+        graph.dump()
+    );
+}
+
+/// `p = &obj.field; q = &raw mut *p; return *q`. A raw reborrow does
+/// not inherit `FieldInterior`; lowering keeps the field value.
+#[test]
+fn raw_reborrow_of_field_interior_does_not_inherit() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let raw_i64 = interior_raw_mut(i64_ty.clone());
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "raw_reborrow_interior",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("q"), &raw_i64),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_field_borrow(interior_place(2, &mut_i64), field_place),
+                assign_raw_mut_deref_reborrow(
+                    interior_place(3, &raw_i64),
+                    interior_deref(2, &mut_i64, &i64_ty),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(3, &raw_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "raw_reborrow_interior")
+        .expect("raw reborrow of a field interior must not lose the owner");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "field"
+        )),
+        "raw reborrow of &obj.field must still getfield; ops={ops:?}"
     );
 }
 

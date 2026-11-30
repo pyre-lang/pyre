@@ -39,9 +39,18 @@ pub(in crate::front::mir) struct FieldInteriorRepr {
     pub(in crate::front::mir) place: Place,
 }
 
-/// Sparse Repr column: missing = Unseen; `(slot, None)` = seen non-interior;
-/// `(slot, Some)` = interior (`InteriorPtrRepr` on the Variable).
-type InteriorColumn = Vec<(u32, Option<FieldInteriorRepr>)>;
+/// Sparse Repr column: missing = Unseen; otherwise the slot's Repr
+/// (`InteriorPtrRepr` / a raw scalar address / a seen non-interior).
+type InteriorColumn = Vec<(u32, SlotRepr)>;
+
+/// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,
+/// or a `cast_ptr_to_adr` address riding the same binding).
+#[derive(Clone)]
+pub(in crate::front::mir) enum SlotRepr {
+    NonInterior,
+    Interior(FieldInteriorRepr),
+    ScalarAddress,
+}
 
 /// Join of two field-interior representations (`FrameState.union` of
 /// the Variables' annotations; `convert_from_to` of unequal Reprs is
@@ -55,11 +64,15 @@ pub(in crate::front::mir) enum InteriorMerge {
     NonInterior,
     /// A predecessor contributed this field-only interior.
     Interior(FieldInteriorRepr),
+    /// A predecessor contributed a raw scalar address
+    /// (`cast_ptr_to_adr`).
+    ScalarAddress,
 }
 
 /// `pairtype(InteriorPtrRepr, InteriorPtrRepr).convert_from_to`: equal
 /// Reprs keep the interior; interior vs non-interior or unequal Reprs
-/// fail. First edge (`Unseen`) takes the incoming annotation.
+/// fail. Address vs non-address is the same refusal. First edge
+/// (`Unseen`) takes the incoming annotation.
 pub(in crate::front::mir) fn merge_field_interior(
     acc: InteriorMerge,
     incoming: InteriorMerge,
@@ -70,6 +83,9 @@ pub(in crate::front::mir) fn merge_field_interior(
         (InteriorMerge::Interior(a), InteriorMerge::Interior(b)) if a.dict_key == b.dict_key => {
             Ok(InteriorMerge::Interior(a))
         }
+        (InteriorMerge::ScalarAddress, InteriorMerge::ScalarAddress) => {
+            Ok(InteriorMerge::ScalarAddress)
+        }
         _ => Err(()),
     }
 }
@@ -77,6 +93,7 @@ pub(in crate::front::mir) fn merge_field_interior(
 pub(in crate::front::mir) fn local_interior_merge(slot: Option<&LocalValue>) -> InteriorMerge {
     match slot {
         Some(LocalValue::FieldInterior(_, repr)) => InteriorMerge::Interior(repr.clone()),
+        Some(LocalValue::ScalarAddress(_)) => InteriorMerge::ScalarAddress,
         Some(_) => InteriorMerge::NonInterior,
         None => InteriorMerge::Unseen,
     }
@@ -87,12 +104,18 @@ pub(in crate::front::mir) fn overlay_interiors(
     interiors: &InteriorColumn,
 ) {
     for (i, repr) in interiors {
-        let Some(repr) = repr else {
+        let idx = *i as usize;
+        let Some(LocalValue::One(word)) = row.get(idx).cloned().flatten() else {
             continue;
         };
-        let idx = *i as usize;
-        if let Some(LocalValue::One(parent)) = row.get(idx).cloned().flatten() {
-            row[idx] = Some(LocalValue::FieldInterior(parent, repr.clone()));
+        match repr {
+            SlotRepr::Interior(repr) => {
+                row[idx] = Some(LocalValue::FieldInterior(word, repr.clone()));
+            }
+            SlotRepr::ScalarAddress => {
+                row[idx] = Some(LocalValue::ScalarAddress(word));
+            }
+            SlotRepr::NonInterior => {}
         }
     }
 }
@@ -109,14 +132,17 @@ fn snapshot_interiors(
                 return None;
             }
             match slot {
-                Some(LocalValue::FieldInterior(_, repr)) => Some((i as u32, Some(repr.clone()))),
+                Some(LocalValue::FieldInterior(_, repr)) => {
+                    Some((i as u32, SlotRepr::Interior(repr.clone())))
+                }
+                Some(LocalValue::ScalarAddress(_)) => Some((i as u32, SlotRepr::ScalarAddress)),
                 _ => None,
             }
         })
         .collect()
 }
 
-fn interiors_insert(interiors: &mut InteriorColumn, slot: u32, repr: Option<FieldInteriorRepr>) {
+fn interiors_insert(interiors: &mut InteriorColumn, slot: u32, repr: SlotRepr) {
     match interiors.binary_search_by_key(&slot, |(i, _)| *i) {
         Ok(at) => interiors[at].1 = repr,
         Err(at) => interiors.insert(at, (slot, repr)),
@@ -136,8 +162,9 @@ fn slot_merge_from(
 ) -> InteriorMerge {
     match interiors.binary_search_by_key(&(slot as u32), |(i, _)| *i) {
         Ok(at) => match &interiors[at].1 {
-            Some(repr) => InteriorMerge::Interior(repr.clone()),
-            None => InteriorMerge::NonInterior,
+            SlotRepr::Interior(repr) => InteriorMerge::Interior(repr.clone()),
+            SlotRepr::ScalarAddress => InteriorMerge::ScalarAddress,
+            SlotRepr::NonInterior => InteriorMerge::NonInterior,
         },
         Err(_) => absence,
     }
@@ -155,7 +182,7 @@ pub(in crate::front::mir) struct PackedLocalRow {
     pub(in crate::front::mir) len: usize,
     pub(in crate::front::mir) bound: Vec<(u32, crate::flowspace::model::Variable)>,
     /// Sparse Repr column. Missing = [`InteriorMerge::Unseen`];
-    /// `(slot, None)` = seen non-interior; `(slot, Some)` = interior.
+    /// otherwise [`SlotRepr`].
     pub(in crate::front::mir) interiors: InteriorColumn,
 }
 
@@ -172,9 +199,12 @@ impl PackedLocalRow {
             bound.push((i as u32, value.link_word()));
             match value {
                 LocalValue::FieldInterior(_, repr) => {
-                    interiors.push((i as u32, Some(repr.clone())));
+                    interiors.push((i as u32, SlotRepr::Interior(repr.clone())));
                 }
-                _ => interiors.push((i as u32, None)),
+                LocalValue::ScalarAddress(_) => {
+                    interiors.push((i as u32, SlotRepr::ScalarAddress));
+                }
+                _ => interiors.push((i as u32, SlotRepr::NonInterior)),
             }
         }
         Self {
@@ -224,10 +254,13 @@ impl PackedLocalRow {
         match merged {
             InteriorMerge::Unseen => {}
             InteriorMerge::NonInterior => {
-                interiors_insert(&mut self.interiors, slot as u32, None);
+                interiors_insert(&mut self.interiors, slot as u32, SlotRepr::NonInterior);
             }
             InteriorMerge::Interior(repr) => {
-                interiors_insert(&mut self.interiors, slot as u32, Some(repr));
+                interiors_insert(&mut self.interiors, slot as u32, SlotRepr::Interior(repr));
+            }
+            InteriorMerge::ScalarAddress => {
+                interiors_insert(&mut self.interiors, slot as u32, SlotRepr::ScalarAddress);
             }
         }
         Ok(())
@@ -238,11 +271,16 @@ impl PackedLocalRow {
 /// local itself. A slice iterator adds the index cursor beside the pair.
 /// A field-only interior is the parent GC pointer plus its Repr
 /// (`InteriorPtrRepr`; `STORE_FAST` of [`LocalValue::One`] replaces it).
+/// A raw scalar address is the address word (`cast_ptr_to_adr`);
+/// `STORE_FAST` of [`LocalValue::One`] replaces it the same way.
 #[derive(Clone)]
 pub(in crate::front::mir) enum LocalValue {
     One(crate::flowspace::model::Variable),
     /// Parent GC pointer with field-only `InteriorPtrRepr` offsets.
     FieldInterior(crate::flowspace::model::Variable, FieldInteriorRepr),
+    /// Address of a primitive (`cast_ptr_to_adr`). The word is the
+    /// address; a value use loads the pointee.
+    ScalarAddress(crate::flowspace::model::Variable),
     Pair(
         crate::flowspace::model::Variable,
         crate::flowspace::model::Variable,
@@ -266,6 +304,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
+            | LocalValue::ScalarAddress(var)
             | LocalValue::ItemAddr(var) => Ok(var.clone()),
             // The cursor, never the item pointer.
             LocalValue::SliceIter { index, .. } => Ok(index.clone()),
@@ -289,9 +328,12 @@ impl LocalValue {
         match self {
             LocalValue::Pair(ptr, len, _) => Ok((ptr.clone(), len.clone())),
             LocalValue::SliceIter { index, items, .. } => Ok((index.clone(), items.clone())),
-            LocalValue::One(_) | LocalValue::FieldInterior(_, _) | LocalValue::ItemAddr(_) => Err(
-                LowerError::Unsupported("one-word local read as a pair slice".to_string()),
-            ),
+            LocalValue::One(_)
+            | LocalValue::FieldInterior(_, _)
+            | LocalValue::ScalarAddress(_)
+            | LocalValue::ItemAddr(_) => Err(LowerError::Unsupported(
+                "one-word local read as a pair slice".to_string(),
+            )),
         }
     }
 
@@ -302,6 +344,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
+            | LocalValue::ScalarAddress(var)
             | LocalValue::Pair(var, _, _)
             | LocalValue::ItemAddr(var) => var.clone(),
             LocalValue::SliceIter { index, .. } => index.clone(),
@@ -313,6 +356,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
+            | LocalValue::ScalarAddress(var)
             | LocalValue::ItemAddr(var) => {
                 vec![var.clone()]
             }
@@ -340,6 +384,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
+            | LocalValue::ScalarAddress(var)
             | LocalValue::ItemAddr(var) => map_word(var),
             LocalValue::Pair(ptr, len, owner) => {
                 map_word(ptr);
@@ -360,6 +405,10 @@ impl LocalValue {
             LocalValue::FieldInterior(_, repr) => Some(repr),
             _ => None,
         }
+    }
+
+    pub(in crate::front::mir) fn is_scalar_address(&self) -> bool {
+        matches!(self, LocalValue::ScalarAddress(_))
     }
 }
 
@@ -485,7 +534,12 @@ impl PackedFrameState {
             match merge_field_interior(self.slot_merge(slot), other.slot_merge(slot)) {
                 Ok(InteriorMerge::Unseen) => {}
                 Ok(InteriorMerge::NonInterior) => {}
-                Ok(InteriorMerge::Interior(repr)) => out.push((slot as u32, Some(repr))),
+                Ok(InteriorMerge::Interior(repr)) => {
+                    out.push((slot as u32, SlotRepr::Interior(repr)))
+                }
+                Ok(InteriorMerge::ScalarAddress) => {
+                    out.push((slot as u32, SlotRepr::ScalarAddress))
+                }
                 Err(()) => return Err(slot),
             }
         }
@@ -493,18 +547,26 @@ impl PackedFrameState {
     }
 
     /// Merge `incoming` into a loop-header seed (absence is Unseen).
+    /// Only slots present in the header's entry state are considered
+    /// (`FrameState.union` kills undefined locals; same merged-entry
+    /// filter as [`Self::union_reprs_for_entries`]).
     pub(in crate::front::mir) fn merge_reprs_from(&mut self, incoming: &Self) -> Result<(), usize> {
-        let n = self.entries_len.max(incoming.entries_len);
         let mut out = Vec::new();
-        for slot in 0..n {
+        for (slot, _) in &self.entries {
+            let slot = *slot as usize;
             match merge_field_interior(self.slot_merge(slot), incoming.slot_merge(slot)) {
                 Ok(InteriorMerge::Unseen) => {}
                 Ok(InteriorMerge::NonInterior) => {
                     if !self.reprs_complete {
-                        out.push((slot as u32, None));
+                        out.push((slot as u32, SlotRepr::NonInterior));
                     }
                 }
-                Ok(InteriorMerge::Interior(repr)) => out.push((slot as u32, Some(repr))),
+                Ok(InteriorMerge::Interior(repr)) => {
+                    out.push((slot as u32, SlotRepr::Interior(repr)))
+                }
+                Ok(InteriorMerge::ScalarAddress) => {
+                    out.push((slot as u32, SlotRepr::ScalarAddress))
+                }
                 Err(()) => return Err(slot),
             }
         }

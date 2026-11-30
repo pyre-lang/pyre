@@ -214,3 +214,48 @@ fn liveness_marks_offset_bytes_local_as_live_in() {
         "temp _3 is block-local, not live-in at bb1"
     );
 }
+
+/// Loop-header `merge_reprs_from` only considers slots in the header
+/// entry state (`FrameState.union` kills undefined locals). A dead
+/// temporary present only on the latch is not `NonInterior`.
+#[test]
+fn loop_repr_merge_kills_absent_header_slots() {
+    use super::{LocalValue, PackedFrameState};
+    use crate::flowspace::model::Variable;
+    use crate::model::FrameState;
+
+    let header_live = Variable::new();
+    let pred_word = Variable::new();
+    let latch_word = Variable::new();
+    let dead_addr = Variable::new();
+
+    let mut header = PackedFrameState::pack_seed(FrameState {
+        entries: vec![Some(header_live), None, None],
+        ..Default::default()
+    });
+    let pred = PackedFrameState::pack_exit(
+        FrameState {
+            entries: vec![Some(pred_word.clone()), None, None],
+            ..Default::default()
+        },
+        &[Some(LocalValue::One(pred_word)), None, None],
+    );
+    header
+        .merge_reprs_from(&pred)
+        .expect("first complete predecessor of the live header slot");
+
+    let latch = PackedFrameState::pack_exit(
+        FrameState {
+            entries: vec![Some(latch_word.clone()), None, Some(dead_addr.clone())],
+            ..Default::default()
+        },
+        &[
+            Some(LocalValue::One(latch_word)),
+            None,
+            Some(LocalValue::ScalarAddress(dead_addr)),
+        ],
+    );
+    header
+        .merge_reprs_from(&latch)
+        .expect("absent header slot is killed, not NonInterior vs ScalarAddress");
+}

@@ -700,7 +700,10 @@ impl<'a> Lowering<'a> {
                 continue;
             };
             let bound = match value {
-                LocalValue::One(v) | LocalValue::FieldInterior(v, _) | LocalValue::ItemAddr(v) => v,
+                LocalValue::One(v)
+                | LocalValue::FieldInterior(v, _)
+                | LocalValue::ScalarAddress(v)
+                | LocalValue::ItemAddr(v) => v,
                 LocalValue::Pair(v, _, _) => v,
                 LocalValue::SliceIter { items, .. } => items,
             };

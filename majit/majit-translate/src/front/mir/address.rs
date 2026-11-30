@@ -2038,9 +2038,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// Residual `&T` / `&mut T` / `*const T` / `*mut T` of a copy scalar
-    /// cannot take a field interior. `annrpython.py` `ann_cast_ptr_to_adr`
-    /// refuses `SomeInteriorPtr`; the residual ABI is that conversion.
-    /// Look-inside (`fun_decl_is_residual` false) and inlined
+    /// cannot take a field interior. `jtransform.py` has no
+    /// `rewrite_op_direct_fieldptr`; the JIT rejects `direct_fieldptr`
+    /// (`rbuiltin.py` `rtype_direct_fieldptr` exists for the interpreter
+    /// only). Look-inside (`fun_decl_is_residual` false) and inlined
     /// `mem::replace` / `swap` / `take` (`is_inlined_mem_exchange_path`)
     /// stay off this refusal (`residual_scalar_ref_callee`).
     pub(in crate::front::mir) fn refuse_residual_interior_scalar_ptr(
@@ -2078,7 +2079,7 @@ impl<'a> Lowering<'a> {
                 || tyref_is_raw_ptr_of_primitive(declared, self.llbc);
             if residual_ref || residual_raw {
                 return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: residual scalar pointer of an interior (ann_cast_ptr_to_adr of SomeInteriorPtr)"
+                    "bb{mir_bb}: residual scalar pointer of an interior (direct_fieldptr unsupported by jtransform)"
                 )));
             }
         }

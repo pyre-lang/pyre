@@ -406,13 +406,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// are not `&mut T`, so [`Lowering::gc_mut_ref_param_root`] keeps
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
-    /// MIR locals whose value is the address of a primitive: a call that
-    /// returns `&T` / `&mut T` (`MutexGuard::deref` → `&bool`), and a
-    /// `Rvalue::Ref` of `*p` when `p`'s current binding is that address
-    /// (`cast_ptr_to_adr`). A copy or move of one of these locals carries
-    /// the same address. Stamped from the binding at the reborrow, not
-    /// from a deref-only use-scan.
-    pub(in crate::front::mir) scalar_address_locals: Vec<usize>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -2437,7 +2430,7 @@ impl<'a> Lowering<'a> {
             atomic_ref_place: std::collections::HashMap::new(),
             gc_mut_ref_params,
             gc_mut_ref_option_params,
-            scalar_address_locals: Vec::new(),
+
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
             cell_has_storage_live: cell_plan.has_storage_live,
@@ -2690,13 +2683,14 @@ impl<'a> Lowering<'a> {
 
     /// Block processing order over the lowered closure.
     ///
-    /// `Linear` is MIR index order. `ReversePostorder` is
-    /// [`Self::model_rpo`]: the reverse-postorder of [`Self::model_succs`]
-    /// from bb0. Blocks `pendingblocks` would never reach are absent.
-    pub(in crate::front::mir) fn block_processing_order(&self, order: BlockOrder) -> Vec<usize> {
-        if matches!(order, BlockOrder::Linear) {
-            return self.block_id.iter_lowered().map(|(mir, _)| mir).collect();
-        }
+    /// Reverse-postorder of [`Self::model_succs`] from bb0
+    /// (`flowcontext.py` `mergeblock`: a block is built from its incoming
+    /// FrameState). Every non-loop-header predecessor is lowered first;
+    /// a loop header hydrates the merged forward-edge state already in
+    /// `block_entry_local_var`. Blocks `pendingblocks` would never reach
+    /// are absent. `order` is kept so call sites still name Linear /
+    /// ReversePostorder; both walk RPO.
+    pub(in crate::front::mir) fn block_processing_order(&self, _order: BlockOrder) -> Vec<usize> {
         self.model_rpo()
     }
 
@@ -2820,6 +2814,7 @@ impl<'a> Lowering<'a> {
                 Some(
                     LocalValue::One(var)
                     | LocalValue::FieldInterior(var, _)
+                    | LocalValue::ScalarAddress(var)
                     | LocalValue::ItemAddr(var),
                 ) => var,
                 _ => continue,
@@ -3667,6 +3662,13 @@ impl<'a> Lowering<'a> {
         self.field_interior_place(local).is_some()
     }
 
+    pub(in crate::front::mir) fn is_scalar_address_local(&self, local: usize) -> bool {
+        self.local_var
+            .get(local)
+            .and_then(Option::as_ref)
+            .is_some_and(LocalValue::is_scalar_address)
+    }
+
     /// Field path stamped on `local` (`InteriorPtrRepr` offsets).
     pub(in crate::front::mir) fn field_interior_place(&self, local: usize) -> Option<&Place> {
         self.local_var
@@ -3766,8 +3768,10 @@ impl<'a> Lowering<'a> {
         // `q = &*p` / `q = &mut *p`: `InteriorPtrRepr` is the variable's
         // representation; a reborrow is the same variable
         // (`InteriorPtrRepr.__init__`). Decision is `p`'s current binding,
-        // not a body-wide use-scan.
-        if let Some(src) = atomic_pure_reborrow_source(rvalue)
+        // not a body-wide use-scan. A raw reborrow (`Rvalue::RawPtr`)
+        // keeps the field value (`ann_direct_fieldptr` / `SomePtr`).
+        if let Rvalue::Ref { .. } = rvalue
+            && let Some(src) = atomic_pure_reborrow_source(rvalue)
             && let Some(LocalValue::FieldInterior(parent, repr)) =
                 self.local_var.get(src).cloned().flatten()
         {
@@ -3777,10 +3781,42 @@ impl<'a> Lowering<'a> {
         Ok(false)
     }
 
-    pub(in crate::front::mir) fn remember_scalar_address_local(&mut self, local: usize) {
-        if !self.scalar_address_locals.contains(&local) {
-            self.scalar_address_locals.push(local);
+    /// Stamp `cast_ptr_to_adr` on the dest binding (`STORE_FAST`). A
+    /// copy inherits the address. `q = &*p` of a live address or of a
+    /// raw primitive pointer is that address (`cast_ptr_to_adr`).
+    fn apply_scalar_address_rvalue(&mut self, dest: usize, rvalue: &Rvalue) -> bool {
+        if dest >= self.local_var.len() {
+            return false;
         }
+        if let Some(src) = whole_local_copy_source(rvalue)
+            && let Some(LocalValue::ScalarAddress(addr)) =
+                self.local_var.get(src).cloned().flatten()
+        {
+            self.local_var[dest] = Some(LocalValue::ScalarAddress(addr));
+            return true;
+        }
+        if let Rvalue::Ref { .. } = rvalue
+            && let Some(src) = atomic_pure_reborrow_source(rvalue)
+        {
+            if let Some(LocalValue::ScalarAddress(addr)) =
+                self.local_var.get(src).cloned().flatten()
+            {
+                self.local_var[dest] = Some(LocalValue::ScalarAddress(addr));
+                return true;
+            }
+            if let Some(place) = borrowed_place_referent(rvalue)
+                && self.current_raw_address_reborrow_inner(&place).is_some()
+                && let Some(addr) = self
+                    .local_var
+                    .get(src)
+                    .and_then(Option::as_ref)
+                    .and_then(|value| value.one().ok())
+            {
+                self.local_var[dest] = Some(LocalValue::ScalarAddress(addr));
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `_i = &place` / `&raw place` records `place` on
@@ -4062,16 +4098,6 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &rvalue
-                    && let PlaceKind::Local(src_local) = src.kind
-                    && self.scalar_address_locals.contains(&(src_local as usize))
-                {
-                    // `_j = copy _i` where `_i` is a call's `&T` or a
-                    // reborrow of a raw address. The copy is that same
-                    // address (`Rvalue::Use` aliases the Variable), so
-                    // `*_j` still has to `RawLoad` (`cast_ptr_to_adr`).
-                    self.remember_scalar_address_local(i as usize);
-                }
-                if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &rvalue
                     && let Some(alias) = self.fused_copy_struct_get_place_alias(src)
                 {
                     self.interior_field_alias.insert(i as usize, alias);
@@ -4207,6 +4233,10 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 }
                 if self.apply_field_interior_rvalue(mir_bb, dest_local, &rvalue)? {
+                    self.positional_aggregate_locals.remove(&dest_local);
+                    return Ok(());
+                }
+                if self.apply_scalar_address_rvalue(dest_local, &rvalue) {
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
@@ -4430,6 +4460,17 @@ impl<'a> Lowering<'a> {
                         .ok_or_else(|| {
                             LowerError::Unsupported(format!(
                                 "bb{mir_bb}: field-interior return lost its owner"
+                            ))
+                        })?;
+                    self.graph.set_return(bb_id, Some(ret));
+                    return Ok(());
+                }
+                if self.is_scalar_address_local(0) {
+                    let ret = self
+                        .scalar_address_value_at_use(mir_bb, 0)?
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: scalar-address return lost its pointee"
                             ))
                         })?;
                     self.graph.set_return(bb_id, Some(ret));
