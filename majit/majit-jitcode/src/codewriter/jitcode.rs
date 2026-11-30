@@ -3138,12 +3138,12 @@ pub enum BhDescr {
         /// (`"Vec<Foo>"`, `"GcArray<i64>"`, `"[Point; 4]"`, …).
         ///
         /// Threaded into the runtime `ArrayDescrKey`
-        /// (`pyre-jit-trace/src/descr.rs`) and `DispatchArrayDescrKey`
-        /// (`pyjitpl::DispatchArrayDescrKey`) so two BhDescr::Array
-        /// entries that disagree on `array_type_id` never collapse to
-        /// the same registry slot — mirroring upstream
-        /// `gccache._cache_array[ARRAY_OR_STRUCT]` (`descr.py get_array_descr`)
-        /// keying on lltype object identity.
+        /// (`pyre-jit-trace/src/descr.rs`) and
+        /// `majit_ir::descr::array_cache_key` / `_cache_array` so two
+        /// BhDescr::Array entries that disagree on `array_type_id`
+        /// never collapse to the same registry slot — mirroring
+        /// upstream `gccache._cache_array[ARRAY_OR_STRUCT]`
+        /// (`descr.py get_array_descr`) keying on lltype object identity.
         ///
         /// `None` for descrs minted without an `array_type_id`
         /// context (legacy pyre-jit-trace internal factories); two

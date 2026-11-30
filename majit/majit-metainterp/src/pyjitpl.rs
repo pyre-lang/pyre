@@ -22298,62 +22298,9 @@ impl std::fmt::Display for ChangeFrame {
 impl std::error::Error for ChangeFrame {}
 
 // MetaInterpStaticData (pyjitpl.py)
-
-/// pyjitpl.py `class MetaInterpStaticData(object)`.
-///
-/// Holds the per-process tables shared by every running `MetaInterp`:
-/// the assembler's `insns` / `descrs` / `indirectcalltargets` /
-/// `list_of_addr2name`, the `callinfocollection`, and the lazy
-/// `bytecode_for_address` lookup that `MIFrame.do_residual_or_indirect_call`
-/// uses to promote a const-funcptr residual call into an inlined one.
-///
-/// TODO: pyre's `MetaInterp<M>` still owns several
-/// `descr.py get_array_descr` lltype-shape cache key for
-/// `dispatch_array_descr_cache`.  RPython keys
-/// `gccache._cache_array[ARRAY_OR_STRUCT]` on the lltype itself, which
-/// transitively encodes `type_id`, `is_array_of_pointers`,
-/// `is_array_of_structs`, item layout, and interior field positions.
-/// Pyre lowered the IR to `BhDescr::Array` before this site, so the
-/// equivalent key threads through every variant field that
-/// distinguishes two `BhDescr::Array` entries — `(type_id, base_size,
-/// itemsize, len_offset, item_type, is_array_of_pointers,
-/// is_array_of_structs, is_item_signed, array_type_id,
-/// interior_fields, load_is_acquire)`.
-/// Two arrays of distinct lltypes
-/// with identical `(base_size, itemsize)` geometry land on distinct
-/// cache slots, matching upstream's per-lltype cache identity.
-/// `ei_index` is intentionally NOT part of the cache key — upstream
-/// `gccache._cache_array[ARRAY_OR_STRUCT]` (`descr.py`) is
-/// keyed on the lltype itself, and `ei_index` is a separate slot
-/// later assigned by `compute_bitstrings` (`effectinfo.py`) that
-/// multiple descrs are free to share.
-///
-/// `array_type_id` carries the codewriter lltype-identity proxy
-/// (`call.rs::DescrIndexRegistry::array_index` key) so two ARRAY
-/// entries that disagree on the Rust type spelling
-/// (e.g. `"Vec<Foo>"` vs `"Vec<Bar>"` with both at `type_id == 0`)
-/// land on distinct cache slots even when their structural tuples
-/// coincide — restoring the codewriter ↔ runtime 1:1 identity
-/// correspondence PyPy gets for free from `id(ARRAY_OR_STRUCT)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DispatchArrayDescrKey {
-    /// u64 cache-key surrogate matching `BhDescr::Array.type_id`.
-    pub type_id: u64,
-    pub base_size: usize,
-    pub itemsize: usize,
-    pub len_offset: Option<usize>,
-    pub item_type: majit_ir::Type,
-    pub is_array_of_pointers: bool,
-    pub is_array_of_structs: bool,
-    pub is_item_signed: bool,
-    pub is_gc_managed: bool,
-    pub array_type_id: Option<String>,
-    pub interior_fields: Vec<crate::jitcode::BhInteriorFieldSpec>,
-    /// Acquire raw load (`Atomic*::load`). Distinct from the plain twin
-    /// of the same shape, matching `descr.py` `cache[ARRAY]` one object
-    /// per ARRAY.
-    pub load_is_acquire: bool,
-}
+//
+// pyjitpl.py `class MetaInterpStaticData(object)`.
+// Holds the per-process tables shared by every running `MetaInterp`.
 
 /// Shared `all_liveness` bytes. Cloning the handle shares the publish lock.
 /// [`Self::set`] publishes a whole new `Arc<[u8]>`. [`Self::snapshot_arc`]
@@ -22700,76 +22647,6 @@ pub struct MetaInterpStaticData {
     /// default; Rust needs interior mutability for the same
     /// behavior.
     pub globaldata: parking_lot::Mutex<MetaInterpGlobalData>,
-    /// `descr.py GcCache._cache_array` parity for the dispatch JitCode
-    /// trace-side `BC_GETARRAYITEM_GC_I` recorder.
-    ///
-    /// `JitCodeMachine::dispatch_array_descr_ref` materialises an
-    /// `Arc<SimpleArrayDescr>` from the canonical pool's
-    /// `BhDescr::Array` entry the first time a given lltype shape is
-    /// resolved.  The cache must outlive a single trace so cross-trace
-    /// / cross-bridge recorders receive the same `Arc<dyn Descr>`
-    /// identity for the same lltype ARRAY — `descr_identity`
-    /// (`descr.rs`) is Arc-address-based, so without the
-    /// translation-wide table, two traces compiled for the same loop
-    /// would surface distinct array descrs from `Arc::ptr_eq`'s
-    /// perspective and break optimizer/backend descr-keyed caches.
-    /// PyPy keeps the equivalent cache on `gccache._cache_array`
-    /// (`descr.py`).
-    ///
-    /// Keyed on `DispatchArrayDescrKey`, which captures the full
-    /// lltype-discriminant shape carried on `BhDescr::Array`
-    /// (`type_id`, `base_size`, `itemsize`, `len_offset`, `item_type`,
-    /// `is_array_of_pointers`, `is_array_of_structs`, `is_item_signed`,
-    /// `interior_fields`, `load_is_acquire`).  Mirrors upstream
-    /// `gccache._cache_array[ARRAY_OR_STRUCT]` (`descr.py`)
-    /// where the key is the lltype itself.  Pyre cannot use the lltype
-    /// directly because the codewriter has already lowered the IR to
-    /// `BhDescr::Array`; the struct above carries every lltype
-    /// discriminant the BhDescr exposes so two distinct lltypes that
-    /// happen to share `(base_size, itemsize, item_type,
-    /// is_item_signed)` (e.g. one is an array-of-pointers, one is an
-    /// array-of-structs with interior fields) get distinct cache slots.
-    /// `make_array_descr_from_lltype_shape` (`descr.rs`) is the
-    /// constructor pyre's dispatch path uses.  It threads the
-    /// `BhDescr::Array` discriminants `type_id`, the pointer/struct
-    /// `flag` selection, `lendescr`, and `is_pure` so the materialised
-    /// `SimpleArrayDescr` carries the same discriminator surface as
-    /// RPython `descr.py ArrayDescr.__init__`, and stamps the
-    /// `BhDescr::Array.ei_index` slot onto the resulting descr via
-    /// `set_ei_index` (`effectinfo.py compute_bitstrings`) so
-    /// subsequent `force_from_effectinfo` (`heap.py`)
-    /// bitstring checks see the right index.  `ei_index` is NOT part
-    /// of the cache key — upstream
-    /// `gccache._cache_array[ARRAY_OR_STRUCT]` (`descr.py`)
-    /// keys on the lltype itself and `compute_bitstrings` later
-    /// assigns the index slot as a derived attribute multiple descrs
-    /// are free to share.
-    /// `arraydescr.all_interiorfielddescrs` (`descr.py`) is
-    /// passed as a constructor argument: every per-field
-    /// `SimpleInteriorFieldDescr` must share the parent
-    /// `Arc<SimpleArrayDescr>` identity, and the helper accepts a
-    /// pre-built `Vec<DescrRef>` whose entries reference the same
-    /// parent Arc once it returns (the helper writes the list through
-    /// `SimpleArrayDescr::set_all_interiorfielddescrs` after the Arc
-    /// is minted).  Pyre's bytecode-array dispatch path (`program:
-    /// &[u8]`) supplies `lendescr=None`, `is_pure=false`, and
-    /// `Vec::new()` for interior fields — `&[u8]` items have no
-    /// inline-struct layout, and the `debug_assert!` at
-    /// `dispatch.rs::dispatch_array_descr_ref` pins that
-    /// BhDescr::Array carries no interior fields for this path.
-    /// Earlier
-    /// revisions keyed on `descr_idx` (per-JitCode-builder pool slot),
-    /// which happens to work when only one JitCode body emits arrays
-    /// but breaks structurally when distinct JitCodes use the same
-    /// slot index for different array shapes — pyre's per-loop-body
-    /// JitCode design (each `#[jit_interp]` site has an independent
-    /// pool) makes that scenario reachable.
-    ///
-    /// Mutex-wrapped because `Arc<MetaInterpStaticData>` is shared
-    /// across the metainterp / trace / bridge pipelines (mirroring
-    /// `all_descrs` above).
-    pub dispatch_array_descr_cache:
-        parking_lot::Mutex<crate::FxIndexMap<DispatchArrayDescrKey, DescrRef>>,
     /// pyjitpl.py `self.profiler = ProfilerClass()` —
     /// `metainterp_sd.profiler` is the shared counter sink hit from
     /// every metainterp / optimizer / heapcache / tracer site

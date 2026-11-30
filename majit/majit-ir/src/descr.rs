@@ -391,6 +391,37 @@ pub fn path_hash(s: &str) -> u64 {
     h.finish()
 }
 
+/// ARRAY `_cache_array` identity (`descr.py get_array_descr`).
+///
+/// Packed `BhDescr::Array.type_id` if non-zero, else `path_hash` of the
+/// codewriter `array_type_id`, else the gc `type_id` widened to u64, else
+/// 0 (no identity carrier). Shared by the runtime mint
+/// (`get_or_create_array_descr_with_full_id`) and the dispatch
+/// reconstruction (`dispatch_array_descr_ref`) so both land on the same
+/// `LLType::Array` slot.
+pub fn array_cache_key(packed_cache_key: u64, array_type_id: Option<&str>, type_id: u32) -> u64 {
+    if packed_cache_key != 0 {
+        packed_cache_key
+    } else if let Some(atid) = array_type_id {
+        path_hash(atid)
+    } else if type_id != 0 {
+        type_id as u64
+    } else {
+        0
+    }
+}
+
+/// Identity string `cpu.arraydescrof(rffi.CArray(T))` stamps on a
+/// header-less raw array (`ffisupport.py _get_ffi2descr_dict`).
+pub fn raw_carray_array_type_id(item_type: Type, item_size: usize, is_item_signed: bool) -> String {
+    let prefix = match item_type {
+        Type::Float => "f",
+        _ if is_item_signed => "i",
+        _ => "u",
+    };
+    format!("majit::raw_carray_{prefix}{}", item_size * 8)
+}
+
 /// ARRAY identity for `LLType::Array` / `DescrSetMember::Array`.
 ///
 /// `path_hash` can theoretically be 0, and `ArrayDescr::cache_key`
@@ -4239,6 +4270,30 @@ impl GcCache {
         }
         let descr = make_descr();
         self._cache_call.insert(key, descr.clone());
+        descr
+    }
+
+    /// Keyed array-descr interning for production factories outside
+    /// `get_array_descr`.
+    ///
+    /// Direct lift of `descr.py get_array_descr`: `_cache_array[ARRAY]`
+    /// is owned by `GcCache`. A miss stores the descriptor the caller
+    /// minted so sites that stamp `is_gc_managed` / `ei_index` / tid /
+    /// `load_is_acquire` still share one object per ARRAY. Do not intern
+    /// under `LLType::Array(0)` — that slot has no identity.
+    pub fn intern_array_descr_with<F>(&mut self, key: LLType, make_descr: F) -> DescrRef
+    where
+        F: FnOnce() -> DescrRef,
+    {
+        debug_assert!(
+            !matches!(key, LLType::Array(0) | LLType::Struct(0)),
+            "intern_array_descr_with must not intern under ARRAY key 0"
+        );
+        if let Some(descr) = self._cache_array.get(&key) {
+            return descr.clone();
+        }
+        let descr = make_descr();
+        self._cache_array.insert(key, descr.clone());
         descr
     }
 
@@ -13548,25 +13603,10 @@ pub fn make_array_descr_full(
 /// [`ArrayFlag`]), `lendescr`, and `is_pure` onto the resulting
 /// `SimpleArrayDescr`.
 ///
-/// Caller-side caching contract: the resulting Arc identity is
-/// stable per-call (each invocation mints a fresh Arc), so any
-/// caller that wants `Arc::ptr_eq`-stable identity for repeated
-/// calls with the same `BhDescr::Array` shape must memoise on its
-/// own.  RPython's `descr.py get_array_descr` keys the cache on
-/// the lltype object itself, which encodes ALL of `type_id`,
-/// `is_array_of_pointers`, `is_array_of_structs`, `lendescr`,
-/// `is_pure`, `interior_fields`, etc; pyre callers MUST use a key
-/// that distinguishes every pair of inputs that could resolve to a
-/// different `SimpleArrayDescr` shape, otherwise two distinct
-/// lltypes will collapse to a single cached Arc and break optimizer
-/// invariants that read those fields.  Pyre's only current caller
-/// (`pyjitpl::dispatch::dispatch_array_descr_ref`) uses
-/// `DispatchArrayDescrKey` which captures the eight `BhDescr::Array`
-/// discriminants and pins `lendescr=None` / `is_pure=false` /
-/// empty `interior_fields` for the bytecode-array
-/// (`program: &[u8]`) opcode-fetch path; future general-purpose
-/// callers must extend their cache key to cover whichever inputs
-/// they vary.
+/// Caller-side caching contract: each invocation mints a fresh Arc.
+/// Callers that need `Arc::ptr_eq`-stable identity intern through
+/// `GcCache::intern_array_descr_with` on `_cache_array[LLType::Array(key)]`
+/// (`descr.py get_array_descr`). The key is [`array_cache_key`].
 ///
 /// `lendescr` mirrors `descr.py self.lendescr = lendescr` —
 /// the caller passes a pre-built `FieldDescr` for `nolength=False`

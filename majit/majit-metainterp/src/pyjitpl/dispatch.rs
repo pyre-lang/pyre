@@ -36,26 +36,86 @@ type CallValues = SmallVec<[Value; CALL_INLINE]>;
 type OpImplFn<'mi, S, R> =
     fn(&mut JitCodeMachine<'mi, S, R>, &mut TraceCtx, &mut S, &R, u8) -> TraceAction;
 
-fn intern_dispatch_array_descr(
-    cache: &parking_lot::Mutex<
-        crate::FxIndexMap<crate::pyjitpl::DispatchArrayDescrKey, majit_ir::DescrRef>,
-    >,
-    cache_key: crate::pyjitpl::DispatchArrayDescrKey,
-    mint: impl FnOnce() -> Arc<majit_ir::descr::SimpleArrayDescr>,
+/// Reconstruct an `ArrayDescr` from a `BhDescr::Array` through
+/// `GcCache._cache_array` (`descr.py get_array_descr`). The ARRAY key is
+/// [`majit_ir::descr::array_cache_key`]. Key 0 has no identity: mint
+/// uncached and do not insert `LLType::Array(0)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The argument order is the stable JIT IR/descriptor or generated-interpreter ABI shape; grouping it into a Rust-only options object would obscure opcode-field correspondence and macro call-site parity"
+)]
+fn intern_bh_array_descr(
+    type_id: u64,
+    gc_type_id: u32,
+    base_size: usize,
+    itemsize: usize,
+    len_offset: Option<usize>,
+    item_type: Type,
+    is_array_of_pointers: bool,
+    is_array_of_structs: bool,
+    is_item_signed: bool,
+    is_gc_managed: bool,
+    ei_index: u32,
+    array_type_id: Option<&str>,
+    load_is_acquire: bool,
 ) -> majit_ir::DescrRef {
-    let mut guard = cache.lock();
-    if let Some(cached) = guard.get(&cache_key) {
-        return cached.clone();
+    let mut cache_key = majit_ir::descr::array_cache_key(type_id, array_type_id, gc_type_id);
+    // `add_raw_*_array_descr` omits `array_type_id` (`type_id = 0`). That
+    // ARRAY is `cpu.arraydescrof(rffi.CArray(T))`; join the producer
+    // spelling `raw_carray_descr` already interned under. Do not invent
+    // a second structural key.
+    if cache_key == 0
+        && base_size == 0
+        && len_offset.is_none()
+        && !is_gc_managed
+        && !is_array_of_pointers
+        && !is_array_of_structs
+    {
+        let fallback_atid =
+            majit_ir::descr::raw_carray_array_type_id(item_type, itemsize, is_item_signed);
+        cache_key = majit_ir::descr::array_cache_key(0, Some(fallback_atid.as_str()), 0);
     }
-    let load_is_acquire = cache_key.load_is_acquire;
-    let minted = mint();
-    let descr: majit_ir::DescrRef = if load_is_acquire {
-        Arc::new(Arc::unwrap_or_clone(minted).with_load_is_acquire(true))
+    let gc_tid = if gc_type_id != 0 {
+        gc_type_id
     } else {
-        minted
+        type_id as u32
     };
-    guard.insert(cache_key, descr.clone());
-    descr
+    let mint = |lendescr: Option<majit_ir::DescrRef>| {
+        let mut minted = Arc::unwrap_or_clone(majit_ir::descr::make_array_descr_from_lltype_shape(
+            gc_tid,
+            base_size,
+            itemsize,
+            len_offset,
+            item_type,
+            is_array_of_pointers,
+            is_array_of_structs,
+            is_item_signed,
+            is_gc_managed,
+            lendescr,
+            false, // is_pure — bytecode array is mutable from the JIT's POV
+            ei_index,
+            Vec::new(),
+        ));
+        minted.set_cache_key(cache_key);
+        if load_is_acquire {
+            minted = minted.with_load_is_acquire(true);
+        }
+        Arc::new(minted) as majit_ir::DescrRef
+    };
+    if cache_key == 0 {
+        // No ARRAY identity. Do not intern under `LLType::Array(0)`:
+        // `get_field_arraylen_descr` forbids that slot, and first-wins
+        // would collapse every no-identity shape onto one descr.
+        debug_assert!(
+            len_offset.is_none(),
+            "intern_bh_array_descr: ARRAY key 0 cannot intern a lendescr"
+        );
+        return mint(None);
+    }
+    let llkey = majit_ir::descr::LLType::Array(cache_key);
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    let lendescr = len_offset.map(|ofs| gc.get_field_arraylen_descr(llkey.clone(), ofs));
+    gc.intern_array_descr_with(llkey, || mint(lendescr))
 }
 
 /// `GcLLDescr_boehm.malloc_fixedsize` (`llmodel_alloc`).
@@ -795,7 +855,7 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
 /// `arrays` is the element-write half: `(item_size, is_item_signed)` per array
 /// the residual mutates through its base pointer.  It cannot use the field
 /// half's pointer-identity trick — a read's array descr comes from
-/// `MetaInterpStaticData::dispatch_array_descr_cache` at trace time while this
+/// `GcCache._cache_array` (`descr.py get_array_descr`) at trace time while this
 /// one is minted during jitcode assembly, so the two are never the same `Arc`.
 /// The array descrs built here therefore only have to carry the right SHAPE;
 /// `EffectInfo::writes_array_descr_by_shape` is what reads them back, and the
@@ -2713,18 +2773,16 @@ where
     /// stores the array shape in the canonical pool
     /// (`jitcode/assembler.rs`'s `add_gc_byte_array_descr` →
     /// `CanonicalBhDescr::Array`). The
-    /// trace-side recorder needs an `Arc<dyn Descr>` reference; the
-    /// translation-wide `MetaInterpStaticData::dispatch_array_descr_cache`
+    /// trace-side recorder needs an `Arc<dyn Descr>` reference;
+    /// `descr.py get_array_descr` intern on `gccache._cache_array[ARRAY]`
     /// memoises the `Arc<SimpleArrayDescr>` so repeated resolutions of
-    /// the same `descr_idx` across traces / bridges return identical
-    /// Arcs (stable `Arc::ptr_eq` identity for the trace recorder's
+    /// the same ARRAY across traces / bridges return identical Arcs
+    /// (stable `Arc::ptr_eq` identity for the trace recorder's
     /// deduplication, optimizer's descr-keyed caches, and backend
-    /// regalloc).  RPython's equivalent is `gccache._cache_array`
-    /// (`descr.py:20` / `:348`), translation-wide; pyre mirrors the
-    /// scope so cross-trace / cross-bridge descr identity holds.
+    /// regalloc).
     fn dispatch_array_descr_ref(
         &mut self,
-        ctx: &TraceCtx,
+        _ctx: &TraceCtx,
         descr_idx: usize,
     ) -> Option<majit_ir::DescrRef> {
         let bh = self.frames.current_mut().runtime_bh_descr(descr_idx)?;
@@ -2743,15 +2801,10 @@ where
             descr_idx,
             bh,
         );
-        // PyPy `descr.py get_array_descr` keys `_cache_array` on
-        // `ARRAY_OR_STRUCT` (the lltype itself), not on the codewriter
-        // pool slot, so two emit sites resolving the same array shape
-        // collapse to one descr Arc and two emit sites resolving
-        // distinct shapes never collide.  Pyre lowered the IR to
-        // `BhDescr::Array` before reaching this site, so the cache key
-        // threads through every `BhDescr::Array` variant field —
-        // mirroring the lltype-identity discrimination upstream
-        // gets for free from `dict[ARRAY_OR_STRUCT]`.
+        // `descr.py get_array_descr` keys `_cache_array` on
+        // `ARRAY_OR_STRUCT`. Pyre lowered the IR to `BhDescr::Array`
+        // before this site; `array_cache_key` is the ARRAY identity
+        // the rest of the JIT already uses for that descr.
         let (
             type_id,
             gc_type_id,
@@ -2801,56 +2854,6 @@ where
             ),
             _ => return None,
         };
-        // `ei_index` is intentionally NOT part of the cache key:
-        // upstream `gccache._cache_array[ARRAY_OR_STRUCT]`
-        // (`descr.py get_array_descr`) is keyed on the lltype itself, and the
-        // ei_index slot is later assigned by `compute_bitstrings`
-        // (`effectinfo.py`) — multiple descrs are free to share an
-        // ei_index. It is still passed into
-        // `make_array_descr_from_lltype_shape` below so the
-        // first-built `SimpleArrayDescr` records the index via
-        // `set_ei_index`; subsequent cache hits reuse that same Arc.
-        //
-        // `array_type_id` IS part of the cache key as the codewriter
-        // lltype-identity proxy — two BhDescr::Array entries with
-        // identical structural fields but different `array_type_id`
-        // represent distinct ARRAYs upstream and must not collapse to
-        // a single `SimpleArrayDescr` here.
-        let cache_key = crate::pyjitpl::DispatchArrayDescrKey {
-            type_id,
-            base_size,
-            itemsize,
-            len_offset,
-            item_type,
-            is_array_of_pointers,
-            is_array_of_structs,
-            is_item_signed,
-            is_gc_managed,
-            array_type_id,
-            interior_fields,
-            load_is_acquire,
-        };
-        let cache = &ctx.metainterp_sd().dispatch_array_descr_cache;
-        // `make_array_descr_from_lltype_shape` threads
-        // `BhDescr::Array` discriminators into the resulting
-        // `SimpleArrayDescr`: `type_id` (so cross-trace descr identity
-        // stays distinct between two lltypes with the same primitive
-        // shape), the pointer/struct flag selection (so `descr.flag`
-        // matches RPython `descr.py get_type_flag` precedence),
-        // the primitive sign carried on `is_item_signed`, `lendescr` /
-        // `is_pure` (both `None` / `false` for the bytecode-array
-        // dispatch path — pyre's `program: &[u8]` is a fixed-size
-        // mutable buffer), and `ei_index` (`effectinfo.py compute_bitstrings`).
-        // `ei_index` is passed in as a side slot stamped on the
-        // resulting descr via `set_ei_index` so heap.rs
-        // `force_from_effectinfo` (`heap.py`) reads the same
-        // bitstring slot the producer wrote; it does NOT participate
-        // in the cache key (upstream
-        // `gccache._cache_array[ARRAY_OR_STRUCT]` keys on lltype
-        // identity, and `compute_bitstrings` later assigns the index
-        // slot as a derived attribute multiple descrs are free to
-        // share).
-        //
         // `arraydescr.all_interiorfielddescrs` (`descr.py`)
         // requires the per-field `SimpleInteriorFieldDescr` to share
         // the parent `Arc<SimpleArrayDescr>` identity, so it can only
@@ -2859,7 +2862,7 @@ where
         // `debug_assert` pins it) — `program: &[u8]` items have no
         // inline-struct layout.
         debug_assert!(
-            cache_key.interior_fields.is_empty(),
+            interior_fields.is_empty(),
             "dispatch_array_descr_ref: BhDescr::Array carries non-empty \
              interior_fields {:?} but the descr-mint path here only \
              handles primitive-item arrays (program: &[u8] opcode \
@@ -2867,57 +2870,23 @@ where
              the returned parent Arc and call \
              SimpleArrayDescr::set_all_interiorfielddescrs before \
              relying on the new shape.",
-            cache_key.interior_fields,
+            interior_fields,
         );
-        Some(intern_dispatch_array_descr(cache, cache_key, || {
-            // A length-prefixed array (`len_offset = Some`) needs a real
-            // lendescr: the optimizer narrows the array's lenbound on a
-            // constant-index read (`heap.py:676 getlenbound().make_gt_const`)
-            // and the short preamble re-emits `ARRAYLEN_GC`, whose GC rewrite
-            // reads `lendescr.offset()` (`rewrite.rs` ARRAYLEN_GC arm) to load
-            // the length word.  Mirrors `descr.py get_field_arraylen_descr
-            // get_field_arraylen_descr` — a `("len", ofs, WORD, FLAG_SIGNED)`
-            // FieldDescr with no parent.  `program: &[u8]` keeps
-            // `len_offset = None` (a fixed-size buffer with no length word) and
-            // stays `lendescr = None`.
-            let lendescr: Option<majit_ir::DescrRef> = len_offset.map(|ofs| {
-                let d: majit_ir::DescrRef =
-                    Arc::new(majit_ir::descr::SimpleFieldDescr::new_with_name(
-                        u32::MAX,
-                        ofs,
-                        std::mem::size_of::<usize>(),
-                        majit_ir::value::Type::Int,
-                        false,
-                        majit_ir::descr::ArrayFlag::Signed,
-                        "len".to_string(),
-                        "len",
-                    ));
-                d
-            });
-            majit_ir::descr::make_array_descr_from_lltype_shape(
-                // TODO: `make_array_descr_from_lltype_shape`
-                // takes the u32 gc tid; this caller has the u64 cache key.
-                // Truncate `as u32` until gc_cache routing resolves the proper
-                // allocated tid here.
-                if gc_type_id != 0 {
-                    gc_type_id
-                } else {
-                    type_id as u32
-                },
-                base_size,
-                itemsize,
-                len_offset,
-                item_type,
-                is_array_of_pointers,
-                is_array_of_structs,
-                is_item_signed,
-                is_gc_managed,
-                lendescr,
-                false, // is_pure — bytecode array is mutable from the JIT's POV
-                ei_index,
-                Vec::new(),
-            )
-        }))
+        Some(intern_bh_array_descr(
+            type_id,
+            gc_type_id,
+            base_size,
+            itemsize,
+            len_offset,
+            item_type,
+            is_array_of_pointers,
+            is_array_of_structs,
+            is_item_signed,
+            is_gc_managed,
+            ei_index,
+            array_type_id.as_deref(),
+            load_is_acquire,
+        ))
     }
 
     /// Sibling of [`dispatch_array_descr_ref`] returning the array
@@ -6583,53 +6552,89 @@ mod tests {
         );
     }
 
+    fn intern_test_bh_array(
+        array_type_id: &str,
+        len_offset: Option<usize>,
+        load_is_acquire: bool,
+    ) -> majit_ir::DescrRef {
+        super::intern_bh_array_descr(
+            0,
+            0,
+            0,
+            8,
+            len_offset,
+            Type::Int,
+            false,
+            false,
+            false,
+            false,
+            u32::MAX,
+            Some(array_type_id),
+            load_is_acquire,
+        )
+    }
+
     #[test]
     fn dispatch_array_descr_cache_keeps_acquire_identity() {
-        let sd = crate::MetaInterpStaticData::new();
-        fn mint() -> Arc<majit_ir::descr::SimpleArrayDescr> {
-            majit_ir::descr::make_array_descr_from_lltype_shape(
-                0,
-                0,
-                8,
-                None,
-                Type::Int,
-                false,
-                false,
-                false,
-                false,
-                None,
-                false,
-                u32::MAX,
-                Vec::new(),
-            )
-        }
-        let key = |load_is_acquire: bool| crate::pyjitpl::DispatchArrayDescrKey {
-            type_id: 0,
-            base_size: 0,
-            itemsize: 8,
-            len_offset: None,
-            item_type: Type::Int,
-            is_array_of_pointers: false,
-            is_array_of_structs: false,
-            is_item_signed: false,
-            is_gc_managed: false,
-            array_type_id: Some("majit::raw_carray_u64_w7_dispatch_acquire".into()),
-            interior_fields: Vec::new(),
-            load_is_acquire,
-        };
-        let a = super::intern_dispatch_array_descr(&sd.dispatch_array_descr_cache, key(true), mint);
-        let b = super::intern_dispatch_array_descr(&sd.dispatch_array_descr_cache, key(true), mint);
+        let a = intern_test_bh_array("majit::raw_carray_u64_w7_dispatch_acquire", None, true);
+        let b = intern_test_bh_array("majit::raw_carray_u64_w7_dispatch_acquire", None, true);
         assert!(Arc::ptr_eq(&a, &b));
         assert!(a.as_array_descr().expect("ArrayDescr").load_is_acquire());
-        let plain =
-            super::intern_dispatch_array_descr(&sd.dispatch_array_descr_cache, key(false), mint);
-        assert!(!Arc::ptr_eq(&a, &plain));
+        // Acquire is a per-ARRAY mint stamp (`ArrayDescr::load_is_acquire`).
+        // `_cache_array` first-wins, so a later lookup of the same ARRAY
+        // with acquire=false returns the same Arc. Was `!ptr_eq` when the
+        // side table keyed acquire separately.
+        let plain = intern_test_bh_array("majit::raw_carray_u64_w7_dispatch_acquire", None, false);
+        assert!(Arc::ptr_eq(&a, &plain));
         assert!(
-            !plain
+            plain
                 .as_array_descr()
                 .expect("ArrayDescr")
                 .load_is_acquire()
         );
+    }
+
+    #[test]
+    fn dispatch_array_descr_interns_through_gc_cache() {
+        let array_type_id = "majit::slice5_dispatch_bh_array_ptr_eq";
+        let a = intern_test_bh_array(array_type_id, None, false);
+        let b = intern_test_bh_array(array_type_id, None, false);
+        assert!(Arc::ptr_eq(&a, &b));
+        let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_cache_key(
+            0,
+            Some(array_type_id),
+            0,
+        ));
+        let cached = majit_ir::descr::gc_cache()
+            .lock()
+            ._cache_array
+            .get(&key)
+            .cloned()
+            .expect("_cache_array must hold the interned ARRAY");
+        assert!(Arc::ptr_eq(&a, &cached));
+    }
+
+    #[test]
+    fn dispatch_array_descr_lendescr_is_field_arraylen() {
+        let array_type_id = "majit::slice5_dispatch_bh_array_lendescr";
+        let ofs = 8usize;
+        let descr = intern_test_bh_array(array_type_id, Some(ofs), false);
+        let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_cache_key(
+            0,
+            Some(array_type_id),
+            0,
+        ));
+        let expected = majit_ir::descr::gc_cache()
+            .lock()
+            .get_field_arraylen_descr(key, ofs);
+        let lendescr = descr
+            .as_any()
+            .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleArrayDescr>())
+            .expect("SimpleArrayDescr")
+            .lendescr
+            .as_ref()
+            .expect("lendescr");
+        assert!(Arc::ptr_eq(lendescr, &expected));
     }
 
     /// `descr.py` `get_field_descr` keeps one descr object per

@@ -332,15 +332,8 @@ fn get_or_create_array_descr_with_full_id(
     // Packed `BhDescr::Array.type_id` is the producer `cache_key`
     // (`cpu.arraydescrof` / `descr.py get_array_descr`). Dump spelling
     // is not a second `_cache_array` key.
-    let cache_key = if packed_cache_key != 0 {
-        packed_cache_key
-    } else {
-        match key.array_type_id.as_deref() {
-            Some(atid) => majit_ir::descr::path_hash(atid),
-            None if type_id != 0 => type_id as u64,
-            None => 0,
-        }
-    };
+    let cache_key =
+        majit_ir::descr::array_cache_key(packed_cache_key, key.array_type_id.as_deref(), type_id);
     // `descr.py` ArrayDescr — a single flag-bearing descriptor.
     // The runtime mint produces the same `SimpleArrayDescr` the
     // analyzer / `make_descr_from_bh` path mints, stamping the
@@ -411,11 +404,6 @@ fn get_or_create_array_descr_with_full_id(
 /// codewriter and a read recorded here land on one cache slot and the
 /// virtual raw buffer sees a single descr per width.
 pub fn raw_carray_descr(item_type: Type, item_size: usize, is_item_signed: bool) -> DescrRef {
-    let prefix = match item_type {
-        Type::Float => "f",
-        _ if is_item_signed => "i",
-        _ => "u",
-    };
     get_or_create_array_descr_with_full_id(
         0,
         item_size,
@@ -423,7 +411,11 @@ pub fn raw_carray_descr(item_type: Type, item_size: usize, is_item_signed: bool)
         item_type,
         is_item_signed,
         None,
-        Some(format!("majit::raw_carray_{prefix}{}", item_size * 8)),
+        Some(majit_ir::descr::raw_carray_array_type_id(
+            item_type,
+            item_size,
+            is_item_signed,
+        )),
         false,
         false,
         0,
