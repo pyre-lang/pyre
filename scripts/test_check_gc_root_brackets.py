@@ -326,5 +326,74 @@ class GateTests(unittest.TestCase):
         )
 
 
+def table_src(**overrides: object) -> dict:
+    row: dict = {
+        "file": "a.rs",
+        "func": "crate::f",
+        "func_key": "crate::f",
+        "impl_self": None,
+        "callee": "crate::foo",
+        "callee_ordinal": 0,
+        "segment_calls": 1,
+        "segment_span_dups": 1,
+        "nameable": True,
+        "live_non_arg": ["y"],
+        "live_non_arg_types": [CHECKER.PYOBJECTREF_TYPE],
+        "live_arg": [],
+        "live_arg_types": [],
+        "shadowed_live": [],
+        "line": 10,
+        "col": 1,
+    }
+    row.update(overrides)
+    return row
+
+
+class TableLiveSetTests(unittest.TestCase):
+    def test_table_row_puts_live_arg_used_after_the_call_into_live(self) -> None:
+        row = CHECKER.table_row(
+            table_src(
+                live_non_arg=["y"],
+                live_non_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+                live_arg=["x"],
+                live_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+            )
+        )
+        self.assertEqual(row["live"], ["y", "x"])
+
+    def test_filter_table_rows_drops_shadowed_live_name(self) -> None:
+        kept, dropped = CHECKER.filter_table_rows(
+            [
+                table_src(
+                    live_non_arg=["a"],
+                    live_non_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+                    live_arg=["b"],
+                    live_arg_types=[CHECKER.PYOBJECTREF_TYPE],
+                    shadowed_live=["a"],
+                )
+            ]
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped["shadowed_live"], 1)
+        self.assertEqual(dropped["too_many_live"], 0)
+
+    def test_filter_table_rows_drops_eleven_live_names(self) -> None:
+        names = [f"v{i}" for i in range(11)]
+        types = [CHECKER.PYOBJECTREF_TYPE] * 11
+        kept, dropped = CHECKER.filter_table_rows(
+            [
+                table_src(
+                    live_non_arg=names,
+                    live_non_arg_types=types,
+                    live_arg=[],
+                    live_arg_types=[],
+                )
+            ]
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped["too_many_live"], 1)
+        self.assertEqual(dropped["shadowed_live"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

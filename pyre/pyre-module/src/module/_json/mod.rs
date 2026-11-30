@@ -1293,7 +1293,6 @@ fn encoder_call_impl(self_obj: PyObjectRef, obj: PyObjectRef, level: i64) -> PyR
 }
 
 #[allow(clippy::too_many_arguments)]
-#[pyre_macros::gc_roots]
 fn make_encoder_impl(
     mut markers: PyObjectRef,
     mut default: PyObjectRef,

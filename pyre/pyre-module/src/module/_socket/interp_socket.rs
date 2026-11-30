@@ -4498,7 +4498,6 @@ fn resolve_ip_host(
 }
 
 #[cfg(any(unix, windows))]
-#[pyre_macros::gc_roots]
 fn pack_inet_addr(
     caller: &str,
     family: libc::c_int,

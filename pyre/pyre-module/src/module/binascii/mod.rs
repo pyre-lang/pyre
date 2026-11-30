@@ -663,7 +663,6 @@ pyre_interpreter::py_module! {
 /// interp_hexlify.py — the shared `hexlify` / `b2a_hex` body.  `data` is a
 /// bytes-like buffer; `sep` / `bytes_per_sep` are the length-1-ASCII separator
 /// controls validated by [`sep_args`].
-#[pyre_macros::gc_roots]
 fn hexlify_impl(
     data: PyObjectRef,
     sep: PyObjectRef,

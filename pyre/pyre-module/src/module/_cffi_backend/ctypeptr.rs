@@ -305,7 +305,6 @@ pub fn pointer_newp(
     )
 }
 
-#[pyre_macros::gc_roots]
 pub(crate) fn pointer_newp_with_allocator(
     w_ctype: PyObjectRef,
     w_init: PyObjectRef,
@@ -383,7 +382,6 @@ pub(crate) fn pointer_newp_with_allocator(
 }
 
 /// `W_CTypeArray.newp`.
-#[pyre_macros::gc_roots]
 pub fn array_newp(
     w_ctype: PyObjectRef,
     w_init: PyObjectRef,

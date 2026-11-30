@@ -1039,7 +1039,6 @@ pub(super) enum Ret {
     Aggregate(PyObjectRef),
 }
 
-#[pyre_macros::gc_roots]
 pub(super) fn resolve_restype(obj: PyObjectRef) -> Result<Ret, pyre_interpreter::PyError> {
     let mut cls = unsafe { pyre_object::w_instance_get_type(obj) };
     let rt = pyre_object::with_roots!(cls => instance_get(obj, RESTYPE_KEY))

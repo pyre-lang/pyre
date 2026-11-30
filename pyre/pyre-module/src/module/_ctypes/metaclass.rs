@@ -676,7 +676,6 @@ fn cuniontype_init(args: &[PyObjectRef]) -> PyResult {
 }
 
 /// `PyCSimpleType` layout: validate `_type_` and build a simple `StgInfo`.
-#[pyre_macros::gc_roots]
 fn simple_init_stginfo(mut cls: PyObjectRef) -> PyResult {
     // No `_type_` at all: `_SimpleCData` itself and abstract intermediates.
     let Some(declared) = cdata::declared_type_str(cls) else {
@@ -914,7 +913,6 @@ struct FieldEntry {
 
 /// Parse `_fields_` into the same `(name, ctype[, bits])` records consumed by
 /// CPython/PyPy's aggregate layout builder.
-#[pyre_macros::gc_roots]
 fn field_entries(fields: PyObjectRef) -> Result<Vec<FieldEntry>, pyre_interpreter::PyError> {
     let items = seq_items(fields).ok_or_else(|| {
         pyre_interpreter::PyError::type_error("_fields_ must be a sequence of 2-tuples")
@@ -1402,7 +1400,6 @@ fn cdata_type_from_param(cls: PyObjectRef, value: PyObjectRef) -> PyResult {
     cdata_type_from_param_at(cls, value, 0)
 }
 
-#[pyre_macros::gc_roots]
 fn cdata_type_from_param_at(mut cls: PyObjectRef, mut value: PyObjectRef, depth: i64) -> PyResult {
     if unsafe { pyre_interpreter::baseobjspace::isinstance_w(value, cls) } {
         return Ok(value);
@@ -1462,7 +1459,6 @@ fn cdata_type_from_param_at(mut cls: PyObjectRef, mut value: PyObjectRef, depth:
 /// `PyCPointerType_from_param`: `None` (a NULL pointer later), an instance
 /// of the pointee through `byref`, a pointer or array whose item type is the
 /// pointee or a subclass of it, then `CDataType_from_param`.
-#[pyre_macros::gc_roots]
 fn pointer_type_from_param(mut cls: PyObjectRef, mut value: PyObjectRef) -> PyResult {
     if unsafe { pyre_object::is_none(value) } {
         // ConvParam will convert to a NULL pointer later.
@@ -1799,7 +1795,6 @@ fn cfield_get(args: &[PyObjectRef]) -> PyResult {
     }
 }
 
-#[pyre_macros::gc_roots]
 fn cfield_set(args: &[PyObjectRef]) -> PyResult {
     let mut cfield = args[0];
     let mut obj = args[1];
@@ -2671,7 +2666,6 @@ fn array_setitem(args: &[PyObjectRef]) -> PyResult {
     ))
 }
 
-#[pyre_macros::gc_roots]
 fn array_set_index(
     mut obj: PyObjectRef,
     meta: &ArrayMeta,
@@ -3325,7 +3319,6 @@ fn pointer_get_index(mut obj: PyObjectRef, index: isize) -> PyResult {
     }
 }
 
-#[pyre_macros::gc_roots]
 fn pointer_setitem(args: &[PyObjectRef]) -> PyResult {
     let mut obj = args[0];
     let mut key = args[1];

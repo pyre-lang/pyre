@@ -269,7 +269,6 @@ fn cast_result(ct: &W_CType, value: u64) -> u64 {
 }
 
 /// `W_CTypePrimitiveFloat.cast`, including the long-double override.
-#[pyre_macros::gc_roots]
 fn cast_float(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     // `W_CTypePrimitiveLongDouble.cast` — a long double source keeps its
@@ -310,7 +309,6 @@ fn cast_float(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, Py
 }
 
 /// `W_CTypePrimitiveComplex.cast`.
-#[pyre_macros::gc_roots]
 fn cast_complex(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     let roots = pyre_object::gc_roots::push_roots();

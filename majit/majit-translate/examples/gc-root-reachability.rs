@@ -67,8 +67,11 @@ fn is_mir_temporary(name: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn live_non_arg_nameable(live_non_arg: &[String]) -> bool {
-    live_non_arg.iter().all(|n| !is_mir_temporary(n))
+fn live_names_nameable(non_arg: &[String], arg: &[String]) -> bool {
+    non_arg
+        .iter()
+        .chain(arg.iter())
+        .all(|n| !is_mir_temporary(n))
 }
 
 fn last_path_segment(path: &str) -> &str {
@@ -1004,10 +1007,9 @@ fn main() {
                     "line": f.line,
                     "func": f.func_name,
                     "callee": f.callee_name,
-                    // The two live columns stay apart: upstream's
-                    // `get_livevars_for_roots` drops the call's own arguments
-                    // for a moving GC, and whether pyre may do the same is the
-                    // divergence this module's header records.
+                    // Audit columns of `livevars_after_op` /
+                    // moving-GC `get_livevars_for_roots`. The table uses
+                    // the union; args used later stay in `live_arg`.
                     "live_non_arg": f.live_non_arg,
                     "live_arg": f.live_arg,
                     "movable_use": f.movable_use,
@@ -1050,7 +1052,9 @@ fn main() {
                     "live_non_arg": f.live_non_arg,
                     "live_non_arg_types": f.live_non_arg_types,
                     "live_arg": f.live_arg,
-                    "nameable": live_non_arg_nameable(&f.live_non_arg),
+                    "live_arg_types": f.live_arg_types,
+                    "shadowed_live": f.shadowed_live,
+                    "nameable": live_names_nameable(&f.live_non_arg, &f.live_arg),
                     "impl_self": impl_self_leaf(&llbc, f.func),
                     "inserted": inserted,
                 });

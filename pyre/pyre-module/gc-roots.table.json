@@ -414,38 +414,6 @@
       "col": 13
     },
     {
-      "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeprim.rs",
-      "func": "pyre_module::module::_cffi_backend::ctypeprim::cast_float",
-      "func_key": "pyre_module::module::_cffi_backend::ctypeprim::cast_float",
-      "fn_ident": "cast_float",
-      "impl_self": null,
-      "segment": "ctype_arg",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "w_ctype",
-        "w_ob"
-      ],
-      "line": 274,
-      "col": 13
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeprim.rs",
-      "func": "pyre_module::module::_cffi_backend::ctypeprim::cast_complex",
-      "func_key": "pyre_module::module::_cffi_backend::ctypeprim::cast_complex",
-      "fn_ident": "cast_complex",
-      "impl_self": null,
-      "segment": "ctype_arg",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "w_ctype",
-        "w_ob"
-      ],
-      "line": 315,
-      "col": 13
-    },
-    {
       "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeptr.rs",
       "func": "pyre_module::module::_cffi_backend::ctypeptr::convert_array_from_object",
       "func_key": "pyre_module::module::_cffi_backend::ctypeptr::convert_array_from_object",
@@ -474,55 +442,6 @@
         "w_ob"
       ],
       "line": 271,
-      "col": 13
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeptr.rs",
-      "func": "pyre_module::module::_cffi_backend::ctypeptr::pointer_newp_with_allocator",
-      "func_key": "pyre_module::module::_cffi_backend::ctypeptr::pointer_newp_with_allocator",
-      "fn_ident": "pointer_newp_with_allocator",
-      "impl_self": null,
-      "segment": "ctype_arg",
-      "ordinal": 0,
-      "segment_calls": 3,
-      "live": [
-        "w_ctype",
-        "w_init"
-      ],
-      "line": 314,
-      "col": 13
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeptr.rs",
-      "func": "pyre_module::module::_cffi_backend::ctypeptr::pointer_newp_with_allocator",
-      "func_key": "pyre_module::module::_cffi_backend::ctypeptr::pointer_newp_with_allocator",
-      "fn_ident": "pointer_newp_with_allocator",
-      "impl_self": null,
-      "segment": "item_of",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "w_ctype",
-        "w_init"
-      ],
-      "line": 315,
-      "col": 15
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeptr.rs",
-      "func": "pyre_module::module::_cffi_backend::ctypeptr::array_newp",
-      "func_key": "pyre_module::module::_cffi_backend::ctypeptr::array_newp",
-      "fn_ident": "array_newp",
-      "impl_self": null,
-      "segment": "ctype_arg",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "w_allocator",
-        "w_ctype",
-        "w_init"
-      ],
-      "line": 392,
       "col": 13
     },
     {
@@ -733,21 +652,6 @@
         "w_ctype"
       ],
       "line": 499,
-      "col": 13
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_cffi_backend/libraryobj.rs",
-      "func": "pyre_module::module::_cffi_backend::libraryobj::load_function",
-      "func_key": "pyre_module::module::_cffi_backend::libraryobj::load_function",
-      "fn_ident": "load_function",
-      "impl_self": null,
-      "segment": "ctype_arg",
-      "ordinal": 1,
-      "segment_calls": 2,
-      "live": [
-        "w_ctype"
-      ],
-      "line": 157,
       "col": 13
     },
     {
@@ -1380,21 +1284,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/funcptr.rs",
-      "func": "pyre_module::module::_ctypes::funcptr::resolve_restype",
-      "func_key": "pyre_module::module::_ctypes::funcptr::resolve_restype",
-      "fn_ident": "resolve_restype",
-      "impl_self": null,
-      "segment": "stginfo_of",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "o"
-      ],
-      "line": 1054,
-      "col": 32
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/funcptr.rs",
       "func": "pyre_module::module::_ctypes::funcptr::check_outarg_type",
       "func_key": "pyre_module::module::_ctypes::funcptr::check_outarg_type",
       "fn_ident": "check_outarg_type",
@@ -1846,21 +1735,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_type::<Impl>::call_once@158",
-      "fn_ident": "call_once",
-      "impl_self": "closure",
-      "segment": "set_type_hasdict",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "tp"
-      ],
-      "line": 205,
-      "col": 13
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
       "func": "pyre_module::module::_ctypes::metaclass::array_type::<Impl>::call_once",
       "func_key": "pyre_module::module::_ctypes::metaclass::array_type::<Impl>::call_once@247",
       "fn_ident": "call_once",
@@ -1953,36 +1827,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::simple_init_stginfo",
-      "func_key": "pyre_module::module::_ctypes::metaclass::simple_init_stginfo",
-      "fn_ident": "simple_init_stginfo",
-      "impl_self": null,
-      "segment": "declared_type_str",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls"
-      ],
-      "line": 682,
-      "col": 25
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::simple_init_stginfo",
-      "func_key": "pyre_module::module::_ctypes::metaclass::simple_init_stginfo",
-      "fn_ident": "simple_init_stginfo",
-      "impl_self": null,
-      "segment": "own_dict_get",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls"
-      ],
-      "line": 711,
-      "col": 32
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
       "func": "pyre_module::module::_ctypes::metaclass::field_entries",
       "func_key": "pyre_module::module::_ctypes::metaclass::field_entries",
       "fn_ident": "field_entries",
@@ -1995,22 +1839,6 @@
       ],
       "line": 941,
       "col": 21
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::field_entries",
-      "func_key": "pyre_module::module::_ctypes::metaclass::field_entries",
-      "fn_ident": "field_entries",
-      "impl_self": null,
-      "segment": "w_tuple_getitem",
-      "ordinal": 1,
-      "segment_calls": 3,
-      "live": [
-        "it",
-        "name"
-      ],
-      "line": 942,
-      "col": 30
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
@@ -2107,23 +1935,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cdata_type_from_param_at",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cdata_type_from_param_at",
-      "fn_ident": "cdata_type_from_param_at",
-      "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 1,
-      "segment_calls": 2,
-      "live": [
-        "cls",
-        "ob",
-        "value"
-      ],
-      "line": 1428,
-      "col": 24
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
       "func": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
       "func_key": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
       "fn_ident": "pointer_type_from_param",
@@ -2137,57 +1948,6 @@
       ],
       "line": 1471,
       "col": 25
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
-      "func_key": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
-      "fn_ident": "pointer_type_from_param",
-      "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls",
-        "proto",
-        "value"
-      ],
-      "line": 1478,
-      "col": 20
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
-      "func_key": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
-      "fn_ident": "pointer_type_from_param",
-      "impl_self": null,
-      "segment": "is_pointer_instance",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls",
-        "proto",
-        "value"
-      ],
-      "line": 1481,
-      "col": 11
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
-      "func_key": "pyre_module::module::_ctypes::metaclass::pointer_type_from_param",
-      "fn_ident": "pointer_type_from_param",
-      "impl_self": null,
-      "segment": "is_array_instance",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls",
-        "proto",
-        "value"
-      ],
-      "line": 1481,
-      "col": 41
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
@@ -2350,41 +2110,6 @@
       "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
       "fn_ident": "cfield_set",
       "impl_self": null,
-      "segment": "is_cdata_instance",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "cfield",
-        "obj",
-        "value"
-      ],
-      "line": 1807,
-      "col": 8
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "fn_ident": "cfield_set",
-      "impl_self": null,
-      "segment": "type_code_of",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cfield",
-        "obj",
-        "proto",
-        "value"
-      ],
-      "line": 1819,
-      "col": 21
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "fn_ident": "cfield_set",
-      "impl_self": null,
       "segment": "field_needs_swap",
       "ordinal": 0,
       "segment_calls": 3,
@@ -2416,41 +2141,6 @@
       "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
       "fn_ident": "cfield_set",
       "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 0,
-      "segment_calls": 3,
-      "live": [
-        "obj",
-        "proto",
-        "value"
-      ],
-      "line": 1890,
-      "col": 34
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "fn_ident": "cfield_set",
-      "impl_self": null,
-      "segment": "is_cdata_instance",
-      "ordinal": 1,
-      "segment_calls": 2,
-      "live": [
-        "expected",
-        "obj",
-        "proto",
-        "value"
-      ],
-      "line": 1898,
-      "col": 33
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "fn_ident": "cfield_set",
-      "impl_self": null,
       "segment": "buffer_as_bytes_like",
       "ordinal": 0,
       "segment_calls": 1,
@@ -2474,39 +2164,6 @@
       ],
       "line": 1974,
       "col": 20
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "fn_ident": "cfield_set",
-      "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 1,
-      "segment_calls": 3,
-      "live": [
-        "obj",
-        "proto",
-        "value"
-      ],
-      "line": 1983,
-      "col": 24
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "func_key": "pyre_module::module::_ctypes::metaclass::cfield_set",
-      "fn_ident": "cfield_set",
-      "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 2,
-      "segment_calls": 3,
-      "live": [
-        "obj",
-        "value"
-      ],
-      "line": 2009,
-      "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
@@ -2678,38 +2335,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::array_set_index",
-      "func_key": "pyre_module::module::_ctypes::metaclass::array_set_index",
-      "fn_ident": "array_set_index",
-      "impl_self": null,
-      "segment": "type_code_of",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "obj",
-        "value"
-      ],
-      "line": 2684,
-      "col": 21
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::array_set_index",
-      "func_key": "pyre_module::module::_ctypes::metaclass::array_set_index",
-      "fn_ident": "array_set_index",
-      "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "obj",
-        "value"
-      ],
-      "line": 2715,
-      "col": 25
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
       "func": "pyre_module::module::_ctypes::metaclass::array_get_slice",
       "func_key": "pyre_module::module::_ctypes::metaclass::array_get_slice",
       "fn_ident": "array_get_slice",
@@ -2801,37 +2426,6 @@
       ],
       "line": 3199,
       "col": 21
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::pointer_setitem",
-      "func_key": "pyre_module::module::_ctypes::metaclass::pointer_setitem",
-      "fn_ident": "pointer_setitem",
-      "impl_self": null,
-      "segment": "type_code_of",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "obj",
-        "value"
-      ],
-      "line": 3349,
-      "col": 21
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/metaclass.rs",
-      "func": "pyre_module::module::_ctypes::metaclass::pointer_setitem",
-      "func_key": "pyre_module::module::_ctypes::metaclass::pointer_setitem",
-      "fn_ident": "pointer_setitem",
-      "impl_self": null,
-      "segment": "isinstance_w",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "value"
-      ],
-      "line": 3377,
-      "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/stginfo.rs",
@@ -3133,98 +2727,6 @@
       "col": 11
     },
     {
-      "file": "pyre/pyre-module/src/module/_json/mod.rs",
-      "func": "pyre_module::module::_json::make_encoder_impl",
-      "func_key": "pyre_module::module::_json::make_encoder_impl",
-      "fn_ident": "make_encoder_impl",
-      "impl_self": null,
-      "segment": "is_instance",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "allow_nan",
-        "default",
-        "encoder",
-        "indent",
-        "item_separator",
-        "key_separator",
-        "markers",
-        "skipkeys",
-        "sort_keys"
-      ],
-      "line": 1308,
-      "col": 53
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_json/mod.rs",
-      "func": "pyre_module::module::_json::make_encoder_impl",
-      "func_key": "pyre_module::module::_json::make_encoder_impl",
-      "fn_ident": "make_encoder_impl",
-      "impl_self": null,
-      "segment": "require_string",
-      "ordinal": 0,
-      "segment_calls": 3,
-      "live": [
-        "allow_nan",
-        "default",
-        "encoder",
-        "indent",
-        "item_separator",
-        "key_separator",
-        "markers",
-        "skipkeys",
-        "sort_keys"
-      ],
-      "line": 1314,
-      "col": 4
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_json/mod.rs",
-      "func": "pyre_module::module::_json::make_encoder_impl",
-      "func_key": "pyre_module::module::_json::make_encoder_impl",
-      "fn_ident": "make_encoder_impl",
-      "impl_self": null,
-      "segment": "require_string",
-      "ordinal": 1,
-      "segment_calls": 3,
-      "live": [
-        "allow_nan",
-        "default",
-        "encoder",
-        "indent",
-        "item_separator",
-        "key_separator",
-        "markers",
-        "skipkeys",
-        "sort_keys"
-      ],
-      "line": 1315,
-      "col": 4
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_json/mod.rs",
-      "func": "pyre_module::module::_json::make_encoder_impl",
-      "func_key": "pyre_module::module::_json::make_encoder_impl",
-      "fn_ident": "make_encoder_impl",
-      "impl_self": null,
-      "segment": "require_string",
-      "ordinal": 2,
-      "segment_calls": 3,
-      "live": [
-        "allow_nan",
-        "default",
-        "encoder",
-        "indent",
-        "item_separator",
-        "key_separator",
-        "markers",
-        "skipkeys",
-        "sort_keys"
-      ],
-      "line": 1317,
-      "col": 8
-    },
-    {
       "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
       "func": "pyre_module::module::_lsprof::create_spec_for_method",
       "func_key": "pyre_module::module::_lsprof::create_spec_for_method",
@@ -3245,22 +2747,6 @@
       "func_key": "pyre_module::module::_lsprof::prepare_spec",
       "fn_ident": "prepare_spec",
       "impl_self": null,
-      "segment": "create_spec_for_method",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "w_func",
-        "w_type"
-      ],
-      "line": 439,
-      "col": 22
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
-      "func": "pyre_module::module::_lsprof::prepare_spec",
-      "func_key": "pyre_module::module::_lsprof::prepare_spec",
-      "fn_ident": "prepare_spec",
-      "impl_self": null,
       "segment": "create_spec_for_function",
       "ordinal": 0,
       "segment_calls": 1,
@@ -3268,21 +2754,6 @@
         "w_arg"
       ],
       "line": 442,
-      "col": 22
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
-      "func": "pyre_module::module::_lsprof::prepare_spec",
-      "func_key": "pyre_module::module::_lsprof::prepare_spec",
-      "fn_ident": "prepare_spec",
-      "impl_self": null,
-      "segment": "create_spec_for_object",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "w_type"
-      ],
-      "line": 447,
       "col": 22
     },
     {
@@ -3347,21 +2818,6 @@
       "col": 8
     },
     {
-      "file": "pyre/pyre-module/src/module/_pickle/pickler.rs",
-      "func": "pyre_module::module::_pickle::pickler::pinned_pair_next",
-      "func_key": "pyre_module::module::_pickle::pickler::pinned_pair_next",
-      "fn_ident": "pinned_pair_next",
-      "impl_self": null,
-      "segment": "w_tuple_getitem",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "item"
-      ],
-      "line": 2709,
-      "col": 17
-    },
-    {
       "file": "pyre/pyre-module/src/module/_pickle/unpickler.rs",
       "func": "pyre_module::module::_pickle::unpickler::<Impl>::__new__",
       "func_key": "pyre_module::module::_pickle::unpickler::<Impl>::__new__@113",
@@ -3375,21 +2831,6 @@
       ],
       "line": 124,
       "col": 8
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_pickle/unpickler.rs",
-      "func": "pyre_module::module::_pickle::unpickler::dispatch",
-      "func_key": "pyre_module::module::_pickle::unpickler::dispatch",
-      "fn_ident": "dispatch",
-      "impl_self": null,
-      "segment": "w_dict_new",
-      "ordinal": 1,
-      "segment_calls": 2,
-      "live": [
-        "items"
-      ],
-      "line": 1413,
-      "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_posixshmem/mod.rs",
@@ -3640,21 +3081,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
-      "func": "pyre_module::module::_socket::interp_socket::pack_inet_addr",
-      "func_key": "pyre_module::module::_socket::interp_socket::pack_inet_addr",
-      "fn_ident": "pack_inet_addr",
-      "impl_self": null,
-      "segment": "w_tuple_getitem",
-      "ordinal": 1,
-      "segment_calls": 3,
-      "live": [
-        "addr"
-      ],
-      "line": 4690,
-      "col": 28
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::socket_descr_new",
       "func_key": "pyre_module::module::_socket::interp_socket::socket_descr_new",
       "fn_ident": "socket_descr_new",
@@ -3683,22 +3109,6 @@
       ],
       "line": 206,
       "col": 20
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
-      "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@741",
-      "fn_ident": "__new__",
-      "impl_self": "W_SSLContext",
-      "segment": "check_user_subclass",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls",
-        "protocol"
-      ],
-      "line": 745,
-      "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
@@ -3806,96 +3216,6 @@
       "col": 4
     },
     {
-      "file": "pyre/pyre-module/src/module/array/mod.rs",
-      "func": "pyre_module::module::array::array_reconstructor",
-      "func_key": "pyre_module::module::array::array_reconstructor",
-      "fn_ident": "array_reconstructor",
-      "impl_self": null,
-      "segment": "array_frombytes",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "obj"
-      ],
-      "line": 2212,
-      "col": 8
-    },
-    {
-      "file": "pyre/pyre-module/src/module/array/mod.rs",
-      "func": "pyre_module::module::array::array_reconstructor",
-      "func_key": "pyre_module::module::array::array_reconstructor",
-      "fn_ident": "array_reconstructor",
-      "impl_self": null,
-      "segment": "w_float_new",
-      "ordinal": 0,
-      "segment_calls": 3,
-      "live": [
-        "obj"
-      ],
-      "line": 2255,
-      "col": 12
-    },
-    {
-      "file": "pyre/pyre-module/src/module/array/mod.rs",
-      "func": "pyre_module::module::array::array_reconstructor",
-      "func_key": "pyre_module::module::array::array_reconstructor",
-      "fn_ident": "array_reconstructor",
-      "impl_self": null,
-      "segment": "w_float_new",
-      "ordinal": 1,
-      "segment_calls": 3,
-      "live": [
-        "obj"
-      ],
-      "line": 2263,
-      "col": 12
-    },
-    {
-      "file": "pyre/pyre-module/src/module/array/mod.rs",
-      "func": "pyre_module::module::array::array_reconstructor",
-      "func_key": "pyre_module::module::array::array_reconstructor",
-      "fn_ident": "array_reconstructor",
-      "impl_self": null,
-      "segment": "w_float_new",
-      "ordinal": 2,
-      "segment_calls": 3,
-      "live": [
-        "obj"
-      ],
-      "line": 2297,
-      "col": 12
-    },
-    {
-      "file": "pyre/pyre-module/src/module/array/mod.rs",
-      "func": "pyre_module::module::array::array_reconstructor",
-      "func_key": "pyre_module::module::array::array_reconstructor",
-      "fn_ident": "array_reconstructor",
-      "impl_self": null,
-      "segment": "w_int_new",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "obj"
-      ],
-      "line": 2302,
-      "col": 16
-    },
-    {
-      "file": "pyre/pyre-module/src/module/array/mod.rs",
-      "func": "pyre_module::module::array::array_reconstructor",
-      "func_key": "pyre_module::module::array::array_reconstructor",
-      "fn_ident": "array_reconstructor",
-      "impl_self": null,
-      "segment": "w_int_new",
-      "ordinal": 1,
-      "segment_calls": 2,
-      "live": [
-        "obj"
-      ],
-      "line": 2304,
-      "col": 16
-    },
-    {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
       "func": "pyre_module::module::binascii::as_bytes",
       "func_key": "pyre_module::module::binascii::as_bytes",
@@ -3972,70 +3292,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::__a2b_qp_impl",
-      "func_key": "pyre_module::module::binascii::init::__a2b_qp_impl",
-      "fn_ident": "__a2b_qp_impl",
-      "impl_self": null,
-      "segment": "as_bytes",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "header"
-      ],
-      "line": 332,
-      "col": 23
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::__a2b_qp_impl",
-      "func_key": "pyre_module::module::binascii::init::__a2b_qp_impl",
-      "fn_ident": "__a2b_qp_impl",
-      "impl_self": null,
-      "segment": "arg_required",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "header"
-      ],
-      "line": 332,
-      "col": 32
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::__b2a_qp_impl",
-      "func_key": "pyre_module::module::binascii::init::__b2a_qp_impl",
-      "fn_ident": "__b2a_qp_impl",
-      "impl_self": null,
-      "segment": "as_buffer_bytes",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "header",
-        "istext",
-        "quotetabs"
-      ],
-      "line": 342,
-      "col": 23
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::__b2a_qp_impl",
-      "func_key": "pyre_module::module::binascii::init::__b2a_qp_impl",
-      "fn_ident": "__b2a_qp_impl",
-      "impl_self": null,
-      "segment": "arg_required",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "header",
-        "istext",
-        "quotetabs"
-      ],
-      "line": 342,
-      "col": 39
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
       "func": "pyre_module::module::binascii::init::b2a_base64",
       "func_key": "pyre_module::module::binascii::init::b2a_base64",
       "fn_ident": "b2a_base64",
@@ -4051,36 +3307,6 @@
       ],
       "line": 410,
       "col": 22
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::__b2a_uu_impl",
-      "func_key": "pyre_module::module::binascii::init::__b2a_uu_impl",
-      "fn_ident": "__b2a_uu_impl",
-      "impl_self": null,
-      "segment": "as_buffer_bytes",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "backtick"
-      ],
-      "line": 437,
-      "col": 23
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::init::__b2a_uu_impl",
-      "func_key": "pyre_module::module::binascii::init::__b2a_uu_impl",
-      "fn_ident": "__b2a_uu_impl",
-      "impl_self": null,
-      "segment": "arg_required",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "backtick"
-      ],
-      "line": 437,
-      "col": 39
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",
@@ -4115,38 +3341,6 @@
       ],
       "line": 585,
       "col": 22
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::hexlify_impl",
-      "func_key": "pyre_module::module::binascii::hexlify_impl",
-      "fn_ident": "hexlify_impl",
-      "impl_self": null,
-      "segment": "as_buffer_bytes",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "bytes_per_sep",
-        "sep"
-      ],
-      "line": 672,
-      "col": 15
-    },
-    {
-      "file": "pyre/pyre-module/src/module/binascii/mod.rs",
-      "func": "pyre_module::module::binascii::hexlify_impl",
-      "func_key": "pyre_module::module::binascii::hexlify_impl",
-      "fn_ident": "hexlify_impl",
-      "impl_self": null,
-      "segment": "arg_required",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "bytes_per_sep",
-        "sep"
-      ],
-      "line": 672,
-      "col": 31
     },
     {
       "file": "pyre/pyre-module/src/module/binascii/mod.rs",

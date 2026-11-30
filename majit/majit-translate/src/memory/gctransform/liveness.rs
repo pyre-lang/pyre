@@ -1,23 +1,14 @@
 //! `rpython/memory/gctransform/framework.py get_livevars_for_roots` —
 //! which GC pointers are live across an operation that can collect.
 //!
-//! Upstream reads the answer straight off the flow graph with
-//! `hop.livevars_after_op()`, then brackets the operation with
-//! `push_roots` / `pop_roots`. The flowspace transformer now performs that
-//! insertion automatically for translated graphs. Native interpreter paths
-//! also run as rustc-compiled Rust, so this audit computes the corresponding
-//! live set over ULLBC and reports where their source bracket is *missing*.
-//!
-//! # One deliberate divergence from upstream
-//!
-//! `get_livevars_for_roots` drops the current operation's own arguments for a
-//! moving GC — *"moving GCs don't borrow, so the caller does not need to keep
-//! the arguments alive"*.  That holds upstream because the shadowstack walks
-//! the caller's frame and rewrites its copy in place.  pyre's shadow stack
-//! holds only what was explicitly pinned, so an argument the caller still uses
-//! after the call is just as stale as any other local.  Arguments are therefore
-//! kept in the live set, and reported in a separate column so the two shapes
-//! stay distinguishable.
+//! Upstream moving GC reads `hop.livevars_after_op()` (`transform.py`):
+//! every var with `var_last_needed_in[var] > self.index`. That set
+//! includes an argument of this call that is used later; only
+//! `current_op_keeps_alive()` (args whose last use is this op) is
+//! dropped. This scan's `after` set is that same answer. It is split
+//! into [`Finding::live_non_arg`] / [`Finding::live_arg`] so the two
+//! shapes stay distinguishable in the audit report; the insertion table
+//! and `#[gc_roots]` use the union.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -62,15 +53,22 @@ pub struct Finding {
     /// `segment_calls`; only this count makes that pair ambiguous.
     pub segment_span_dups: u64,
     /// Live across the call and *not* passed to it — the shape both proven
-    /// defects had.
+    /// defects had. Audit column; the insertion table uses the union with
+    /// [`Finding::live_arg`] (`livevars_after_op`).
     pub live_non_arg: Vec<String>,
     /// ULLBC type of each [`Finding::live_non_arg`] entry, same order.
     /// The scan already classified the local as a GC ref; this is that
     /// local's type rendered from its TypeDecl `name_path` leaf, keeping
     /// `Option`, `*mut` / `*const`, and slice wrappers.
     pub live_non_arg_types: Vec<String>,
-    /// Live across the call because the call itself takes them.
+    /// Live across the call because the call itself takes them, and they
+    /// are still needed after it (`livevars_after_op` includes them).
     pub live_arg: Vec<String>,
+    /// ULLBC type of each [`Finding::live_arg`] entry, same order.
+    pub live_arg_types: Vec<String>,
+    /// Live names that are the debug name of more than one distinct local
+    /// in this function. The insertion table drops a row that lists any.
+    pub shadowed_live: Vec<String>,
     /// Of the live pointers, those the function later hands to a callee whose
     /// name says it addresses a kind whose header a minor collection
     /// relocates.  A stale pointer that is only
@@ -2445,6 +2443,29 @@ pub fn scan(
         if gc_locals.is_empty() {
             continue;
         }
+        // Charon debug names: two distinct locals may share one, and
+        // `nearest_binding` then cannot tell them apart. Fail closed.
+        let mut all_local_names: Vec<String> = body
+            .locals
+            .locals
+            .iter()
+            .map(|l| l.name.clone().unwrap_or_else(|| format!("_{}", l.index)))
+            .collect();
+        all_local_names.sort_unstable();
+        let mut shadowed_names: HashSet<String> = HashSet::new();
+        let mut name_i = 0;
+        while name_i < all_local_names.len() {
+            let mut name_j = name_i + 1;
+            while name_j < all_local_names.len()
+                && all_local_names[name_j] == all_local_names[name_i]
+            {
+                name_j += 1;
+            }
+            if name_j - name_i > 1 {
+                shadowed_names.insert(all_local_names[name_i].clone());
+            }
+            name_i = name_j;
+        }
 
         stats.bodies_scanned += 1;
         let n = body.body().len();
@@ -3514,12 +3535,21 @@ pub fn scan(
             non_arg_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let (non_arg, non_arg_types): (Vec<String>, Vec<String>) =
                 non_arg_pairs.into_iter().unzip();
-            let mut in_arg: Vec<String> = after
+            let mut arg_pairs: Vec<(String, String)> = after
                 .iter()
                 .filter(|l| args.contains(l))
-                .map(|l| gc_locals[l].clone())
+                .map(|l| (gc_locals[l].clone(), gc_local_types[l].clone()))
                 .collect();
-            in_arg.sort();
+            arg_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let (in_arg, in_arg_types): (Vec<String>, Vec<String>) = arg_pairs.into_iter().unzip();
+            let mut shadowed_live: Vec<String> = non_arg
+                .iter()
+                .chain(in_arg.iter())
+                .filter(|n| shadowed_names.contains(*n))
+                .cloned()
+                .collect();
+            shadowed_live.sort();
+            shadowed_live.dedup();
             // Does any live pointer reach a movable-addressing callee in this
             // body?  Anywhere in the body, not only in the dominated
             // successors — this is a ranking signal, not a proof.
@@ -3555,6 +3585,8 @@ pub fn scan(
                 live_non_arg: non_arg,
                 live_non_arg_types: non_arg_types,
                 live_arg: in_arg,
+                live_arg_types: in_arg_types,
+                shadowed_live,
                 movable_use,
             });
         }

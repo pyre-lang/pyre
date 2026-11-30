@@ -78,6 +78,10 @@ TABLE_PATHS = {
 # the alias to this RawPtr at use sites (`pin_root`'s first input).
 PYOBJECTREF_TYPE = "*mut PyObject"
 
+# `__with_roots_restore!` in `pyre/pyre-object/src/gc_roots.rs` has one
+# arm per arity through 10 locals; a larger live set cannot expand.
+MAX_LIVE_NAMES = 10
+
 # (key, regex).  Every one of these must match exactly once, in this order.
 # `tier 1` is printed twice, and `counting unresolved dispatch` is printed
 # twice; telling each pair apart is positional.  `short_brackets` ends on the
@@ -367,6 +371,33 @@ def is_pyobjectref_type(spelling: str) -> bool:
     return spelling == PYOBJECTREF_TYPE
 
 
+def live_after(row: dict) -> tuple[list[str], list[str]]:
+    """Names and types live after the call.
+
+    `get_livevars_for_roots` (moving GC) is `hop.livevars_after_op()`:
+    every var with `var_last_needed_in[var] > self.index`, which includes
+    an argument of this call that is used later.
+    """
+    names: list[str] = []
+    types: list[str] = []
+    seen: set[str] = set()
+
+    def take(ns, ts) -> None:
+        ns = list(ns or [])
+        ts = list(ts or [])
+        for i, name in enumerate(ns):
+            if name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+            if i < len(ts):
+                types.append(ts[i])
+
+    take(row.get("live_non_arg"), row.get("live_non_arg_types"))
+    take(row.get("live_arg"), row.get("live_arg_types"))
+    return names, types
+
+
 def filter_table_rows(rows: list[dict]) -> tuple[list[dict], dict[str, int]]:
     """Keep rows a `#[gc_roots]` rewriter can wrap with `with_roots!`.
 
@@ -375,13 +406,16 @@ def filter_table_rows(rows: list[dict]) -> tuple[list[dict], dict[str, int]]:
     shares one start across different segments stays 1. Duplicate
     `(func_key, segment, ordinal)` keys are judged among the rows that
     passed the earlier filters: two sites that share that key cannot be
-    told apart in the function body.
+    told apart in the function body. The live set is `live_after`
+    (`livevars_after_op`).
     """
     dropped = {
         "not_nameable": 0,
         "segment_span_dups": 0,
         "empty_live": 0,
         "not_pyobjectref": 0,
+        "shadowed_live": 0,
+        "too_many_live": 0,
         "duplicate_key": 0,
     }
     kept = []
@@ -392,13 +426,18 @@ def filter_table_rows(rows: list[dict]) -> tuple[list[dict], dict[str, int]]:
         if row.get("segment_span_dups") != 1:
             dropped["segment_span_dups"] += 1
             continue
-        live = row.get("live_non_arg") or []
+        live, types = live_after(row)
         if not live:
             dropped["empty_live"] += 1
             continue
-        types = row.get("live_non_arg_types") or []
         if len(types) != len(live) or not all(is_pyobjectref_type(t) for t in types):
             dropped["not_pyobjectref"] += 1
+            continue
+        if row.get("shadowed_live"):
+            dropped["shadowed_live"] += 1
+            continue
+        if len(live) > MAX_LIVE_NAMES:
+            dropped["too_many_live"] += 1
             continue
         kept.append(row)
 
@@ -429,7 +468,7 @@ def table_row(row: dict) -> dict:
         "segment": last_segment(row.get("callee") or ""),
         "ordinal": row.get("callee_ordinal"),
         "segment_calls": row.get("segment_calls"),
-        "live": list(row.get("live_non_arg") or []),
+        "live": live_after(row)[0],
         "line": row.get("line"),
         "col": row.get("col"),
     }
@@ -438,8 +477,12 @@ def table_row(row: dict) -> dict:
 def write_tables(jsonl_path: pathlib.Path) -> None:
     """Write one insertion table per subject from the host-malloc JSONL.
 
-    Rows with `inserted: true` stay: regenerating after a fn is annotated
-    must not drop the rows the product `#[gc_roots]` macro still reads.
+    The filter does not read `inserted`. It keeps rows a `#[gc_roots]`
+    rewriter can wrap: nameable, unique same-segment start span, a
+    non-empty `*mut PyObject` live set (`livevars_after_op` /
+    `get_livevars_for_roots`), no shadowed live name, at most
+    `MAX_LIVE_NAMES` live names (`__with_roots_restore!`), and a unique
+    `(func_key, segment, ordinal)` key.
     """
     if not jsonl_path.is_file():
         sys.exit(
@@ -474,6 +517,8 @@ def write_tables(jsonl_path: pathlib.Path) -> None:
             f"segment_span_dups={dropped['segment_span_dups']} "
             f"empty_live={dropped['empty_live']} "
             f"not_pyobjectref={dropped['not_pyobjectref']} "
+            f"shadowed_live={dropped['shadowed_live']} "
+            f"too_many_live={dropped['too_many_live']} "
             f"duplicate_key={dropped['duplicate_key']}"
         )
         print(f"  wrote {path.relative_to(ROOT)}")

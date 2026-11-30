@@ -82,6 +82,8 @@ pub struct TableRow {
     pub segment: String,
     pub ordinal: usize,
     pub segment_calls: usize,
+    /// GC locals live after the call (`livevars_after_op` / moving-GC
+    /// `get_livevars_for_roots`), including arguments still used later.
     pub live: Vec<String>,
     pub line: u32,
 }
@@ -782,9 +784,10 @@ mod tests {
             )],
         )
         .unwrap();
-        let random_norm = norm(random_tokens);
-        assert!(random_norm.contains("with_roots"), "{random_norm}");
-        assert!(random_norm.contains("check_user_subclass"), "{random_norm}");
+        assert_eq!(
+            norm(random_tokens),
+            "impl W_Random { fn __new__ (mut cls : T , mut w_anything : T) { :: pyre_object :: with_roots ! (cls , w_anything => check_user_subclass (cls)) ; } }"
+        );
 
         let mmap = parse_impl(
             "impl MmapPattern { unsafe fn acquire(obj: T) { acquire_readbuf(obj).map_err(f); } }",
@@ -804,10 +807,20 @@ mod tests {
             ],
         )
         .unwrap();
-        let mmap_norm = norm(mmap_tokens);
-        assert!(mmap_norm.contains("with_roots"), "{mmap_norm}");
-        assert!(mmap_norm.contains("acquire_readbuf"), "{mmap_norm}");
-        assert!(mmap_norm.contains("map_err"), "{mmap_norm}");
+        assert_eq!(
+            norm(mmap_tokens),
+            "impl MmapPattern { unsafe fn acquire (mut obj : T) { :: pyre_object :: with_roots ! (obj => :: pyre_object :: with_roots ! (obj => acquire_readbuf (obj)) . map_err (f)) ; } }"
+        );
+    }
+
+    #[test]
+    fn live_set_includes_call_argument_used_after() {
+        let func = parse_fn("fn f(a: T) { foo(a); bar(a); }");
+        let tokens = rewrite_fn(func, &[row("f", None, "foo", 0, 1, &["a"])]).unwrap();
+        assert_eq!(
+            norm(tokens),
+            "fn f (mut a : T) { :: pyre_object :: with_roots ! (a => foo (a)) ; bar (a) ; }"
+        );
     }
 
     #[test]

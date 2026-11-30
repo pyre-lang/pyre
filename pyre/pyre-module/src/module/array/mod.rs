@@ -2149,7 +2149,6 @@ fn reconstructor_integer_typecode(size: usize, signed: bool) -> u8 {
 /// `reconstructor.py:array_reconstructor`: use native bytes on the matching
 /// machine-format fast path, otherwise decode each source item before the
 /// requested array class repacks it in native representation.
-#[pyre_macros::gc_roots]
 fn array_reconstructor(args: &[PyObjectRef]) -> PyResult {
     if args.len() != 4 {
         return Err(PyError::type_error(
