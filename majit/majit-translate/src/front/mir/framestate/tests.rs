@@ -252,7 +252,10 @@ fn loop_repr_merge_kills_absent_header_slots() {
         &[
             Some(LocalValue::One(latch_word)),
             None,
-            Some(LocalValue::ScalarAddress(dead_addr)),
+            Some(LocalValue::ScalarAddress(
+                dead_addr,
+                super::ScalarAddressKind::Raw,
+            )),
         ],
     );
     header

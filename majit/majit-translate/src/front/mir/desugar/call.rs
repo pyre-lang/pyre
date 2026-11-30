@@ -8508,23 +8508,31 @@ impl<'a> Lowering<'a> {
         // every `StringRepr` value; `_handle_stroruni_call` reads that
         // cell (`jtransform.py` `SoU = args[0].concretetype`).
         stamp_rstr_str_ptr_from_pointee(&result_var, &call.dest.ty, self.llbc);
-        // A call returning `&T` / `&mut T` for a primitive `T` yields the
-        // address, not the word `Rvalue::Ref` would have aliased.
-        // `*dest` is then `rewrite_op_raw_load` and `history.getkind` of
-        // the loaded bool / int is `int`. A raw pointer stays on the
+        // A call returning `&mut T` for a primitive `T` of a lowerable
+        // callee, or `&T` / `&mut T` of a host/opaque callee, yields the
+        // address. `*dest` is then `LoadThroughPtr` / `rewrite_op_raw_load`
+        // and `history.getkind` of the loaded bool / int is `int`. A
+        // lowerable shared `&T` of a field is the field word itself
+        // (`call_result_through_ptr_word`). A raw pointer stays on the
         // raw-pointer arm and is not recorded here.
         // The destination local stays bound to the previous value until
         // after copy-in, so `p = f(&mut p)` still reads that value.
         //
-        // A callee the flow space can lower (`deref_base_is_call_result`)
-        // returns an exposed interior (`InteriorPtrRepr` /
-        // `_interior_ptr_type_with_index`). `*dest` is then
-        // `LoadThroughPtr` / `StoreThroughPtr`. Only a host/opaque
-        // result is a raw scalar address.
-        let dest_is_scalar_address = matches!(op_kind, OpKind::Call { .. })
+        // Kind is decided here, once: the dest-local primitive case of
+        // `call_result_through_ptr_word`. Exclusive `&mut T` of a
+        // lowerable callee is exposed interior (`InteriorPtrRepr` /
+        // `_interior_ptr_type_with_index`). A shared `&T` of a lowerable
+        // callee is the field word (`None`: not a ScalarAddress). A
+        // host/opaque result (`&T` or `&mut T`) is a raw address
+        // (`cast_ptr_to_adr`). Uses read the kind off the binding.
+        let dest_scalar_kind = if matches!(op_kind, OpKind::Call { .. })
             && !tyref_is_raw_pointer(&call.dest.ty, self.llbc)
             && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some()
-            && !self.deref_base_is_call_result(dest_local);
+        {
+            self.dest_scalar_address_kind(dest_local, &call.dest.ty)
+        } else {
+            None
+        };
         // Last-write-wins: a residual Call is not `as_bytes` /
         // `w_str_get_wtf8`.  Those arms mark dest and return above.
         // A STR-view receiver whose dest is still a string or a shared
@@ -9723,12 +9731,12 @@ impl<'a> Lowering<'a> {
         )?;
         let dest_is_cell = self.is_cell_local(dest_local);
         if !dest_is_cell {
-            self.local_var[dest_local] = Some(match slice_next {
-                Some(LocalValue::SliceIter { items, .. }) => LocalValue::SliceIter {
+            self.local_var[dest_local] = Some(match (slice_next, dest_scalar_kind) {
+                (Some(LocalValue::SliceIter { items, .. }), _) => LocalValue::SliceIter {
                     items,
                     index: result_var.clone(),
                 },
-                _ if dest_is_scalar_address => LocalValue::ScalarAddress(result_var.clone()),
+                (_, Some(kind)) => LocalValue::ScalarAddress(result_var.clone(), kind),
                 _ => LocalValue::One(result_var.clone()),
             });
         }

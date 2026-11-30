@@ -2851,7 +2851,7 @@ impl<'a> Lowering<'a> {
                 Some(
                     LocalValue::One(var)
                     | LocalValue::FieldInterior(var, _)
-                    | LocalValue::ScalarAddress(var)
+                    | LocalValue::ScalarAddress(var, _)
                     | LocalValue::ItemAddr(var),
                 ) => var,
                 _ => continue,
@@ -3844,27 +3844,29 @@ impl<'a> Lowering<'a> {
         Ok(false)
     }
 
-    /// Stamp `cast_ptr_to_adr` on the dest binding (`STORE_FAST`). A
-    /// copy inherits the address. `q = &*p` of a live address or of a
-    /// raw primitive pointer is that address (`cast_ptr_to_adr`).
+    /// Stamp `cast_ptr_to_adr` / exposed interior on the dest binding
+    /// (`STORE_FAST`). A copy inherits the address and its kind.
+    /// `q = &*p` of a live address is that address
+    /// (`InteriorPtrRepr.convert_from_to`); of a raw primitive pointer
+    /// it is `cast_ptr_to_adr`.
     fn apply_scalar_address_rvalue(&mut self, dest: usize, rvalue: &Rvalue) -> bool {
         if dest >= self.local_var.len() {
             return false;
         }
         if let Some(src) = whole_local_copy_source(rvalue)
-            && let Some(LocalValue::ScalarAddress(addr)) =
+            && let Some(LocalValue::ScalarAddress(addr, kind)) =
                 self.local_var.get(src).cloned().flatten()
         {
-            self.local_var[dest] = Some(LocalValue::ScalarAddress(addr));
+            self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, kind));
             return true;
         }
         if let Rvalue::Ref { .. } = rvalue
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
         {
-            if let Some(LocalValue::ScalarAddress(addr)) =
+            if let Some(LocalValue::ScalarAddress(addr, kind)) =
                 self.local_var.get(src).cloned().flatten()
             {
-                self.local_var[dest] = Some(LocalValue::ScalarAddress(addr));
+                self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, kind));
                 return true;
             }
             if let Some(place) = borrowed_place_referent(rvalue)
@@ -3875,7 +3877,8 @@ impl<'a> Lowering<'a> {
                     .and_then(Option::as_ref)
                     .and_then(|value| value.one().ok())
             {
-                self.local_var[dest] = Some(LocalValue::ScalarAddress(addr));
+                self.local_var[dest] =
+                    Some(LocalValue::ScalarAddress(addr, ScalarAddressKind::Raw));
                 return true;
             }
         }

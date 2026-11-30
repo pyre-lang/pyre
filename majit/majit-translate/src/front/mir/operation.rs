@@ -2964,6 +2964,31 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// Dest-local primitive case of [`Self::call_result_through_ptr_word`].
+    /// Evaluated once at the Call dest; later uses read the binding.
+    ///
+    /// Exclusive `&mut T` of a callee the flow space lowers
+    /// (`deref_base_is_call_result`) is `Interior` (`InteriorPtrRepr` /
+    /// `_interior_ptr_type_with_index`). A shared `&T` of that callee is
+    /// the field word itself (`None`: not a ScalarAddress; `*dest` is the
+    /// word). A host/opaque callee (`&T` or `&mut T`) is `Raw`
+    /// (`cast_ptr_to_adr`). GC-word dests are outside ScalarAddress.
+    pub(in crate::front::mir) fn dest_scalar_address_kind(
+        &self,
+        dest_local: usize,
+        dest_ty: &TyRef,
+    ) -> Option<ScalarAddressKind> {
+        if self.deref_base_is_call_result(dest_local) {
+            if tyref_is_mut_ref(dest_ty, self.llbc) {
+                Some(ScalarAddressKind::Interior)
+            } else {
+                None
+            }
+        } else {
+            Some(ScalarAddressKind::Raw)
+        }
+    }
+
     /// `*p = v` when `p` is not a field or array reborrow.
     ///
     /// A multi-word pointee is the field-wise move `exchange_deref_aggregate`
@@ -4897,9 +4922,12 @@ impl<'a> Lowering<'a> {
                 }
                 // `&mut *p` of a call-returned `&mut` leaf word is `p`: an
                 // exclusive reborrow keeps the pointer, and only a read of
-                // `*p` loads through it. A shared `&*p` is the field word
-                // itself, like any shared `&T` of a field, so it falls
-                // through to the load.
+                // `*p` loads through it. A ScalarAddress dest already
+                // inherited that pointer in `apply_scalar_address_rvalue`.
+                // This arm is the GC-word / tuple-field case
+                // (`call_result_through_ptr_word`). A shared `&*p` of a
+                // GC word is the field word itself, so it falls through
+                // to the load.
                 if borrow_kind_is_exclusive(&kind)
                     && let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind
                     && name == "Deref"
@@ -10071,42 +10099,57 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// Load the pointee of a `cast_ptr_to_adr` binding (`rewrite_op_raw_load`).
-    /// Uses the address word in `local`, not `resolve_place` of that local.
+    /// Load the pointee of a scalar-address binding. Kind is the one
+    /// stamped on the Call dest: exposed interior is `LoadThroughPtr`,
+    /// a raw address is `rewrite_op_raw_load`. Uses the address word in
+    /// `local`, not `resolve_place` of that local.
     pub(in crate::front::mir) fn scalar_address_value_at_use(
         &mut self,
         mir_bb: usize,
         local: usize,
     ) -> Result<Option<Variable>, LowerError> {
-        if !self.is_scalar_address_local(local) {
+        let Some(kind) = self
+            .local_var
+            .get(local)
+            .and_then(Option::as_ref)
+            .and_then(LocalValue::scalar_address_kind)
+        else {
             return Ok(None);
-        }
+        };
         let Some((item_ty, itemsize, is_item_signed)) = self.scalar_address_pointee_descr(local)
         else {
             return Ok(None);
         };
         let base = self.defined_local(mir_bb, local)?;
         let bb = self.emit_bb(mir_bb);
-        Ok(Some(emit_raw_cell_load(
+        Ok(Some(emit_scalar_address_load(
             &mut self.graph,
             bb,
             base,
             item_ty,
             itemsize,
             is_item_signed,
+            kind,
         )))
     }
 
-    /// Store through a `cast_ptr_to_adr` binding (`rewrite_op_raw_store`).
+    /// Store through a scalar-address binding. Kind is the one stamped
+    /// on the Call dest: exposed interior is `StoreThroughPtr`, a raw
+    /// address is `rewrite_op_raw_store`.
     pub(in crate::front::mir) fn scalar_address_store_at_use(
         &mut self,
         mir_bb: usize,
         local: usize,
         value: LinkArg,
     ) -> Result<bool, LowerError> {
-        if !self.is_scalar_address_local(local) {
+        let Some(kind) = self
+            .local_var
+            .get(local)
+            .and_then(Option::as_ref)
+            .and_then(LocalValue::scalar_address_kind)
+        else {
             return Ok(false);
-        }
+        };
         let Some((item_ty, itemsize, is_item_signed)) = self.scalar_address_pointee_descr(local)
         else {
             return Ok(false);
@@ -10118,7 +10161,7 @@ impl<'a> Lowering<'a> {
             ))
         })?;
         let bb = self.emit_bb(mir_bb);
-        emit_raw_cell_store(
+        emit_scalar_address_store(
             &mut self.graph,
             bb,
             base,
@@ -10126,6 +10169,7 @@ impl<'a> Lowering<'a> {
             item_ty,
             itemsize,
             is_item_signed,
+            kind,
         );
         Ok(true)
     }
@@ -11533,12 +11577,11 @@ impl<'a> Lowering<'a> {
                 // disagrees with its CFG. A reference `Rvalue::Ref` already
                 // aliased is that word, and loading through it would treat
                 // the word as an address — those locals sit on
-                // `atomic_ref_place` and are excluded. A host/opaque call
-                // result is a `LocalValue::ScalarAddress` binding. A
-                // lowerable callee (`deref_base_is_call_result`) returns
-                // an exposed interior (`InteriorPtrRepr`); `*dest` is
-                // `LoadThroughPtr`. `&raw const *p` of an address is not
-                // recorded as an alias.
+                // `atomic_ref_place` and are excluded. A call-returned
+                // `&T` is a `LocalValue::ScalarAddress` binding whose kind
+                // was decided at the Call dest: exposed interior is
+                // `LoadThroughPtr`, a raw address is `RawLoad`. `&raw const
+                // *p` of an address is not recorded as an alias.
                 //
                 // A `TypedItemsBlock` word is `GcArray(Signed|Float)`
                 // `getarrayitem`, the same op [`Self::typed_items_elem_ptr_add`]
@@ -11555,17 +11598,15 @@ impl<'a> Lowering<'a> {
                 // `*base.add(1)`; without this ArrayRead the header alias
                 // is the value itself and the second item never becomes a
                 // Ref.
-                let scalar_address = matches!(
-                    inner.kind,
-                    PlaceKind::Local(local)
-                        if self.is_scalar_address_local(local as usize)
-                );
-                let call_result_interior = matches!(
-                    inner.kind,
-                    PlaceKind::Local(local)
-                        if !tyref_is_raw_pointer(&inner.ty, self.llbc)
-                            && self.deref_base_is_call_result(local as usize)
-                );
+                let scalar_kind = match inner.kind {
+                    PlaceKind::Local(local) => self
+                        .local_var
+                        .get(local as usize)
+                        .and_then(Option::as_ref)
+                        .and_then(LocalValue::scalar_address_kind),
+                    _ => None,
+                };
+                let scalar_address = scalar_kind.is_some();
                 let deref_local = match &inner.kind {
                     PlaceKind::Local(local) => Some(*local as usize),
                     _ => None,
@@ -11718,8 +11759,13 @@ impl<'a> Lowering<'a> {
                     }
                     return Ok(base);
                 }
+                // A ScalarAddress dest already classified at the Call
+                // (`dest_scalar_address_kind`). GC words and tuple/struct
+                // fields of a Call result are not ScalarAddress and stay
+                // on `call_result_through_ptr_word`.
                 if let ProjectionElem::Atom(name) = &elem
                     && name == "Deref"
+                    && !scalar_address
                     && let Some(raw) = self.call_result_through_ptr_word(&inner, &place_ty)
                 {
                     let base = self.resolve_place(mir_bb, *inner)?;
@@ -11741,7 +11787,6 @@ impl<'a> Lowering<'a> {
                     && (tyref_is_raw_pointer(&inner.ty, self.llbc)
                         || tyref_cell_pointer_lltype(&inner.ty, self.llbc).is_some()
                         || scalar_address
-                        || call_result_interior
                         || self
                             .closure_env_cell_address_field_pointee(&inner)
                             .is_some())
@@ -11773,7 +11818,7 @@ impl<'a> Lowering<'a> {
                         crate::model::ConcreteType::Unknown
                     };
                     let loaded = self.graph.alloc_value_var_with_type(loaded_ct);
-                    if call_result_interior {
+                    if scalar_kind == Some(ScalarAddressKind::Interior) {
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(loaded.clone()),
                             kind: OpKind::LoadThroughPtr {
