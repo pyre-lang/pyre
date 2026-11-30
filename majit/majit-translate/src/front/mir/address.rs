@@ -2066,6 +2066,55 @@ impl<'a> Lowering<'a> {
         spills
     }
 
+    /// Residual `&T` / `&mut T` / `*const T` / `*mut T` of a copy scalar
+    /// cannot take a field interior. `jtransform.py` has no
+    /// `rewrite_op_direct_fieldptr`; the JIT rejects `direct_fieldptr`
+    /// (`rbuiltin.py` `rtype_direct_fieldptr` exists for the interpreter
+    /// only). Look-inside (`fun_decl_is_residual` false) and inlined
+    /// `mem::replace` / `swap` / `take` (`is_inlined_mem_exchange_path`)
+    /// stay off this refusal (`residual_scalar_ref_callee`).
+    pub(in crate::front::mir) fn refuse_residual_interior_scalar_ptr(
+        &self,
+        mir_bb: usize,
+        func: &CallFunc,
+        arg_locals: &[Option<usize>],
+    ) -> Result<(), LowerError> {
+        let CallFunc::Regular(reg) = func else {
+            return Ok(());
+        };
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(());
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(());
+        };
+        if !residual_scalar_ref_callee(self.llbc, fd, self.dont_look_inside, &self.oopspec_fns) {
+            return Ok(());
+        }
+        let subst_inputs = call_substituted_inputs(fd, &reg.generics, self.llbc);
+        let inputs = subst_inputs
+            .as_deref()
+            .unwrap_or(fd.signature.inputs.as_slice());
+        for (index, declared) in inputs.iter().enumerate() {
+            let Some(local) = arg_locals.get(index).copied().flatten() else {
+                continue;
+            };
+            if !self.is_field_interior_local(local) {
+                continue;
+            }
+            let residual_ref =
+                declared_residual_scalar_ref(declared, self.llbc, self.gc_struct_ids);
+            let residual_raw = raw_scalar_address_value_type(declared, self.llbc).is_some()
+                || tyref_is_raw_ptr_of_primitive(declared, self.llbc);
+            if residual_ref || residual_raw {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: residual scalar pointer of an interior (direct_fieldptr unsupported by jtransform)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Kind `'r'`: `lltype.GCREF` / `Ptr(GcStruct)`, or a niche
     /// `Option<P>` whose payload is that kind. Nullable `llmemory.GCREF`
     /// is kind `'r'` (`history.py` `getkind`) and cannot hold a

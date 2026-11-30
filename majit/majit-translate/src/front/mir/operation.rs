@@ -1691,6 +1691,12 @@ impl<'a> Lowering<'a> {
         {
             return Ok(());
         }
+        if matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
+            && let Some(local) = inner_local
+            && self.scalar_address_store_at_use(mir_bb, local, value.clone())?
+        {
+            return Ok(());
+        }
         let write_field_inner = match &elem {
             ProjectionElem::Tagged(v) if v.as_object().is_some_and(|m| m.contains_key("Field")) => {
                 Some(clone_place(&inner))
@@ -4029,17 +4035,13 @@ impl<'a> Lowering<'a> {
                     let v = self.resolve_place(mir_bb, inner)?;
                     return Ok((None, v));
                 }
-                // `&mut *p` of a raw pointer is `p` (`cast_ptr_to_adr`).
-                // Produce the address only when construction classified
-                // the dest as that address (`scalar_address_locals`);
-                // otherwise load the pointee (`rewrite_op_raw_load`).
-                // Construction refuses ScalarAddress when emission could
-                // see `p` recorded (`body_assigned_parameters`, multiply
-                // assigned, or `recorded_alias_locals`).
-                if dest_local.is_some_and(|local| self.scalar_address_locals.contains(&local))
-                    && let Some(inner) = self.raw_primitive_deref_inner(&place)
-                {
-                    let v = self.resolve_place(mir_bb, inner)?;
+                // `&mut *p` of a raw address is `p` (`cast_ptr_to_adr`).
+                // Decision is `p`'s current binding: a live ScalarAddress
+                // / raw primitive pointer copies the address; a later
+                // `*q` is `rewrite_op_raw_load`. A recorded slot alias
+                // (`atomic_ref_place`) is not an address.
+                if let Some(inner) = self.current_raw_address_reborrow_inner(&place) {
+                    let v = self.scalar_address_word_of_place(mir_bb, &inner)?;
                     return Ok((None, v));
                 }
                 if let Some(v) = self.try_reborrow_interior_elem(&place)? {
@@ -4129,7 +4131,7 @@ impl<'a> Lowering<'a> {
                 // (`cast_ptr_to_adr`), including a multiply assigned dest.
                 // `*q` is `rewrite_op_raw_load` from that pointer.
                 if let Some(inner) = self.raw_primitive_reborrow_inner(&place) {
-                    let v = self.resolve_place(mir_bb, inner)?;
+                    let v = self.scalar_address_word_of_place(mir_bb, &inner)?;
                     return Ok((None, v));
                 }
                 if !self.place_is_interior_struct_field(&place)
@@ -7639,8 +7641,8 @@ impl<'a> Lowering<'a> {
 
     /// Type-only inner of `&*p` / `&raw *p` when that deref would
     /// `RawLoad` a primitive (`cast_ptr_to_adr`). Does not consult
-    /// `atomic_ref_place`, so construction can classify a deref-only
-    /// `Rvalue::Ref` dest before lowering starts.
+    /// `atomic_ref_place`; [`Self::current_raw_address_reborrow_inner`]
+    /// adds the live-binding gate.
     pub(in crate::front::mir) fn raw_primitive_deref_inner(&self, place: &Place) -> Option<Place> {
         let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
             return None;
@@ -7787,6 +7789,56 @@ impl<'a> Lowering<'a> {
             return None;
         }
         Some(inner)
+    }
+
+    /// Inner of `q = &*p` when `p`'s current binding is a raw scalar
+    /// address (`cast_ptr_to_adr`). A live `atomic_ref_place` alias is
+    /// a slot, not an address. A typed-items accessor Deref is
+    /// `PtrRepr.rtype_getitem` (ArrayRead), not `rewrite_op_raw_load`.
+    pub(in crate::front::mir) fn current_raw_address_reborrow_inner(
+        &self,
+        place: &Place,
+    ) -> Option<Place> {
+        if let Some(inner) = self.raw_primitive_reborrow_inner(place) {
+            if let PlaceKind::Local(local) = inner.kind
+                && raw_ptr_typed_items_element(&inner.ty, self.llbc, self.struct_fields).is_some()
+                && base_traces_to_typed_items_block_accessor(self.body, local as usize, self.llbc)
+            {
+                return None;
+            }
+            return Some(inner);
+        }
+        let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
+            return None;
+        };
+        if name != "Deref" {
+            return None;
+        }
+        let PlaceKind::Local(local) = inner.kind else {
+            return None;
+        };
+        let local = local as usize;
+        if !self.is_scalar_address_local(local)
+            || self.atomic_ref_place.contains_key(&local)
+            || function_local_primitive_cell_descr(&place.ty, self.llbc).is_none()
+        {
+            return None;
+        }
+        Some(clone_place(inner))
+    }
+
+    /// Address word of a ScalarAddress local, else `resolve_place`.
+    fn scalar_address_word_of_place(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Variable, LowerError> {
+        if let PlaceKind::Local(local) = place.kind
+            && self.is_scalar_address_local(local as usize)
+        {
+            return self.defined_local(mir_bb, local as usize);
+        }
+        self.resolve_place(mir_bb, clone_place(place))
     }
 
     /// Whether `&<place>` / `&raw [mut] <place>` takes the address of a
@@ -9005,6 +9057,74 @@ impl<'a> Lowering<'a> {
         Ok(Some(res))
     }
 
+    fn scalar_address_pointee_descr(&self, local: usize) -> Option<(ValueType, usize, bool)> {
+        let ty = self.mir_local_ty(local)?;
+        if let Some(descr) = function_local_primitive_cell_descr(&ty, self.llbc) {
+            return Some(descr);
+        }
+        let pointee = tyref_peel_one_ref_node(&ty, self.llbc)?;
+        function_local_primitive_cell_descr(&TyRef::Other(pointee.clone().into()), self.llbc)
+    }
+
+    /// Load the pointee of a `cast_ptr_to_adr` binding (`rewrite_op_raw_load`).
+    /// Uses the address word in `local`, not `resolve_place` of that local.
+    pub(in crate::front::mir) fn scalar_address_value_at_use(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+    ) -> Result<Option<Variable>, LowerError> {
+        if !self.is_scalar_address_local(local) {
+            return Ok(None);
+        }
+        let Some((item_ty, itemsize, is_item_signed)) = self.scalar_address_pointee_descr(local)
+        else {
+            return Ok(None);
+        };
+        let base = self.defined_local(mir_bb, local)?;
+        let bb = self.emit_bb(mir_bb);
+        Ok(Some(emit_raw_cell_load(
+            &mut self.graph,
+            bb,
+            base,
+            item_ty,
+            itemsize,
+            is_item_signed,
+        )))
+    }
+
+    /// Store through a `cast_ptr_to_adr` binding (`rewrite_op_raw_store`).
+    pub(in crate::front::mir) fn scalar_address_store_at_use(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        value: LinkArg,
+    ) -> Result<bool, LowerError> {
+        if !self.is_scalar_address_local(local) {
+            return Ok(false);
+        }
+        let Some((item_ty, itemsize, is_item_signed)) = self.scalar_address_pointee_descr(local)
+        else {
+            return Ok(false);
+        };
+        let base = self.defined_local(mir_bb, local)?;
+        let value = value.as_variable().cloned().ok_or_else(|| {
+            LowerError::Schema(format!(
+                "bb{mir_bb}: scalar-address store of a constant through local {local}"
+            ))
+        })?;
+        let bb = self.emit_bb(mir_bb);
+        emit_raw_cell_store(
+            &mut self.graph,
+            bb,
+            base,
+            value,
+            item_ty,
+            itemsize,
+            is_item_signed,
+        );
+        Ok(true)
+    }
+
     /// `InteriorPtrRepr.rtype_setattr` at a use: setfield on the owner
     /// Variable in `local`.
     pub(in crate::front::mir) fn field_interior_store_at_use(
@@ -9504,6 +9624,13 @@ impl<'a> Lowering<'a> {
                 .ok_or_else(|| {
                     LowerError::Unsupported(format!(
                         "bb{mir_bb}: field-interior local {i} lost its owner"
+                    ))
+                }),
+            PlaceKind::Local(i) if self.is_scalar_address_local(i as usize) => self
+                .scalar_address_value_at_use(mir_bb, i as usize)?
+                .ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "bb{mir_bb}: scalar-address local {i} lost its pointee"
                     ))
                 }),
             PlaceKind::Local(i) => self
@@ -10326,6 +10453,9 @@ impl<'a> Lowering<'a> {
                     if let Some(value) = self.field_interior_value_at_use(mir_bb, local)? {
                         return Ok(value);
                     }
+                    if let Some(value) = self.scalar_address_value_at_use(mir_bb, local)? {
+                        return Ok(value);
+                    }
                     if let Some(recorded) = self.atomic_ref_place.get(&local).cloned() {
                         // Const byte-string STR: `&s` aliases the Constant
                         // (`rstr.py` `ll_stritem_nonneg`). Peeling to the
@@ -10368,7 +10498,7 @@ impl<'a> Lowering<'a> {
                 // aliased is that word, and loading through it would treat
                 // the word as an address — those locals sit on
                 // `atomic_ref_place` and are excluded. A call result is not
-                // that alias: it is recorded on `scalar_address_locals`.
+                // that alias: it is a `LocalValue::ScalarAddress` binding.
                 // `&raw const *p` of an address is not recorded as an alias.
                 //
                 // A `TypedItemsBlock` word is `GcArray(Signed|Float)`
@@ -10389,7 +10519,7 @@ impl<'a> Lowering<'a> {
                 let scalar_address = matches!(
                     inner.kind,
                     PlaceKind::Local(local)
-                        if self.scalar_address_locals.contains(&(local as usize))
+                        if self.is_scalar_address_local(local as usize)
                 );
                 let call_result_scalar_address = matches!(
                     inner.kind,
@@ -10561,7 +10691,11 @@ impl<'a> Lowering<'a> {
                     && let Some((item_ty, itemsize, is_item_signed)) =
                         function_local_primitive_cell_descr(&place_ty, self.llbc, self.gc_struct_ids)
                 {
-                    let base = self.resolve_place(mir_bb, *inner)?;
+                    let base = if let Some(local) = deref_local.filter(|_| scalar_address) {
+                        self.defined_local(mir_bb, local)?
+                    } else {
+                        self.resolve_place(mir_bb, *inner)?
+                    };
                     let bb_id = self.emit_bb(mir_bb);
                     // Integer pointee (`u8` window byte, `CCHARP`) is `CHAR`.
                     // `Unknown` banks as `'r'` and `rewrite_op_raw_load`

@@ -87,9 +87,6 @@ impl<'a> Lowering<'a> {
                 )));
             }
         };
-        if self.is_field_interior_local(dest_local) {
-            return Err(self.interior_convert_from_to_error(mir_bb, dest_local));
-        }
         self.clear_atomic_slots(dest_local);
         // A declared-Never callee (`assert_failed`, `panic_fmt`, a
         // `-> !` helper) is a Rust abort. Upstream that is `ll_assert`
@@ -591,6 +588,7 @@ impl<'a> Lowering<'a> {
                 Operand::Const(_) => None,
             })
             .collect();
+        self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
         let arg_operands = call.args.clone();
@@ -8415,14 +8413,9 @@ impl<'a> Lowering<'a> {
         // raw-pointer arm and is not recorded here.
         // The destination local stays bound to the previous value until
         // after copy-in, so `p = f(&mut p)` still reads that value.
-        if matches!(op_kind, OpKind::Call { .. })
-            && !self.multi_assigned_locals.contains(&dest_local)
+        let dest_is_scalar_address = matches!(op_kind, OpKind::Call { .. })
             && !tyref_is_raw_pointer(&call.dest.ty, self.llbc)
-            && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some()
-            && !self.scalar_address_locals.contains(&dest_local)
-        {
-            self.scalar_address_locals.push(dest_local);
-        }
+            && tyref_scalar_pointee_value_type(&call.dest.ty, self.llbc).is_some();
         // Last-write-wins: a residual Call is not `as_bytes` /
         // `w_str_get_wtf8`.  Those arms mark dest and return above.
         // A STR-view receiver whose dest is still a string or a shared
@@ -9626,6 +9619,7 @@ impl<'a> Lowering<'a> {
                     items,
                     index: result_var.clone(),
                 },
+                _ if dest_is_scalar_address => LocalValue::ScalarAddress(result_var.clone()),
                 _ => LocalValue::One(result_var.clone()),
             });
         }
