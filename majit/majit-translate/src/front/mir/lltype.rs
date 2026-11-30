@@ -1948,6 +1948,12 @@ pub(in crate::front::mir) fn input_param_value_type(
     is_first_param: bool,
     tombstoned_leaves: &std::collections::HashSet<String>,
 ) -> ValueType {
+    // One-level `&mut bool` / raw `*bool` / raw `*GCREF`: the address of
+    // the cell (`rffi.py` `CArrayPtr`), not the scalar pointee. `getkind`
+    // of that raw Ptr is `'int'`.
+    if tyref_cell_pointer_lltype(local_ty, llbc).is_some() {
+        return ValueType::Int;
+    }
     if matches!(ty, ValueType::Ref(None))
         && tyref_is_void_zst(local_ty, llbc)
         && !tyref_keeps_empty_class_instance(local_ty, llbc, tombstoned_leaves)
@@ -7456,6 +7462,12 @@ pub(in crate::front::mir) fn tyref_is_one_word_str_view(ty: &TyRef, llbc: &Llbc)
     node_is_string_value(node, llbc)
 }
 
+enum ByValueStructShape<'l> {
+    Struct(&'l TypeDecl),
+    NotInline,
+    Unknown,
+}
+
 /// A field type that is itself an inlined `lltype.Struct`, not a pointer
 /// word and not a type the rtyper already represents as one value.
 ///
@@ -7474,6 +7486,9 @@ pub(in crate::front::mir) fn tyref_is_one_word_str_view(ty: &TyRef, llbc: &Llbc)
 /// `PyreDecodeContext.pos_delta` is one
 /// `getfield(PyreDecodeContext, "pos_delta")`. A `repr(transparent)` scalar wrapper
 /// is that word ([`tyref_transparent_inner_value_type`]); copying its fields would getattr them on Integer and `getfield_raw_r` a marker.
+///
+/// Maps the tri-state classifier back to `Option`: both proven
+/// non-struct and unresolved stay `None`.
 pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
     ty: &TyRef,
     llbc: &'l Llbc,
@@ -7482,27 +7497,80 @@ pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<&'l TypeDecl> {
-    let node = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
-    let obj = node.as_object()?;
+    match tyref_by_value_struct_shape(
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    ) {
+        ByValueStructShape::Struct(td) => Some(td),
+        ByValueStructShape::NotInline | ByValueStructShape::Unknown => None,
+    }
+}
+
+fn tyref_by_value_struct_shape<'l>(
+    ty: &TyRef,
+    llbc: &'l Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> ByValueStructShape<'l> {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return ByValueStructShape::Unknown;
+    };
+    let Some(obj) = node.as_object() else {
+        return ByValueStructShape::Unknown;
+    };
     if obj.contains_key("Ref") || obj.contains_key("RawPtr") {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     if type_node_is_thin_box(node, llbc) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
-    let id = adt_node_def_id(node)?;
-    let td = llbc.type_by_id(id)?;
+    if !obj.contains_key("Adt") {
+        // Only a recognized non-struct kind proves absence
+        // (`lltype.Struct._first_struct` inspects a concrete field type).
+        // `TypeVar`, `TraitType`, `DynTrait` and any other kind leave the
+        // shape unresolved.
+        return if [
+            "Scalar", "Literal", "Never", "FnPtr", "FnDef", "Array", "Slice",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+        {
+            ByValueStructShape::NotInline
+        } else {
+            ByValueStructShape::Unknown
+        };
+    }
+    let Some(id) = adt_node_def_id(node) else {
+        let builtin = obj
+            .get("Adt")
+            .and_then(|v| v.as_object())
+            .and_then(|adt| adt.get("builtin"))
+            .and_then(|v| v.as_str());
+        return match builtin {
+            Some(b) if b != "Box" => ByValueStructShape::NotInline,
+            _ => ByValueStructShape::Unknown,
+        };
+    };
+    let Some(td) = llbc.type_by_id(id) else {
+        return ByValueStructShape::Unknown;
+    };
     if type_decl_is_builtin_adt(td) || type_decl_is_closure_env(td) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     if td.item_meta.name_path_str() == "alloc::boxed::Box" {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     // `Cell<T>` / `UnsafeCell<T>` are the slot, not a nested RPython
     // struct (`nestedscope.py CellFamily.ever_mutated`). Expanding the
     // payload as `{field}.value` misses fielddescrof.
     if tyref_is_unsafecell(ty, llbc) || tyref_is_std_cell(ty, llbc) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     let path = td.item_meta.name_path();
     if path == "cell::Cell"
@@ -7510,13 +7578,13 @@ pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
         || path.ends_with("::UnsafeCell")
         || path.ends_with("::cell::Cell")
     {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     if !matches!(td.kind, TypeDeclKind::Struct(_)) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     if field_ty_is_inline_vec(ty, llbc) || tyref_is_string_value(ty, llbc) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     if transparent_handle_field_spelling(
         ty,
@@ -7527,10 +7595,10 @@ pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
     )
     .is_some()
     {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     if tyref_one_word_handle_payload_field(ty, llbc, tombstoned).is_some() {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     // A GC handle is one pointer word (`gc_ref_pointer`). `all_fielddescrs`
     // does not recurse into Ptr; `InstanceRepr.setfield` writes one field.
@@ -7548,7 +7616,7 @@ pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
         raw_alloc_flavor_structs,
         struct_fields,
     ) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     // One integer word is not an inlined STRUCT. `getcalldescr` reads
     // that lltype off the value (`call.py`); leaf-copy would GETFIELD
@@ -7556,7 +7624,7 @@ pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
     if let TypeDeclKind::Struct(fields) = &td.kind
         && integer_newtype_inner_field(td, fields, llbc, gc_struct_ids).is_some()
     {
-        return None;
+        return ByValueStructShape::NotInline;
     }
     // A transparent wrapper over a scalar is that scalar's one-word field
     // (`lltype.py` has no substruct for it), so it is not an inlined struct.
@@ -7571,9 +7639,9 @@ pub(in crate::front::mir) fn tyref_by_value_struct_decl<'l>(
         ),
         Some(ValueType::Int | ValueType::Unsigned | ValueType::Bool | ValueType::Float)
     ) {
-        return None;
+        return ByValueStructShape::NotInline;
     }
-    Some(td)
+    ByValueStructShape::Struct(td)
 }
 
 /// By-value ADT after leaving `Ref` and `RawPtr` in place.
@@ -7999,9 +8067,10 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
 
 /// Leaves of `owner.field` when that field is an inlined by-value struct.
 ///
-/// `None` keeps the existing one-word copy.  `Some` is whether `field` sits
-/// at offset 0 in `owner`, plus declaration-order leaves relative to the
+/// `NotInline` keeps the existing one-word copy. `Inline` is whether `field`
+/// sits at offset 0 in `owner`, plus declaration-order leaves relative to the
 /// inner owner (`collect_by_value_struct_leaves` on the nested decl).
+/// Missing owner, field, or type information is `Unknown`, not absence.
 /// `typeptr`-like header words are ordinary leaves: this is a copy of an
 /// existing value, not an allocation. A deeper by-value sub-struct's
 /// leaves peel leading offset-0 hops (`nest_inline_leaf`).
@@ -8013,35 +8082,65 @@ pub(in crate::front::mir) fn inline_struct_field_leaves(
     field_name: &str,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
-) -> Option<crate::model::InlineStructExpansion> {
-    let td = type_decl_by_owner_root(llbc, owner)?;
-    let TypeDeclKind::Struct(fields) = &td.kind else {
-        return None;
+) -> crate::model::InlineFieldShape {
+    let Some(td) = type_decl_by_owner_root(llbc, owner) else {
+        return crate::model::InlineFieldShape::Unknown;
     };
-    let (field_idx, field) = fields
+    let TypeDeclKind::Struct(fields) = &td.kind else {
+        return crate::model::InlineFieldShape::Unknown;
+    };
+    let Some((field_idx, field)) = fields
         .iter()
         .enumerate()
-        .find(|(_, f)| f.name.as_deref() == Some(field_name))?;
-    let nested = tyref_by_value_struct_decl(
+        .find(|(_, f)| f.name.as_deref() == Some(field_name))
+    else {
+        return crate::model::InlineFieldShape::Unknown;
+    };
+    // A pointer field is one word whatever its pointee's generic arguments
+    // (`lltype.Ptr`); only a by-value field can hide an inline struct.
+    let is_pointer_word = tyref_node(&field.ty, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .is_some_and(|node| {
+            node.as_object()
+                .is_some_and(|o| o.contains_key("Ref") || o.contains_key("RawPtr"))
+                || type_node_is_thin_box(node, llbc)
+        });
+    // The declaration's field type is not substituted with the owner's
+    // generic arguments; a type variable in a by-value field leaves the
+    // shape unknown.
+    if !is_pointer_word && super::tyref_mentions_typevar(&field.ty, llbc) {
+        return crate::model::InlineFieldShape::Unknown;
+    }
+    match tyref_by_value_struct_shape(
         &field.ty,
         llbc,
         tombstoned,
         gc_struct_ids,
         raw_alloc_flavor_structs,
         struct_fields,
-    )?;
-    Some(crate::model::InlineStructExpansion {
-        at_offset_zero: type_decl_struct_field_offset(td, llbc, field_idx) == Some(0),
-        leaves: collect_by_value_struct_leaves(
-            nested,
-            &field.ty,
-            llbc,
-            tombstoned,
-            gc_struct_ids,
-            raw_alloc_flavor_structs,
-            struct_fields,
-        ),
-    })
+    ) {
+        ByValueStructShape::NotInline => crate::model::InlineFieldShape::NotInline,
+        ByValueStructShape::Unknown => crate::model::InlineFieldShape::Unknown,
+        ByValueStructShape::Struct(nested) => {
+            let offset_zero = match type_decl_struct_field_offset(td, llbc, field_idx) {
+                Some(0) => Some(true),
+                Some(_) => Some(false),
+                None => None,
+            };
+            crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
+                offset_zero,
+                leaves: collect_by_value_struct_leaves(
+                    nested,
+                    &field.ty,
+                    llbc,
+                    tombstoned,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                ),
+            })
+        }
+    }
 }
 
 /// Whether the pointee of exactly one raw-pointer layer is a string-family
@@ -11104,6 +11203,15 @@ pub(in crate::front::mir) fn stamp_raw_u8_ccharp(var: &Variable, ty: &TyRef, llb
     stamp_raw_c_void_ptr(var, ty, llbc);
 }
 
+/// Stamp a one-level bool / GCREF cell pointer `CArrayPtr(T)`
+/// (`rffi.py` `CArrayPtr`). The producing op is Int-banked
+/// (`getkind` of a raw Ptr).
+pub(in crate::front::mir) fn stamp_cell_pointer(var: &Variable, ty: &TyRef, llbc: &Llbc) {
+    if let Some(llty) = tyref_cell_pointer_lltype(ty, llbc) {
+        var.set_concretetype(Some(llty));
+    }
+}
+
 /// Stamp a raw `void *` / `void **` cell (`rffi.py` `VOIDP` / `VOIDPP`).
 pub(in crate::front::mir) fn stamp_raw_c_void_ptr(var: &Variable, ty: &TyRef, llbc: &Llbc) {
     use crate::translator::rtyper::lltypesystem::rffi::{VOIDP, VOIDPP};
@@ -11277,6 +11385,12 @@ fn fn_ptr_tyref_to_lltype(
     {
         return GCREF.clone();
     }
+    // A one-level pointer to `bool` or to the GCREF word is
+    // `rffi.CArrayPtr(T)` (`rffi.py` `CArrayPtr`). Same classifier as
+    // the producer (`tyref_cell_pointer_lltype`).
+    if let Some(t) = tyref_cell_pointer_lltype(ty, llbc) {
+        return t;
+    }
     // A one-level pointer to a named class is `rclass.OBJECTPTR`
     // (`SomePtr.call` takes a `SomeInstance` argument as that pointer).
     // `tyref_to_value_type` paints an unharvested fieldless struct as
@@ -11286,31 +11400,10 @@ fn fn_ptr_tyref_to_lltype(
         && let Some(pointee) = one_level_pointer_pointee(node, llbc)
     {
         let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
-        // `*mut GCREF` is a root slot (`tyref_is_gcref_spelling` of the
-        // pointer is false: two levels onto GCREFOpaque). The call site
-        // annotates that slot as GCREF (`is_gcref_type_spelling` peels
-        // prefixes). `valuetype_to_lltype(Ref)` would paint OBJECTPTR
-        // and `SomePtr.call` would reject the GCREF argument.
-        // `*mut GcRef` is the same word (`majit_ir::GcRef`).
-        if fn_ptr_pointee_is_gcref(pointee, llbc) {
-            return GCREF.clone();
-        }
         if let Some(root) = adt_node_class_root_with(pointee, llbc, no_tombstoned_leaves()) {
             if !crate::annotator::bookkeeper::is_gcref_type_spelling(&root) {
                 return OBJECTPTR.clone();
             }
-        }
-        // `*mut bool` is a primitive slot address (`SomeInteger` /
-        // Signed at the call site). `valuetype_to_lltype` of `Ref` would
-        // paint it `OBJECTPTR` and `SomePtr.call` would reject the
-        // Signed argument (`lltype.py` `_func` arg equality).
-        if pointee
-            .as_object()
-            .and_then(|o| o.get("Scalar"))
-            .and_then(scalar_value_type)
-            == Some(crate::model::ValueType::Bool)
-        {
-            return LowLevelType::Signed;
         }
     }
     let inputs = value_type_inputs(llbc);
@@ -11323,6 +11416,68 @@ fn fn_ptr_tyref_to_lltype(
         struct_fields,
     ))
     .unwrap_or_else(|| OBJECTPTR.clone())
+}
+
+/// One-level pointer or reference to `bool` or to the GCREF word
+/// (`rffi.py` `CArrayPtr`). Shared by fn-pointer formals
+/// (`fn_ptr_tyref_to_lltype`) and the producer (parameter typing,
+/// `Rvalue::Ref` / `Rvalue::RawPtr` of a cell). The GCREF word itself
+/// (`tyref_is_gcref_spelling`) is not a cell pointer.
+pub(in crate::front::mir) fn tyref_cell_pointer_lltype(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+    use crate::translator::rtyper::lltypesystem::rffi::CArrayPtr;
+    if tyref_is_gcref_spelling(ty, llbc) {
+        return None;
+    }
+    let node = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
+    let obj = node.as_object()?;
+    // `&mut bool` and raw `*bool` / `*GCREF` only (`rffi.py` `CArrayPtr`).
+    // A shared `&bool` is the scalar (`lltype.Ptr` has no primitive
+    // pointee) and `&mut GCREF` is the managed `MutRef` cell.
+    let (pointee, is_ref) = if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array)
+    {
+        if arr.get(2).and_then(serde_json::Value::as_str) != Some("Mut") {
+            return None;
+        }
+        (arr.get(1)?, true)
+    } else if let Some(arr) = obj.get("RawPtr").and_then(serde_json::Value::as_array) {
+        (arr.first()?, false)
+    } else {
+        return None;
+    };
+    let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
+    if fn_ptr_pointee_is_gcref(pointee, llbc) {
+        return (!is_ref).then(|| CArrayPtr(GCREF.clone()));
+    }
+    if pointee
+        .as_object()
+        .and_then(|o| o.get("Scalar"))
+        .and_then(scalar_value_type)
+        == Some(crate::model::ValueType::Bool)
+    {
+        return Some(CArrayPtr(LowLevelType::Bool));
+    }
+    None
+}
+
+/// Canonical `class_root` of [`tyref_cell_pointer_lltype`]: `"*mut bool"`
+/// or `"*mut GCREF"`, the spellings `fn_ptr_cell_pointer_lltype`
+/// recognizes. `tyref_to_ast_string` strips `Ref`.
+pub(in crate::front::mir) fn tyref_cell_pointer_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<String> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    use crate::translator::rtyper::lltypesystem::rffi::CArrayPtr;
+    let ptr = tyref_cell_pointer_lltype(ty, llbc)?;
+    if ptr == CArrayPtr(LowLevelType::Bool) {
+        Some("*mut bool".to_string())
+    } else {
+        Some("*mut GCREF".to_string())
+    }
 }
 
 /// Pointee of a one-level pointer that is the GCREF word: `*mut GCREFOpaque`,
@@ -14290,11 +14445,18 @@ pub(in crate::front::mir) fn json_ty_raw_store_descr(
     }
     let size = json_ty_literal_byte_size(node)? as usize;
     let lit = node.as_object()?.get("Scalar")?;
-    if matches!(lit.as_str(), Some("Bool" | "Char")) {
+    // `rbool.py` `BoolRepr` (`lltype.Bool`): keep the one-byte cell, type the element Bool.
+    if lit.as_str() == Some("Bool") {
+        return Some((ValueType::Bool, size, false));
+    }
+    if lit.as_str() == Some("Char") {
         return Some((ValueType::Int, size, false));
     }
     let lit = lit.as_object()?;
-    if lit.contains_key("Bool") || lit.contains_key("Char") {
+    if lit.contains_key("Bool") {
+        return Some((ValueType::Bool, size, false));
+    }
+    if lit.contains_key("Char") {
         return Some((ValueType::Int, size, false));
     }
     if let Some(int) = lit.get("Integer").and_then(serde_json::Value::as_object) {
@@ -17984,6 +18146,10 @@ pub(in crate::front::mir) fn field_row_lltype(
     let t = ty.trim();
     if t.starts_with("??") {
         return None;
+    }
+    // rffi.py `CArrayPtr`; same row `project_struct_field_type` annotates.
+    if let Some(llty) = crate::annotator::bookkeeper::fn_ptr_cell_pointer_lltype(t) {
+        return Some(llty);
     }
     // Fat `&[T]` / `&str` / `&dyn Trait` (`fat_ptr_layout::spelling_is_fat_ptr`,
     // the same unsized-pointee walk `tyref_is_fat_ref` uses on a TyRef).
