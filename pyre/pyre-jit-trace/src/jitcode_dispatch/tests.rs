@@ -35732,3 +35732,68 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
         "parked send_ex caller boxes follow replace_box",
     );
 }
+
+/// `try_walker_specialize_frame_lineno` non-owned arm: a receiver that is a
+/// frame but not the executing virtualizable must force through
+/// `walker_nonstandard_virtualizable` (`pyjitpl.py opimpl_getfield_vable_i` ->
+/// `_nonstandard_virtualizable` -> `emit_force_virtualizable`) before
+/// `GETFIELD_GC_I` of `last_instr`. Class guards alone leave the heap word
+/// stale when the live coordinate sits in another compiled frame's
+/// virtualizable boxes.
+#[test]
+fn frame_lineno_non_owned_arm_forces_before_last_instr_getfield() {
+    use crate::state::ConcreteValue;
+    use pyre_interpreter::compile_exec;
+
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+    let code = compile_exec("None").expect("test code should compile");
+    let mut frame = pyre_interpreter::pyframe::PyFrame::new(code).expect("frame allocation");
+    frame.last_instr = 6;
+    let frame_ptr = (&mut *frame) as *mut pyre_interpreter::PyFrame as usize;
+    let _restore = [RestoreConstPtr::intern(frame_ptr)];
+
+    let mut tc = fresh_trace_ctx();
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    tc.install_virtualizable_info(info);
+    let obj = tc.const_ref(frame_ptr as i64);
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+        super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "f_lineno", 0, 'r')
+            .expect("fold")
+    });
+    assert_eq!(
+        folded,
+        Some(()),
+        "non-owned f_lineno fold must accept a live frame that is not the executing virtualizable"
+    );
+
+    let last_instr_descr = crate::descr::pyframe_next_instr_descr();
+    let token_descr = crate::descr::pyframe_vable_token_descr();
+    let ops = tc.ops();
+    let getfield_i = ops.iter().position(|op| {
+        op.opcode == majit_ir::OpCode::GetfieldGcI
+            && op
+                .getdescr()
+                .is_some_and(|d| std::sync::Arc::ptr_eq(&d, &last_instr_descr))
+    });
+    let getfield_i = getfield_i.expect("non-owned arm records GETFIELD_GC_I of last_instr");
+    let token_getfield = ops.iter().position(|op| {
+        op.opcode == majit_ir::OpCode::GetfieldGcR
+            && op
+                .getdescr()
+                .is_some_and(|d| std::sync::Arc::ptr_eq(&d, &token_descr))
+    });
+    let token_getfield =
+        token_getfield.expect("emit_force_virtualizable records GETFIELD_GC_R of vable_token");
+    let cond_call = ops
+        .iter()
+        .position(|op| op.opcode == majit_ir::OpCode::CondCallN);
+    let cond_call = cond_call.expect("emit_force_virtualizable records COND_CALL");
+    assert!(
+        token_getfield < cond_call && cond_call < getfield_i,
+        "force (token GETFIELD_GC_R then COND_CALL) must precede GETFIELD_GC_I of last_instr; \
+         token={token_getfield} cond_call={cond_call} last_instr={getfield_i}"
+    );
+}

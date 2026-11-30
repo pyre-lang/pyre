@@ -1299,12 +1299,14 @@ pub unsafe fn w_range_iter(obj: PyObjectRef) -> PyObjectRef {
             }
             return w_range_iter_step_one_new(start, end);
         }
-        // [3.14-spec] one-past overflow gate. `W_Range.descr_iter` returns
+        // [3.15-spec] one-past overflow gate. `W_Range.descr_iter` returns
         // `W_IntRangeIterator(space, start, length, step)` with no one-past
         // check. `rangeobject.c range_iter` falls back to the long iterator
         // when `start + len*step` overflows: `type(iter(range(sys.maxsize-5,
-        // sys.maxsize, 10))).__name__` is `longrange_iterator` on 3.14.6 and
-        // `range_iterator` on pypy3 (measured). `functional.py` `W_Range` /
+        // sys.maxsize, 10))).__name__` is `longrange_iterator` on 3.15.2 and
+        // `range_iterator` on pypy3 (measured); `range(sys.maxsize-10,
+        // sys.maxsize, 10)`, whose one-past value is representable, measures
+        // the same on both. `functional.py` `W_Range` /
         // `W_IntRangeIterator` carry no load-bearing `@jit.*` or
         // `_immutable_fields_`.
         // Copy `rangeobject.c range_iter`: empty length stays word; else

@@ -1594,13 +1594,31 @@ fn try_walker_specialize_frame_lineno<Sym: WalkSym>(
             if !walker_guard_frame_attr_receiver(ctx, op_pc, obj, concrete_obj)? {
                 return Ok(None);
             }
+            // `pyjitpl.py opimpl_getfield_vable_i` -> `_nonstandard_virtualizable`
+            // -> `emit_force_virtualizable` before `opimpl_getfield_gc_i`. Class
+            // guards prove the receiver is a frame; they do not prove it is not
+            // some other compiled frame's virtualizable whose `last_instr`
+            // currently lives in virtualizable boxes, so the heap word can be
+            // stale. The neighbouring `f_locals` arm records the same force
+            // through `walker_nonstandard_virtualizable` and declines when that
+            // cannot be recorded.
+            let Some(info) = ctx.trace_ctx.virtualizable_info().cloned() else {
+                return Ok(None);
+            };
+            let Some(last_instr_index) = info.static_field_index_by_name("last_instr") else {
+                return Ok(None);
+            };
+            let fielddescr = info.static_field_descr(last_instr_index);
+            let nonstandard = vable_ops::with_replace_frames(ctx, |ctx| {
+                vable_ops::walker_nonstandard_virtualizable(ctx, op_pc, obj, &fielddescr)
+            })?;
+            if !nonstandard {
+                return Ok(None);
+            }
+            let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
             let last_instr =
                 unsafe { (*(concrete_obj as *const pyre_interpreter::PyFrame)).last_instr };
-            let last_instr_op = crate::state::opimpl_getfield_gc_i(
-                ctx.trace_ctx,
-                obj,
-                crate::descr::pyframe_next_instr_descr(),
-            );
+            let last_instr_op = crate::state::opimpl_getfield_gc_i(ctx.trace_ctx, obj, fielddescr);
             ctx.trace_ctx
                 .set_opref_concrete(last_instr_op, majit_ir::Value::Int(last_instr as i64));
             last_instr_op
