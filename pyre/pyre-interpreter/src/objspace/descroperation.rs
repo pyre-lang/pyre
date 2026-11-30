@@ -1612,9 +1612,7 @@ fn alloc_result_bigint(value: BigInt, collecting: bool) -> i64 {
 /// deopts.
 fn bigint_floordiv_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     if pyre_object::longobject::jit_bigint_sign_i64(b) == 0 {
-        crate::runtime_ops::jit_publish_exception(
-            PyError::zero_division(ZERO_DIVISION_MSG).to_exc_object(),
-        );
+        crate::runtime_ops::jit_publish_residual_error(PyError::zero_division(ZERO_DIVISION_MSG));
         return 0;
     }
     // rbigint.floordiv → _divmod, returning the quotient half (rbigint.py).
@@ -1626,9 +1624,7 @@ fn bigint_floordiv_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
 
 fn bigint_mod_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     if pyre_object::longobject::jit_bigint_sign_i64(b) == 0 {
-        crate::runtime_ops::jit_publish_exception(
-            PyError::zero_division(ZERO_DIVISION_MSG).to_exc_object(),
-        );
+        crate::runtime_ops::jit_publish_residual_error(PyError::zero_division(ZERO_DIVISION_MSG));
         return 0;
     }
     let selfsign = pyre_object::longobject::jit_bigint_sign_i64(a);
@@ -1650,9 +1646,9 @@ fn bigint_mod_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
 
 fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     if pyre_object::longobject::jit_bigint_sign_i64(b) < 0 {
-        crate::runtime_ops::jit_publish_exception(
-            PyError::value_error("negative shift count").to_exc_object(),
-        );
+        crate::runtime_ops::jit_publish_residual_error(PyError::value_error(
+            "negative shift count",
+        ));
         return 0;
     }
     // `rbigint.toint()` is a *signed* machine int (i64), so a count above
@@ -1663,9 +1659,9 @@ fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
         if pyre_object::longobject::jit_bigint_sign_i64(a) == 0 {
             return a as *const BigInt as i64;
         }
-        crate::runtime_ops::jit_publish_exception(
-            PyError::overflow_error("shift count too large").to_exc_object(),
-        );
+        crate::runtime_ops::jit_publish_residual_error(PyError::overflow_error(
+            "shift count too large",
+        ));
         return 0;
     };
     if shift == 0 || pyre_object::longobject::jit_bigint_sign_i64(a) == 0 {
@@ -1674,7 +1670,7 @@ fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     match bigint_lshift(a, shift) {
         Ok(value) => alloc_result_bigint(value, collecting),
         Err(majit_rlib::rbigint::RBigIntError::Memory) => {
-            crate::runtime_ops::jit_publish_exception(PyError::memory_error("").to_exc_object());
+            crate::runtime_ops::jit_publish_residual_error(PyError::memory_error(""));
             0
         }
         Err(_) => unreachable!("shift sign/range was validated above"),
@@ -1683,9 +1679,9 @@ fn bigint_lshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
 
 fn bigint_rshift_core(a: &BigInt, b: &BigInt, collecting: bool) -> i64 {
     if pyre_object::longobject::jit_bigint_sign_i64(b) < 0 {
-        crate::runtime_ops::jit_publish_exception(
-            PyError::value_error("negative shift count").to_exc_object(),
-        );
+        crate::runtime_ops::jit_publish_residual_error(PyError::value_error(
+            "negative shift count",
+        ));
         return 0;
     }
     // `toint()` overflow (count > i64::MAX) takes this branch like `_rshift`;
@@ -1759,8 +1755,8 @@ pub extern "C" fn jit_w_long_truediv_raw(a: PyObjectRef, b: PyObjectRef) -> f64 
     unsafe {
         match bigint_truediv(w_long_get_value(a), w_long_get_value(b)) {
             Ok(f) => f,
-            Err(mut e) => {
-                crate::runtime_ops::jit_publish_exception(e.to_exc_object());
+            Err(e) => {
+                crate::runtime_ops::jit_publish_residual_error(e);
                 0.0
             }
         }

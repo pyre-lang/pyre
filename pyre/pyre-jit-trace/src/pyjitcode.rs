@@ -395,6 +395,24 @@ pub(crate) struct BlackholeResumeFacts {
     pub(crate) may_stop: bool,
 }
 
+/// Whole-body facts for blackhole execution. Mutually recursive bodies
+/// share their component's union (`graphanalyze.py DependencyTracker`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HelperResumeBodySummary {
+    pub(crate) blocked: bool,
+    pub(crate) may_execute_effect: bool,
+}
+
+/// One of the existing descent-entry shapes: no length fact, or a known
+/// r0 argument-array length. Recursive analysis state stays on its owner.
+#[derive(Default)]
+pub(crate) struct DescentSummaryMemo {
+    pub(crate) summary:
+        std::cell::OnceCell<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>,
+    pub(crate) component_index: std::cell::Cell<Option<usize>>,
+    pub(crate) partial: std::cell::Cell<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>,
+}
+
 /// Per-pc slots for [`BlackholeResumeFacts`]. Index 0 is
 /// `in_flight_callee_may_raise = false`; index 1 is true.
 struct BlackholeResumePcScan {
@@ -576,6 +594,11 @@ pub struct PyJitCodePayload {
     /// op start; a jit pc that is not an op boundary bypasses the table.
     /// Dropped with the body by `replace_with`.
     pub(crate) op_marker_facts: std::sync::OnceLock<Box<[OpMarkerFacts]>>,
+    pub(crate) descent_summaries: std::cell::OnceCell<Box<[DescentSummaryMemo]>>,
+    pub(crate) helper_resume_body_summary: std::cell::OnceCell<HelperResumeBodySummary>,
+    /// Tarjan index while this body is on the current analysis stack.
+    /// Cleared when its component is published or the analysis unwinds.
+    pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,
     /// Lazily-built per-pc answers of [`Self::blackhole_resume_facts`],
     /// dropped with the body by `replace_with`.
     pub(crate) blackhole_resume_scans: std::cell::OnceCell<Box<[BlackholeResumePcScan]>>,
@@ -652,6 +675,22 @@ impl OpMarkerFacts {
 }
 
 impl PyJitCodePayload {
+    pub(crate) fn descent_summary_memo(
+        &self,
+        entry_len: Option<usize>,
+    ) -> Option<&DescentSummaryMemo> {
+        let count = majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS;
+        let slot = match entry_len {
+            Some(len) if len < count => len + 1,
+            Some(_) => return None,
+            None => 0,
+        };
+        Some(
+            &self
+                .descent_summaries
+                .get_or_init(|| (0..=count).map(|_| DescentSummaryMemo::default()).collect())[slot],
+        )
+    }
     /// [`LoopScanIndex`] of this body, decoded on first use.
     pub(crate) fn loop_scan(&self) -> &LoopScanIndex {
         self.loop_scan
@@ -950,6 +989,9 @@ impl PyJitCode {
             loop_scan: std::cell::OnceCell::new(),
             decoded_ops: std::sync::OnceLock::new(),
             op_marker_facts: std::sync::OnceLock::new(),
+            descent_summaries: std::cell::OnceCell::new(),
+            helper_resume_body_summary: std::cell::OnceCell::new(),
+            helper_resume_component_index: std::cell::Cell::new(None),
             blackhole_resume_scans: std::cell::OnceCell::new(),
             loop_body_abort_permanent: std::cell::OnceCell::new(),
             loop_body_referenced_roots: std::cell::OnceCell::new(),
@@ -1006,6 +1048,9 @@ impl PyJitCode {
             loop_scan,
             decoded_ops,
             op_marker_facts,
+            descent_summaries,
+            helper_resume_body_summary,
+            helper_resume_component_index,
             blackhole_resume_scans,
             loop_body_abort_permanent,
             loop_body_referenced_roots,
@@ -1033,6 +1078,9 @@ impl PyJitCode {
             current.loop_scan = loop_scan;
             current.decoded_ops = decoded_ops;
             current.op_marker_facts = op_marker_facts;
+            current.descent_summaries = descent_summaries;
+            current.helper_resume_body_summary = helper_resume_body_summary;
+            current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
             current.loop_body_referenced_roots = loop_body_referenced_roots;

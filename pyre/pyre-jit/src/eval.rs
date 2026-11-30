@@ -480,7 +480,7 @@ unsafe fn pyre_object_eq_w_trampoline(
         Ok(v) => v,
         Err(mut e) => {
             pyre_interpreter::baseobjspace::note_dict_callback_raise(&e, false);
-            crate::call_jit::publish_residual_call_exception(e.to_exc_object());
+            crate::call_jit::publish_residual_call_error(e);
             false
         }
     }
@@ -503,7 +503,7 @@ unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
         Ok(h) => h,
         Err(mut e) => {
             pyre_interpreter::baseobjspace::note_dict_callback_raise(&e, true);
-            crate::call_jit::publish_residual_call_exception(e.to_exc_object());
+            crate::call_jit::publish_residual_call_error(e);
             0
         }
     }
@@ -9893,6 +9893,16 @@ fn genentry_exception_exit_without_exception() -> pyre_interpreter::error::PyErr
     )
 }
 
+/// `blackhole.py _exit_frame_with_exception`: carry the `OperationError`
+/// itself while keeping its `get_w_value` memo ready for handler recording.
+fn exit_frame_with_error(
+    error: pyre_interpreter::error::PyError,
+) -> majit_metainterp::jitexc::JitException {
+    majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(
+        crate::call_jit::error_carrier_for_publication(error) as usize,
+    ))
+}
+
 /// `warmspot.py handle_jitexception` for a cancelled generatorentry walk.
 /// `bhimpl_jit_merge_point` raises `ContinueRunningNormally` with the
 /// portal greens/reds; a finished send is `DoneWithThisFrameRef`.
@@ -13054,9 +13064,7 @@ pub(crate) fn pyre_portal_runner(
         Ok(result) => Ok((BhReturnType::Ref, result as i64)),
         // Never a `BailToInterpreter`: the re-entered portal body either
         // returns or raises, so no terminal blackhole image is in flight here.
-        Err(mut err) => Err(PortalRunnerFailure::jit(
-            JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
-        )),
+        Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
     }
 }
 
@@ -13084,7 +13092,7 @@ pub extern "C" fn ll_unpackiterable_portal_runner_shim(
 ) -> pyre_object::PyObjectRef {
     match unpackiterable_ll_portal_runner(greenkey, w_iterator, items) {
         Ok(result) => result,
-        Err(mut err) => {
+        Err(err) => {
             pyre_interpreter::stack_check::park_jit_pending_error(err);
             pyre_object::PY_NULL
         }
@@ -13142,8 +13150,7 @@ pub extern "C" fn ll_generatorentry_portal_runner_shim(
             // exception cells (`publish_residual_call_exception`). Parking
             // only in the interpreter pending slot leaves that guard green
             // and the null result fails the following `GuardTrue`.
-            let exc = err.to_exc_object();
-            crate::call_jit::publish_residual_call_exception(exc);
+            crate::call_jit::publish_residual_call_error(err);
             0
         }
     }
@@ -13169,9 +13176,7 @@ fn generatorentry_portal_runner(
     let w_arg = args.red_ref.get(1).copied().unwrap_or(0) as pyre_object::PyObjectRef;
     match pyre_interpreter::generatorentry_portal(pycode, w_gen, w_arg) {
         Ok(result) => Ok((BhReturnType::Ref, result as i64)),
-        Err(mut err) => Err(PortalRunnerFailure::jit(
-            JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
-        )),
+        Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
     }
 }
 
@@ -13242,13 +13247,12 @@ pub extern "C" fn ll_tuple_hash_portal_runner_shim(
             crate::call_jit::clear_residual_call_exception();
             result as i64
         }
-        Err(mut err) => {
+        Err(err) => {
             // `GUARD_NO_EXCEPTION` after `CALL_ASSEMBLER` reads the backend
             // exception cells (`publish_residual_call_exception`). Parking
             // only in the interpreter pending slot leaves that guard green
             // and the zero result is taken as the hash.
-            let exc = err.to_exc_object();
-            crate::call_jit::publish_residual_call_exception(exc);
+            crate::call_jit::publish_residual_call_error(err);
             0
         }
     }
@@ -13278,11 +13282,7 @@ fn tuple_hash_portal_runner(
             let w_tuple = args.red_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
             match unsafe { pyre_interpreter::tuple_hash_portal(w_type, w_tuple, len, acc, i) } {
                 Ok(result) => Ok((BhReturnType::Int, result as i64)),
-                Err(mut err) => Err(PortalRunnerFailure::jit(
-                    JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(
-                        err.to_exc_object() as usize
-                    )),
-                )),
+                Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
             }
         }
         JitException::DoneWithThisFrameInt(v) => Ok((BhReturnType::Int, *v)),
@@ -13331,9 +13331,7 @@ fn unpackiterable_portal_runner(
     );
     match pyre_interpreter::unpackiterable_portal(greenkey, w_iterator, items) {
         Ok(result) => Ok((BhReturnType::Ref, result as i64)),
-        Err(mut err) => Err(PortalRunnerFailure::jit(
-            JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
-        )),
+        Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
     }
 }
 
@@ -13796,7 +13794,7 @@ pub fn portal_runner(frame: &mut PyFrame) -> pyre_object::PyObjectRef {
             // observes the backend exception cell; the latter observes
             // `BH_LAST_EXC_VALUE` after the C ABI call returns. This is the
             // same dual-executor boundary as every may-force residual helper.
-            crate::call_jit::publish_residual_call_exception(err.to_exc_object());
+            crate::call_jit::publish_residual_call_error(err);
             pyre_object::PY_NULL
         }
     }

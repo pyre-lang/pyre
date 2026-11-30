@@ -1,13 +1,17 @@
 # The exec loop's GUARD_VALUE on `FrameDebugData.w_locals` has one counter per
 # failing value (`compile.py` `AbstractResumeGuardDescr.make_a_counter_per_value`
 # / `must_compile` hash the failing Ref). The dict subclass and the OrderedDict
-# are the two owners of that loop: each failing address would compile one
-# bridge at trace_eagerness=200. Neither owner reaches that count: the run
-# reads the 12 cold failures alone, guard_failures=12 at 8 loops / 0 bridges.
-# Those two namespace
-# objects are reused across repeats so the counters stay keyed on the same
-# addresses; a fresh exec namespace per repeat made the same two bridges follow
-# GC address reuse (412 / 467 / 490).
+# are the two owners of that loop. Those two namespace objects are reused
+# across repeats so the counters stay keyed on the same addresses; a fresh
+# exec namespace per repeat made bridges follow GC address reuse.
+# STORE_NAME into either owner traces `space.setitem`, whose `__setitem__`
+# lookup promotes the instance map (`mapdict.py` `_get_mapdict_map`
+# `jit.promote(self.map)`). The loop traced for one owner fails that
+# GUARD_VALUE for the other on every entry until each failure site reaches
+# trace_eagerness=200 and compiles a bridge: 8 loops / 2 bridges,
+# guard_failures=412. The oracle compiles 4 loops / 5 bridges; its exec loop
+# carries `guard_value` on `W_DictObjectUserDictWeakrefable.inst_map` and its
+# first bridge leaves that guard.
 # A class body and an `exec(code, ns)` body are the two frames that receive
 # their namespace through `setdictscope`, and both route a hot loop through the
 # JIT portal.

@@ -1,7 +1,12 @@
 # pyre-check: max-pypy-ratio=12
 # pyre-check: jitstats-band=guard_failures=232
-# Every backend reads guard_failures 8655 (15 loops, 27 bridges) at check.py's
-# 4MB PYPY_GC_NURSERY pin. The function-entry traces include `use_int` and
+# Every backend reads guard_failures 8720 (15 loops, 26 bridges) at check.py's
+# 4MB PYPY_GC_NURSERY pin. The `use_contains` exception bridge reads the
+# GUARD_EXCEPTION carrier's `exc_object` and guards both classes, as the
+# oracle's `guard_exception(ConstClass(OperationError))` bridge reads
+# `OperationError` fields (`error.py get_w_value`); its failures spread over
+# those guards and one later bridge no longer reaches the threshold.
+# The function-entry traces include `use_int` and
 # `use_contains`, which PyPy compiles too. `use_subscript`, whose `table[k]` is
 # one residual call, gets no function-entry trace, as in PyPy, whose entry
 # bridges here are `use_contains`, `use_int`, `use_map` and `use_str`.

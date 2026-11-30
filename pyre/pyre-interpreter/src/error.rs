@@ -597,6 +597,29 @@ pub extern "C" fn exc_cell_w_value_jit_abi(word: PyObjectRef) -> PyObjectRef {
     exc_cell_w_value(word)
 }
 
+/// Native `bhimpl_inline_call_r` entry for the translated method: its
+/// receiver is the `OperationError` GCREF, not a Rust reference to a handle.
+pub extern "C" fn to_exc_object_method_jit_abi(word: PyObjectRef) -> PyObjectRef {
+    majit_ir::icf_identity!("error::to_exc_object_method_jit_abi");
+    PyError::from_raw(word).to_exc_object()
+}
+
+/// `OperationError.normalize_exception` at the blackhole native-call ABI.
+/// Its `Result` returns a value word or raises through the exception cells.
+pub extern "C" fn normalize_exception_method_jit_abi(
+    word: PyObjectRef,
+    space: PyObjectRef,
+) -> PyObjectRef {
+    majit_ir::icf_identity!("error::normalize_exception_method_jit_abi");
+    match PyError::from_raw(word).normalize_exception(space) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::runtime_ops::jit_publish_residual_error(error);
+            pyre_object::PY_NULL
+        }
+    }
+}
+
 /// Runtime GC tid. `build_gc` stamps this after the module classes so no
 /// earlier id moves.
 pub static PYERROR_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =

@@ -18233,8 +18233,14 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
     ctx.trace_ctx
         .set_opref_concrete(self_ref, Value::Ref(majit_ir::GcRef(inner_self as usize)));
 
-    // Popped item is the call dest.
-    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::CallResult)
+    // `w_list_pop_end_inner` returns Option: empty is None and does not raise.
+    // `W_ListObject.descr_pop` / `list_method_pop` owns the IndexError. The
+    // helper return is therefore not the CALL dest (`HelperReturn::Converted`):
+    // a guard on the inner empty check resumes at the Python CALL so descr_pop
+    // raises. CallResult would number the helper as its own MIFrame
+    // (`pyjitpl.py` `_setup_return_value_*`) and resume inside inner, which
+    // then returns NULL as the CALL dest.
+    let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::Converted)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
     let (walk_outcome, walk_start) = run_orthodox_helper_subwalk(
         ctx,

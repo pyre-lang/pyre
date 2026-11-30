@@ -140,8 +140,8 @@ pub extern "C" fn jit_load_name_from_namespace(
             crate::baseobjspace::finditem_str(w_globals, name)
         ) {
             Ok(value) => value,
-            Err(mut error) => {
-                jit_publish_exception(error.to_exc_object());
+            Err(error) => {
+                jit_publish_residual_error(error);
                 return PY_NULL;
             }
         };
@@ -209,12 +209,12 @@ pub extern "C" fn jit_store_name_to_namespace(
             let live = pyre_object::gc_roots::pin_roots(&[w_globals, value]);
             let key_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new_managed(name));
-            if let Err(mut error) = crate::baseobjspace::setitem(
+            if let Err(error) = crate::baseobjspace::setitem(
                 pyre_object::gc_roots::shadow_stack_get(live),
                 pyre_object::gc_roots::shadow_stack_get(key_slot),
                 pyre_object::gc_roots::shadow_stack_get(live + 1),
             ) {
-                jit_publish_exception(error.to_exc_object());
+                jit_publish_residual_error(error);
             }
         }
     }
@@ -429,6 +429,10 @@ pub fn fetch_memory_error() -> crate::PyError {
 #[inline]
 #[majit_macros::dont_look_inside]
 pub(crate) fn jit_publish_exception(exc_obj: PyObjectRef) {
+    debug_assert!(
+        !crate::error::is_pyerror_object(exc_obj)
+            || !unsafe { (*(exc_obj as *mut crate::error::PyErrorObject)).exc_object }.is_null()
+    );
     if exc_obj != PY_NULL
         && let Some(raiser) = JIT_EXC_RAISER.get()
     {
@@ -455,6 +459,7 @@ pub fn jit_publish_residual_error(mut error: PyError) -> i64 {
         let _ = error.to_exc_object();
         error.reload(&roots, slot);
     }
+    debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
     let carrier = error.as_raw() as PyObjectRef;
     // Both cells are precise-GC roots.  Publish the carrier to the blackhole
     // cell before calling the backend hook, so it stays live if that hook
@@ -551,8 +556,8 @@ fn call_builtin_with_args(callable: PyObjectRef, args: &[PyObjectRef]) -> i64 {
     }
     match unsafe { crate::builtin_code_call(_roots.get(root_base), &rooted[..args.len()]) } {
         Ok(result) => result as i64,
-        Err(mut e) => {
-            jit_publish_exception(e.to_exc_object());
+        Err(e) => {
+            jit_publish_residual_error(e);
             0 // garbage — GuardNoException will fire
         }
     }
@@ -578,8 +583,8 @@ fn call_callable_with_args(
     let _ = frame_ptr;
     match crate::call::call_function_impl_result(callable, args) {
         Ok(result) => result as i64,
-        Err(mut err) => {
-            jit_publish_exception(err.to_exc_object());
+        Err(err) => {
+            jit_publish_residual_error(err);
             0 // garbage — GuardNoException will fire
         }
     }
@@ -1411,9 +1416,8 @@ fn build_map_from_args(args: &[PyObjectRef]) -> PyObjectRef {
     // residuals.
     match build_map_from_refs(args) {
         Ok(dict) => dict,
-        Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
+        Err(err) => {
+            jit_publish_residual_error(err);
             PY_NULL
         }
     }
@@ -2545,11 +2549,7 @@ pub extern "C" fn jit_next(iter: PyObjectRef) -> PyObjectRef {
     if stop {
         return PY_NULL;
     }
-    let exc_obj = err.to_exc_object();
-    if exc_obj != PY_NULL {
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
-    }
-    jit_publish_exception(exc_obj);
+    jit_publish_residual_error(err);
     PY_NULL
 }
 
@@ -2605,12 +2605,8 @@ pub extern "C" fn bh_next(iter: i64) -> i64 {
     let iter = iter as usize as PyObjectRef;
     match crate::baseobjspace::next(iter) {
         Ok(value) => value as usize as i64,
-        Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            if exc_obj != PY_NULL {
-                majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
-            }
-            jit_publish_exception(exc_obj);
+        Err(err) => {
+            jit_publish_residual_error(err);
             PY_NULL as usize as i64
         }
     }
@@ -2623,12 +2619,8 @@ pub extern "C" fn bh_next(iter: i64) -> i64 {
 pub extern "C" fn jit_get_iter(iterable: PyObjectRef) -> PyObjectRef {
     match crate::baseobjspace::iter(iterable) {
         Ok(iterator) => iterator,
-        Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            if exc_obj != PY_NULL {
-                majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
-            }
-            jit_publish_exception(exc_obj);
+        Err(err) => {
+            jit_publish_residual_error(err);
             PY_NULL
         }
     }

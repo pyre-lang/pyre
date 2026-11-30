@@ -1910,6 +1910,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         return p2_drain_abort();
     };
 
+    let mut exiting_frame = None;
     let helper_innermost = recipe.ctor_tail
         || recipe.len_tail
         || crate::state::recipe_is_helper_mi_frame(recipe)
@@ -2076,6 +2077,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         // matches PyPy and `opimpl_jit_merge_point` returns at
         // `if portal_call_depth: return` instead of treating `step` as the portal.
         let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count);
+        exiting_frame = Some(pending.sym.frame());
         let pending_frame_ptr = crate::state::pending_concrete_frame(ctx, &pending);
         crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
             ctx,
@@ -2127,7 +2129,12 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
             )))
         );
     if deepest_finished && !deepest_too_long && !helper_innermost {
-        crate::jitcode_dispatch::carrier_ec_leave(ctx, sym, deepest_got_exception);
+        crate::jitcode_dispatch::carrier_ec_leave_frame(
+            ctx,
+            sym,
+            deepest_got_exception,
+            exiting_frame,
+        );
         // `finishframe(result, leave_portal_frame=True)` after the
         // reconstructed callee's `ref_return`. The loop-header arm already
         // popped via `finishframe(None, False)` + Leave after CALL_ASSEMBLER;
@@ -2868,7 +2875,12 @@ fn drive_middle_frame_from_handler<Sym: WalkSym>(
             crate::jitcode_dispatch::DispatchError::TraceTooLong { .. }
         ))
     ) {
-        crate::jitcode_dispatch::carrier_ec_leave(ctx, sym, got_exception);
+        crate::jitcode_dispatch::carrier_ec_leave_frame(
+            ctx,
+            sym,
+            got_exception,
+            Some(pending.sym.frame()),
+        );
         if matches!(
             &middle_walk,
             Some(Ok((
@@ -3424,7 +3436,12 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
             crate::jitcode_dispatch::DispatchError::TraceTooLong { .. }
         ))
     ) {
-        crate::jitcode_dispatch::carrier_ec_leave(ctx, sym, got_exception);
+        crate::jitcode_dispatch::carrier_ec_leave_frame(
+            ctx,
+            sym,
+            got_exception,
+            Some(pending.sym.frame()),
+        );
         if matches!(
             &middle_walk,
             Some(Ok((

@@ -5455,14 +5455,7 @@ pub(crate) fn helper_may_force_resumes_in_frame<Sym: WalkSym>(
     if !ctx.trace_ctx.vable_snapshot_buildable() {
         return false;
     }
-    let parent_frames = {
-        let session = ctx.session.borrow();
-        session
-            .framestack
-            .iter()
-            .flat_map(|frame| frame.parents.iter().cloned())
-            .collect::<Vec<_>>()
-    };
+    let parent_frames = framestack_resume_parent_frames(&ctx.session.borrow().framestack);
     if parent_frames.is_empty() {
         return false;
     }

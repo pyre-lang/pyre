@@ -6064,6 +6064,23 @@ pub(crate) fn helper_blackhole_after_run_one_step<Sym: WalkSym>(
         let splice_ok = inline_call::splice_active_driver_ancestors::<Sym>(ctx.trace_ctx);
         blackhole_latched = finish_helper_abort_latch(ctx.session, splice_ok);
     }
+    // A live `snapshot_sym` is the `convert_and_run_from_pyjitpl` image.
+    // `latch_test_helper_without_snapshot` is not: unit tests read the
+    // latched helper pc to prove dest-write / `finishframe_exception` ran
+    // before `_interpret` `blackhole_if_trace_too_long`.
+    // Bridge-only: in-place adopt (`try_adopt_multi_frame_blackhole`) of a
+    // `(0, 0)` helper (`portal_red_regs_at`) dest-writes portal locals while
+    // `adopt_blackhole_crn` stamps the live frame's `last_instr`, which on a
+    // FOR_ITER bridge is still the merge point. A root portal convert keeps
+    // the helper image (`run_blackhole_interp_to_cancel_tracing`).
+    if blackhole_latched
+        && !helper_too_long_keeps_helper_image(blackhole_latched, fbw_executed_effect_count())
+        && !ctx.fbw_mode.snapshot_sym.is_null()
+        && ctx.trace_ctx.is_bridge_trace
+    {
+        discard_staged_abort(ctx.session);
+        blackhole_latched = false;
+    }
     match helper_too_long_decision(true, blackhole_latched, fbw_executed_effect_count()) {
         HelperTooLongDecision::DeliverOutcome => Ok(()),
         HelperTooLongDecision::Abort => Err(helper_too_long_result(ctx, error_pc)),

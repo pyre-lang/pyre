@@ -1510,6 +1510,260 @@ pub extern "C" fn jit_descroperation_floordiv(a: PyObjectRef, b: PyObjectRef) ->
 }
 
 #[inline(never)]
+pub extern "C" fn jit_descroperation_mul(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::mul)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_mod(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::mod_)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_truediv(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::truediv)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_lshift(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::lshift)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_rshift(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::rshift)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_and(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::and_)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_or(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::or_)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_xor(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::xor)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_iadd_impl(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::iadd_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_isub_impl(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::isub_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_pow(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::pow)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_inplace_pow(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::objspace::descroperation::inplace_pow)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_getitem(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    jit_descroperation_rr(a, b, crate::baseobjspace::getitem)
+}
+
+/// Rebuild the rstr `STR` word `llmodel.py bh_call_r` passes for `&str`.
+/// A `&str` operand is the literal's prebuilt `STR`
+/// (`StringRepr.convert_const`, `prebuilt_str_storage`): an immortal
+/// `CONST_STR_CACHE` block that is never moved, so the word needs no root
+/// and the borrowed bytes stay valid across a collection. The macro
+/// trampolines (`rstr_arg_from_i64`) read it the same way.
+unsafe fn str_from_rstr_word(word: PyObjectRef) -> &'static str {
+    unsafe { core::str::from_utf8_unchecked(majit_ir::helper_fnaddr::rstr_payload(word as i64)) }
+}
+
+/// One-word C-ABI for the `(Ref, Str, Ref)` graph `setattr_str`
+/// (`descroperation.py setattr`; `call.py getfunctionptr`). Native `&str`
+/// is two words and `PyResult` is sret, so this wrapper is the address
+/// blackhole jumps to for the call `OperationError.normalize_exception`
+/// makes on an escaped traceback.
+#[inline(never)]
+pub extern "C" fn jit_baseobjspace_setattr_str(
+    obj: PyObjectRef,
+    name: PyObjectRef,
+    value: PyObjectRef,
+) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[obj, value]);
+    let obj = pyre_object::gc_roots::shadow_stack_get(base);
+    let value = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    let name = unsafe { str_from_rstr_word(name) };
+    match crate::setattr_str(obj, name, value) {
+        Ok(value) => value,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
+    }
+}
+
+/// One-word C-ABI for a `(Ref, Ref, Str)` descroperation graph
+/// (`call.py get_jitcode` / `getfunctionptr`; blackhole
+/// `bhimpl_inline_call_r_r`). Native `&str` is two words and `PyResult`
+/// is sret, so this wrapper is the address blackhole jumps to.
+#[inline(always)]
+fn jit_descroperation_rrs(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+    op: fn(PyObjectRef, PyObjectRef, &str) -> crate::PyResult,
+) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[a, b]);
+    let a = pyre_object::gc_roots::shadow_stack_get(base);
+    let b = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    let symbol = unsafe { str_from_rstr_word(symbol) };
+    match op(a, b, symbol) {
+        Ok(value) => value,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
+    }
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_mul_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::mul_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_floordiv_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::floordiv_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_mod_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::mod_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_truediv_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::truediv_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_lshift_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::lshift_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_rshift_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::rshift_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_and_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::and_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_or_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::or_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_xor_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::xor_impl)
+}
+
+#[inline(never)]
+pub extern "C" fn jit_descroperation_matmul_impl(
+    a: PyObjectRef,
+    b: PyObjectRef,
+    symbol: PyObjectRef,
+) -> PyObjectRef {
+    jit_descroperation_rrs(a, b, symbol, crate::objspace::descroperation::matmul_impl)
+}
+
+/// One-word C-ABI for `operator_symbol` (`call.py get_jitcode`;
+/// `inline_call_ir_r`). Native `&'static str` is two words; return the
+/// immortal `CONST_STR_CACHE` STR (`BaseLLStringRepr.convert_const`).
+#[inline(never)]
+pub extern "C" fn jit_operator_symbol(op: i64) -> PyObjectRef {
+    let op = match BinaryOperator::try_from_u8(op as u8) {
+        Ok(op) => op,
+        Err(_) => panic!("invalid BinaryOperator residual argument: {op}"),
+    };
+    pyre_object::unicodeobject::prebuilt_str_storage(operator_symbol(op)) as PyObjectRef
+}
+
+/// One-word C-ABI for `try_call_special` (`call.py get_jitcode`;
+/// `bhimpl_inline_call_r_r`). Native `&[PyObjectRef]` is two words;
+/// `llmodel.py bh_call_r` passes the GcArray as one Ref
+/// (`object_gcarray_slice`). `Result<Option<PyObjectRef>, PyError>` is
+/// the payload word plus `last_exc`.
+#[inline(never)]
+pub extern "C" fn jit_try_call_special(method: PyObjectRef, args: PyObjectRef) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[method, args]);
+    let method = pyre_object::gc_roots::shadow_stack_get(base);
+    let args = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    let slice =
+        unsafe { majit_ir::helper_fnaddr::object_gcarray_slice::<PyObjectRef>(args as i64) };
+    match crate::objspace::descroperation::try_call_special(method, slice) {
+        Ok(Some(value)) => value,
+        Ok(None) => pyre_object::PY_NULL,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err),
+    }
+}
+
+/// One-word C-ABI for `lookup_type_special` (`call.py get_jitcode`;
+/// `bhimpl_inline_call_r_r`). Native `&str` is two words;
+/// `llmodel.py bh_call_r` passes one rstr Ref. `Option<PyObjectRef>` is
+/// the payload word (`None` is NULL).
+#[inline(never)]
+pub extern "C" fn jit_lookup_type_special(obj: PyObjectRef, dunder: PyObjectRef) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj = pyre_object::gc_roots::pin_root(obj);
+    let dunder = unsafe { str_from_rstr_word(dunder) };
+    unsafe { crate::objspace::descroperation::lookup_type_special(obj, dunder) }
+        .unwrap_or(pyre_object::PY_NULL)
+}
+
+#[inline(never)]
 pub extern "C" fn jit_runtime_ops_is_op(
     w_1: PyObjectRef,
     w_2: PyObjectRef,
@@ -1786,9 +2040,8 @@ pub extern "C" fn bh_execute_store_subscr(executor_ptr: i64) -> i64 {
     let executor = unsafe { &mut *(executor_ptr as usize as *mut crate::pyframe::PyFrame) };
     match crate::pyopcode::execute_store_subscr(executor) {
         Ok(_step_result) => 1,
-        Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
+        Err(err) => {
+            crate::runtime_ops::jit_publish_residual_error(err);
             0
         }
     }
@@ -1822,10 +2075,8 @@ pub extern "C" fn bh_execute_store_subscr(executor_ptr: i64) -> i64 {
 /// arm), so the extra publish does not leak into tracing.
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn bh_store_subscr_fn(obj: PyObjectRef, key: PyObjectRef, value: PyObjectRef) {
-    if let Err(mut err) = crate::baseobjspace::setitem(obj, key, value) {
-        let exc_obj = err.to_exc_object();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
-        crate::runtime_ops::jit_publish_exception(exc_obj);
+    if let Err(err) = crate::baseobjspace::setitem(obj, key, value) {
+        crate::runtime_ops::jit_publish_residual_error(err);
     }
 }
 
@@ -1869,6 +2120,25 @@ pub extern "C" fn bh_lookup_exc_class_for_kind(kind_disc: i64) -> i64 {
     // contiguous discriminants `0..EXC_KIND_COUNT`.
     let kind: ExcKind = unsafe { std::mem::transmute(kind_disc as u8) };
     lookup_exc_class_for_kind(kind) as i64
+}
+
+/// Native `W_BaseException.descr_new` allocation entry for a translated
+/// `ExcKind` integer argument (`blackhole.py bhimpl_inline_call_ir_r`).
+pub extern "C" fn bh_exception_new_empty(kind_disc: i64) -> PyObjectRef {
+    use pyre_object::interp_exceptions::{EXC_KIND_COUNT, ExcKind, w_exception_new_empty};
+    assert!(kind_disc >= 0 && (kind_disc as usize) < EXC_KIND_COUNT);
+    let kind: ExcKind = unsafe { std::mem::transmute(kind_disc as u8) };
+    w_exception_new_empty(kind)
+}
+
+/// `W_BaseException.descr_init` fixes `args_w` as an item array. The
+/// translated Vec argument owns a raw header (`rlist.py ll_newlist`); transfer its
+/// buffer into the native builder and release that header after the call.
+pub extern "C" fn bh_exception_args_new(items: i64) -> PyObjectRef {
+    let items_vec = unsafe { (items as *const Vec<PyObjectRef>).read() };
+    let result = pyre_object::interp_exceptions::w_exception_args_new(items_vec);
+    majit_rlib::rffi::ll_raw_free(items);
+    result
 }
 
 /// C-ABI residual bridge for `exc_kind_discriminant`: the caught exception
