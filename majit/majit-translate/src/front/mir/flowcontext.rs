@@ -3748,6 +3748,10 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Fresh `Rc` per `Rvalue::Ref` / `Rvalue::RawPtr`. Shared among
+    /// copies, overlays, and merges of that binding; not interned per
+    /// key (unlike `RPythonTyper.getrepr`'s `reprs` cache). Equality is
+    /// by `dict_key`.
     fn field_interior_repr_from_ref(&self, rvalue: &Rvalue) -> Option<Rc<FieldInteriorRepr>> {
         let place = match rvalue {
             Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,

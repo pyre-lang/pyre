@@ -35,8 +35,9 @@ impl PartialEq for FieldInteriorDictKey {
 /// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
 /// (`lowleveltype = parentptrtype`); `place` is the Field path
 /// getattr/setattr use (`rtype_getattr` / `rtype_setattr`).
-/// Shared by `Rc` on the binding and the Repr column
-/// (`rtyper.getrepr` / `bindingrepr`: one Repr object per key).
+/// `Rc` is shared among copies, overlays, and merges of one binding.
+/// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
+/// equality is by `dict_key`.
 #[derive(Clone)]
 pub(in crate::front::mir) struct FieldInteriorRepr {
     pub(in crate::front::mir) dict_key: FieldInteriorDictKey,
@@ -304,7 +305,9 @@ impl PackedLocalRow {
 pub(in crate::front::mir) enum LocalValue {
     One(crate::flowspace::model::Variable),
     /// Parent GC pointer with field-only `InteriorPtrRepr` offsets.
-    /// The Repr is the shared object (`rtyper.getrepr` / `bindingrepr`).
+    /// `Rc` is shared among copies, overlays, and merges of one binding.
+    /// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
+    /// equality is by `dict_key`.
     FieldInterior(crate::flowspace::model::Variable, Rc<FieldInteriorRepr>),
     /// Address of a primitive. The word is the address; a value use
     /// loads the pointee (`RawLoad` or `LoadThroughPtr` per the kind).
