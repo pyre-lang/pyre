@@ -23,8 +23,8 @@ const SAMPLES: usize = 7;
 const WARMUP: u64 = 1_000;
 
 fn backend() -> DynasmBackend {
-    let mut cpu = DynasmBackend::new();
-    majit::backend::make_and_attach_done_descrs(&mut [&mut cpu as &mut dyn Backend]);
+    let cpu = DynasmBackend::new();
+    majit::backend::attach_done_descrs_to_backend(&cpu);
     cpu.set_propagate_exception_descr(Arc::new(majit::backend::PropagateExceptionDescr::new()));
     cpu.setup_once();
     cpu

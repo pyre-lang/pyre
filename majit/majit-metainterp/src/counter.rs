@@ -123,6 +123,12 @@ pub struct JitCounter {
     inner: Rc<RefCell<JitCounterInner>>,
 }
 
+impl std::fmt::Debug for JitCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JitCounter").finish_non_exhaustive()
+    }
+}
+
 impl JitCounterInner {
     /// counter.py __init__(self, size=DEFAULT_SIZE, translator=None)
     fn new(size: usize) -> Self {

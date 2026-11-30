@@ -53,7 +53,7 @@ fn cond_call_gc_wb_slowpath_reaches_the_gc_and_keeps_live_registers() {
     let plain = alloc_old(&mut gc);
     let array = alloc_old(&mut gc);
 
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     // A collector without a write barrier first: the `setup_once` in
     // `attach_default_test_descrs` builds no helper for it, and they must
     // still be built once MiniMark is in.

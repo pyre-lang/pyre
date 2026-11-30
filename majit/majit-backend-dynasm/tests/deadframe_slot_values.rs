@@ -130,7 +130,7 @@ fn check_case(case: &Case) -> Vec<u16> {
 fn finish_one_int() -> Case {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(1);
 
@@ -166,7 +166,7 @@ fn finish_one_int() -> Case {
 fn guard_one_int() -> Case {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(2);
 
@@ -231,7 +231,7 @@ fn guard_one_int() -> Case {
 fn guard_float_and_int() -> Case {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(3);
 
@@ -314,7 +314,7 @@ fn guard_float_and_int() -> Case {
 fn guard_with_hole() -> Case {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(4);
 

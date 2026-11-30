@@ -2053,7 +2053,7 @@ where
     fn after_residual_live_pc(&self, ctx: &TraceCtx) -> Option<usize> {
         let frame = self.frames.frames.last()?;
         let pc = frame.code_cursor;
-        let op_live = ctx.metainterp_sd().op_live as u8;
+        let op_live = ctx.metainterp_sd().op_live() as u8;
         (frame.jitcode.code.get(pc) == Some(&op_live)).then_some(pc)
     }
 
@@ -2353,8 +2353,8 @@ where
         let snapshot_id = if ctx.recorder.has_byte_buffer() {
             ctx.capture_resumedata_from_framestack(&mut self.frames.frames, after_residual_call)
         } else {
-            let op_live = ctx.metainterp_sd().op_live as u8;
-            let all_liveness = ctx.metainterp_sd().liveness_info.snapshot_arc();
+            let op_live = ctx.metainterp_sd().op_live() as u8;
+            let all_liveness = ctx.metainterp_sd().liveness_info().snapshot_arc();
             let virtualizable_snapshot = ctx.virtualizable_boxes.clone().unwrap_or_default();
             let virtualref_snapshot = ctx.virtualref_boxes.clone();
             let snapshot = build_state_field_snapshot(
@@ -2705,15 +2705,14 @@ where
     }
 
     /// `jitcode.jitdriver_sd.virtualizable_info` of the current MIFrame.
-    fn current_jitdriver_vinfo<'a>(
+    fn current_jitdriver_vinfo(
         &mut self,
-        ctx: &'a TraceCtx,
-    ) -> Option<&'a std::sync::Arc<crate::virtualizable::VirtualizableInfo>> {
+        ctx: &TraceCtx,
+    ) -> Option<std::sync::Arc<crate::virtualizable::VirtualizableInfo>> {
         let jd = self.frames.current_mut().jitcode.jitdriver_sd()?;
         ctx.metainterp_sd()
-            .jitdrivers_sd
-            .get(jd)
-            .and_then(|jd| jd.virtualizable_info.as_ref())
+            .with_jitdriver_sd(jd, |jd| jd.virtualizable_info.clone())
+            .flatten()
     }
 
     /// Print one control-flow edge under `MAJIT_PCSEQ`
@@ -3819,7 +3818,7 @@ where
         let opcode_has_reds = !reds_i.is_empty() || !reds_r.is_empty() || !reds_f.is_empty();
         let (portal, start_pc) = match runtime.portal_jitcode(jd_index) {
             Some(portal) => (Some(portal), green_pc),
-            None if opcode_has_reds => (ctx.metainterp_sd.mainjitcode_of(jd_index).cloned(), 0),
+            None if opcode_has_reds => (ctx.metainterp_sd.mainjitcode_of(jd_index), 0),
             None => (None, 0),
         };
         if let Some(portal) = portal {
@@ -4145,13 +4144,12 @@ where
             Some(JitArgKind::Float) => majit_ir::Type::Float,
             None => majit_ir::Type::Void,
         });
-        let (portal_runner_adr, portal_calldescr) = {
-            let jd = ctx.metainterp_sd().jitdrivers_sd.get(jd_index);
-            (
-                jd.map_or(0, |jd| jd.portal_runner_adr),
-                jd.and_then(|jd| jd.portal_calldescr.clone()),
-            )
-        };
+        let (portal_runner_adr, portal_calldescr) = ctx
+            .metainterp_sd()
+            .with_jitdriver_sd(jd_index, |jd| {
+                (jd.portal_runner_adr, jd.portal_calldescr.clone())
+            })
+            .unwrap_or((0, None));
         let effectinfo = portal_calldescr
             .as_ref()
             .and_then(|descr| descr.as_call_descr())
@@ -6423,8 +6421,8 @@ pub fn implement_guard_value_on_frames(
     let snapshot_id = if ctx.recorder.has_byte_buffer() {
         ctx.capture_resumedata_from_framestack(&mut frames.frames, false)
     } else {
-        let op_live = ctx.metainterp_sd().op_live as u8;
-        let all_liveness = ctx.metainterp_sd().liveness_info.snapshot_arc();
+        let op_live = ctx.metainterp_sd().op_live() as u8;
+        let all_liveness = ctx.metainterp_sd().liveness_info().snapshot_arc();
         let virtualizable_snapshot = ctx.virtualizable_boxes.clone().unwrap_or_default();
         let virtualref_snapshot = ctx.virtualref_boxes.clone();
         let snapshot = build_state_field_snapshot(
@@ -7866,10 +7864,10 @@ mod tests {
     #[test]
     fn merge_point_at_inline_depth_leaves_root_last_mp_reds() {
         let _test_gil = crate::test_gil();
-        let mut staticdata = crate::MetaInterpStaticData::new();
+        let staticdata = crate::MetaInterpStaticData::new();
         let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("x", Type::Int)]);
         jd.index = Some(0);
-        staticdata.jitdrivers_sd.push(jd);
+        staticdata.with_jitdrivers_sd_mut(|jds| jds.push(jd));
 
         let mut root_builder = JitCodeBuilder::new();
         root_builder.load_const_i_value(0, 10);
@@ -8154,11 +8152,11 @@ mod tests {
         caller_builder.int_return(0);
         let caller = caller_builder.finish();
 
-        let mut staticdata = crate::MetaInterpStaticData::new();
+        let staticdata = crate::MetaInterpStaticData::new();
         let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Int)]);
         jd.index = Some(0);
         jd.mainjitcode = Some(portal.clone());
-        staticdata.jitdrivers_sd.push(jd);
+        staticdata.with_jitdrivers_sd_mut(|jds| jds.push(jd));
 
         let mut ctx = TraceCtx::new(
             crate::recorder::Trace::new(),
@@ -9027,14 +9025,14 @@ mod tests {
         // Register a jitdriver with `no_loop_header = true` so the callee's
         // merge point auto-stamps `seen_loop_header_for_jdindex` (>= 0),
         // bypassing the EDIT-A seen<0 skip and flowing into the depth>0 cut.
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("frame", Type::Int)]);
         jd.index = Some(0);
         jd.result_type = Type::Int;
         jd.no_loop_header = true;
-        staticdata.jitdrivers_sd.push(jd);
+        staticdata.with_jitdrivers_sd_mut(|jds| jds.push(jd));
 
         let recorder = crate::recorder::Trace::new();
         let mut ctx = TraceCtx::new(recorder, 0, std::sync::Arc::new(staticdata));
@@ -9355,9 +9353,9 @@ mod tests {
         builder.vable_setarrayitem_int_with_base(0, 0, 0, 1);
         let jitcode = builder.finish();
 
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         let mut recorder = crate::recorder::Trace::new();
         recorder.record_input_arg(majit_ir::Type::Int); // index
         recorder.record_input_arg(majit_ir::Type::Int); // value
@@ -9464,9 +9462,9 @@ mod tests {
         let jitcode = builder.finish();
         jitcode.set_index(3);
 
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         let mut recorder = crate::recorder::Trace::new();
         let vable_arg = recorder.record_input_arg(majit_ir::Type::Ref);
         let index_arg = recorder.record_input_arg(majit_ir::Type::Int);
@@ -9858,7 +9856,7 @@ mod tests {
     }
     impl majit_backend::Backend for RecordingGetfieldCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -9866,7 +9864,7 @@ mod tests {
             unimplemented!("RecordingGetfieldCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
@@ -10764,9 +10762,9 @@ mod tests {
         let mut stack = MIFrameStack::empty();
         stack.frames.push(frame);
 
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         let mut ctx = TraceCtx::new(recorder, 0, std::sync::Arc::new(staticdata));
         let exc_class = ctx.const_int(0xc1a55);
         let mut machine =
@@ -11180,9 +11178,9 @@ mod tests {
         types: &[majit_ir::Type],
         asm: &majit_jitcode::codewriter::assembler::Assembler,
     ) -> TraceCtx {
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         TraceCtx::new(
             crate::recorder::Trace::with_input_types(types),
             0,
@@ -12449,9 +12447,9 @@ mod tests {
         builder.mark_label(target);
         let jitcode = builder.finish();
 
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         let mut recorder = crate::recorder::Trace::new();
         recorder.record_input_arg(majit_ir::Type::Int);
         recorder.record_input_arg(majit_ir::Type::Int);
@@ -12524,9 +12522,9 @@ mod tests {
         builder.mark_label(target);
         let jitcode = builder.finish();
 
-        let mut staticdata = crate::MetaInterpStaticData::new();
-        staticdata.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        staticdata.liveness_info.set(asm.all_liveness().to_vec());
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
         let recorder = crate::recorder::Trace::with_num_inputs(2);
         let mut ctx = TraceCtx::new(recorder, 0, std::sync::Arc::new(staticdata));
         let mut sym = DummySym;
