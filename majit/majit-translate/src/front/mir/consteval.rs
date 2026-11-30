@@ -770,6 +770,12 @@ impl<'a> Lowering<'a> {
     }
 }
 
+/// Encode a harvested foldable literal for [`Llbc::register_foldable_const_lit`].
+///
+/// The first character is the tag; the rest is the payload. A string
+/// payload is stored verbatim (`Llbc` keeps `Vec<(u64, String)>` in
+/// memory; nothing splits on lines or delimiters), so it may contain
+/// any character including newlines and tag letters.
 pub(in crate::front::mir) fn encode_foldable_op(op: &OpKind) -> Option<String> {
     match op {
         OpKind::ConstInt(n) => Some(format!("i{n}")),
@@ -777,6 +783,19 @@ pub(in crate::front::mir) fn encode_foldable_op(op: &OpKind) -> Option<String> {
         OpKind::ConstBool(b) => Some(format!("b{}", u8::from(*b))),
         OpKind::ConstFloat(bits) => Some(format!("f{bits}")),
         OpKind::ConstSingleFloat(bits) => Some(format!("s{bits}")),
+        OpKind::Call {
+            target:
+                CallTarget::FunctionPath {
+                    segments,
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+            args,
+            result_ty: ValueType::Ref(None),
+        } if args.is_empty() && segments.len() == 2 && segments[0] == "__str_const" => {
+            Some(format!("t{}", segments[1]))
+        }
         _ => None,
     }
 }
@@ -789,6 +808,7 @@ pub(in crate::front::mir) fn decode_foldable_op(encoded: &str) -> Option<OpKind>
         "b" => Some(OpKind::ConstBool(rest == "1")),
         "f" => Some(OpKind::ConstFloat(rest.parse().ok()?)),
         "s" => Some(OpKind::ConstSingleFloat(rest.parse().ok()?)),
+        "t" => Some(str_const_op(rest)),
         _ => None,
     }
 }
@@ -815,10 +835,12 @@ pub(in crate::front::mir) fn global_source_text_is_static_mut(g: &GlobalDecl) ->
 /// same gates as [`Lowering::const_eval_global`]: not a `ThreadLocal`,
 /// not a `static mut`, body present, and [`const_eval_init_body_lit`]
 /// succeeds — including a `size_of` / `align_of` Call, which is the
-/// only Call shape that evaluator will fold. Dependency artefacts
-/// record the same item as `opacity: Foreign` with no body; the
-/// defining crate's harvest is what a later lowering consults for
-/// those reads.
+/// only Call shape that evaluator will fold. A folded `&str` is
+/// harvested as `__str_const` ([`str_const_op`]) so a later crate's
+/// `opacity: Foreign` read folds it (`flowcontext.py`
+/// `FlowContext.find_global`). Dependency artefacts record the same
+/// item as `opacity: Foreign` with no body; the defining crate's
+/// harvest is what a later lowering consults for those reads.
 ///
 /// `item_meta.name_path()` renders every trait-impl segment as
 /// `"<Impl>"`, so two associated consts in one module share a path
@@ -1604,7 +1626,7 @@ pub(in crate::front::mir) enum DecodedConst {
 }
 
 /// Literal value tracked by [`const_eval_init_body`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::front::mir) enum ConstLit {
     Int(i64),
     /// See [`DecodedConst::SingleFloat`].
@@ -1625,6 +1647,11 @@ pub(in crate::front::mir) enum ConstLit {
     EnumDisc(u64),
     /// `1 << disc` from an opaque `from_element`. `bits` reads the word back.
     BitflagBits(u64),
+    /// A `&str` / `str` literal. The IR has no dedicated string
+    /// `OpKind`; [`const_lit_to_op`] emits the same synthetic
+    /// `__str_const` [`fold_named_const_on_llbc`] uses for a named
+    /// `const NAME: &str = "..."`.
+    Str(String),
 }
 
 thread_local! {
@@ -1938,16 +1965,7 @@ pub(in crate::front::mir) fn fold_named_const_on_llbc(llbc: &Llbc, def_id: u64) 
         // (`ATTR_W_OBJ_WEAK` etc.) the registry cannot bind.  Emit the
         // same synthetic `__str_const` the `build_rvalue` const path
         // uses (result kind `Ref` — a `&str` literal is `Ptr(STR)`).
-        DecodedConst::Str(s) => Some(OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec!["__str_const".to_string(), s],
-                resolved_path: None,
-                fun_decl_id: None,
-                specialization: crate::parse::GraphSpecialization::Regular,
-            },
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(None),
-        }),
+        DecodedConst::Str(s) => Some(str_const_op(s)),
         _ => None,
     }
 }
@@ -1988,7 +2006,7 @@ pub(in crate::front::mir) fn const_eval_borrowed_flag(
     place: &Place,
 ) -> Option<ConstLit> {
     let lit = match &place.kind {
-        PlaceKind::Local(n) => locals.get(n).copied()?,
+        PlaceKind::Local(n) => locals.get(n).cloned()?,
         PlaceKind::Projection(inner, elem) if elem.label() == "Deref" => {
             const_eval_borrowed_flag(llbc, locals, inner)?
         }
@@ -2003,6 +2021,61 @@ pub(in crate::front::mir) fn const_eval_borrowed_flag(
         }
         _ => None,
     }
+}
+
+/// Shared borrow of a string constant. A `const NAME: &str = if cfg! {..}`
+/// initializer assigns `_0 = &Global(anon_str)` after a Switch; the
+/// AnonConst holds the text (`const_expr` or a trivial init body).
+/// Flag-carrier borrows stay in [`const_eval_borrowed_flag`].
+pub(in crate::front::mir) fn const_eval_borrowed_str(
+    llbc: &Llbc,
+    locals: &std::collections::HashMap<u64, ConstLit>,
+    place: &Place,
+    depth: usize,
+) -> Option<ConstLit> {
+    match &place.kind {
+        PlaceKind::Local(n) => match locals.get(n)? {
+            ConstLit::Str(s) => Some(ConstLit::Str(s.clone())),
+            _ => None,
+        },
+        PlaceKind::Global { id, .. } => match eval_global_const_lit(llbc, *id, depth + 1)? {
+            ConstLit::Str(s) => Some(ConstLit::Str(s)),
+            _ => None,
+        },
+        PlaceKind::Projection(inner, elem) if elem.label() == "Deref" => {
+            const_eval_borrowed_str(llbc, locals, inner, depth)
+        }
+        _ => None,
+    }
+}
+
+/// Literal of an immutable `NamedConst` / `AnonConst`. An AnonConst
+/// rustc promoted from a `&str` literal often stores the text on the
+/// GlobalDecl (`const_expr`) rather than in an init FunDecl.
+pub(in crate::front::mir) fn eval_global_const_lit(
+    llbc: &Llbc,
+    def_id: u64,
+    depth: usize,
+) -> Option<ConstLit> {
+    if depth > 32 {
+        return None;
+    }
+    let global = llbc.global_by_id(def_id)?;
+    if !global.is_const_value() {
+        return None;
+    }
+    if let Some(init_id) = crate::front::llbc_hints::marker_init_fun_id(global) {
+        if let Some(init) = llbc.fn_by_id(init_id) {
+            if let Some(body) = init.unstructured() {
+                return const_eval_init_body_lit(llbc, &body, depth);
+            }
+            return const_eval_core_num_associated_const(llbc, def_id);
+        }
+    }
+    if let Some(expr) = global.const_expr() {
+        return decode_const_lit(llbc, expr);
+    }
+    const_eval_core_num_associated_const(llbc, def_id)
 }
 
 /// Peel `Ref` / `RawPtr` / hash-cons wrappers and report whether the
@@ -2087,7 +2160,11 @@ pub(in crate::front::mir) fn const_eval_overflow_intrinsic(
     let [lhs, rhs] = args else {
         return None;
     };
-    const_eval_binop(&serde_json::Value::String(op.to_string()), *lhs, *rhs)
+    const_eval_binop(
+        &serde_json::Value::String(op.to_string()),
+        lhs.clone(),
+        rhs.clone(),
+    )
 }
 
 /// Opaque `from_element` / `bits` from `bitflagset`.
@@ -2831,13 +2908,8 @@ pub(in crate::front::mir) fn const_eval_struct_use_lit(
     match op {
         Operand::Const(value) => decode_const_lit(llbc, value),
         Operand::Copy(place) | Operand::Move(place) => match &place.kind {
-            PlaceKind::Local(n) => lits.get(*n as usize).copied().flatten(),
-            PlaceKind::Global { id, .. } => {
-                let global = llbc.global_by_id(*id)?;
-                let init_id = crate::front::llbc_hints::marker_init_fun_id(global)?;
-                let body = llbc.fn_by_id(init_id)?.unstructured()?;
-                const_eval_init_body_lit(llbc, &body, 0)
-            }
+            PlaceKind::Local(n) => lits.get(*n as usize).cloned().flatten(),
+            PlaceKind::Global { id, .. } => eval_global_const_lit(llbc, *id, 0),
             _ => None,
         },
     }
@@ -2873,7 +2945,7 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
         |locals: &std::collections::HashMap<u64, ConstLit>, op: &Operand| -> Option<ConstLit> {
             match op {
                 Operand::Copy(place) | Operand::Move(place) => match &place.kind {
-                    PlaceKind::Local(n) => locals.get(n).copied(),
+                    PlaceKind::Local(n) => locals.get(n).cloned(),
                     // RPython hands already-folded module constants to the
                     // flowspace.  Charon instead leaves a `Place::Global`
                     // inside computed const MIR (`MASK = (1 << SHIFT) - 1`).
@@ -2882,34 +2954,14 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                     // one literal Constant rather than a synthetic accessor
                     // call. AnonConst is rustc's promoted use of a const
                     // (`PathElem::Builtin(PromotedConst)`).
-                    PlaceKind::Global { id, .. } => {
-                        let global = llbc.global_by_id(*id)?;
-                        // `AnonConst` is rustc's promoted `&FLAG` for a
-                        // NamedConst used by reference (`FLAG.bits()`).
-                        if !global.is_const_value() {
-                            return None;
-                        }
-                        let init_id = crate::front::llbc_hints::marker_init_fun_id(global)?;
-                        let init = llbc.fn_by_id(init_id)?;
-                        if let Some(body) = init.unstructured() {
-                            const_eval_init_body_lit(llbc, &body, depth + 1)
-                        } else {
-                            // Foreign primitive associated constants
-                            // (`i64::MAX`, etc.) have an opaque stdlib
-                            // initializer in Charon. RPython's flowspace sees
-                            // their already-evaluated host value, so recover
-                            // that literal from the primitive type and
-                            // associated-const leaf instead of materialising
-                            // a non-existent accessor call.
-                            const_eval_core_num_associated_const(llbc, *id)
-                        }
-                    }
+                    PlaceKind::Global { id, .. } => eval_global_const_lit(llbc, *id, depth + 1),
                     // `checked_pair.0` / `.1` — the only projection an
                     // init body needs (`(1i64 << 62) - 1` reads its
                     // `SubChecked` result back field-wise).
                     PlaceKind::Projection(inner, elem) => {
                         if elem.label() == "Deref" {
-                            return const_eval_borrowed_flag(llbc, locals, inner);
+                            return const_eval_borrowed_flag(llbc, locals, inner)
+                                .or_else(|| const_eval_borrowed_str(llbc, locals, inner, depth));
                         }
                         if let Some((field, _)) = tyref_transparent_nonzst_field(&inner.ty, llbc)
                             && const_tuple_field_index(elem) == Some(field as u64)
@@ -2919,11 +2971,11 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                         let PlaceKind::Local(n) = inner.kind else {
                             return None;
                         };
-                        match (locals.get(&n).copied()?, const_tuple_field_index(elem)?) {
-                            (ConstLit::Checked(v, _), 0) => Some(ConstLit::Int(v)),
-                            (ConstLit::Checked(_, o), 1) => Some(ConstLit::Bool(o)),
-                            (ConstLit::CheckedUInt(v, _), 0) => Some(ConstLit::UInt(v)),
-                            (ConstLit::CheckedUInt(_, o), 1) => Some(ConstLit::Bool(o)),
+                        match (locals.get(&n)?, const_tuple_field_index(elem)?) {
+                            (ConstLit::Checked(v, _), 0) => Some(ConstLit::Int(*v)),
+                            (ConstLit::Checked(_, o), 1) => Some(ConstLit::Bool(*o)),
+                            (ConstLit::CheckedUInt(v, _), 0) => Some(ConstLit::UInt(*v)),
+                            (ConstLit::CheckedUInt(_, o), 1) => Some(ConstLit::Bool(*o)),
                             _ => None,
                         }
                     }
@@ -2956,10 +3008,10 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                             let PlaceKind::Local(local) = place.kind else {
                                 return None;
                             };
-                            let ConstLit::EnumDisc(value) = locals.get(&local).copied()? else {
+                            let ConstLit::EnumDisc(value) = locals.get(&local)? else {
                                 return None;
                             };
-                            ConstLit::UInt(value)
+                            ConstLit::UInt(*value)
                         }
                         Rvalue::BinaryOp(kind, lhs, rhs) => const_eval_binop(
                             kind,
@@ -2983,9 +3035,8 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                         // Shared borrow of the flag word while `.bits()`
                         // reborrows it. Only the flag carriers propagate;
                         // any other borrow still refuses the initializer.
-                        Rvalue::Ref { place, .. } => {
-                            const_eval_borrowed_flag(llbc, &locals, place)?
-                        }
+                        Rvalue::Ref { place, .. } => const_eval_borrowed_flag(llbc, &locals, place)
+                            .or_else(|| const_eval_borrowed_str(llbc, &locals, place, depth))?,
                         _ => return None,
                     };
                     // rustc computes each assignment at the destination's
@@ -3000,7 +3051,7 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
             }
         }
         match block.term_ref(llbc).ok()? {
-            TermKind::Return => return locals.get(&0).copied(),
+            TermKind::Return => return locals.get(&0).cloned(),
             TermKind::Goto { target } => bb = *target as usize,
             TermKind::Switch { discr, targets } => {
                 let ConstLit::Bool(cond) = eval_operand(&locals, discr)? else {
@@ -3094,7 +3145,7 @@ pub(in crate::front::mir) fn const_eval_const_fn_call(
     let callee_locals = args
         .iter()
         .enumerate()
-        .map(|(index, value)| (index as u64 + 1, *value))
+        .map(|(index, value)| (index as u64 + 1, value.clone()))
         .collect();
     let value = const_eval_init_body_with_locals(llbc, &body, depth + 1, callee_locals)?;
     Some(const_narrow_to_target(
@@ -3304,6 +3355,9 @@ pub(in crate::front::mir) fn decode_const_lit(
             },
         );
     }
+    if let Some(s) = literal.get("Str").and_then(serde_json::Value::as_str) {
+        return Some(ConstLit::Str(s.to_string()));
+    }
     None
 }
 
@@ -3392,6 +3446,19 @@ fn core_num_minmax_lit(llbc: &Llbc, leaf: &str, signed: bool, width: &str) -> Op
     }
 }
 
+pub(in crate::front::mir) fn str_const_op(text: impl Into<String>) -> OpKind {
+    OpKind::Call {
+        target: CallTarget::FunctionPath {
+            segments: vec!["__str_const".to_string(), text.into()],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        },
+        args: crate::model::call_args(vec![]),
+        result_ty: ValueType::Ref(None),
+    }
+}
+
 pub(in crate::front::mir) fn const_lit_to_op(value: ConstLit) -> Option<OpKind> {
     match value {
         ConstLit::Int(n) => Some(OpKind::ConstInt(n)),
@@ -3400,6 +3467,7 @@ pub(in crate::front::mir) fn const_lit_to_op(value: ConstLit) -> Option<OpKind> 
         ConstLit::Float(bits) => Some(OpKind::ConstFloat(bits)),
         ConstLit::SingleFloat(bits) => Some(OpKind::ConstSingleFloat(bits)),
         ConstLit::EnumDisc(n) => i64::try_from(n).ok().map(OpKind::ConstInt),
+        ConstLit::Str(s) => Some(str_const_op(s)),
         ConstLit::Checked(..) | ConstLit::CheckedUInt(..) | ConstLit::BitflagBits(_) => None,
     }
 }
@@ -3452,6 +3520,7 @@ pub(in crate::front::mir) fn const_lit_from_decoded(value: DecodedConst) -> Opti
         DecodedConst::Float(bits) => Some(ConstLit::Float(bits)),
         DecodedConst::SingleFloat(bits) => Some(ConstLit::SingleFloat(bits)),
         DecodedConst::UniChar(code) => Some(ConstLit::Int(i64::from(code))),
+        DecodedConst::Str(s) => Some(ConstLit::Str(s)),
         _ => None,
     }
 }
@@ -3602,9 +3671,9 @@ pub(in crate::front::mir) fn const_eval_binop(
     // Arithmetic is deliberately excluded: its result *type* is what the
     // mixed pair leaves undetermined, and Rust needs an explicit cast to
     // write it, so it does not occur in a real initializer.
-    let mixed = match (lhs, rhs) {
-        (ConstLit::UInt(a), ConstLit::Int(b)) if b >= 0 => Some((a, b as u64)),
-        (ConstLit::Int(a), ConstLit::UInt(b)) if a >= 0 => Some((a as u64, b)),
+    let mixed = match (&lhs, &rhs) {
+        (ConstLit::UInt(a), ConstLit::Int(b)) if *b >= 0 => Some((*a, *b as u64)),
+        (ConstLit::Int(a), ConstLit::UInt(b)) if *a >= 0 => Some((*a as u64, *b)),
         _ => None,
     };
     if let Some((a, b)) = mixed {
