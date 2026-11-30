@@ -502,10 +502,10 @@ fn gc_class_root_classdef(
 /// whose root is that classdef -- the field `getattr` reads back as the
 /// same `SomeInstance` (`highlevel_of_ptr_field_annotation`).
 ///
-/// A `GCREF` field also takes the instance: a GC object reference field of
-/// an item struct (`PyObjectRef` in an rdict entry) projects to `GCREF`,
-/// and the stored word is the instance pointer `cast_instance_to_gcref`
-/// gives. Raw, function-pointer and other class-root fields reject it.
+/// A `GCREF` field takes only a `SomePtr(GCREF)`: an instance is erased
+/// first by an explicit `cast_instance_to_gcref` (`annlowlevel.py`), as
+/// its `getattr` reads back `SomePtr(GCREF)`, not the instance. Raw,
+/// function-pointer and other class-root fields reject an instance too.
 fn instance_is_class_root_field_type(field_t: &lltype::LowLevelType, s_value: &SomeValue) -> bool {
     let (lltype::LowLevelType::Ptr(ptrtype), SomeValue::Instance(inst)) = (field_t, s_value) else {
         return false;
@@ -513,9 +513,6 @@ fn instance_is_class_root_field_type(field_t: &lltype::LowLevelType, s_value: &S
     let Some(classdef) = &inst.classdef else {
         return false;
     };
-    if field_t == &*lltype::GCREF {
-        return true;
-    }
     gc_class_root_classdef(ptrtype)
         .is_some_and(|field_classdef| std::rc::Rc::ptr_eq(classdef, &field_classdef))
 }
@@ -1930,7 +1927,10 @@ mod tests {
 
         assert!(matches!(same_class, Ok(SomeValue::Impossible)));
         assert!(no_class.is_err(), "instance without the field's classdef");
-        assert!(matches!(into_gcref, Ok(SomeValue::Impossible)));
+        assert!(
+            into_gcref.is_err(),
+            "an instance into GCREF needs cast_instance_to_gcref first"
+        );
         assert!(
             object_into_gcref.is_err(),
             "classdef-less instance into GCREF"
