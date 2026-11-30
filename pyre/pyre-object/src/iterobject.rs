@@ -145,17 +145,28 @@ seq_iter_ctor!(
     0
 );
 
-pub fn w_list_iter_new(seq: PyObjectRef) -> PyObjectRef {
-    let _roots = crate::gc_roots::push_roots();
-    let seq = crate::gc_roots::pin_root(seq);
-    W_ListIterObject::allocate_stable(W_ListIterObject {
+/// `iterobject.py W_FastListIterObject` constructor. `malloc_typed_managed`
+/// so `fuse_boxing_alloc` emits `new_with_vtable`; `allocate_stable` is a
+/// residual and aborts a walk of `baseobjspace::iter` from
+/// `build_iterators_from_args`.
+#[inline(never)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
+)]
+pub fn w_list_iter_allocate(seq: PyObjectRef) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_ListIterObject {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &LIST_ITER_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&LIST_ITER_TYPE),
         },
         seq,
         index: 0,
-    })
+    }) as PyObjectRef
+}
+
+pub fn w_list_iter_new(mut seq: PyObjectRef) -> PyObjectRef {
+    crate::with_roots!(seq => { w_list_iter_allocate(seq) })
 }
 
 pub fn w_list_reverse_iter_new(seq: PyObjectRef, index: isize) -> PyObjectRef {
@@ -172,8 +183,9 @@ pub fn w_list_reverse_iter_new(seq: PyObjectRef, index: isize) -> PyObjectRef {
 }
 
 /// `iterobject.py W_FastTupleIterObject` constructor. `malloc_typed_managed`
-/// so `fuse_boxing_alloc` emits `new_with_vtable`; `allocate_stable`'s
-/// `push_roots` is a symbolic residual and aborts `ZIP_NEW_TWO_DESCENT`.
+/// so `fuse_boxing_alloc` emits `new_with_vtable`; `allocate_stable` is a
+/// residual and aborts a walk of `baseobjspace::iter` from
+/// `build_iterators_from_args`.
 #[inline(never)]
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
@@ -190,17 +202,8 @@ pub fn w_tuple_iter_allocate(seq: PyObjectRef) -> PyObjectRef {
     }) as PyObjectRef
 }
 
-pub fn w_tuple_iter_new(seq: PyObjectRef) -> PyObjectRef {
-    let _roots = crate::gc_roots::push_roots();
-    let seq = crate::gc_roots::pin_root(seq);
-    W_TupleIterObject::allocate_stable(W_TupleIterObject {
-        ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
-        },
-        seq,
-        index: 0,
-    })
+pub fn w_tuple_iter_new(mut seq: PyObjectRef) -> PyObjectRef {
+    crate::with_roots!(seq => { w_tuple_iter_allocate(seq) })
 }
 
 /// `unicodeobject.py W_UnicodeObject.descr_iter` → `W_FastUnicodeIterObject`,

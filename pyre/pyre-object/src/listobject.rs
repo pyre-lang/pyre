@@ -2187,8 +2187,8 @@ pub fn w_list_make_empty() -> PyObjectRef {
 /// plus `rlist.py ll_newlist` of length 2. `w_list_new` is
 /// `dont_look_inside`; this body is `new_array_clear(2)`
 /// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
-/// then `new_with_vtable` of `W_ListObject`. `ZIP_NEW_TWO_DESCENT` records
-/// it as `build_iterators_from_args` for nargs==2.
+/// then `new_with_vtable` of `W_ListObject`. `build_iterators_from_args`
+/// calls it for `len(args_w)==2`.
 #[inline(never)]
 pub fn w_list_new_two(mut a: PyObjectRef, mut b: PyObjectRef) -> PyObjectRef {
     crate::with_roots!(a, b => {
@@ -2222,6 +2222,52 @@ pub fn w_list_new_two(mut a: PyObjectRef, mut b: PyObjectRef) -> PyObjectRef {
             })
         })
     })
+}
+
+/// Object-strategy list from a fixed item slice. `rlist.py ll_newlist` /
+/// `listobject.py from_storage_and_strategy`. `w_list_new` is
+/// `dont_look_inside`; this body is `new_array_clear(n)`
+/// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
+/// then `new_with_vtable` of `W_ListObject`. Empty is `make_empty_list`.
+/// Length 2 is [`w_list_new_two`].
+#[inline(never)]
+pub fn w_list_from_object_items(items: &[PyObjectRef]) -> PyObjectRef {
+    match items.len() {
+        0 => w_list_make_empty(),
+        2 => w_list_new_two(items[0], items[1]),
+        n => {
+            let _roots = crate::gc_roots::push_roots();
+            let items_base = crate::gc_roots::publish_roots(items);
+            crate::gc_roots::normalize_roots(items_base, n);
+            let block = unsafe { ll_new_items_array(n as i64) } as PyObjectRef;
+            if block.is_null() {
+                return crate::PY_NULL;
+            }
+            let _ = crate::gc_roots::pin_root(block);
+            let block_slot = crate::gc_roots::shadow_stack_len() - 1;
+            for i in 0..n {
+                let block = crate::gc_roots::shadow_stack_get(block_slot);
+                let item = crate::gc_roots::shadow_stack_get(items_base + i);
+                unsafe {
+                    items_block_set_ref(block as *mut ItemsBlock, i, item);
+                }
+            }
+            let block = crate::gc_roots::shadow_stack_get(block_slot);
+            crate::lltype::malloc_typed_managed(W_ListObject {
+                ob_header: PyObject {
+                    ob_type: &LIST_TYPE as *const PyType,
+                    w_class: get_instantiate(&LIST_TYPE),
+                },
+                length: AtomicUsize::new(n),
+                items: block as *mut ItemsBlock,
+                strategy: ListStrategy::Object,
+                int_items: IntArray::empty(),
+                float_items: FloatArray::empty(),
+                bytes_items: BytesArray::empty(),
+                ascii_items: UnicodeArray::empty(),
+            }) as PyObjectRef
+        }
+    }
 }
 
 /// Allocate a new W_ListObject from a Vec of items.

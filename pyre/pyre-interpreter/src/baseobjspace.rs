@@ -19523,17 +19523,28 @@ unsafe fn obj_type_name(obj: PyObjectRef) -> &'static str {
     }
 }
 
-/// Type name for the "not iterable" TypeError. A tagged immediate is an
-/// exact `int`; name it without derefing its (non-pointer) tagged bits as
-/// `ob_type`. Gated on `CAN_BE_TAGGED`; folds to the raw deref at flag-false.
-unsafe fn not_iterable_type_name(obj: PyObjectRef) -> String {
-    if pyre_object::tagged_int::CAN_BE_TAGGED && pyre_object::tagged_int::is_tagged_int(obj) {
-        return "int".to_string();
-    }
-    // `%T` resolves `space.type(w_obj)`, so a user instance is named by its
-    // class and not by the shared `object` instance layout its `ob_type`
-    // vtable carries.
-    object_functionstr_type_name(obj)
+/// `descroperation.py iter`: `oefmt(space.w_TypeError, "'%T' object is not iterable", w_obj)`.
+/// `oefmt_one` is malloc + setfield (`make_pyerror_deferred_t`); `oefmt` /
+/// `oefmt_single_t` wraps that in `push_roots`, which residualizes as a
+/// nested helper inside a walked `space.iter`.
+///
+/// The TypeError class is `lookup_exc_class_for_kind` (`@jit.elidable`
+/// atomic load of `EXC_CLASS_BY_KIND`), the `sqrt_translate_ll_error` /
+/// invalid-int-literal pair. `cached_type_error` walks
+/// `ObjSpace::w_type_error` / `SpaceAttr::get`; that helper jitcode is
+/// `abort/` (`PYRE_FBW_DEBUG_ABORT` `helper_name=w_type_error`), so a
+/// zip() descent that already ran a Python `__iter__` aborts with no
+/// latched image and replays the CALL.
+fn not_iterable_type_error(obj: PyObjectRef) -> PyError {
+    let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::TypeError,
+    );
+    crate::error::oefmt_one(
+        crate::PyErrorKind::TypeError,
+        w_type,
+        obj as pyre_object::gc_hook::GCREF,
+        "'%T' object is not iterable",
+    )
 }
 
 unsafe fn iter_check_is_iterator(mut w_obj: PyObjectRef, mut w_iterator: PyObjectRef) -> PyResult {
@@ -19618,10 +19629,7 @@ unsafe fn builtin_iter_override(
     // descroperation.py:339-341 — an explicit `__iter__ = None` override marks
     // the subclass non-iterable even though the lookup succeeds.
     if unsafe { is_none(method) } {
-        return Err(PyError::type_error(format!(
-            "'{}' object is not iterable",
-            unsafe { obj_type_name(obj) }
-        )));
+        return Err(not_iterable_type_error(obj));
     }
     // descroperation.py DescrOperation.iter: `space.get_and_call_function(w_descr, w_obj)`.
     // Non-function descriptors are bound through `get` first.
@@ -19862,10 +19870,7 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             {
                 let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 if is_none(method) {
-                    return Err(PyError::type_error(format!(
-                        "'{}' object is not iterable",
-                        obj_type_name(obj)
-                    )));
+                    return Err(not_iterable_type_error(obj));
                 }
                 let w_iter = crate::call::call_function_impl_result(method, &[obj])?;
                 return iter_check_is_iterator(
@@ -19992,10 +19997,7 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
                 // marks the type as non-iterable even though the lookup
                 // succeeds.
                 if is_none(method) {
-                    return Err(PyError::type_error(format!(
-                        "'{}' object is not iterable",
-                        not_iterable_type_name(obj)
-                    )));
+                    return Err(not_iterable_type_error(obj));
                 }
                 let w_iter = get_and_call_function(method, obj, w_type, &[])?;
                 return iter_check_is_iterator(
@@ -20076,10 +20078,7 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
         {
             if let Some(method) = lookup_in_type_where(w_type.as_ptr(), "__iter__") {
                 if is_none(method) {
-                    return Err(PyError::type_error(format!(
-                        "'{}' object is not iterable",
-                        not_iterable_type_name(obj)
-                    )));
+                    return Err(not_iterable_type_error(obj));
                 }
                 let w_iter = crate::call::call_function_impl_result(method, &[obj])?;
                 return iter_check_is_iterator(
@@ -20094,10 +20093,9 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
             }
         }
     }
-    Err(PyError::type_error(format!(
-        "'{}' object is not iterable",
-        unsafe { not_iterable_type_name(obj) }
-    )))
+    Err(not_iterable_type_error(unsafe {
+        pyre_object::gc_roots::shadow_stack_get(obj_slot)
+    }))
 }
 
 /// PyPy `W_GroupBy._skip_to_next_iteration_group` /

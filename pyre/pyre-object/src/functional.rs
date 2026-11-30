@@ -454,8 +454,8 @@ pub const _immutable_fields_W_Zip: &str = "w_iterators,strict";
 /// `functional.py W_Zip___new__` `allocate_instance` / `__init__` for the
 /// exact type. `malloc_typed_managed` is the boxing `_int_add` /
 /// specialised-tuple constructors use; `fuse_boxing_alloc` rewrites it
-/// to `new_with_vtable`. `allocate_stable`'s `push_roots` is a symbolic
-/// residual and aborts `ZIP_NEW_TWO_DESCENT`.
+/// to `new_with_vtable`. `allocate_stable` is a residual and aborts a
+/// walk of `build_iterators_from_args` plus this allocate.
 #[inline(never)]
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
@@ -1301,12 +1301,12 @@ pub unsafe fn w_range_iter(obj: PyObjectRef) -> PyObjectRef {
         }
         // [3.15-spec] one-past overflow gate. `W_Range.descr_iter` returns
         // `W_IntRangeIterator(space, start, length, step)` with no one-past
-        // check. `rangeobject.c range_iter` falls back to the long iterator
-        // when `start + len*step` overflows: `type(iter(range(sys.maxsize-5,
-        // sys.maxsize, 10))).__name__` is `longrange_iterator` on 3.15.2 and
-        // `range_iterator` on pypy3 (measured); `range(sys.maxsize-10,
-        // sys.maxsize, 10)`, whose one-past value is representable, measures
-        // the same on both. `functional.py` `W_Range` /
+        // check. `rangeobject.c range_iter` (read at v3.15.0) takes the long
+        // iterator on a conservative test of `stop` alone, whether or not
+        // `start + len*step` is representable: `type(iter(range(sys.maxsize-5,
+        // sys.maxsize, 10))).__name__` and the same for
+        // `range(sys.maxsize-10, sys.maxsize, 10)` are `longrange_iterator`
+        // there and `range_iterator` on pypy3. `functional.py` `W_Range` /
         // `W_IntRangeIterator` carry no load-bearing `@jit.*` or
         // `_immutable_fields_`.
         // Copy `rangeobject.c range_iter`: empty length stays word; else

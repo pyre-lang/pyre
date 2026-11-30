@@ -7010,13 +7010,20 @@ const ZIP_NEXT_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "ZIP-NEXT-SUBWALK",
 };
 
-/// `functional.py W_Zip___new__` nargs==2 after arity unpacking
-/// (`gateway.py BuiltinCode2.fastcall_2`). Graph key is `w_zip_new_two`
-/// (`builtin_zip` / this descent). Exact tuples: `build_iterators_from_args`
-/// (`@jit.look_inside_iff` length<=2) plus `W_FastTupleIterObject`.
-const ZIP_NEW_TWO_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_interpreter::builtins::w_zip_new_two",
-    decline_tag: "ZIP-NEW-TWO-SUBWALK",
+/// `functional.py build_iterators_from_args` (`@jit.look_inside_iff`
+/// `jit.isconstant(len(args_w)) and len(args_w) <= 2`). Graph key is the
+/// `unroll_safe` original; the interceptor has already applied the
+/// predicate (`try_walker_orthodox_zip_new`).
+const ZIP_NEW_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::builtins::_orig_build_iterators_from_args",
+    decline_tag: "ZIP-NEW-SUBWALK",
+};
+
+/// `functional.py W_Zip___new__` `allocate_instance` for the exact type
+/// (`w_zip_allocate`). Walked after `build_iterators_from_args`.
+const ZIP_ALLOCATE_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_object::functional::w_zip_allocate",
+    decline_tag: "ZIP-ALLOCATE-SUBWALK",
 };
 
 /// `functional.py W_Map.iter_w` — `return self`.
@@ -8239,6 +8246,30 @@ fn run_prepared_orthodox_descent<Sym: WalkSym>(
     descent: &HelperDescent,
     boxed_out: Option<&mut Option<OpRef>>,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
+    run_prepared_orthodox_descent_cut(
+        ctx, op_pc, prep, int_args, ref_args, float_args, dst, dst_bank, descent, boxed_out, true,
+    )
+}
+
+/// [`run_prepared_orthodox_descent`] with an explicit cut on
+/// `OrthodoxSubWalkTraceUnsupported`. `zip()`'s iterators walk passes
+/// `false`: cutting after a Python `__iter__` would drop that IR, and
+/// residualizing the CALL would run it again
+/// (`finish_instance_iter_after_inline`).
+#[allow(clippy::too_many_arguments)]
+fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    prep: OrthodoxDescentPrep<Sym>,
+    int_args: &[(OpRef, i64)],
+    ref_args: &[(OpRef, pyre_object::PyObjectRef)],
+    float_args: &[(OpRef, f64)],
+    dst: usize,
+    dst_bank: char,
+    descent: &HelperDescent,
+    boxed_out: Option<&mut Option<OpRef>>,
+    cut_on_unsupported: bool,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // A box that already carries its object is authoritative: the collector
     // forwards `Box.value`, while the caller's copy predates whatever its
@@ -8297,7 +8328,7 @@ fn run_prepared_orthodox_descent<Sym: WalkSym>(
         // snapshots, and let the residual (or the fold behind this descent)
         // serve the operator.
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
-            if abort_blackhole_latched() {
+            if abort_blackhole_latched() || !cut_on_unsupported {
                 return Err(error);
             }
             if fbw_debug_abort_enabled() {
@@ -11700,11 +11731,13 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
 }
 
 /// Descend `functional.py W_Zip___new__` / `build_iterators_from_args` for
-/// an exact `zip(T1, T2)` call. Admission is the type object plus two
-/// exact `tuple` args (`W_Zip___new__` with `len(args_w)==2`,
-/// `@jit.look_inside_iff` on `build_iterators_from_args`). The leaf
-/// (`w_zip_new_two`) applies `space.iter` as `W_FastTupleIterObject`
-/// then `allocate_instance` / `__init__`. Not a spec-fold row.
+/// an exact `zip(...)` call. Admission is the type object plus the
+/// `look_inside_iff` predicate (`jit.isconstant(len(args_w)) and
+/// len(args_w) <= 2`). The leaf is the generic
+/// `build_iterators_from_args` body; `space.iter` records its own type
+/// dispatch. The receiver/`null_or_self` operand is established the way
+/// `walker_guard_fold_callable` establishes the CALL callable
+/// (`try_walker_orthodox_range_new`). Not a spec-fold row.
 pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -11712,7 +11745,8 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
-    if !ctx.is_authoritative_executor || r_args.len() != 4 {
+    // CALL shape is [callable, null_or_self, *args]; 0..=2 user args.
+    if !ctx.is_authoritative_executor || !(2..=4).contains(&r_args.len()) {
         return Ok(None);
     }
     let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
@@ -11729,64 +11763,201 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
-    let mut bound_refs = Vec::with_capacity(2);
+    let mut bound_refs = Vec::with_capacity(r_args.len().saturating_sub(2));
     for (&arg_op, concrete) in r_args[2..].iter().zip(&arg_concretes[2..]) {
         let ConcreteValue::Ref(arg_obj) = *concrete else {
             return Ok(None);
         };
-        if arg_obj.is_null() || unsafe { !std::ptr::eq((*arg_obj).ob_type, tuple_type) } {
+        if arg_obj.is_null() {
             return Ok(None);
         }
         bound_refs.push((arg_op, arg_obj));
     }
-    if bound_refs.len() != 2 {
-        return Ok(None);
-    }
 
-    let descent = &ZIP_NEW_TWO_DESCENT;
-    // The helper return *is* the `zip(...)` CALL result
-    // (`blackhole.py` `_setup_return_value_r`), the RANGE_NEW twin
-    // (`try_walker_orthodox_range_new`). Converted leaves the dest
-    // unnumbered, so a raising `iter()` is cut to a residual `zip()`
-    // and the CALL dest stays empty.
-    let Some(prep) =
-        prepare_orthodox_descent_with_return(ctx, op.pc, descent, HelperReturn::CallResult)
-    else {
+    let iterators_descent = &ZIP_NEW_DESCENT;
+    let allocate_descent = &ZIP_ALLOCATE_DESCENT;
+    // `build_iterators_from_args` returns the iterators list (Converted);
+    // the CALL result is the `W_Zip` (`HelperReturn::CallResult` on
+    // allocate). A raising `space.iter` is CALL-level `SubRaise`
+    // (`pyjitpl.py` `execute_varargs` / `handle_possible_exception` /
+    // `finishframe_exception`; `try_walker_orthodox_range_new`).
+    let Some(iter_prep) = prepare_orthodox_descent(ctx, op.pc, iterators_descent) else {
+        return Ok(None);
+    };
+    let Some(alloc_prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op.pc,
+        allocate_descent,
+        HelperReturn::CallResult,
+    ) else {
         return Ok(None);
     };
 
     let pre_guard = ctx.trace_ctx.get_trace_position();
-    let a_pin = residual_call::owner_root_if_gc(bound_refs[0].1 as usize);
-    let b_pin = residual_call::owner_root_if_gc(bound_refs[1].1 as usize);
+    let mut item_pins = Vec::with_capacity(bound_refs.len());
+    let mut item_ops = Vec::with_capacity(bound_refs.len());
+    let mut item_objs = Vec::with_capacity(bound_refs.len());
+    for &(arg_op, arg_obj) in &bound_refs {
+        let pin = residual_call::owner_root_if_gc(arg_obj as usize);
+        let arg_obj = pinned_obj(&pin, arg_obj);
+        item_ops.push(arg_op);
+        item_objs.push(arg_obj);
+        item_pins.push(pin);
+    }
+    // `walker_guard_fold_callable`: GuardValue vs `const_ref` when the
+    // box is not already that constant. Applied to the CALL callable
+    // (`try_walker_orthodox_range_new`) and to `null_or_self` (`r_args[1]`,
+    // `pypy/objspace/std/callmethod.py` `CALL_METHOD`).
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
-    walker_guard_fold_class(ctx, op.pc, bound_refs[0].0, tuple_type as i64)?;
-    walker_guard_fold_class(ctx, op.pc, bound_refs[1].0, tuple_type as i64)?;
-    let a_obj = pinned_obj(&a_pin, bound_refs[0].1);
-    let b_obj = pinned_obj(&b_pin, bound_refs[1].1);
-    let bound_refs = [(bound_refs[0].0, a_obj), (bound_refs[1].0, b_obj)];
+    walker_guard_fold_callable(ctx, op.pc, r_args[1], pyre_object::PY_NULL)?;
 
+    let concrete_args = pyre_object::interp_exceptions::rlist_new(item_objs);
+    let args_pin = residual_call::owner_root_if_gc(concrete_args as usize);
+    let args_op = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &item_ops);
+    let concrete_args = pinned_obj(&args_pin, concrete_args);
+    ctx.trace_ctx.set_opref_concrete(
+        args_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(concrete_args as usize)),
+    );
+    let concrete_args = pinned_obj(&args_pin, concrete_args);
+    // `orthodox_helper_boxed` maps `SubRaise` to `None`, which residualizes
+    // the zip CALL after `iter()` already ran. Return `SubRaise` as the
+    // CALL outcome (`try_walker_orthodox_range_new`). Residualizing after
+    // a Python `__iter__` re-runs it (`finish_instance_iter_after_inline`).
+    let effects_before_iterators = fbw_executed_effect_count();
+    let mut iterators_box = None;
+    // Do not cut on an unlowered op after `space.iter` already ran a
+    // Python `__iter__`. Cutting drops that IR; residualizing zip()
+    // would run it again (`finish_instance_iter_after_inline`).
+    let iterators_outcome = match run_prepared_orthodox_descent_cut(
+        ctx,
+        op.pc,
+        iter_prep,
+        &[],
+        &[(args_op, concrete_args)],
+        &[],
+        0,
+        'v',
+        iterators_descent,
+        Some(&mut iterators_box),
+        false,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
+            // `str_getitem` / GET_ITER: a latched `SwitchToBlackhole` image
+            // (`pyjitpl.py` `run_blackhole_interp_to_cancel_tracing`) resumes
+            // the helper / `__iter__` frame. Replacing it with a CALL-pc
+            // decline residualizes zip() and re-runs the already-executed
+            // `__iter__` (`finish_instance_iter_after_inline`).
+            if abort_blackhole_latched() || fbw_executed_effect_count() != effects_before_iterators
+            {
+                return Err(error);
+            }
+            return zip_new_after_iterator_effects(ctx, op.pc, pre_guard, effects_before_iterators);
+        }
+        Err(error) => return Err(error),
+    };
+    let iterators_op = match iterators_outcome {
+        Some(DispatchOutcome::Continue) => {
+            helper_blackhole_after_no_driver_finishframe(
+                ctx,
+                no_driver_finishframe_latch(ctx, op.pc),
+                op.pc,
+            )?;
+            match iterators_box {
+                Some(op) => op,
+                None => {
+                    return zip_new_after_iterator_effects(
+                        ctx,
+                        op.pc,
+                        pre_guard,
+                        effects_before_iterators,
+                    );
+                }
+            }
+        }
+        Some(raised @ DispatchOutcome::SubRaise { .. }) => return Ok(Some(raised)),
+        Some(_) | None => {
+            return zip_new_after_iterator_effects(ctx, op.pc, pre_guard, effects_before_iterators);
+        }
+    };
+    let Some(iterators_obj) = walker_concrete_ref_object(ctx, iterators_op) else {
+        return zip_new_after_iterator_effects(ctx, op.pc, pre_guard, effects_before_iterators);
+    };
+    let iterators_pin = residual_call::owner_root_if_gc(iterators_obj as usize);
+    let iterators_obj = pinned_obj(&iterators_pin, iterators_obj);
+    let _keep_item_pins = item_pins;
+    let strict_op = ctx.trace_ctx.const_int(0);
     let outcome = run_prepared_orthodox_descent(
         ctx,
         op.pc,
-        prep,
-        &[],
-        &bound_refs,
+        alloc_prep,
+        &[(strict_op, 0)],
+        &[(iterators_op, iterators_obj)],
         &[],
         dst,
         'r',
-        descent,
+        allocate_descent,
         None,
     )?;
     match outcome {
         Some(DispatchOutcome::Continue) | Some(DispatchOutcome::SubRaise { .. }) => Ok(outcome),
-        Some(_) => {
-            ctx.trace_ctx.cut_trace_with_snapshots(pre_guard);
-            ctx.trace_ctx.heap_cache_mut().reset();
-            Ok(None)
+        Some(_) | None => {
+            // Iterators already ran. Residualizing zip() would re-run
+            // `__iter__` (`finish_instance_iter_after_inline`). RANGE_NEW
+            // has no split; this arm is the allocate half after a successful
+            // `build_iterators_from_args`.
+            Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                pc: op.pc,
+                symbolic: 0,
+            })
         }
-        None => Ok(None),
     }
+}
+
+/// After `build_iterators_from_args` has run, residualizing the zip CALL
+/// re-runs each `space.iter` (`finish_instance_iter_after_inline`). An
+/// unlowered op with no Python-visible effect may still cut to the residual.
+/// A live exception is `pyjitpl.py` `handle_possible_exception` /
+/// `finishframe_exception` (`GUARD_EXCEPTION` + `SubRaise`), the GET_ITER
+/// `finish_instance_iter_after_inline` shape.
+fn zip_new_after_iterator_effects<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    pre_guard: majit_metainterp::recorder::TracePosition,
+    effects_before_iterators: usize,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if abort_blackhole_latched() {
+        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+            pc: op_pc,
+            symbolic: 0,
+        });
+    }
+    if matches!(
+        ctx.last_exc_value_concrete(),
+        ConcreteValue::Ref(p) if !p.is_null()
+    ) {
+        walker_record_guard_exception(ctx, op_pc)?;
+        let exc_box = ctx
+            .last_exc_value()
+            .expect("guard_exception seeds last_exc_value");
+        let exc_concrete = ctx.last_exc_value_concrete();
+        return Ok(Some(DispatchOutcome::SubRaise {
+            exc: exc_box,
+            exc_concrete,
+        }));
+    }
+    if fbw_executed_effect_count() != effects_before_iterators {
+        // GET_ITER `try_walker_specialize_instance_iter`: after a Python
+        // `__iter__` effect, do not cut and do not residualize the CALL.
+        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+            pc: op_pc,
+            symbolic: 0,
+        });
+    }
+    ctx.trace_ctx.cut_trace_with_snapshots(pre_guard);
+    ctx.trace_ctx.heap_cache_mut().reset();
+    Ok(None)
 }
 
 /// Check between the source steps recorded by a folded interpreter body,
