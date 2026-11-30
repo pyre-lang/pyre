@@ -14191,6 +14191,195 @@ fn spec_segments_distinguishes_inherent_and_trait_impl_methods() {
     assert_eq!(trait_bound, trait_path);
 }
 
+/// One trait-impl method, no inherent twin: Type-split `[owner, leaf]`
+/// differs from identity / harvest / `name_path()` and is unique.
+fn unique_trait_impl_setitem_fixture() -> Llbc {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let meta = |name: Vec<serde_json::Value>, is_local: bool| {
+        serde_json::json!({
+            "name": name,
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": is_local
+        })
+    };
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let owner_adt = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics.clone(), "builtin": null}
+    });
+    let owner_ty = serde_json::json!({"Value": [0, owner_adt.clone()]});
+    let self_ty = serde_json::json!({"Ref": [null, owner_ty.clone(), "Mut"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let field_attr = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    let owner = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(vec![
+            ident("fixture"), ident("celldict"), ident("Owner")
+        ], true),
+        "kind": {"Struct": [{
+            "name": "items",
+            "ty": {"Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}]},
+            "attr_info": field_attr
+        }]}
+    });
+    let trait_impl_seg = serde_json::json!({"Impl": {"Trait": 0}});
+    let method_locals = serde_json::json!([
+        {"index": 0, "name": null, "span": span.clone(), "ty": bool_ty.clone()},
+        {"index": 1, "name": "self", "span": span.clone(), "ty": self_ty.clone()}
+    ]);
+    let return_body = serde_json::json!({
+        "Unstructured": {
+            "span": span.clone(),
+            "locals": {"arg_count": 1, "locals": method_locals},
+            "body": [{
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span.clone(), "kind": "Return"}
+            }]
+        }
+    });
+    let trait_setitem = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(vec![
+            ident("fixture"), ident("celldict"), trait_impl_seg, ident("setitem")
+        ], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [self_ty.clone()],
+            "output": bool_ty.clone()
+        },
+        "body": return_body
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [owner],
+            "fun_decls": [trait_setitem],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![
+                    ident("fixture"), ident("celldict"), ident("Store")
+                ], true),
+                "methods": [{"skip_binder": {"name": "setitem"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [owner_ty]}
+                },
+                "methods": []
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("unique trait-impl setitem fixture parses")
+}
+
+/// Production `collect_fun_decl_identity_aliases` claims a unique
+/// Type-split; `register_unsafe_fn_stubs` aliases it onto identity so
+/// `seed_struct_root_method_members` sees the method.
+#[test]
+fn collect_fun_decl_identity_aliases_registers_unique_type_split() {
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::flowspace::argument::Signature;
+    use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+    use crate::translator::rtyper::cutover::register_unsafe_fn_stubs;
+    use std::rc::Rc;
+
+    let llbc = unique_trait_impl_setitem_fixture();
+    let fd = llbc.fn_by_id(0).expect("trait setitem");
+    let identity = super::registered_path_for_fun_decl(&llbc, fd);
+    let harvest = super::harvest_path_for_fun_decl(&llbc, fd);
+    let (owner, leaf) = super::impl_method_owner_for_fundecl(&llbc, fd).expect("Type-split owner");
+    let mut type_split: Vec<String> = owner.split("::").map(String::from).collect();
+    type_split.push(leaf.clone());
+    assert_ne!(
+        type_split, identity.segments,
+        "Type-split must differ from identity"
+    );
+    assert_ne!(
+        type_split, harvest.segments,
+        "Type-split must differ from harvest"
+    );
+    let name_path: Vec<String> = fd
+        .item_meta
+        .name_path_str()
+        .split("::")
+        .map(String::from)
+        .collect();
+    assert_ne!(
+        type_split, name_path,
+        "Type-split must differ from name_path"
+    );
+
+    let aliases = super::collect_fun_decl_identity_aliases(&llbc);
+    let displays = aliases
+        .iter()
+        .find(|(id, _, _, _)| id == &identity)
+        .map(|(_, _, displays, _)| displays.as_slice())
+        .expect("production collector emits this FunDecl");
+    assert!(
+        displays.iter().any(|segs| segs == &type_split),
+        "production collector must claim unique Type-split {type_split:?}, got {displays:?}"
+    );
+
+    let registry = CallRegistry::new(Rc::new(Bookkeeper::new()));
+    let mut fields = crate::front::StructFieldRegistry::default();
+    fields.fields.insert(
+        owner.clone(),
+        Vec::<crate::front::semantic::FieldRow>::new(),
+    );
+    registry.set_struct_fields(Rc::new(fields));
+    let sig = Signature::new(vec!["self".to_string()], None, None);
+    let specs = vec![
+        (
+            identity.segments.clone(),
+            sig.clone(),
+            Some("i64".to_string()),
+            None,
+            None,
+            Some((identity.clone(), harvest.clone())),
+            None,
+        ),
+        (
+            type_split.clone(),
+            sig,
+            Some("i64".to_string()),
+            None,
+            None,
+            Some((identity.clone(), harvest)),
+            None,
+        ),
+    ];
+    register_unsafe_fn_stubs(&registry, &specs, None, &aliases);
+    let ident_entry = registry
+        .lookup_registered(&FunctionPathKey::from(&identity))
+        .expect("identity stub");
+    let split_entry = registry
+        .lookup_registered(&FunctionPathKey::from_segments(type_split))
+        .expect("unique Type-split aliases onto identity");
+    assert!(
+        Rc::ptr_eq(&ident_entry, &split_entry),
+        "unique Type-split must share the identity FunctionDesc"
+    );
+    registry.seed_struct_root_method_members();
+    let class_host = registry.bookkeeper().intern_class_by_qualname(&owner);
+    assert!(
+        class_host.class_get(&leaf).is_some(),
+        "seed_struct_root_method_members must see the Type-split method on {owner}"
+    );
+}
+
 /// Two inherent impls in one anonymous const block share `name_path`
 /// (`ItemMeta::name_path` renders every impl as `<Impl>`). Charon
 /// records two FunDeclIds; `Bookkeeper.getdesc` keys on the function
