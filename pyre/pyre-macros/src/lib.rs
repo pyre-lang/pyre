@@ -54,8 +54,9 @@ mod gc_roots;
 /// `gc-roots.table.json`. Product-time analogue of
 /// `BaseFrameworkGCTransformer.gct_direct_call`. When this proc-macro
 /// crate was built with `MAJIT_LLBC_EXTRACTION` set, bodies stay
-/// unbracketed and each rewritten fn is marked `#[doc = " gc_roots"]`
-/// so the extracted ULLBC still names the product wrap.
+/// unbracketed and each applied table row is marked
+/// `#[doc = " gc_roots <segment> <ordinal>"]` so the extracted ULLBC
+/// still names the product wrap.
 #[proc_macro_attribute]
 pub fn gc_roots(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let item = parse_macro_input!(item as syn::Item);

@@ -491,7 +491,6 @@ impl Framer {
     doc = "Pickler(file, protocol=None) -> pickler writing to file.",
     _text_signature_ = "(file, protocol=None, fix_imports=True, buffer_callback=None)"
 )]
-#[pyre_macros::gc_roots]
 impl W_Pickler {
     #[staticmethod]
     fn __new__(cls: PyObjectRef, _args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {

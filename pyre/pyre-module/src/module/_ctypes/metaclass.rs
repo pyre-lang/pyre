@@ -1690,7 +1690,6 @@ fn proto_kind(mut proto: PyObjectRef) -> ParamFunc {
     ParamFunc::Other
 }
 
-#[pyre_macros::gc_roots]
 fn field_needs_swap(obj: PyObjectRef, proto: PyObjectRef, size: usize) -> bool {
     if size <= 1 {
         return false;
@@ -2976,7 +2975,6 @@ fn wchar_array_get_value(args: &[PyObjectRef]) -> PyResult {
     )))
 }
 
-#[pyre_macros::gc_roots]
 fn wchar_array_set_value(args: &[PyObjectRef]) -> PyResult {
     let mut obj = args[1];
     let value = args[2];

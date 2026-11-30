@@ -375,7 +375,6 @@ fn do_call_fargs(
 /// The `finally` of `W_CTypeFunc._call`: free what the converted pointer
 /// arguments allocated, then the exchange buffer itself.
 #[majit_macros::unroll_safe]
-#[pyre_macros::gc_roots]
 fn release_arguments(w_fargs: PyObjectRef, cif: usize, buffer: usize, mustfree_max_plus_1: usize) {
     for i in 0..mustfree_max_plus_1 {
         let Some(argtype) = ctypeobj::ctype_at(farg(w_fargs, i)) else {

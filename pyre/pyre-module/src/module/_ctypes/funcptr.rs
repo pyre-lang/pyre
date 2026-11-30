@@ -1194,7 +1194,6 @@ fn type_display_name(obj: PyObjectRef) -> String {
 /// `_check_outarg_type` — the callee writes an `out` parameter through the
 /// argument, so the argtype has to be something there is a through: a pointer
 /// or array type, or one of the simple codes that is already an address.
-#[pyre_macros::gc_roots]
 fn check_outarg_type(mut at: PyObjectRef, index: usize) -> Result<(), pyre_interpreter::PyError> {
     if let Some(info) = stginfo::stginfo_of(at)
         && matches!(

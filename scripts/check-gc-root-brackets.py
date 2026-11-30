@@ -264,9 +264,6 @@ def run_one(
     )
     if host_malloc_json is not None:
         env["GC_HOST_MALLOC_JSON"] = host_malloc_json
-    table = table_path_for_subject(subject)
-    if table is not None:
-        env["GC_ROOTS_TABLE"] = table
     proc = subprocess.run(
         [str(EXAMPLE), subject],
         cwd=ROOT,
@@ -358,13 +355,6 @@ def parse(report: str) -> dict:
 
 def last_segment(path: str) -> str:
     return path.rsplit("::", 1)[-1] if path else path
-
-
-def table_path_for_subject(subject: str) -> str | None:
-    """The committed insertion table for one ULLBC subject path."""
-    key = pathlib.Path(subject).stem.replace("-", "_")
-    path = TABLE_PATHS.get(key)
-    return str(path) if path else None
 
 
 def is_pyobjectref_type(spelling: str) -> bool:

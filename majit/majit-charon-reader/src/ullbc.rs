@@ -4644,7 +4644,10 @@ mod tests {
             "span": {"Deduplicated": 0},
             "source_text": null,
             "attr_info": {
-                "attributes": [{"DocComment": " gc_roots"}, {"DocComment": " other"}],
+                "attributes": [
+                    {"DocComment": " gc_roots raw_alloc 0"},
+                    {"DocComment": " other"}
+                ],
                 "inline": null,
                 "rename": null,
                 "public": true
@@ -4652,11 +4655,12 @@ mod tests {
             "is_local": true
         }))
         .unwrap();
-        assert!(meta.attr_info.has_doc_comment(" gc_roots"));
+        assert!(meta.attr_info.has_doc_comment(" gc_roots raw_alloc 0"));
         assert!(meta.attr_info.has_doc_comment(" other"));
-        assert!(!meta.attr_info.has_doc_comment("gc_roots"));
+        assert!(!meta.attr_info.has_doc_comment(" gc_roots"));
+        assert!(!meta.attr_info.has_doc_comment("gc_roots raw_alloc 0"));
         let comments: Vec<&str> = meta.attr_info.doc_comments().collect();
-        assert_eq!(comments, [" gc_roots", " other"]);
+        assert_eq!(comments, [" gc_roots raw_alloc 0", " other"]);
     }
 
     /// A monomorphized copy keeps its generic item's path; its arguments

@@ -78,84 +78,14 @@ fn last_path_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
-/// Insertion table for this subject. `GC_ROOTS_TABLE` wins; otherwise the
-/// same crate-dir mapping `scripts/check-gc-root-brackets.py` uses.
-fn gc_roots_table_path(crate_name: &str) -> Option<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("GC_ROOTS_TABLE") {
-        return Some(std::path::PathBuf::from(path));
-    }
-    let rel = match crate_name {
-        "pyre_interpreter" => "pyre/pyre-interpreter/gc-roots.table.json",
-        "pyre_module" => "pyre/pyre-module/gc-roots.table.json",
-        _ => return None,
-    };
-    Some(std::path::PathBuf::from(rel))
-}
-
-#[derive(serde::Deserialize)]
-struct GcRootsTableFile {
-    rows: Vec<GcRootsTableRow>,
-}
-
-#[derive(serde::Deserialize)]
-struct GcRootsTableRow {
-    func_key: String,
-    segment: String,
-    ordinal: u64,
-}
-
-/// `(func_key, segment, ordinal)` keys the product `#[gc_roots]` table uses.
-fn load_table_keys(
-    crate_name: &str,
-) -> (
-    std::collections::BTreeSet<(String, String, u64)>,
-    Option<String>,
-) {
-    let Some(path) = gc_roots_table_path(crate_name) else {
-        return (Default::default(), None);
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => return (Default::default(), None),
-    };
-    match serde_json::from_str::<GcRootsTableFile>(&text) {
-        Ok(table) => (
-            table
-                .rows
-                .into_iter()
-                .map(|row| (row.func_key, row.segment, row.ordinal))
-                .collect(),
-            None,
-        ),
-        Err(err) => (
-            Default::default(),
-            Some(format!(
-                "FAILED to parse gc-roots table {}: {err}",
-                path.display()
-            )),
-        ),
-    }
-}
-
-fn has_gc_roots_marker(llbc: &majit_charon_reader::Llbc, func: u64) -> bool {
-    llbc.fn_by_id(func)
-        .is_some_and(|fd| fd.item_meta.attr_info.has_doc_comment(" gc_roots"))
-}
-
-fn host_malloc_inserted(
-    llbc: &majit_charon_reader::Llbc,
-    cg: &framework::CallGraph,
-    f: &liveness::Finding,
-    table: &std::collections::BTreeSet<(String, String, u64)>,
-) -> bool {
-    if !has_gc_roots_marker(llbc, f.func) {
-        return false;
-    }
-    table.contains(&(
-        callgraph_key(cg, f).to_string(),
-        last_path_segment(&f.callee_name).to_string(),
-        f.callee_ordinal,
-    ))
+fn host_malloc_inserted(llbc: &majit_charon_reader::Llbc, f: &liveness::Finding) -> bool {
+    let want = format!(
+        " gc_roots {} {}",
+        last_path_segment(&f.callee_name),
+        f.callee_ordinal
+    );
+    llbc.fn_by_id(f.func)
+        .is_some_and(|fd| fd.item_meta.attr_info.has_doc_comment(&want))
 }
 
 /// Last path segment of the `impl` self type for a method, else `None`.
@@ -951,14 +881,9 @@ fn main() {
             "scan if host malloc collected (gc locals) in {:.3}s",
             host_malloc_t0.elapsed().as_secs_f64()
         ));
-        let (table_keys, table_err) = load_table_keys(llbc.crate_name());
-        if let Some(err) = table_err {
-            println!("       {err}");
-            write_failed = true;
-        }
         let inserted_flags: Vec<bool> = found_host_malloc
             .iter()
-            .map(|f| host_malloc_inserted(&llbc, &cg, f, &table_keys))
+            .map(|f| host_malloc_inserted(&llbc, f))
             .collect();
         let inserted_n = inserted_flags.iter().filter(|flag| **flag).count();
         let host_malloc_fns: std::collections::BTreeSet<&str> = found_host_malloc

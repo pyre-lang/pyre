@@ -1284,7 +1284,6 @@ pub(super) fn ctype_pep3118_format(mut cls: PyObjectRef, forced_big: Option<bool
     }
 }
 
-#[pyre_macros::gc_roots]
 fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
     let big = pyre_object::with_roots!(
         cls => super::stginfo::stginfo_of(cls).is_some_and(super::stginfo::stginfo_big_endian)

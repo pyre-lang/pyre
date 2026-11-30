@@ -953,7 +953,6 @@ fn blake2_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyE
 }
 
 /// Constant-time equality of two ASCII strings or two bytes-like objects.
-#[pyre_macros::gc_roots]
 fn compare_digest(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let a_obj = args.first().copied().unwrap_or_else(w_none);
     let b_obj = args.get(1).copied().unwrap_or_else(w_none);

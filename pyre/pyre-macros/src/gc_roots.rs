@@ -3,45 +3,48 @@
 //!
 //! `CodeWriter.make_jitcodes` runs on the un-gctransformed graphs. When
 //! `pyre-macros` itself was compiled with `MAJIT_LLBC_EXTRACTION` set, this
-//! attribute leaves each body unchanged and adds `#[doc = " gc_roots"]` so
-//! Charon's ULLBC still records which functions the product would wrap.
+//! attribute leaves each body unchanged and, for every table row the
+//! product `row_matches` / `decide_row` path applies, prepends
+//! `#[doc = " gc_roots <segment> <ordinal>"]` so Charon's ULLBC records
+//! the wrap the product would insert. A fn with no applied row is left
+//! unmarked.
 
-use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::{ToTokens, quote};
 use syn::parse_quote;
-use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
     Block, Expr, FnArg, ImplItem, Item, ItemFn, ItemImpl, Local, Pat, PatIdent, Signature, Type,
+    Visibility,
 };
 
 const EXTRACTION: Option<&str> = option_env!("MAJIT_LLBC_EXTRACTION");
 
-/// Doc-comment text Charon records as `{"DocComment": " gc_roots"}`.
+/// Prefix of each extraction-mode doc Charon records. The full text is
+/// `" gc_roots {segment} {ordinal}"` (single spaces) for every table row
+/// `decide_row` applied, e.g. `" gc_roots raw_alloc 0"`.
 const MARKER_DOC: &str = " gc_roots";
 
 pub(crate) fn extraction_is_on() -> bool {
     EXTRACTION.is_some()
 }
 
-/// Extraction-mode expansion: keep bodies byte-identical and mark each
-/// rewritten fn so the ULLBC gate can see `#[gc_roots]` without the
-/// `with_roots!` brackets.
+/// Extraction-mode expansion: run the product `row_matches` selection and
+/// `decide_row` decision, keep bodies unchanged, and prepend one
+/// `#[doc = " gc_roots <segment> <ordinal>"]` per applied row so the
+/// ULLBC gate can see which wraps the product would insert. A selected
+/// row that does not apply is the same compile error as the product
+/// build. A fn with no applied row is emitted unmarked.
 pub fn mark_extraction(item: Item) -> syn::Result<TokenStream> {
+    let rows = load_table()?;
+    mark_item(item, rows)
+}
+
+fn mark_item(item: Item, rows: &[TableRow]) -> syn::Result<TokenStream> {
     match item {
-        Item::Fn(mut func) => {
-            prepend_marker_doc(&mut func.attrs);
-            Ok(quote! { #func })
-        }
-        Item::Impl(mut imp) => {
-            for item in &mut imp.items {
-                if let ImplItem::Fn(method) = item {
-                    prepend_marker_doc(&mut method.attrs);
-                }
-            }
-            Ok(quote! { #imp })
-        }
+        Item::Fn(func) => expand_fn(func, rows, false),
+        Item::Impl(imp) => expand_impl(imp, rows, false),
         other => Err(syn::Error::new_spanned(
             other,
             "#[gc_roots] applies to a free fn or an impl block",
@@ -49,28 +52,21 @@ pub fn mark_extraction(item: Item) -> syn::Result<TokenStream> {
     }
 }
 
-fn prepend_marker_doc(attrs: &mut Vec<syn::Attribute>) {
-    if attrs.iter().any(is_marker_doc) {
-        return;
-    }
-    attrs.insert(0, parse_quote!(#[doc = " gc_roots"]));
+fn applied_marker_doc(segment: &str, ordinal: usize) -> String {
+    format!("{MARKER_DOC} {segment} {ordinal}")
 }
 
-fn is_marker_doc(attr: &syn::Attribute) -> bool {
-    if !attr.path().is_ident("doc") {
-        return false;
+fn prepend_applied_docs(attrs: &mut Vec<syn::Attribute>, applied: &[AppliedRow<'_>]) {
+    let docs: Vec<syn::Attribute> = applied
+        .iter()
+        .map(|applied| {
+            let text = applied_marker_doc(&applied.row.segment, applied.row.ordinal);
+            parse_quote!(#[doc = #text])
+        })
+        .collect();
+    for (index, doc) in docs.into_iter().enumerate() {
+        attrs.insert(index, doc);
     }
-    let syn::Meta::NameValue(nv) = &attr.meta else {
-        return false;
-    };
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Str(s),
-        ..
-    }) = &nv.value
-    else {
-        return false;
-    };
-    s.value() == MARKER_DOC
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -108,10 +104,10 @@ pub(crate) fn expand_item(item: Item) -> syn::Result<TokenStream> {
 }
 
 /// Watch the crate's `gc-roots.table.json` so cargo rebuilds when it changes.
-/// Extraction never compiles this include: `#[gc_roots]` marks the item with
-/// `#[doc = " gc_roots"]` when `pyre-macros` was built with
-/// `MAJIT_LLBC_EXTRACTION`, so `CodeWriter.make_jitcodes` still sees the
-/// unbracketed body.
+/// Extraction never compiles this include: `#[gc_roots]` prepends one
+/// `#[doc = " gc_roots <segment> <ordinal>"]` per applied row when
+/// `pyre-macros` was built with `MAJIT_LLBC_EXTRACTION`, so
+/// `CodeWriter.make_jitcodes` still sees the unbracketed body.
 fn table_watch_const() -> TokenStream {
     quote! {
         const _: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json"));
@@ -120,29 +116,69 @@ fn table_watch_const() -> TokenStream {
 
 /// Rewrite a free `fn` against already-parsed table rows.
 pub fn rewrite_fn(func: ItemFn, rows: &[TableRow]) -> syn::Result<TokenStream> {
-    let ident = func.sig.ident.to_string();
-    let loc = fn_loc(func.span());
-    let matched: Vec<&TableRow> = rows
-        .iter()
-        .filter(|row| row_matches(row, &ident, None, &loc))
-        .collect();
-    let err_span = func.sig.ident.span();
-    let mut func = func;
-    apply_body(&mut func.sig, &mut func.block, &matched, err_span)?;
-    Ok(quote! { #func })
+    expand_fn(func, rows, true)
 }
 
 /// Rewrite each method of an `impl` against already-parsed table rows.
 pub fn rewrite_impl(imp: ItemImpl, rows: &[TableRow]) -> syn::Result<TokenStream> {
+    expand_impl(imp, rows, true)
+}
+
+fn expand_fn(mut func: ItemFn, rows: &[TableRow], wrap: bool) -> syn::Result<TokenStream> {
+    let ident = func.sig.ident.to_string();
+    let loc = fn_loc_of(&func.attrs, &func.vis, &func.sig, &func.block);
+    let err_span = func.sig.ident.span();
+    let applied = select_and_decide(&func.sig, &func.block, rows, &ident, None, &loc, err_span)?;
+    if wrap {
+        apply_applied(&mut func.sig, &mut func.block, &applied);
+    } else {
+        prepend_applied_docs(&mut func.attrs, &applied);
+    }
+    Ok(quote! { #func })
+}
+
+fn expand_impl(imp: ItemImpl, rows: &[TableRow], wrap: bool) -> syn::Result<TokenStream> {
     let self_name = impl_self_name(&imp.self_ty);
     let self_name = self_name.as_deref();
+    reject_ambiguous_impl_rows(&imp, rows, self_name)?;
+    let mut imp = imp;
+    for item in &mut imp.items {
+        let ImplItem::Fn(method) = item else {
+            continue;
+        };
+        let ident = method.sig.ident.to_string();
+        let loc = fn_loc_of(&method.attrs, &method.vis, &method.sig, &method.block);
+        let err_span = method.sig.ident.span();
+        let applied = select_and_decide(
+            &method.sig,
+            &method.block,
+            rows,
+            &ident,
+            self_name,
+            &loc,
+            err_span,
+        )?;
+        if wrap {
+            apply_applied(&mut method.sig, &mut method.block, &applied);
+        } else {
+            prepend_applied_docs(&mut method.attrs, &applied);
+        }
+    }
+    Ok(quote! { #imp })
+}
+
+fn reject_ambiguous_impl_rows(
+    imp: &ItemImpl,
+    rows: &[TableRow],
+    self_name: Option<&str>,
+) -> syn::Result<()> {
     let mut owners: Vec<Vec<String>> = vec![Vec::new(); rows.len()];
     for item in &imp.items {
         let ImplItem::Fn(method) = item else {
             continue;
         };
         let ident = method.sig.ident.to_string();
-        let loc = fn_loc(method.span());
+        let loc = fn_loc_of(&method.attrs, &method.vis, &method.sig, &method.block);
         for (index, row) in rows.iter().enumerate() {
             if row_matches(row, &ident, self_name, &loc) {
                 owners[index].push(ident.clone());
@@ -152,7 +188,7 @@ pub fn rewrite_impl(imp: ItemImpl, rows: &[TableRow]) -> syn::Result<TokenStream
     for (index, names) in owners.iter().enumerate() {
         if names.len() > 1 {
             return Err(syn::Error::new_spanned(
-                &imp,
+                imp,
                 format!(
                     "gc_roots table row {} matches both {} and {}",
                     rows[index].func_key, names[0], names[1]
@@ -160,21 +196,7 @@ pub fn rewrite_impl(imp: ItemImpl, rows: &[TableRow]) -> syn::Result<TokenStream
             ));
         }
     }
-    let mut imp = imp;
-    for item in &mut imp.items {
-        let ImplItem::Fn(method) = item else {
-            continue;
-        };
-        let ident = method.sig.ident.to_string();
-        let loc = fn_loc(method.span());
-        let matched: Vec<&TableRow> = rows
-            .iter()
-            .filter(|row| row_matches(row, &ident, self_name, &loc))
-            .collect();
-        let err_span = method.sig.ident.span();
-        apply_body(&mut method.sig, &mut method.block, &matched, err_span)?;
-    }
-    Ok(quote! { #imp })
+    Ok(())
 }
 
 struct FnLoc {
@@ -183,13 +205,33 @@ struct FnLoc {
     end_line: u32,
 }
 
-fn fn_loc(span: Span) -> FnLoc {
-    let (start_line, end_line) = span_line_range(span);
-    let local_file = local_file_of(span).map(|path| path.replace('\\', "/"));
+/// Stable rustc does not join proc-macro spans (`Span::join` is nightly).
+/// `Spanned::span()` on a multi-token node is then the FIRST token only, so
+/// a fn's `span()` is the header `fn`/`#` and `expr.span().end()` is the
+/// first token of the expression. Every line/col used for `row_matches`
+/// or call/binding order is taken from a single token.
+///
+/// Start is the `#` of the first remaining attribute (`#[gc_roots]` itself
+/// is stripped before the item is parsed), else the `pub` token, else the
+/// `fn` keyword. End is the closing `}` of the body.
+fn fn_loc_of(attrs: &[syn::Attribute], vis: &Visibility, sig: &Signature, block: &Block) -> FnLoc {
+    let start = item_start_span(attrs, vis, sig);
+    let end = block.brace_token.span.close();
     FnLoc {
-        local_file,
-        start_line,
-        end_line,
+        local_file: local_file_of(start).map(|path| path.replace('\\', "/")),
+        start_line: span_start_line(start),
+        end_line: span_start_line(end),
+    }
+}
+
+fn item_start_span(attrs: &[syn::Attribute], vis: &Visibility, sig: &Signature) -> Span {
+    if let Some(attr) = attrs.first() {
+        return attr.pound_token.span;
+    }
+    match vis {
+        Visibility::Public(pub_token) => pub_token.span,
+        Visibility::Restricted(restricted) => restricted.pub_token.span,
+        Visibility::Inherited => sig.fn_token.span,
     }
 }
 
@@ -235,35 +277,75 @@ fn impl_self_name(ty: &Type) -> Option<String> {
     }
 }
 
-fn apply_body(
-    sig: &mut Signature,
-    block: &mut Block,
-    rows: &[&TableRow],
+struct AppliedRow<'a> {
+    row: &'a TableRow,
+    visit_index: usize,
+    live: Vec<String>,
+    mut_bindings: Vec<Binding>,
+}
+
+fn matched_rows<'a>(
+    rows: &'a [TableRow],
+    fn_ident: &str,
+    impl_self: Option<&str>,
+    loc: &FnLoc,
+) -> Vec<&'a TableRow> {
+    rows.iter()
+        .filter(|row| row_matches(row, fn_ident, impl_self, loc))
+        .collect()
+}
+
+/// Product selection (`row_matches`) plus `decide_row`. Shared by the
+/// wrapping rewrite and the extraction-mode docs.
+fn select_and_decide<'a>(
+    sig: &Signature,
+    block: &Block,
+    rows: &'a [TableRow],
+    fn_ident: &str,
+    impl_self: Option<&str>,
+    loc: &FnLoc,
     err_span: Span,
-) -> syn::Result<()> {
-    if rows.is_empty() {
-        return Ok(());
+) -> syn::Result<Vec<AppliedRow<'a>>> {
+    decide_matched(
+        sig,
+        block,
+        &matched_rows(rows, fn_ident, impl_self, loc),
+        err_span,
+    )
+}
+
+fn decide_matched<'a>(
+    sig: &Signature,
+    block: &Block,
+    matched: &[&'a TableRow],
+    err_span: Span,
+) -> syn::Result<Vec<AppliedRow<'a>>> {
+    if matched.is_empty() {
+        return Ok(Vec::new());
     }
     let mut collector = CallCollector::new();
     collector.collect_params(sig);
-    collector.visit_block_mut(block);
+    collector.visit_block(block);
     let calls = collector.finish();
-    let mut wraps: Vec<Option<Vec<String>>> = vec![None; calls.len()];
-    let mut mut_targets: Vec<Binding> = Vec::new();
+    let mut applied = Vec::new();
     let mut err: Option<syn::Error> = None;
-    for row in rows {
+    for row in matched {
         match decide_row(row, &calls) {
             RowDecision::Apply { visit_index, live } => {
-                if let Some(slot) = wraps.get_mut(visit_index) {
-                    *slot = Some(live);
-                }
+                let mut mut_bindings = Vec::new();
                 if let Some(call) = calls.get(visit_index) {
                     for name in &row.live {
                         if let Some(binding) = nearest_binding(name, call, &call.bindings) {
-                            mut_targets.push(binding.clone());
+                            mut_bindings.push(binding);
                         }
                     }
                 }
+                applied.push(AppliedRow {
+                    row,
+                    visit_index,
+                    live,
+                    mut_bindings,
+                });
             }
             RowDecision::Unapplied(reason) => {
                 let this = syn::Error::new(
@@ -283,6 +365,27 @@ fn apply_body(
     if let Some(err) = err {
         return Err(err);
     }
+    Ok(applied)
+}
+
+fn apply_applied(sig: &mut Signature, block: &mut Block, applied: &[AppliedRow<'_>]) {
+    if applied.is_empty() {
+        return;
+    }
+    let n = applied
+        .iter()
+        .map(|row| row.visit_index)
+        .max()
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut wraps: Vec<Option<Vec<String>>> = vec![None; n];
+    let mut mut_targets: Vec<Binding> = Vec::new();
+    for row in applied {
+        if let Some(slot) = wraps.get_mut(row.visit_index) {
+            *slot = Some(row.live.clone());
+        }
+        mut_targets.extend(row.mut_bindings.iter().cloned());
+    }
     let mut rewriter = CallRewriter { wraps, index: 0 };
     rewriter.visit_block_mut(block);
     let mut mutator = MutBinder {
@@ -290,7 +393,6 @@ fn apply_body(
     };
     mutator.visit_signature_mut(sig);
     mutator.visit_block_mut(block);
-    Ok(())
 }
 
 enum RowDecision {
@@ -423,26 +525,26 @@ impl CallCollector {
     }
 }
 
-impl VisitMut for CallCollector {
-    fn visit_item_mut(&mut self, item: &mut Item) {
+impl<'ast> Visit<'ast> for CallCollector {
+    fn visit_item(&mut self, item: &'ast Item) {
         match item {
             Item::Fn(_) | Item::Impl(_) | Item::Trait(_) | Item::Mod(_) => {}
-            _ => visit_mut::visit_item_mut(self, item),
+            _ => visit::visit_item(self, item),
         }
     }
 
-    fn visit_local_mut(&mut self, local: &mut Local) {
+    fn visit_local(&mut self, local: &'ast Local) {
         let hidden_in = local.init.as_ref().map(|init| {
             (
-                span_line_col(init.expr.span()),
-                span_end_line_col(init.expr.span()),
+                span_line_col(first_token_span(&*init.expr)),
+                span_end_line_col(last_token_span(&*init.expr)),
             )
         });
         collect_pat_idents(&local.pat, hidden_in, &mut self.bindings);
-        visit_mut::visit_local_mut(self, local);
+        visit::visit_local(self, local);
     }
 
-    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
         if is_opaque_expr(expr) {
             return;
         }
@@ -458,7 +560,7 @@ impl VisitMut for CallCollector {
                 bindings: self.bindings.clone(),
             });
         }
-        visit_mut::visit_expr_mut(self, expr);
+        visit::visit_expr(self, expr);
     }
 }
 
@@ -542,11 +644,11 @@ fn call_ident_span(expr: &Expr) -> Span {
                 .segments
                 .last()
                 .map(|segment| segment.ident.span())
-                .unwrap_or_else(|| call.func.span()),
-            _ => call.func.span(),
+                .unwrap_or_else(|| first_token_span(&*call.func)),
+            _ => first_token_span(&*call.func),
         },
         Expr::MethodCall(call) => call.method.span(),
-        _ => expr.span(),
+        _ => first_token_span(expr),
     }
 }
 
@@ -619,12 +721,33 @@ fn local_file_of(span: Span) -> Option<String> {
     }
 }
 
-fn span_line_range(span: Span) -> (u32, u32) {
+fn tokens_of(node: &impl ToTokens) -> TokenStream {
+    let mut tokens = TokenStream::new();
+    node.to_tokens(&mut tokens);
+    tokens
+}
+
+fn first_token_span(node: &impl ToTokens) -> Span {
+    match tokens_of(node).into_iter().next() {
+        Some(TokenTree::Group(group)) => group.delim_span().open(),
+        Some(tt) => tt.span(),
+        None => Span::call_site(),
+    }
+}
+
+fn last_token_span(node: &impl ToTokens) -> Span {
+    match tokens_of(node).into_iter().last() {
+        Some(TokenTree::Group(group)) => group.delim_span().close(),
+        Some(tt) => tt.span(),
+        None => Span::call_site(),
+    }
+}
+
+fn span_start_line(span: Span) -> u32 {
     if proc_macro::is_available() {
-        let span = span.unwrap();
-        (span.line() as u32, span.end().line() as u32)
+        span.unwrap().line() as u32
     } else {
-        (span.start().line as u32, span.end().line as u32)
+        span.start().line as u32
     }
 }
 
@@ -730,41 +853,75 @@ mod tests {
         assert!(msg.contains("reason=segment_calls"), "{msg}");
     }
 
-    fn doc_values(attrs: &[syn::Attribute]) -> Vec<String> {
-        attrs
-            .iter()
-            .filter_map(|attr| {
-                if !attr.path().is_ident("doc") {
-                    return None;
-                }
-                let syn::Meta::NameValue(nv) = &attr.meta else {
-                    return None;
-                };
-                let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) = &nv.value
-                else {
-                    return None;
-                };
-                Some(s.value())
-            })
-            .collect()
+    #[test]
+    fn extraction_marks_only_the_applied_row() {
+        let func = parse_fn("fn f(a: T) { foo(a); }");
+        let tokens = mark_item(
+            Item::Fn(func),
+            &[
+                row("f", None, "foo", 0, 1, &["a"]),
+                row("g", None, "foo", 0, 1, &["a"]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            norm(tokens),
+            r#"# [doc = " gc_roots foo 0"] fn f (a : T) { foo (a) ; }"#
+        );
     }
 
     #[test]
-    fn extraction_marker_adds_doc_attr_and_keeps_body() {
-        let func = parse_fn("fn f(a: T) { foo(a); }");
-        let body_before = func.block.clone();
-        let tokens = mark_extraction(Item::Fn(func)).unwrap();
-        let marked: ItemFn = syn::parse2(tokens).unwrap();
-        assert!(
-            doc_values(&marked.attrs).contains(&MARKER_DOC.to_string()),
-            "{:?}",
-            doc_values(&marked.attrs)
+    fn fn_loc_covers_the_body_on_a_multiline_fn() {
+        let func = parse_fn("fn f(a: T) {\n    foo(a);\n}");
+        let loc = fn_loc_of(&func.attrs, &func.vis, &func.sig, &func.block);
+        assert_eq!(loc.start_line, 1);
+        assert_eq!(loc.end_line, 3);
+        let mut body_row = row("f", None, "foo", 0, 1, &["a"]);
+        body_row.line = 2;
+        assert!(row_matches(&body_row, "f", None, &loc));
+        let tokens = rewrite_fn(func, &[body_row]).unwrap();
+        assert_eq!(
+            norm(tokens),
+            "fn f (mut a : T) { :: pyre_object :: with_roots ! (a => foo (a)) ; }"
         );
-        let body_after = &marked.block;
-        assert_eq!(norm(quote! { #body_after }), norm(quote! { #body_before }));
+    }
+
+    #[test]
+    fn select_and_decide_skips_non_matching_fn_ident() {
+        let func = parse_fn("fn f(a: T) { foo(a); }");
+        let rows = [
+            row("f", None, "foo", 0, 1, &["a"]),
+            row("g", None, "foo", 0, 1, &["a"]),
+        ];
+        let loc = fn_loc_of(&func.attrs, &func.vis, &func.sig, &func.block);
+        let applied = select_and_decide(
+            &func.sig,
+            &func.block,
+            &rows,
+            "f",
+            None,
+            &loc,
+            func.sig.ident.span(),
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].row.fn_ident, "f");
+        assert_eq!(applied[0].row.segment, "foo");
+        assert_eq!(applied[0].row.ordinal, 0);
+        assert_eq!(
+            applied_marker_doc(&applied[0].row.segment, applied[0].row.ordinal),
+            " gc_roots foo 0"
+        );
+    }
+
+    #[test]
+    fn extraction_unapplied_row_is_error() {
+        let func = parse_fn("fn f(a: T) { foo(a); }");
+        let err = mark_item(Item::Fn(func), &[row("f", None, "foo", 0, 2, &["a"])]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("segment=foo"), "{msg}");
+        assert!(msg.contains("ordinal=0"), "{msg}");
+        assert!(msg.contains("reason=segment_calls"), "{msg}");
     }
 
     #[test]
@@ -824,36 +981,17 @@ mod tests {
     }
 
     #[test]
-    fn extraction_marker_marks_each_impl_method() {
+    fn extraction_marks_only_the_impl_method_with_an_applied_row() {
         let imp = parse_impl("impl Foo { fn f(a: T) { foo(a); } fn g() { bar(); } }");
-        let bodies: Vec<String> = imp
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ImplItem::Fn(method) => {
-                    let body = &method.block;
-                    Some(norm(quote! { #body }))
-                }
-                _ => None,
-            })
-            .collect();
-        let tokens = mark_extraction(Item::Impl(imp)).unwrap();
-        let marked: ItemImpl = syn::parse2(tokens).unwrap();
-        let mut seen = 0usize;
-        for (item, body) in marked.items.iter().zip(bodies.iter()) {
-            let ImplItem::Fn(method) = item else {
-                continue;
-            };
-            seen += 1;
-            assert!(
-                doc_values(&method.attrs).contains(&MARKER_DOC.to_string()),
-                "{}",
-                method.sig.ident
-            );
-            let after = &method.block;
-            assert_eq!(norm(quote! { #after }), *body);
-        }
-        assert_eq!(seen, 2);
+        let tokens = mark_item(
+            Item::Impl(imp),
+            &[row("f", Some("Foo"), "foo", 0, 1, &["a"])],
+        )
+        .unwrap();
+        assert_eq!(
+            norm(tokens),
+            r#"impl Foo { # [doc = " gc_roots foo 0"] fn f (a : T) { foo (a) ; } fn g () { bar () ; } }"#
+        );
     }
 
     #[test]

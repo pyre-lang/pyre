@@ -107,7 +107,6 @@ pub struct W_Unpickler {
     doc = "Unpickler(file) -> unpickler reading from file.",
     _text_signature_ = "(file, *, fix_imports=True, encoding='ASCII', errors='strict', buffers=())"
 )]
-#[pyre_macros::gc_roots]
 impl W_Unpickler {
     #[staticmethod]
     fn __new__(cls: PyObjectRef, _args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {

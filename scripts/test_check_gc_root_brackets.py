@@ -267,6 +267,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(seen["env"]["GC_SLICE_ARGS"], "1")
         self.assertEqual(seen["env"]["GC_JOIN_WITH"], "donor.ullbc")
         self.assertEqual(seen["env"]["GC_WORKSPACE_CRATES"], "crate_a,crate_b")
+        self.assertNotIn("GC_ROOTS_TABLE", seen["env"])
 
     def test_table_row_impl_method_keeps_fn_ident_and_impl_self(self) -> None:
         row = CHECKER.table_row(
@@ -301,29 +302,6 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(mmap_row["fn_ident"], "acquire")
         self.assertEqual(mmap_row["impl_self"], "MmapPattern")
-
-    def test_run_one_passes_gc_roots_table_for_known_subject(self) -> None:
-        seen: dict = {}
-
-        class Proc:
-            returncode = 0
-            stdout = "report"
-            stderr = ""
-
-        def fake_run(*_args, **kwargs):
-            seen["env"] = kwargs["env"]
-            return Proc()
-
-        original = CHECKER.subprocess.run
-        CHECKER.subprocess.run = fake_run
-        try:
-            CHECKER.run_one("target/llbc/pyre-module.ullbc", [], "pyre_module")
-        finally:
-            CHECKER.subprocess.run = original
-        self.assertEqual(
-            seen["env"]["GC_ROOTS_TABLE"],
-            str(CHECKER.TABLE_PATHS["pyre_module"]),
-        )
 
 
 def table_src(**overrides: object) -> dict:

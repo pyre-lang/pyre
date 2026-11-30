@@ -121,7 +121,6 @@ impl W_Kevent {
 #[pyre_interpreter::pyre_methods(
     doc = "kevent(ident, filter=KQ_FILTER_READ, flags=KQ_EV_ADD, fflags=0, data=0, udata=0)"
 )]
-#[pyre_macros::gc_roots]
 impl W_Kevent {
     /// `interp_kqueue.py descr__init__`.  Mirrors
     /// `@unwrap_spec(filter=int, flags='c_uint', fflags='c_uint', data=int,
