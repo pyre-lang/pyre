@@ -24,7 +24,7 @@ pub fn feed_semantic_ullbc(data: &[u8], emit: &mut dyn FnMut(&[u8])) {
         // Jump to the next quote. A byte-at-a-time walk of the 882 MB
         // interpreter artefact is ~14 s unoptimized; skipping to `"`
         // keeps the prepass key in the same budget as the raw read.
-        match data[index..].iter().position(|&byte| byte == b'"') {
+        match memchr::memchr(b'"', &data[index..]) {
             Some(rel) => index += rel,
             None => break,
         }
@@ -223,6 +223,34 @@ mod tests {
     }
 
     const BASE: &[u8] = br#"{"charon_version":"t","options":{"dest_file":"/abs/a.ullbc"},"translated":{"files":[{"id":0,"name":{"Local":"a.rs"},"contents":"fn a() {\n  // c1\n}"}],"fun_decls":[{"item_meta":{"source_text":"fn a() {}","span":{"data":{"file_id":0,"beg":{"line":10,"col":4},"end":{"line":12,"col":1}}}}}]}}"#;
+
+    #[test]
+    fn semantic_feed_preserves_the_length_framed_chunk_boundaries() {
+        // CacheHasher prefixes each emitted chunk with its length. Equal
+        // concatenated bytes alone are not enough to preserve a cache key.
+        let input = br#"{"contents":"source","dest_file":"/tmp/a","beg":{"line":9,"col":2},"end":{"line":10,"col":3},"source_text":"keep"}"#;
+        let mut chunks = Vec::new();
+        feed_semantic_ullbc(input, &mut |chunk| chunks.push(chunk.to_vec()));
+        let expected: &[&[u8]] = &[
+            b"{",
+            br#""contents":"#,
+            br#""""#,
+            b",",
+            br#""dest_file":"#,
+            br#""""#,
+            b",",
+            br#""beg":"#,
+            br#"{"line":0,"col":0}"#,
+            b",",
+            br#""end":"#,
+            br#"{"line":0,"col":0}"#,
+            br#","source_text":"keep"}"#,
+        ];
+        assert_eq!(
+            chunks.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            expected
+        );
+    }
 
     #[test]
     fn span_line_col_move_keeps_the_digest() {

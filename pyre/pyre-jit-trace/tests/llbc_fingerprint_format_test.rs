@@ -16,7 +16,8 @@
 //! because it asks the producer instead of assuming.
 
 use pyre_jit_trace::llbc_fingerprint::{
-    parse_fingerprint_fields, parse_fingerprint_stdout, platform_key, stamp_field,
+    parse_fingerprint_batch_fields, parse_fingerprint_fields, parse_fingerprint_stdout,
+    platform_key, stamp_field,
 };
 
 const HASH: &str = "d9b2992606c82b29c531f4f4d6a42e43808564620ab63d781eba135f9307c584";
@@ -253,4 +254,76 @@ fn every_host_the_producer_extracts_on_has_a_spelling() {
     // A host the producer refuses to extract on cannot have written a stamp,
     // and answering for it would compare against a name nothing writes.
     assert_eq!(platform_key("freebsd", "x86_64"), None);
+}
+
+#[test]
+fn batch_fields_are_bound_to_their_crate_and_keep_opaque_values() {
+    let text = format!(
+        "source[a]={HASH}\nsource[b]={CLOSURE_HASH}\n\
+         closure[a]={CLOSURE_HASH}\nclosure[b]={HASH}\n\
+         external[a]=root=/path=a[0]\nexternal[b]=\n\
+         artefacts[a]=a.ullbc=100:abc\nartefacts[b]=b.ullbc=200:def\nfuture[a]=ignored\n"
+    );
+    let a = parse_fingerprint_batch_fields(&text, "a").unwrap();
+    let b = parse_fingerprint_batch_fields(&text, "b").unwrap();
+    assert_eq!(a.source, HASH);
+    assert_eq!(a.closure, CLOSURE_HASH);
+    assert_eq!(a.external, "root=/path=a[0]");
+    assert_eq!(a.artefacts, "a.ullbc=100:abc");
+    assert_eq!(b.source, CLOSURE_HASH);
+    assert_eq!(b.closure, HASH);
+    assert_eq!(b.external, "");
+    assert_eq!(b.artefacts, "b.ullbc=200:def");
+    assert!(parse_fingerprint_batch_fields(&text, "absent").is_none());
+    for field in ["source", "closure", "external", "artefacts"] {
+        let incomplete = text
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{field}[a]=")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parse_fingerprint_batch_fields(&incomplete, "a").is_none());
+        assert_eq!(
+            parse_fingerprint_batch_fields(&incomplete, "b"),
+            Some(b.clone())
+        );
+    }
+    assert!(parse_fingerprint_batch_fields(&text.replace(HASH, "invalid"), "a").is_none());
+}
+
+#[test]
+#[ignore = "shells out to python3 + scripts/extract-llbc.py; run in CI via --ignored"]
+fn real_batch_driver_output_matches_individual_oracles() {
+    let root = repo_root().expect("extraction driver is required");
+    let crates = [
+        "majit-rlib",
+        "pyre-object",
+        "pyre-interpreter",
+        "pyre-module",
+        "pyre-jit",
+    ];
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("python3")
+            .arg(root.join("scripts/extract-llbc.py"))
+            .arg("--fingerprint")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("spawn extraction oracle");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mut args = vec!["--per-crate"];
+    args.extend(crates);
+    let batch = run(&args);
+    for name in crates {
+        assert_eq!(
+            parse_fingerprint_batch_fields(&batch, name),
+            Some(parse_fingerprint_fields(&run(&[name])).expect("individual oracle")),
+            "producer/consumer contract for {name}",
+        );
+    }
 }
