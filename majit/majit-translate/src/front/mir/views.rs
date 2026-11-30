@@ -4514,7 +4514,7 @@ pub(in crate::front::mir) fn tyref_ptr_pointee_is_vec(ty: &TyRef, llbc: &Llbc) -
 /// An integer item's lltype follows the Rust spelling: `usize` / `u64` are
 /// `Unsigned` (`rint.py` `unsigned_repr`), `isize` / `i64` stay `Signed`.
 /// The register kind stays `Int` either way. No spelling keeps `Signed`.
-pub(in crate::front::mir) fn rust_vec_header_lltype(
+pub(crate) fn rust_vec_header_lltype(
     kind: majit_ir::rvec::VecItemKind,
     item_spelling: Option<&str>,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {

@@ -10350,6 +10350,7 @@ use self::simplify::*;
 use self::strformat::*;
 pub use self::views::inherited_dyn_impl_methods;
 pub(crate) use self::views::inherited_dyn_impl_methods_across;
+pub(crate) use self::views::rust_vec_header_lltype;
 use self::views::*;
 
 pub(crate) use self::consteval::{

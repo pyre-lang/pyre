@@ -8875,7 +8875,17 @@ impl<'a> Lowering<'a> {
                 let elem_tyref = self
                     .tyref_adt_type_arg(&call.dest.ty, 0)
                     .unwrap_or_else(|| clone_tyref(&call.dest.ty));
-                let call_result_ty = self.value_type_of(&elem_tyref);
+                let rust_vec_kind = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc);
+                // A `usize` / `u64` element is `r_uint` (`rint.py`
+                // `unsigned_repr`). `value_type_of` of a missed type-arg
+                // projection is the Vec header (`Int`), which would stamp
+                // the mapped call as signed and `ll_getitem` (`rlist.py`)
+                // would yield `int`.
+                let call_result_ty =
+                    match tyref_rust_vec_item_spelling(&call.dest.ty, self.llbc).as_deref() {
+                        Some("usize" | "u64") => ValueType::Unsigned,
+                        _ => self.value_type_of(&elem_tyref),
+                    };
                 self.map_collect_sites
                     .push(crate::front::iter_adapter::MapCollectSite {
                         result_var: result_var.clone(),
@@ -8886,7 +8896,7 @@ impl<'a> Lowering<'a> {
                         args_tuple_suffix,
                         call_result_ty,
                         inner_item_ty: payload_ty,
-                        rust_vec_kind: tyref_rust_vec_item_kind(&call.dest.ty, self.llbc),
+                        rust_vec_kind,
                     });
             }
         }

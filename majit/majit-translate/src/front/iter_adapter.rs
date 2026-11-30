@@ -831,6 +831,31 @@ fn vec_helper_target(op: majit_ir::rvec::VecOp, kind: majit_ir::rvec::VecItemKin
     CallTarget::function_path(majit_ir::rvec::vec_helper_path(op, kind).split("::"))
 }
 
+/// Stamp `rust_vec_lltype` on the synthesized collect accumulator.
+///
+/// `newrustvec_item_lltype` reads this header (`lltype.py` `malloc`).
+/// Without it, `VecItemKind::Int` defaults to `Signed`, so a `usize`
+/// item annotates as `int` and `ll_getitem` (`rlist.py`) yields a
+/// signed word. `usize` / `u64` are `r_uint` (`rint.py` `unsigned_repr`).
+fn stamp_collect_rust_vec(var: &Variable, site: &MapCollectSite) {
+    let Some(kind) = site.rust_vec_kind else {
+        return;
+    };
+    if var.concretetype().is_some() {
+        return;
+    }
+    if let Some(header) = site.result_var.concretetype()
+        && crate::translator::rtyper::rrustvec::rust_vec_item_kind(&header).is_some()
+    {
+        var.set_concretetype(Some(header));
+        return;
+    }
+    let spelling = matches!(site.call_result_ty, ValueType::Unsigned).then_some("usize");
+    var.set_concretetype(Some(crate::front::mir::rust_vec_header_lltype(
+        kind, spelling,
+    )));
+}
+
 fn vec_new_call(result: Variable, kind: Option<majit_ir::rvec::VecItemKind>) -> SpaceOperation {
     let (target, result_ty) = match kind {
         Some(kind) => (
@@ -1139,6 +1164,7 @@ fn rewire_one_map_collect_site(
     graph.blocks[emit_block]
         .operations
         .push(vec_new_call(out.clone(), site.rust_vec_kind));
+    stamp_collect_rust_vec(&out, site);
 
     let mut header_sources = vec![inner.clone(), env.clone(), out.clone()];
     for v in &carried_at_emit {
@@ -2878,6 +2904,78 @@ mod tests {
             )),
             1,
             "native next op on the Vec IntoIter"
+        );
+    }
+
+    /// A `Vec<usize>` map-collect keeps `r_uint` through the mapped call
+    /// and the accumulator. `newrustvec_item_lltype` reads the stamped
+    /// header (`lltype.py` `malloc`); `usize` is `Unsigned` (`rint.py`
+    /// `unsigned_repr`) so `ll_getitem` (`rlist.py`) yields `r_uint`.
+    #[test]
+    fn rewrite_keeps_unsigned_item_on_usize_map_collect() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
+        use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+
+        let (mut g, collected) = build_map_collect_two_blocks();
+        let mut site = collect_site(collected);
+        site.call_once_owner.clear();
+        site.fn_item_segments = Some(vec!["test".into(), "pin_slot".into()]);
+        site.call_result_ty = ValueType::Unsigned;
+        site.rust_vec_kind = Some(VecItemKind::Int);
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(nexts.len(), 1, "usize map.collect must fold");
+        assert_eq!(
+            call_result_tys(&g, |t| *t == fn_item_target()),
+            vec![ValueType::Unsigned],
+            "the fn-item result stays Unsigned"
+        );
+        let new_path = vec_helper_path(VecOp::NewEmpty, VecItemKind::Int)
+            .split("::")
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let header = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &new_path => op.result.clone(),
+                _ => None,
+            })
+            .expect("ll_vec_newemptylist_i accumulator");
+        let header_ty = header.concretetype().expect("the header is stamped");
+        assert_eq!(
+            rust_vec_item_lltype(&header_ty).expect("RustVec item lltype"),
+            &LowLevelType::Unsigned,
+            "Vec<usize> items stay Array(Unsigned)"
+        );
+
+        let (mut g, collected) = build_map_collect_two_blocks();
+        let mut site = collect_site(collected);
+        site.call_result_ty = ValueType::Unsigned;
+        site.rust_vec_kind = Some(VecItemKind::Int);
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(nexts.len(), 1, "closure usize map.collect must fold");
+        let header = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &new_path => op.result.clone(),
+                _ => None,
+            })
+            .expect("ll_vec_newemptylist_i accumulator");
+        let header_ty = header.concretetype().expect("the header is stamped");
+        assert_eq!(
+            rust_vec_item_lltype(&header_ty).expect("RustVec item lltype"),
+            &LowLevelType::Unsigned,
+            "closure-path Vec<usize> items stay Array(Unsigned)"
         );
     }
 
