@@ -13,10 +13,12 @@
 //! reads that impl's `implied_trait_refs`. Each concrete instantiation is
 //! its own node (`FunctionDesc.cachedgraph`): the graph is stored under
 //! the key on first request, before the body is walked. Bodies are flowed
-//! later from a FIFO pending worklist (`RPythonAnnotator.addpendingblock`
-//! / `complete_pending_blocks`). Recursive cycles in the resulting call
-//! graph are handled at analysis time by `DependencyTracker`. The
-//! unspecialized body is left unchanged and stays `indirect`.
+//! later from `RPythonAnnotator.genpendingblocks` (`schedulependingblock`
+//! / `complete_pending_blocks`): LIFO within a generation (`dict.popitem`),
+//! indexed by `block.generation` (0 for a new node). Recursive cycles in
+//! the resulting call graph are handled at analysis time by
+//! `DependencyTracker`. The unspecialized body is left unchanged and stays
+//! `indirect`.
 //!
 //! A Regular `Fun` or resolved trait method whose declaration has no
 //! Unstructured body is `GraphAnalyzer.analyze_external_call` when the
@@ -29,8 +31,9 @@
 //! (`resolve_trait_call` → `TraitCallRes::Unresolved`); a Regular `Fun`
 //! call to a bodiless callee with a blocker keeps the leaf edge.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
+use indexmap::IndexMap;
 use majit_charon_reader::ullbc::{
     CallFunc, CallKind, FunId, Operand, TermKind, TyRef, TypeDeclSrc, Unstructured, is_closure_leaf,
 };
@@ -288,9 +291,9 @@ pub(crate) fn build_call_graph(llbc: &Llbc, workspace_crates: &HashSet<String>) 
     // `Joined::build` sorts `part.keys` by name then id so numbering does
     // not follow `HashMap` order. Generic ids are walked in that order;
     // each new instantiation is minted immediately
-    // (`FunctionDesc.cachedgraph`) and queued on `pending`, then flowed
-    // FIFO (`RPythonAnnotator.addpendingblock` /
-    // `complete_pending_blocks`). Recursive call-graph cycles are
+    // (`FunctionDesc.cachedgraph`) and queued by
+    // `schedulependingblock` onto `genpendingblocks`, then flowed by
+    // `complete_pending_blocks`. Recursive call-graph cycles are
     // handled later by `DependencyTracker`. The comparator keeps
     // `struct_error#0=…` join keys stable across artefacts.
     let mut generic_ids: Vec<u64> = builder.graph.names.keys().copied().collect();
@@ -311,11 +314,15 @@ struct Builder<'a> {
     graph: CallGraph,
     next_id: u64,
     open_trait: HashMap<u64, bool>,
-    /// `(spec_id, generic callee id, clause bindings)` waiting to be
-    /// walked. Minted by `callee_node_for_call` the way
-    /// `FunctionDesc.cachedgraph` stores the graph before the annotator
-    /// flows its body (`addpendingblock` / `complete_pending_blocks`).
-    pending: VecDeque<(u64, u64, Vec<Value>)>,
+    /// `RPythonAnnotator.genpendingblocks`: per-generation
+    /// `{spec_id: (generic callee, clause bindings)}`. Minted by
+    /// `callee_node_for_call` the way `FunctionDesc.cachedgraph` stores
+    /// the graph before `schedulependingblock` /
+    /// `complete_pending_blocks` flow the body.
+    genpending: Vec<IndexMap<u64, (u64, Vec<Value>)>>,
+    /// `Block.generation` for each spec node, indexed by node id. A new
+    /// node is 0 (`getattr(block, 'generation', 0)`).
+    generation: Vec<u32>,
     workspace_crates: &'a HashSet<String>,
 }
 
@@ -340,7 +347,8 @@ impl<'a> Builder<'a> {
             },
             next_id,
             open_trait: HashMap::new(),
-            pending: VecDeque::new(),
+            genpending: vec![IndexMap::new()],
+            generation: Vec::new(),
             workspace_crates,
         }
     }
@@ -372,12 +380,54 @@ impl<'a> Builder<'a> {
         self.walk_body(id, &body, &[], true);
     }
 
+    /// `RPythonAnnotator.schedulependingblock`.
+    fn schedule_pending(&mut self, spec_id: u64, callee: u64, bindings: Vec<Value>) {
+        let generation = self.generation_of(spec_id);
+        while self.genpending.len() <= generation {
+            self.genpending.push(IndexMap::new());
+        }
+        self.genpending[generation].insert(spec_id, (callee, bindings));
+    }
+
+    fn generation_of(&self, spec_id: u64) -> usize {
+        self.generation.get(spec_id as usize).copied().unwrap_or(0) as usize
+    }
+
+    fn set_generation(&mut self, spec_id: u64, generation: u32) {
+        let idx = spec_id as usize;
+        if self.generation.len() <= idx {
+            self.generation.resize(idx + 1, 0);
+        }
+        self.generation[idx] = generation;
+    }
+
+    /// `RPythonAnnotator.complete_pending_blocks`.
     fn drain_pending(&mut self) {
-        while let Some((spec_id, callee, bindings)) = self.pending.pop_front() {
-            let Some(body) = self.llbc.fn_by_id(callee).and_then(|fd| fd.unstructured()) else {
-                continue;
-            };
-            self.walk_body(spec_id, &body, &bindings, false);
+        loop {
+            let mut generation = 0;
+            while generation < self.genpending.len() && self.genpending[generation].is_empty() {
+                generation += 1;
+            }
+            if generation == self.genpending.len() {
+                return;
+            }
+
+            generation += 1;
+            if self.genpending.len() == generation {
+                self.genpending.push(IndexMap::new());
+            }
+
+            let current = generation - 1;
+            loop {
+                let Some((spec_id, (callee, bindings))) = self.genpending[current].pop() else {
+                    break;
+                };
+                self.set_generation(spec_id, generation as u32);
+                let Some(body) = self.llbc.fn_by_id(callee).and_then(|fd| fd.unstructured()) else {
+                    continue;
+                };
+                self.walk_body(spec_id, &body, &bindings, false);
+            }
         }
     }
 
@@ -438,7 +488,7 @@ impl<'a> Builder<'a> {
         self.graph.names.insert(spec_id, spec_name);
         self.graph.keys.insert(spec_id, spec_key);
         self.graph.callees.entry(spec_id).or_default();
-        self.pending.push_back((spec_id, callee, bindings));
+        self.schedule_pending(spec_id, callee, bindings);
         spec_id
     }
 

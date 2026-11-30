@@ -200,7 +200,7 @@ fn ssl_error(message: impl Into<String>) -> pyre_interpreter::PyError {
 /// lookup and no truth test.
 fn ssl_error_str(args: &[PyObjectRef]) -> pyre_interpreter::PyResult {
     let mut exc = args[0];
-    // [3.15-spec] strerror/args slots read directly, str check without truth test (measured python3.15); SSLError.__str__ uses getattr and truth.
+    // [3.15-spec] SSLError_str returns strerror when it is a str, with no truth test, else str(args); SSLError.__str__ uses getattr and a truth test.
     let w_strerror = unsafe { pyre_object::interp_exceptions::w_exception_get_strerror(exc) };
     if !w_strerror.is_null()
         && unsafe { pyre_interpreter::baseobjspace::isinstance_str_w(w_strerror) }

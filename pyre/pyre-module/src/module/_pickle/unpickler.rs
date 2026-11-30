@@ -2102,7 +2102,7 @@ fn get_extension(slot: usize, code: i64) -> Result<(), PyError> {
         -1,
     )?;
     if items.len() != 2 {
-        // listview then unpack; test_bad_ext_inverted_registry observes `_inverted_registry[%d] isn't a 2-tuple of strings`.
+        // [3.15-spec] load_extension raises ValueError "_inverted_registry[%ld] isn't a 2-tuple of strings"; W_Unpickler.get_extension unpacks space.listview with no length check.
         return Err(PyError::value_error(format!(
             "_inverted_registry[{code}] isn't a 2-tuple of strings"
         )));
