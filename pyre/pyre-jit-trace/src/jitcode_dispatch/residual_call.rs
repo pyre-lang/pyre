@@ -11589,6 +11589,19 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         return Ok((outcome, op.next_pc));
     }
 
+    // An exact `zip(T1, T2)` records `W_Zip___new__` (`ZIP_NEW_TWO_DESCENT`)
+    // with the two iterable boxes. The leaf applies `space.iter` as
+    // `W_FastTupleIterObject` and `build_iterators_from_args`. Not a
+    // spec-fold row — HelperDescent, the RANGE_NEW twin.
+    // `HelperReturn::CallResult` like GET_ITER / RANGE_NEW.
+    if ctx.is_authoritative_executor
+        && dst_bank == 'r'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
+        && let Some(outcome) = try_walker_orthodox_zip_new(ctx, code, op, &r_args, dst)?
+    {
+        return Ok((outcome, op.next_pc));
+    }
+
     // Zero-argument `locals()` / `vars()` / `dir()` on the walk's own portal
     // frame: model `fast2locals`' fastlocals reads as `getarrayitem_vable_r`
     // plus a non-forcing dict-build chain — the shape the meta-tracer produces

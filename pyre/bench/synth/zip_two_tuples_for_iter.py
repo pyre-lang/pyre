@@ -1,8 +1,7 @@
 # pyre-check: max-pypy-ratio=11
-# FOR_ITER over zip of two tuples calls `zip_next` as a residual call until
-# a guard inside a descended helper can resume in the helper frame
-# (`resume.py` `rebuild_from_resumedata`); the outer `zip()` constructor is
-# also residual.
+# FOR_ITER over zip of two tuples records `W_Zip.next_w` (`zip_two_tuple_next`).
+# The outer `zip()` constructor records `W_Zip___new__` / `build_iterators_from_args`
+# (`w_zip_new_two`) the way `range()` records `W_Range.descr_new`.
 
 try:
     import pypyjit

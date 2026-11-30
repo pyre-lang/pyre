@@ -23405,6 +23405,28 @@ pub(crate) fn builtin_map(
     ))
 }
 
+/// `functional.py W_Zip___new__` nargs==2 after arity unpacking
+/// (`gateway.py BuiltinCode2.fastcall_2`). Exact tuples: `space.iter` is
+/// `W_FastTupleIterObject` (`iterobject.py`), then
+/// `build_iterators_from_args` (`@jit.look_inside_iff` length<=2) and
+/// `allocate_instance` / `__init__`. The walker descends this body
+/// (`specialize.rs ZIP_NEW_TWO_DESCENT`).
+#[inline(never)]
+pub(crate) fn w_zip_new_two(mut w_a: PyObjectRef, mut w_b: PyObjectRef) -> PyObjectRef {
+    pyre_object::with_roots!(w_a, w_b => {
+        let mut it0 = pyre_object::w_tuple_iter_allocate(w_a);
+        pyre_object::with_roots!(w_a, w_b, it0 => {
+            let mut it1 = pyre_object::w_tuple_iter_allocate(w_b);
+            pyre_object::with_roots!(it0, it1 => {
+                let mut iterators = pyre_object::w_list_new_two(it0, it1);
+                pyre_object::with_roots!(iterators => {
+                    pyre_object::w_zip_allocate(iterators, false)
+                })
+            })
+        })
+    })
+}
+
 /// `zip(*iterables, strict=False)` — `functional.py W_Zip___new__`.
 /// A lazy iterator: each `next()` pulls one item per iterable into a tuple,
 /// stopping at the shortest (an empty `zip()` stops immediately); `strict`
@@ -23430,6 +23452,17 @@ pub(crate) fn builtin_zip(
         })
         .transpose()?
         .unwrap_or(false);
+    if w_subtype.is_null() && iterables.len() == 2 && !strict {
+        let w_a = unsafe { pyre_object::gc_roots::shadow_stack_get(args_base) };
+        let w_b = unsafe { pyre_object::gc_roots::shadow_stack_get(args_base + 1) };
+        if !w_a.is_null()
+            && !w_b.is_null()
+            && unsafe { std::ptr::eq((*w_a).ob_type, &pyre_object::TUPLE_TYPE) }
+            && unsafe { std::ptr::eq((*w_b).ob_type, &pyre_object::TUPLE_TYPE) }
+        {
+            return Ok(w_zip_new_two(w_a, w_b));
+        }
+    }
     // `functional.py build_iterators_from_args` — `iter()` each input.
     let mut iter_slots = Vec::with_capacity(iterables.len());
     for index in 0..iterables.len() {

@@ -12918,6 +12918,80 @@ fn range_new_stop_jitcode_is_the_descr_new_leaf() {
 }
 
 #[test]
+fn zip_new_two_jitcode_is_the_descr_new_leaf() {
+    // `functional.py W_Zip___new__` nargs==2 after arity unpacking.
+    // `specialize.rs ZIP_NEW_TWO_DESCENT` records this body, including
+    // `W_FastTupleIterObject` and `build_iterators_from_args`.
+    let zip = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_two")
+        .expect("w_zip_new_two must be a discovered jitcode");
+    let _body = zip
+        .try_body()
+        .expect("w_zip_new_two body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&zip.code)
+        .map(|op| op.opname)
+        .collect();
+    assert_eq!(zip.calldescr().arg_classes, "rr", "ops={ops:?}");
+    assert_eq!(zip.calldescr().result_type, 'r', "ops={ops:?}");
+    assert!(
+        ops.iter().any(|op| op.starts_with("inline_call_")),
+        "w_zip_new_two records w_tuple_iter_allocate / w_list_new_two / w_zip_allocate via inline_call; ops={ops:?}"
+    );
+    assert!(
+        !(ops.len() == 1 && ops[0].contains("residual")),
+        "w_zip_new_two must not be a single residual; ops={ops:?}"
+    );
+    assert!(
+        ops.first()
+            .is_none_or(|op| !op.starts_with("residual_call")),
+        "w_zip_new_two must not open on a residual pin; ops={ops:?}"
+    );
+    let alloc = crate::jitcode_runtime::pathed_jitcode("pyre_object::functional::w_zip_allocate")
+        .expect("w_zip_allocate must be a discovered jitcode");
+    let alloc_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&alloc.code)
+        .map(|op| op.opname)
+        .collect();
+    assert!(
+        alloc_ops.iter().any(|op| *op == "new_with_vtable"),
+        "W_Zip must box via new_with_vtable; w_zip_allocate ops={alloc_ops:?} zip ops={ops:?}"
+    );
+    assert!(
+        !alloc_ops.iter().any(|op| op.contains("residual")),
+        "w_zip_allocate must not residualise allocate_stable; ops={alloc_ops:?}"
+    );
+    let tuple_iter =
+        crate::jitcode_runtime::pathed_jitcode("pyre_object::iterobject::w_tuple_iter_allocate")
+            .expect("w_tuple_iter_allocate must be a discovered jitcode");
+    let tuple_iter_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&tuple_iter.code)
+        .map(|op| op.opname)
+        .collect();
+    assert!(
+        tuple_iter_ops.iter().any(|op| *op == "new_with_vtable"),
+        "W_FastTupleIterObject must box via new_with_vtable; ops={tuple_iter_ops:?}"
+    );
+    assert!(
+        !tuple_iter_ops.iter().any(|op| op.contains("residual")),
+        "w_tuple_iter_allocate must not residualise allocate_stable; ops={tuple_iter_ops:?}"
+    );
+    let list = crate::jitcode_runtime::pathed_jitcode("pyre_object::listobject::w_list_new_two")
+        .expect("w_list_new_two must be a discovered jitcode");
+    let list_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&list.code)
+        .map(|op| op.opname)
+        .collect();
+    assert!(
+        list_ops.iter().any(|op| {
+            *op == "new_array_clear" || *op == "new_with_vtable" || op.starts_with("inline_call_")
+        }),
+        "two-item list must record new_array_clear / new_with_vtable; ops={list_ops:?}"
+    );
+    assert!(
+        list_ops
+            .first()
+            .is_none_or(|op| !op.starts_with("residual_call")),
+        "w_list_new_two must not open on a residual pin; ops={list_ops:?}"
+    );
+}
+
+#[test]
 fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
     // `functional.py` `W_Zip.next_w` length==2 arm, recorded by
     // `specialize.rs ZIP_NEXT_DESCENT`. Inner `space.next` is

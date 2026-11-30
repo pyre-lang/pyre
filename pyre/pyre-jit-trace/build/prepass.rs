@@ -1261,6 +1261,30 @@ fn real_main() {
                     "builtins",
                     "compute_range_length",
                 ]),
+                // `W_Zip___new__`. CALL_FUNCTION is residual `bh_call_fn`
+                // until `try_walker_orthodox_zip_new` intercepts it. The
+                // walker looks the body up by graph key
+                // (`specialize.rs ZIP_NEW_TWO_DESCENT`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "builtins",
+                    "w_zip_new_two",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "functional",
+                    "w_zip_allocate",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "iterobject",
+                    "w_tuple_iter_allocate",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "listobject",
+                    "w_list_new_two",
+                ]),
                 // `W_Zip.iter_w`. `space.iter` stays residual, so the
                 // descent looks the body up by this graph key
                 // (`specialize.rs ZIP_ITER_DESCENT`).

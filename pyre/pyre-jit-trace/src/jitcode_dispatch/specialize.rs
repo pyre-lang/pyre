@@ -6992,6 +6992,15 @@ const ZIP_NEXT_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "ZIP-NEXT-SUBWALK",
 };
 
+/// `functional.py W_Zip___new__` nargs==2 after arity unpacking
+/// (`gateway.py BuiltinCode2.fastcall_2`). Graph key is `w_zip_new_two`
+/// (`builtin_zip` / this descent). Exact tuples: `build_iterators_from_args`
+/// (`@jit.look_inside_iff` length<=2) plus `W_FastTupleIterObject`.
+const ZIP_NEW_TWO_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::builtins::w_zip_new_two",
+    decline_tag: "ZIP-NEW-TWO-SUBWALK",
+};
+
 /// `functional.py W_Map.iter_w` — `return self`.
 const MAP_ITER_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_object::functional::w_map_iter",
@@ -11545,6 +11554,96 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
 
     let pre_guard = ctx.trace_ctx.get_trace_position();
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+
+    let outcome = run_prepared_orthodox_descent(
+        ctx,
+        op.pc,
+        prep,
+        &[],
+        &bound_refs,
+        &[],
+        dst,
+        'r',
+        descent,
+        None,
+    )?;
+    match outcome {
+        Some(DispatchOutcome::Continue) | Some(DispatchOutcome::SubRaise { .. }) => Ok(outcome),
+        Some(_) => {
+            ctx.trace_ctx.cut_trace_with_snapshots(pre_guard);
+            ctx.trace_ctx.heap_cache_mut().reset();
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Descend `functional.py W_Zip___new__` / `build_iterators_from_args` for
+/// an exact `zip(T1, T2)` call. Admission is the type object plus two
+/// exact `tuple` args (`W_Zip___new__` with `len(args_w)==2`,
+/// `@jit.look_inside_iff` on `build_iterators_from_args`). The leaf
+/// (`w_zip_new_two`) applies `space.iter` as `W_FastTupleIterObject`
+/// then `allocate_instance` / `__init__`. Not a spec-fold row.
+pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    code: &[u8],
+    op: &DecodedOp,
+    r_args: &[OpRef],
+    dst: usize,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || r_args.len() != 4 {
+        return Ok(None);
+    }
+    let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
+    let (ConcreteValue::Ref(concrete_callable), ConcreteValue::Ref(null_or_self)) =
+        (arg_concretes[0], arg_concretes[1])
+    else {
+        return Ok(None);
+    };
+    let zip_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::functional::ZIP_TYPE);
+    if concrete_callable.is_null()
+        || !null_or_self.is_null()
+        || !std::ptr::eq(concrete_callable, zip_type)
+    {
+        return Ok(None);
+    }
+
+    let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
+    let mut bound_refs = Vec::with_capacity(2);
+    for (&arg_op, concrete) in r_args[2..].iter().zip(&arg_concretes[2..]) {
+        let ConcreteValue::Ref(arg_obj) = *concrete else {
+            return Ok(None);
+        };
+        if arg_obj.is_null() || unsafe { !std::ptr::eq((*arg_obj).ob_type, tuple_type) } {
+            return Ok(None);
+        }
+        bound_refs.push((arg_op, arg_obj));
+    }
+    if bound_refs.len() != 2 {
+        return Ok(None);
+    }
+
+    let descent = &ZIP_NEW_TWO_DESCENT;
+    // The helper return *is* the `zip(...)` CALL result
+    // (`blackhole.py` `_setup_return_value_r`), the RANGE_NEW twin
+    // (`try_walker_orthodox_range_new`). Converted leaves the dest
+    // unnumbered, so a raising `iter()` is cut to a residual `zip()`
+    // and the CALL dest stays empty.
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op.pc, descent, HelperReturn::CallResult)
+    else {
+        return Ok(None);
+    };
+
+    let pre_guard = ctx.trace_ctx.get_trace_position();
+    let a_pin = residual_call::owner_root_if_gc(bound_refs[0].1 as usize);
+    let b_pin = residual_call::owner_root_if_gc(bound_refs[1].1 as usize);
+    walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+    walker_guard_fold_class(ctx, op.pc, bound_refs[0].0, tuple_type as i64)?;
+    walker_guard_fold_class(ctx, op.pc, bound_refs[1].0, tuple_type as i64)?;
+    let a_obj = pinned_obj(&a_pin, bound_refs[0].1);
+    let b_obj = pinned_obj(&b_pin, bound_refs[1].1);
+    let bound_refs = [(bound_refs[0].0, a_obj), (bound_refs[1].0, b_obj)];
 
     let outcome = run_prepared_orthodox_descent(
         ctx,

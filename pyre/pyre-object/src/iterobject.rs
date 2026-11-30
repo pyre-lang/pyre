@@ -171,6 +171,25 @@ pub fn w_list_reverse_iter_new(seq: PyObjectRef, index: isize) -> PyObjectRef {
     })
 }
 
+/// `iterobject.py W_FastTupleIterObject` constructor. `malloc_typed_managed`
+/// so `fuse_boxing_alloc` emits `new_with_vtable`; `allocate_stable`'s
+/// `push_roots` is a symbolic residual and aborts `ZIP_NEW_TWO_DESCENT`.
+#[inline(never)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
+)]
+pub fn w_tuple_iter_allocate(seq: PyObjectRef) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_TupleIterObject {
+        ob: PyObject {
+            ob_type: &TUPLE_ITER_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&TUPLE_ITER_TYPE),
+        },
+        seq,
+        index: 0,
+    }) as PyObjectRef
+}
+
 pub fn w_tuple_iter_new(seq: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let seq = crate::gc_roots::pin_root(seq);
