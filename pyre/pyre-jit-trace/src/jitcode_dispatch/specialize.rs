@@ -1594,13 +1594,31 @@ fn try_walker_specialize_frame_lineno<Sym: WalkSym>(
             if !walker_guard_frame_attr_receiver(ctx, op_pc, obj, concrete_obj)? {
                 return Ok(None);
             }
+            // `pyjitpl.py opimpl_getfield_vable_i` -> `_nonstandard_virtualizable`
+            // -> `emit_force_virtualizable` before `opimpl_getfield_gc_i`. Class
+            // guards prove the receiver is a frame; they do not prove it is not
+            // some other compiled frame's virtualizable whose `last_instr`
+            // currently lives in virtualizable boxes, so the heap word can be
+            // stale. The neighbouring `f_locals` arm records the same force
+            // through `walker_nonstandard_virtualizable` and declines when that
+            // cannot be recorded.
+            let Some(info) = ctx.trace_ctx.virtualizable_info().cloned() else {
+                return Ok(None);
+            };
+            let Some(last_instr_index) = info.static_field_index_by_name("last_instr") else {
+                return Ok(None);
+            };
+            let fielddescr = info.static_field_descr(last_instr_index);
+            let nonstandard = vable_ops::with_replace_frames(ctx, |ctx| {
+                vable_ops::walker_nonstandard_virtualizable(ctx, op_pc, obj, &fielddescr)
+            })?;
+            if !nonstandard {
+                return Ok(None);
+            }
+            let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
             let last_instr =
                 unsafe { (*(concrete_obj as *const pyre_interpreter::PyFrame)).last_instr };
-            let last_instr_op = crate::state::opimpl_getfield_gc_i(
-                ctx.trace_ctx,
-                obj,
-                crate::descr::pyframe_next_instr_descr(),
-            );
+            let last_instr_op = crate::state::opimpl_getfield_gc_i(ctx.trace_ctx, obj, fielddescr);
             ctx.trace_ctx
                 .set_opref_concrete(last_instr_op, majit_ir::Value::Int(last_instr as i64));
             last_instr_op
@@ -6992,6 +7010,15 @@ const ZIP_NEXT_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "ZIP-NEXT-SUBWALK",
 };
 
+/// `functional.py W_Zip___new__` nargs==2 after arity unpacking
+/// (`gateway.py BuiltinCode2.fastcall_2`). Graph key is `w_zip_new_two`
+/// (`builtin_zip` / this descent). Exact tuples: `build_iterators_from_args`
+/// (`@jit.look_inside_iff` length<=2) plus `W_FastTupleIterObject`.
+const ZIP_NEW_TWO_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::builtins::w_zip_new_two",
+    decline_tag: "ZIP-NEW-TWO-SUBWALK",
+};
+
 /// `functional.py W_Map.iter_w` — `return self`.
 const MAP_ITER_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_object::functional::w_map_iter",
@@ -7409,6 +7436,109 @@ pub(crate) fn jitcode_is_compare_value_from_tag(
             || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
             || sub_body.jitcode_index == Some(jc.index())
     })
+}
+
+/// `function.py Function.funccall` — the result-returning body a helper
+/// `inline_call` of `funccall` records.
+const FUNCCALL_RESULT_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_result",
+    decline_tag: "HELPER-REACHED-FUNCCALL-RESULT",
+};
+
+/// `function.py Function.funccall` FLATPYCALL arm (`funccall_flat_from_args`).
+const FUNCCALL_FLAT_FROM_ARGS_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::function::funccall_flat_from_args",
+    decline_tag: "HELPER-REACHED-FUNCCALL-FLAT",
+};
+
+/// `descroperation.py get_and_call_function`.
+const GET_AND_CALL_FUNCTION_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::get_and_call_function",
+    decline_tag: "HELPER-REACHED-GET-AND-CALL",
+};
+
+/// Interpreter bodies whose contract is "call the Function in the first
+/// ref argument with the remaining arguments".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperReachedFunccallBody {
+    FunccallResult,
+    FunccallFlatFromArgs,
+    GetAndCallFunction,
+}
+
+/// Path-keyed identity shared with `jitcode_is_compare_value_from_tag`
+/// (`jtransform.py handle_regular_call` names the callee graph itself).
+fn jitcode_matches_pathed_descent(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+    path: &'static str,
+) -> bool {
+    crate::jitcode_runtime::pathed_jitcode_cached(path).is_some_and(|jc| {
+        (matches!(pool, super::RawDescrPool::Global) && jc.index() == sub_index)
+            || std::ptr::eq(jc.code.as_ptr(), sub_body.code.as_ptr())
+            || sub_body.jitcode_index == Some(jc.index())
+    })
+}
+
+/// True when `sub_body` is `function.py Function.funccall` /
+/// `funccall_result`.
+pub(crate) fn jitcode_is_funccall_result(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    jitcode_matches_pathed_descent(pool, sub_index, sub_body, FUNCCALL_RESULT_DESCENT.path)
+}
+
+/// True when `sub_body` is `function.py Function.funccall` FLATPYCALL
+/// (`funccall_flat_from_args`).
+pub(crate) fn jitcode_is_funccall_flat_from_args(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    jitcode_matches_pathed_descent(
+        pool,
+        sub_index,
+        sub_body,
+        FUNCCALL_FLAT_FROM_ARGS_DESCENT.path,
+    )
+}
+
+/// True when `sub_body` is `descroperation.py get_and_call_function`.
+pub(crate) fn jitcode_is_get_and_call_function(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> bool {
+    jitcode_matches_pathed_descent(
+        pool,
+        sub_index,
+        sub_body,
+        GET_AND_CALL_FUNCTION_DESCENT.path,
+    )
+}
+
+/// Which admitted funccall body `sub_body` is, if any.
+///
+/// `pyjitpl.py` `MIFrame.perform_call(jitcode, argboxes)` enters this
+/// jitcode; the callee is the op's jitcode operand, never the argument
+/// values.
+pub(crate) fn helper_reached_funccall_body(
+    pool: super::RawDescrPool<'_>,
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
+) -> Option<HelperReachedFunccallBody> {
+    if jitcode_is_funccall_result(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::FunccallResult)
+    } else if jitcode_is_funccall_flat_from_args(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::FunccallFlatFromArgs)
+    } else if jitcode_is_get_and_call_function(pool, sub_index, sub_body) {
+        Some(HelperReachedFunccallBody::GetAndCallFunction)
+    } else {
+        None
+    }
 }
 
 /// Tag for a declined helper walk that is `binary_value_from_tag` or a
@@ -11545,6 +11675,96 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
 
     let pre_guard = ctx.trace_ctx.get_trace_position();
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+
+    let outcome = run_prepared_orthodox_descent(
+        ctx,
+        op.pc,
+        prep,
+        &[],
+        &bound_refs,
+        &[],
+        dst,
+        'r',
+        descent,
+        None,
+    )?;
+    match outcome {
+        Some(DispatchOutcome::Continue) | Some(DispatchOutcome::SubRaise { .. }) => Ok(outcome),
+        Some(_) => {
+            ctx.trace_ctx.cut_trace_with_snapshots(pre_guard);
+            ctx.trace_ctx.heap_cache_mut().reset();
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Descend `functional.py W_Zip___new__` / `build_iterators_from_args` for
+/// an exact `zip(T1, T2)` call. Admission is the type object plus two
+/// exact `tuple` args (`W_Zip___new__` with `len(args_w)==2`,
+/// `@jit.look_inside_iff` on `build_iterators_from_args`). The leaf
+/// (`w_zip_new_two`) applies `space.iter` as `W_FastTupleIterObject`
+/// then `allocate_instance` / `__init__`. Not a spec-fold row.
+pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    code: &[u8],
+    op: &DecodedOp,
+    r_args: &[OpRef],
+    dst: usize,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || r_args.len() != 4 {
+        return Ok(None);
+    }
+    let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
+    let (ConcreteValue::Ref(concrete_callable), ConcreteValue::Ref(null_or_self)) =
+        (arg_concretes[0], arg_concretes[1])
+    else {
+        return Ok(None);
+    };
+    let zip_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::functional::ZIP_TYPE);
+    if concrete_callable.is_null()
+        || !null_or_self.is_null()
+        || !std::ptr::eq(concrete_callable, zip_type)
+    {
+        return Ok(None);
+    }
+
+    let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
+    let mut bound_refs = Vec::with_capacity(2);
+    for (&arg_op, concrete) in r_args[2..].iter().zip(&arg_concretes[2..]) {
+        let ConcreteValue::Ref(arg_obj) = *concrete else {
+            return Ok(None);
+        };
+        if arg_obj.is_null() || unsafe { !std::ptr::eq((*arg_obj).ob_type, tuple_type) } {
+            return Ok(None);
+        }
+        bound_refs.push((arg_op, arg_obj));
+    }
+    if bound_refs.len() != 2 {
+        return Ok(None);
+    }
+
+    let descent = &ZIP_NEW_TWO_DESCENT;
+    // The helper return *is* the `zip(...)` CALL result
+    // (`blackhole.py` `_setup_return_value_r`), the RANGE_NEW twin
+    // (`try_walker_orthodox_range_new`). Converted leaves the dest
+    // unnumbered, so a raising `iter()` is cut to a residual `zip()`
+    // and the CALL dest stays empty.
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op.pc, descent, HelperReturn::CallResult)
+    else {
+        return Ok(None);
+    };
+
+    let pre_guard = ctx.trace_ctx.get_trace_position();
+    let a_pin = residual_call::owner_root_if_gc(bound_refs[0].1 as usize);
+    let b_pin = residual_call::owner_root_if_gc(bound_refs[1].1 as usize);
+    walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+    walker_guard_fold_class(ctx, op.pc, bound_refs[0].0, tuple_type as i64)?;
+    walker_guard_fold_class(ctx, op.pc, bound_refs[1].0, tuple_type as i64)?;
+    let a_obj = pinned_obj(&a_pin, bound_refs[0].1);
+    let b_obj = pinned_obj(&b_pin, bound_refs[1].1);
+    let bound_refs = [(bound_refs[0].0, a_obj), (bound_refs[1].0, b_obj)];
 
     let outcome = run_prepared_orthodox_descent(
         ctx,

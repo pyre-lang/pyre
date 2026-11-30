@@ -28519,9 +28519,42 @@ fn walker_ref_is_python_object(obj: pyre_object::PyObjectRef) -> bool {
     unsafe { pyre_object::is_type(ty as pyre_object::PyObjectRef) }
 }
 
+/// Concrete length of a rtyper `GcArray(GCREF)` argument. Heapcache
+/// `arraylen` is the length already promoted on a non-Const box;
+/// otherwise `arraylen_sanity_load` reads the length word
+/// (`pyjitpl.py` `_opimpl_arraylen_gc`). A raw pointer with no length
+/// word and no heapcache entry is unreadable — the caller declines.
+fn helper_funccall_gcarray_len<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    array_op: OpRef,
+) -> Option<usize> {
+    let descr = crate::state::pyobject_gcarray_descr();
+    if let Some(len_op) = ctx.trace_ctx.heap_cache().arraylen(array_op) {
+        match len_op
+            .inline_const_to_value()
+            .or_else(|| ctx.trace_ctx.box_value(len_op))
+        {
+            Some(majit_ir::Value::Int(n)) if n >= 0 => Some(n as usize),
+            _ => None,
+        }
+    } else {
+        let array_obj = walker_concrete_ref_object(ctx, array_op)?;
+        if array_obj.is_null() {
+            return None;
+        }
+        match ctx.trace_ctx.arraylen_sanity_load(array_obj as i64, &descr) {
+            Some(majit_ir::Value::Int(n)) if n >= 0 => Some(n as usize),
+            _ => None,
+        }
+    }
+}
+
 /// Unpack a rtyper `SomeList` / `GcArray(GCREF)` of `nparams` objects into
 /// argument boxes. Heapcache hits reuse the stores that built `&[w_obj]`;
 /// a miss records `getarrayitem_gc_r` (`pyjitpl.py` `_do_getarrayitem_gc_any`).
+/// `function.py` `Function.funccall` takes the fast path only when
+/// `nargs == fast_natural_arity`; a proven length that is not `nparams`
+/// declines so the helper walk raises TypeError.
 fn unpack_helper_funccall_gcarray<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     array_op: OpRef,
@@ -28529,21 +28562,7 @@ fn unpack_helper_funccall_gcarray<Sym: WalkSym>(
 ) -> Option<(Vec<OpRef>, Vec<ConcreteValue>)> {
     let descr = crate::state::pyobject_gcarray_descr();
     let descr_idx = descr.index();
-    let len = if let Some(len_op) = ctx.trace_ctx.heap_cache().arraylen(array_op) {
-        match len_op
-            .inline_const_to_value()
-            .or_else(|| ctx.trace_ctx.box_value(len_op))
-        {
-            Some(majit_ir::Value::Int(n)) if n >= 0 => n as usize,
-            _ => return None,
-        }
-    } else {
-        let array_obj = walker_concrete_ref_object(ctx, array_op)?;
-        match ctx.trace_ctx.arraylen_sanity_load(array_obj as i64, &descr) {
-            Some(majit_ir::Value::Int(n)) if n >= 0 => n as usize,
-            _ => return None,
-        }
-    };
+    let len = helper_funccall_gcarray_len(ctx, array_op)?;
     if len != nparams {
         return None;
     }
@@ -28582,173 +28601,135 @@ fn unpack_helper_funccall_gcarray<Sym: WalkSym>(
     Some((args, concretes))
 }
 
-/// Positional boxes for a helper-reached `Function.funccall`.
-///
-/// `function.py` `Function.funccall` / `funccall_flat_from_args` take the
-/// function, its `PyCode`, and the argument list. Flattened args are
-/// admitted only after skipping that matching `PyCode`, so `invert(f)` /
-/// `f + x` with `f` a Function cannot look like a Python call.
-fn extract_helper_reached_funccall_args<Sym: WalkSym>(
+/// Skip the matching `PyCode` that `funccall_flat_from_args(func, code, args)`
+/// carries as its second ref. Other admitted bodies do not have that slot.
+fn skip_matching_funccall_pycode<'a, Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     w_code: *const (),
-    nparams: usize,
-    int_arg_concretes: &[ConcreteValue],
-    ref_args: &[OpRef],
-) -> Option<(Vec<OpRef>, Vec<ConcreteValue>)> {
-    if ref_args.is_empty() {
-        return None;
-    }
-    let packed_len = match int_arg_concretes {
-        [ConcreteValue::Int(n)] if *n >= 0 => Some(*n as usize),
-        [] => None,
-        _ => None,
-    };
-    let rest = &ref_args[1..];
-    let (skipped_code, rest) = match rest.split_first() {
+    rest: &'a [OpRef],
+) -> (bool, &'a [OpRef]) {
+    match rest.split_first() {
         Some((&code_op, after)) => {
             if let Some(code_obj) = walker_concrete_ref_object(ctx, code_op) {
                 if unsafe { pyre_interpreter::pycode::is_code(code_obj) }
                     && code_obj as *const () == w_code
                 {
-                    (true, after)
-                } else {
-                    (false, rest)
+                    return (true, after);
                 }
-            } else {
-                (false, rest)
             }
+            (false, rest)
         }
         None => (false, rest),
-    };
-    if skipped_code && rest.len() == nparams {
-        let mut args = Vec::with_capacity(nparams);
-        let mut concretes = Vec::with_capacity(nparams);
-        let mut all_python = true;
-        for &arg in rest {
-            let Some(concrete) = walker_concrete_ref_object(ctx, arg) else {
-                all_python = false;
-                break;
-            };
-            if nparams > 0 && !walker_ref_is_python_object(concrete) {
-                // `funccall_flat_from_args` with `nparams == 1` is
-                // `[func, code, GcArray]`; the array is not a Python
-                // object. Fall through to unpack rather than declining.
-                all_python = false;
-                break;
-            }
-            args.push(arg);
-            concretes.push(ConcreteValue::Ref(concrete));
-        }
-        if all_python && args.len() == nparams {
-            return Some((args, concretes));
-        }
     }
-    if rest.len() == 1 {
-        let array_op = rest[0];
-        let array_obj = walker_concrete_ref_object(ctx, array_op)?;
-        let python = walker_ref_is_python_object(array_obj);
-        // A rtyper `GcArray` is not a Python object. A binary helper's
-        // other operand is (`f - x` with `f` a Function); `packed_len`
-        // can equal `nparams` because `binary_op_tag` uses 0..=26.
-        if !python {
-            return unpack_helper_funccall_gcarray(ctx, array_op, nparams);
-        }
-        if skipped_code && packed_len == Some(nparams) {
-            return unpack_helper_funccall_gcarray(ctx, array_op, nparams);
-        }
-        if skipped_code && nparams == 1 {
-            return Some((vec![array_op], vec![ConcreteValue::Ref(array_obj)]));
-        }
-    }
-    // `descroperation.py get_and_call_function(w_descr, w_obj, w_type, args_w)`
-    // then `w_descr.funccall(w_obj, *args_w)`. Invert / pos / binop already
-    // ran; those are nref 1 or 2. A Function dunder from `space.index` is
-    // this 3-rest shape (`baseobjspace.rs get_and_call_function`).
-    if rest.len() >= 2 {
-        let obj_op = rest[0];
-        let type_op = rest[1];
-        if let Some(obj) = walker_concrete_ref_object(ctx, obj_op)
-            && let Some(ty) = walker_concrete_ref_object(ctx, type_op)
-            && walker_ref_is_python_object(obj)
-            && unsafe { pyre_object::is_type(ty) }
-        {
-            let n_extra = nparams.saturating_sub(1);
-            let extra = if rest.len() == 2 {
-                if n_extra == 0 {
-                    Some((Vec::new(), Vec::new()))
-                } else {
-                    None
-                }
-            } else if rest.len() == 3 {
-                unpack_get_and_call_extra_args(ctx, rest[2], n_extra)
-            } else {
-                None
-            };
-            if let Some((extra_ops, extra_concretes)) = extra
-                && extra_ops.len() == n_extra
-            {
-                let mut args = Vec::with_capacity(nparams);
-                let mut concretes = Vec::with_capacity(nparams);
-                args.push(obj_op);
-                concretes.push(ConcreteValue::Ref(obj));
-                args.extend(extra_ops);
-                concretes.extend(extra_concretes);
-                return Some((args, concretes));
-            }
-        }
-    }
-    // Four-ref `get_and_call_function` (`w_descr, w_obj, w_type, args_w`)
-    // with a 1-arg dunder (`__index__`): the type slot is not always an
-    // exact `TYPE_TYPE` instance, and arity-0 `args_w` is an empty slice
-    // pointer (`space.index` passes `&[]`). Invert / pos / binop stay
-    // nref 1 or 2, so they cannot match `rest.len() >= 3`.
-    // `pyjitpl.py` `MIFrame.perform_call` / `descroperation.py`
-    // `get_and_call_function`.
-    if nparams == 1 && rest.len() >= 3 {
-        let obj_op = rest[0];
-        if let Some(obj) = walker_concrete_ref_object(ctx, obj_op)
-            && walker_ref_is_python_object(obj)
-        {
-            return Some((vec![obj_op], vec![ConcreteValue::Ref(obj)]));
-        }
-    }
-    // `function.py` `funccall_flat_from_args(func, code, args)` after the
-    // matching PyCode skip. A 1-arg call may carry an extra slice/len
-    // slot beside the receiver; invert / pos never skip a PyCode.
-    if nparams == 1 && skipped_code && !rest.is_empty() {
-        let obj_op = rest[0];
-        if let Some(obj) = walker_concrete_ref_object(ctx, obj_op) {
-            if walker_ref_is_python_object(obj) {
-                return Some((vec![obj_op], vec![ConcreteValue::Ref(obj)]));
-            }
-            if let Some(unpacked) = unpack_helper_funccall_gcarray(ctx, obj_op, nparams) {
-                return Some(unpacked);
-            }
-        }
-    }
-    None
 }
 
-/// Extra `args_w` after `w_obj` in `get_and_call_function`. An empty
-/// slice is a null or zero-length `GcArray`; `__index__` has none.
-/// Arity 0 must not inspect the slice pointer: `&[]` is not a Python
-/// object and may not be a readable `GcArray`.
+/// Positional boxes for a helper-reached `Function.funccall`.
+///
+/// Argument shape follows the admitted body (`function.py`
+/// `Function.funccall` / `funccall_flat_from_args`, `descroperation.py`
+/// `get_and_call_function`). `pyjitpl.py` `MIFrame.perform_call(jitcode,
+/// argboxes)` traces that body; `Function.funccall` computes
+/// `nargs = len(args_w)` and takes the fast path only when `nargs` equals
+/// `fast_natural_arity`, otherwise `call_args` raises TypeError. Every
+/// admitted shape proves the actual positional count from the argument
+/// `GcArray` / `args_w` length and declines unless it equals `nparams`.
+pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    w_code: *const (),
+    nparams: usize,
+    body: super::specialize::HelperReachedFunccallBody,
+    ref_args: &[OpRef],
+) -> Option<(Vec<OpRef>, Vec<ConcreteValue>)> {
+    if ref_args.is_empty() {
+        return None;
+    }
+    let rest = &ref_args[1..];
+    match body {
+        super::specialize::HelperReachedFunccallBody::FunccallResult => {
+            // `function.py` `Function.funccall` / `funccall_result(func, args)`:
+            // calldescr `rr`. The second ref is the argument `GcArray`.
+            if rest.len() != 1 {
+                return None;
+            }
+            let array_op = rest[0];
+            let array_obj = walker_concrete_ref_object(ctx, array_op)?;
+            if walker_ref_is_python_object(array_obj) {
+                return None;
+            }
+            unpack_helper_funccall_gcarray(ctx, array_op, nparams)
+        }
+        super::specialize::HelperReachedFunccallBody::FunccallFlatFromArgs => {
+            // `function.py` `funccall_flat_from_args(func, code, args)`:
+            // calldescr `rrr`. The third ref is the argument `GcArray`
+            // after the matching `PyCode`.
+            let (skipped_code, rest) = skip_matching_funccall_pycode(ctx, w_code, rest);
+            if !skipped_code || rest.len() != 1 {
+                return None;
+            }
+            let array_op = rest[0];
+            let array_obj = walker_concrete_ref_object(ctx, array_op)?;
+            if walker_ref_is_python_object(array_obj) {
+                return None;
+            }
+            unpack_helper_funccall_gcarray(ctx, array_op, nparams)
+        }
+        super::specialize::HelperReachedFunccallBody::GetAndCallFunction => {
+            // `descroperation.py get_and_call_function(w_descr, w_obj, w_type,
+            // args_w)` then `w_descr.funccall(w_obj, *args_w)`. Calldescr
+            // `rrrr`. Positionals are `w_obj` plus the `args_w` `GcArray`;
+            // the count is `1 + len(args_w)`, never guessed from `nparams`.
+            if rest.len() != 3 {
+                return None;
+            }
+            let obj_op = rest[0];
+            let type_op = rest[1];
+            let args_op = rest[2];
+            let obj = walker_concrete_ref_object(ctx, obj_op)?;
+            let ty = walker_concrete_ref_object(ctx, type_op)?;
+            if !walker_ref_is_python_object(obj) || !unsafe { pyre_object::is_type(ty) } {
+                return None;
+            }
+            let (extra_ops, extra_concretes) = unpack_get_and_call_extra_args(ctx, args_op)?;
+            if 1 + extra_ops.len() != nparams {
+                return None;
+            }
+            let mut args = Vec::with_capacity(nparams);
+            let mut concretes = Vec::with_capacity(nparams);
+            args.push(obj_op);
+            concretes.push(ConcreteValue::Ref(obj));
+            args.extend(extra_ops);
+            concretes.extend(extra_concretes);
+            Some((args, concretes))
+        }
+    }
+}
+
+/// Extra `args_w` after `w_obj` in `get_and_call_function`.
+///
+/// `descroperation.py` `get_and_call_function` calls
+/// `w_descr.funccall(w_obj, *args_w)`, so the extras are the concrete
+/// `args_w` `GcArray` length — a null pointer is length 0. The length is
+/// not taken from callee `nparams`: a 1-parameter function with a
+/// non-empty `args_w` must decline so `Function.funccall` can raise
+/// (`function.py` `Function.funccall`, `pyjitpl.py` `MIFrame.perform_call`).
 fn unpack_get_and_call_extra_args<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     args_op: OpRef,
-    n_extra: usize,
 ) -> Option<(Vec<OpRef>, Vec<ConcreteValue>)> {
-    if n_extra == 0 {
-        return Some((Vec::new(), Vec::new()));
+    // Proven `GcArray` length is `len(args_w)` (`Function.funccall`
+    // `nargs = len(args_w)` of `funccall(w_obj, *args_w)`). An empty
+    // `ItemsBlock` has no Python `ob_type`; a Python object in this slot
+    // is rejected only when that length cannot be read.
+    if let Some(len) = helper_funccall_gcarray_len(ctx, args_op) {
+        return unpack_helper_funccall_gcarray(ctx, args_op, len);
     }
-    let Some(args_obj) = walker_concrete_ref_object(ctx, args_op) else {
-        return None;
-    };
-    if args_obj.is_null() {
-        return None;
-    }
-    if !walker_ref_is_python_object(args_obj) {
-        return unpack_helper_funccall_gcarray(ctx, args_op, n_extra);
+    if let Some(args_obj) = walker_concrete_ref_object(ctx, args_op) {
+        if args_obj.is_null() {
+            return Some((Vec::new(), Vec::new()));
+        }
+        if walker_ref_is_python_object(args_obj) {
+            return None;
+        }
     }
     None
 }
@@ -28761,13 +28742,19 @@ fn unpack_get_and_call_extra_args<Sym: WalkSym>(
 /// cannot express. Skip it and emit the callee with
 /// `emit_new_pyframe_inline_with_params` (`new_with_vtable`), the recording
 /// `perform_call` gets from looking inside `createframe`.
-fn try_walker_inline_helper_reached_funccall<Sym: WalkSym>(
+///
+/// Bound to the op's target jitcode (`pyjitpl.py` `MIFrame.perform_call
+/// (jitcode, argboxes)`), never to the first ref argument happening to
+/// be a Function. A transparent helper that only *receives* a Function
+/// (`descr.__get__`, `callable(f)`, a comparison) is not a call of it.
+pub(crate) fn try_walker_inline_helper_reached_funccall<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: &DecodedOp,
     code: &[u8],
     dst: usize,
     dst_bank: char,
-    int_arg_concretes: &[ConcreteValue],
+    sub_index: usize,
+    sub_body: &super::SubJitCodeBody,
     ref_args: &[OpRef],
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     // `pyjitpl.py` `MIFrame.perform_call` from a helper MIFrame. A portal
@@ -28782,6 +28769,11 @@ fn try_walker_inline_helper_reached_funccall<Sym: WalkSym>(
     {
         return Ok(None);
     }
+    let Some(body) =
+        super::specialize::helper_reached_funccall_body(ctx.raw_descrs, sub_index, sub_body)
+    else {
+        return Ok(None);
+    };
     let Some(&func_op) = ref_args.first() else {
         return Ok(None);
     };
@@ -28794,7 +28786,7 @@ fn try_walker_inline_helper_reached_funccall<Sym: WalkSym>(
     };
     let pre = ctx.trace_ctx.get_trace_position();
     let Some((callee_args, callee_arg_concretes)) =
-        extract_helper_reached_funccall_args(ctx, w_code, nparams, int_arg_concretes, ref_args)
+        extract_helper_reached_funccall_args(ctx, w_code, nparams, body, ref_args)
     else {
         if ctx.trace_ctx.get_trace_position() != pre {
             ctx.trace_ctx.cut_trace_with_snapshots(pre);
@@ -29052,8 +29044,9 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
     // `pyjitpl.py` `MIFrame.perform_call` for a helper-reached Function.
     // Invert / pos / binop run first so a Function operand is not stolen.
     if dst_bank == 'r'
-        && let Some(inlined) =
-            try_walker_inline_helper_reached_funccall(ctx, op, code, dst, dst_bank, &[], &args)?
+        && let Some(inlined) = try_walker_inline_helper_reached_funccall(
+            ctx, op, code, dst, dst_bank, sub_index, &sub_body, &args,
+        )?
     {
         return Ok(inlined);
     }
@@ -29557,13 +29550,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     // Invert / pos / binop run first so a Function operand is not stolen.
     if dst_bank == 'r'
         && let Some(inlined) = try_walker_inline_helper_reached_funccall(
-            ctx,
-            op,
-            code,
-            dst,
-            dst_bank,
-            &int_arg_concretes,
-            &ref_args,
+            ctx, op, code, dst, dst_bank, sub_index, &sub_body, &ref_args,
         )?
     {
         return Ok(inlined);

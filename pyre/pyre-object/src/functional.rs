@@ -451,6 +451,28 @@ pub struct W_Zip {
 #[allow(non_upper_case_globals, dead_code)]
 pub const _immutable_fields_W_Zip: &str = "w_iterators,strict";
 
+/// `functional.py W_Zip___new__` `allocate_instance` / `__init__` for the
+/// exact type. `malloc_typed_managed` is the boxing `_int_add` /
+/// specialised-tuple constructors use; `fuse_boxing_alloc` rewrites it
+/// to `new_with_vtable`. `allocate_stable`'s `push_roots` is a symbolic
+/// residual and aborts `ZIP_NEW_TWO_DESCENT`.
+#[inline(never)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
+)]
+pub fn w_zip_allocate(w_iterators: PyObjectRef, strict: bool) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_Zip {
+        ob: PyObject {
+            ob_type: &ZIP_TYPE as *const PyType,
+            w_class: get_instantiate(&ZIP_TYPE),
+        },
+        w_iterators,
+        strict,
+        iteration_progress: 0,
+    }) as PyObjectRef
+}
+
 /// Allocate a `W_Zip`.  `w_iterators` is a `list` of already-built
 /// iterators (`build_iterators_from_args`).
 pub fn w_zip_new(w_iterators: PyObjectRef, strict: bool, w_subtype: PyObjectRef) -> PyObjectRef {
@@ -1277,12 +1299,14 @@ pub unsafe fn w_range_iter(obj: PyObjectRef) -> PyObjectRef {
             }
             return w_range_iter_step_one_new(start, end);
         }
-        // [3.14-spec] one-past overflow gate. `W_Range.descr_iter` returns
+        // [3.15-spec] one-past overflow gate. `W_Range.descr_iter` returns
         // `W_IntRangeIterator(space, start, length, step)` with no one-past
         // check. `rangeobject.c range_iter` falls back to the long iterator
         // when `start + len*step` overflows: `type(iter(range(sys.maxsize-5,
-        // sys.maxsize, 10))).__name__` is `longrange_iterator` on 3.14.6 and
-        // `range_iterator` on pypy3 (measured). `functional.py` `W_Range` /
+        // sys.maxsize, 10))).__name__` is `longrange_iterator` on 3.15.2 and
+        // `range_iterator` on pypy3 (measured); `range(sys.maxsize-10,
+        // sys.maxsize, 10)`, whose one-past value is representable, measures
+        // the same on both. `functional.py` `W_Range` /
         // `W_IntRangeIterator` carry no load-bearing `@jit.*` or
         // `_immutable_fields_`.
         // Copy `rangeobject.c range_iter`: empty length stays word; else

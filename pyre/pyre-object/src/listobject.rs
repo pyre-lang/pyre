@@ -12,7 +12,7 @@ use crate::object_array::{
     alloc_list_items_block_gc, alloc_typed_items_block, alloc_typed_items_block_nursery,
     dealloc_list_items_block, gc_float_array_gc_type_id, gc_int_array_gc_type_id,
     items_block_capacity, items_block_items_base, items_block_set_ref, ll_new_int_items,
-    typed_items_block_items_base,
+    ll_new_items_array, typed_items_block_items_base,
 };
 use crate::pyobject::*;
 use crate::{
@@ -2181,6 +2181,47 @@ pub fn w_list_make_empty() -> PyObjectRef {
         ascii_items: UnicodeArray::empty(),
     };
     crate::lltype::malloc_typed_managed(full) as PyObjectRef
+}
+
+/// Two-item Object-strategy list. `listobject.py from_storage_and_strategy`
+/// plus `rlist.py ll_newlist` of length 2. `w_list_new` is
+/// `dont_look_inside`; this body is `new_array_clear(2)`
+/// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
+/// then `new_with_vtable` of `W_ListObject`. `ZIP_NEW_TWO_DESCENT` records
+/// it as `build_iterators_from_args` for nargs==2.
+#[inline(never)]
+pub fn w_list_new_two(mut a: PyObjectRef, mut b: PyObjectRef) -> PyObjectRef {
+    crate::with_roots!(a, b => {
+        let mut block = unsafe { ll_new_items_array(2) } as PyObjectRef;
+        if block.is_null() {
+            return crate::PY_NULL;
+        }
+        crate::with_roots!(a, b, block => {
+            unsafe {
+                items_block_set_ref(block as *mut ItemsBlock, 0, a);
+            }
+            crate::with_roots!(b, block => {
+                unsafe {
+                    items_block_set_ref(block as *mut ItemsBlock, 1, b);
+                }
+                crate::with_roots!(block => {
+                    crate::lltype::malloc_typed_managed(W_ListObject {
+                        ob_header: PyObject {
+                            ob_type: &LIST_TYPE as *const PyType,
+                            w_class: get_instantiate(&LIST_TYPE),
+                        },
+                        length: AtomicUsize::new(2),
+                        items: block as *mut ItemsBlock,
+                        strategy: ListStrategy::Object,
+                        int_items: IntArray::empty(),
+                        float_items: FloatArray::empty(),
+                        bytes_items: BytesArray::empty(),
+                        ascii_items: UnicodeArray::empty(),
+                    }) as PyObjectRef
+                })
+            })
+        })
+    })
 }
 
 /// Allocate a new W_ListObject from a Vec of items.
