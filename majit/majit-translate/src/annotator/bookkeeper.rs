@@ -6903,6 +6903,7 @@ impl Bookkeeper {
         // suffix. Every other registered struct still interns the bare
         // template.
         let class_spelling = if stripped.contains('<')
+            && !spelled_instantiation_is_template(stripped)
             && self.struct_fields.borrow().as_ref().is_some_and(|reg| {
                 reg.template_holds_split_entry_family(stripped)
                     || intern_rows_declare_value_field(Some(reg), stripped)
@@ -8299,6 +8300,14 @@ fn reattach_instantiation_suffix(registered_key: &str, spelled: &str) -> String 
     if registered_key.contains('<') || !spelled.contains('<') {
         return registered_key.to_string();
     }
+    // Unsubstituted parameters are the template, not an instantiation
+    // (`type_arg_is_concrete`; `bookkeeper.py` `getuniqueclassdef`).
+    // A split-entry holder field row still spells `??TypeVar#N` when
+    // the owner has no suffix; reattaching that marker minted a second
+    // ClassDef beside the constructor's bare declaration.
+    if spelled_instantiation_is_template(spelled) {
+        return registered_key.to_string();
+    }
     let Some(start) = spelled.find('<') else {
         return registered_key.to_string();
     };
@@ -8317,6 +8326,17 @@ fn reattach_instantiation_suffix(registered_key: &str, spelled: &str) -> String 
         return format!("{registered_key}{inst}{after_generic}");
     }
     format!("{registered_key}{inst}")
+}
+
+/// A top-level argument that is still a declaration parameter
+/// (`type_arg_splits_per_instantiation` of `TypeVar` / `??TypeVar`).
+/// Nested spellings (`Result<??scalar, E>`, `(??TypeVar#0,??TypeVar#1)`)
+/// stay instantiations; `??scalar` is Charon Never and is concrete.
+fn spelled_instantiation_is_template(spelling: &str) -> bool {
+    owner_type_args(spelling).iter().any(|arg| {
+        let arg = arg.trim();
+        arg.starts_with("TypeVar") || arg.starts_with("??TypeVar")
+    })
 }
 
 fn unique_path_suffix_identity(
@@ -15595,6 +15615,83 @@ mod tests {
             !Rc::ptr_eq(&cd_t, &cd_i),
             "instantiation spelling interned separately from the template"
         );
+    }
+
+    #[test]
+    fn intern_unsubstituted_typevar_suffix_shares_template_classdef() {
+        // `??TypeVar#N` is a declaration parameter (`type_arg_is_concrete`),
+        // not an instantiation. intern_class_key reattach of that suffix
+        // minted a second ClassDef beside the constructor's bare name
+        // (`bookkeeper.py` `getuniqueclassdef`).
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "fixture::Inner".to_string(),
+            vec![(
+                "entries".to_string(),
+                "*mut rordereddict_entries::GcEntries<??TypeVar#0,??TypeVar#1>".to_string(),
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let template = bk.intern_class_by_qualname("fixture::Inner");
+        let open = bk.intern_class_by_qualname("fixture::Inner<??TypeVar#0,??TypeVar#1>");
+        assert_eq!(template, open);
+        let cd_t = bk
+            .getuniqueclassdef(&template)
+            .expect("template Inner classdef");
+        let cd_open = bk
+            .getuniqueclassdef(&open)
+            .expect("TypeVar-suffixed Inner classdef");
+        assert!(
+            Rc::ptr_eq(&cd_t, &cd_open),
+            "unsubstituted TypeVar suffix interned as the declaration"
+        );
+        let concrete = bk.intern_class_by_qualname("fixture::Inner<u64,i64>");
+        assert_ne!(template, concrete);
+    }
+
+    #[test]
+    fn specialized_outer_setattr_inner_unions_instantiated_inner() {
+        // Generic `Outer<K, V> { inner: Inner<K, V> }` constructed inside
+        // a specialized graph: instantiate of the unsuffixed Outer (local
+        // generic, no intern suffix) then setattr of a constructor-minted
+        // Inner. Inner holds the split entry family so the field row
+        // keeps `<??TypeVar…>` the way a dict iterator does; storing the
+        // instantiated Inner must not UnionError
+        // (`bookkeeper.py` `getuniqueclassdef`).
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::SomeInstance;
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "fixture::Inner".to_string(),
+            vec![(
+                "entries".to_string(),
+                "*mut rordereddict_entries::GcEntries<??TypeVar#0,??TypeVar#1>".to_string(),
+            )],
+        );
+        reg.fields.insert(
+            "fixture::Outer".to_string(),
+            vec![(
+                "inner".to_string(),
+                "fixture::Inner<??TypeVar#0,??TypeVar#1>".to_string(),
+            )],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let outer_cd = bk
+            .getuniqueclassdef_for_struct_root("fixture::Outer")
+            .expect("Outer classdef");
+        let inner_host = bk.intern_class_by_qualname("fixture::Inner");
+        let inner_cd = bk.getuniqueclassdef(&inner_host).expect("Inner classdef");
+        let s_stored = SomeValue::Instance(SomeInstance::new(
+            Some(inner_cd),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        ClassDef::generalize_attr(&outer_cd, "inner", Some(s_stored))
+            .expect("setattr(inner) of instantiated Inner must unify with the field classdef");
     }
 
     #[test]
