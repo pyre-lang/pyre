@@ -35984,3 +35984,210 @@ fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
         None
     );
 }
+
+/// `walker_ref_is_python_object` calls `is_type` on `obj.ob_type`. Point
+/// a unique int's `ob_type` at its `w_class` type object so the
+/// GetAndCallFunction arm reaches the `args_w` arity check.
+fn stamp_receiver_ob_type_as_w_class(obj: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
+    unsafe {
+        let ty = (*obj).w_class;
+        (*obj).ob_type = ty as *const pyre_object::PyType;
+        ty
+    }
+}
+
+/// `descroperation.py get_and_call_function` with a 1-parameter Function
+/// and a non-empty `args_w` must decline. `Function.funccall` computes
+/// `nargs = len(args_w)` of `funccall(w_obj, *args_w)` and raises
+/// TypeError when that is not `fast_natural_arity`; guessing extras from
+/// `nparams` would drop the extra and emit the body.
+#[test]
+fn helper_reached_get_and_call_function_nonempty_args_w_declines_1param() {
+    use crate::state::ConcreteValue;
+    use pyre_interpreter::{ConstantData, compile_exec};
+
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+
+    let module = compile_exec("def f(x):\n    return x").expect("compile");
+    let nested = module
+        .constants
+        .iter()
+        .find_map(|constant| match constant {
+            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            _ => None,
+        })
+        .expect("nested function code");
+    let code_ptr = Box::into_raw(Box::new(nested)) as *const ();
+    let w_code = pyre_interpreter::w_code_new(code_ptr).unwrap();
+    let func = pyre_interpreter::function_new_from_code(w_code, pyre_object::w_module_dict_new());
+    let obj = pyre_object::w_int_new_unique(1000);
+    let extra = pyre_object::w_int_new(2);
+    let ty = stamp_receiver_ob_type_as_w_class(obj);
+    assert!(
+        !ty.is_null() && unsafe { pyre_object::is_type(ty) },
+        "fixture w_type must be the interned int type object"
+    );
+    let _restore = [
+        RestoreConstPtr::intern(func as usize),
+        RestoreConstPtr::intern(w_code as usize),
+        RestoreConstPtr::intern(obj as usize),
+        RestoreConstPtr::intern(ty as usize),
+        RestoreConstPtr::intern(extra as usize),
+    ];
+    let resolved = unsafe { resolve_inlinable_callee(func) };
+    assert!(
+        resolved.is_some_and(|(_, nparams, _)| nparams == 1),
+        "fixture must be an inlinable 1-arg Function"
+    );
+
+    let get = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::get_and_call_function",
+    )
+    .expect("get_and_call_function must be a discovered jitcode");
+    let get_body = super::sub_jitcode_body_by_index(get.index())
+        .expect("get_and_call_function body must assemble");
+    assert_eq!(
+        helper_reached_funccall_body(RawDescrPool::Global, get.index(), &get_body),
+        Some(HelperReachedFunccallBody::GetAndCallFunction)
+    );
+
+    let mut tc = fresh_trace_ctx();
+    let func_op = tc.const_ref(func as i64);
+    let obj_op = tc.const_ref(obj as i64);
+    let type_op = tc.const_ref(ty as i64);
+    let extra_op = tc.const_ref(extra as i64);
+    let ref_args = [func_op, obj_op, type_op, extra_op];
+    let op = DecodedOp {
+        key: "inline_call_r_r/dR>r",
+        opname: "inline_call_r_r",
+        argcodes: "dR>r",
+        pc: 0,
+        next_pc: 1,
+    };
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let ops_before = tc.num_ops();
+    let (extracted, inlined) =
+        with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+            wc.fbw_mode.inline_subwalk = true;
+            wc.fbw_mode.transparent_helper_subwalk = true;
+            let extracted = extract_helper_reached_funccall_args(
+                wc,
+                w_code as *const (),
+                1,
+                HelperReachedFunccallBody::GetAndCallFunction,
+                &ref_args,
+            );
+            let inlined = try_walker_inline_helper_reached_funccall(
+                wc,
+                &op,
+                &[],
+                0,
+                'r',
+                get.index(),
+                &get_body,
+                &ref_args,
+            )
+            .expect("interceptor");
+            (extracted, inlined)
+        });
+    assert!(
+        extracted.is_none(),
+        "non-empty args_w against a 1-parameter function must not drop extras"
+    );
+    assert_eq!(
+        inlined, None,
+        "get_and_call_function interceptor must decline a TypeError arity"
+    );
+    assert_eq!(
+        tc.num_ops(),
+        ops_before,
+        "declining a mismatched arity must record nothing"
+    );
+}
+
+/// Matching arity still unpacks `w_obj` plus a proven-empty `args_w`.
+/// `get_and_call_function` then `funccall(w_obj, *args_w)` has nargs 1.
+#[test]
+fn helper_reached_get_and_call_function_empty_args_w_admits_1param() {
+    use crate::state::ConcreteValue;
+    use pyre_interpreter::{ConstantData, compile_exec};
+
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+
+    let module = compile_exec("def f(x):\n    return x").expect("compile");
+    let nested = module
+        .constants
+        .iter()
+        .find_map(|constant| match constant {
+            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            _ => None,
+        })
+        .expect("nested function code");
+    let code_ptr = Box::into_raw(Box::new(nested)) as *const ();
+    let w_code = pyre_interpreter::w_code_new(code_ptr).unwrap();
+    let func = pyre_interpreter::function_new_from_code(w_code, pyre_object::w_module_dict_new());
+    let obj = pyre_object::w_int_new_unique(1000);
+    let ty = stamp_receiver_ob_type_as_w_class(obj);
+    assert!(
+        !ty.is_null() && unsafe { pyre_object::is_type(ty) },
+        "fixture w_type must be the interned int type object"
+    );
+    let empty = pyre_object::ll_prebuilt_empty_items_block() as usize;
+    let _restore = [
+        RestoreConstPtr::intern(func as usize),
+        RestoreConstPtr::intern(w_code as usize),
+        RestoreConstPtr::intern(obj as usize),
+        RestoreConstPtr::intern(ty as usize),
+        RestoreConstPtr::intern(empty),
+    ];
+    let resolved = unsafe { resolve_inlinable_callee(func) };
+    assert!(
+        resolved.is_some_and(|(_, nparams, _)| nparams == 1),
+        "fixture must be an inlinable 1-arg Function"
+    );
+
+    let mut tc = fresh_trace_ctx();
+    let func_op = tc.const_ref(func as i64);
+    let obj_op = tc.const_ref(obj as i64);
+    let type_op = tc.const_ref(ty as i64);
+    // Heapcache `arraylen` ignores Const keys (`heapcache.py arraylen`).
+    // `GetfieldGcR` is a non-Const Ref box so the proven empty length sticks.
+    let array_op = tc.record_op_with_descr(
+        majit_ir::OpCode::GetfieldGcR,
+        &[obj_op],
+        crate::descr::pyframe_code_descr(),
+    );
+    assert!(
+        !array_op.is_constant(),
+        "args_w box must be non-Const for heapcache arraylen"
+    );
+    tc.set_opref_concrete(array_op, majit_ir::Value::Ref(majit_ir::GcRef(empty)));
+    let ref_args = [func_op, obj_op, type_op, array_op];
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let extracted = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+        let len0 = wc.trace_ctx.const_int(0);
+        wc.trace_ctx
+            .heap_cache_mut()
+            .new_array(array_op, len0, true);
+        assert!(
+            wc.trace_ctx.heap_cache().arraylen(array_op).is_some(),
+            "test must prove args_w length 0 via heapcache"
+        );
+        extract_helper_reached_funccall_args(
+            wc,
+            w_code as *const (),
+            1,
+            HelperReachedFunccallBody::GetAndCallFunction,
+            &ref_args,
+        )
+    });
+    let (args, concretes) = extracted
+        .expect("1-parameter get_and_call_function with a proven-empty args_w must be admitted");
+    assert_eq!(args.len(), 1, "positionals are w_obj plus zero extras");
+    assert_eq!(args[0], obj_op);
+    assert_eq!(concretes, vec![ConcreteValue::Ref(obj)]);
+}
