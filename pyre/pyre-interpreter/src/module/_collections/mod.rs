@@ -152,76 +152,60 @@ pub(crate) fn is_deque(obj: PyObjectRef) -> bool {
     W_Deque::from_obj(obj).is_some()
 }
 
-/// The prologue of `_find_or_count` (interp_deque.py): `lock =
-/// self.getlock()`, then the walk.  Pins the receiver, its lock and the
-/// needle into the caller's open bracket before `getlock` -- which allocates
-/// the lock token, and whose stripe may block, a safepoint -- and the
-/// snapshot the walk reads after it.  Answers `(own_base, items_base,
-/// items_len)`: `own_base` holds the receiver, `own_base + 1` the lock and
-/// `own_base + 2` the needle.
-fn pin_find_or_count(self_obj: PyObjectRef, x: PyObjectRef) -> (usize, usize, usize) {
-    let own_base = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL, x]);
-    let lock = getlock(pyre_object::gc_roots::shadow_stack_get(own_base));
-    pyre_object::gc_roots::shadow_stack_set(own_base + 1, lock);
-    let items = snapshot(pyre_object::gc_roots::shadow_stack_get(own_base));
-    let items_base = pyre_object::gc_roots::pin_roots(&items);
-    (own_base, items_base, items.len())
-}
-
-/// Snapshot the backing list into a `Vec`.
-///
-/// The walk reads `leftblock`/`leftindex`/`len` and then follows `rightlink`,
-/// so it has to exclude the chain replacement in `store`: a walk interleaved
-/// with one reads endpoints belonging to two different chains and can reach a
-/// `PY_NULL` link. The stripe is reentrant, so the `store`/`append_right`
-/// nesting below costs nothing.
-fn snapshot(self_obj: PyObjectRef) -> Vec<PyObjectRef> {
+/// `interp_deque.py W_Deque._find_or_count`: walk the blocks from the left,
+/// compare every entry with `x` and check the lock after each `eq_w`.
+/// Answers the first matching position (`-1` when there is none) when
+/// `is_find`, otherwise the number of matches. `mutation_is_index_error`
+/// picks the exception a detected mutation raises; only `remove` sets it.
+fn find_or_count(
+    self_obj: PyObjectRef,
+    x: PyObjectRef,
+    is_find: bool,
+    mutation_is_index_error: bool,
+) -> Result<i64, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let self_obj = pyre_object::gc_roots::pin_root(self_obj);
-    let _deque_guard = unsafe { w_deque_lock(self_obj) };
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let Some(deque) = W_Deque::from_obj(self_obj) else {
-        return vec![];
-    };
-    let mut result = Vec::with_capacity(deque.len as usize);
-    let mut block_obj = deque.leftblock;
+    // slot: the deque, slot + 1: the lock, slot + 2: `x`, slot + 3: the
+    // current block. `getlock` and `eq_w` can collect.
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL, x, PY_NULL]);
+    let deque = W_Deque::from_obj(pyre_object::gc_roots::shadow_stack_get(slot)).expect("deque");
+    let leftblock = deque.leftblock;
     let mut index = deque.leftindex;
-    for _ in 0..deque.len {
-        result.push(block_get(block_obj, index));
+    pyre_object::gc_roots::shadow_stack_set(slot + 3, leftblock);
+    let lock = getlock(pyre_object::gc_roots::shadow_stack_get(slot));
+    pyre_object::gc_roots::shadow_stack_set(slot + 1, lock);
+    let len = deque_len(pyre_object::gc_roots::shadow_stack_get(slot));
+    let mut result = 0i64;
+    for i in 0..len {
+        let w_item = block_get(pyre_object::gc_roots::shadow_stack_get(slot + 3), index);
+        let equal =
+            crate::baseobjspace::eq_w(w_item, pyre_object::gc_roots::shadow_stack_get(slot + 2))?;
+        if !lock_valid(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        ) {
+            let message = "deque mutated during iteration";
+            return Err(if mutation_is_index_error {
+                crate::PyError::index_error(message)
+            } else {
+                crate::PyError::runtime_error(message)
+            });
+        }
+        if is_find {
+            if equal {
+                return Ok(i);
+            }
+        } else {
+            result += equal as i64;
+        }
+        // Advance the block/index pair.
         index += 1;
         if index >= BLOCKLEN {
-            block_obj = block(block_obj).rightlink;
+            let next = block(pyre_object::gc_roots::shadow_stack_get(slot + 3)).rightlink;
+            pyre_object::gc_roots::shadow_stack_set(slot + 3, next);
             index = 0;
         }
     }
-    result
-}
-
-/// Replace the block chain with `items`.
-///
-/// Held across the whole replacement, not per `append_right`, so no other
-/// thread observes the intermediate empty chain.
-fn store(self_obj: PyObjectRef, items: Vec<PyObjectRef>) {
-    let _roots = pyre_object::gc_roots::push_roots();
-    // `append_right` allocates, so any of the appends below can collect and
-    // move the entries `items` still names. They are livevars for the whole
-    // replacement, not just `self_obj`. Publish both slices before the single
-    // normalize: `pin_root` would normalize `self_obj` while the entries are
-    // not yet on the stack, and that query is itself a safepoint.
-    let root_base = pyre_object::gc_roots::publish_roots(&[self_obj]);
-    let items_base = pyre_object::gc_roots::publish_roots(&items);
-    pyre_object::gc_roots::normalize_roots(root_base, 1 + items.len());
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    // Reentrant: the two callees take the same stripe.
-    let _deque_guard = unsafe { w_deque_lock(self_obj) };
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    clear_blocks(self_obj);
-    for i in 0..items.len() {
-        let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-        let item = pyre_object::gc_roots::shadow_stack_get(items_base + i);
-        append_right(self_obj, item);
-    }
+    Ok(if is_find { -1 } else { result })
 }
 
 fn clear_blocks(self_obj: PyObjectRef) {
@@ -238,6 +222,29 @@ fn clear_blocks(self_obj: PyObjectRef) {
     deque.rightindex = CENTER;
     deque.len = 0;
     modified(self_obj);
+}
+
+/// `W_Deque(space)` with `maxlen` set: an empty exact deque on one fresh
+/// block.
+fn new_deque(maxlen: i64) -> PyObjectRef {
+    let initial_block = deque_block::new(PY_NULL, PY_NULL);
+    W_Deque::allocate_instance(
+        W_Deque {
+            ob: pyre_object::PyObject {
+                ob_type: std::ptr::null(),
+                w_class: std::ptr::null_mut(),
+            },
+            leftblock: initial_block,
+            rightblock: initial_block,
+            leftindex: CENTER + 1,
+            rightindex: CENTER,
+            len: 0,
+            maxlen,
+            lock: PY_NULL,
+            lifeline: PY_NULL,
+        },
+        PY_NULL,
+    )
 }
 
 /// `interp_deque.py modified`: invalidate the current identity token.
@@ -630,33 +637,52 @@ pub mod deque_rev_iter {
     }
 }
 
-/// Append every element of `iterable` to `self_obj` through `append`.
-///
-/// `collect_iterable`'s own root scope has popped by the time it returns, so
-/// the elements sit in a native Vec the collector does not walk while each
-/// append allocates the next block.  Publish the whole run up front and read
-/// the deque and each element back at the turn that consumes them.
+/// `interp_deque.py W_Deque._extend`: iterate `iterable` and append every
+/// item on the right (`is_extend_right`) or on the left, one at a time.
+/// Extending a deque by itself first copies it into a list.
 fn extend_from_iterable(
-    mut self_obj: PyObjectRef,
+    self_obj: PyObjectRef,
     iterable: PyObjectRef,
     is_extend_right: bool,
 ) -> Result<(), crate::PyError> {
-    let items = pyre_object::with_roots!(self_obj => crate::builtins::collect_iterable(iterable))?;
     let _roots = pyre_object::gc_roots::push_roots();
-    let deque_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let item_base = pyre_object::gc_roots::pin_roots(&items);
-    for index in 0..items.len() {
-        let deque = pyre_object::gc_roots::shadow_stack_get(deque_slot);
-        let item = pyre_object::gc_roots::shadow_stack_get(item_base + index);
+    // slot: the deque, slot + 1: the iterable, then its iterator. `list`,
+    // `iter`, `next` and every append can collect.
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj, iterable]);
+    if crate::baseobjspace::is_w(
+        pyre_object::gc_roots::shadow_stack_get(slot),
+        pyre_object::gc_roots::shadow_stack_get(slot + 1),
+    ) {
+        let w_list_type = crate::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
+        let w_list = crate::call::call_function_impl_result(
+            w_list_type,
+            &[pyre_object::gc_roots::shadow_stack_get(slot + 1)],
+        )?;
+        pyre_object::gc_roots::shadow_stack_set(slot + 1, w_list);
+    }
+    let w_iter = crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot + 1))?;
+    pyre_object::gc_roots::shadow_stack_set(slot + 1, w_iter);
+    loop {
+        let w_obj =
+            match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(slot + 1)) {
+                Ok(w_obj) => w_obj,
+                Err(error) => {
+                    let (stop_iteration, error) = error.matches_stop_iteration_keep();
+                    if stop_iteration {
+                        break;
+                    }
+                    return Err(error);
+                }
+            };
+        let deque = pyre_object::gc_roots::shadow_stack_get(slot);
         // interp_deque.py:_extend keeps `is_extend_right` as the green
         // direction and performs the direct append/appendleft dispatch in
         // the loop.  Preserve that shape instead of passing a Rust function
         // pointer, which invents an indirect call that RPython never has.
         if is_extend_right {
-            append_right(deque, item);
+            append_right(deque, w_obj);
         } else {
-            append_left(deque, item);
+            append_left(deque, w_obj);
         }
     }
     Ok(())
@@ -853,89 +879,65 @@ fn locate(self_obj: PyObjectRef, mut index: i64) -> (PyObjectRef, i64) {
     }
 }
 
-/// `W_Deque.compare` — element-wise (`compare_by_iteration`) ordering
-/// against another deque, ignoring `maxlen`; `NotImplemented` when the
-/// other operand is not a deque.  Delegates to list comparison over
-/// snapshots of both backings.
+/// `W_Deque.compare`: `NotImplemented` unless the other operand has the
+/// deque layout, then `space.compare_by_iteration`.
 fn deque_compare(
-    mut self_obj: PyObjectRef,
-    mut other: PyObjectRef,
+    self_obj: PyObjectRef,
+    other: PyObjectRef,
     op: crate::baseobjspace::CompareOp,
 ) -> Result<PyObjectRef, crate::PyError> {
-    if !pyre_object::with_roots!(other, self_obj => crate::baseobjspace::isinstance(other, type_object()))?
-    {
+    if !is_deque(other) {
         return Ok(pyre_object::w_not_implemented());
     }
-    // `compare_by_iteration` walks both deques
-    // through their iterators; each `W_DequeIter.next` checks the lock
-    // before yielding, so a mutation is detected
-    // up to — but not past — the element that decides the result.  pyre
-    // snapshots, so check each deque's lock before consuming its element
-    // and stop as soon as the result is determined.
-    use crate::baseobjspace::CompareOp;
-    // `getlock` allocates the lock token, `snapshot` takes the stripe and
-    // `eq_w` runs Python: both deques, their locks and the first snapshot are
-    // read back from their slots.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let own_base = pyre_object::gc_roots::pin_roots(&[self_obj, other, PY_NULL, PY_NULL]);
-    let lock_a = getlock(pyre_object::gc_roots::shadow_stack_get(own_base));
-    pyre_object::gc_roots::shadow_stack_set(own_base + 2, lock_a);
-    let lock_b = getlock(pyre_object::gc_roots::shadow_stack_get(own_base + 1));
-    pyre_object::gc_roots::shadow_stack_set(own_base + 3, lock_b);
-    let snap_a = snapshot(pyre_object::gc_roots::shadow_stack_get(own_base));
-    let a_base = pyre_object::gc_roots::pin_roots(&snap_a);
-    let snap_b = snapshot(pyre_object::gc_roots::shadow_stack_get(own_base + 1));
-    let b_base = pyre_object::gc_roots::pin_roots(&snap_b);
-    let mut i = 0usize;
-    loop {
-        // next(w_it1): lock-check precedes the element.
-        checklock(
-            pyre_object::gc_roots::shadow_stack_get(own_base),
-            pyre_object::gc_roots::shadow_stack_get(own_base + 2),
-        )?;
-        let x1 = (i < snap_a.len()).then(|| pyre_object::gc_roots::shadow_stack_get(a_base + i));
-        // next(w_it2): lock-check precedes the element.
-        checklock(
-            pyre_object::gc_roots::shadow_stack_get(own_base + 1),
-            pyre_object::gc_roots::shadow_stack_get(own_base + 3),
-        )?;
-        let x2 = (i < snap_b.len()).then(|| pyre_object::gc_roots::shadow_stack_get(b_base + i));
-        match (x1, x2) {
-            (Some(_), Some(_)) => {
-                let a = pyre_object::gc_roots::shadow_stack_get(a_base + i);
-                let b = pyre_object::gc_roots::shadow_stack_get(b_base + i);
-                if !crate::baseobjspace::eq_w(a, b)? {
-                    // First differing pair decides the result; no further
-                    // `next`, so no further lock check.  Reload after `eq_w`,
-                    // which can collect and move both operands.
-                    let a = pyre_object::gc_roots::shadow_stack_get(a_base + i);
-                    let b = pyre_object::gc_roots::shadow_stack_get(b_base + i);
-                    return match op {
-                        CompareOp::Eq => Ok(pyre_object::w_bool_from(false)),
-                        CompareOp::Ne => Ok(pyre_object::w_bool_from(true)),
-                        _ => crate::baseobjspace::compare(a, b, op),
-                    };
-                }
-            }
-            // One or both deques exhausted — decide by length.
-            _ => {
-                let res = match op {
-                    CompareOp::Eq => x1.is_none() && x2.is_none(),
-                    CompareOp::Ne => !(x1.is_none() && x2.is_none()),
-                    CompareOp::Lt => x2.is_some(),
-                    CompareOp::Le => x1.is_none(),
-                    CompareOp::Gt => x1.is_some(),
-                    CompareOp::Ge => x2.is_none(),
-                };
-                return Ok(pyre_object::w_bool_from(res));
-            }
-        }
-        i += 1;
-    }
+    crate::baseobjspace::compare_by_iteration(self_obj, other, op)
 }
 
-/// `W_Deque.mul` — repeat the elements `num` times, then re-bound by
-/// `maxlen` by routing through the constructor (which trims).
+/// `interp_deque.py W_Deque.imul` once the count is unwrapped: an empty
+/// deque or `* 1` is the deque itself, a count `<= 0` clears it, and
+/// otherwise a copy of the deque is appended `num - 1` times. Every append
+/// trims to `maxlen`.
+fn inplace_repeat(self_obj: PyObjectRef, num: i64) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    // slot: the deque, slot + 1: the copy.
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL]);
+    // Only deque iterators and appends run below, never Python, so the
+    // stripe covers the whole repeat. A contended stripe wait may collect:
+    // pin the deque before the wait and reload after it.
+    let _deque_guard = unsafe { w_deque_lock(pyre_object::gc_roots::shadow_stack_get(slot)) };
+    let len = deque_len(pyre_object::gc_roots::shadow_stack_get(slot));
+    if len == 0 || num == 1 {
+        return Ok(pyre_object::gc_roots::shadow_stack_get(slot));
+    }
+    if num <= 0 {
+        clear_blocks(pyre_object::gc_roots::shadow_stack_get(slot));
+        return Ok(pyre_object::gc_roots::shadow_stack_get(slot));
+    }
+    // `ovfcheck(self.len * num)` raises MemoryError.
+    if len.checked_mul(num).is_none() {
+        return Err(crate::PyError::memory_error(""));
+    }
+    let maxlen = W_Deque::from_obj(pyre_object::gc_roots::shadow_stack_get(slot))
+        .expect("deque")
+        .maxlen;
+    let copy = new_deque(maxlen);
+    pyre_object::gc_roots::shadow_stack_set(slot + 1, copy);
+    let w_iter = deque_iter::make(pyre_object::gc_roots::shadow_stack_get(slot), 0);
+    extend_from_iterable(
+        pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        w_iter,
+        true,
+    )?;
+    for _ in 0..num - 1 {
+        extend_from_iterable(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+            true,
+        )?;
+    }
+    Ok(pyre_object::gc_roots::shadow_stack_get(slot))
+}
+
+/// `W_Deque.mul`.
 pub(crate) fn deque_repeat(
     self_obj: PyObjectRef,
     n: PyObjectRef,
@@ -949,70 +951,16 @@ pub(crate) fn deque_repeat(
     let roots = pyre_object::gc_roots::pin_roots(&[self_obj, n]);
     let w_count =
         crate::baseobjspace::getindex_repeat(pyre_object::gc_roots::shadow_stack_get(roots + 1))?;
-    let num = crate::baseobjspace::int_w(w_count)?.max(0) as usize;
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(roots);
-    let base = snapshot(self_obj);
-    // interp_deque.py W_Deque.mul: ovfcheck(self.len * num) raises
-    // MemoryError.  `ovfcheck` guards a machine-signed multiplication, so the
-    // edge is `isize` rather than the `usize` the accumulator counts in.
-    if num > 0 && base.len() > (isize::MAX as usize) / num {
-        return Err(crate::PyError::memory_error(""));
-    }
-    // `copied = W_Deque(space); copied.maxlen = self.maxlen`, then
-    // `for _ in range(num): copied.extend(self)`.  Every `append` behind that
-    // `extend` runs `trimleft`, so the copy never holds more than `maxlen`
-    // items at any point; materialising the whole product and trimming once
-    // at the end is what makes a bounded deque times a large count exhaust
-    // memory instead of answering.
-    let maxlen = maxlen_bound(self_obj);
-    let total = base.len() * num;
-    let mut items = Vec::new();
-    items
-        .try_reserve_exact(match maxlen {
-            Some(m) => total.min(m.saturating_add(base.len())),
-            None => total,
-        })
-        .map_err(|_| crate::PyError::memory_error(""))?;
-    // An empty receiver copies nothing, so the count is not walked as a trip
-    // count.
-    if !base.is_empty() {
-        for _ in 0..num {
-            items.extend_from_slice(&base);
-            if let Some(m) = maxlen
-                && items.len() > m
-            {
-                items.drain(0..items.len() - m);
-            }
-        }
-    }
-    let items_base = pyre_object::gc_roots::publish_roots(&items);
-    pyre_object::gc_roots::normalize_roots(items_base, items.len());
-    let list = w_list_new(
-        (0..items.len())
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(items_base + i))
-            .collect(),
-    );
-    let list_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(list);
-    let m = maxlen_obj(pyre_object::gc_roots::shadow_stack_get(roots));
-    // `w_list_new` and `maxlen_obj` allocate; the type is read off the
-    // rooted receiver after them.
-    let ty = unsafe { instance_getclass(pyre_object::gc_roots::shadow_stack_get(roots)) };
-    if unsafe { is_none(m) } {
-        crate::call::call_function_impl_result(
-            ty,
-            &[pyre_object::gc_roots::shadow_stack_get(list_slot)],
-        )
-    } else {
-        let _ = pyre_object::gc_roots::pin_root(m);
-        crate::call::call_function_impl_result(
-            ty,
-            &[
-                pyre_object::gc_roots::shadow_stack_get(list_slot),
-                pyre_object::gc_roots::shadow_stack_get(list_slot + 1),
-            ],
-        )
-    }
+    let num = crate::baseobjspace::int_w(w_count)?;
+    // [3.15-spec] `deque_repeat` repeats a `deque_copy` of the receiver in
+    // place, so a subclass answers its own type; `interp_deque.py
+    // W_Deque.mul` extends a fresh exact `W_Deque` `num` times. Evidence:
+    // `type(Sub([1]) * 2)` is `Sub` on 3.15.0 and `deque` on pypy3. The
+    // repeat itself is `W_Deque.imul`.
+    let copy = W_Deque::from_obj(pyre_object::gc_roots::shadow_stack_get(roots))
+        .expect("deque")
+        .copy()?;
+    inplace_repeat(copy, num)
 }
 
 fn reverse_unlocked(self_obj: PyObjectRef) {
@@ -1239,7 +1187,7 @@ impl W_Deque {
         };
         W_Deque::from_obj(self_obj).expect("deque").maxlen = maxlen_val;
         // Reinitialize by clearing, but only when non-empty (`init`:
-        // `if self.len > 0: self.clear()`). `store` bumps the iteration lock
+        // `if self.len > 0: self.clear()`). `clear_blocks` bumps the iteration lock
         // (`modified`) so an outstanding scan of an existing deque detects the
         // reset; an already-empty deque leaves `lock` untouched, so re-init
         // while iterating an empty deque yields StopIteration, not a mutation
@@ -1284,98 +1232,52 @@ impl W_Deque {
     }
     fn count(&mut self, x: PyObjectRef) -> Result<i64, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        let _roots = pyre_object::gc_roots::push_roots();
-        let (own_base, items_base, items_len) = pin_find_or_count(self_obj, x);
-        let x_slot = own_base + 2;
-        let mut n = 0i64;
-        for i in 0..items_len {
-            let equal = crate::baseobjspace::eq_w(
-                pyre_object::gc_roots::shadow_stack_get(items_base + i),
-                pyre_object::gc_roots::shadow_stack_get(x_slot),
-            )?;
-            checklock(
-                pyre_object::gc_roots::shadow_stack_get(own_base),
-                pyre_object::gc_roots::shadow_stack_get(own_base + 1),
-            )?;
-            if equal {
-                n += 1;
-            }
-        }
-        Ok(n)
+        find_or_count(self_obj, x, false, false)
     }
     fn remove(&mut self, x: PyObjectRef) -> Result<(), crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         let _roots = pyre_object::gc_roots::push_roots();
-        let (own_base, items_base, items_len) = pin_find_or_count(self_obj, x);
-        let x_slot = own_base + 2;
-        let mut pos = None;
-        for i in 0..items_len {
-            let equal = crate::baseobjspace::eq_w(
-                pyre_object::gc_roots::shadow_stack_get(items_base + i),
-                pyre_object::gc_roots::shadow_stack_get(x_slot),
-            )?;
-            // [3.15-spec] `deque_remove_impl` raises IndexError
-            // ("deque mutated during iteration") at both mutation
-            // checks. `interp_deque.py checklock` / `_find_or_count`
-            // raise RuntimeError. `find_jmp` greens are `is_find` and
-            // `tp`; they do not govern the exception type.
-            // lib-python/3/test/test_deque.py `test_remove` accepts both.
-            if !lock_valid(
-                pyre_object::gc_roots::shadow_stack_get(own_base),
-                pyre_object::gc_roots::shadow_stack_get(own_base + 1),
-            ) {
-                return Err(crate::PyError::index_error(
-                    "deque mutated during iteration",
-                ));
-            }
-            if equal {
-                pos = Some(i);
-                break;
-            }
-        }
-        match pos {
-            Some(pos) => {
-                // The guard cannot span the loop above: `eq_w` runs arbitrary
-                // Python while the stripe is held. It does cover the write-back,
-                // and the epoch is re-read under it so a mutation that landed
-                // after the last comparison is reported rather than silently
-                // deleted at a stale index.
-                let _deque_guard =
-                    unsafe { w_deque_lock(pyre_object::gc_roots::shadow_stack_get(own_base)) };
-                let self_obj = pyre_object::gc_roots::shadow_stack_get(own_base);
-                let lock = pyre_object::gc_roots::shadow_stack_get(own_base + 1);
-                if !lock_valid(self_obj, lock) {
-                    return Err(crate::PyError::index_error(
-                        "deque mutated during iteration",
-                    ));
-                }
-                del_item_unlocked(self_obj, pos as i64);
-                Ok(())
-            }
-            None => Err(crate::PyError::value_error(
+        let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL, x]);
+        // The token `_find_or_count` checks against: `getlock` answers the
+        // installed token until a mutation clears it, so the re-check below
+        // sees the same identity.
+        let lock = getlock(pyre_object::gc_roots::shadow_stack_get(slot));
+        pyre_object::gc_roots::shadow_stack_set(slot + 1, lock);
+        // [3.15-spec] `deque_remove_impl` raises IndexError
+        // ("deque mutated during iteration") at both mutation
+        // checks. `interp_deque.py checklock` / `_find_or_count`
+        // raise RuntimeError. `find_jmp` greens are `is_find` and
+        // `tp`; they do not govern the exception type.
+        // lib-python/3/test/test_deque.py `test_remove` accepts both.
+        let i = find_or_count(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 2),
+            true,
+            true,
+        )?;
+        if i < 0 {
+            return Err(crate::PyError::value_error(
                 "deque.remove(x): x not in deque",
-            )),
+            ));
         }
+        // The guard cannot span the search: `eq_w` runs arbitrary Python
+        // while the stripe is held. It does cover `del_item`, and the lock
+        // is re-read under it so a mutation that landed after the last
+        // comparison is reported rather than silently deleted at a stale
+        // index.
+        let _deque_guard = unsafe { w_deque_lock(pyre_object::gc_roots::shadow_stack_get(slot)) };
+        let self_obj = pyre_object::gc_roots::shadow_stack_get(slot);
+        if !lock_valid(self_obj, pyre_object::gc_roots::shadow_stack_get(slot + 1)) {
+            return Err(crate::PyError::index_error(
+                "deque mutated during iteration",
+            ));
+        }
+        del_item_unlocked(self_obj, i);
+        Ok(())
     }
     fn __contains__(&mut self, x: PyObjectRef) -> Result<bool, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        let _roots = pyre_object::gc_roots::push_roots();
-        let (own_base, items_base, items_len) = pin_find_or_count(self_obj, x);
-        let x_slot = own_base + 2;
-        for i in 0..items_len {
-            let equal = crate::baseobjspace::eq_w(
-                pyre_object::gc_roots::shadow_stack_get(items_base + i),
-                pyre_object::gc_roots::shadow_stack_get(x_slot),
-            )?;
-            checklock(
-                pyre_object::gc_roots::shadow_stack_get(own_base),
-                pyre_object::gc_roots::shadow_stack_get(own_base + 1),
-            )?;
-            if equal {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(find_or_count(self_obj, x, true, false)? >= 0)
     }
     fn reverse(&mut self) {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
@@ -1414,65 +1316,62 @@ impl W_Deque {
         stop: Option<PyObjectRef>,
     ) -> Result<i64, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        // Everything live is published before `snapshot`: taking the deque
-        // lock may block, and a blocked thread is a safepoint.
         let has_start = start.is_some();
         let has_stop = stop.is_some();
         let _roots = pyre_object::gc_roots::push_roots();
+        // own_base: the deque, +1: its iterator, +2: the lock, +3: start,
+        // +4: stop, +5: `x`. `space.iter`, `getlock`, `getindex_w`, `next`
+        // and `eq_w` can all collect.
         let own_base = pyre_object::gc_roots::pin_roots(&[
             self_obj,
+            PY_NULL,
             PY_NULL,
             start.unwrap_or(PY_NULL),
             stop.unwrap_or(PY_NULL),
             x,
         ]);
-        let x_slot = own_base + 4;
-        let items = snapshot(pyre_object::gc_roots::shadow_stack_get(own_base));
-        let items_len = items.len();
-        let items_base = pyre_object::gc_roots::pin_roots(&items);
-        let len = items_len as i64;
-        // `space.iter(self)` takes the lock before `unwrap_start_stop`,
-        // so a `__index__` on start/stop that mutates the deque is caught
-        // by the first `checklock`.
+        let x_slot = own_base + 5;
+        let w_iter = crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(own_base))?;
+        pyre_object::gc_roots::shadow_stack_set(own_base + 1, w_iter);
+        let len = deque_len(pyre_object::gc_roots::shadow_stack_get(own_base));
         let lock = getlock(pyre_object::gc_roots::shadow_stack_get(own_base));
-        pyre_object::gc_roots::shadow_stack_set(own_base + 1, lock);
+        pyre_object::gc_roots::shadow_stack_set(own_base + 2, lock);
         let clamp = |i: i64| if i < 0 { (i + len).max(0) } else { i.min(len) };
         // `start` and `stop` are read back from their slots: `getindex_w`
         // on the first may run `__index__` and collect.
         let start = clamp(if has_start {
-            crate::builtins::getindex_w(pyre_object::gc_roots::shadow_stack_get(own_base + 2))?
+            crate::builtins::getindex_w(pyre_object::gc_roots::shadow_stack_get(own_base + 3))?
         } else {
             0
         });
         let stop = clamp(if has_stop {
-            crate::builtins::getindex_w(pyre_object::gc_roots::shadow_stack_get(own_base + 3))?
+            crate::builtins::getindex_w(pyre_object::gc_roots::shadow_stack_get(own_base + 4))?
         } else {
             len
         });
-        let upper = stop.min(len);
-        let mut i = 0i64;
-        while i < upper {
-            // `space.next(w_iter)` checks the lock before each element.
+        for i in 0..len.min(stop) {
+            let w_obj = match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(
+                own_base + 1,
+            )) {
+                Ok(w_obj) => w_obj,
+                Err(error) => {
+                    let (stop_iteration, error) = error.matches_stop_iteration_keep();
+                    if stop_iteration {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if i < start {
+                continue;
+            }
+            if crate::baseobjspace::eq_w(w_obj, pyre_object::gc_roots::shadow_stack_get(x_slot))? {
+                return Ok(i);
+            }
             checklock(
                 pyre_object::gc_roots::shadow_stack_get(own_base),
-                pyre_object::gc_roots::shadow_stack_get(own_base + 1),
+                pyre_object::gc_roots::shadow_stack_get(own_base + 2),
             )?;
-            if i >= start {
-                if crate::baseobjspace::eq_w(
-                    pyre_object::gc_roots::shadow_stack_get(items_base + i as usize),
-                    pyre_object::gc_roots::shadow_stack_get(x_slot),
-                )? {
-                    // Match returns immediately, before the post-match
-                    // `checklock`.
-                    return Ok(i);
-                }
-                // Re-check the lock after a non-match.
-                checklock(
-                    pyre_object::gc_roots::shadow_stack_get(own_base),
-                    pyre_object::gc_roots::shadow_stack_get(own_base + 1),
-                )?;
-            }
-            i += 1;
         }
         Err(crate::PyError::value_error(crate::display::wtf8_format!(
             unsafe {
@@ -1483,14 +1382,38 @@ impl W_Deque {
     }
     fn copy(&self) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *const W_Deque as PyObjectRef;
+        let _roots = pyre_object::gc_roots::push_roots();
+        // slot: the deque, slot + 1: its maxlen. `maxlen_obj` allocates and
+        // the constructor runs Python.
+        let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL]);
+        let m = maxlen_obj(pyre_object::gc_roots::shadow_stack_get(slot));
+        pyre_object::gc_roots::shadow_stack_set(slot + 1, m);
         // `type(self)(self)` or `type(self)(self, maxlen)`.
+        let self_obj = pyre_object::gc_roots::shadow_stack_get(slot);
         let ty = unsafe { instance_getclass(self_obj) };
-        let m = maxlen_obj(self_obj);
-        if unsafe { is_none(m) } {
+        let result = if unsafe { is_none(pyre_object::gc_roots::shadow_stack_get(slot + 1)) } {
             crate::call::call_function_impl_result(ty, &[self_obj])
         } else {
-            crate::call::call_function_impl_result(ty, &[self_obj, m])
+            crate::call::call_function_impl_result(
+                ty,
+                &[self_obj, pyre_object::gc_roots::shadow_stack_get(slot + 1)],
+            )
+        }?;
+        // [3.15-spec] `_collectionsmodule.c deque_copy_impl` raises TypeError
+        // when `type(self)(...)` answers a non-deque; `interp_deque.py
+        // W_Deque.copy` returns it unchecked. Evidence: with `X.__new__`
+        // answering `[42]`, `copy.copy(d)`, `d.copy()`, `d * 2` and
+        // `d + deque()` raise `TypeError: X() must return a deque, not list`
+        // on 3.15.0, and pypy3 answers `[42]`.
+        // lib-python/3/test/test_deque.py `test_bug_31608`.
+        if !is_deque(result) {
+            return Err(crate::PyError::type_error(format!(
+                "{}() must return a deque, not {}",
+                crate::error::type_name_of(pyre_object::gc_roots::shadow_stack_get(slot)),
+                crate::error::type_name_of(result),
+            )));
         }
+        Ok(result)
     }
     fn __copy__(&self) -> Result<PyObjectRef, crate::PyError> {
         // interp_deque.py typedef: `__copy__ = interp2app(W_Deque.copy)`.
@@ -1560,7 +1483,7 @@ impl W_Deque {
         let mut self_obj = self as *const W_Deque as PyObjectRef;
         let idx = pyre_object::with_roots!(self_obj => deque_index(index, self_obj))? as i64;
         // `locate` walks the chain and the caller then reads through the block
-        // it returns, so the pair has to exclude a concurrent `store`. The
+        // it returns, so the pair has to exclude a concurrent mutation. The
         // index conversion runs Python and stays outside.
         pyre_object::with_objlock!(w_deque_lock_acquire; self_obj => getitem_unlocked(self_obj, idx))
     }
@@ -1626,19 +1549,13 @@ impl W_Deque {
 
         // CPython 3.14 deque_concat copies the left operand, preserving its
         // concrete subtype, then extends that copy with the right deque.
+        // The right deque is then read through `deque.iter()`.
         let copy = pyre_object::with_roots!(other => self.copy())?;
-        if W_Deque::from_obj(copy).is_none() {
-            return Err(crate::PyError::type_error(
-                "deque.__add__ returned a non-deque",
-            ));
-        }
         let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(copy);
-        for item in snapshot(other) {
-            append_right(pyre_object::gc_roots::shadow_stack_get(root_base), item);
-        }
-        Ok(pyre_object::gc_roots::shadow_stack_get(root_base))
+        let slot = pyre_object::gc_roots::pin_roots(&[copy, other]);
+        let w_iter = deque_iter::make(pyre_object::gc_roots::shadow_stack_get(slot + 1), 0);
+        extend_from_iterable(pyre_object::gc_roots::shadow_stack_get(slot), w_iter, true)?;
+        Ok(pyre_object::gc_roots::shadow_stack_get(slot))
     }
     fn __iadd__(&mut self, iterable: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
         // interp_deque.py W_Deque.iadd: extend in place and return self.
@@ -1656,69 +1573,53 @@ impl W_Deque {
     }
     fn __imul__(&mut self, n: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        // `W_Deque.imul` — empty or *1 is self; *<=0 clears; else
-        // repeat in place, trimmed by maxlen.
-        // As in `deque_repeat`, the public descriptor applies CPython 3.14's
-        // sq_repeat __index__ contract before the PyPy W_Deque.imul body.
+        // `W_Deque.imul`. As in `deque_repeat`, the public descriptor applies
+        // CPython 3.14's sq_repeat __index__ contract before the PyPy body.
         let _roots = pyre_object::gc_roots::push_roots();
         let roots = pyre_object::gc_roots::pin_roots(&[self_obj, n]);
         let w_count = crate::baseobjspace::getindex_repeat(
             pyre_object::gc_roots::shadow_stack_get(roots + 1),
         )?;
         let num = crate::baseobjspace::int_w(w_count)?;
-        let self_obj = pyre_object::gc_roots::shadow_stack_get(roots);
-        // Nothing between the snapshot and the write-back runs Python, so the
-        // whole read-modify-write fits under one stripe — without it a
-        // concurrent `append` lands between them and is dropped by `store`.
-        // A contended stripe wait may collect: pin the deque before the wait and reload after it.
-        let _deque_guard = unsafe { w_deque_lock(pyre_object::gc_roots::shadow_stack_get(roots)) };
-        let self_obj = pyre_object::gc_roots::shadow_stack_get(roots);
-        let base = snapshot(self_obj);
-        if base.is_empty() || num == 1 {
-            return Ok(self_obj);
-        }
-        if num <= 0 {
-            store(self_obj, vec![]);
-            return Ok(self_obj);
-        }
-        // interp_deque.py W_Deque.imul: ovfcheck(self.len * num), whose
-        // machine-signed multiplication puts the edge at `isize`.
-        let repeat = num as usize;
-        if base.len() > (isize::MAX as usize) / repeat {
-            return Err(crate::PyError::memory_error(""));
-        }
-        // `copy` is a `maxlen`-bounded copy of self and `self.extend(copy)`
-        // runs `num - 1` times.  self is already trimmed, and every `append`
-        // behind `extend` trims again, so it never holds more than `maxlen`
-        // items — the product is never materialised.
-        let maxlen = maxlen_bound(self_obj);
-        let total = base.len() * repeat;
-        let mut items = Vec::new();
-        items
-            .try_reserve_exact(match maxlen {
-                Some(m) => total.min(m.saturating_add(base.len())),
-                None => total,
-            })
-            .map_err(|_| crate::PyError::memory_error(""))?;
-        items.extend_from_slice(&base);
-        for _ in 0..repeat - 1 {
-            items.extend_from_slice(&base);
-            if let Some(m) = maxlen
-                && items.len() > m
-            {
-                items.drain(0..items.len() - m);
-            }
-        }
-        store(self_obj, items);
-        Ok(self_obj)
+        inplace_repeat(pyre_object::gc_roots::shadow_stack_get(roots), num)
     }
     fn __repr__(&self) -> Result<PyObjectRef, crate::PyError> {
-        let mut self_obj = self as *const W_Deque as PyObjectRef;
+        let self_obj = self as *const W_Deque as PyObjectRef;
         // `dequerepr` — a deque reachable from its own items renders
         // the inner reference as `[...]` instead of recursing.
         let Some(_guard) = crate::display::ReprGuard::enter(self_obj) else {
             return Ok(pyre_object::w_str_new_managed("[...]"));
         };
+        let _roots = pyre_object::gc_roots::push_roots();
+        // slot: the deque, slot + 1: its iterator. `iter`, `next` and each
+        // item's `repr` can collect.
+        let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL]);
+        let w_iter = crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
+        pyre_object::gc_roots::shadow_stack_set(slot + 1, w_iter);
+        let mut listrepr = rustpython_wtf8::Wtf8Buf::new();
+        listrepr.push_str("[");
+        let mut first = true;
+        loop {
+            let w_x = match crate::baseobjspace::next(pyre_object::gc_roots::shadow_stack_get(
+                slot + 1,
+            )) {
+                Ok(w_x) => w_x,
+                Err(error) => {
+                    let (stop_iteration, error) = error.matches_stop_iteration_keep();
+                    if stop_iteration {
+                        break;
+                    }
+                    return Err(error);
+                }
+            };
+            if !first {
+                listrepr.push_str(", ");
+            }
+            first = false;
+            listrepr.push_wtf8(&unsafe { crate::py_repr_wtf8(w_x) }?);
+        }
+        listrepr.push_str("]");
+        let self_obj = pyre_object::gc_roots::shadow_stack_get(slot);
         // The repr uses the short class name, so strip any dotted
         // module prefix from the builtin tp_name (`collections.deque`
         // → `deque`); a user subclass name has no dot.
@@ -1726,19 +1627,11 @@ impl W_Deque {
         let name = full.rsplit('.').next().unwrap_or(full);
         let mut out = rustpython_wtf8::Wtf8Buf::new();
         out.push_str(name);
-        out.push_str("([");
-        let items = pyre_object::with_roots!(self_obj => snapshot(self_obj));
-        for (i, item) in items.into_iter().enumerate() {
-            if i != 0 {
-                out.push_str(", ");
-            }
-            out.push_wtf8(
-                &pyre_object::with_roots!(self_obj => unsafe { crate::py_repr_wtf8(item) })?,
-            );
-        }
+        out.push_str("(");
+        out.push_wtf8(&listrepr);
         match maxlen_bound(self_obj) {
-            Some(m) => out.push_str(&format!("], maxlen={m})")),
-            None => out.push_str("])"),
+            Some(m) => out.push_str(&format!(", maxlen={m})")),
+            None => out.push_str(")"),
         }
         Ok(pyre_object::w_str_from_wtf8_managed(out))
     }

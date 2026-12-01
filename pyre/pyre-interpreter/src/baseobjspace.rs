@@ -26625,6 +26625,76 @@ pub fn eq_w(mut a: PyObjectRef, mut b: PyObjectRef) -> Result<bool, PyError> {
     is_true(compare(a, b, CompareOp::Eq)?)
 }
 
+/// baseobjspace.py `_next_or_none`: `next(w_it)`, or `PY_NULL` once the
+/// iterator raises StopIteration. Any other error propagates.
+fn next_or_none(w_it: PyObjectRef) -> PyResult {
+    match next(w_it) {
+        Ok(w_obj) => Ok(w_obj),
+        Err(error) => {
+            let (stop_iteration, error) = error.matches_stop_iteration_keep();
+            if stop_iteration {
+                Ok(pyre_object::PY_NULL)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// baseobjspace.py `compare_by_iteration`: walk both iterables in step; the
+/// first pair that is not `eq_w` decides the result through `op`, and when
+/// one side runs out first the lengths decide it.
+pub fn compare_by_iteration(
+    w_iterable1: PyObjectRef,
+    w_iterable2: PyObjectRef,
+    op: CompareOp,
+) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    // slot: the first iterable, then its iterator; slot + 1: the second;
+    // slot + 2 / slot + 3: the current pair. `iter`, `next` and `eq_w` can
+    // all collect.
+    let slot = pyre_object::gc_roots::pin_roots(&[
+        w_iterable1,
+        w_iterable2,
+        pyre_object::PY_NULL,
+        pyre_object::PY_NULL,
+    ]);
+    let w_it1 = iter(pyre_object::gc_roots::shadow_stack_get(slot))?;
+    pyre_object::gc_roots::shadow_stack_set(slot, w_it1);
+    let w_it2 = iter(pyre_object::gc_roots::shadow_stack_get(slot + 1))?;
+    pyre_object::gc_roots::shadow_stack_set(slot + 1, w_it2);
+    loop {
+        let w_x1 = next_or_none(pyre_object::gc_roots::shadow_stack_get(slot))?;
+        pyre_object::gc_roots::shadow_stack_set(slot + 2, w_x1);
+        let w_x2 = next_or_none(pyre_object::gc_roots::shadow_stack_get(slot + 1))?;
+        pyre_object::gc_roots::shadow_stack_set(slot + 3, w_x2);
+        let w_x1 = pyre_object::gc_roots::shadow_stack_get(slot + 2);
+        if w_x1.is_null() || w_x2.is_null() {
+            let result = match op {
+                // Both null.
+                CompareOp::Eq => w_x1.is_null() && w_x2.is_null(),
+                CompareOp::Ne => !(w_x1.is_null() && w_x2.is_null()),
+                CompareOp::Lt => !w_x2.is_null(),
+                CompareOp::Le => w_x1.is_null(),
+                CompareOp::Gt => !w_x1.is_null(),
+                CompareOp::Ge => w_x2.is_null(),
+            };
+            return Ok(pyre_object::w_bool_from(result));
+        }
+        if !eq_w(w_x1, w_x2)? {
+            return match op {
+                CompareOp::Eq => Ok(pyre_object::w_bool_from(false)),
+                CompareOp::Ne => Ok(pyre_object::w_bool_from(true)),
+                _ => compare(
+                    pyre_object::gc_roots::shadow_stack_get(slot + 2),
+                    pyre_object::gc_roots::shadow_stack_get(slot + 3),
+                    op,
+                ),
+            };
+        }
+    }
+}
+
 /// `baseobjspace.py ObjSpace._side_effects_ok`.
 ///
 /// Reverse debugging is not ported (`reverse_debugging` is set from
