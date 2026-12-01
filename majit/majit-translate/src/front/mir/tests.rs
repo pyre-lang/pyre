@@ -70591,6 +70591,128 @@ fn raw_repr_c_substruct_borrow_dedup_owner_binds_field_place() {
     );
 }
 
+/// Lower `push(&(*obj).field)` where `field` is an Opaque declaration of
+/// `payload_size` bytes at offset 8 of a GC owner. Charon spells that Field
+/// as `[null, i]` (`indexed_field_parts`); rustc then reborrows `&*_tmp`
+/// into the residual argument.
+/// `payload_size` is the Opaque declaration's own size; `field_span` is the
+/// room the owner gives the field (payload plus padding to its end).
+fn lower_opaque_inline_field_borrow(payload_size: u64, field_span: u64) -> Vec<SpaceOperation> {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let opaque_ty = interior_adt(1);
+    let mut_obj = mut_ref(&obj_ty);
+    let shared_opaque = interior_shared(opaque_ty.clone());
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &opaque_ty, 1);
+    let caller = interior_caller(
+        "call_push",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("tmp"), &shared_opaque),
+            interior_local(3, Some("p"), &shared_opaque),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    assign_shared_field_borrow(interior_place(2, &shared_opaque), field_place),
+                    assign_shared_deref_reborrow(
+                        interior_place(3, &shared_opaque),
+                        interior_deref(2, &shared_opaque, &opaque_ty),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(3, &shared_opaque))],
+                    interior_place(0, &i64_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let obj_decl = interior_struct(
+        0,
+        &["fixture", "Obj"],
+        &[("hdr", i64_ty.clone()), ("field", opaque_ty)],
+        8 + field_span,
+        &[0, 8],
+        false,
+    );
+    let opaque_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["dep", "Payload"], false),
+        "kind": "Opaque",
+        "layout": interior_layout(payload_size, &[0], false)
+    });
+    let push = interior_opaque(1, &["fixture", "push"], vec![shared_opaque], i64_ty);
+    let llbc = llbc_with_types("fixture", vec![obj_decl, opaque_decl], vec![caller, push]);
+    let graph = crate::test_support::lower_function(&llbc, "call_push")
+        .expect("lower residual push(&(*p).field) of an Opaque inline field");
+    graph_ops(&graph).into_iter().cloned().collect()
+}
+
+/// `&(*p).field` of a GC owner whose Opaque field spans more than a word
+/// is the field's address (`rewrite_op_getsubstruct` /
+/// `lltype.OpaqueType`), not a getfield of the first word. A nonzero
+/// offset on a GC owner is the deferred `RawAddr` refusal.
+#[test]
+fn opaque_inline_field_borrow_is_an_address_not_a_field_read() {
+    let ops = lower_opaque_inline_field_borrow(32, 32);
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "field"
+        )),
+        "opaque inline field borrow must not getfield the field; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Abort {
+                kind: crate::model::UnknownKind::UnsupportedExpr {
+                    variant: crate::model::UnsupportedExprKind::RawAddr,
+                },
+            }
+        )),
+        "nonzero GC opaque field borrow must RawAddr-abort; ops={ops:?}"
+    );
+}
+
+/// A one-word Opaque field (a dependency's fieldless enum reaches another
+/// crate as Opaque) is a word the owner holds: its borrow stays a field
+/// read.
+#[test]
+fn one_word_opaque_field_borrow_stays_a_field_read() {
+    let ops = lower_opaque_inline_field_borrow(8, 8);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "field"
+        )),
+        "one-word opaque field borrow reads the field; ops={ops:?}"
+    );
+}
+
+/// A one-byte Opaque field the owner pads out to sixteen bytes is still one
+/// scalar: the declaration's own size decides, not the padded span.
+#[test]
+fn padded_one_byte_opaque_field_borrow_stays_a_field_read() {
+    let ops = lower_opaque_inline_field_borrow(1, 16);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "field"
+        )),
+        "padded one-byte opaque field borrow reads the field; ops={ops:?}"
+    );
+}
+
 /// Live `ArcInner<MetaInterpStaticData>` offsetof. Ignored: loads pyre-jit.ullbc.
 #[test]
 #[ignore]
@@ -76604,5 +76726,105 @@ fn oparg_arg_get_lowers_without_try_get_unwrap() {
     assert!(
         residual.is_empty(),
         "Arg::get identity must not residualize try_get/unwrap: {residual:?}"
+    );
+}
+
+/// `rclass.py getgcflavor` of harvested `_alloc_flavor_ = raw` is a raw
+/// STRUCT address (`bookkeeper.immutablevalue`). `promote_gc_field_bases`
+/// must not restamp that Address into the ref bank.
+#[test]
+fn gil_ready_word_stays_int_banked_after_promote() {
+    use crate::call::CallControl;
+    use crate::codewriter::jtransform::{GraphTransformConfig, Transformer};
+    use crate::codewriter::type_state::{ConcreteType, promote_gc_field_bases};
+    use crate::model::OpKind;
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let harvested =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
+    assert!(
+        harvested.iter().any(|s| s.contains("GilReadyState")),
+        "harvested flavor set must include GilReadyState, got {harvested:?}"
+    );
+    let ctx = crate::front::mir::LowerContext::new(llbc);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| fd.item_meta.name_path_str().ends_with("gil_ready_word"))
+        .expect("gil_ready_word");
+    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
+        &ctx,
+        fd,
+        crate::HostStaticAddrs {
+            refs: &[("gil_ready::GIL_READY_STATE", 0x1111)],
+            ..Default::default()
+        },
+    )
+    .expect("lower gil_ready_word");
+
+    let mut field_owners = Vec::new();
+    for op in graph.blocks.iter().flat_map(|b| &b.operations) {
+        if let OpKind::FieldRead { field, .. } = &op.kind
+            && field.name == "gil_ready"
+        {
+            field_owners.push((
+                field.owner_root.clone(),
+                field.owner_declared_gc,
+                crate::front::llbc_hints::alloc_flavor_raw_contains(
+                    &harvested,
+                    field.owner_root.as_deref().unwrap_or(""),
+                ),
+            ));
+        }
+    }
+    assert!(
+        !field_owners.is_empty(),
+        "gil_ready FieldRead missing: {graph:?}"
+    );
+    assert!(
+        field_owners.iter().any(|(_, _, contains)| *contains),
+        "FieldRead owner_root must match the harvested raw flavor: {field_owners:?} harvest={harvested:?}"
+    );
+
+    // Dual-gate Skip / baseline re-annotates ConstRefAddr as Ref(None)
+    // unless the Address stamp is kept (`bookkeeper.py immutablevalue`).
+    crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
+    crate::translator::rtyper::legacy_resolve::resolve_types(&graph, &harvested);
+
+    let mut cc = CallControl::new();
+    cc.raw_alloc_flavor_structs = harvested.clone();
+    cc.immutable_fields_by_struct =
+        crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(std::slice::from_ref(llbc));
+    let out = Transformer::new(&GraphTransformConfig::default())
+        .with_callcontrol(&mut cc)
+        .transform(&graph);
+    let mut transformed = out.graph;
+    promote_gc_field_bases(&mut transformed, Some(&cc));
+
+    let mut const_ref = Vec::new();
+    for op in transformed.blocks.iter().flat_map(|b| &b.operations) {
+        if let OpKind::ConstRefAddr(addr) = &op.kind {
+            const_ref.push((
+                *addr,
+                op.result
+                    .as_ref()
+                    .map(crate::model::FunctionGraph::concretetype_of),
+                op.result.as_ref().and_then(|v| v.concretetype()),
+            ));
+        }
+    }
+    assert_eq!(
+        const_ref
+            .iter()
+            .map(|(addr, _, _)| *addr)
+            .collect::<Vec<_>>(),
+        vec![0x1111],
+        "GIL_READY_STATE ConstRefAddr missing after promote: {const_ref:?} owners={field_owners:?} graph={transformed:?}"
+    );
+    assert!(
+        const_ref.iter().any(|(_, ct, ll)| {
+            *ct == Some(ConcreteType::Signed) && matches!(ll, Some(LowLevelType::Address))
+        }),
+        "raw-flavor static must stay llmemory.Address after Skip-arm resolve and promote_gc_field_bases, got {const_ref:?} owners={field_owners:?} harvest={harvested:?}"
     );
 }
