@@ -7285,8 +7285,9 @@ const ZIP_ITER_DESCENT: HelperDescent = HelperDescent {
 
 /// `functional.py W_Zip.next_w`. The graph key is the recordable leaf
 /// `baseobjspace::zip_two_tuple_next` (`zip_next_method` / `zip_next_w`
-/// call it). `jit_next` stays residual, so the descent looks the body
-/// up by this path.
+/// call it). Length is `len(iterators_w)` inside that body (`length == 1`
+/// and `length == 2`). `jit_next` stays residual, so the descent looks
+/// the body up by this path.
 const ZIP_NEXT_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::zip_two_tuple_next",
     decline_tag: "ZIP-NEXT-SUBWALK",
@@ -20685,10 +20686,12 @@ fn run_get_iter_helper_descent<Sym: WalkSym>(
 /// typeptr, so a `_getusercls` subclass is excluded — the GET_ITER
 /// twin (`try_walker_orthodox_get_iter`). Not a spec-fold row.
 ///
-/// The body records the length==2 arm: two `space.next` calls into
-/// `W_FastTupleIterObject.descr_next` plus `space.newtuple2`. Tracing
-/// executes those ops (`pyjitpl.py` `execute_and_record` /
-/// `opimpl_setfield_gc`); the subwalk is the executor.
+/// The body records `W_Zip.next_w` by `len(iterators_w)`: length==1 is
+/// one `space.next` into `W_FastTupleIterObject.descr_next` plus
+/// `space.newtuple([w])` (`w_tuple_new_one`); length==2 is two nexts
+/// plus `space.newtuple2`. Tracing executes those ops (`pyjitpl.py`
+/// `execute_and_record` / `opimpl_setfield_gc`); the subwalk is the
+/// executor.
 pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,

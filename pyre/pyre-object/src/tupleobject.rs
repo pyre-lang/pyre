@@ -33,6 +33,7 @@ use crate::intobject::w_int_new;
 use crate::listobject::{is_plain_int1, plain_int_w};
 use crate::object_array::{
     ITEMS_BLOCK_ITEMS_OFFSET, ItemsBlock, alloc_tuple_items_block_gc, items_block_capacity,
+    items_block_set_ref, ll_new_items_array,
 };
 
 /// Tuple `wrappeditems` is the fixed object array. Its callers must not share
@@ -290,7 +291,46 @@ pub fn w_tuple_new_from_slice(items: &[PyObjectRef]) -> PyObjectRef {
     if items.len() == 2 {
         return wraptuple2(items[0], items[1]);
     }
+    if items.len() == 1 {
+        return w_tuple_new_one(items[0]);
+    }
     w_tuple_new_array_backed_impl(items, get_instantiate(&TUPLE_TYPE), false)
+}
+
+/// `tupleobject.py wraptuple` of a one-item list (`W_TupleObject([w])`).
+/// `w_tuple_new` is `dont_look_inside`; this body is `new_array_clear(1)`
+/// (`rlist.py ll_newlist` / `jtransform.py do_fixed_newlist`) then
+/// `new_with_vtable` of `W_TupleObject` (`W_TupleObject.__init__`).
+/// `W_Zip.next_w` length==1 is `space.newtuple([space.next(...)])`.
+#[inline(never)]
+pub fn w_tuple_new_one(mut a: PyObjectRef) -> PyObjectRef {
+    crate::with_roots!(a => {
+        let mut block = unsafe { ll_new_items_array(1) } as PyObjectRef;
+        if block.is_null() {
+            return crate::PY_NULL;
+        }
+        crate::with_roots!(a, block => {
+            unsafe {
+                items_block_set_ref(block as *mut ItemsBlock, 0, a);
+            }
+            crate::with_roots!(block => { w_tuple_from_object_items_block(block) })
+        })
+    })
+}
+
+/// `W_TupleObject.__init__` after `ll_newlist` allocated `wrappeditems`.
+/// Shared by [`w_tuple_new_one`]: the array size stays a literal so
+/// `do_fixed_newlist` records `new_array_clear`.
+#[inline]
+fn w_tuple_from_object_items_block(block: PyObjectRef) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_TupleObject {
+        ob_header: PyObject {
+            ob_type: &TUPLE_TYPE as *const PyType,
+            w_class: get_instantiate(&TUPLE_TYPE),
+        },
+        hash: AtomicI64::new(TUPLE_HASH_UNSET),
+        wrappeditems: block as *mut ItemsBlock,
+    }) as PyObjectRef
 }
 
 /// `W_TupleObject.__init__` when `wrappeditems` is already
@@ -396,13 +436,10 @@ pub fn wraptuple2(w_a: PyObjectRef, w_b: PyObjectRef) -> PyObjectRef {
     makespecialisedtuple2(w_a, w_b)
 }
 
-/// Word-ABI residual of a 1-tuple.
-///
-/// `w_tuple_new(vec![item])` builds a `Vec`, which the walk cannot lower.
-/// One `PyObjectRef` argument is a single residual slot.
-#[majit_macros::dont_look_inside]
+/// Word-ABI 1-tuple. Lowers to [`w_tuple_new_one`]
+/// (`tupleobject.py wraptuple` of `[w]`).
 pub fn jit_w_tuple1(item: PyObjectRef) -> PyObjectRef {
-    w_tuple_new(vec![item])
+    w_tuple_new_one(item)
 }
 
 /// Word-ABI residual of a 2-tuple.

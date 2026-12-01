@@ -14955,6 +14955,65 @@ fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
     );
 }
 
+#[test]
+fn zip_two_tuple_next_jitcode_records_the_length_one_arm() {
+    // `functional.py` `W_Zip.next_w` length==1 arm, recorded by the same
+    // `specialize.rs ZIP_NEXT_DESCENT` leaf as length==2. Inner `space.next`
+    // is `W_FastTupleIterObject.descr_next`; the product is `w_tuple_new_one`
+    // (`space.newtuple([w])` → `new_array_clear` / `new_with_vtable`).
+    let zip = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::zip_two_tuple_next",
+    )
+    .expect("zip_two_tuple_next must be a discovered jitcode");
+    let _body = zip
+        .try_body()
+        .expect("zip_two_tuple_next body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&zip.code)
+        .map(|op| op.opname)
+        .collect();
+    let calls = jitcode_named_calls(&zip.code);
+    assert!(
+        !(ops.len() == 1 && ops[0].contains("residual")),
+        "zip_two_tuple_next collapsed to one residual; ops={ops:?} calls={calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(op, name)| {
+            op.starts_with("inline_call") && name.contains("tuple_iter_descr_next")
+        }),
+        "length-1 arm must reach tuple_iter_descr_next; calls={calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(op, name)| {
+            op.starts_with("inline_call") && name.contains("w_tuple_new_one")
+        }),
+        "length-1 arm must allocate with w_tuple_new_one; calls={calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(op, name)| { op.contains("residual") && name.contains("w_tuple_new_one") }),
+        "length-1 tuple allocation must not residualise; calls={calls:?}"
+    );
+    let one = crate::jitcode_runtime::pathed_jitcode("pyre_object::tupleobject::w_tuple_new_one")
+        .expect("w_tuple_new_one must be a discovered jitcode");
+    let one_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&one.code)
+        .map(|op| op.opname)
+        .collect();
+    assert!(
+        one_ops.iter().any(|op| {
+            *op == "new_array_clear"
+                || *op == "new_array"
+                || *op == "new_with_vtable"
+                || op.starts_with("inline_call_")
+        }),
+        "one-item tuple must record new_array_clear / new_with_vtable; ops={one_ops:?}"
+    );
+    assert!(
+        !one_ops.iter().any(|op| op.contains("residual")),
+        "w_tuple_new_one must not residualise malloc; ops={one_ops:?}"
+    );
+}
+
 /// FOR_ITER residual `residual_call_r_r/iRd>r` then the post-call `-live-`.
 /// Dest color 0 is live at the `-live-` so `_setup_return_value_r` can
 /// fill it (`blackhole.py`).

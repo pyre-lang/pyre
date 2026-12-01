@@ -267,4 +267,82 @@ def range_index_raises_hot():
 range_typeerror_hot()
 range_index_raises_hot()
 
+
+N_ZIP_ONE = 2000
+T_ZIP_ONE = (1, 2, 3, 4)
+L_ZIP_ONE = [1, 2, 3, 4]
+
+
+def zip_one_tuple_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for (a,) in zip(T_ZIP_ONE):
+            s += a
+    print("zip_one_tuple", s)
+
+
+def zip_one_list_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for (a,) in zip(L_ZIP_ONE):
+            s += a
+    print("zip_one_list", s)
+
+
+def zip_one_gen_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        def g():
+            yield 1
+            yield 2
+            yield 3
+        for (a,) in zip(g()):
+            s += a
+    print("zip_one_gen", s)
+
+
+class ZipUserBoom:
+    def __init__(self, n, boom_at):
+        self.n = n
+        self.boom_at = boom_at
+        self.i = 0
+        self.calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.i == self.boom_at:
+            raise ValueError("zip-user")
+        if self.i >= self.n:
+            raise StopIteration
+        value = self.i
+        self.i += 1
+        return value
+
+
+def zip_one_user_hot():
+    s = 0
+    calls = 0
+    for _ in range(N_ZIP_ONE):
+        it = ZipUserBoom(4, -1)
+        for (a,) in zip(it):
+            s += a
+        calls += it.calls
+    boom = ZipUserBoom(4, 2)
+    errors = 0
+    try:
+        for (a,) in zip(boom):
+            s += a
+    except ValueError:
+        errors += 1
+    print("zip_one_user", s, calls, errors, boom.calls)
+
+
+zip_one_tuple_hot()
+zip_one_list_hot()
+zip_one_gen_hot()
+zip_one_user_hot()
+
 print("OK")

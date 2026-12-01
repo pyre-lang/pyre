@@ -1,9 +1,9 @@
-# pyre-check: max-pypy-ratio=80
+# pyre-check: max-pypy-ratio=8
 # FOR_ITER over zip of one tuple. The outer `zip()` constructor records
 # `W_Zip___new__` / `build_iterators_from_args` at `len(args_w)==1` via
 # `w_list_new_one` (`rlist.py ll_newlist` / `jtransform.py do_fixed_newlist`).
-# Length-1 `W_Zip.next_w` is still residual (`zip_two_tuple_next` is the
-# length-2 leaf), so the pypy ratio sits above the two-tuple fixture.
+# Length-1 `W_Zip.next_w` records `tuple_iter_descr_next` plus `w_tuple_new_one`
+# in the same `zip_two_tuple_next` leaf as the two-tuple fixture.
 
 try:
     import pypyjit

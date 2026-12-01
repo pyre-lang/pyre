@@ -1358,6 +1358,11 @@ fn real_main() {
                     "listobject",
                     "w_list_from_object_items",
                 ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "tupleobject",
+                    "w_tuple_new_one",
+                ]),
                 // `W_Zip.iter_w`. `space.iter` stays residual, so the
                 // descent looks the body up by this graph key
                 // (`specialize.rs ZIP_ITER_DESCENT`).
