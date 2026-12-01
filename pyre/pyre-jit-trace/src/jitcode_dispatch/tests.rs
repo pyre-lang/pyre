@@ -12918,32 +12918,34 @@ fn range_new_stop_jitcode_is_the_descr_new_leaf() {
 }
 
 #[test]
-fn zip_new_two_jitcode_is_the_descr_new_leaf() {
-    // `functional.py W_Zip___new__` nargs==2 after arity unpacking.
-    // `specialize.rs ZIP_NEW_TWO_DESCENT` records this body, including
-    // `W_FastTupleIterObject` and `build_iterators_from_args`.
-    let zip = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_two")
-        .expect("w_zip_new_two must be a discovered jitcode");
+fn build_iterators_from_args_jitcode_is_the_descr_new_leaf() {
+    // `functional.py build_iterators_from_args` (`@jit.look_inside_iff`
+    // length<=2). `specialize.rs ZIP_NEW_DESCENT` records this body;
+    // `space.iter` is the type dispatch, then `w_zip_allocate` boxes.
+    let zip = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::builtins::_orig_build_iterators_from_args",
+    )
+    .expect("_orig_build_iterators_from_args must be a discovered jitcode");
     let _body = zip
         .try_body()
-        .expect("w_zip_new_two body must be assembled");
+        .expect("_orig_build_iterators_from_args body must be assembled");
     let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&zip.code)
         .map(|op| op.opname)
         .collect();
-    assert_eq!(zip.calldescr().arg_classes, "rr", "ops={ops:?}");
+    assert_eq!(zip.calldescr().arg_classes, "r", "ops={ops:?}");
     assert_eq!(zip.calldescr().result_type, 'r', "ops={ops:?}");
     assert!(
         ops.iter().any(|op| op.starts_with("inline_call_")),
-        "w_zip_new_two records w_tuple_iter_allocate / w_list_new_two / w_zip_allocate via inline_call; ops={ops:?}"
+        "_orig_build_iterators_from_args records space.iter / list construction via inline_call; ops={ops:?}"
     );
     assert!(
         !(ops.len() == 1 && ops[0].contains("residual")),
-        "w_zip_new_two must not be a single residual; ops={ops:?}"
+        "_orig_build_iterators_from_args must not be a single residual; ops={ops:?}"
     );
     assert!(
         ops.first()
             .is_none_or(|op| !op.starts_with("residual_call")),
-        "w_zip_new_two must not open on a residual pin; ops={ops:?}"
+        "_orig_build_iterators_from_args must not open on a residual pin; ops={ops:?}"
     );
     let alloc = crate::jitcode_runtime::pathed_jitcode("pyre_object::functional::w_zip_allocate")
         .expect("w_zip_allocate must be a discovered jitcode");
@@ -12989,6 +12991,7 @@ fn zip_new_two_jitcode_is_the_descr_new_leaf() {
             .is_none_or(|op| !op.starts_with("residual_call")),
         "w_list_new_two must not open on a residual pin; ops={list_ops:?}"
     );
+    assert_eq!(alloc.calldescr().arg_classes, "ri", "ops={alloc_ops:?}");
 }
 
 #[test]
@@ -26547,8 +26550,23 @@ fn residual_call_refused_up_front_probe(
     inline_subwalk: bool,
     transparent_helper_subwalk: bool,
 ) -> Option<(&'static str, i64, i64)> {
+    residual_call_refused_up_front_probe_at(
+        opcode,
+        extra,
+        inline_subwalk,
+        transparent_helper_subwalk,
+        pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64,
+    )
+}
+
+fn residual_call_refused_up_front_probe_at(
+    opcode: majit_ir::OpCode,
+    extra: majit_ir::ExtraEffect,
+    inline_subwalk: bool,
+    transparent_helper_subwalk: bool,
+    addr: i64,
+) -> Option<(&'static str, i64, i64)> {
     let mut tc = fresh_trace_ctx();
-    let addr = pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64;
     let funcbox = tc.const_int(addr);
     let allboxes = [funcbox];
     let descr = make_call_descr(90, vec![], Type::Int, extra);
@@ -26626,6 +26644,31 @@ fn residual_call_refused_up_front_declines_may_force_not_can_raise_in_transparen
     assert!(
         matches!(may_force, Some(("may-force-in-transparent-helper", _, 0))),
         "CallMayForce inside a transparent helper stays declined: {may_force:?}"
+    );
+}
+
+#[test]
+fn residual_call_refused_up_front_records_exc_materialize_may_force_in_transparent_helper() {
+    // `dont_look_inside` leaves the graph top (`EF_RANDOM_EFFECTS`), so the
+    // opcode is may-force. `error.py OperationError.get_w_value` does not
+    // call back into Python; refusing it aborts a walked `space.iter`
+    // TypeError after a Python `__iter__` already ran.
+    let addr = pyre_interpreter::jit_trace_fnaddrs()
+        .into_iter()
+        .find(|(path, _)| super::residual_call::is_rewindable_exc_materialize_path(path))
+        .map(|(_, addr)| addr)
+        .expect("a PyError materialisation residual is published");
+    assert!(super::residual_call::is_rewindable_exc_materialize_residual(addr));
+    let refused = residual_call_refused_up_front_probe_at(
+        majit_ir::OpCode::CallMayForceI,
+        majit_ir::ExtraEffect::RandomEffects,
+        true,
+        true,
+        addr,
+    );
+    assert_eq!(
+        refused, None,
+        "pyerror_to_exc_object must record inside a transparent helper: {refused:?}"
     );
 }
 
@@ -35798,8 +35841,8 @@ fn frame_lineno_non_owned_arm_forces_before_last_instr_getfield() {
     );
 }
 
-/// A transparent helper that only *receives* a Function (here `w_zip_new_two`)
-/// must not be treated as a call of that Function.
+/// A transparent helper that only *receives* a Function (here
+/// `w_range_new_start_stop`) must not be treated as a call of that Function.
 ///
 /// `pyjitpl.py` `MIFrame.perform_call(jitcode, argboxes)` enters the op's
 /// jitcode operand. The 4-ref `nparams == 1` shape is the
@@ -35840,14 +35883,16 @@ fn helper_reached_funccall_ignores_function_first_ref_on_non_funccall_jitcode() 
         "fixture first ref must be an inlinable 1-arg Function"
     );
 
-    let zip = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_two")
-        .expect("w_zip_new_two must be a discovered jitcode");
-    let zip_body =
-        super::sub_jitcode_body_by_index(zip.index()).expect("w_zip_new_two body must assemble");
+    let range_leaf = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::builtins::w_range_new_start_stop",
+    )
+    .expect("w_range_new_start_stop must be a discovered jitcode");
+    let range_body = super::sub_jitcode_body_by_index(range_leaf.index())
+        .expect("w_range_new_start_stop body must assemble");
     assert_eq!(
-        helper_reached_funccall_body(RawDescrPool::Global, zip.index(), &zip_body),
+        helper_reached_funccall_body(RawDescrPool::Global, range_leaf.index(), &range_body),
         None,
-        "w_zip_new_two is not a funccall / get_and_call_function body"
+        "w_range_new_start_stop is not a funccall / get_and_call_function body"
     );
 
     let mut tc = fresh_trace_ctx();
@@ -35875,8 +35920,8 @@ fn helper_reached_funccall_ignores_function_first_ref_on_non_funccall_jitcode() 
             &[],
             0,
             'r',
-            zip.index(),
-            &zip_body,
+            range_leaf.index(),
+            &range_body,
             &ref_args,
         )
         .expect("interceptor")
@@ -35895,7 +35940,7 @@ fn helper_reached_funccall_ignores_function_first_ref_on_non_funccall_jitcode() 
 /// Admitted helper-reached funccall bodies resolve through the path-keyed
 /// JitCode identity (`specialize.rs` `FUNCCALL_*_DESCENT` /
 /// `GET_AND_CALL_FUNCTION_DESCENT`), matching
-/// `zip_new_two_jitcode_is_the_descr_new_leaf`.
+/// `build_iterators_from_args_jitcode_is_the_descr_new_leaf`.
 #[test]
 fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
     let result =
@@ -35960,27 +36005,29 @@ fn helper_reached_funccall_jitcodes_are_the_funccall_leaves() {
         Some(HelperReachedFunccallBody::GetAndCallFunction)
     );
 
-    let zip = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_two")
-        .expect("w_zip_new_two must be a discovered jitcode");
-    let zip_sub = super::sub_jitcode_body_by_index(zip.index())
-        .expect("w_zip_new_two sub-body must assemble");
+    let range_leaf = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::builtins::w_range_new_start_stop",
+    )
+    .expect("w_range_new_start_stop must be a discovered jitcode");
+    let range_sub = super::sub_jitcode_body_by_index(range_leaf.index())
+        .expect("w_range_new_start_stop sub-body must assemble");
     assert!(!jitcode_is_funccall_result(
         RawDescrPool::Global,
-        zip.index(),
-        &zip_sub
+        range_leaf.index(),
+        &range_sub
     ));
     assert!(!jitcode_is_funccall_flat_from_args(
         RawDescrPool::Global,
-        zip.index(),
-        &zip_sub
+        range_leaf.index(),
+        &range_sub
     ));
     assert!(!jitcode_is_get_and_call_function(
         RawDescrPool::Global,
-        zip.index(),
-        &zip_sub
+        range_leaf.index(),
+        &range_sub
     ));
     assert_eq!(
-        helper_reached_funccall_body(RawDescrPool::Global, zip.index(), &zip_sub),
+        helper_reached_funccall_body(RawDescrPool::Global, range_leaf.index(), &range_sub),
         None
     );
 }

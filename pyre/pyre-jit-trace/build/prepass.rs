@@ -1208,11 +1208,21 @@ fn real_main() {
                 // `W_Zip___new__`. CALL_FUNCTION is residual `bh_call_fn`
                 // until `try_walker_orthodox_zip_new` intercepts it. The
                 // walker looks the body up by graph key
-                // (`specialize.rs ZIP_NEW_TWO_DESCENT`).
+                // (`specialize.rs ZIP_NEW_DESCENT`).
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
                     "builtins",
-                    "w_zip_new_two",
+                    "build_iterators_from_args",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "builtins",
+                    "_orig_build_iterators_from_args",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "iter",
                 ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
@@ -1226,8 +1236,18 @@ fn real_main() {
                 ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
+                    "iterobject",
+                    "w_list_iter_allocate",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
                     "listobject",
                     "w_list_new_two",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "listobject",
+                    "w_list_from_object_items",
                 ]),
                 // `W_Zip.iter_w`. `space.iter` stays residual, so the
                 // descent looks the body up by this graph key

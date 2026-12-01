@@ -354,6 +354,19 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "rlib/jit.py look_inside_iff unroll_safe(min_max_multiple_args)",
     ),
     // Same `func = unroll_safe(func)` as above, for
+    // `functional.py build_iterators_from_args`
+    // (`@jit.look_inside_iff(lambda space, args_w: jit.isconstant(len(args_w)) and len(args_w) <= 2)`).
+    //
+    // Evidence: hot `zip()` loops over tuples, user `__iter__` objects and
+    // raising / non-iterable arguments
+    // (`parity_tests/stop_iteration_mro_consumers.py`) kept
+    // `fbw_rolled_back_with_effects=0`; `zip_two_tuples_for_iter` jitstats
+    // are unchanged.
+    (
+        "_orig_build_iterators_from_args",
+        "rlib/jit.py look_inside_iff unroll_safe(build_iterators_from_args)",
+    ),
+    // Same `func = unroll_safe(func)` as above, for
     // `stringmethods.py _str_join_many_items`.
     (
         "_orig_str_join_many_items",

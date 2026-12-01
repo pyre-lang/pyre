@@ -102,4 +102,120 @@ except Exception as e:
 else:
     raise AssertionError('g_bad yielded')
 
+
+N_ZIP = 5000
+
+
+class ZipCountIter:
+    calls = 0
+
+    def __iter__(self):
+        ZipCountIter.calls += 1
+        return iter((1,))
+
+
+class ZipBadIter:
+    calls = 0
+
+    def __iter__(self):
+        ZipBadIter.calls += 1
+        raise ValueError("no")
+
+
+def zip_noniterable_either_position():
+    t = (1, 2)
+    errs = 0
+    for _ in range(N_ZIP):
+        try:
+            zip(5, t)
+        except TypeError:
+            errs += 1
+        try:
+            zip(t, 5)
+        except TypeError:
+            errs += 1
+    assert errs == N_ZIP * 2, errs
+
+
+def zip_raising_iter_either_position():
+    t = (1, 2)
+    errs = 0
+    for _ in range(N_ZIP):
+        try:
+            zip(ZipBadIter(), t)
+        except ValueError:
+            errs += 1
+        try:
+            zip(t, ZipBadIter())
+        except ValueError:
+            errs += 1
+    assert errs == N_ZIP * 2, errs
+
+
+def zip_iter_call_counts():
+    t = (1, 2)
+    ZipCountIter.calls = 0
+    ZipBadIter.calls = 0
+    e_cb = e_bc = e_c5 = e_5c = 0
+    for _ in range(N_ZIP):
+        try:
+            zip(ZipCountIter(), ZipBadIter())
+        except ValueError:
+            e_cb += 1
+        try:
+            zip(ZipBadIter(), ZipCountIter())
+        except ValueError:
+            e_bc += 1
+        try:
+            zip(ZipCountIter(), 5)
+        except TypeError:
+            e_c5 += 1
+        try:
+            zip(5, ZipCountIter())
+        except TypeError:
+            e_5c += 1
+    # zip(C(), Bad()): C once, Bad once
+    # zip(Bad(), C()): Bad once, C never
+    # zip(C(), 5): C once
+    # zip(5, C()): C never
+    assert ZipCountIter.calls == N_ZIP * 2, ZipCountIter.calls
+    assert ZipBadIter.calls == N_ZIP * 2, ZipBadIter.calls
+    assert e_cb == N_ZIP, e_cb
+    assert e_bc == N_ZIP, e_bc
+    assert e_c5 == N_ZIP, e_c5
+    assert e_5c == N_ZIP, e_5c
+
+
+def zip_iter_call_counts_isolated_c_5():
+    ZipCountIter.calls = 0
+    errs = 0
+    for _ in range(N_ZIP):
+        try:
+            zip(ZipCountIter(), 5)
+        except TypeError:
+            errs += 1
+    assert ZipCountIter.calls == N_ZIP, ZipCountIter.calls
+    assert errs == N_ZIP, errs
+
+
+def zip_iter_call_counts_isolated_c_bad():
+    ZipCountIter.calls = 0
+    ZipBadIter.calls = 0
+    errs = 0
+    for _ in range(N_ZIP):
+        try:
+            zip(ZipCountIter(), ZipBadIter())
+        except ValueError:
+            errs += 1
+    assert ZipCountIter.calls == N_ZIP, ZipCountIter.calls
+    assert ZipBadIter.calls == N_ZIP, ZipBadIter.calls
+    assert errs == N_ZIP, errs
+
+
+zip_noniterable_either_position()
+zip_raising_iter_either_position()
+zip_iter_call_counts()
+zip_iter_call_counts_isolated_c_5()
+zip_iter_call_counts_isolated_c_bad()
+
 print("OK")

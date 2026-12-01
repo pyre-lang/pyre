@@ -23380,21 +23380,13 @@ pub(crate) fn builtin_map(
         .transpose()?
         .unwrap_or(false);
 
-    // `functional.py build_iterators_from_args` — `iter()` each input.
-    let mut iter_slots = Vec::with_capacity(iterables.len());
-    for index in 0..iterables.len() {
-        let w_iter = crate::baseobjspace::iter(unsafe {
-            pyre_object::gc_roots::shadow_stack_get(args_base + index)
-        })?;
-        let _ = pyre_object::gc_roots::pin_root(w_iter);
-        iter_slots.push(pyre_object::gc_roots::shadow_stack_len() - 1);
+    // `functional.py W_Map.__init__` — `self.iterators_w = build_iterators_from_args(space, args_w)`.
+    let n = iterables.len();
+    let mut args_w = Vec::with_capacity(n);
+    for index in 0..n {
+        args_w.push(unsafe { pyre_object::gc_roots::shadow_stack_get(args_base + index) });
     }
-    let w_iterators = pyre_object::w_list_new(
-        iter_slots
-            .into_iter()
-            .map(|slot| unsafe { pyre_object::gc_roots::shadow_stack_get(slot) })
-            .collect(),
-    );
+    let w_iterators = build_iterators_from_args(&args_w)?;
     let _ = pyre_object::gc_roots::pin_root(w_iterators);
     let iterators_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     Ok(pyre_object::functional::w_map_new(
@@ -23405,26 +23397,63 @@ pub(crate) fn builtin_map(
     ))
 }
 
-/// `functional.py W_Zip___new__` nargs==2 after arity unpacking
-/// (`gateway.py BuiltinCode2.fastcall_2`). Exact tuples: `space.iter` is
-/// `W_FastTupleIterObject` (`iterobject.py`), then
-/// `build_iterators_from_args` (`@jit.look_inside_iff` length<=2) and
-/// `allocate_instance` / `__init__`. The walker descends this body
-/// (`specialize.rs ZIP_NEW_TWO_DESCENT`).
+/// `functional.py build_iterators_from_args`:
+/// `@jit.look_inside_iff(lambda space, args_w: jit.isconstant(len(args_w)) and len(args_w) <= 2)`.
+/// Body is `[space.iter(iterable_w) for iterable_w in args_w]`.
+/// Length 0/1/2 use `with_roots!` the way `w_range_new_start_stop` roots
+/// each `space.index` (`W_Range.descr_new`); an outer `push_roots` around
+/// the `n` tests residualizes before the constant-length arms and aborts
+/// the constructor descent. Length > 2 is a depth-neutral callee so the
+/// unroll-safe original still erases.
+fn build_iterators_from_args_iff(args_w: &[PyObjectRef]) -> bool {
+    let n = args_w.len();
+    majit_rlib::jit::isconstant(&n) && n <= 2
+}
+
 #[inline(never)]
-pub(crate) fn w_zip_new_two(mut w_a: PyObjectRef, mut w_b: PyObjectRef) -> PyObjectRef {
-    pyre_object::with_roots!(w_a, w_b => {
-        let mut it0 = pyre_object::w_tuple_iter_allocate(w_a);
-        pyre_object::with_roots!(w_a, w_b, it0 => {
-            let mut it1 = pyre_object::w_tuple_iter_allocate(w_b);
-            pyre_object::with_roots!(it0, it1 => {
-                let mut iterators = pyre_object::w_list_new_two(it0, it1);
-                pyre_object::with_roots!(iterators => {
-                    pyre_object::w_zip_allocate(iterators, false)
-                })
-            })
-        })
-    })
+fn build_iterators_from_args_many(args_w: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let n = args_w.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let args_base = pyre_object::gc_roots::publish_roots(args_w);
+    pyre_object::gc_roots::normalize_roots(args_base, n);
+    let mut iter_slots = Vec::with_capacity(n);
+    for index in 0..n {
+        let w_iter = crate::baseobjspace::iter(unsafe {
+            pyre_object::gc_roots::shadow_stack_get(args_base + index)
+        })?;
+        let _ = pyre_object::gc_roots::pin_root(w_iter);
+        iter_slots.push(pyre_object::gc_roots::shadow_stack_len() - 1);
+    }
+    Ok(pyre_object::w_list_new(
+        iter_slots
+            .into_iter()
+            .map(|slot| unsafe { pyre_object::gc_roots::shadow_stack_get(slot) })
+            .collect(),
+    ))
+}
+
+#[inline(never)]
+#[majit_macros::look_inside_iff(build_iterators_from_args_iff)]
+pub(crate) fn build_iterators_from_args(
+    args_w: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    let n = args_w.len();
+    if n == 0 {
+        return Ok(pyre_object::w_list_make_empty());
+    }
+    if n == 1 {
+        let mut a = args_w[0];
+        let it = pyre_object::with_roots!(a => crate::baseobjspace::iter(a))?;
+        return Ok(pyre_object::w_list_from_object_items(&[it]));
+    }
+    if n == 2 {
+        let mut a = args_w[0];
+        let mut b = args_w[1];
+        let mut it0 = pyre_object::with_roots!(a, b => crate::baseobjspace::iter(a))?;
+        let it1 = pyre_object::with_roots!(it0, b => crate::baseobjspace::iter(b))?;
+        return Ok(pyre_object::w_list_new_two(it0, it1));
+    }
+    build_iterators_from_args_many(args_w)
 }
 
 /// `zip(*iterables, strict=False)` — `functional.py W_Zip___new__`.
@@ -23452,34 +23481,28 @@ pub(crate) fn builtin_zip(
         })
         .transpose()?
         .unwrap_or(false);
-    if w_subtype.is_null() && iterables.len() == 2 && !strict {
-        let w_a = unsafe { pyre_object::gc_roots::shadow_stack_get(args_base) };
-        let w_b = unsafe { pyre_object::gc_roots::shadow_stack_get(args_base + 1) };
-        if !w_a.is_null()
-            && !w_b.is_null()
-            && unsafe { std::ptr::eq((*w_a).ob_type, &pyre_object::TUPLE_TYPE) }
-            && unsafe { std::ptr::eq((*w_b).ob_type, &pyre_object::TUPLE_TYPE) }
-        {
-            return Ok(w_zip_new_two(w_a, w_b));
-        }
+    // `functional.py W_Zip.__init__` — `self.iterators_w = build_iterators_from_args(space, args_w)`.
+    // Allocate-after-iterators: `try_gc_write_barrier_managed` is
+    // `dont_look_inside`, so allocate-first (`W_Zip___new__`) then a
+    // setfield of `iterators_w` residualizes a CallMayForceR in the
+    // constructor descent. `w_zip_allocate` fills the field at malloc
+    // (`fuse_boxing_alloc` → `new_with_vtable`), the `_int_add` /
+    // `w_range_allocate` shape. `pin_root` can keep a pre-allocated
+    // instance alive; that is not the blocker.
+    let n = iterables.len();
+    let mut args_w = Vec::with_capacity(n);
+    for index in 0..n {
+        args_w.push(unsafe { pyre_object::gc_roots::shadow_stack_get(args_base + index) });
     }
-    // `functional.py build_iterators_from_args` — `iter()` each input.
-    let mut iter_slots = Vec::with_capacity(iterables.len());
-    for index in 0..iterables.len() {
-        let w_iter = crate::baseobjspace::iter(unsafe {
-            pyre_object::gc_roots::shadow_stack_get(args_base + index)
-        })?;
-        let _ = pyre_object::gc_roots::pin_root(w_iter);
-        iter_slots.push(pyre_object::gc_roots::shadow_stack_len() - 1);
-    }
-    let w_iterators = pyre_object::w_list_new(
-        iter_slots
-            .into_iter()
-            .map(|slot| unsafe { pyre_object::gc_roots::shadow_stack_get(slot) })
-            .collect(),
-    );
+    let w_iterators = build_iterators_from_args(&args_w)?;
     let _ = pyre_object::gc_roots::pin_root(w_iterators);
     let iterators_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    if pyre_object::gc_roots::shadow_stack_get(subtype_slot).is_null() {
+        return Ok(pyre_object::w_zip_allocate(
+            unsafe { pyre_object::gc_roots::shadow_stack_get(iterators_slot) },
+            strict,
+        ));
+    }
     Ok(pyre_object::functional::w_zip_new(
         unsafe { pyre_object::gc_roots::shadow_stack_get(iterators_slot) },
         strict,

@@ -5517,6 +5517,14 @@ fn may_force_needs_helper_frame_resume<Sym: WalkSym>(
         // not fail and the call can be recorded.
         && !records_inside_transparent_helper(addr)
         && !pyre_interpreter::is_rewindable_root_bracket_residual(addr as usize)
+        // `pyerror_to_exc_object` / fused `pyerror_*_to_exc_object` are
+        // `dont_look_inside`, so the graph is top (`EF_RANDOM_EFFECTS`)
+        // and the opcode is may-force. They materialise a
+        // `W_BaseException` (`error.py OperationError.get_w_value`); they
+        // do not call back into Python, so `GUARD_NOT_FORCED` cannot fail.
+        // Leaving them in this gate refuses the descent the residual
+        // exists to keep (`EXC_MATERIALIZE_FNADDRS`).
+        && !is_rewindable_exc_materialize_residual(addr)
         // `do_residual_call` runs `executor.execute_varargs` on
         // `call_external_function` (`ccall_*`), then
         // `direct_call_release_gil` records `CALL_RELEASE_GIL_*`
@@ -11589,11 +11597,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         return Ok((outcome, op.next_pc));
     }
 
-    // An exact `zip(T1, T2)` records `W_Zip___new__` (`ZIP_NEW_TWO_DESCENT`)
-    // with the two iterable boxes. The leaf applies `space.iter` as
-    // `W_FastTupleIterObject` and `build_iterators_from_args`. Not a
-    // spec-fold row — HelperDescent, the RANGE_NEW twin.
-    // `HelperReturn::CallResult` like GET_ITER / RANGE_NEW.
+    // An exact `zip(...)` with a constant nargs <= 2 records
+    // `W_Zip___new__` / `build_iterators_from_args` (`ZIP_NEW_DESCENT`).
+    // The leaf is the generic `space.iter` loop; `w_zip_allocate` boxes
+    // the instance. Not a spec-fold row — HelperDescent, the RANGE_NEW
+    // twin. `HelperReturn::CallResult` like GET_ITER / RANGE_NEW.
     if ctx.is_authoritative_executor
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
