@@ -5810,7 +5810,7 @@ pub(crate) fn zip_iter_method(args: &[PyObjectRef]) -> PyResult {
 }
 
 /// `functional.py W_Zip.next_w`. FOR_ITER calls [`zip_two_tuple_next`] as
-/// a residual; the body is not descended.
+/// a residual; `ZIP_NEXT_DESCENT` walks that body.
 pub(crate) fn zip_next_method(args: &[PyObjectRef]) -> PyResult {
     zip_next_w(zip_receiver(args, "__next__")?)
 }
@@ -20610,16 +20610,30 @@ unsafe fn tuple_iter_descr_next_other(obj: PyObjectRef) -> PyObjectRef {
     }
 }
 
+/// Exact Object-strategy list: `W_Zip.next_w` reads `len(iterators_w)`
+/// then branches. Subclass lists and every other strategy stay on
+/// `zip_two_tuple_next_other`.
+#[inline(always)]
+unsafe fn zip_exact_object_list(iterators: PyObjectRef) -> bool {
+    if iterators.is_null() || !std::ptr::eq((*iterators).ob_type, &pyre_object::LIST_TYPE) {
+        return false;
+    }
+    let list = &*(iterators as *const pyre_object::W_ListObject);
+    list.strategy == pyre_object::ListStrategy::Object
+}
+
 /// Exact object-strategy list of two iterators: `W_Zip.next_w`'s
 /// `length == 2` arm. Subclass lists and every other strategy stay on
 /// `zip_two_tuple_next_other`.
 #[inline(always)]
 unsafe fn zip_two_exact_object_list(iterators: PyObjectRef) -> bool {
-    if iterators.is_null() || !std::ptr::eq((*iterators).ob_type, &pyre_object::LIST_TYPE) {
-        return false;
-    }
-    let list = &*(iterators as *const pyre_object::W_ListObject);
-    list.strategy == pyre_object::ListStrategy::Object && list.length_relaxed() == 2
+    zip_exact_object_list(iterators)
+        && (*(iterators as *const pyre_object::W_ListObject)).length_relaxed() == 2
+}
+
+#[inline(always)]
+unsafe fn zip_object_list_len(iterators: PyObjectRef) -> usize {
+    (*(iterators as *const pyre_object::W_ListObject)).length_relaxed()
 }
 
 #[inline(always)]
@@ -20652,21 +20666,25 @@ unsafe fn tuple_exact_cursor_exhausted(it: PyObjectRef) -> bool {
     (index as u64) >= (pyre_object::w_tuple_len(seq) as u64)
 }
 
-/// `functional.py` `W_Zip.next_w` recordable leaf: length==2 over two
-/// `W_FastTupleIterObject` cursors on `W_TupleObject` is two
-/// `tuple_iter_descr_next` calls plus `w_specialised_tuple_oo_new`
-/// (`space.newtuple2`). Every other shape goes to
-/// `zip_two_tuple_next_other`. FOR_ITER calls this body as a residual;
-/// `zip_next_w` uses it through `zip_two_tuple_fast_pyresult`.
+/// `functional.py` `W_Zip.next_w` recordable leaf. Arm selection is
+/// `len(iterators_w)` as in `next_w`: length==1 is one
+/// `tuple_iter_descr_next` plus `w_tuple_new_one` (`space.newtuple([w])`);
+/// length==2 is two `tuple_iter_descr_next` calls plus
+/// `w_specialised_tuple_oo_new` (`space.newtuple2`). Length 1 has no
+/// strict handling: inner StopIteration propagates. Every other shape
+/// goes to `zip_two_tuple_next_other`. FOR_ITER calls this body as a
+/// residual; `zip_next_w` uses the length==2 arm through
+/// `zip_two_tuple_fast_pyresult`.
 unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
     // Same pin as `zip_two_tuple_next_other`: the first item stays live
-    // across the second `next`, and `w_specialised_tuple_oo_new` allocates.
-    // Own RootScope and `shadow_stack_len` captured before each pin
-    // (`binary_slice_values_inner` / `eval_slice_index`) so
-    // `shadow_stack_erase` can scalar-replace the pins. Extra pins live
-    // in nested scopes so every merge is at one depth. `iterators` is
-    // a `getfield` then `getarrayitem` (`ll_list_obj_getitem_fast`)
-    // before the first collecting call, so it is not pinned.
+    // across the second `next`, and `w_specialised_tuple_oo_new` /
+    // `w_tuple_new_one` allocate. Own RootScope and `shadow_stack_len`
+    // captured before each pin (`binary_slice_values_inner` /
+    // `eval_slice_index`) so `shadow_stack_erase` can scalar-replace the
+    // pins. Extra pins live in nested scopes so every merge is at one
+    // depth. `iterators` is a `getfield` then `getarrayitem`
+    // (`ll_list_obj_getitem_fast`) before the first collecting call, so
+    // it is not pinned.
     let _roots = pyre_object::gc_roots::push_roots();
     let zip_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(zip_obj);
@@ -20677,50 +20695,73 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
         let iterators = pyre_object::functional::w_zip_get_iterators(
             pyre_object::gc_roots::shadow_stack_get(zip_slot),
         );
-        if !zip_two_exact_object_list(iterators) {
+        if !zip_exact_object_list(iterators) {
             zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
         } else {
-            let it0 = zip_object_list_item(iterators, 0);
-            let it1 = zip_object_list_item(iterators, 1);
-            if !pyre_object::is_tuple_iter(it0) || !pyre_object::is_tuple_iter(it1) {
-                zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
-            } else {
-                let _cursors = pyre_object::gc_roots::push_roots();
-                let it0_slot = pyre_object::gc_roots::pin_roots(&[it0, it1]);
-                let it1_slot = it0_slot + 1;
-                // Progress is a local fact of which call returned: the field
-                // store is recorded, and the strict arms below do not re-read it.
-                pyre_object::functional::w_zip_set_iteration_progress(
-                    pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                    0,
-                );
-                let a = tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it0_slot));
-                if a.is_null() {
-                    zip_two_tuple_first_stopped(
-                        pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                        pyre_object::gc_roots::shadow_stack_get(it1_slot),
-                    )
+            let length = zip_object_list_len(iterators);
+            if length == 1 {
+                let it0 = zip_object_list_item(iterators, 0);
+                if !pyre_object::is_tuple_iter(it0) {
+                    zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
                 } else {
-                    let _item = pyre_object::gc_roots::push_roots();
-                    let a_slot = pyre_object::gc_roots::shadow_stack_len();
-                    let _ = pyre_object::gc_roots::pin_root(a);
-                    pyre_object::functional::w_zip_set_iteration_progress(
-                        pyre_object::gc_roots::shadow_stack_get(zip_slot),
-                        1,
-                    );
-                    let b =
-                        tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it1_slot));
-                    if b.is_null() {
-                        zip_two_tuple_second_stopped(pyre_object::gc_roots::shadow_stack_get(
-                            zip_slot,
-                        ))
+                    let _cursor = pyre_object::gc_roots::push_roots();
+                    let it0_slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = pyre_object::gc_roots::pin_root(it0);
+                    let a =
+                        tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it0_slot));
+                    if a.is_null() {
+                        PY_NULL
                     } else {
-                        pyre_object::w_specialised_tuple_oo_new(
-                            pyre_object::gc_roots::shadow_stack_get(a_slot),
-                            b,
-                        )
+                        pyre_object::w_tuple_new_one(a)
                     }
                 }
+            } else if length == 2 {
+                let it0 = zip_object_list_item(iterators, 0);
+                let it1 = zip_object_list_item(iterators, 1);
+                if !pyre_object::is_tuple_iter(it0) || !pyre_object::is_tuple_iter(it1) {
+                    zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
+                } else {
+                    let _cursors = pyre_object::gc_roots::push_roots();
+                    let it0_slot = pyre_object::gc_roots::pin_roots(&[it0, it1]);
+                    let it1_slot = it0_slot + 1;
+                    // Progress is a local fact of which call returned: the field
+                    // store is recorded, and the strict arms below do not re-read it.
+                    pyre_object::functional::w_zip_set_iteration_progress(
+                        pyre_object::gc_roots::shadow_stack_get(zip_slot),
+                        0,
+                    );
+                    let a =
+                        tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(it0_slot));
+                    if a.is_null() {
+                        zip_two_tuple_first_stopped(
+                            pyre_object::gc_roots::shadow_stack_get(zip_slot),
+                            pyre_object::gc_roots::shadow_stack_get(it1_slot),
+                        )
+                    } else {
+                        let _item = pyre_object::gc_roots::push_roots();
+                        let a_slot = pyre_object::gc_roots::shadow_stack_len();
+                        let _ = pyre_object::gc_roots::pin_root(a);
+                        pyre_object::functional::w_zip_set_iteration_progress(
+                            pyre_object::gc_roots::shadow_stack_get(zip_slot),
+                            1,
+                        );
+                        let b = tuple_iter_descr_next(pyre_object::gc_roots::shadow_stack_get(
+                            it1_slot,
+                        ));
+                        if b.is_null() {
+                            zip_two_tuple_second_stopped(pyre_object::gc_roots::shadow_stack_get(
+                                zip_slot,
+                            ))
+                        } else {
+                            pyre_object::w_specialised_tuple_oo_new(
+                                pyre_object::gc_roots::shadow_stack_get(a_slot),
+                                b,
+                            )
+                        }
+                    }
+                }
+            } else {
+                zip_two_tuple_next_other(pyre_object::gc_roots::shadow_stack_get(zip_slot))
             }
         }
     }
