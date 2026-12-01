@@ -8379,7 +8379,9 @@ impl OptContext {
             a0.const_value().is_some().then(|| a0.clone())
         });
         if let Some(arg0) = const_arg0 {
-            let parent_descr = op.with_field_descr(|fd| fd.get_parent_descr()).flatten();
+            let parent_descr = op
+                .with_field_descr(|fd| fd.get_parent_descr().cloned())
+                .flatten();
             if let Some(info) = self.get_const_info_mut_box(&arg0, parent_descr.clone()) {
                 if let Some(parent) = parent_descr {
                     info.init_fields(parent, field_idx as usize);
@@ -8405,7 +8407,9 @@ impl OptContext {
         // info.py AbstractStructPtrInfo.setfield: mutate `_fields`
         // in the PtrInfo object stored in the operand's `_forwarded` slot.
         // PyPy has the same single-object behavior via `box._forwarded`.
-        let parent_descr = op.with_field_descr(|fd| fd.get_parent_descr()).flatten();
+        let parent_descr = op
+            .with_field_descr(|fd| fd.get_parent_descr().cloned())
+            .flatten();
         self.with_ensured_ptr_info_arg0(op, |mut handle| {
             if let Some(mut pi) = handle.as_mut() {
                 if is_header_word && pi.is_virtual() {
@@ -8722,7 +8726,7 @@ impl OptContext {
                 // info.py init_fields(parent_descr, index) sets self.descr
                 // and pre-allocates _fields by parent slot count.
                 new_info.init_fields(
-                    parent_descr,
+                    parent_descr.clone(),
                     crate::optimizeopt::virtualize::parent_list_slot(field_descr) as usize,
                 );
                 new_info
@@ -10764,8 +10768,8 @@ mod ensure_ptr_info_arg0_tests {
         fn index_in_parent(&self) -> usize {
             0
         }
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(self.parent.clone())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
     }
 
@@ -11321,8 +11325,8 @@ mod rd_virtual_info_builder_tests {
             self.name
         }
 
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(self.parent.clone())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
     }
 

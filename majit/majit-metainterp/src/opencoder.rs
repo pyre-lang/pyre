@@ -205,6 +205,7 @@ impl TraceOpsBuf {
         *self = next;
     }
 
+    #[inline(always)]
     fn addr(&self) -> *mut u8 {
         if let Some(guard) = &self.root {
             guard.get().0 as *mut u8
@@ -213,14 +214,17 @@ impl TraceOpsBuf {
         }
     }
 
+    #[inline(always)]
     fn chars(&self) -> *mut u8 {
         unsafe { self.addr().add(TRACE_OPS_CHARS) }
     }
 
+    #[inline(always)]
     fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.chars(), self.len) }
     }
 
+    #[inline(always)]
     fn bytes_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.chars(), self.len) }
     }
@@ -324,22 +328,21 @@ pub fn encode_varint_signed(buf: &mut Vec<u8>, value: i64) {
     }
 }
 
-/// opencoder.py decode_varint_signed. Returns (value, bytes_consumed).
+/// opencoder.py decode_varint_signed. Returns (value, index after the varint).
 #[inline(always)] // opencoder.py decode_varint_signed: @always_inline.
-pub fn decode_varint_signed(buf: &[u8]) -> (i64, usize) {
-    let byte0 = buf[0];
-    let byte1 = buf[1];
+pub fn decode_varint_signed(buf: &[u8], mut index: usize) -> (i64, usize) {
+    let byte0 = buf[index];
+    let byte1 = buf[index + 1];
     let mut res: i64 = ((byte0 & 0b0111_1111) as i64) | ((byte1 as i64) << 7);
     let mut shift: u32 = 15;
-    let mut index: usize = 2;
+    index += 2;
     let mut lastbyte = byte1;
     if byte0 & 0b1000_0000 != 0 {
         let byte2 = buf[index];
-        let byte3 = buf[index + 1];
-        res |= ((byte2 as i64) << 15) | ((byte3 as i64) << 23);
+        lastbyte = buf[index + 1];
+        res |= ((byte2 as i64) << 15) | ((lastbyte as i64) << 23);
         shift = 31;
         index += 2;
-        lastbyte = byte3;
     }
     // sign-extend: top bit of the last written byte is the sign bit.
     res |= -i64::from(lastbyte & 0b1000_0000 != 0) << shift;
@@ -407,7 +410,7 @@ pub fn varint_only_decode(buf: &[u8], index: usize, skip: usize) -> i64 {
     } else {
         index
     };
-    decode_varint_signed(&buf[start..]).0
+    decode_varint_signed(buf, start).0
 }
 
 #[inline]
@@ -981,6 +984,11 @@ pub(crate) struct ByteTraceIter<'a> {
     /// Enclosing trace buffer — source of `_ops`, `_refs`, `_bigints`,
     /// `_floats`, `_descrs`, `metainterp_sd.all_descrs`.
     pub trace: &'a TraceRecordBuffer,
+    /// Snapshot of `metainterp_sd.all_descrs` for this walk.
+    /// opencoder.py TraceIterator.next: `descr =
+    /// self.metainterp_sd.all_descrs[descr_index - 1]`; the snapshot
+    /// covers every index below `trace.all_descr_len`.
+    all_descrs: std::sync::Arc<Vec<majit_ir::DescrRef>>,
     /// opencoder.py:255 `self._cache` — raw trace position → fresh
     /// per-iteration producer `Operand`, mirroring
     /// `TraceIterator::_cache`. A later TAGBOX arg resolves through
@@ -1066,6 +1074,7 @@ impl<'a> ByteTraceIter<'a> {
         }
         ByteTraceIter {
             trace,
+            all_descrs: std::sync::Arc::clone(&*trace.metainterp_sd.all_descrs().lock()),
             _cache,
             inputargs,
             start,
@@ -1130,6 +1139,7 @@ impl<'a> ByteTraceIter<'a> {
         }
         ByteTraceIter {
             trace,
+            all_descrs: std::sync::Arc::clone(&*trace.metainterp_sd.all_descrs().lock()),
             _cache,
             inputargs,
             start,
@@ -1158,8 +1168,9 @@ impl<'a> ByteTraceIter<'a> {
     /// `trace._ops` at `self.pos`.  Shares the wire format with
     /// `TraceRecordBuffer::append_int`.
     fn _next(&mut self) -> i64 {
-        let (v, consumed) = decode_varint_signed(&self.trace.ops_bytes()[self.pos..]);
-        self.pos += consumed;
+        // opencoder.py TraceIterator._next: b = self.trace._ops; index = self.pos
+        let (v, index) = decode_varint_signed(self.trace.ops_bytes(), self.pos);
+        self.pos = index;
         v
     }
 
@@ -1247,16 +1258,29 @@ impl<'a> Iterator for ByteTraceIter<'a> {
         let opcode = OpCode::from_u16(opnum as u16)
             .unwrap_or_else(|| panic!("ByteTraceIter: unknown opnum {}", opnum));
         // opencoder.py `argnum = oparity[opnum]; if argnum == -1: argnum = self._next()`.
-        let arity = match opcode.arity() {
+        let opcode_arity = opcode.arity();
+        let arity = match opcode_arity {
             Some(n) => n as usize,
             // opencoder.py variable-arity path: `argnum = self._next()`.
             None => self._next() as usize,
         };
-        // opencoder.py — read `argnum` tagged args and untag.
-        let mut args: majit_ir::resoperation::OpArgVec = smallvec::SmallVec::new();
-        for _ in 0..arity {
-            let tagged = self._next();
-            args.push(self._untag(tagged));
+        // opencoder.py TraceIterator.next: `0 <= oparity[opnum] <= 3`
+        // builds `res = cls()` and `res.setarg(i, ...)`; a list only
+        // for variable arity (`oparity == -1`) and arity > 3.
+        let mut stack_args = [Operand::none(), Operand::none(), Operand::none()];
+        let mut var_args: Option<majit_ir::resoperation::OpArgVec> = None;
+        if matches!(opcode_arity, Some(n) if n <= 3) {
+            for i in 0..arity {
+                let tagged = self._next();
+                stack_args[i] = self._untag(tagged);
+            }
+        } else {
+            let mut args: majit_ir::resoperation::OpArgVec = smallvec::SmallVec::new();
+            for _ in 0..arity {
+                let tagged = self._next();
+                args.push(self._untag(tagged));
+            }
+            var_args = Some(args);
         }
         // opencoder.py __init__ `opwithdescr` branch.  Guards thread the
         // snapshot index into `rd_resume_position` but emit `descr=None`
@@ -1279,8 +1303,11 @@ impl<'a> Iterator for ByteTraceIter<'a> {
                 // live length — see `Trace::all_descr_len`.
                 let all_descr_len = self.trace.all_descr_len as i64;
                 if descr_index < all_descr_len + 1 {
-                    let all_descrs = self.trace.metainterp_sd.all_descrs().lock();
-                    Some(all_descrs[(descr_index - 1) as usize].clone())
+                    // opencoder.py TraceIterator.next: descr =
+                    // self.metainterp_sd.all_descrs[descr_index - 1]; the snapshot
+                    // covers every index below `trace.all_descr_len`.
+                    debug_assert!((descr_index - 1) < self.all_descrs.len() as i64);
+                    Some(self.all_descrs[(descr_index - 1) as usize].clone())
                 } else {
                     Some(
                         self.trace._descrs[(descr_index - all_descr_len - 1) as usize]
@@ -1300,9 +1327,11 @@ impl<'a> Iterator for ByteTraceIter<'a> {
         // already bound producers (`_untag` → `_get` bound `Operand::Op` /
         // `Operand::InputArg` / inline const), so building the op binds
         // each arg to its producer directly.
-        let op = match descr {
-            Some(d) => majit_ir::Op::with_descr(opcode, &args, d),
-            None => majit_ir::Op::new(opcode, &args),
+        let op = match (descr, var_args.as_ref()) {
+            (Some(d), Some(args)) => majit_ir::Op::with_descr(opcode, args, d),
+            (None, Some(args)) => majit_ir::Op::new(opcode, args),
+            (Some(d), None) => majit_ir::Op::with_descr(opcode, &stack_args[..arity], d),
+            (None, None) => majit_ir::Op::new(opcode, &stack_args[..arity]),
         };
         op.set_rd_resume_position(rd_resume_position);
         // opencoder.py:373-374 `cls = opclasses[opnum]; res = cls()` —
@@ -1385,10 +1414,10 @@ impl<'a> BoxArrayIter<'a> {
             };
         }
         let pos = array_idx as usize;
-        let (length, consumed) = decode_varint_signed(&data[pos..]);
+        let (length, index) = decode_varint_signed(data, pos);
         Self {
             data,
-            pos: pos + consumed,
+            pos: index,
             remaining: length,
             total_length: length,
         }
@@ -1408,8 +1437,8 @@ impl<'a> Iterator for BoxArrayIter<'a> {
         if self.remaining <= 0 {
             return None;
         }
-        let (tagged, consumed) = decode_varint_signed(&self.data[self.pos..]);
-        self.pos += consumed;
+        let (tagged, position) = decode_varint_signed(self.data, self.pos);
+        self.pos = position;
         self.remaining -= 1;
         Some(tagged)
     }
@@ -1444,11 +1473,9 @@ pub struct TopDownSnapshotIterator<'a> {
 impl<'a> TopDownSnapshotIterator<'a> {
     /// opencoder.py TopDownSnapshotIterator.__init__.
     pub fn new(snapshot_data: &'a [u8], snapshot_index: usize) -> Self {
-        let mut p = snapshot_index;
-        let (vable, c) = decode_varint_signed(&snapshot_data[p..]);
-        p += c;
-        let (vref, c) = decode_varint_signed(&snapshot_data[p..]);
-        p += c;
+        let p = snapshot_index;
+        let (vable, p) = decode_varint_signed(snapshot_data, p);
+        let (vref, p) = decode_varint_signed(snapshot_data, p);
         Self {
             snapshot_data,
             vable_array_index: vable,
@@ -1492,10 +1519,9 @@ impl<'a> TopDownSnapshotIterator<'a> {
     /// `jitcode` varint (the same coordinate yielded by the iterator
     /// and passed through `iter_array`).
     pub fn unpack_jitcode_pc(&self, snapshot_index: usize) -> (i64, i64) {
-        let mut p = snapshot_index;
-        let (jitcode_index, c) = decode_varint_signed(&self.snapshot_data[p..]);
-        p += c;
-        let (pc, _) = decode_varint_signed(&self.snapshot_data[p..]);
+        let p = snapshot_index;
+        let (jitcode_index, p) = decode_varint_signed(self.snapshot_data, p);
+        let (pc, _) = decode_varint_signed(self.snapshot_data, p);
         (jitcode_index, pc)
     }
 
@@ -1523,7 +1549,7 @@ impl<'a> Iterator for TopDownSnapshotIterator<'a> {
         //   prev = self.decode_snapshot_int()
         //   if prev == SNAPSHOT_PREV_COMES_NEXT: prev = self._index
         let after_array = skip_varint_signed(self.snapshot_data, res, 3);
-        let (prev, consumed) = decode_varint_signed(&self.snapshot_data[after_array..]);
+        let (prev, next) = decode_varint_signed(self.snapshot_data, after_array);
         debug_assert!(
             prev as i32 != SNAPSHOT_PREV_NEEDS_PATCHING,
             "snapshot chain contains unpatched NEEDS_PATCHING sentinel"
@@ -1533,7 +1559,7 @@ impl<'a> Iterator for TopDownSnapshotIterator<'a> {
                 self.done = true;
                 res
             }
-            SNAPSHOT_PREV_COMES_NEXT => after_array + consumed,
+            SNAPSHOT_PREV_COMES_NEXT => next,
             _ => prev as usize,
         };
         self.current = next_cursor;
@@ -2137,21 +2163,28 @@ impl Trace {
         } else {
             0
         };
-        // Re-read after `_double_ops`. The writes below do not allocate.
-        let buf = self._ops.bytes_mut();
+        // SAFETY: the loop above guarantees 4 writable bytes; no allocation
+        // happens between taking the pointer and the last write, so a moving
+        // collection cannot relocate the buffer. `opencoder.py`
+        // `Trace.append_int` holds `ops = self._ops; pos = self._pos` the
+        // same way.
+        debug_assert!(self._pos + 4 <= self._ops.len);
+        let ptr = self._ops.chars();
         let mut pos = self._pos;
-        buf[pos] = ((v & 0b0111_1111) as u8) | flag;
-        pos += 1;
-        v >>= 7;
-        buf[pos] = (v & 0xff) as u8;
-        pos += 1;
-        if flag != 0 {
-            v >>= 8;
+        unsafe {
+            *ptr.add(pos) = ((v & 0b0111_1111) as u8) | flag;
             pos += 1;
-            buf[pos - 1] = (v & 0xff) as u8;
-            v >>= 8;
-            buf[pos] = (v & 0xff) as u8;
+            v >>= 7;
+            *ptr.add(pos) = (v & 0xff) as u8;
             pos += 1;
+            if flag != 0 {
+                v >>= 8;
+                pos += 1;
+                *ptr.add(pos - 1) = (v & 0xff) as u8;
+                v >>= 8;
+                *ptr.add(pos) = (v & 0xff) as u8;
+                pos += 1;
+            }
         }
         self._pos = pos;
     }
@@ -2996,19 +3029,19 @@ impl Trace {
             let arity = match opcode.arity() {
                 Some(n) => n as usize,
                 None => {
-                    let (v, n) = decode_varint_signed(&ops[pos..]);
-                    pos += n;
+                    let (v, n) = decode_varint_signed(ops, pos);
+                    pos = n;
                     v as usize
                 }
             };
             let args_pos = pos;
             for _ in 0..arity {
-                let (_, n) = decode_varint_signed(&ops[pos..]);
-                pos += n;
+                let (_, n) = decode_varint_signed(ops, pos);
+                pos = n;
             }
             let descr_index = if opcode.has_descr() {
-                let (idx, n) = decode_varint_signed(&ops[pos..]);
-                pos += n;
+                let (idx, n) = decode_varint_signed(ops, pos);
+                pos = n;
                 idx
             } else {
                 0
@@ -3032,10 +3065,10 @@ impl Trace {
     pub(crate) fn encoded_arg_at(ops: &[u8], args_pos: usize, i: usize) -> i64 {
         let mut pos = args_pos;
         for _ in 0..i {
-            let (_, n) = decode_varint_signed(&ops[pos..]);
-            pos += n;
+            let (_, n) = decode_varint_signed(ops, pos);
+            pos = n;
         }
-        decode_varint_signed(&ops[pos..]).0
+        decode_varint_signed(ops, pos).0
     }
 
     /// Overwrite a descr varint in the middle of `_ops`. A 2-byte
@@ -3046,7 +3079,8 @@ impl Trace {
             self.tag_overflow = true;
             value = 0;
         }
-        let (_, old_len) = decode_varint_signed(&self.ops_bytes()[descr_pos..]);
+        let (_, old_end) = decode_varint_signed(self.ops_bytes(), descr_pos);
+        let old_len = old_end - descr_pos;
         let (encoded, new_len) = encode_varint_signed_array(value);
         if new_len != old_len {
             let tail = descr_pos + old_len;
@@ -3441,15 +3475,15 @@ impl Trace {
             let argnum = match opcode.arity() {
                 Some(n) => n as usize,
                 None => {
-                    let (n, consumed) = decode_varint_signed(&self.ops_bytes()[p..]);
-                    p += consumed;
+                    let (n, next) = decode_varint_signed(self.ops_bytes(), p);
+                    p = next;
                     n as usize
                 }
             };
             // opencoder.py:346-350 — TAGBOX args set liveranges[v] = index.
             for _ in 0..argnum {
-                let (tagged, consumed) = decode_varint_signed(&self.ops_bytes()[p..]);
-                p += consumed;
+                let (tagged, next) = decode_varint_signed(self.ops_bytes(), p);
+                p = next;
                 let (tag, v) = untag(tagged as u32);
                 if tag == TAGBOX {
                     let idx = v as usize;
@@ -3465,8 +3499,8 @@ impl Trace {
             }
             // opencoder.py:353-357 — guards drive the snapshot walk.
             if opcode.has_descr() {
-                let (descr_index, consumed) = decode_varint_signed(&self.ops_bytes()[p..]);
-                p += consumed;
+                let (descr_index, next) = decode_varint_signed(self.ops_bytes(), p);
+                p = next;
                 if opcode.is_guard() {
                     update_liveranges(
                         &self._snapshot_data,
@@ -3830,7 +3864,7 @@ mod tests {
         for &val in &values {
             let mut buf = Vec::new();
             encode_varint_signed(&mut buf, val);
-            let (decoded, _consumed) = decode_varint_signed(&buf);
+            let (decoded, _consumed) = decode_varint_signed(&buf, 0);
             assert_eq!(decoded, val, "signed varint roundtrip failed for {val}");
         }
     }
@@ -4910,7 +4944,7 @@ mod tests {
         // The guard's trailing 2 zero bytes should have been replaced
         // with `s` (which fits in 2 bytes since it's 0 here).
         assert_eq!(buf._pos, pos_after_guard);
-        let (decoded, _) = decode_varint_signed(&buf.ops_bytes()[pos_after_guard - 2..]);
+        let (decoded, _) = decode_varint_signed(buf.ops_bytes(), pos_after_guard - 2);
         assert_eq!(decoded, s, "guard descr slot not patched to snapshot index");
     }
 
@@ -4943,7 +4977,7 @@ mod tests {
         // The top snapshot's prev slot is now COMES_NEXT (-1 encodes
         // as 0x7f 0xff in the signed-varint 2-byte layout).
         // Decoding at the original offset should yield -1.
-        let (decoded, _) = decode_varint_signed(&buf._snapshot_data[n - 2..n]);
+        let (decoded, _) = decode_varint_signed(&buf._snapshot_data, n - 2);
         assert_eq!(decoded, SNAPSHOT_PREV_COMES_NEXT as i64);
     }
 
@@ -5011,9 +5045,9 @@ mod tests {
         );
         // Verify we can decode it back.
         let tail_start = pos_before_patch - 2;
-        let (decoded, consumed) = decode_varint_signed(&buf.ops_bytes()[tail_start..]);
+        let (decoded, next) = decode_varint_signed(buf.ops_bytes(), tail_start);
         assert_eq!(decoded, 42);
-        assert_eq!(consumed, 2);
+        assert_eq!(next - tail_start, 2);
 
         // Patch to a large snapshot index (requires 4 bytes).
         let mut buf2 = TraceRecordBuffer::new(1, empty_sd());
@@ -5908,19 +5942,21 @@ mod tests {
             let mut encoded = Vec::new();
             encode_varint_signed(&mut encoded, i);
             // Bare decode.
-            let (res, consumed) = decode_varint_signed(&encoded);
+            let (res, consumed) = decode_varint_signed(&encoded, 0);
             assert_eq!(res, i, "bare decode roundtrip for {i}");
             assert_eq!(consumed, encoded.len(), "consumed full encoding for {i}");
-            // Decode after an arbitrary prefix — `decode_varint_signed`
-            // operates on a slice starting at the varint, so pyre mirrors
-            // RPython's `decode_varint_signed(prefix + b, len(prefix))`
-            // by slicing off the prefix before the call.
+            // Decode after an arbitrary prefix —
+            // `decode_varint_signed(prefix + b, len(prefix))`.
             for &prefix in prefixes {
                 let mut combined = prefix.to_vec();
                 combined.extend_from_slice(&encoded);
-                let (res, consumed) = decode_varint_signed(&combined[prefix.len()..]);
+                let (res, consumed) = decode_varint_signed(&combined, prefix.len());
                 assert_eq!(res, i, "prefixed decode roundtrip for {i}");
-                assert_eq!(consumed, encoded.len(), "prefixed consumed for {i}");
+                assert_eq!(
+                    consumed,
+                    prefix.len() + encoded.len(),
+                    "prefixed consumed for {i}"
+                );
             }
         }
     }

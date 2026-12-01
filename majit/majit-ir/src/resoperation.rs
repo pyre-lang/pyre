@@ -1142,8 +1142,6 @@ impl RdVirtualInfo {
 /// after virtual materialization.
 ///
 /// Fields mirror PENDINGFIELDSTRUCT (lldescr / num / fieldnum / itemindex).
-/// `target` / `value` are the boxes `ResumeDataVirtualAdder._add_pending_fields`
-/// reads via `get_box_replacement(op.getarg(0))` / `getarg(1)`.
 #[derive(Clone, Debug)]
 pub struct GuardPendingFieldEntry {
     /// resume.py:88 `lldescr`: the field/array descriptor itself. Carries
@@ -1153,16 +1151,19 @@ pub struct GuardPendingFieldEntry {
     /// resume.py:91 `itemindex` — for SETARRAYITEM_GC the constant array
     /// index, -1 for SETFIELD_GC.
     pub item_index: i32,
-    /// Target struct/array box (`util.get_box_replacement` of the pending op's
-    /// arg 0).
+    /// Compile-time scratch: `ResumeDataVirtualAdder._add_pending_fields`
+    /// reads `get_box_replacement` of the pending op's arg 0, then clears
+    /// this to `Operand::none()`.
     pub target: Operand,
-    /// Value box being stored (`util.get_box_replacement` of the pending op's
-    /// arg 1, or arg 2 for SETARRAYITEM_GC).
+    /// Compile-time scratch: `ResumeDataVirtualAdder._add_pending_fields`
+    /// reads `get_box_replacement` of the pending op's arg 1 (arg 2 for
+    /// SETARRAYITEM_GC), then clears this to `Operand::none()`.
     pub value: Operand,
-    /// resume.py `num` — tagged target (TAGBOX/TAGCONST/TAGVIRTUAL).
-    /// Set by store_final_boxes_in_guard when resume numbering is available.
+    /// resume.py `PENDINGFIELDSTRUCT.num` — tagged target
+    /// (TAGBOX/TAGCONST/TAGVIRTUAL). Written by `_add_pending_fields`.
     pub target_tagged: i16,
-    /// resume.py `fieldnum` — tagged value (TAGBOX/TAGCONST/TAGVIRTUAL).
+    /// resume.py `PENDINGFIELDSTRUCT.fieldnum` — tagged value
+    /// (TAGBOX/TAGCONST/TAGVIRTUAL). Written by `_add_pending_fields`.
     pub value_tagged: i16,
 }
 
@@ -2759,15 +2760,22 @@ unsafe fn drop_descr_extra(lo: usize, hi: usize) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn slot_bits(w: u64) -> (usize, usize) {
     if w == 0 || is_stamp_inline(w) {
         (0, 0)
-    } else if w & SLOT_BOX_BIT != 0 {
-        let p = box_payload(w) as *const DescrWords;
-        unsafe { ((*p).lo, (*p).hi) }
     } else if is_thin_descr(w) {
         thin_to_lo_hi(w)
+    } else {
+        slot_bits_slow(w)
+    }
+}
+
+#[inline(never)]
+fn slot_bits_slow(w: u64) -> (usize, usize) {
+    if w & SLOT_BOX_BIT != 0 {
+        let p = box_payload(w) as *const DescrWords;
+        unsafe { ((*p).lo, (*p).hi) }
     } else if is_extra_inline(w) {
         (tagged_ptr(w), EXTRA_TAG)
     } else if is_both_inline(w) {

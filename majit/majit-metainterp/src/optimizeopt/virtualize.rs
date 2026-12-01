@@ -750,7 +750,7 @@ impl OptVirtualize {
         {
             ctx.with_ptr_info_mut(b, |info| {
                 if info.is_virtual() {
-                    info.init_fields(parent_descr, field_idx as usize);
+                    info.init_fields(parent_descr.clone(), field_idx as usize);
                 }
             });
         }
@@ -2662,7 +2662,7 @@ pub(crate) fn slot_holds_field(slot: &dyn FieldDescr, field: &dyn FieldDescr) ->
     };
     let same_owner = match (slot.get_parent_descr(), field.get_parent_descr()) {
         (Some(slot_parent), Some(field_parent)) => {
-            if std::sync::Arc::ptr_eq(&slot_parent, &field_parent) {
+            if std::sync::Arc::ptr_eq(slot_parent, field_parent) {
                 true
             } else {
                 let slot_key = slot_parent
@@ -2777,6 +2777,7 @@ struct VRefFieldDescr {
     index: u32,
     offset: usize,
     field_type: Type,
+    parent: DescrRef,
 }
 
 impl Descr for VRefFieldDescr {
@@ -2808,8 +2809,8 @@ impl FieldDescr for VRefFieldDescr {
         self.index as usize
     }
 
-    fn get_parent_descr(&self) -> Option<DescrRef> {
-        Some(vref_size_descr())
+    fn get_parent_descr(&self) -> Option<&DescrRef> {
+        Some(&self.parent)
     }
 }
 
@@ -2885,6 +2886,7 @@ fn build_vref_field_descr(index: u32) -> Arc<VRefFieldDescr> {
         index,
         offset,
         field_type,
+        parent: vref_size_descr(),
     })
 }
 
@@ -3072,7 +3074,7 @@ mod tests {
     }
 
     impl FieldDescr for TestPayloadFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
             None
         }
         fn index_in_parent(&self) -> usize {
@@ -3154,6 +3156,7 @@ mod tests {
     #[derive(Debug)]
     struct TestFieldDescr {
         idx: u32,
+        parent: DescrRef,
     }
 
     #[derive(Debug)]
@@ -3178,8 +3181,8 @@ mod tests {
     }
 
     impl FieldDescr for TestFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_parent_size_descr(self.idx, majit_ir::Type::Int))
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         fn index_in_parent(&self) -> usize {
             self.idx as usize
@@ -3198,13 +3201,12 @@ mod tests {
     /// Ref-typed counterpart to `TestFieldDescr`. Identical semantics
     /// except `field_type() == Type::Ref`; used by test fixtures that
     /// need a Ref-valued field (e.g. a `next` pointer in a linked
-    /// node). Both implementations override `get_parent_descr` to
-    /// return a fresh parent-backed SizeDescr each call so stale
-    /// hand-written descriptors still obey the optimizer's
-    /// "non-typeptr fields always know their parent" contract.
+    /// node). Both store the parent SizeDescr from their constructor
+    /// so `get_parent_descr` answers the same Arc each call.
     #[derive(Debug)]
     struct TestRefFieldDescr {
         idx: u32,
+        parent: DescrRef,
     }
 
     impl Descr for TestRefFieldDescr {
@@ -3217,8 +3219,8 @@ mod tests {
     }
 
     impl FieldDescr for TestRefFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_parent_size_descr(self.idx, majit_ir::Type::Ref))
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         fn offset(&self) -> usize {
             self.idx as usize * 8
@@ -3237,6 +3239,7 @@ mod tests {
     #[derive(Debug)]
     struct TestFloatFieldDescr {
         idx: u32,
+        parent: DescrRef,
     }
 
     impl Descr for TestFloatFieldDescr {
@@ -3249,8 +3252,8 @@ mod tests {
     }
 
     impl FieldDescr for TestFloatFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_parent_size_descr(self.idx, majit_ir::Type::Float))
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         fn offset(&self) -> usize {
             self.idx as usize * 8
@@ -3300,7 +3303,7 @@ mod tests {
     }
 
     impl FieldDescr for TestParentFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
             None
         }
         fn index_in_parent(&self) -> usize {
@@ -3331,6 +3334,7 @@ mod tests {
     struct MisindexedFieldDescr {
         claimed_idx: u32,
         real_offset: usize,
+        parent: DescrRef,
     }
 
     impl Descr for MisindexedFieldDescr {
@@ -3343,11 +3347,8 @@ mod tests {
     }
 
     impl FieldDescr for MisindexedFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_parent_size_descr(
-                self.claimed_idx,
-                majit_ir::Type::Int,
-            ))
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         fn index_in_parent(&self) -> usize {
             self.claimed_idx as usize
@@ -3367,6 +3368,7 @@ mod tests {
         Arc::new(MisindexedFieldDescr {
             claimed_idx,
             real_offset,
+            parent: test_parent_size_descr(claimed_idx, majit_ir::Type::Int),
         })
     }
 
@@ -3389,6 +3391,7 @@ mod tests {
     #[derive(Debug)]
     struct NarrowParentFieldDescr {
         idx: u32,
+        parent: DescrRef,
     }
 
     impl Descr for NarrowParentFieldDescr {
@@ -3401,15 +3404,8 @@ mod tests {
     }
 
     impl FieldDescr for NarrowParentFieldDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            // Deliberately NOT a SizeDescr: `TestArrayDescr` implements only
-            // `Descr::index`, so `as_size_descr()` falls through to the trait
-            // default and answers `None`. The `0xA000` tag keeps this parent's
-            // descr index clear of the bare `idx` that `size_descr`/
-            // `field_descr` mint, so nothing keyed on index can confuse them.
-            Some(Arc::new(TestArrayDescr {
-                idx: 0xA000 | self.idx,
-            }))
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         fn index_in_parent(&self) -> usize {
             self.idx as usize
@@ -3426,7 +3422,15 @@ mod tests {
     }
 
     fn narrow_parent_field_descr(idx: u32) -> DescrRef {
-        Arc::new(NarrowParentFieldDescr { idx })
+        Arc::new(NarrowParentFieldDescr {
+            idx,
+            // Deliberately NOT a SizeDescr: `TestArrayDescr` implements only
+            // `Descr::index`, so `as_size_descr()` falls through to the trait
+            // default and answers `None`. The `0xA000` tag keeps this parent's
+            // descr index clear of the bare `idx` that `size_descr`/
+            // `field_descr` mint, so nothing keyed on index can confuse them.
+            parent: Arc::new(TestArrayDescr { idx: 0xA000 | idx }),
+        })
     }
 
     fn test_parent_size_descr(idx: u32, field_type: majit_ir::Type) -> DescrRef {
@@ -3471,21 +3475,28 @@ mod tests {
     }
 
     fn field_descr(idx: u32) -> DescrRef {
-        Arc::new(TestFieldDescr { idx })
+        Arc::new(TestFieldDescr {
+            idx,
+            parent: test_parent_size_descr(idx, majit_ir::Type::Int),
+        })
     }
 
     fn ref_field_descr(idx: u32) -> DescrRef {
         // ensure_ptr_info_arg0 (`optimizeopt/mod.rs`) requires field descrs flowing
         // into GETFIELD/SETFIELD to carry a parent_descr backreference per
         // optimizer.py. TestRefFieldDescr mirrors TestFieldDescr but
-        // for Ref-typed slots, returning a fresh parent SizeDescr on each
-        // `get_parent_descr()` call so the test doesn't need to keep a
-        // Weak parent alive across the test body.
-        Arc::new(TestRefFieldDescr { idx })
+        // for Ref-typed slots.
+        Arc::new(TestRefFieldDescr {
+            idx,
+            parent: test_parent_size_descr(idx, majit_ir::Type::Ref),
+        })
     }
 
     fn float_field_descr(idx: u32) -> DescrRef {
-        Arc::new(TestFloatFieldDescr { idx })
+        Arc::new(TestFloatFieldDescr {
+            idx,
+            parent: test_parent_size_descr(idx, majit_ir::Type::Float),
+        })
     }
 
     fn array_descr(idx: u32) -> DescrRef {
@@ -6002,9 +6013,10 @@ mod tests {
             "force_box must emit SETFIELD_GC in all_fielddescrs order: {:?}",
             result.iter().map(|op| op.opcode).collect::<Vec<_>>()
         );
-        let parent = stores[1]
-            .getdescr()
-            .and_then(|d| d.as_field_descr().and_then(|f| f.get_parent_descr()));
+        let parent = stores[1].getdescr().and_then(|d| {
+            d.as_field_descr()
+                .and_then(|f| f.get_parent_descr().cloned())
+        });
         assert!(
             parent.is_some_and(|p| std::sync::Arc::ptr_eq(
                 &p,

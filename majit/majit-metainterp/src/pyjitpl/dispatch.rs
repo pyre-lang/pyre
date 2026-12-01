@@ -7050,6 +7050,7 @@ mod tests {
             .expect("field descr")
             .get_parent_descr()
             .expect("field descr must carry a parent")
+            .clone()
     }
 
     fn parent_is_immutable(descr: &majit_ir::DescrRef) -> bool {
@@ -7281,7 +7282,7 @@ mod tests {
         );
         let raw_parent: majit_ir::DescrRef = raw.size_descr.clone();
         assert!(
-            std::sync::Arc::ptr_eq(&raw_parent, &parent),
+            std::sync::Arc::ptr_eq(&raw_parent, parent),
             "the jitcode reconstruction must keep the cached SizeDescr Arc"
         );
     }

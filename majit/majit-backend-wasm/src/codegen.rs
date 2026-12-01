@@ -17,7 +17,7 @@ use std::sync::Arc;
 use majit_backend::BackendError;
 use majit_gc::header::{GcHeader, TYPE_ID_MASK};
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, InputArgRc, Op, OpCode, OpRef, Type};
+use majit_ir::{InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
     FunctionSection, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemoryType,
@@ -4819,6 +4819,17 @@ pub struct ModuleBuildInputs {
     /// These are the post-intern operations.  Re-interning them would lose the
     /// already allocated GC-table base encoded by `gc_table_base`.
     pub ops: Vec<Op>,
+    /// Producers named by `ops`' args and fail args. The stored `ops` are
+    /// `Op::clone`s whose args still name the original producer objects;
+    /// this list keeps those objects alive for re-emission without relying
+    /// on `Operand`'s strong count (the analog of the trace boxes staying
+    /// reachable from the retained operation list).
+    pub arg_producers: Vec<OpRc>,
+    /// InputArg producers named by `ops`' args and fail args. Some already
+    /// sit in `inputargs`; `rebase_region_value_ids` and tests mint others
+    /// via `Operand::bound_from_opref` that are not `InputArgRc::ptr_eq`
+    /// any entry of that list.
+    pub arg_inputargs: Vec<InputArgRc>,
     /// Loop-closing bridge regions emitted inside this loop's wasm function.
     /// Each is retained in its own trace's numbering; `build_wasm_module`
     /// rebases them onto a private id range before merging, because the owner
@@ -4906,6 +4917,16 @@ pub struct InlinedBridge {
     pub trace_id: u64,
     pub inputargs: Vec<InputArgRc>,
     pub ops: Vec<Op>,
+    /// Producers named by `ops`' args and fail args. The stored `ops` are
+    /// `Op::clone`s whose args still name the original producer objects;
+    /// this list keeps those objects alive for re-emission without relying
+    /// on `Operand`'s strong count (the analog of the trace boxes staying
+    /// reachable from the retained operation list).
+    pub arg_producers: Vec<OpRc>,
+    /// InputArg producers named by `ops`' args and fail args. Some already
+    /// sit in `inputargs`; `Operand::bound_from_opref` mints others that
+    /// are not `InputArgRc::ptr_eq` any entry of that list.
+    pub arg_inputargs: Vec<InputArgRc>,
     /// Base of this already-interned region's GC table. Each region retains
     /// its own roots; codegen selects it by the LoadFromGcTable producer.
     pub gc_table_base: u32,
@@ -4981,6 +5002,64 @@ fn exit_op_index(ops: &[Op], fail_index: u32) -> Option<usize> {
         .map(|(pos, _)| pos)
 }
 
+/// Every `OpRc` an arg or fail arg of `ops` names (`Operand::bound_op`).
+/// Duplicates allowed; no dedup map. Analog of
+/// `ExportedState.short_box_producer_roots` / cranelift `MergeSource.ops`.
+pub fn arg_producers(ops: &[Op]) -> Vec<OpRc> {
+    let mut out = Vec::new();
+    for op in ops {
+        for arg in op.args_slice() {
+            if let Some(producer) = arg.bound_op() {
+                out.push(producer);
+            }
+        }
+        if let Some(fail_args) = op.guard_fail_args() {
+            for arg in fail_args {
+                if let Some(producer) = arg.bound_op() {
+                    out.push(producer);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every `InputArgRc` an arg or fail arg of `ops` names
+/// (`Operand::bound_inputarg`). Duplicates allowed. Needed because
+/// `Operand::bound_from_opref` mints an InputArg that is not
+/// `InputArgRc::ptr_eq` the compile's `inputargs` list.
+pub fn arg_inputargs(ops: &[Op]) -> Vec<InputArgRc> {
+    let mut out = Vec::new();
+    for op in ops {
+        for arg in op.args_slice() {
+            if let Some(producer) = arg.bound_inputarg() {
+                out.push(producer);
+            }
+        }
+        if let Some(fail_args) = op.guard_fail_args() {
+            for arg in fail_args {
+                if let Some(producer) = arg.bound_inputarg() {
+                    out.push(producer);
+                }
+            }
+        }
+    }
+    out
+}
+
+impl ModuleBuildInputs {
+    /// Refill keepalive lists from the stored `ops` clones (and each
+    /// inlined region's). Used after a rewrite replaces `ops`.
+    pub fn refresh_arg_producers(&mut self) {
+        self.arg_producers = arg_producers(&self.ops);
+        self.arg_inputargs = arg_inputargs(&self.ops);
+        for region in &mut self.inlined_bridges {
+            region.arg_producers = arg_producers(&region.ops);
+            region.arg_inputargs = arg_inputargs(&region.ops);
+        }
+    }
+}
+
 impl Clone for InlinedBridge {
     fn clone(&self) -> Self {
         Self {
@@ -4990,6 +5069,8 @@ impl Clone for InlinedBridge {
             trace_id: self.trace_id,
             inputargs: self.inputargs.iter().cloned().collect(),
             ops: self.ops.clone(),
+            arg_producers: self.arg_producers.clone(),
+            arg_inputargs: self.arg_inputargs.clone(),
             gc_table_base: self.gc_table_base,
             gc_const_keys: self.gc_const_keys.clone(),
         }
@@ -5001,6 +5082,8 @@ impl Clone for ModuleBuildInputs {
         Self {
             inputargs: self.inputargs.iter().cloned().collect(),
             ops: self.ops.clone(),
+            arg_producers: self.arg_producers.clone(),
+            arg_inputargs: self.arg_inputargs.clone(),
             inlined_bridges: self.inlined_bridges.clone(),
             vtable_offset: self.vtable_offset,
             classptr_to_typeid: self.classptr_to_typeid.clone(),
@@ -5137,6 +5220,8 @@ fn rebase_region_value_ids(
             outside_loop: bridge.outside_loop,
             trace_id: bridge.trace_id,
             inputargs,
+            arg_producers: arg_producers(&ops),
+            arg_inputargs: arg_inputargs(&ops),
             ops,
             gc_table_base: bridge.gc_table_base,
             gc_const_keys: bridge.gc_const_keys.clone(),
@@ -5162,6 +5247,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     let ModuleBuildInputs {
         inputargs,
         ops,
+        arg_producers: _,
+        arg_inputargs: _,
         inlined_bridges,
         vtable_offset,
         classptr_to_typeid,
@@ -13583,6 +13670,8 @@ mod tests {
         let ops = vec![guard, finish];
         let inputs = ModuleBuildInputs {
             inputargs,
+            arg_producers: arg_producers(&ops),
+            arg_inputargs: arg_inputargs(&ops),
             ops,
             inlined_bridges: Vec::new(),
             vtable_offset: Some(0),

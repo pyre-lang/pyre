@@ -330,7 +330,7 @@ pub struct OperandView<'a> {
 impl OperandView<'_> {
     /// The operand's `Type` (`Int` / `Float` / `Ref` / `Void`).
     /// SmallWide reads the packed 2-bit type and does not load the slab.
-    #[inline]
+    #[inline(always)]
     pub fn type_(&self) -> Type {
         match &self.inner {
             Opnd::Op(op) => op.pos().get().ty().unwrap_or(op.type_),
@@ -346,7 +346,7 @@ impl OperandView<'_> {
 
     /// The inline constant value (`history.py` `Const.getint` family),
     /// `None` for non-`Const`.
-    #[inline]
+    #[inline(always)]
     pub fn const_value(&self) -> Option<Value> {
         match &self.inner {
             Opnd::SmallInt(encoded) => Some(Value::Int(small_int_value(*encoded))),
@@ -529,29 +529,39 @@ fn drop_tempvar_operand(packed: u64) {
     drop(unsafe { Rc::<TempVar>::from_raw((packed & !OP_TAG) as *const TempVar) });
 }
 
+/// Release the producer/const `Rc` this packed word owns.
+#[inline(never)]
+fn drop_refcounted(packed: u64) {
+    match packed & OP_TAG {
+        OP_OP => {
+            drop(unsafe { OpRc::from_raw(packed as *const crate::resoperation::Op) });
+        }
+        OP_INPUTARG => {
+            drop(unsafe {
+                InputArgRc::from_raw((packed & !OP_TAG) as *const crate::value::InputArg)
+            });
+        }
+        OP_CONST => {
+            drop(unsafe { Rc::from_raw((packed & !OP_TAG) as *const Cell<Value>) });
+        }
+        OP_TEMPVAR => {
+            drop_tempvar_operand(packed);
+        }
+        _ => {}
+    }
+}
+
 impl Drop for Operand {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.packed == 0 || self.packed == OP_NULLREF {
+        if self.packed & OP_TAG == OP_SMALLINT
+            || self.packed == 0
+            || self.packed == OP_NULLREF
+            || self.packed & OP_TAG == OP_SMALLWIDE
+        {
             return;
         }
-        match self.packed & OP_TAG {
-            OP_OP => {
-                drop(unsafe { OpRc::from_raw(self.packed as *const crate::resoperation::Op) });
-            }
-            OP_INPUTARG => {
-                drop(unsafe {
-                    InputArgRc::from_raw((self.packed & !OP_TAG) as *const crate::value::InputArg)
-                });
-            }
-            OP_CONST => {
-                drop(unsafe { Rc::from_raw((self.packed & !OP_TAG) as *const Cell<Value>) });
-            }
-            OP_TEMPVAR => {
-                drop_tempvar_operand(self.packed);
-            }
-            _ => {}
-        }
+        drop_refcounted(self.packed)
     }
 }
 
@@ -704,27 +714,51 @@ impl Operand {
     /// re-expressed, never retired. An `Op` reads its (post-compaction)
     /// position straight off `op.pos`; a `Const*` maps to the matching inline
     /// `OpRef` (`history.py:227/268/314`).
-    #[inline]
+    #[inline(always)]
     pub fn to_opref(&self) -> OpRef {
-        match self.view() {
-            Opnd::None => OpRef::NONE,
-            Opnd::Op(op) => op.pos().get(),
-            Opnd::InputArg(ia) => OpRef::input_arg_typed(ia.index, ia.tp.get()),
-            Opnd::SmallInt(encoded) => OpRef::const_int(small_int_value(encoded)),
-            Opnd::SmallWide(packed) => match wide_slot(small_wide_index(packed) as u32).get() {
+        if self.packed == 0 {
+            return OpRef::NONE;
+        }
+        match self.packed & OP_TAG {
+            OP_OP => {
+                // SAFETY: the operand holds a strong count for the borrow.
+                let op = unsafe { &*(self.packed as *const crate::resoperation::Op) };
+                op.pos().get()
+            }
+            OP_INPUTARG => {
+                let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
+                // SAFETY: the operand holds a strong count for the borrow.
+                let ia = unsafe { &*ptr };
+                OpRef::input_arg_typed(ia.index, ia.tp.get())
+            }
+            OP_SMALLINT => {
+                let val = (self.packed >> 3) as u32 as u64;
+                let id = self.packed >> 35;
+                OpRef::const_int(small_int_value((id << 32) | val))
+            }
+            OP_SMALLWIDE => match wide_slot(small_wide_index(self.packed) as u32).get() {
                 WideStored::Int(v) => OpRef::const_int(v),
                 WideStored::Float(v) => OpRef::const_float(v),
                 WideStored::Ref(index) => OpRef::ConstPtr(index),
                 WideStored::Void => OpRef::NONE,
             },
-            Opnd::NullRef => OpRef::const_ptr(GcRef::NULL),
-            Opnd::Const(cell) => match cell.get() {
-                Value::Int(v) => OpRef::const_int(v),
-                Value::Float(v) => OpRef::const_float(v),
-                Value::Ref(v) => OpRef::const_ptr(v),
-                Value::Void => OpRef::NONE,
-            },
-            Opnd::TempVar(tv) => OpRef::TempVar(tv.id),
+            OP_NULLREF => OpRef::const_ptr(GcRef::NULL),
+            OP_CONST => {
+                let cell_ptr = (self.packed & !OP_TAG) as *const Cell<Value>;
+                // SAFETY: the operand holds a strong count for the borrow.
+                match unsafe { (*cell_ptr).get() } {
+                    Value::Int(v) => OpRef::const_int(v),
+                    Value::Float(v) => OpRef::const_float(v),
+                    Value::Ref(v) => OpRef::const_ptr(v),
+                    Value::Void => OpRef::NONE,
+                }
+            }
+            OP_TEMPVAR => {
+                let ptr = (self.packed & !OP_TAG) as *const TempVar;
+                // SAFETY: the operand holds a strong count for the borrow.
+                OpRef::TempVar(unsafe { (*ptr).id })
+            }
+            _ => OpRef::NONE,
         }
     }
 
@@ -742,33 +776,56 @@ impl Operand {
     /// The operand's `Type` (`Int` / `Float` / `Ref` / `Void`).
     /// SmallWide reads the 2-bit type packed at mint (`history.py` Const type
     /// on the object) and does not load the slab.
-    #[inline]
+    #[inline(always)]
     pub fn type_(&self) -> Type {
         if self.packed & OP_TAG == OP_SMALLWIDE {
             return small_wide_type(self.packed);
         }
-        match self.view() {
-            Opnd::Op(op) => op.pos().get().ty().unwrap_or(op.type_),
-            Opnd::InputArg(ia) => ia.tp.get(),
-            Opnd::SmallInt(_) => Type::Int,
-            Opnd::SmallWide(packed) => small_wide_type(packed),
-            Opnd::NullRef => Type::Ref,
-            Opnd::Const(cell) => cell.get().get_type(),
-            Opnd::None => Type::Void,
-            Opnd::TempVar(_) => Type::Int,
+        match self.packed & OP_TAG {
+            OP_SMALLINT => Type::Int,
+            OP_NULLREF => Type::Ref,
+            OP_TEMPVAR => Type::Int,
+            OP_OP => {
+                if self.packed == 0 {
+                    Type::Void
+                } else {
+                    // SAFETY: the operand holds a strong count for the borrow.
+                    let op = unsafe { &*(self.packed as *const crate::resoperation::Op) };
+                    op.pos().get().ty().unwrap_or(op.type_)
+                }
+            }
+            OP_INPUTARG => {
+                let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
+                // SAFETY: the operand holds a strong count for the borrow.
+                unsafe { (*ptr).tp.get() }
+            }
+            OP_CONST => {
+                let cell_ptr = (self.packed & !OP_TAG) as *const Cell<Value>;
+                // SAFETY: the operand holds a strong count for the borrow.
+                unsafe { (*cell_ptr).get().get_type() }
+            }
+            _ => Type::Void,
         }
     }
 
     /// The inline constant value (`history.py` `Const.getint` family),
     /// `None` for non-`Const`.
-    #[inline]
+    #[inline(always)]
     pub fn const_value(&self) -> Option<Value> {
-        match self.view() {
-            Opnd::SmallInt(encoded) => Some(Value::Int(small_int_value(encoded))),
-            Opnd::SmallWide(packed) => Some(wide_value(small_wide_index(packed))),
-            Opnd::NullRef => Some(Value::Ref(GcRef::NULL)),
-            Opnd::Const(cell) => Some(cell.get()),
-            Opnd::Op(_) | Opnd::InputArg(_) | Opnd::TempVar(_) | Opnd::None => None,
+        match self.packed & OP_TAG {
+            OP_SMALLINT => {
+                let val = (self.packed >> 3) as u32 as u64;
+                let id = self.packed >> 35;
+                Some(Value::Int(small_int_value((id << 32) | val)))
+            }
+            OP_SMALLWIDE => Some(wide_value(small_wide_index(self.packed))),
+            OP_NULLREF => Some(Value::Ref(GcRef::NULL)),
+            OP_CONST => {
+                let cell_ptr = (self.packed & !OP_TAG) as *const Cell<Value>;
+                // SAFETY: the operand holds a strong count for the borrow.
+                Some(unsafe { (*cell_ptr).get() })
+            }
+            _ => None,
         }
     }
 
@@ -1829,5 +1886,54 @@ mod tests {
         assert_eq!(Operand::none().inputarg_index(), None);
         let op = op_at(3, Type::Int);
         assert_eq!(Operand::from_bound_op(&op).inputarg_index(), None);
+    }
+
+    fn opref_from_view(op: &Operand) -> OpRef {
+        match op.view() {
+            Opnd::None => OpRef::NONE,
+            Opnd::Op(o) => o.pos().get(),
+            Opnd::InputArg(ia) => OpRef::input_arg_typed(ia.index, ia.tp.get()),
+            Opnd::SmallInt(encoded) => OpRef::const_int(small_int_value(encoded)),
+            Opnd::SmallWide(packed) => match wide_slot(small_wide_index(packed) as u32).get() {
+                WideStored::Int(v) => OpRef::const_int(v),
+                WideStored::Float(v) => OpRef::const_float(v),
+                WideStored::Ref(index) => OpRef::ConstPtr(index),
+                WideStored::Void => OpRef::NONE,
+            },
+            Opnd::NullRef => OpRef::const_ptr(GcRef::NULL),
+            Opnd::Const(cell) => match cell.get() {
+                Value::Int(v) => OpRef::const_int(v),
+                Value::Float(v) => OpRef::const_float(v),
+                Value::Ref(v) => OpRef::const_ptr(v),
+                Value::Void => OpRef::NONE,
+            },
+            Opnd::TempVar(tv) => OpRef::TempVar(tv.id),
+        }
+    }
+
+    fn assert_accessors_match_view(op: &Operand) {
+        op.with_view(|v| {
+            assert_eq!(op.type_(), v.type_());
+            assert_eq!(op.const_value(), v.const_value());
+        });
+        assert_eq!(op.to_opref(), opref_from_view(op));
+    }
+
+    #[test]
+    fn type_const_value_to_opref_match_view_for_each_kind() {
+        assert_accessors_match_view(&Operand::const_(Const::Int(42)));
+        assert_accessors_match_view(&Operand::const_(Const::Int(i32::MAX as i64 + 1)));
+        assert_accessors_match_view(&Operand::const_(Const::Float(1.5)));
+        assert_accessors_match_view(&Operand::const_(Const::from_gcref(GcRef(0x1000))));
+        assert_accessors_match_view(&Operand::NullRef);
+        assert_accessors_match_view(&Operand::none());
+        assert_accessors_match_view(&Operand::Const(Rc::new(Cell::new(Value::Int(7)))));
+        let op = op_at(3, Type::Int);
+        assert_accessors_match_view(&Operand::from_bound_op(&op));
+        let ia = InputArgRc::new(InputArg::from_type(Type::Ref, 2));
+        assert_accessors_match_view(&Operand::from_bound_inputarg(&ia));
+        assert_accessors_match_view(&Operand::temp_var(crate::tempvar::TempVar::new_rc(
+            0xFFFF_0003,
+        )));
     }
 }

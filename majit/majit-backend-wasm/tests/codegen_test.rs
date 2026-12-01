@@ -883,6 +883,7 @@ fn rewrite_module_inputs(mut inputs: codegen::ModuleBuildInputs) -> codegen::Mod
         inputs.frame.addressable_ordinary_homes(),
         needed_force,
     );
+    inputs.refresh_arg_producers();
     inputs
 }
 
@@ -980,6 +981,8 @@ fn build_module_with_ca(
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset,
         classptr_to_typeid: HashMap::new(),
@@ -1210,6 +1213,8 @@ fn unbound_read_without_a_producer_declines() {
 
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -1327,6 +1332,8 @@ fn build_module_with_write_barrier_target(
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -1369,6 +1376,8 @@ fn build_module_with_gc_table(
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -1430,6 +1439,8 @@ fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
     let force_slots = codegen::frame_force_slots(&inputargs, &ops);
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -1593,6 +1604,8 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
     };
     let inputs = codegen::ModuleBuildInputs {
         inputargs: vec![input],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -2255,6 +2268,8 @@ fn test_cold_guard_recovery_preserves_nonzero_base_and_typed_bits() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -2508,6 +2523,8 @@ fn inline_region_inputs(
 ) -> codegen::ModuleBuildInputs {
     codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges,
         vtable_offset: Some(0),
@@ -2553,6 +2570,8 @@ fn inlined_bridge_without_owner_loop_label_declines() {
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 1)],
             ops: vec![Op::new(OpCode::Finish, &[])],
+            arg_producers: Vec::new(),
+            arg_inputargs: Vec::new(),
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
         }],
@@ -2677,6 +2696,8 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
         ];
         let inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.to_vec(),
+            arg_producers: codegen::arg_producers(&owner_ops),
+            arg_inputargs: codegen::arg_inputargs(&owner_ops),
             ops: owner_ops,
             inlined_bridges: vec![codegen::InlinedBridge {
                 external_jump: None,
@@ -2687,6 +2708,8 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
                     InputArg::from_type_rc(Type::Int, 40),
                     InputArg::from_type_rc(Type::Int, 41),
                 ],
+                arg_producers: codegen::arg_producers(&region_ops),
+                arg_inputargs: codegen::arg_inputargs(&region_ops),
                 ops: region_ops,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
@@ -2817,6 +2840,8 @@ fn call_assembler_accepts_float_and_void_result_locals() {
         ];
         let inputs = codegen::ModuleBuildInputs {
             inputargs,
+            arg_producers: codegen::arg_producers(&ops),
+            arg_inputargs: codegen::arg_inputargs(&ops),
             ops,
             inlined_bridges: Vec::new(),
             vtable_offset: Some(0),
@@ -2898,6 +2923,8 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
     ];
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -2996,6 +3023,8 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
     let home_fill_bytes = (frame.home_slots as i32) * 8;
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -3080,6 +3109,8 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
         ops.push(Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]));
         let inputs = codegen::ModuleBuildInputs {
             inputargs,
+            arg_producers: codegen::arg_producers(&ops),
+            arg_inputargs: codegen::arg_inputargs(&ops),
             ops,
             inlined_bridges: Vec::new(),
             vtable_offset: Some(0),
@@ -3274,9 +3305,12 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 ],
             ),
         ];
+        let ops = owner_ops();
         let inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.to_vec(),
-            ops: owner_ops(),
+            arg_producers: codegen::arg_producers(&ops),
+            arg_inputargs: codegen::arg_inputargs(&ops),
+            ops,
             inlined_bridges: vec![codegen::InlinedBridge {
                 external_jump: None,
                 source_fail_index: 1,
@@ -3286,6 +3320,8 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                     InputArg::from_type_rc(Type::Int, base),
                     InputArg::from_type_rc(Type::Int, base + 1),
                 ],
+                arg_producers: codegen::arg_producers(&region_ops),
+                arg_inputargs: codegen::arg_inputargs(&region_ops),
                 ops: region_ops,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
@@ -3453,6 +3489,8 @@ fn label_ref_phi_without_a_producer_declines() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3527,6 +3565,8 @@ fn compute_home_gcmap_simple_loop_is_valid() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3597,6 +3637,8 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3672,6 +3714,8 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3744,6 +3788,8 @@ fn reemit_nulls_grown_label_homes_and_builds() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3805,6 +3851,8 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3845,6 +3893,8 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -3995,6 +4045,8 @@ fn test_external_jump_leftover_inputarg_declines() {
     ];
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -4061,6 +4113,8 @@ fn test_stray_failarg_ref_declines() {
     ];
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -4321,6 +4375,8 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -4562,6 +4618,8 @@ fn zero_arity_parameter_entry_is_structurally_type_zero() {
     let ops = vec![Op::new(OpCode::Label, &[]), Op::new(OpCode::Finish, &[])];
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -4603,6 +4661,8 @@ fn parameter_entry_bridge_inputs(
 ) -> codegen::ModuleBuildInputs {
     codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -4729,6 +4789,8 @@ fn attached_frame_entry_bridge_enters_with_jf_descr_clear() {
     ca.exit_table_base = EXIT_TABLE;
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -4881,6 +4943,8 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
     ];
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -5363,6 +5427,8 @@ fn test_guard_not_invalidated_loads_runtime_flag() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: None,
         classptr_to_typeid: HashMap::new(),
@@ -5908,6 +5974,8 @@ fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -6021,6 +6089,8 @@ fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
     let gc_table_base = 4096;
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -6632,6 +6702,8 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
     ca.exit_table_base = EXIT_TABLE;
     let loop_inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.clone(),
+        arg_producers: codegen::arg_producers(&loop_ops),
+        arg_inputargs: codegen::arg_inputargs(&loop_ops),
         ops: loop_ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -6782,6 +6854,8 @@ fn attached_bridge_does_not_write_jf_descr() {
     ca.exit_table_base = EXIT_TABLE;
     let loop_inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.clone(),
+        arg_producers: codegen::arg_producers(&loop_ops),
+        arg_inputargs: codegen::arg_inputargs(&loop_ops),
         ops: loop_ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -6916,6 +6990,8 @@ fn build_framed_module(
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -6984,6 +7060,8 @@ fn build_external_jump_module(
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -7230,6 +7308,8 @@ fn build_owner_with_region_closing_at(
             outside_loop: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
@@ -7413,6 +7493,8 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
             } else {
                 vec![InputArg::from_type_rc(Type::Int, 10)]
             },
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
@@ -8124,6 +8206,8 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             outside_loop: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
@@ -8242,6 +8326,8 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 outside_loop: false,
                 trace_id: 1,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
+                arg_producers: codegen::arg_producers(&region_a),
+                arg_inputargs: codegen::arg_inputargs(&region_a),
                 ops: region_a,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
@@ -8252,6 +8338,8 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 outside_loop: false,
                 trace_id: 2,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 20)],
+                arg_producers: codegen::arg_producers(&region_b),
+                arg_inputargs: codegen::arg_inputargs(&region_b),
                 ops: region_b,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
@@ -8404,6 +8492,8 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
             outside_loop: true,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
@@ -8584,6 +8674,8 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 outside_loop: false,
                 trace_id: 2,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 20)],
+                arg_producers: codegen::arg_producers(&region_b),
+                arg_inputargs: codegen::arg_inputargs(&region_b),
                 ops: region_b,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
@@ -8594,6 +8686,8 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 outside_loop: true,
                 trace_id: 1,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
+                arg_producers: codegen::arg_producers(&region_a),
+                arg_inputargs: codegen::arg_inputargs(&region_a),
                 ops: region_a,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
@@ -8670,6 +8764,14 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
         0,
         &[earlier_jump]
     ));
+    let region_ops = vec![
+        make_op(
+            OpCode::IntAdd,
+            &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
+            OpRef::int_op(11),
+        ),
+        region_jump,
+    ];
     let inputs = inline_region_inputs(
         &vec![InputArg::from_type_rc(Type::Int, 0)],
         ops,
@@ -8679,14 +8781,9 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
             outside_loop: true,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
-            ops: vec![
-                make_op(
-                    OpCode::IntAdd,
-                    &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
-                    OpRef::int_op(11),
-                ),
-                region_jump,
-            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
         }],
@@ -8857,6 +8954,8 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
     ];
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: vec![codegen::InlinedBridge {
             external_jump: None,
@@ -8868,6 +8967,8 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
                 InputArg::from_type_rc(Type::Ref, 13),
                 InputArg::from_type_rc(Type::Ref, 16),
             ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
@@ -9056,6 +9157,8 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
     ];
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: vec![codegen::InlinedBridge {
             external_jump: None,
@@ -9066,6 +9169,8 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
                 InputArg::from_type_rc(Type::Int, 10),
                 InputArg::from_type_rc(Type::Ref, 13),
             ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
@@ -9528,6 +9633,8 @@ fn build_module_with_barrier_helpers(
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.to_vec(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -10947,6 +11054,8 @@ fn cond_call_without_call_descr_is_unsupported() {
     ];
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.clone(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -11477,6 +11586,8 @@ fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInput
     plain_tids.insert(plain_tid);
     let inputs = codegen::ModuleBuildInputs {
         inputargs: vec![InputArg::from_type_rc(Type::Int, 0)],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -12139,6 +12250,8 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
         outside_loop: false,
         trace_id: 1,
         inputargs: region_ia,
+        arg_producers: codegen::arg_producers(&region_ops),
+        arg_inputargs: codegen::arg_inputargs(&region_ops),
         ops: region_ops,
         gc_table_base: 0,
         gc_const_keys: Vec::new(),
@@ -12595,12 +12708,15 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
 
     let mut plain_tids = std::collections::HashSet::new();
     plain_tids.insert(53);
+    let ops = vec![new_op.clone(), store.clone(), finish.clone()];
     let make_inputs = |nursery: Option<codegen::NurseryAllocParams>| codegen::ModuleBuildInputs {
         inputargs: vec![
             InputArg::from_type_rc(Type::Ref, 0),
             InputArg::from_type_rc(Type::Int, 2),
         ],
-        ops: vec![new_op.clone(), store.clone(), finish.clone()],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops: ops.clone(),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -13529,6 +13645,8 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
     ca.realloc_fn_ptr = 1;
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.clone(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
         ops: ops.clone(),
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
@@ -13743,9 +13861,12 @@ fn tail_fail_args_decode_through_the_deadframe() {
     assert!(frame.spill_slot_ofs(5) > frame.spill_slot_ofs(4));
     let mut ca = codegen::CaParams::default();
     ca.realloc_fn_ptr = 1;
+    let ops = vec![guard];
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.clone(),
-        ops: vec![guard],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -13900,9 +14021,12 @@ fn realloc_zero_takes_the_memory_error_exit() {
     let mut ca = codegen::CaParams::default();
     ca.realloc_fn_ptr = 1;
     ca.attached.propagate_exception_descr = 0x1357;
+    let ops = vec![Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))])];
     let inputs = codegen::ModuleBuildInputs {
         inputargs,
-        ops: vec![Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))])],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -14018,9 +14142,12 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
         ],
     );
     guard.set_fail_arg_types(vec![Type::Int, Type::Int, Type::Ref]);
+    let ops = vec![malloc, guard];
     let mut inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.clone(),
-        ops: vec![malloc, guard],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
         inlined_bridges: Vec::new(),
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),

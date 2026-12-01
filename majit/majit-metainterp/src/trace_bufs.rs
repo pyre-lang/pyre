@@ -219,6 +219,7 @@ impl CharList {
         list
     }
 
+    #[inline(always)]
     fn header_ref(&self) -> GcRef {
         if let Some(guard) = &self.root {
             guard.get()
@@ -227,6 +228,7 @@ impl CharList {
         }
     }
 
+    #[inline(always)]
     fn header(&self) -> *mut ListHdr {
         self.header_ref().0 as *mut ListHdr
     }
@@ -253,6 +255,7 @@ impl CharList {
         self
     }
 
+    #[inline(always)]
     fn len_cap(h: *mut ListHdr) -> (usize, usize) {
         unsafe {
             let len = (*h).length;
@@ -524,6 +527,7 @@ impl<T: Copy> WordArray<T> {
         list
     }
 
+    #[inline(always)]
     fn header_ref(&self) -> GcRef {
         if let Some(guard) = &self.root {
             guard.get()
@@ -532,6 +536,7 @@ impl<T: Copy> WordArray<T> {
         }
     }
 
+    #[inline(always)]
     fn header(&self) -> *mut ListHdr {
         self.header_ref().0 as *mut ListHdr
     }

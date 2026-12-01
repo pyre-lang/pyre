@@ -767,7 +767,7 @@ impl Trace {
             let Some(p) = slot.descr_pos else {
                 continue;
             };
-            let (idx, _) = crate::opencoder::decode_varint_signed(&trb.ops_bytes()[p..]);
+            let (idx, _) = crate::opencoder::decode_varint_signed(trb.ops_bytes(), p);
             if idx >= 0 {
                 let u = idx as usize;
                 if u < data_len && out.last().copied() != Some(u) {
@@ -2042,9 +2042,9 @@ impl Trace {
             if let Some(pos) = descr_pos
                 && let Some(trb) = self.trb.as_mut()
             {
-                let old_len = crate::opencoder::decode_varint_signed(&trb.ops_bytes()[pos..]).1;
+                let old_len = crate::opencoder::decode_varint_signed(trb.ops_bytes(), pos).1 - pos;
                 trb.patch_descr_slot_at(pos, snapshot_id as i64);
-                let new_len = crate::opencoder::decode_varint_signed(&trb.ops_bytes()[pos..]).1;
+                let new_len = crate::opencoder::decode_varint_signed(trb.ops_bytes(), pos).1 - pos;
                 if new_len != old_len {
                     let delta = new_len as isize - old_len as isize;
                     let mut seen = 0;
@@ -2128,7 +2128,7 @@ impl Trace {
                 .filter(|s| s.opcode.is_guard())
                 .nth(from_end)?;
             let p = slot.descr_pos?;
-            let (idx, _) = crate::opencoder::decode_varint_signed(&trb.ops_bytes()[p..]);
+            let (idx, _) = crate::opencoder::decode_varint_signed(trb.ops_bytes(), p);
             return Some(idx as i32);
         }
         self.ops

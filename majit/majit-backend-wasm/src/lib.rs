@@ -5595,6 +5595,8 @@ impl majit_backend::Backend for WasmBackend {
             // Keep these rewritten operations exactly as rewrite_ops_for_gc
             // produced them; their LoadFromGcTable immediates share this base.
             ops: ops_owned.clone(),
+            arg_producers: codegen::arg_producers(&ops_owned),
+            arg_inputargs: codegen::arg_inputargs(&ops_owned),
             inlined_bridges: Vec::new(),
             vtable_offset: self.vtable_offset,
             classptr_to_typeid: typeid_table,
@@ -6586,6 +6588,8 @@ impl majit_backend::Backend for WasmBackend {
                             trace_id: self.trace_counter,
                             inputargs: inputargs.iter().cloned().collect(),
                             ops: ops_owned.clone(),
+                            arg_producers: codegen::arg_producers(&ops_owned),
+                            arg_inputargs: codegen::arg_inputargs(&ops_owned),
                             gc_table_base,
                             gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
                         };
@@ -6691,6 +6695,8 @@ impl majit_backend::Backend for WasmBackend {
                 trace_id,
                 inputargs: inputargs.iter().cloned().collect(),
                 ops: ops_owned.clone(),
+                arg_producers: codegen::arg_producers(&ops_owned),
+                arg_inputargs: codegen::arg_inputargs(&ops_owned),
                 gc_table_base,
                 gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
             };
@@ -6711,6 +6717,8 @@ impl majit_backend::Backend for WasmBackend {
         let mut module_inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.iter().cloned().collect(),
             ops: ops_owned.clone(),
+            arg_producers: codegen::arg_producers(&ops_owned),
+            arg_inputargs: codegen::arg_inputargs(&ops_owned),
             inlined_bridges: Vec::new(),
             vtable_offset: self.vtable_offset,
             classptr_to_typeid: typeid_table,
@@ -7664,6 +7672,8 @@ mod tests {
                 trace_id: 1,
                 inputargs: Vec::new(),
                 ops: Vec::new(),
+                arg_producers: Vec::new(),
+                arg_inputargs: Vec::new(),
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
             },
@@ -8882,6 +8892,8 @@ mod tests {
     fn test_module_inputs(inputargs: Vec<InputArgRc>, ops: Vec<Op>) -> codegen::ModuleBuildInputs {
         codegen::ModuleBuildInputs {
             inputargs,
+            arg_producers: codegen::arg_producers(&ops),
+            arg_inputargs: codegen::arg_inputargs(&ops),
             ops,
             inlined_bridges: Vec::new(),
             vtable_offset: Some(0),

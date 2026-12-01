@@ -1138,38 +1138,21 @@ where
         } else {
             Value::Int(loaded)
         };
-        // `is_pure_with_descr` admits GETFIELD_GC_{I,R} only for a
-        // descr that answers `is_always_pure`, so only an immutable
-        // field off a constant struct folds. The null case hands the
-        // funnel no concrete: `loaded` is a fabricated 0 rather than a
-        // real load, and `llmodel.py protect_speculative_field` rejects
-        // a null gcptr before any fold — the executor row would
-        // dereference it.
-        // `_opimpl_getfield_gc_any_pureornot` opens on
-        // `upd = heapcache.get_field_updater(box, fielddescr)` and
-        // returns `upd.currfieldbox` without recording when the cache
-        // answers; only the miss path reaches `execute_with_descr`,
-        // and it stores the result back with
-        // `upd.getfield_now_known(resbox)`.  The sibling
-        // `BC_GETARRAYITEM_GC_*` arms carry both halves already, and
-        // `BC_SETFIELD_GC` fills this very cache — without the two
-        // halves here that cache is written and never read.
-        //
-        // `opimpl_getfield_gc_{i,r,f}` runs one test ahead of the
-        // updater: a constant struct's always-pure field bypasses the
-        // heapcache completely, executing and returning a Const
-        // without reading, writing, or recording anything.  Spelling
-        // it as "this load has no cache key" reaches the miss path
-        // below, whose `execute_and_record` performs that very fold —
-        // `is_pure_with_descr` admits GETFIELD_GC only through
-        // `descr.is_always_pure()`, the same predicate — and the key
-        // being `None` is what then skips both cache halves.
-        let bypasses_heapcache = fielddescr.is_always_pure() && struct_opref.is_constant();
-        let field_key = if bypasses_heapcache {
-            None
-        } else {
-            heapcache_field_key(&fielddescr)
-        };
+        // pyjitpl.py opimpl_getfield_gc_{i,r}: an always-pure field of a constant struct is
+        // executed once and returned as a Const; nothing is recorded and the heapcache is untouched.
+        if fielddescr.is_always_pure() && struct_opref.is_constant() && struct_ptr != 0 {
+            let op = OpRef::const_inline_from_value(&value);
+            if is_ref {
+                self.set_ref_reg(ctx, dest, Some(op), Some(loaded));
+            } else {
+                self.set_int_reg(ctx, dest, Some(op), Some(loaded));
+            }
+            return TraceAction::Continue;
+        }
+        // pyjitpl.py opimpl_getfield_gc_i / _opimpl_getfield_gc_any_pureornot:
+        // heapcache first, then execute_with_descr on a miss. struct_ptr == 0
+        // records (the load was a fabricated 0, not a Const).
+        let field_key = heapcache_field_key(&fielddescr);
         let cached = field_key.and_then(|key| ctx.heapcache_getfield_cached(struct_opref, key));
         let cached_payload = cached.and_then(|cached| match ctx.box_value(cached) {
             Some(Value::Int(n)) => Some(n),
@@ -1355,29 +1338,23 @@ where
         } else {
             0
         };
-        // See the `BC_GETFIELD_GC_I` arm on the descr gate, the null
-        // case, and the two heapcache halves
-        // `_opimpl_getfield_gc_any_pureornot` brackets the load with.
+        let value = Value::Float(f64::from_bits(loaded as u64));
+        // pyjitpl.py opimpl_getfield_gc_f: an always-pure field of a constant struct is
+        // executed once and returned as a Const; nothing is recorded and the heapcache is untouched.
+        if fielddescr.is_always_pure() && struct_opref.is_constant() && struct_ptr != 0 {
+            let op = OpRef::const_inline_from_value(&value);
+            self.set_float_reg(ctx, dest, Some(op), Some(loaded));
+            return TraceAction::Continue;
+        }
+        // pyjitpl.py opimpl_getfield_gc_f / _opimpl_getfield_gc_any_pureornot:
+        // heapcache first, then execute_with_descr on a miss. struct_ptr == 0
+        // records (the load was a fabricated 0, not a Const).
         // The float sanity check is the one upstream spells
         // `ConstFloat(resvalue).same_constant(upd.currfieldbox
         // .constbox())` rather than `==`, so that two NaNs compare
         // equal; comparing the raw bit patterns is that same
         // predicate, and `loaded` is already the bits.
-        // `opimpl_getfield_gc_{i,r,f}` runs one test ahead of the
-        // updater: a constant struct's always-pure field bypasses the
-        // heapcache completely, executing and returning a Const
-        // without reading, writing, or recording anything.  Spelling
-        // it as "this load has no cache key" reaches the miss path
-        // below, whose `execute_and_record` performs that very fold —
-        // `is_pure_with_descr` admits GETFIELD_GC only through
-        // `descr.is_always_pure()`, the same predicate — and the key
-        // being `None` is what then skips both cache halves.
-        let bypasses_heapcache = fielddescr.is_always_pure() && struct_opref.is_constant();
-        let field_key = if bypasses_heapcache {
-            None
-        } else {
-            heapcache_field_key(&fielddescr)
-        };
+        let field_key = heapcache_field_key(&fielddescr);
         let cached = field_key.and_then(|key| ctx.heapcache_getfield_cached(struct_opref, key));
         let (op, reg_concrete) = if let Some(cached) = cached {
             // The same `GETFIELD_GC_I` literal — `box_trace.rs`
@@ -1404,7 +1381,7 @@ where
                 OpCode::GetfieldGcF,
                 Some(fielddescr),
                 &[struct_opref],
-                (struct_ptr != 0).then_some(Value::Float(f64::from_bits(loaded as u64))),
+                (struct_ptr != 0).then_some(value),
                 self.last_exception_value,
             );
             if let Some(field_key) = field_key {

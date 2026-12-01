@@ -9,7 +9,6 @@ use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::Weak;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use majit_ir::{Descr, DescrRef, FieldDescr, JitCodeDescr, SizeDescr, SwitchDescr, Type};
@@ -111,7 +110,7 @@ pub struct PyreFieldDescr {
     /// `(STRUCT, fieldname)`. Not a layout hash.
     heapcache_index: u32,
     index_in_parent: usize,
-    parent_descr: Option<Weak<dyn Descr>>,
+    parent_descr: Option<DescrRef>,
     /// `effectinfo.py compute_bitstrings` ei_index. `u32::MAX` until
     /// the codewriter publishes its `field_index` (`effectinfo.py`)
     /// onto this descr.
@@ -488,10 +487,8 @@ impl FieldDescr for PyreFieldDescr {
     fn index_in_parent(&self) -> usize {
         self.index_in_parent
     }
-    fn get_parent_descr(&self) -> Option<DescrRef> {
-        self.parent_descr
-            .as_ref()
-            .and_then(|parent| parent.upgrade())
+    fn get_parent_descr(&self) -> Option<&DescrRef> {
+        self.parent_descr.as_ref()
     }
 }
 
@@ -5384,7 +5381,7 @@ pub fn mutate_descr_for_quasi_field(field: &DescrRef) -> Option<DescrRef> {
 fn mutate_descr_for_quasi_field_of_parent(field: &DescrRef, parent: &DescrRef) -> Option<DescrRef> {
     let mutate = mutate_descr_for_quasi_field(field)?;
     let field_parent = field.as_field_descr()?.get_parent_descr()?;
-    std::sync::Arc::ptr_eq(&field_parent, parent).then_some(mutate)
+    std::sync::Arc::ptr_eq(field_parent, parent).then_some(mutate)
 }
 
 /// `celldict.py ModuleDictStrategy` field descrs. `descr.py get_field_descr`
@@ -5570,7 +5567,7 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
         return false;
     };
     let module_parent = MODULE_DICT_STRATEGY_DESCR_GROUP.size_descr.clone() as DescrRef;
-    std::sync::Arc::ptr_eq(&parent, &module_parent)
+    std::sync::Arc::ptr_eq(parent, &module_parent)
 }
 
 /// `DictStrategyRef` field descrs. `descr.py get_field_descr` gives every
@@ -10673,7 +10670,7 @@ mod tests {
             .expect("intvalue FieldDescr")
             .get_parent_descr()
             .expect("intvalue parent");
-        assert!(Arc::ptr_eq(&intvalue_parent, &int_parent));
+        assert!(Arc::ptr_eq(intvalue_parent, &int_parent));
 
         let obj_sd = obj_parent
             .as_size_descr()
@@ -10689,7 +10686,7 @@ mod tests {
             .expect("w_value FieldDescr")
             .get_parent_descr()
             .expect("w_value parent");
-        assert!(Arc::ptr_eq(&w_value_parent, &obj_parent));
+        assert!(Arc::ptr_eq(w_value_parent, &obj_parent));
     }
 
     /// Kind-0 packed parents of unpublished `#[pyre_class]` STRUCTs mint
@@ -11184,9 +11181,9 @@ mod tests {
                 .get_parent_descr()
                 .expect("PyCode fields must carry a parent_descr");
             if let Some(expected_parent) = &shared_parent {
-                assert!(Arc::ptr_eq(expected_parent, &parent));
+                assert!(Arc::ptr_eq(expected_parent, parent));
             } else {
-                shared_parent = Some(parent);
+                shared_parent = Some(parent.clone());
             }
         }
 
@@ -11982,7 +11979,7 @@ mod tests {
                 assert_eq!(derived[i].index_in_parent(), i);
                 let parent = derived[i].get_parent_descr().expect("parent SizeDescr");
                 assert!(std::ptr::addr_eq(
-                    Arc::as_ptr(&parent),
+                    Arc::as_ptr(parent),
                     Arc::as_ptr(&base_size)
                 ));
             }
@@ -12176,7 +12173,7 @@ mod tests {
         let mutate_parent = mutate_field
             .get_parent_descr()
             .expect("mutate_version_tag parent SizeDescr");
-        assert!(std::sync::Arc::ptr_eq(&version_parent, &mutate_parent));
+        assert!(std::sync::Arc::ptr_eq(version_parent, mutate_parent));
         assert!(version.is_quasi_immutable());
         assert!(name.is_quasi_immutable());
         assert!(mro.is_quasi_immutable());
@@ -12432,7 +12429,7 @@ mod tests {
             let mutate_fd = mutate.as_field_descr().expect("mutate field");
             let field_parent = field_fd.get_parent_descr().expect("watched parent");
             let mutate_parent = mutate_fd.get_parent_descr().expect("mutate parent");
-            assert!(std::sync::Arc::ptr_eq(&field_parent, &mutate_parent));
+            assert!(std::sync::Arc::ptr_eq(field_parent, mutate_parent));
             let sd = field_parent.as_size_descr().expect("headerless SizeDescr");
             assert!(sd.headerless());
             assert_eq!(sd.type_id(), 0);
@@ -12644,7 +12641,7 @@ mod tests {
             let mutate_fd = mutate.as_field_descr().expect("mutate field");
             let field_parent = field_fd.get_parent_descr().expect("watched parent");
             let mutate_parent = mutate_fd.get_parent_descr().expect("mutate parent");
-            assert!(std::sync::Arc::ptr_eq(&field_parent, &mutate_parent));
+            assert!(std::sync::Arc::ptr_eq(field_parent, mutate_parent));
             let sd = field_parent.as_size_descr().expect("parent SizeDescr");
             assert_eq!(sd.headerless(), *headerless);
             assert!(field.is_quasi_immutable());
@@ -14994,7 +14991,7 @@ mod tests {
             .get_parent_descr()
             .expect("mutate_version parent SizeDescr");
         assert!(
-            std::sync::Arc::ptr_eq(&version_parent, &mutate_parent),
+            std::sync::Arc::ptr_eq(version_parent, mutate_parent),
             "both fields share the ModuleDictStrategy SizeDescr",
         );
         assert_eq!(
@@ -15058,7 +15055,7 @@ mod tests {
             .get_parent_descr()
             .expect("owner parent SizeDescr");
         assert!(
-            std::sync::Arc::ptr_eq(&kind_parent, &owner_parent),
+            std::sync::Arc::ptr_eq(kind_parent, owner_parent),
             "kind and owner share the DictStrategyRef SizeDescr",
         );
         let size = kind_parent.as_size_descr().expect("SizeDescr");
@@ -15111,7 +15108,7 @@ mod tests {
         assert_eq!(imp_field.field_type(), Type::Ref);
         assert_eq!(vtable_field.field_type(), Type::Ref);
         let group_parent = DICT_STRATEGY_REF_DESCR_GROUP.size_descr.clone() as DescrRef;
-        assert!(std::sync::Arc::ptr_eq(&kind_parent, &group_parent));
+        assert!(std::sync::Arc::ptr_eq(kind_parent, &group_parent));
         for (i, descr) in DICT_STRATEGY_REF_DESCR_GROUP
             .field_descrs
             .iter()
@@ -15136,7 +15133,7 @@ mod tests {
             .get_parent_descr()
             .expect("mutate_mstrategy parent SizeDescr");
         assert!(
-            std::sync::Arc::ptr_eq(&mstrategy_parent, &mutate_parent),
+            std::sync::Arc::ptr_eq(mstrategy_parent, mutate_parent),
             "both fields share the W_ModuleDictObject SizeDescr",
         );
         let sd = mstrategy_parent.as_size_descr().expect("size descr");
@@ -15266,7 +15263,7 @@ mod tests {
             .get_parent_descr()
             .expect("mutate_mstrategy parent SizeDescr");
         assert!(
-            std::sync::Arc::ptr_eq(&mstrategy_parent, &mutate_parent),
+            std::sync::Arc::ptr_eq(mstrategy_parent, mutate_parent),
             "both fields share the W_ModuleDictObject SizeDescr",
         );
         assert_eq!(

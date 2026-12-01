@@ -39,7 +39,7 @@ use std::borrow::Cow;
 /// | Edge | Direction | Strength | Status |
 /// |---|---|---|---|
 /// | `SimpleSizeDescr.all_fielddescrs` → `FieldDescr` | child | strong | OK |
-/// | `SimpleFieldDescr.parent_descr` → `SizeDescr` | parent | **Weak** (descr.rs) | OK — cycle broken |
+/// | `SimpleFieldDescr.parent_descr` → `SizeDescr` | parent | strong | interned in `GcCache` (`descr.py` `_cache_size` / `_cache_field`) |
 /// | `SimpleFieldDescr.vinfo` → `VirtualizableInfo` | back | **Weak** (descr.rs) | OK — cycle broken |
 /// | `VirtualizableInfo._static_field_descrs` → `FieldDescr` | child | strong | OK (paired with Weak above) |
 /// | `CallDescr → EffectInfo._readonly/write_descrs_*` → `FieldDescr/ArrayDescr` | uni | strong | OK — no back-ref |
@@ -113,7 +113,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 
 use crate::OpRef;
 use crate::effectinfo::{DescrMintEntry, DescrMintSpec, DescrSetMember};
@@ -3594,7 +3596,7 @@ impl GcCache {
         fd = fd.with_store_is_release(store_is_release);
         // descr.py: fielddescr.parent_descr = get_size_descr(gccache, STRUCT, vtable)
         if let Some(ref p) = parent {
-            fd.parent_descr = RwLock::new(Some(Arc::downgrade(p)));
+            fd.set_parent_descr(p);
         }
         let descr = Arc::new(fd);
         // descr.py `get_field_descr`: cache[STRUCT][fieldname] is the first
@@ -6488,7 +6490,7 @@ pub trait FieldDescr: Descr {
     /// descriptors that don't carry a backreference fall through to the
     /// generic path and the Rust port's `ensure_ptr_info_arg0` panics
     /// rather than installing a malformed PtrInfo.
-    fn get_parent_descr(&self) -> Option<DescrRef> {
+    fn get_parent_descr(&self) -> Option<&DescrRef> {
         None
     }
 
@@ -7127,9 +7129,16 @@ fn field_key_start(name: &str, field_key: &str) -> u32 {
     u32::try_from(start).expect("FieldDescr display-name prefix must fit in u32")
 }
 
+/// One `parent_descr` assignment. A re-point pushes a new node whose
+/// `prev` is the old one; old nodes stay until the descr drops, so a
+/// `&DescrRef` read before the re-point stays valid.
+struct ParentDescrNode {
+    parent: DescrRef,
+    prev: *mut ParentDescrNode,
+}
+
 /// Simple concrete FieldDescr for use by pyre-jit and tests.
 /// RPython: `FieldDescr(name, offset, size, flag, index_in_parent, is_pure)`.
-#[derive(Debug)]
 pub struct SimpleFieldDescr {
     /// Per-trace codewriter slot id (`descr_indices.field_index` from
     /// `CallControl`), or a unique heapcache identity when no codewriter
@@ -7198,15 +7207,14 @@ pub struct SimpleFieldDescr {
     /// plain-assigned `?` pointer slot such as `Function.w_qualname`
     /// is not an atomic publication.
     store_is_release: bool,
-    /// descr.py FieldDescr.parent_descr — backreference to the SizeDescr
-    /// of the containing struct/object. Required by
-    /// `OptContext::ensure_ptr_info_arg0` to dispatch Instance vs Struct
-    /// PtrInfo per `optimizer.py`. Stored as `Weak` to break the
-    /// SizeDescr → FieldDescr → SizeDescr Arc cycle introduced by
-    /// `make_simple_descr_group`. Interior-mutable because
-    /// `descr.py` updates the single parent backreference while the
-    /// field Arc is shared by `(STRUCT, fieldname)`.
-    pub parent_descr: RwLock<Option<Weak<dyn Descr>>>,
+    /// descr.py FieldDescr.parent_descr. The read is a plain load; a later
+    /// layout publish re-points the field at the newest interned SizeDescr
+    /// for its struct key. Field and size descrs are interned for the
+    /// process lifetime in `GcCache` (`descr.py` `_cache_size` /
+    /// `_cache_field`).
+    /// Private: only `set_parent_descr` stores, always a `Box::into_raw`
+    /// node owned by this descr.
+    parent_descr: AtomicPtr<ParentDescrNode>,
     /// pyjitpl.py `vinfo = fielddescr.get_vinfo()` — backref to
     /// the owning `VirtualizableInfo`. Stored as `Weak<dyn VinfoMarker>`
     /// because the vinfo Arc keeps the descriptor alive (via its
@@ -7302,6 +7310,42 @@ pub fn class_word_inferred_from_name(name: &str) -> bool {
     name == "w_class" || name.ends_with(".w_class")
 }
 
+/// `descr.py FieldDescr.repr_of_descr` does not follow `parent_descr`.
+/// Printing the interned SizeDescr would walk `all_fielddescrs` back into
+/// this field.
+impl std::fmt::Debug for SimpleFieldDescr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parent_dbg = FieldDescr::get_parent_descr(self).map(|p| match p.as_size_descr() {
+            Some(sd) => format!(
+                "<SizeDescr cache_key={}, type_id={}>",
+                sd.cache_key(),
+                sd.type_id()
+            ),
+            None => "<Descr>".to_string(),
+        });
+        f.debug_struct("SimpleFieldDescr")
+            .field("index", &self.index)
+            .field("descr_index", &self.descr_index)
+            .field("ei_index", &self.ei_index)
+            .field("name", &self.name)
+            .field("field_key_start", &self.field_key_start)
+            .field("offset", &self.offset)
+            .field("field_size", &self.field_size)
+            .field("field_type", &self.field_type)
+            .field("is_immutable", &self.is_immutable)
+            .field("is_quasi_immutable", &self.is_quasi_immutable)
+            .field("flag", &self.flag)
+            .field("virtualizable", &self.virtualizable)
+            .field("class_word", &self.class_word)
+            .field("index_in_parent", &self.index_in_parent)
+            .field("load_is_acquire", &self.load_is_acquire)
+            .field("store_is_release", &self.store_is_release)
+            .field("parent_descr", &parent_dbg)
+            .field("vinfo", &self.vinfo)
+            .finish()
+    }
+}
+
 impl Clone for SimpleFieldDescr {
     fn clone(&self) -> Self {
         SimpleFieldDescr {
@@ -7321,8 +7365,33 @@ impl Clone for SimpleFieldDescr {
             index_in_parent: self.index_in_parent,
             load_is_acquire: self.load_is_acquire,
             store_is_release: self.store_is_release,
-            parent_descr: RwLock::new(self.parent_descr.read().clone()),
+            parent_descr: {
+                let p = self.parent_descr.load(Ordering::Acquire);
+                if p.is_null() {
+                    AtomicPtr::new(std::ptr::null_mut())
+                } else {
+                    // SAFETY: every non-null pointer is a node this descr
+                    // allocated in `set_parent_descr` and frees only in `Drop`.
+                    let parent = unsafe { &(*p).parent }.clone();
+                    AtomicPtr::new(Box::into_raw(Box::new(ParentDescrNode {
+                        parent,
+                        prev: std::ptr::null_mut(),
+                    })))
+                }
+            },
             vinfo: RwLock::new(self.vinfo.read().clone()),
+        }
+    }
+}
+
+impl Drop for SimpleFieldDescr {
+    fn drop(&mut self) {
+        let mut p = *self.parent_descr.get_mut();
+        while !p.is_null() {
+            // SAFETY: every non-null pointer is a node this descr allocated
+            // in `set_parent_descr` or `Clone` and is uniquely owned here.
+            let node = unsafe { Box::from_raw(p) };
+            p = node.prev;
         }
     }
 }
@@ -7399,7 +7468,7 @@ impl SimpleFieldDescr {
             index_in_parent: 0,
             load_is_acquire: false,
             store_is_release: false,
-            parent_descr: RwLock::new(None),
+            parent_descr: AtomicPtr::new(std::ptr::null_mut()),
             vinfo: RwLock::new(None),
         }
     }
@@ -7445,7 +7514,7 @@ impl SimpleFieldDescr {
             index_in_parent: 0,
             load_is_acquire: false,
             store_is_release: false,
-            parent_descr: RwLock::new(None),
+            parent_descr: AtomicPtr::new(std::ptr::null_mut()),
             vinfo: RwLock::new(None),
         }
     }
@@ -7582,14 +7651,45 @@ impl SimpleFieldDescr {
     /// GETFIELD/SETFIELD/QUASIIMMUT_FIELD that flows through
     /// `ensure_ptr_info_arg0` (optimizer.py).
     pub fn with_parent_descr(mut self, parent: DescrRef, index_in_parent: usize) -> Self {
-        self.parent_descr = RwLock::new(Some(Arc::downgrade(&parent)));
+        self.set_parent_descr(&parent);
         self.index_in_parent = index_in_parent;
         self
     }
 
     /// descr.py:238 — update this field's single parent backreference.
     pub fn set_parent_descr(&self, parent: &DescrRef) {
-        *self.parent_descr.write() = Some(Arc::downgrade(parent));
+        let mut existing = self.parent_descr.load(Ordering::Acquire);
+        if !existing.is_null() {
+            // SAFETY: every non-null pointer is a node this descr allocated in
+            // `set_parent_descr` and frees only in `Drop`.
+            let existing_parent = unsafe { &(*existing).parent };
+            if Arc::ptr_eq(existing_parent, parent) {
+                return;
+            }
+        }
+        let node = Box::into_raw(Box::new(ParentDescrNode {
+            parent: parent.clone(),
+            prev: existing,
+        }));
+        loop {
+            match self.parent_descr.compare_exchange(
+                existing,
+                node,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => {
+                    // Concurrent re-point: retarget prev and retry so no node is lost.
+                    // SAFETY: `node` is still uniquely owned; the CAS has not
+                    // published it.
+                    unsafe {
+                        (*node).prev = current;
+                    }
+                    existing = current;
+                }
+            }
+        }
     }
 
     /// Builder: attach the owning `VirtualizableInfo` backreference that
@@ -7703,8 +7803,15 @@ impl FieldDescr for SimpleFieldDescr {
     fn index_in_parent(&self) -> usize {
         self.index_in_parent
     }
-    fn get_parent_descr(&self) -> Option<DescrRef> {
-        self.parent_descr.read().as_ref().and_then(|p| p.upgrade())
+    fn get_parent_descr(&self) -> Option<&DescrRef> {
+        let p = self.parent_descr.load(Ordering::Acquire);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: every non-null pointer is a node this descr allocated in
+            // `set_parent_descr` and frees only in `Drop`.
+            Some(unsafe { &(*p).parent })
+        }
     }
     fn get_vinfo(&self) -> Option<Arc<dyn VinfoMarker>> {
         self.vinfo.read().as_ref().and_then(|w| w.upgrade())
@@ -8755,63 +8862,60 @@ fn make_simple_descr_group_inner(
     field_specs: &[SimpleFieldDescrSpec],
 ) -> SimpleDescrGroup {
     census_spec_positions(field_specs);
-    let field_descrs_cell = std::cell::RefCell::new(Vec::<Arc<SimpleFieldDescr>>::new());
-    let field_specs = field_specs.to_vec();
-    let size_descr = Arc::new_cyclic(|weak_size: &Weak<SimpleSizeDescr>| {
-        let parent_descr: Weak<dyn Descr> = weak_size.clone();
-        let field_descrs: Vec<Arc<SimpleFieldDescr>> = field_specs
-            .iter()
-            .map(|spec| {
-                let field_key_start = field_key_start(&spec.name, &spec.field_key);
-                Arc::new(SimpleFieldDescr {
-                    index: AtomicU32::new(intern_field_heapcache_index(spec.index)),
-                    descr_index: AtomicI32::new(-1),
-                    ei_index: AtomicU32::new(u32::MAX),
-                    name: Cow::Owned(spec.name.clone()),
-                    field_key_start,
-                    offset: spec.offset,
-                    field_size: spec.field_size,
-                    field_type: spec.field_type,
-                    is_immutable: spec.is_immutable,
-                    is_quasi_immutable: spec.is_quasi_immutable,
-                    flag: spec.flag,
-                    virtualizable: spec.virtualizable,
-                    class_word: AtomicU8::new(match spec.is_class_word {
-                        Some(is_class_word) => ClassWordDeclaration::declared(is_class_word),
-                        None => ClassWordDeclaration::inferred(class_word_inferred_from_name(
-                            &spec.name,
-                        )),
-                    } as u8),
-                    index_in_parent: spec.index_in_parent,
-                    load_is_acquire: spec.load_is_acquire,
-                    store_is_release: spec.store_is_release,
-                    parent_descr: RwLock::new(Some(parent_descr.clone())),
-                    vinfo: RwLock::new(None),
-                })
+    let field_descrs: Vec<Arc<SimpleFieldDescr>> = field_specs
+        .iter()
+        .map(|spec| {
+            let field_key_start = field_key_start(&spec.name, &spec.field_key);
+            Arc::new(SimpleFieldDescr {
+                index: AtomicU32::new(intern_field_heapcache_index(spec.index)),
+                descr_index: AtomicI32::new(-1),
+                ei_index: AtomicU32::new(u32::MAX),
+                name: Cow::Owned(spec.name.clone()),
+                field_key_start,
+                offset: spec.offset,
+                field_size: spec.field_size,
+                field_type: spec.field_type,
+                is_immutable: spec.is_immutable,
+                is_quasi_immutable: spec.is_quasi_immutable,
+                flag: spec.flag,
+                virtualizable: spec.virtualizable,
+                class_word: AtomicU8::new(match spec.is_class_word {
+                    Some(is_class_word) => ClassWordDeclaration::declared(is_class_word),
+                    None => {
+                        ClassWordDeclaration::inferred(class_word_inferred_from_name(&spec.name))
+                    }
+                } as u8),
+                index_in_parent: spec.index_in_parent,
+                load_is_acquire: spec.load_is_acquire,
+                store_is_release: spec.store_is_release,
+                parent_descr: AtomicPtr::new(std::ptr::null_mut()),
+                vinfo: RwLock::new(None),
             })
-            .collect();
-        // The size owns one fat `Arc` per field. The group keeps these
-        // concrete Arcs. `get_field_descr` does not clone the list again.
-        let all_fielddescrs: Vec<Arc<dyn FieldDescr>> = field_descrs
-            .iter()
-            .cloned()
-            .map(|field_descr| field_descr as Arc<dyn FieldDescr>)
-            .collect();
-        *field_descrs_cell.borrow_mut() = field_descrs;
-        let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
-        // descr.py `get_size_descr` cache-miss path stamps the
-        // `LLType::Struct(cache_key)` slot onto the descr before Arc
-        // wrap; mint sites that bypass `get_size_descr` proper and call
-        // this factory must do the same so the inverse
-        // `bh_size_spec_from_descr` reader (`assembler.rs`) round-trips
-        // through `_cache_size[LLType::Struct(cache_key)]` instead of
-        // landing on a stale slot via `type_id` widening.
-        sd.set_cache_key(cache_key);
-        sd.set_gc_managed(is_gc_managed);
-        sd.set_headerless(headerless);
-        sd.with_all_fielddescrs(all_fielddescrs)
-    });
-    let field_descrs = field_descrs_cell.into_inner();
+        })
+        .collect();
+    // The size owns one fat `Arc` per field. The group keeps these
+    // concrete Arcs. `get_field_descr` does not clone the list again.
+    let all_fielddescrs: Vec<Arc<dyn FieldDescr>> = field_descrs
+        .iter()
+        .cloned()
+        .map(|field_descr| field_descr as Arc<dyn FieldDescr>)
+        .collect();
+    let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
+    // descr.py `get_size_descr` cache-miss path stamps the
+    // `LLType::Struct(cache_key)` slot onto the descr before Arc
+    // wrap; mint sites that bypass `get_size_descr` proper and call
+    // this factory must do the same so the inverse
+    // `bh_size_spec_from_descr` reader (`assembler.rs`) round-trips
+    // through `_cache_size[LLType::Struct(cache_key)]` instead of
+    // landing on a stale slot via `type_id` widening.
+    sd.set_cache_key(cache_key);
+    sd.set_gc_managed(is_gc_managed);
+    sd.set_headerless(headerless);
+    let size_descr = Arc::new(sd.with_all_fielddescrs(all_fielddescrs));
+    let parent: DescrRef = size_descr.clone();
+    for fd in &field_descrs {
+        fd.set_parent_descr(&parent);
+    }
     SimpleDescrGroup {
         size_descr,
         field_descrs,
@@ -11560,8 +11664,8 @@ mod register_keyed_size_authority_tests {
             let cached = gc._cache_size.get(&key).unwrap().clone();
             assert_eq!(cached.as_size_descr().unwrap().vtable(), 0x1000);
             let parent_after = field.get_parent_descr().expect("parent after");
-            assert!(Arc::ptr_eq(&parent_after, &cached));
-            assert!(Arc::ptr_eq(&parent_after, &parent_before));
+            assert!(Arc::ptr_eq(parent_after, &cached));
+            assert!(Arc::ptr_eq(parent_after, parent_before));
         }
         {
             // a_fresh_struct_wires_the_size_as_parent_once
@@ -11597,7 +11701,7 @@ mod register_keyed_size_authority_tests {
             let field = &group.field_descrs[0];
             let parent = FieldDescr::get_parent_descr(field.as_ref()).expect("parent");
             let size_ref = group.size_descr.clone() as DescrRef;
-            assert!(Arc::ptr_eq(&parent, &size_ref));
+            assert!(Arc::ptr_eq(parent, &size_ref));
             assert_eq!(FieldDescr::index_in_parent(field.as_ref()), 0);
             let cached = gc_cache()
                 .lock()
@@ -11933,6 +12037,31 @@ mod tests {
         assert!(is_option_of_u8_window_spelling("Option<Slice<u8>>"));
         assert!(!is_option_of_u8_window_spelling("Option<&mut [u8]>"));
         assert!(!is_option_of_u8_window_spelling("&[u8]"));
+    }
+
+    #[test]
+    fn parent_descr_repoint_keeps_old_ref_and_drop_does_not_leak() {
+        let a = make_size_descr(16);
+        let b = make_size_descr(24);
+        let a_count = Arc::strong_count(&a);
+        let b_count = Arc::strong_count(&b);
+        {
+            let fd = SimpleFieldDescr::new(0, 0, 8, Type::Int, false);
+            fd.set_parent_descr(&a);
+            let r = fd.get_parent_descr().unwrap();
+            fd.set_parent_descr(&b);
+            assert!(Arc::ptr_eq(r, &a));
+            assert!(Arc::ptr_eq(fd.get_parent_descr().unwrap(), &b));
+        }
+        assert_eq!(Arc::strong_count(&a), a_count);
+        assert_eq!(Arc::strong_count(&b), b_count);
+
+        let parent = make_size_descr(32);
+        let fd = SimpleFieldDescr::new(0, 0, 8, Type::Int, false);
+        fd.set_parent_descr(&parent);
+        let cloned = fd.clone();
+        drop(fd);
+        assert!(Arc::ptr_eq(cloned.get_parent_descr().unwrap(), &parent));
     }
 
     #[test]
@@ -12754,10 +12883,7 @@ mod tests {
                 name.as_ptr()
             );
             let parent = FieldDescr::get_parent_descr(field.as_ref()).expect("parent");
-            assert!(Arc::ptr_eq(
-                &parent,
-                &(group.size_descr.clone() as DescrRef)
-            ));
+            assert!(Arc::ptr_eq(parent, &(group.size_descr.clone() as DescrRef)));
             let mut gc = gc_cache().lock();
             let again = gc.get_field_descr(
                 LLType::struct_key(0xF1E1_E101),
@@ -13603,9 +13729,8 @@ pub fn make_field_descr_with_immutability(
 /// `descr.py FieldDescr.parent_descr` invariant that
 /// `OptContext::ensure_ptr_info_arg0` (`optimizer.py`) requires.
 ///
-/// `parent` must be a cache-owned `DescrRef` (kept alive process-wide) so the
-/// stored `Weak` upgrades; a transient group-local Arc would dangle after the
-/// caller drops it.
+/// `parent` is the SizeDescr interned for that STRUCT (`descr.py`
+/// `get_size_descr` / `GcCache._cache_size`).
 pub fn make_field_descr_with_parent(
     offset: usize,
     field_size: usize,
@@ -13615,7 +13740,6 @@ pub fn make_field_descr_with_parent(
     name: String,
     parent: &DescrRef,
 ) -> DescrRef {
-    let parent_weak: Weak<dyn Descr> = Arc::downgrade(parent);
     let mut fd = SimpleFieldDescr::new_with_name(
         index_in_parent as u32,
         offset,
@@ -13627,7 +13751,7 @@ pub fn make_field_descr_with_parent(
         &name,
     );
     fd.index_in_parent = index_in_parent;
-    fd.parent_descr = RwLock::new(Some(parent_weak));
+    fd.set_parent_descr(parent);
     Arc::new(fd)
 }
 

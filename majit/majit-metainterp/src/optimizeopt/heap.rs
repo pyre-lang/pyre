@@ -281,7 +281,10 @@ impl CachedField {
         }
         // info.py ConstPtrInfo.getfield → _get_info(parent_descr, optheap)
         let owned = ctx.resolve_operand_operand(struct_box);
-        let parent_descr = descr.as_field_descr().and_then(|fd| fd.get_parent_descr());
+        let parent_descr = descr
+            .as_field_descr()
+            .and_then(|fd| fd.get_parent_descr())
+            .cloned();
         if let Some(info) = ctx.get_const_info_mut_box(&owned, parent_descr)
             && let Some(entry) = info.getfield(field_idx)
         {
@@ -422,7 +425,10 @@ impl CachedField {
                 .and_then(|info| info.getfield(descr_idx))
                 .map(|entry| entry.as_seen_operand())
                 .or_else(|| {
-                    let parent_descr = descr.as_field_descr().and_then(|fd| fd.get_parent_descr());
+                    let parent_descr = descr
+                        .as_field_descr()
+                        .and_then(|fd| fd.get_parent_descr())
+                        .cloned();
                     ctx.get_const_info_mut_box(&structbox_box, parent_descr)
                         .and_then(|info| info.getfield(descr_idx))
                         .map(|entry| entry.as_seen_operand())
@@ -4018,7 +4024,10 @@ impl OptHeapState {
             // heap.py:833-834:
             //     parent_descr = descr.get_parent_descr()
             //     if not parent_descr.is_object(): continue
-            let parent = descr.as_field_descr().and_then(|fd| fd.get_parent_descr());
+            let parent = descr
+                .as_field_descr()
+                .and_then(|fd| fd.get_parent_descr())
+                .cloned();
             let is_object = parent
                 .as_ref()
                 .and_then(|pd| pd.as_size_descr())
@@ -4093,7 +4102,10 @@ impl OptHeapState {
             // heap.py deserialize_optheap:
             //     parent_descr = descr.get_parent_descr()
             //     assert parent_descr.is_object()
-            let parent_descr = descr.as_field_descr().and_then(|fd| fd.get_parent_descr());
+            let parent_descr = descr
+                .as_field_descr()
+                .and_then(|fd| fd.get_parent_descr())
+                .cloned();
             debug_assert!(
                 parent_descr
                     .as_ref()
@@ -4494,6 +4506,7 @@ mod tests {
     struct TestDescr {
         index: u32,
         ei_index: AtomicU32,
+        parent: DescrRef,
     }
 
     impl Descr for TestDescr {
@@ -4512,8 +4525,8 @@ mod tests {
     }
 
     impl FieldDescr for TestDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_parent_descr())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         // The declared `offset()` already places this descr at slot `index` of
         // `test_parent_descr()`; `index_in_parent` must agree, because
@@ -4540,6 +4553,7 @@ mod tests {
     struct ObjectTestDescr {
         index: u32,
         ei_index: AtomicU32,
+        parent: DescrRef,
     }
 
     impl Descr for ObjectTestDescr {
@@ -4561,8 +4575,8 @@ mod tests {
     }
 
     impl FieldDescr for ObjectTestDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_object_parent_descr())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         fn offset(&self) -> usize {
             self.index as usize * 8
@@ -4580,6 +4594,7 @@ mod tests {
     struct ImmutableDescr {
         index: u32,
         ei_index: AtomicU32,
+        parent: DescrRef,
     }
 
     impl Descr for ImmutableDescr {
@@ -4603,8 +4618,8 @@ mod tests {
     }
 
     impl FieldDescr for ImmutableDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(test_parent_descr())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(&self.parent)
         }
         // See TestDescr::index_in_parent.
         fn index_in_parent(&self) -> usize {
@@ -4628,6 +4643,7 @@ mod tests {
         Arc::new(TestDescr {
             index: idx,
             ei_index: AtomicU32::new(u32::MAX),
+            parent: test_parent_descr(),
         })
     }
 
@@ -4635,6 +4651,7 @@ mod tests {
         Arc::new(ImmutableDescr {
             index: idx,
             ei_index: AtomicU32::new(u32::MAX),
+            parent: test_parent_descr(),
         })
     }
 
@@ -4642,6 +4659,7 @@ mod tests {
         Arc::new(ObjectTestDescr {
             index: idx,
             ei_index: AtomicU32::new(u32::MAX),
+            parent: test_object_parent_descr(),
         })
     }
 
@@ -4683,18 +4701,46 @@ mod tests {
 
     /// Eight `Ref` slots at `i * 8`, the shape `ParentIndexedDescr` describes.
     fn listed_parent_descr() -> DescrRef {
-        Arc::new(ListedSizeDescr {
-            rows: (0..8u32)
-                .map(|parent_idx| {
-                    Arc::new(ParentIndexedDescr { parent_idx }) as Arc<dyn FieldDescr>
+        let rows: Vec<Arc<ParentIndexedDescr>> = (0..8u32)
+            .map(|parent_idx| {
+                Arc::new(ParentIndexedDescr {
+                    parent_idx,
+                    parent: std::sync::OnceLock::new(),
                 })
+            })
+            .collect();
+        let parent: DescrRef = Arc::new(ListedSizeDescr {
+            rows: rows
+                .iter()
+                .map(|row| row.clone() as Arc<dyn FieldDescr>)
                 .collect(),
-        })
+        });
+        for row in &rows {
+            let _ = row.parent.set(parent.clone());
+        }
+        parent
     }
 
-    #[derive(Debug)]
+    /// `descr.py FieldDescr.repr_of_descr` does not follow `parent_descr`.
+    /// A derived Debug would walk `ListedSizeDescr.all_fielddescrs` back here.
     struct ParentIndexedDescr {
         parent_idx: u32,
+        parent: std::sync::OnceLock<DescrRef>,
+    }
+
+    impl std::fmt::Debug for ParentIndexedDescr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ParentIndexedDescr")
+                .field("parent_idx", &self.parent_idx)
+                .field(
+                    "parent",
+                    &self.parent.get().map(|p| match p.as_size_descr() {
+                        Some(sd) => format!("<SizeDescr type_id={}>", sd.type_id()),
+                        None => "<Descr>".to_string(),
+                    }),
+                )
+                .finish()
+        }
     }
 
     impl Descr for ParentIndexedDescr {
@@ -4708,8 +4754,8 @@ mod tests {
     }
 
     impl FieldDescr for ParentIndexedDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(listed_parent_descr())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(self.parent.get_or_init(listed_parent_descr))
         }
 
         fn offset(&self) -> usize {
@@ -4735,8 +4781,24 @@ mod tests {
     /// DOES enumerate, so answering with the placeholder makes a `Ref` header
     /// read resolve into whatever bank that field last stored — the shape
     /// `make_equal_to`'s `Box.type` invariant fires on.
-    #[derive(Debug)]
-    struct HeaderWordDescr;
+    /// `descr.py FieldDescr.repr_of_descr` does not follow `parent_descr`.
+    struct HeaderWordDescr {
+        parent: std::sync::OnceLock<DescrRef>,
+    }
+
+    impl std::fmt::Debug for HeaderWordDescr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HeaderWordDescr")
+                .field(
+                    "parent",
+                    &self.parent.get().map(|p| match p.as_size_descr() {
+                        Some(sd) => format!("<SizeDescr type_id={}>", sd.type_id()),
+                        None => "<Descr>".to_string(),
+                    }),
+                )
+                .finish()
+        }
+    }
 
     impl Descr for HeaderWordDescr {
         fn index(&self) -> u32 {
@@ -4749,8 +4811,8 @@ mod tests {
     }
 
     impl FieldDescr for HeaderWordDescr {
-        fn get_parent_descr(&self) -> Option<DescrRef> {
-            Some(listed_parent_descr())
+        fn get_parent_descr(&self) -> Option<&DescrRef> {
+            Some(self.parent.get_or_init(listed_parent_descr))
         }
         fn field_name(&self) -> &str {
             "pyobject::PyObject.w_class"
@@ -4771,8 +4833,13 @@ mod tests {
 
     #[test]
     fn a_header_word_does_not_share_the_first_enumerated_slot() {
-        let header: DescrRef = Arc::new(HeaderWordDescr);
-        let first_enumerated: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 0 });
+        let header: DescrRef = Arc::new(HeaderWordDescr {
+            parent: std::sync::OnceLock::new(),
+        });
+        let first_enumerated: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 0,
+            parent: std::sync::OnceLock::new(),
+        });
 
         assert_eq!(header.as_field_descr().unwrap().index_in_parent(), 0);
         assert_eq!(
@@ -5124,8 +5191,14 @@ mod tests {
 
     #[test]
     fn field_cache_is_keyed_by_descr_identity_not_field_slot() {
-        let descr_a: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 1 });
-        let descr_b: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 1 });
+        let descr_a: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 1,
+            parent: std::sync::OnceLock::new(),
+        });
+        let descr_b: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 1,
+            parent: std::sync::OnceLock::new(),
+        });
 
         assert_eq!(OptHeap::field_slot_index(&descr_a), 1);
         assert_eq!(OptHeap::field_slot_index(&descr_b), 1);
@@ -5601,7 +5674,10 @@ mod tests {
     /// `StructPtrInfo` for at `optimizer.py init_fields`.
     #[test]
     fn getfield_read_after_read_folds_through_a_parented_descr() {
-        let d: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 7 });
+        let d: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 7,
+            parent: std::sync::OnceLock::new(),
+        });
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetfieldGcR,
@@ -5634,8 +5710,14 @@ mod tests {
     /// store is visible to the read-back and the pair can cancel.
     #[test]
     fn getfield_folds_across_an_intervening_read_of_its_own_result() {
-        let d_ec: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 7 });
-        let d_tf: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 0 });
+        let d_ec: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 7,
+            parent: std::sync::OnceLock::new(),
+        });
+        let d_tf: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 0,
+            parent: std::sync::OnceLock::new(),
+        });
         let p0 = rooted_inputarg_operand(Type::Ref, 100);
         let stored = rooted_inputarg_operand(Type::Ref, 101);
         // `assign_positions` numbers ops by index, so op 0's result is RefOp(0).
@@ -5668,7 +5750,10 @@ mod tests {
     /// Drive two identical `getfield_gc_r`s at a receiver that already carries
     /// a given `PtrInfo`, and report whether the second folded.
     fn second_getfield_folds_with_receiver_info(seed: crate::optimizeopt::info::PtrInfo) -> bool {
-        let d: DescrRef = Arc::new(ParentIndexedDescr { parent_idx: 7 });
+        let d: DescrRef = Arc::new(ParentIndexedDescr {
+            parent_idx: 7,
+            parent: std::sync::OnceLock::new(),
+        });
         let heap = OptHeap::new();
         let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
         let p0_box = bound_arg(OpRef::input_arg_typed(0, Type::Ref));
@@ -6167,6 +6252,7 @@ mod tests {
                     Arc::new(TestDescr {
                         index: i,
                         ei_index: AtomicU32::new(u32::MAX),
+                        parent: test_parent_descr(),
                     }) as Arc<dyn FieldDescr>
                 })
                 .collect(),

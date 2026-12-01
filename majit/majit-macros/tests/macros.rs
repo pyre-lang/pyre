@@ -1076,7 +1076,7 @@ mod jit_struct {
             .unwrap();
         // descr.py: fielddescr.parent_descr = get_size_descr(...)
         let parent = value_fd.get_parent_descr().expect("parent_descr wired");
-        assert!(std::sync::Arc::ptr_eq(&parent, &node_size));
+        assert!(std::sync::Arc::ptr_eq(parent, &node_size));
     }
 
     #[jit_struct]

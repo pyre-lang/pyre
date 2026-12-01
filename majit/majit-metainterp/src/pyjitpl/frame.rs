@@ -1732,18 +1732,16 @@ mod tests {
         // int: ResOp(5) encodes via _encode_box_position(5).
         // ref: ConstPtr(0xdead_beef) encodes via _encode_ptr.
         // Decode directly from _snapshot_array_data at `storage`.
-        let (length, consumed) =
-            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[storage as usize..]);
+        let (length, p0) =
+            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, storage as usize);
         assert_eq!(length, 2, "array length prefix");
-        let p0 = storage as usize + consumed;
-        let (tag0, c0) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[p0..]);
+        let (tag0, p1) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, p0);
         assert_eq!(
             tag0,
             TraceRecordBuffer::_encode_box_position(5),
             "int register → TAGBOX(5)"
         );
-        let p1 = p0 + c0;
-        let (tag1, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[p1..]);
+        let (tag1, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, p1);
         assert!(tag1 != 0, "ref register should encode to non-zero tag");
     }
 
@@ -1783,18 +1781,16 @@ mod tests {
             &|r: OpRef| r.raw(),
         );
 
-        let (length, consumed) =
-            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[storage as usize..]);
+        let (length, p0) =
+            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, storage as usize);
         assert_eq!(length, 2, "array length prefix");
-        let p0 = storage as usize + consumed;
-        let (tag0, c0) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[p0..]);
+        let (tag0, p1) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, p0);
         let ptr_idx = *trace
             ._refs_dict
             .get(&0xdead_beef)
             .expect("ConstPtr bits come from ref_regs, not the missing mirror");
         assert_eq!(tag0, tag(TAGCONSTPTR, ptr_idx) as i64);
-        let p1 = p0 + c0;
-        let (tag1, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[p1..]);
+        let (tag1, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, p1);
         assert_eq!(
             tag1,
             TraceRecordBuffer::_encode_box_position(7),
@@ -1862,12 +1858,10 @@ mod tests {
         assert_eq!(frame._result_argcode, b'?');
 
         // Snapshot array content: `[length=1][ConstInt(0) tag]`.
-        let (length, consumed) =
-            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[storage as usize..]);
+        let (length, next) =
+            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, storage as usize);
         assert_eq!(length, 1);
-        let (tag0, _) = crate::opencoder::decode_varint_signed(
-            &trace._snapshot_array_data[storage as usize + consumed..],
-        );
+        let (tag0, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, next);
         // `ConstInt(0)` encodes as `tag(TAGINT, 0) = 0`.
         assert_eq!(tag0, 0, "cleared slot must encode as ConstInt(0)");
     }
@@ -1966,12 +1960,10 @@ mod tests {
         );
         assert_eq!(frame._result_argcode, b'?');
 
-        let (length, consumed) =
-            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[storage as usize..]);
+        let (length, next) =
+            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, storage as usize);
         assert_eq!(length, 1);
-        let (tag0, _) = crate::opencoder::decode_varint_signed(
-            &trace._snapshot_array_data[storage as usize + consumed..],
-        );
+        let (tag0, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, next);
         // OpRef::int_op(11) encodes as `tag(TAGBOX, 11) = 11 << 2 | 3 = 47`.
         assert_eq!(tag0, TraceRecordBuffer::_encode_box_position(11));
     }
@@ -2025,12 +2017,10 @@ mod tests {
             &|r: OpRef| r.raw(),
         );
 
-        let (length, consumed) =
-            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data[storage as usize..]);
+        let (length, next) =
+            crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, storage as usize);
         assert_eq!(length, 1);
-        let (tag0, _) = crate::opencoder::decode_varint_signed(
-            &trace._snapshot_array_data[storage as usize + consumed..],
-        );
+        let (tag0, _) = crate::opencoder::decode_varint_signed(&trace._snapshot_array_data, next);
         // `ConstInt(1234)` — fits in SMALL_INT range so TAGINT with
         // shifted value.  `tag(TAGINT, 1234) = 1234 << 2 = 4936`.
         assert_eq!(tag0, 1234 << 2);

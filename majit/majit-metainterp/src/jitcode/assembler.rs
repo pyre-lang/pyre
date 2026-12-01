@@ -800,7 +800,7 @@ impl JitCodeBuilder {
         // calls for the same type_id.  Without merging, a later call
         // would overwrite the spec and lose earlier fields, causing
         // `field_descr_ref_from_bh` to produce incomplete layouts whose
-        // FieldDescr.get_parent_descr() Weak reference dangles.
+        // FieldDescr.get_parent_descr() is None.
         if let Some(existing) = self.struct_size_specs.get_mut(&type_id) {
             for nf in new_fields {
                 if !existing

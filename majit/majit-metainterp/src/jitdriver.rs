@@ -7988,12 +7988,8 @@ impl<S: JitState> JitDriver<S> {
         // the descr reached through `jf_descr`. Borrow it off the
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
         // the non-plain path that still needs a shared hold.
-        let is_plain = self
-            .meta
-            .backend()
-            .get_latest_descr(&frame)
-            .handle_fail_is_plain_resume_guard();
-        if is_plain {
+        let fd = self.meta.backend().get_latest_descr(&frame);
+        if fd.handle_fail_is_plain_resume_guard() {
             // `compile.py ResumeGuardDescr.handle_fail` has one body. A
             // driver whose virtualizable carries no `vable_token` (a
             // state-field machine) has no heap virtualizable to force, so it
@@ -8018,14 +8014,17 @@ impl<S: JitState> JitDriver<S> {
                 if restore {
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                 }
+                let rgd = crate::compile::resume_guard_from_fail(fd)
+                    .expect("plain handle_fail is ResumeGuardDescr");
                 return self.handle_fail(
-                    frame,
+                    &frame,
                     green_key,
                     target_pc,
                     state,
                     env,
                     compiled_meta,
                     jitdriver_sd,
+                    rgd,
                 );
             }
         }
@@ -8117,19 +8116,16 @@ impl<S: JitState> JitDriver<S> {
     /// (none, or one without a `vable_token`).
     fn handle_fail(
         &mut self,
-        deadframe: majit_backend::DeadFrame,
+        deadframe: &majit_backend::DeadFrame,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
         env: &S::Env,
         compiled_meta: &S::Meta,
         jitdriver_sd: usize,
+        rgd: &crate::compile::ResumeGuardDescr,
     ) -> Option<PortalControl> {
         crate::io_buffer::io_buffer_commit();
-        let rgd = crate::compile::resume_guard_from_fail(
-            self.meta.backend().get_latest_descr(&deadframe),
-        )
-        .expect("plain handle_fail is ResumeGuardDescr");
         let fd: &dyn majit_ir::FailDescr = rgd;
         self.meta.record_guard_failure_event(
             green_key,
@@ -8138,7 +8134,7 @@ impl<S: JitState> JitDriver<S> {
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         if crate::majit_log_enabled() || crate::callee_rca_enabled() {
-            self.log_guard_fail_diag(fd, Some(&deadframe), state, compiled_meta);
+            self.log_guard_fail_diag(fd, Some(deadframe), state, compiled_meta);
         }
         // `warmstate.py execute_assembler` / `warmspot.py
         // assembler_call_helper` call `handle_fail(deadframe,
@@ -8162,7 +8158,7 @@ impl<S: JitState> JitDriver<S> {
             None,
             green_key,
             jitdriver_sd,
-            Some(&deadframe),
+            Some(deadframe),
         );
         // compile.py: must_compile() and not stack_almost_full().
         // MAJIT_NO_BRIDGE (diagnostic): suppress bridge recording so every
@@ -8180,7 +8176,7 @@ impl<S: JitState> JitDriver<S> {
             && let Some(resume) = self.trace_and_compile_from_bridge(
                 fd,
                 None,
-                Some(&deadframe),
+                Some(deadframe),
                 state,
                 env,
                 target_pc,
@@ -8190,7 +8186,7 @@ impl<S: JitState> JitDriver<S> {
             return Some(PortalControl::Legacy(resume));
         }
         Some(
-            self.resume_in_blackhole_control(fd, Some(rgd), Some(&deadframe), None, 0, state, env)
+            self.resume_in_blackhole_control(fd, Some(rgd), Some(deadframe), None, 0, state, env)
                 .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state)),
         )
     }

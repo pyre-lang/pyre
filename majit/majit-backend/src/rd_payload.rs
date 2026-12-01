@@ -31,6 +31,7 @@ pub struct RdPayload {
     rd_numb: UnsafeCell<Option<NumberingRef>>,
     rd_consts: UnsafeCell<Option<Arc<SharedConstPool>>>,
     rd_virtuals: UnsafeCell<Option<Arc<[Rc<RdVirtualInfo>]>>>,
+    /// Guard pending-field list. Entries carry tagged numbers only once stored.
     rd_pendingfields: UnsafeCell<Option<Arc<[GuardPendingFieldEntry]>>>,
     /// Decoded `resume.py` `AbstractVirtualInfo` list for `rd_virtuals`.
     ///
