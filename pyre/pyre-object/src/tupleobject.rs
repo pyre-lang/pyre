@@ -286,13 +286,16 @@ pub fn w_tuple_new(items: Vec<PyObjectRef>) -> PyObjectRef {
 
 /// Slice-taking core of [`w_tuple_new`]. Residualized for the same
 /// moving-collector shadow-stack plumbing the tracer cannot model.
+///
+/// Length 1 stays on [`w_tuple_new_array_backed_impl`]: that path publishes
+/// the item, then `object_array.rs` `alloc_tuple_items_block_gc` fills the
+/// varsize block from the rewritten shadow-stack slot (`framework.py`
+/// `gct_fv_gc_malloc` `pop_roots`). [`w_tuple_new_one`] is the recordable
+/// leaf for `functional.py` `W_Zip.next_w` and [`jit_w_tuple1`].
 #[majit_macros::dont_look_inside]
 pub fn w_tuple_new_from_slice(items: &[PyObjectRef]) -> PyObjectRef {
     if items.len() == 2 {
         return wraptuple2(items[0], items[1]);
-    }
-    if items.len() == 1 {
-        return w_tuple_new_one(items[0]);
     }
     w_tuple_new_array_backed_impl(items, get_instantiate(&TUPLE_TYPE), false)
 }
@@ -302,19 +305,24 @@ pub fn w_tuple_new_from_slice(items: &[PyObjectRef]) -> PyObjectRef {
 /// (`rlist.py ll_newlist` / `jtransform.py do_fixed_newlist`) then
 /// `new_with_vtable` of `W_TupleObject` (`W_TupleObject.__init__`).
 /// `W_Zip.next_w` length==1 is `space.newtuple([space.next(...)])`.
+///
+/// `ll_new_items_array` is `malloc_varsize` (`rlist.py` `ll_newlist`) and
+/// runs `collect_and_reserve`. `framework.py` `gct_fv_gc_malloc` reloads
+/// the item livevar after that malloc (`pop_roots`); the setarrayitem
+/// below uses the reloaded word, not the pre-collection copy.
 #[inline(never)]
 pub fn w_tuple_new_one(mut a: PyObjectRef) -> PyObjectRef {
-    crate::with_roots!(a => {
-        let mut block = unsafe { ll_new_items_array(1) } as PyObjectRef;
-        if block.is_null() {
-            return crate::PY_NULL;
+    let mut block = crate::with_roots!(a => {
+        (unsafe { ll_new_items_array(1) }) as PyObjectRef
+    });
+    if block.is_null() {
+        return crate::PY_NULL;
+    }
+    crate::with_roots!(a, block => {
+        unsafe {
+            items_block_set_ref(block as *mut ItemsBlock, 0, a);
         }
-        crate::with_roots!(a, block => {
-            unsafe {
-                items_block_set_ref(block as *mut ItemsBlock, 0, a);
-            }
-            crate::with_roots!(block => { w_tuple_from_object_items_block(block) })
-        })
+        crate::with_roots!(block => { w_tuple_from_object_items_block(block) })
     })
 }
 

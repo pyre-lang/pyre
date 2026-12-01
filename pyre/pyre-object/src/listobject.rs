@@ -2198,6 +2198,11 @@ pub fn w_list_make_empty() -> PyObjectRef {
 /// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
 /// then `new_with_vtable` of `W_ListObject`. `build_iterators_from_args`
 /// calls it for `len(args_w)==1`.
+///
+/// `ll_new_items_array` is `malloc_varsize` (`rlist.py` `ll_newlist`) and
+/// runs `collect_and_reserve`. `framework.py` `gct_fv_gc_malloc` reloads
+/// the item livevar after that malloc (`pop_roots`); the setarrayitem
+/// below uses the reloaded word, not the pre-collection copy.
 #[inline(never)]
 pub fn w_list_new_one(a: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
@@ -2298,12 +2303,14 @@ pub fn w_list_new_two(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
 /// `dont_look_inside`; this body is `new_array_clear(n)`
 /// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
 /// then `new_with_vtable` of `W_ListObject`. Empty is `make_empty_list`.
-/// Length 1 is [`w_list_new_one`]. Length 2 is [`w_list_new_two`].
+/// Length 2 is [`w_list_new_two`]. Length 1 stays on this generic arm:
+/// it publishes the item, then fills from the rewritten shadow-stack
+/// slot (`framework.py` `gct_fv_gc_malloc` `pop_roots`). [`w_list_new_one`]
+/// is the recordable leaf for `functional.py` `build_iterators_from_args`.
 #[inline(never)]
 pub fn w_list_from_object_items(items: &[PyObjectRef]) -> PyObjectRef {
     match items.len() {
         0 => w_list_make_empty(),
-        1 => w_list_new_one(items[0]),
         2 => w_list_new_two(items[0], items[1]),
         n => {
             let _roots = crate::gc_roots::push_roots();
