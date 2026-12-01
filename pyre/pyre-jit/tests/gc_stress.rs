@@ -53,7 +53,8 @@ fn long_ops_keep_operands_across_collecting_digit_allocs() {
             .expect("run isolated long-op GC-root regression");
         assert!(
             output.status.success(),
-            "long op lost an operand across a collecting alloc:\n{}\n{}",
+            "long op lost an operand across a collecting alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -130,7 +131,8 @@ fn log10_rereads_long_payload_after_tofloat() {
             .expect("run isolated log10 GC-root regression");
         assert!(
             output.status.success(),
-            "log10 read a moved long payload:\n{}\n{}",
+            "log10 read a moved long payload ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -181,7 +183,8 @@ fn format_float_presentation_of_int_keeps_operand_across_bigint_alloc() {
             .expect("run isolated format-float-int GC-root regression");
         assert!(
             output.status.success(),
-            "format float presentation of int lost the operand across a collecting alloc:\n{}\n{}",
+            "format float presentation of int lost the operand across a collecting alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -232,7 +235,8 @@ fn pickle_async_forcing_keeps_pending_result_out_of_frame() {
             .expect("run isolated async-forcing regression");
         assert!(
             output.status.success(),
-            "async forcing read an unavailable call result:\n{}\n{}",
+            "async forcing read an unavailable call result ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -357,7 +361,8 @@ fn run_on_worker(
             .expect("re-exec gc_stress test in its own process");
         assert!(
             output.status.success(),
-            "{fail_msg}\n{}\n{}",
+            "{fail_msg} ({})\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -964,7 +969,8 @@ fn generator_send_throw_keeps_young_value_across_collection() {
             .expect("run isolated generator-resume GC-root regression");
         assert!(
             output.status.success(),
-            "generator send/throw lost a young value across a collecting alloc:\n{}\n{}",
+            "generator send/throw lost a young value across a collecting alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -1921,7 +1927,8 @@ fn list_richcompare_and_sort_boxes_survive_sibling_getitem() {
             .expect("run isolated list richcompare GC-root regression");
         assert!(
             output.status.success(),
-            "list compare/sort lost a boxed element across a sibling getitem:\n{}\n{}",
+            "list compare/sort lost a boxed element across a sibling getitem ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2303,7 +2310,8 @@ fn karatsuba_mul_keeps_operand_digits_across_collecting_allocs() {
             .expect("run isolated karatsuba GC-root regression");
         assert!(
             output.status.success(),
-            "karatsuba mul/pow lost a digit array across a collecting alloc:\n{}\n{}",
+            "karatsuba mul/pow lost a digit array across a collecting alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2349,7 +2357,8 @@ fn compile_keeps_source_across_ast_import() {
             .expect("run isolated compile GC-root regression");
         assert!(
             output.status.success(),
-            "compile() lost its source across a collecting _ast import:\n{}\n{}",
+            "compile() lost its source across a collecting _ast import ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2399,7 +2408,8 @@ fn range_eq_keeps_operands_across_collecting_fromint() {
             .expect("run isolated range-eq GC-root regression");
         assert!(
             output.status.success(),
-            "range == lost an operand across a collecting fromint:\n{}\n{}",
+            "range == lost an operand across a collecting fromint ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2447,7 +2457,8 @@ fn classcell_survives_ready_weakref_alloc() {
             .expect("run isolated classcell GC-root regression");
         assert!(
             output.status.success(),
-            "classcell / type.ready lost a livevar across weakref alloc:\n{}\n{}",
+            "classcell / type.ready lost a livevar across weakref alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2496,7 +2507,8 @@ fn rbigint_handles_survive_boxing_and_digit_allocs() {
             .expect("run isolated rbigint-handle GC-root regression");
         assert!(
             output.status.success(),
-            "rbigint handle lost _digits across a collecting alloc:\n{}\n{}",
+            "rbigint handle lost _digits across a collecting alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2561,7 +2573,8 @@ fn rbigint_pow_isqrt_divmod_survive_tiny_nursery() {
             .expect("run isolated pow/isqrt/divmod GC-root regression");
         assert!(
             output.status.success(),
-            "pow/isqrt/divmod lost a handle across a collecting alloc:\n{}\n{}",
+            "pow/isqrt/divmod lost a handle across a collecting alloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2621,7 +2634,8 @@ fn gateway_index_args_survive_collect() {
             .expect("run isolated gateway-index GC-root regression");
         assert!(
             output.status.success(),
-            "gateway index args lost a livevar across __index__:\n{}\n{}",
+            "gateway index args lost a livevar across __index__ ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2674,7 +2688,8 @@ fn sre_buffer_subject_survives_bound_conversion() {
             .expect("run isolated sre-buffer GC-root regression");
         assert!(
             output.status.success(),
-            "sre buffer subject lost across collecting __index__:\n{}\n{}",
+            "sre buffer subject lost across collecting __index__ ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2725,7 +2740,8 @@ fn range_getitem_slice_survives_fromint() {
             .expect("run isolated range-getitem GC-root regression");
         assert!(
             output.status.success(),
-            "range getitem/slice lost a livevar across fromint:\n{}\n{}",
+            "range getitem/slice lost a livevar across fromint ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2774,7 +2790,8 @@ fn unicode_decode_error_fields_survive_wrapper_alloc() {
             .expect("run isolated unicode-decode GC-root regression");
         assert!(
             output.status.success(),
-            "UnicodeDecodeError fields lost across wrapper malloc:\n{}\n{}",
+            "UnicodeDecodeError fields lost across wrapper malloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2819,7 +2836,8 @@ fn build_class_metaclass_survives_prepare() {
             .expect("run isolated build-class metaclass GC-root regression");
         assert!(
             output.status.success(),
-            "metaclass lost across __prepare__:\n{}\n{}",
+            "metaclass lost across __prepare__ ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2865,7 +2883,8 @@ fn os_error_args_survive_wrapper_alloc() {
             .expect("run isolated OSError GC-root regression");
         assert!(
             output.status.success(),
-            "OSError args lost across wrapper malloc:\n{}\n{}",
+            "OSError args lost across wrapper malloc ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2906,7 +2925,8 @@ fn range_keeps_original_long_bound() {
             .expect("run isolated range long-bound identity regression");
         assert!(
             output.status.success(),
-            "range lost the original long bound:\n{}\n{}",
+            "range lost the original long bound ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2950,7 +2970,8 @@ fn marshal_tuple_constants_survive_collecting_int_conversion() {
             .expect("run isolated obj_to_constant_data GC-root regression");
         assert!(
             output.status.success(),
-            "tuple constant conversion lost its container:\n{}\n{}",
+            "tuple constant conversion lost its container ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2998,7 +3019,8 @@ fn set_update_traces_storage_orphaned_by_eq_clear() {
             .expect("run isolated set orphan-storage regression");
         assert!(
             output.status.success(),
-            "set update lost a key in a storage box detached by clear:\n{}\n{}",
+            "set update lost a key in a storage box detached by clear ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3066,7 +3088,8 @@ fn builtin_name_cached_on_a_builtin_held_only_by_a_list() {
             .expect("run isolated builtin __name__ cache regression");
         assert!(
             output.status.success(),
-            "a builtin's cached __name__ went stale after a minor:\n{}\n{}",
+            "a builtin's cached __name__ went stale after a minor ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3121,7 +3144,8 @@ fn rbigint_handles_stay_rooted_across_digit_allocations() {
             .expect("run isolated rbigint rooting regression");
         assert!(
             output.status.success(),
-            "an rbigint handle read a moved digit array:\n{}\n{}",
+            "an rbigint handle read a moved digit array ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3182,7 +3206,8 @@ fn long_shift_identity_survives_poisoned_nursery() {
             .expect("run isolated long-shift nursery regression");
         assert!(
             output.status.success(),
-            "a shift read a recycled nursery word:\n{}\n{}",
+            "a shift read a recycled nursery word ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3230,7 +3255,8 @@ fn positional_call_binds_an_empty_varkeywords_dict() {
             .expect("run isolated varkeywords regression");
         assert!(
             output.status.success(),
-            "a positional call mis-bound **kwargs:\n{}\n{}",
+            "a positional call mis-bound **kwargs ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3389,7 +3415,8 @@ fn generator_backlink_survives_minor_after_external_refs_drop() {
             .expect("run isolated generator-backlink regression");
         assert!(
             output.status.success(),
-            "frame backlink read freed generator memory:\n{}\n{}",
+            "frame backlink read freed generator memory ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3448,7 +3475,8 @@ fn property_init_doc_reloads_after_getter_getattribute() {
             .expect("run isolated property-init doc regression");
         assert!(
             output.status.success(),
-            "property init stored __doc__ through a moved property:\n{}\n{}",
+            "property init stored __doc__ through a moved property ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3501,7 +3529,8 @@ fn property_isabstract_reloads_between_accessors() {
             .expect("run isolated property-isabstract regression");
         assert!(
             output.status.success(),
-            "property.__isabstractmethod__ read a moved property:\n{}\n{}",
+            "property.__isabstractmethod__ read a moved property ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3553,7 +3582,8 @@ fn property_no_accessor_reloads_after_name_repr() {
             .expect("run isolated property-no-accessor regression");
         assert!(
             output.status.success(),
-            "missing-accessor error read a moved name after %R:\n{}\n{}",
+            "missing-accessor error read a moved name after %R ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -3613,7 +3643,8 @@ fn memoryview_buffer_wrapper_release_reloads_after_override() {
             .expect("run isolated memoryview wrapper-release regression");
         assert!(
             output.status.success(),
-            "buffer-wrapper release read a moved memoryview:\n{}\n{}",
+            "buffer-wrapper release read a moved memoryview ({}):\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
