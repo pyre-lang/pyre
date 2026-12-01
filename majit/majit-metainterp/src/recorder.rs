@@ -54,6 +54,43 @@ struct ValueSlot {
     /// written into the byte stream. Rewound by a cut; a later live box
     /// can reuse this number while this record keeps its box id.
     position: u32,
+    /// The operand that names this box (`history.py` `History._make_op`
+    /// returns the one `FrontendOp`). Minted on the first
+    /// `box_for_operand`; every later call hands out the same `Rc`.
+    /// Its stamp follows `concrete`.
+    frontend: std::cell::OnceCell<Operand>,
+}
+
+impl ValueSlot {
+    /// The one operand for this box, stamped with its concrete value.
+    fn frontend_operand(&self, box_id: u32) -> Operand {
+        self.frontend
+            .get_or_init(|| {
+                let operand = Operand::bound_from_opref(OpRef::op_typed(box_id, self.ty));
+                if let (Some(op), Some(v)) = (operand.bound_op(), self.concrete.get()) {
+                    op.set_value(v);
+                }
+                operand
+            })
+            .clone()
+    }
+
+    /// Write `_resint` / `_resfloat` / `_resref` on the box and on the
+    /// operand that names it.
+    fn set_concrete(&self, value: Option<Value>) {
+        self.concrete.set(value);
+        self.stamp_frontend();
+    }
+
+    fn stamp_frontend(&self) {
+        let Some(op) = self.frontend.get().and_then(|operand| operand.bound_op()) else {
+            return;
+        };
+        match self.concrete.get() {
+            Some(v) => op.set_value(v),
+            None => op.clear_value(),
+        }
+    }
 }
 
 fn value_slot_index(box_id: u32, prefix: u32) -> Option<usize> {
@@ -1323,6 +1360,7 @@ impl Trace {
                 heapc: majit_trace::heapcache::HeapcRecord::default(),
                 young_listed: Cell::new(false),
                 position: box_index,
+                frontend: std::cell::OnceCell::new(),
             });
             self.live_boxes.push(box_id);
             if let Some(v) = value {
@@ -1522,18 +1560,11 @@ impl Trace {
             .collect()
     }
 
-    /// Whether `ops` holds every recorded operation: always for the
-    /// `Vec<Op>` recorder, and for the byte recorder only until the next
-    /// operation is recorded after `materialize_into_ops`.
-    fn materialized_ops_are_current(&self) -> bool {
-        self.trb.is_none() || self.ops.len() == self.slots.len()
-    }
-
     /// The front-end box behind `op`, as an operand of a new recording
     /// (`opencoder.py` `Trace._encode` reads `box.get_position()` off the
-    /// box object). A producer materialized by `box_for_operand` carries
-    /// its `_index`; the box occupying that position is the one it stands
-    /// for. Any other operand already names its box.
+    /// box object). A producer in `ops` carries its `_index`; the box
+    /// occupying that position is the one it stands for. Any other operand
+    /// already names its box.
     pub(crate) fn frontend_opref(&self, op: &Operand) -> OpRef {
         let opref = op.to_opref();
         if let Some(bound) = op.bound_op()
@@ -1776,12 +1807,12 @@ impl Trace {
     /// measured 0 hits across the corpus. `#[cfg(test)]` fixtures that build
     /// position-only synthetic operands bind a synthetic producer via
     /// `bound_from_opref` (`to_opref`-identical) rather than panicking.
-    /// Deterministic per recorded position: a ResOp / InputArg operand always
-    /// binds to the SAME producer `Rc` (`self.ops` / `self.inputargs` are
-    /// immutable once recorded), so two calls for the same `OpRef` return
-    /// `Operand`s that compare equal under `Operand::eq` (`Rc::ptr_eq`). This is
-    /// the real box object — `MIFrame.registers_r` holds these in `pyjitpl.py` —
-    /// so consumers can key by box identity instead of flat `OpRef`.
+    /// An InputArg operand always binds to the SAME `Rc` in
+    /// `self.inputargs`, and a ResOp operand of the `Vec<Op>` recorder to the
+    /// SAME producer in `self.ops`. A ResOp operand of the byte recorder is
+    /// named by its box id (`to_opref()`), which stays the box's identity
+    /// across `Trace::cut` and `materialize_into_ops`; the decoded producer
+    /// at its position comes from `operand_for_optimizer`.
     pub(crate) fn box_for_operand(&mut self, r: OpRef) -> Operand {
         if let Some(index) = r.const_ptr_index()
             && index != 0
@@ -1819,19 +1850,18 @@ impl Trace {
             && !matches!(r, OpRef::VoidOp(_))
             && let Some(vs) = self.value_slot(r.raw())
         {
-            let position = vs.position;
-            // `ops` filled by an earlier `materialize_into_ops` is a stale
-            // copy once more operations are recorded; its producers carry
-            // `_index`, which is not this box's identity any more.
-            if self.materialized_ops_are_current()
-                && let Some(op) = self.ops.iter().find(|op| {
-                    op.opcode.result_type() != Type::Void && op.pos().get().raw() == position
-                })
-            {
-                return Operand::from_bound_op(op);
-            }
+            // The byte recorder's box is named by its id for as long as it
+            // is traced. `ops` there is a decoded copy that a later
+            // `materialize_into_ops` replaces, and its producers carry
+            // `_index`; `operand_for_optimizer` hands those out.
             if self.byte_mode() {
-                return Operand::bound_from_opref(r);
+                return vs.frontend_operand(r.raw());
+            }
+            let position = vs.position;
+            if let Some(op) = self.ops.iter().find(|op| {
+                op.opcode.result_type() != Type::Void && op.pos().get().raw() == position
+            }) {
+                return Operand::from_bound_op(op);
             }
         }
         // S3/#124: a ResOp operand always has a dense producer in `ops`
@@ -2156,7 +2186,14 @@ impl Trace {
     /// (`Vec<Op>` recorder or post-`materialize_into_ops`).
     pub fn set_op_fail_args(&mut self, opref: OpRef, fail_args: &[OpRef]) {
         self.materialize_into_ops();
-        let boxed_fail_args = self.box_args(fail_args).iter().cloned().collect();
+        // The guard is a decoded op, so its fail args are the decoded
+        // producers (`opencoder.py` `TraceIterator._get`), not the
+        // front-end boxes.
+        let boxed_fail_args = self
+            .box_args(fail_args)
+            .iter()
+            .map(|operand| self.operand_for_optimizer(operand))
+            .collect();
         // Materialized `op.pos()` is `_index`; a front-end value box is a
         // box id (`FrontendOp.get_position`).
         let key = if matches!(opref, OpRef::VoidOp(_)) {
@@ -2326,20 +2363,16 @@ impl Trace {
         self.box_count = pos._index;
     }
 
+    /// `opencoder.py` `Trace.cut_at` rewinds `_pos` / `_count` / `_index`
+    /// and leaves the FrontendOp objects alone, so a cut box keeps its
+    /// concrete value. Its slot stays on `young_ref_slots`: a `Value::Ref`
+    /// there is settled against every collection like any other slot.
     fn kill_cut_value_slots(&mut self, keep: usize, live_index: u32) {
         let dead: Vec<u32> = self.live_boxes.get(keep..).unwrap_or(&[]).to_vec();
         for box_id in &dead {
             if let Some(vs) = self.value_slot_mut(*box_id) {
-                vs.concrete.set(None);
                 vs.heapc = majit_trace::heapcache::HeapcRecord::default();
-                vs.young_listed.set(false);
             }
-        }
-        // Box ids only grow, so every id from the first cut box on is dead.
-        if let Some(&first_dead) = dead.first() {
-            self.young_ref_slots
-                .borrow_mut()
-                .retain(|&id| id < first_dead);
         }
         self.young_fallback_positions
             .borrow_mut()
@@ -2631,12 +2664,16 @@ impl Trace {
             false
         } else if let Some(vs) = self.value_slot(box_id) {
             let position = vs.position;
-            vs.concrete.set(Some(value));
+            vs.set_concrete(Some(value));
             self.note_concrete_ref(box_id, value);
-            if let Some(op) = self
-                .ops
-                .iter()
-                .find(|op| op.pos().get().raw() == position && op.result_type() != Type::Void)
+            // The decoded producer at `position` belongs to the box that is
+            // live there. A cut box keeps its own `_resref`
+            // (`history.py` `RefFrontendOp`) and shares only the number.
+            if self.live_box_id_at(position) == Some(box_id)
+                && let Some(op) = self
+                    .ops
+                    .iter()
+                    .find(|op| op.pos().get().raw() == position && op.result_type() != Type::Void)
             {
                 op.set_value(value);
             }
@@ -2721,6 +2758,7 @@ impl Trace {
     /// its referent went, cleared if the referent died.
     fn settle_concrete_ref(vs: &ValueSlot, classify: &mut dyn FnMut(usize) -> Option<usize>) {
         Self::settle_resref_cell(&vs.concrete, classify);
+        vs.stamp_frontend();
     }
 
     /// Settle the value-slot `Value::Ref`s stamped since the last minor
@@ -3100,21 +3138,59 @@ mod tests {
         assert_eq!(rec.num_inputargs(), 1);
     }
 
-    /// `cut_at` restores the recorder to the saved position: a slot listed
-    /// on `young_ref_slots` past that position leaves the list with it.
+    /// `cut_at` rewinds the trace and leaves the cut FrontendOp alone
+    /// (`opencoder.py` `Trace.cut_at`): its concrete value stays, on the
+    /// slot and on an operand handed out before the cut, and its slot
+    /// stays on `young_ref_slots` so a collection still settles it.
     #[test]
-    fn cut_drops_young_ref_slots_past_the_position() {
+    fn cut_keeps_the_concrete_value_of_a_cut_box() {
         let mut rec = Trace::new();
         rec.record_input_arg(Type::Ref);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
         let kept = rec.record_op(OpCode::New, &[]);
         let saved = rec.get_position();
         let dropped = rec.record_op(OpCode::New, &[]);
         let young = GcRef(0x1000);
         assert!(rec.set_concrete_at(kept.raw(), Value::Ref(young)));
         assert!(rec.set_concrete_at(dropped.raw(), Value::Ref(young)));
+        let retained = rec.box_for_operand(dropped);
         assert_eq!(rec.young_ref_slots.borrow().len(), 2);
         rec.cut(saved);
-        assert_eq!(*rec.young_ref_slots.borrow(), vec![kept.raw()]);
+        assert!(!rec.frontend_value_box_is_live(dropped));
+        assert_eq!(retained.get_value(), Some(Value::Ref(young)));
+        assert_eq!(
+            *rec.young_ref_slots.borrow(),
+            vec![kept.raw(), dropped.raw()]
+        );
+        // The referent moves: the cut box follows it like a live one.
+        let moved = GcRef(0x2000);
+        rec.settle_young_concrete_refs(&mut |_| Some(moved.0), &|_| false);
+        assert_eq!(retained.get_value(), Some(Value::Ref(moved)));
+        assert!(rec.young_ref_slots.borrow().is_empty());
+    }
+
+    /// A cut box and the box recorded after the cut share a position.
+    /// Stamping the cut box leaves the decoded producer of the live one
+    /// alone.
+    #[test]
+    fn set_concrete_at_on_a_cut_box_leaves_the_live_producer_alone() {
+        let mut rec = Trace::new();
+        rec.record_input_arg(Type::Ref);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let saved = rec.get_position();
+        let cut = rec.record_op(OpCode::New, &[]);
+        rec.cut(saved);
+        let live = rec.record_op(OpCode::New, &[]);
+        assert_ne!(cut, live);
+        let live_ref = GcRef(0x1000);
+        assert!(rec.set_concrete_at(live.raw(), Value::Ref(live_ref)));
+        rec.materialize_into_ops();
+        let frontend = rec.box_for_operand(live);
+        let producer = rec.operand_for_optimizer(&frontend);
+        assert_eq!(producer.get_value(), Some(Value::Ref(live_ref)));
+        assert!(rec.set_concrete_at(cut.raw(), Value::Ref(GcRef(0x2000))));
+        assert_eq!(producer.get_value(), Some(Value::Ref(live_ref)));
+        assert_eq!(frontend.get_value(), Some(Value::Ref(live_ref)));
     }
 
     /// A flag set on a box, then `cut` before it, then a new box at the
@@ -3161,24 +3237,34 @@ mod tests {
 
     #[test]
     fn box_for_operand_is_deterministic_per_position() {
-        // The canonical Operand bridge must be stable per recorded position: the
-        // same OpRef always binds to the same producer Rc, so a consumer can key
-        // by box identity (Operand::eq = Rc::ptr_eq) instead of flat OpRef and
-        // still get the "same value -> same key" behaviour, matching the
-        // box-object-keyed dicts in heapcache.py / registers_r in pyjitpl.py.
+        // The front-end box is named by its id for as long as it is traced
+        // (`history.py` `FrontendOp` is one object from `_make_op` on); the
+        // decoded producer is a separate object the optimizer side gets
+        // (`opencoder.py` `TraceIterator._cache`), one per position.
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
         let i1 = rec.record_op(OpCode::IntAdd, &[i0, i0]);
         rec.materialize_into_ops();
 
-        // ResOp position: two calls resolve to the SAME producer box.
+        // ResOp box: every call names the same box id.
         let a = rec.box_for_operand(i1);
         let b = rec.box_for_operand(i1);
-        assert_eq!(a, b, "same position must yield ptr_eq-equal Operands");
+        assert_eq!(a.to_opref(), i1);
+        assert_eq!(a, b, "same box must yield the same operand");
+        // The operand carries the box's concrete value, also when it is
+        // stamped after the operand was handed out.
+        assert_eq!(a.get_value(), None);
+        assert!(rec.set_concrete_at(i1.raw(), Value::Int(7)));
+        assert_eq!(a.get_value(), Some(Value::Int(7)));
+        assert_eq!(rec.box_for_operand(i1).get_value(), Some(Value::Int(7)));
+        // Both resolve to the SAME decoded producer.
+        let pa = rec.operand_for_optimizer(&a);
+        let pb = rec.operand_for_optimizer(&b);
+        assert_eq!(pa, pb, "same box must yield ptr_eq-equal producers");
         assert_eq!(
-            a.to_opref(),
+            pa.to_opref(),
             opt(&rec, i1),
-            "Operand round-trips to the producer position"
+            "the producer carries the box position"
         );
 
         // InputArg position: same invariant.
@@ -4963,11 +5049,47 @@ mod tests {
         assert_ne!(a, b);
         let pos_b = rec.position_of(b);
         rec.materialize_into_ops();
-        let bound = rec.box_for_operand(b);
+        // The front-end operand keeps the box id across materialization.
+        let frontend = rec.box_for_operand(b);
+        assert_eq!(frontend.to_opref(), b);
+        let bound = rec.operand_for_optimizer(&frontend);
         assert_eq!(bound.to_opref().raw(), pos_b);
         let reminted = rec.operand_for_optimizer(&bound);
         assert_eq!(reminted, bound);
         assert_eq!(reminted.to_opref().raw(), pos_b);
+    }
+
+    /// Fail args set on a materialized guard are the materialized
+    /// producers: after a cut the box id of a fail arg differs from its
+    /// `_index`.
+    #[test]
+    fn set_op_fail_args_stores_materialized_producers_after_cut() {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let saved = rec.get_position();
+        let a = rec.record_op(OpCode::IntAdd, &[i0, i0]);
+        rec.cut(saved);
+        let b = rec.record_op(OpCode::IntSub, &[i0, i0]);
+        assert_ne!(a, b);
+        let guard = rec.record_guard(OpCode::GuardTrue, &[b], Some(make_fail_descr(0)));
+        rec.close_loop(&[i0]);
+        rec.materialize_into_ops();
+        let pos_b = rec.position_of(b);
+        assert_ne!(pos_b, b.raw());
+        rec.set_op_fail_args(guard, &[i0, b]);
+        let frontend = rec.box_for_operand(b);
+        let producer = rec.operand_for_optimizer(&frontend);
+        let trace = rec.get_trace();
+        let guard_op = trace
+            .ops
+            .iter()
+            .find(|op| op.opcode.is_guard())
+            .expect("guard");
+        let fail_args = guard_op.guard_fail_args().unwrap();
+        assert_eq!(fail_args[0].to_opref(), i0);
+        assert_eq!(fail_args[1].to_opref().raw(), pos_b);
+        assert_eq!(fail_args[1], producer);
     }
 
     /// A producer materialized before the closing JUMP is recorded names
@@ -4984,12 +5106,20 @@ mod tests {
         let b = rec.record_op(OpCode::IntSub, &[i0, i0]);
         assert_ne!(a, b);
         rec.materialize_into_ops();
-        let bound = rec.box_for_operand(b);
+        let frontend = rec.box_for_operand(b);
+        let bound = rec.operand_for_optimizer(&frontend);
         assert_ne!(bound.to_opref(), b);
         assert_eq!(rec.frontend_opref(&bound), b);
         rec.close_loop(&[rec.frontend_opref(&bound)]);
-        // `ops` is now a stale copy: the box is named by its id again.
-        assert_eq!(rec.box_for_operand(b).to_opref(), b);
+        // Recording the JUMP and decoding again leaves the front-end
+        // operand unchanged, and it still resolves to its position.
+        rec.materialize_into_ops();
+        let frontend = rec.box_for_operand(b);
+        assert_eq!(frontend.to_opref(), b);
+        assert_eq!(
+            rec.operand_for_optimizer(&frontend).to_opref().raw(),
+            rec.position_of(b)
+        );
     }
 
     /// Encoding a discarded FrontendOp is a front-end bug

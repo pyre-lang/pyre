@@ -4825,9 +4825,8 @@ impl TraceCtx {
         let descr_index = descr.index();
         let arg0_int = func_ptr as usize as i64;
         // heapcache: check loop-invariant cache
-        if let Some((cached, _resvalue)) = self
-            .heap_cache
-            .call_loopinvariant_lookup(descr_index, arg0_int)
+        if let Some((cached, _resvalue)) =
+            self.call_loopinvariant_live_result(descr_index, arg0_int)
         {
             // Legacy trace_ctx helper does not yet thread the concrete
             // resvalue from this call site; the cached symbolic OpRef
@@ -5053,14 +5052,21 @@ impl TraceCtx {
         );
         let descr_index = descr.index();
         let arg0_int = func_ptr as usize as i64;
-        let hit = self
-            .heap_cache
-            .call_loopinvariant_known_result(descr_index, arg0_int)?;
-        if self.recorder.frontend_value_box_is_live(hit.0) {
-            Some(hit)
-        } else {
-            None
-        }
+        self.call_loopinvariant_live_result(descr_index, arg0_int)
+    }
+
+    /// `heapcache.py` `call_loopinvariant_known_result`, answered as a miss
+    /// when the cached result box was cut out of the trace. Every
+    /// loop-invariant path reads the cache through here, so the lookup and
+    /// the recording that follows a miss agree.
+    fn call_loopinvariant_live_result(
+        &self,
+        descr_index: u32,
+        arg0_int: i64,
+    ) -> Option<(OpRef, i64)> {
+        self.heap_cache
+            .call_loopinvariant_known_result(descr_index, arg0_int)
+            .filter(|hit| self.recorder.frontend_value_box_is_live(hit.0))
     }
 
     /// `call_loopinvariant_impl` variant preserving the caller-supplied
@@ -5084,9 +5090,8 @@ impl TraceCtx {
             crate::call_descr::make_call_descr_with_effect(arg_types, ret_type, effect_info);
         let descr_index = descr.index();
         let arg0_int = func_ptr as usize as i64;
-        if let Some((cached, _resvalue)) = self
-            .heap_cache
-            .call_loopinvariant_lookup(descr_index, arg0_int)
+        if let Some((cached, _resvalue)) =
+            self.call_loopinvariant_live_result(descr_index, arg0_int)
         {
             return cached;
         }
