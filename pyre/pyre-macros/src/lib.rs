@@ -1567,6 +1567,29 @@ fn type_is_int_array(ty: &Type) -> bool {
         .is_some_and(|s| s.ident == "IntArray")
 }
 
+/// Last path segment is `ItemsBlock` under a `*mut` (`*mut ItemsBlock`,
+/// `*mut crate::object_array::ItemsBlock`, …). RPython treats
+/// `Ptr(GcArray(OBJECTPTR))` as a GC pointer field; the layout generator
+/// emits `offset_of!(Struct, field)`. Skip the mapdict field `storage`
+/// (unboxed words must not be traced as refs).
+fn type_is_items_block_ptr(ty: &Type) -> bool {
+    let ty = unwrap_type_group(ty);
+    let Type::Ptr(p) = ty else {
+        return false;
+    };
+    if p.mutability.is_none() {
+        return false;
+    }
+    let elem = unwrap_type_group(&p.elem);
+    let Type::Path(path) = elem else {
+        return false;
+    };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "ItemsBlock")
+}
+
 fn path_is_ident(p: &syn::Path, name: &str) -> bool {
     p.segments.len() == 1 && p.segments[0].ident == name
 }
@@ -2146,9 +2169,11 @@ fn expand_pyre_class(
     // `ob_type` stays out: it always points at the `static PyType`.
     //
     // RPython derives a struct's GC pointer offsets from its field types:
-    // `PyObjectRef` is a GC pointer, and `IntArray.block` is
-    // `Ptr(GcArray(Signed))`.  An `IntArray` field therefore contributes
-    // `offset_of!(Struct, field.block)` in field order.
+    // `PyObjectRef` is a GC pointer, `IntArray.block` is
+    // `Ptr(GcArray(Signed))`, and `*mut ItemsBlock` is
+    // `Ptr(GcArray(OBJECTPTR))` (`offset_of!(Struct, field)`), excluding
+    // the mapdict field `storage`.  An `IntArray` field therefore
+    // contributes `offset_of!(Struct, field.block)` in field order.
     let mut ptr_field_idents: Vec<syn::Ident> = Vec::new();
     let mut int_array_field_idents: Vec<syn::Ident> = Vec::new();
     let mut ptr_offsets_inits: Vec<proc_macro2::TokenStream> =
@@ -2166,6 +2191,8 @@ fn expand_pyre_class(
         } else if type_is_int_array(&f.ty) {
             int_array_field_idents.push(ident.clone());
             ptr_offsets_inits.push(quote! { ::std::mem::offset_of!(#st_name, #ident.block) });
+        } else if ident != "storage" && type_is_items_block_ptr(&f.ty) {
+            ptr_offsets_inits.push(quote! { ::std::mem::offset_of!(#st_name, #ident) });
         }
     }
     let ptr_offsets_len = ptr_offsets_inits.len();

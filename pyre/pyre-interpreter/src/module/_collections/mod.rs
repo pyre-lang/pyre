@@ -23,16 +23,25 @@ pub mod deque_block {
     pub struct W_DequeBlock {
         pub leftlink: PyObjectRef,
         pub rightlink: PyObjectRef,
-        pub data: PyObjectRef,
+        /// `interp_deque.py Block.data`: fixed `GcArray(GCREF)` of length
+        /// `BLOCKLEN`. Tid-9 `ItemsBlock`; `block_get` / `block_set` are
+        /// `getarrayitem_gc` / `setarrayitem_gc`.
+        pub data: *mut ItemsBlock,
     }
 
+    const _: () = assert!(W_DEQUEBLOCK_GC_PTR_OFFSETS.len() == 4);
+
     pub fn new(mut leftlink: PyObjectRef, mut rightlink: PyObjectRef) -> PyObjectRef {
-        // `interp_deque.py Block.data = [None] * BLOCKLEN` is annotated by
-        // RPython as a list of `W_Root` references.  It must therefore keep
-        // ObjectListStrategy even when every live deque entry is an int or a
-        // float; a typed list strategy would unbox and later rebox the entry,
-        // breaking deque's shallow-copy identity semantics.
-        let data = pyre_object::with_roots!(leftlink, rightlink => w_list_new_object(vec![w_none(); super::BLOCKLEN as usize]));
+        // `interp_deque.py Block.data = [None] * BLOCKLEN` rtypes as a
+        // fixed list of W_Root and lowers to `malloc(GcArray, BLOCKLEN,
+        // zero=True)`. Empty slots are NULL (list spare-slot convention);
+        // live slots are the only readers.
+        let data = pyre_object::with_roots!(leftlink, rightlink => unsafe {
+            pyre_object::lltype::malloc_varsize_clear::<ItemsBlock>(super::BLOCKLEN)
+        });
+        if data.is_null() {
+            pyre_object::object_array::items_block_alloc_failed(super::BLOCKLEN as usize);
+        }
         W_DequeBlock::allocate_stable(W_DequeBlock {
             ob: PyObject {
                 ob_type: std::ptr::null(),
@@ -124,12 +133,13 @@ fn block(block: PyObjectRef) -> &'static mut W_DequeBlock {
 }
 
 fn block_get(block_obj: PyObjectRef, index: i64) -> PyObjectRef {
-    unsafe { w_list_getitem(block(block_obj).data, index) }.expect("deque block index")
+    debug_assert!((index as u64) < (BLOCKLEN as u64));
+    unsafe { *items_block_items_base(block(block_obj).data).add(index as usize) }
 }
 
 fn block_set(block_obj: PyObjectRef, index: i64, value: PyObjectRef) {
-    let stored = unsafe { w_list_setitem(block(block_obj).data, index, value) };
-    debug_assert!(stored);
+    debug_assert!((index as u64) < (BLOCKLEN as u64));
+    unsafe { items_block_set_ref(block(block_obj).data, index as usize, value) };
 }
 
 fn deque_len(self_obj: PyObjectRef) -> i64 {
@@ -178,7 +188,7 @@ fn snapshot(self_obj: PyObjectRef) -> Vec<PyObjectRef> {
     let mut block_obj = deque.leftblock;
     let mut index = deque.leftindex;
     for _ in 0..deque.len {
-        result.push(pyre_object::with_roots!(block_obj => block_get(block_obj, index)));
+        result.push(block_get(block_obj, index));
         index += 1;
         if index >= BLOCKLEN {
             block_obj = block(block_obj).rightlink;
@@ -733,13 +743,7 @@ fn pop_right(self_obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     }
     deque.len -= 1;
     let item = block_get(deque.rightblock, deque.rightindex);
-    let item_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(item);
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let deque = W_Deque::from_obj(self_obj).expect("deque");
-    block_set(deque.rightblock, deque.rightindex, w_none());
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let deque = W_Deque::from_obj(self_obj).expect("deque");
+    block_set(deque.rightblock, deque.rightindex, PY_NULL);
     let mut ri = deque.rightindex - 1;
     if ri < 0 {
         if deque.len == 0 {
@@ -755,7 +759,7 @@ fn pop_right(self_obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     }
     deque.rightindex = ri;
     modified(self_obj);
-    Ok(pyre_object::gc_roots::shadow_stack_get(item_slot))
+    Ok(item)
 }
 
 fn pop_left(self_obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
@@ -770,13 +774,7 @@ fn pop_left(self_obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     }
     deque.len -= 1;
     let item = block_get(deque.leftblock, deque.leftindex);
-    let item_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(item);
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let deque = W_Deque::from_obj(self_obj).expect("deque");
-    block_set(deque.leftblock, deque.leftindex, w_none());
-    let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let deque = W_Deque::from_obj(self_obj).expect("deque");
+    block_set(deque.leftblock, deque.leftindex, PY_NULL);
     let mut li = deque.leftindex + 1;
     if li >= BLOCKLEN {
         if deque.len == 0 {
@@ -792,7 +790,7 @@ fn pop_left(self_obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     }
     deque.leftindex = li;
     modified(self_obj);
-    Ok(pyre_object::gc_roots::shadow_stack_get(item_slot))
+    Ok(item)
 }
 
 /// `space.decode_index4` index-only case — reject a slice with a
@@ -1023,14 +1021,11 @@ fn reverse_unlocked(self_obj: PyObjectRef) {
     let mut lb = deque.leftblock;
     let mut ri = deque.rightindex;
     let mut rb = deque.rightblock;
-    // The block `data` is a list whose getitem and setitem the GC analysis
-    // treats as collecting, so the cursor blocks and the pending value are
-    // rooted across each access.
     for _ in 0..(deque.len >> 1) {
-        let mut left = pyre_object::with_roots!(lb, rb => block_get(lb, li));
-        let right = pyre_object::with_roots!(lb, left, rb => block_get(rb, ri));
-        pyre_object::with_roots!(lb, left, rb => block_set(lb, li, right));
-        pyre_object::with_roots!(lb, rb => block_set(rb, ri, left));
+        let left = block_get(lb, li);
+        let right = block_get(rb, ri);
+        block_set(lb, li, right);
+        block_set(rb, ri, left);
         li += 1;
         if li >= BLOCKLEN {
             lb = block(lb).rightlink;
@@ -1181,7 +1176,7 @@ impl W_Deque {
             type_object(),
             pyre_object::gc_roots::shadow_stack_get(cls_slot),
         )?;
-        // `deque_block::new` allocates the block and its data list. The
+        // `deque_block::new` allocates the block and its tid-9 data array. The
         // requested class stays rooted across that allocation. The block
         // itself is `allocate_stable`, so the exact deque path can store it
         // without a reload; a subclass `allocate_instance` pins it.
