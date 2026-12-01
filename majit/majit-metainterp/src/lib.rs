@@ -234,7 +234,7 @@ pub use jitdriver::install_jitframe_gc;
 pub use jitdriver::{
     BackEdgeWarmth, DeclarativeJitDriver, FlatEntryContract, FunctionEntryRunner, JitDriver,
     JitDriverStaticData, MultiFrameBlackholeResult, PendingAbortBlackhole, PortalControl,
-    SingleFrameBlackholeResult, TraceContinuationSuspendGuard, bridge_fuel_take,
+    SingleFrameBlackholeResult, TraceAttempt, TraceContinuationSuspendGuard, bridge_fuel_take,
     current_state_field_fvc_epoch, drive_multi_frame_blackhole, drive_single_frame_blackhole,
     no_bridge_enabled, spdiag_enabled,
 };

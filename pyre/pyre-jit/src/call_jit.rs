@@ -4500,6 +4500,9 @@ impl Drop for BridgeNestedTraceGuard {
             pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
             self.restore_walk = false;
         }
+        // The nested MetaInterp local is gone; drop the idle base the park
+        // allocated underneath it (`compile.py _trace_and_compile_from_bridge`).
+        driver.drop_idle_base_attempt();
     }
 }
 
@@ -4926,11 +4929,11 @@ fn trace_and_compile_from_bridge_body(
     // site only consumes the flag.
     let last_bridge_is_exception_guard = {
         let (driver, _) = crate::eval::driver_pair();
-        driver.last_bridge_is_exception_guard
+        driver.attempt().last_bridge_is_exception_guard
     };
     if last_bridge_is_exception_guard {
         let (driver, _) = crate::eval::driver_pair();
-        driver.last_bridge_is_exception_guard = false;
+        driver.attempt().last_bridge_is_exception_guard = false;
     }
 
     // `pyjitpl.py _prepare_exception_resumption`: `exception` is
