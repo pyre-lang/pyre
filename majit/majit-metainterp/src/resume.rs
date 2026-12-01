@@ -9118,7 +9118,7 @@ mod deadframe_owner_tests {
         n
     }
 
-    /// `FailArgSource::from_held_root` reuses the `DeadFrame` owner slot.
+    /// `FailArgSource::from_held_root` reuses the `DeadFrame` word-stack slot.
     /// `bind_deadframe_root` must not register a second jitframe GCREF;
     /// TAGBOX `decode_int` / `cpu_get_value` reread `ShadowRoot::get`
     /// after a forwarding store.
@@ -9135,6 +9135,7 @@ mod deadframe_owner_tests {
         }
 
         let baseline_owners = walked_owner_count();
+        let depth0 = majit_gc::shadow_stack::depth();
         let baseline_resume = majit_gc::shadow_stack::resume_ref_roots_depth();
         let descr = SimpleFailDescr::new(0, vec![Type::Int]);
         let size: majit_ir::DescrRef = Arc::new(SimpleSizeDescr::new(0, 8, 0));
@@ -9144,6 +9145,7 @@ mod deadframe_owner_tests {
             None,
         ));
         assert_eq!(walked_owner_count(), baseline_owners + 1);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
 
         {
             let root = deadframe
@@ -9190,8 +9192,10 @@ mod deadframe_owner_tests {
             baseline_resume
         );
         assert_eq!(walked_owner_count(), baseline_owners + 1);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
         drop(deadframe);
         assert_eq!(walked_owner_count(), baseline_owners);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0);
 
         unsafe {
             free_off_gc_jitframe(from);

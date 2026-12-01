@@ -3173,8 +3173,9 @@ pub fn host_hooks() -> HostHooks {
 /// Install the host hook table. Called once from the driver constructor
 /// (`eval.rs` / `call_jit.rs`).
 pub fn publish_host_hooks(hooks: HostHooks) {
+    let mut installed = HOST_HOOKS.lock();
     STACK_ALMOST_FULL_INSTALLED.store(hooks.stack_almost_full.is_some(), Ordering::Release);
-    *HOST_HOOKS.lock() = hooks;
+    *installed = hooks;
 }
 
 pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
@@ -14749,7 +14750,7 @@ impl<M: Clone> MetaInterp<M> {
     ///
     /// `llmodel.py execute_token` writes each word by `token.inputarg_types()`;
     /// [`Backend::execute_token_done_int_raw`] is that store.
-    #[inline]
+    #[inline(always)]
     pub fn poll_raw_int_finish_raw(
         &mut self,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,
@@ -15579,6 +15580,13 @@ impl<M: Clone> MetaInterp<M> {
         intval
     }
 
+    /// `compile.py AbstractResumeGuardDescr.must_compile`: the final `else`
+    /// arm (`make_a_counter_per_value`) — busy clear, type bits set.
+    #[inline]
+    fn status_reads_guard_value(status: u64) -> bool {
+        status & Self::ST_BUSY_FLAG == 0 && status & Self::ST_TYPE_MASK != 0
+    }
+
     /// `compile.py` `must_compile`: decode `status` into the jitcounter
     /// hash. `None` is the `ST_BUSY_FLAG` skip.
     fn guard_status_hash(
@@ -15734,9 +15742,10 @@ impl<M: Clone> MetaInterp<M> {
     /// `hash & ST_SHIFT_MASK` (TY_NONE). That arm uses `status` as the
     /// jitcounter hash and ignores the guard-value operand and
     /// `rd_loop_token`. `cpu.get_value_direct` runs only on the
-    /// `ST_TYPE_MASK` arm (`make_a_counter_per_value`). `deadframe` is
-    /// the live frame for that arm; `guard_value_operand` is the
-    /// already-decoded word for tests and the dense-vector backends.
+    /// `make_a_counter_per_value` arm (type bits set and `ST_BUSY_FLAG`
+    /// clear). `deadframe` is the live frame for that arm;
+    /// `guard_value_operand` is the already-decoded word for tests and
+    /// the dense-vector backends.
     pub fn must_compile_resume_guard(
         &mut self,
         rgd: &crate::compile::ResumeGuardDescr,
@@ -15753,15 +15762,14 @@ impl<M: Clone> MetaInterp<M> {
         }
         let status = rgd.status.load(Ordering::Acquire);
         // `compile.py must_compile`: `get_value_direct` only when
-        // `ST_TYPE_MASK` is set and `ST_BUSY_FLAG` is clear.
-        let guard_value_operand = if guard_value_operand.is_none()
-            && status & (Self::ST_BUSY_FLAG | Self::ST_TYPE_MASK) == Self::ST_TYPE_MASK
-        {
-            let index = (status >> Self::ST_SHIFT) as usize;
-            deadframe.map(|frame| self.backend.get_value_direct(frame, index))
-        } else {
-            guard_value_operand
-        };
+        // type bits set and `ST_BUSY_FLAG` clear.
+        let guard_value_operand =
+            if guard_value_operand.is_none() && Self::status_reads_guard_value(status) {
+                let index = (status >> Self::ST_SHIFT) as usize;
+                deadframe.map(|frame| self.backend.get_value_direct(frame, index))
+            } else {
+                guard_value_operand
+            };
         let hash =
             match Self::guard_status_hash(status, descr_addr, fail_values, guard_value_operand) {
                 Some(hash) => hash,
@@ -36500,6 +36508,33 @@ mod tests {
             green_key,
             "compile_loop ensure_cell_key must not mint a sibling"
         );
+    }
+
+    #[test]
+    fn status_reads_guard_value() {
+        // `compile.py AbstractResumeGuardDescr.must_compile`: the final
+        // `else` arm (`make_a_counter_per_value`) — busy clear, type bits set.
+        let slot = 5u64 << MetaInterp::<()>::ST_SHIFT;
+        assert!(MetaInterp::<()>::status_reads_guard_value(
+            MetaInterp::<()>::TY_INT | slot
+        ));
+        assert!(MetaInterp::<()>::status_reads_guard_value(
+            MetaInterp::<()>::TY_REF | slot
+        ));
+        assert!(MetaInterp::<()>::status_reads_guard_value(
+            MetaInterp::<()>::TY_FLOAT | slot
+        ));
+        assert!(!MetaInterp::<()>::status_reads_guard_value(0));
+        assert!(!MetaInterp::<()>::status_reads_guard_value(slot));
+        assert!(!MetaInterp::<()>::status_reads_guard_value(
+            MetaInterp::<()>::TY_INT | MetaInterp::<()>::ST_BUSY_FLAG
+        ));
+        assert!(!MetaInterp::<()>::status_reads_guard_value(
+            MetaInterp::<()>::TY_REF | MetaInterp::<()>::ST_BUSY_FLAG
+        ));
+        assert!(!MetaInterp::<()>::status_reads_guard_value(
+            MetaInterp::<()>::TY_FLOAT | MetaInterp::<()>::ST_BUSY_FLAG
+        ));
     }
 
     #[test]

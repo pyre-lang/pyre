@@ -8151,8 +8151,9 @@ impl<S: JitState> JitDriver<S> {
         // `ResumeGuardDescr.store_hash`: TY_NONE (`store_hash` writes
         // `hash & ST_SHIFT_MASK`) uses `status` as the jitcounter hash
         // and does not read the deadframe or `rd_loop_token`. The
-        // `ST_TYPE_MASK` arm (`make_a_counter_per_value`) is the only
-        // reader of `cpu.get_value_direct`. Pass the deadframe so that
+        // `make_a_counter_per_value` arm (type bits set and
+        // `ST_BUSY_FLAG` clear) is the only reader of
+        // `cpu.get_value_direct`. Pass the deadframe so that
         // arm can load the operand; a plain guard does no
         // `get_value_direct` / `descr_owning_clt` work.
         let (must_compile, _) = self.meta.must_compile_resume_guard(

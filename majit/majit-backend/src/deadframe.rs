@@ -857,12 +857,13 @@ mod tests {
         n
     }
 
-    /// `from_shadow_root` keeps the caller's owner slot: `jf_gcref` re-reads
-    /// it after a forwarding store, and drop releases it.
+    /// `from_shadow_root` keeps the caller's word-stack slot: `jf_gcref`
+    /// re-reads it after a forwarding store, and drop pops it.
     #[test]
     fn from_shadow_root_rereads_the_owner_slot_and_releases_it() {
         let sentinel = GcRef(0x1111_2222);
         let forwarded = GcRef(0x3333_4444);
+        let depth0 = majit_gc::shadow_stack::depth();
         let baseline = walked_root_count();
 
         let deadframe = JitFrameDeadFrame::from_shadow_root(
@@ -871,6 +872,8 @@ mod tests {
             None,
         );
         assert_eq!(deadframe.jf_gcref(), sentinel);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
+        assert_eq!(walked_root_count(), baseline + 1);
 
         majit_gc::shadow_stack::walk_roots(|root| {
             if *root == sentinel {
@@ -880,6 +883,7 @@ mod tests {
         assert_eq!(deadframe.jf_gcref(), forwarded);
 
         drop(deadframe);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0);
         assert_eq!(walked_root_count(), baseline);
     }
 }

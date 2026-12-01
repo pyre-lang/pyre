@@ -38,13 +38,13 @@
 //! The third, `owned_deadframe_root_slot_roots_the_returned_frames_refs`,
 //! moves the collection past the point where the run RETURNS, and so covers
 //! the other deadframe constructor. `execute_token` mints its result with
-//! `JitFrameDeadFrame::new`, which takes an owner-root slot for the frame; by
-//! then the compiled epilogue's `gen_footer_shadowstack` has popped the frame
-//! off the JF shadow stack, so the reason the borrowed cases stayed traceable
-//! is gone. What is left is that slot, walked by the collector's root phase
-//! with the rest of the owner roots. That test walks the roots to show the
-//! frame is named there and walks the JF shadow stack to show it is in nothing
-//! else, and only then collects.
+//! `JitFrameDeadFrame::new`, which takes a `SHADOW_STACK` word slot for the
+//! frame; by then the compiled epilogue's `gen_footer_shadowstack` has popped
+//! the frame off the JF shadow stack, so the reason the borrowed cases stayed
+//! traceable is gone. What is left is that slot, walked by the collector's
+//! root phase with the rest of the word stack. That test walks the roots to
+//! show the frame is named there and walks the JF shadow stack to show it is
+//! in nothing else, and only then collects.
 mod common;
 use parking_lot::Mutex;
 use std::cell::{Cell, UnsafeCell};
@@ -58,7 +58,7 @@ use majit_ir::{
     OpRef, Type, Value,
 };
 
-/// The owner-root slots and the published nursery state are shared beyond one
+/// The word-stack slots and the published nursery state are shared beyond one
 /// fixture, so a collection driven by one test would walk
 /// another test's frames. Run them one at a time regardless of the harness's
 /// parallel scheduling; poison-tolerant so one failure does not wedge the rest.
@@ -157,8 +157,8 @@ fn jf_shadow_stack_addrs() -> Vec<usize> {
 }
 
 /// The addresses this thread's non-jitframe roots currently hold — the
-/// shadow stack and the owner-root slots, the latter being where
-/// `JitFrameDeadFrame::new` parks the frame it owns and `Drop` releases it.
+/// `SHADOW_STACK` word stack and the owner-root slots. A returned
+/// `JitFrameDeadFrame` parks the frame on the word stack and `Drop` pops it.
 fn owner_root_addrs() -> Vec<usize> {
     let mut addrs = Vec::new();
     majit_gc::shadow_stack::walk_roots(|root| addrs.push(root.0));
@@ -480,25 +480,31 @@ fn dropping_a_borrowed_deadframe_leaves_the_running_frame_traceable() {
 }
 
 /// `execute_token` hands back a deadframe minted by `JitFrameDeadFrame::new`,
-/// which takes an owner-root slot for the frame. By then
+/// which takes a `SHADOW_STACK` word slot for the frame. By then
 /// `gen_footer_shadowstack` has popped the frame off the JF shadow stack, so
 /// that slot is the only root naming it — asserted here both ways round,
-/// present among the owner roots and absent from the shadow stack, before
+/// present on the word stack and absent from the JF shadow stack, before
 /// anything is collected.
 ///
 /// The collection is taken here and not inside the helper, and that ordering is
 /// the test: a minor collection promotes every surviving nursery object and
 /// promoted objects do not move again, so a collection taken while the frame
-/// was still on the shadow stack would fix the probe addresses and leave this
-/// one with nothing left to forward.
+/// was still on the JF shadow stack would fix the probe addresses and leave
+/// this one with nothing left to forward.
 #[test]
 fn owned_deadframe_root_slot_roots_the_returned_frames_refs() {
     let _serial = SERIAL.lock();
     let fixture = Fixture::build(force_read_and_collect_nothing, 5003);
+    let depth0 = majit_gc::shadow_stack::depth();
     let (frame, observed) = fixture.run();
     assert!(
         observed.after.is_none(),
         "this helper takes no collection of its own"
+    );
+    assert_eq!(
+        majit_gc::shadow_stack::depth(),
+        depth0 + 1,
+        "owned deadframe must occupy one word-stack slot"
     );
 
     let tip = frame_addr_of(&frame);
@@ -511,14 +517,14 @@ fn owned_deadframe_root_slot_roots_the_returned_frames_refs() {
     let live = owner_root_addrs();
     assert!(
         live.contains(&tip),
-        "the returned deadframe's frame {tip:#x} is not among the owner roots ({live:#x?}), \
+        "the returned deadframe's frame {tip:#x} is not among the word-stack roots ({live:#x?}), \
          so the collector's root phase never names it"
     );
     let on_stack = jf_shadow_stack_addrs();
     assert!(
         !on_stack.contains(&tip),
         "frame {tip:#x} is still on the JF shadow stack ({on_stack:#x?}), so the collection \
-         below would root it through the stack and say nothing about the owner root"
+         below would root it through that stack and say nothing about the word slot"
     );
 
     majit_gc::collect_full();
@@ -530,13 +536,23 @@ fn owned_deadframe_root_slot_roots_the_returned_frames_refs() {
     let live = owner_root_addrs();
     assert!(
         live.contains(&moved),
-        "after the collection the owner roots ({live:#x?}) no longer name the frame {moved:#x}"
+        "after the collection the word-stack roots ({live:#x?}) no longer name the frame {moved:#x}"
+    );
+    assert_eq!(
+        majit_gc::shadow_stack::depth(),
+        depth0 + 1,
+        "collection must leave the owned word-stack slot in place"
     );
     drop(frame);
+    assert_eq!(
+        majit_gc::shadow_stack::depth(),
+        depth0,
+        "dropping the deadframe must pop its word-stack slot"
+    );
     let live = owner_root_addrs();
     assert!(
         !live.contains(&moved),
-        "dropping the deadframe left frame {moved:#x} among the owner roots ({live:#x?}), \
+        "dropping the deadframe left frame {moved:#x} among the word-stack roots ({live:#x?}), \
          which would keep a dead frame alive"
     );
 }
@@ -598,11 +614,10 @@ fn raw_done_success_leaves_root_counts_unchanged() {
     );
 }
 
-/// A raw guard exit builds one owner-root DeadFrame and pops the
-/// `RanFrameRoot` word slot. A collection taken on that DeadFrame
-/// rewrites the owner slot (`JitFrameDeadFrame::new`).
+/// A raw guard exit builds one word-stack DeadFrame. A collection taken
+/// on that DeadFrame rewrites the slot (`JitFrameDeadFrame::from_shadow_root`).
 #[test]
-fn raw_guard_exit_owner_root_and_no_word_slot() {
+fn raw_guard_exit_word_slot_root() {
     let _serial = SERIAL.lock();
     let mut cpu = CollectorBackend::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -627,19 +642,24 @@ fn raw_guard_exit_owner_root_and_no_word_slot() {
     };
     assert_eq!(
         majit_gc::shadow_stack::depth(),
-        depth0,
-        "raw guard exit left a residual word slot"
+        depth0 + 1,
+        "raw guard exit must occupy one word-stack slot"
     );
     let tip = frame_addr_of(&frame);
     let live = owner_root_addrs();
     assert!(
         live.contains(&tip),
-        "raw guard exit's frame {tip:#x} is not among the owner roots ({live:#x?})"
+        "raw guard exit's frame {tip:#x} is not among the word-stack roots ({live:#x?})"
     );
     assert_eq!(
         live.len(),
         walked0.len() + 1,
-        "raw guard exit must create exactly one DeadFrame owner root; before={walked0:#x?} after={live:#x?}"
+        "raw guard exit must create exactly one DeadFrame word slot; before={walked0:#x?} after={live:#x?}"
+    );
+    let on_stack = jf_shadow_stack_addrs();
+    assert!(
+        !on_stack.contains(&tip),
+        "frame {tip:#x} is still on the JF shadow stack ({on_stack:#x?})"
     );
 
     majit_gc::collect_full();
@@ -647,11 +667,17 @@ fn raw_guard_exit_owner_root_and_no_word_slot() {
     let live = owner_root_addrs();
     assert!(
         live.contains(&moved),
-        "after the collection the owner roots ({live:#x?}) no longer name the frame {moved:#x}"
+        "after the collection the word-stack roots ({live:#x?}) no longer name the frame {moved:#x}"
     );
     assert_eq!(
         majit_gc::shadow_stack::depth(),
+        depth0 + 1,
+        "collection after raw guard exit must leave the word-stack slot in place"
+    );
+    drop(frame);
+    assert_eq!(
+        majit_gc::shadow_stack::depth(),
         depth0,
-        "collection after raw guard exit left a residual word slot"
+        "dropping the raw-guard DeadFrame must pop its word-stack slot"
     );
 }

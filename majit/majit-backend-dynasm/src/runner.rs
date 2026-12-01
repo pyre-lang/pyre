@@ -455,7 +455,7 @@ impl RanFrameRoot {
 /// `llmodel.py execute_token` assigns `ll_frame = func(...)` to a GC local
 /// before the caller reads it. `gen_footer_shadowstack` has already popped
 /// the jf top, so this slot is that local until [`Self::deadframe_from_run`]
-/// takes the owner-root `JitFrameDeadFrame`.
+/// takes the word-stack `JitFrameDeadFrame`.
 struct RanFrame {
     head: *mut JitFrame,
     tip: *mut JitFrame,
@@ -3043,7 +3043,7 @@ impl DynasmBackend {
     }
 
     /// `llmodel.py return ll_frame` — the deadframe IS the frame the run
-    /// returned. A collector object takes a movable owner-root slot; a
+    /// returned. A collector object takes a movable word-stack slot; a
     /// host frame is owned, and its chain freed, by the deadframe.
     fn deadframe_from_run(&self, _token: &JitCellToken, ran: RanFrame) -> DeadFrame {
         let tip = ran.live_tip();
@@ -3173,7 +3173,7 @@ impl DynasmBackend {
         self.deadframe_from_run(token, ran)
     }
 
-    /// Collector raw fail: the owner slot already names `ll_frame`.
+    /// Collector raw fail: the word-stack slot already names `ll_frame`.
     ///
     /// `llmodel.py execute_token` returns that object; `execute_assembler`
     /// reads `get_latest_descr` off it and hands the same object to
@@ -4027,7 +4027,7 @@ impl Backend for DynasmBackend {
             Self::input_slot(args.len()),
             args.len()
         );
-        let (jf_ptr, gc_object, needs_wb, _arg_roots) =
+        let (jf_ptr, gc_object, needs_wb, arg_roots) =
             alloc_entry_jitframe(self.jitframe_facts, JitFrame::alloc_size(num_slots), &[]);
         unsafe { JitFrame::init(jf_ptr, fi_ptr, num_slots) };
 
@@ -4043,6 +4043,10 @@ impl Backend for DynasmBackend {
         let func: unsafe extern "C" fn(*mut JitFrame, *const i64) -> *mut JitFrame =
             unsafe { std::mem::transmute(entry) };
         let result_jf = unsafe { func(jf_ptr, crate::jit_threadlocalref_base()) };
+        // `push_roots` spans `malloc_jitframe` only (`llmodel.py`
+        // `execute_token`). Drop before the returned-frame local so a
+        // later `pop_to` cannot steal its word-stack slot.
+        drop(arg_roots);
         let _ll_frame = ran_frame_from_func_return(jf_ptr, result_jf, self.jitframe_facts);
         let result_jf = _ll_frame.live_tip();
 
@@ -5294,8 +5298,8 @@ mod tests {
         n
     }
 
-    /// A collector guard exit keeps one owner root on the DeadFrame and
-    /// none on the word stack; drop returns both counts to baseline.
+    /// A collector guard exit keeps one word-stack slot on the DeadFrame;
+    /// drop returns both the depth and the walked-root count to baseline.
     #[test]
     fn gc_guard_failure_owner_root_returns_to_baseline() {
         install_test_libc_jitframe_tracer();
@@ -5326,14 +5330,14 @@ mod tests {
         let baseline = walked_root_count();
         let frame = backend.execute_token(&token, &[Value::Int(0)]);
         assert!(!backend.get_latest_descr(&frame).is_finish());
-        assert_eq!(majit_gc::shadow_stack::depth(), depth0);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
         assert_eq!(walked_root_count(), baseline + 1);
         drop(frame);
         assert_eq!(walked_root_count(), baseline);
         assert_eq!(majit_gc::shadow_stack::depth(), depth0);
     }
 
-    /// Raw collector fail mints the DeadFrame from one owner slot, with
+    /// Raw collector fail mints the DeadFrame from one word-stack slot, with
     /// no `RanFrame` live after the call. A host fail still uses
     /// `LibcJitFrame`.
     #[test]
@@ -5367,12 +5371,14 @@ mod tests {
         let token = JitCellToken::new(1625);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
 
+        let depth0 = majit_gc::shadow_stack::depth();
         let baseline = walked_root_count();
         let frame = match backend.execute_token_done_int_raw(&token, &[0]) {
             Err(frame) => frame,
             Ok(value) => panic!("expected guard exit, got done {value}"),
         };
         assert_eq!(walked_root_count(), baseline + 1);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
         {
             let jf = frame
                 .as_jitframe()
@@ -5402,6 +5408,7 @@ mod tests {
         }
         drop(frame);
         assert_eq!(walked_root_count(), baseline);
+        assert_eq!(majit_gc::shadow_stack::depth(), depth0);
 
         let mut host = DynasmBackend::new();
         host.attach_default_test_descrs();

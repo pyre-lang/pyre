@@ -753,6 +753,34 @@ impl BlackholeInterpreter {
         self.last_live_pc = usize::MAX;
     }
 
+    /// `blackhole.py BlackholeInterpreter.copy_constants`:
+    ///
+    /// ```python
+    /// def copy_constants(self, registers, constants, num_regs):
+    ///     """Copy jitcode.constants[0] to registers[num_regs], etc."""
+    ///     i = len(constants) - 1
+    ///     while i >= 0:
+    ///         j = num_regs + i
+    ///         registers[j] = constants[i]
+    ///         i -= 1
+    /// copy_constants._annspecialcase_ = 'specialize:arglistitemtype(1)'
+    /// ```
+    ///
+    /// `ConstSlotR` is not `Copy`, so `get` takes `&T`.
+    #[inline(always)]
+    fn copy_constants<T>(
+        registers: &mut [i64],
+        constants: &[T],
+        num_regs: usize,
+        get: impl Fn(&T) -> i64,
+    ) {
+        let mut i = constants.len();
+        while i > 0 {
+            i -= 1;
+            registers[num_regs + i] = get(&constants[i]);
+        }
+    }
+
     /// `blackhole.py setposition`'s per-bank half:
     ///
     /// ```python
@@ -762,15 +790,17 @@ impl BlackholeInterpreter {
     ///     self.copy_constants(self.registers_i, jitcode.constants_i, jitcode.num_regs_i())
     /// ```
     ///
-    /// Grow only when the bank is too small; `copy` then writes exactly
-    /// `nconsts` entries at `num_regs` (`blackhole.py BlackholeInterpreter.copy_constants`).
-    /// A jitcode that declares no registers of a kind leaves that bank alone.
-    fn init_register_file(
+    /// Grow only when the bank is too small; `copy_constants` then writes
+    /// `nconsts` entries at `num_regs`. A jitcode that declares no registers
+    /// of a kind leaves that bank alone.
+    #[inline(always)]
+    fn init_register_file<T>(
         regs: &mut Vec<i64>,
         num_regs: usize,
-        nconsts: usize,
-        copy: impl FnOnce(&mut [i64]),
+        constants: &[T],
+        get: impl Fn(&T) -> i64,
     ) {
+        let nconsts = constants.len();
         let need = num_regs + nconsts;
         if need == 0 {
             return;
@@ -780,28 +810,25 @@ impl BlackholeInterpreter {
             regs.resize(need, 0);
         }
         if nconsts != 0 {
-            copy(&mut regs[num_regs..num_regs + nconsts]);
+            Self::copy_constants(&mut regs[..], constants, num_regs, get);
         }
     }
 
+    #[inline(always)]
     fn init_register_file_from_i64s(regs: &mut Vec<i64>, num_regs: usize, constants: &[i64]) {
-        Self::init_register_file(regs, num_regs, constants.len(), |dst| {
-            dst.copy_from_slice(constants);
-        });
+        Self::init_register_file(regs, num_regs, constants, |c| *c);
     }
 
+    #[inline(always)]
     fn init_register_file_from_const_slots_r(
         regs: &mut Vec<i64>,
         num_regs: usize,
         constants: &[majit_jitcode::jitcode::ConstSlotR],
     ) {
-        Self::init_register_file(regs, num_regs, constants.len(), |dst| {
-            for (dst, slot) in dst.iter_mut().zip(constants) {
-                *dst = slot.get();
-            }
-        });
+        Self::init_register_file(regs, num_regs, constants, |slot| slot.get());
     }
 
+    #[inline(always)]
     fn init_register_files_from_runtime_jitcode(&mut self, jitcode: &JitCode) {
         // SAFETY: `setposition_ref` receives a registry-resolved Arc;
         // resolution cannot return an unset shell (`JitCode.setup`).

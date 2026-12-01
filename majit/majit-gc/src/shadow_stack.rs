@@ -1011,9 +1011,7 @@ impl ShadowStack {
     fn push(&self, gcref: GcRef) -> usize {
         let mut top = self.top.get();
         if top == self.limit.get() {
-            assert!(self.base.get().is_null(), "shadow stack overflow");
-            self.init();
-            top = self.top.get();
+            top = self.push_grow();
         }
         // SAFETY: `top` is below `limit`, so it names a live slot.
         unsafe {
@@ -1021,6 +1019,15 @@ impl ShadowStack {
             self.top.set(top.add(1));
         }
         self.len() - 1
+    }
+
+    /// First-use `_prepare_unused_stack` (`init`); overflow panics.
+    #[cold]
+    #[inline(never)]
+    fn push_grow(&self) -> *mut GcRef {
+        assert!(self.base.get().is_null(), "shadow stack overflow");
+        self.init();
+        self.top.get()
     }
 
     /// `decr_stack` to an absolute depth; a depth at or above the current one
@@ -1334,31 +1341,73 @@ impl Drop for LiveRootFrame {
     }
 }
 
-/// One root slot for a GC local's live range.
+/// One LIFO `push_stack` / `pop_stack` slot for a GC local's live range.
 ///
-/// `shadowstack.py` `push_stack` / `pop_stack` are a LIFO pair
-/// (`incr_stack(1)` + store, `decr_stack(1)`). A Rust local that lives
+/// `shadowstack.py` `ShadowStackRootWalker.push_stack` / `pop_stack` are
+/// `incr_stack(1)` + store / `decr_stack(1)`. A Rust local that lives
 /// across several collecting calls keeps the slot for the whole range
-/// and is re-read with [`ShadowRoot::get`] after each one. Drop order
-/// is not always LIFO (`JitFrameDeadFrame` fields, `fail_arg_root`),
-/// so this reuses [`OwnerRootGuard`]: interior release marks the slot
-/// free and a tail release trims dead slots, leaving the walked depth
-/// where it started.
+/// and is re-read with [`ShadowRoot::get`] after each one. Drop must be
+/// LIFO with respect to every other `SHADOW_STACK` push.
 pub struct ShadowRoot {
-    guard: OwnerRootGuard,
+    slot: ShadowStackSlot,
+    index: usize,
 }
 
 impl ShadowRoot {
     #[inline]
     pub fn new(root: GcRef) -> Self {
-        Self {
-            guard: OwnerRootGuard::new(root),
-        }
+        Self::new_in(shadow_stack_slot(), root)
+    }
+
+    #[inline(always)]
+    pub fn new_in(slot: ShadowStackSlot, root: GcRef) -> Self {
+        let index = slot.push(root);
+        Self { slot, index }
     }
 
     #[inline(always)]
     pub fn get(&self) -> GcRef {
-        self.guard.get()
+        debug_assert!(
+            self.index < self.slot.depth(),
+            "ShadowRoot index {} is past depth {}",
+            self.index,
+            self.slot.depth(),
+        );
+        self.slot.get(self.index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_not_lifo(&self, depth: usize) {
+        if self.index + 1 < depth {
+            debug_assert!(
+                false,
+                "ShadowRoot dropped out of LIFO order (index {} depth {})",
+                self.index, depth,
+            );
+            // `walk_stack_root` `if content:` skips a null slot
+            // (`shadowstack.py`); `ShadowStack::set` stores 0 here
+            // rather than shrinking past a later push.
+            self.slot.set(self.index, GcRef::NULL);
+        } else {
+            panic!(
+                "ShadowRoot slot popped (index {} >= depth {})",
+                self.index, depth,
+            );
+        }
+    }
+}
+
+impl Drop for ShadowRoot {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let depth = self.slot.depth();
+        if depth == self.index + 1 {
+            // `shadowstack.py` `pop_stack`: `decr_stack(1)`.
+            self.slot.try_pop_to(self.index)
+        } else {
+            self.drop_not_lifo(depth)
+        }
     }
 }
 
@@ -1658,7 +1707,7 @@ pub fn increase_root_stack_depth(new_depth: usize) {
     });
 }
 
-/// Live [`OwnerRootGuard`] / [`ShadowRoot`] slots on this thread.
+/// Live [`OwnerRootGuard`] slots on this thread.
 #[cfg(test)]
 pub(crate) fn owner_root_live_count() -> usize {
     OWNER_ROOTS.with(|roots| roots.borrow().iter().flatten().count())
@@ -2995,27 +3044,49 @@ mod tests {
     }
 
     #[test]
-    fn test_shadow_root_lifo_and_hole() {
+    fn test_shadow_root_is_a_lifo_word_slot() {
         let _lock = TEST_MUTEX.lock();
-        clear();
+        let slot = shadow_stack_slot();
+        let depth = slot.depth();
+        assert_eq!(super::owner_root_live_count(), 0);
+        let outer = ShadowRoot::new(GcRef(0x1000));
+        assert_eq!(slot.depth(), depth + 1);
+        assert_eq!(super::owner_root_live_count(), 0);
+        let inner = ShadowRoot::new(GcRef(0x2000));
+        assert_eq!(slot.depth(), depth + 2);
+        assert_eq!(super::owner_root_live_count(), 0);
+        walk_roots(|gcref| gcref.0 += 0x10);
+        assert_eq!(outer.get(), GcRef(0x1010));
+        assert_eq!(inner.get(), GcRef(0x2010));
+        drop(inner);
+        assert_eq!(slot.depth(), depth + 1);
+        assert_eq!(outer.get(), GcRef(0x1010));
+        assert_eq!(super::owner_root_live_count(), 0);
+        drop(outer);
+        assert_eq!(slot.depth(), depth);
+        assert_eq!(super::owner_root_live_count(), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "out of LIFO order")]
+    fn test_shadow_root_drop_out_of_lifo_order_panics() {
+        let _lock = TEST_MUTEX.lock();
         let outer = ShadowRoot::new(GcRef(0x1000));
         let inner = ShadowRoot::new(GcRef(0x2000));
-        assert_eq!(outer.get(), GcRef(0x1000));
-        assert_eq!(inner.get(), GcRef(0x2000));
-        assert_eq!(super::owner_root_live_count(), 2);
-        drop(inner);
-        assert_eq!(super::owner_root_live_count(), 1);
-        assert_eq!(outer.get(), GcRef(0x1000));
-        let nested = ShadowRoot::new(GcRef(0x3000));
-        // Drop outer while nested is live: recycle the hole, do not
-        // disturb nested.
         drop(outer);
-        assert_eq!(nested.get(), GcRef(0x3000));
-        assert_eq!(super::owner_root_live_count(), 1);
-        drop(nested);
-        assert_eq!(super::owner_root_live_count(), 0);
-        assert_eq!(super::depth(), 0);
-        clear();
+        drop(inner);
+    }
+
+    #[test]
+    #[should_panic(expected = "ShadowRoot slot popped")]
+    fn test_shadow_root_drop_after_stolen_slot_panics() {
+        let _lock = TEST_MUTEX.lock();
+        let slot = shadow_stack_slot();
+        let base = slot.depth();
+        let root = ShadowRoot::new(GcRef(0x1000));
+        slot.pop_to(base);
+        drop(root);
     }
 
     #[test]
