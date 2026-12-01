@@ -26668,7 +26668,9 @@ pub fn compare_by_iteration(
         pyre_object::gc_roots::shadow_stack_set(slot + 2, w_x1);
         let w_x2 = next_or_none(pyre_object::gc_roots::shadow_stack_get(slot + 1))?;
         pyre_object::gc_roots::shadow_stack_set(slot + 3, w_x2);
+        // Both items are read back: publishing a slot can move its object.
         let w_x1 = pyre_object::gc_roots::shadow_stack_get(slot + 2);
+        let w_x2 = pyre_object::gc_roots::shadow_stack_get(slot + 3);
         if w_x1.is_null() || w_x2.is_null() {
             let result = match op {
                 // Both null.
