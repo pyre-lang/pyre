@@ -6620,7 +6620,9 @@ impl Bookkeeper {
             // a nested Option: `Option<Option<&T>>` is a tagged ADT
             // whose payload is the inner niche (`peel_one_pointer`
             // of `Option<&T>` is a pointer word as a type).
-            if is_direct_pointer_word_spelling(inner) && matches!(s_inner, SomeValue::Ptr(_)) {
+            if is_direct_pointer_word_spelling(inner)
+                && matches!(s_inner, SomeValue::Ptr(_) | SomeValue::InteriorPtr(_))
+            {
                 return s_inner;
             }
             // `Option<T>`, `option::Option<T>`, and `core::option::Option<T>`

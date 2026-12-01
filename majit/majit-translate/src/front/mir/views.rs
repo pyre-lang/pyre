@@ -526,7 +526,9 @@ impl<'a> Lowering<'a> {
 
     /// `(ptr, len, kind)` of an operand whose type is a pair slice, or
     /// `None` for any other operand.  A pair slice held anywhere but a
-    /// local, or spelled as a constant, has no lowering yet.
+    /// local has no lowering yet. A selected impl's associated
+    /// `&[integer]` const binds the length (`rgc.py copy_struct_item`);
+    /// the data pointer is unused by `slice::is_empty`.
     pub(in crate::front::mir) fn pair_operand(
         &mut self,
         mir_bb: usize,
@@ -534,10 +536,15 @@ impl<'a> Lowering<'a> {
     ) -> Result<Option<(Variable, Variable, majit_ir::rvec::VecItemKind)>, LowerError> {
         let place = match op {
             Operand::Copy(place) | Operand::Move(place) => place,
-            Operand::Const(_) => {
-                if const_operand_tyref(op, self.llbc)
-                    .is_some_and(|ty| self.pair_slice_kind(&ty).is_some())
+            Operand::Const(value) => {
+                if let Some(kind) =
+                    const_operand_tyref(op, self.llbc).and_then(|ty| self.pair_slice_kind(&ty))
                 {
+                    if let Some(items) = self.resolved_trait_const_slice_items(value) {
+                        let ptr = self.emit_int_zero(mir_bb);
+                        let len = self.emit_const_uint(mir_bb, items.len() as u64);
+                        return Ok(Some((ptr, len, kind)));
+                    }
                     return Err(LowerError::Unsupported(format!(
                         "bb{mir_bb}: pair slice constant"
                     )));

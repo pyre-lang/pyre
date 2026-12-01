@@ -3054,6 +3054,406 @@ fn orig_list_resize_drops_list_write_barrier() {
     );
 }
 
+/// `rgc.py` `copy_struct_item` has no source barrier; the interpreter
+/// body calls `majit_gc::gc_write_barrier_from_array` because host C
+/// has no GC transform. Looking inside drops that call; `framework.py`
+/// `transform_generic_set` puts `COND_CALL_GC_WB_ARRAY` on the interior
+/// store. The generic product FunDecl still has a Bound-clause
+/// TraitConst slice, so this fixture is the inlined shape.
+#[test]
+fn copy_struct_item_drops_gc_write_barrier_from_array() {
+    use crate::model::OpKind;
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let unit_ty = interior_unit_ty();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt.clone());
+    let caller = interior_caller(
+        "copy_struct_item",
+        3,
+        vec![ptr.clone(), usize_ty.clone(), i64_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("value"), &i64_ty),
+            interior_local(4, Some("slot"), &ptr),
+            interior_local(5, Some("wb"), &unit_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(5, &unit_ty),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_field(4, &ptr, &adt, &i64_ty, 1),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![ptr.clone(), usize_ty.clone()],
+        ptr.clone(),
+    );
+    let barrier = interior_opaque(
+        2,
+        &["majit_gc", "gc_write_barrier_from_array"],
+        vec![ptr, usize_ty],
+        unit_ty,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![interior_point()],
+        vec![caller, add, barrier],
+    );
+    let graph = lower_interior(&llbc, "copy_struct_item");
+    assert!(
+        !calls_leaf(&graph, "gc_write_barrier_from_array"),
+        "copy_struct_item still calls gc_write_barrier_from_array\n{}",
+        graph.dump()
+    );
+    let has_interior_store = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "y"
+            )
+        });
+    assert!(
+        has_interior_store,
+        "copy_struct_item lost its interior store\n{}",
+        graph.dump()
+    );
+    let has_raw_store = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::RawStore { .. }));
+    assert!(
+        !has_raw_store,
+        "copy_struct_item stores through raw_store\n{}",
+        graph.dump()
+    );
+}
+
+/// `rgc.py` `copy_struct_item` copies each `DICTENTRY` field as a unit
+/// (`setinteriorfield` of `key`). A STR-pointer key (`StrKey(*mut Utf8Str)`)
+/// is `Ptr(STR)`, not an inlined STRUCT, so the store is InteriorFieldWrite
+/// of `key` and not setattr `key.__pos_0` on the entry.
+#[test]
+fn copy_struct_item_of_str_key_is_interior_field_write_of_key() {
+    use crate::model::OpKind;
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let unit_ty = interior_unit_ty();
+    let utf8_adt = interior_adt(1);
+    let strkey_adt = interior_adt(2);
+    let entry_adt = interior_adt(0);
+    let utf8_ptr = interior_raw_mut(utf8_adt.clone());
+    let entry_ptr = interior_raw_mut(entry_adt.clone());
+    let utf8 = interior_struct(
+        1,
+        &["pyre_object", "unicodeobject", "Utf8Str"],
+        &[
+            (
+                "hash",
+                serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}}),
+            ),
+            ("length", usize_ty.clone()),
+        ],
+        16,
+        &[0, 8],
+        false,
+    );
+    let strkey = interior_struct(
+        2,
+        &["pyre_object", "celldict", "StrKey"],
+        &[("0", utf8_ptr.clone())],
+        8,
+        &[0],
+        true,
+    );
+    let entry = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("key", strkey_adt.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "copy_struct_item",
+        3,
+        vec![entry_ptr.clone(), usize_ty.clone(), strkey_adt.clone()],
+        unit_ty.clone(),
+        vec![
+            interior_local(0, None, &unit_ty),
+            interior_local(1, Some("p"), &entry_ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("key"), &strkey_adt),
+            interior_local(4, Some("slot"), &entry_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &entry_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &entry_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_field(4, &entry_ptr, &entry_adt, &strkey_adt, 0),
+                        interior_use(interior_place(3, &strkey_adt)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &unit_ty),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr.clone(), usize_ty],
+        entry_ptr,
+    );
+    let llbc = llbc_with_types("fixture", vec![entry, utf8, strkey], vec![caller, add]);
+    let graph = lower_interior(&llbc, "copy_struct_item");
+    let has_key_interior = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "key"
+            )
+        });
+    assert!(
+        has_key_interior,
+        "copy of a STR-pointer key is setinteriorfield of key\n{}",
+        graph.dump()
+    );
+    let has_dotted_or_pos0 = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. } => {
+                field.name == "key.__pos_0" || field.name == "__pos_0" || field.name.contains('.')
+            }
+            _ => false,
+        });
+    assert!(
+        !has_dotted_or_pos0,
+        "STR-pointer key must not leaf-copy __pos_0\n{}",
+        graph.dump()
+    );
+    let has_raw_store = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::RawStore { .. }));
+    assert!(
+        !has_raw_store,
+        "STR-pointer key store is not raw_store\n{}",
+        graph.dump()
+    );
+}
+
+/// rustc may expand `(*add).key = src` of a transparent STR newtype to
+/// `(*add).key.0 = src.0`. `.0` is the STR word; the store is still
+/// setinteriorfield of `key` (`rptr.py` `InteriorPtrRepr.rtype_setattr`).
+#[test]
+fn copy_struct_item_of_str_key_payload_field_is_interior_field_write_of_key() {
+    use crate::model::OpKind;
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let unit_ty = interior_unit_ty();
+    let utf8_adt = interior_adt(1);
+    let strkey_adt = interior_adt(2);
+    let entry_adt = interior_adt(0);
+    let utf8_ptr = interior_raw_mut(utf8_adt.clone());
+    let entry_ptr = interior_raw_mut(entry_adt.clone());
+    let utf8 = interior_struct(
+        1,
+        &["pyre_object", "unicodeobject", "Utf8Str"],
+        &[
+            (
+                "hash",
+                serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}}),
+            ),
+            ("length", usize_ty.clone()),
+        ],
+        16,
+        &[0, 8],
+        false,
+    );
+    let strkey = interior_struct(
+        2,
+        &["pyre_object", "celldict", "StrKey"],
+        &[("0", utf8_ptr.clone())],
+        8,
+        &[0],
+        true,
+    );
+    let entry = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("key", strkey_adt.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let key_pos0 = serde_json::json!({
+        "kind": {
+            "Projection": [
+                interior_field(4, &entry_ptr, &entry_adt, &strkey_adt, 0),
+                {"Field": [null, 0]}
+            ]
+        },
+        "ty": utf8_ptr
+    });
+    let caller = interior_caller(
+        "copy_struct_item",
+        3,
+        vec![entry_ptr.clone(), usize_ty.clone(), utf8_ptr.clone()],
+        unit_ty.clone(),
+        vec![
+            interior_local(0, None, &unit_ty),
+            interior_local(1, Some("p"), &entry_ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("ptr"), &utf8_ptr),
+            interior_local(4, Some("slot"), &entry_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &entry_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &entry_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(key_pos0, interior_use(interior_place(3, &utf8_ptr))),
+                    interior_assign(
+                        interior_place(0, &unit_ty),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr.clone(), usize_ty],
+        entry_ptr,
+    );
+    let llbc = llbc_with_types("fixture", vec![entry, utf8, strkey], vec![caller, add]);
+    let graph = lower_interior(&llbc, "copy_struct_item");
+    let has_key_interior = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "key"
+            )
+        });
+    assert!(
+        has_key_interior,
+        "(*add).key.0 of a STR-pointer key is setinteriorfield of key\n{}",
+        graph.dump()
+    );
+    let has_dotted_or_pos0 = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. } => {
+                field.name == "key.__pos_0" || field.name == "__pos_0" || field.name.contains('.')
+            }
+            _ => false,
+        });
+    assert!(
+        !has_dotted_or_pos0,
+        "STR-pointer .0 must not setattr key.__pos_0\n{}",
+        graph.dump()
+    );
+    let has_raw_store = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::RawStore { .. }));
+    assert!(
+        !has_raw_store,
+        "STR-pointer .0 store is not raw_store\n{}",
+        graph.dump()
+    );
+}
+
 /// `write_cell`'s in-place `ObjectMutableCell` arm is
 /// `try_gc_write_barrier_prebuilt(cell); cell.w_value = w_value`. It does
 /// not call `try_gc_owns_object` itself. jtransform
@@ -19570,8 +19970,7 @@ fn harvested_entry_objectptr_field_shared_borrow_is_value_cast_not_gcref() {
     );
     assert!(
         !ops.iter()
-            .any(|op| crate::model::cast_instance_root(&op.kind)
-                .is_some_and(|r| r == super::lltype::REMAINING_POINTER_SLOT_ROOT)),
+            .any(|op| crate::model::cast_instance_root(&op.kind) == Some("GCREF")),
         "shared leftover must not recast onto GCREF; graph={}",
         pair.dump()
     );
@@ -20170,8 +20569,7 @@ fn wrap_arg_is_var(
 }
 
 fn is_classed_cast_instance(kind: &OpKind) -> bool {
-    crate::model::cast_instance_root(kind)
-        .is_some_and(|root| root != super::lltype::REMAINING_POINTER_SLOT_ROOT)
+    crate::model::cast_instance_root(kind).is_some()
 }
 
 /// `&mut (*entry).key` of a harvested STRPTR field is `direct_fieldptr`
@@ -60688,6 +61086,194 @@ fn get_slot_mut_direct_mut_ref_store_through_ptr() {
     );
 }
 
+/// `get_slot_mut`-shaped leftover: `Option<(&K, &mut V)>` unwrap `.1`
+/// deref store is `StoreThroughPtr` (`rptr.py` `InteriorPtrRepr.rtype_setattr`,
+/// rewritten to `setinteriorfield_gc`).
+#[test]
+fn interior_field_write_of_option_tuple_leftover() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt.clone());
+    let key_ref = interior_shared(i64_ty.clone());
+    let val_ref = interior_mut_ref(i64_ty.clone());
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [key_ref.clone(), val_ref.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_ty = option_adt_node(1, tuple_ty.clone());
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let value_field = interior_field(3, &ptr, &adt, &i64_ty, 1);
+    let helper = interior_fun(
+        0,
+        "get_slot_mut",
+        2,
+        vec![ptr.clone(), usize_ty.clone()],
+        option_ty.clone(),
+        vec![
+            interior_local(0, None, &option_ty),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &ptr),
+            interior_local(4, Some("key_ref"), &key_ref),
+            interior_local(5, Some("val_ref"), &val_ref),
+            interior_local(6, Some("pair"), &tuple_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(4, &key_ref),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_field(3, &ptr, &adt, &i64_ty, 0),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(5, &val_ref),
+                        serde_json::json!({
+                            "Ref": {"place": value_field, "kind": "Mut", "ptr_metadata": null}
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(6, &tuple_ty),
+                        serde_json::json!({
+                            "Aggregate": ["Tuple", [
+                                {"Read": interior_place(4, &key_ref)},
+                                {"Read": interior_place(5, &val_ref)}
+                            ]]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(0, &option_ty),
+                        serde_json::json!({
+                            "Aggregate": [
+                                {"Adt": [
+                                    {"id": 1, "generics": {
+                                        "regions": [],
+                                        "types": [tuple_ty.clone()],
+                                        "const_generics": [],
+                                        "trait_refs": []
+                                    }, "builtin": null},
+                                    1,
+                                    null
+                                ]},
+                                [{"Read": interior_place(6, &tuple_ty)}]
+                            ]
+                        }),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![ptr.clone(), usize_ty.clone()],
+        ptr.clone(),
+    );
+    let caller = interior_fun(
+        2,
+        "write_slot",
+        3,
+        vec![ptr.clone(), usize_ty.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("opt"), &option_ty),
+            interior_local(5, Some("tmp"), &tuple_ty),
+            interior_local(6, Some("leftover"), &val_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &option_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(5, &tuple_ty),
+                        interior_use(interior_local_field(4, &option_ty, &tuple_ty, 0)),
+                    ),
+                    interior_assign(
+                        interior_place(6, &val_ref),
+                        interior_use(interior_local_field(5, &tuple_ty, &val_ref, 1)),
+                    ),
+                    interior_assign(
+                        interior_deref(6, &val_ref, &i64_ty),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![interior_point(), option_enum(1)],
+        vec![helper, add, caller],
+    );
+    let caller_graph = lower_interior(&llbc, "write_slot");
+    let caller_ops = graph_ops(&caller_graph);
+    let stores = caller_ops
+        .iter()
+        .filter(|op| matches!(op.kind, OpKind::StoreThroughPtr { .. }))
+        .count();
+    assert_eq!(
+        stores, 1,
+        "leftover store is StoreThroughPtr; ops={caller_ops:?}"
+    );
+    assert!(
+        caller_ops
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::RawStore { .. })),
+        "leftover store is not raw_store; ops={caller_ops:?}"
+    );
+}
+
 /// `*h().1 = v` through field 1 of a Call-returned `(&mut i64, &mut i64)`
 /// tuple is one `StoreThroughPtr` (`unwrap().1` of `get_slot_mut`).
 #[test]
@@ -61162,9 +61748,10 @@ fn call_result_raw_niche_option_store_and_load_are_int_words() {
 }
 
 /// `*slot = v; *slot` through a call-returned `&mut Option<&mut *mut RawCell>`:
-/// the `Option` word is the `GCREF` remaining-pointer slot
-/// (`REMAINING_POINTER_SLOT_ROOT`), a GC pointer, so the store and the
-/// load are GC words (`raw: None`), never an integer word.
+/// the `Option` word is the remaining-pointer interior (`rptr.py`
+/// `InteriorPtrRepr`, parentptrtype), a GC pointer, so the store and the
+/// load are GC words (`raw: None`), rewritten to `setinteriorfield` /
+/// `getinteriorfield`, never an integer word.
 #[test]
 fn call_result_remaining_pointer_slot_option_store_and_load_are_gc_words() {
     let caller_ops =
@@ -61187,11 +61774,12 @@ fn call_result_remaining_pointer_slot_option_store_and_load_are_gc_words() {
     );
 }
 
-/// `consume(&mut *get_object_slot_mut())`: the reborrow of a call-returned
-/// `&mut PyObjectRef` is the pointer itself, so the GC-reference cell the
-/// callee takes is filled with the word loaded through that pointer, not
-/// with the pointer (`rordereddict.rs` `replace_value` after
-/// `RDict::get_mut`).
+/// `consume(&mut *get_object_slot_mut())`: the exclusive reborrow of a
+/// call-returned `&mut PyObjectRef` is the pointer itself (`&mut *p` =
+/// `p`), so `replace_value` after `RDict::get_mut` (`rordereddict.rs`)
+/// passes the slot. The GC-reference cell the callee takes is filled
+/// with the word loaded through that pointer (`LoadThroughPtr` then
+/// `MutRef.value`), not with the pointer.
 #[test]
 fn call_result_gc_ref_reborrow_copies_in_the_loaded_word() {
     let object_ty = interior_adt(0);

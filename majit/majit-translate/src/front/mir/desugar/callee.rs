@@ -5974,14 +5974,25 @@ pub(in crate::front::mir) fn place_references_local(place: &Place, dest: usize) 
     }
 }
 
+/// The local of a place that is exactly `*Local(q)` — `Projection(Local(q),
+/// Deref)` with nothing layered on top.
+pub(in crate::front::mir) fn place_immediate_deref_local(place: &Place) -> Option<usize> {
+    let PlaceKind::Projection(inner, elem) = &place.kind else {
+        return None;
+    };
+    if !matches!(elem, ProjectionElem::Atom(s) if s == "Deref") {
+        return None;
+    }
+    match inner.kind {
+        PlaceKind::Local(i) => Some(i as usize),
+        _ => None,
+    }
+}
+
 /// Whether a place is exactly `*Local(dest)` — `Projection(Local(dest),
 /// Deref)` with nothing layered on top.
 pub(in crate::front::mir) fn place_is_immediate_deref_of(place: &Place, dest: usize) -> bool {
-    let PlaceKind::Projection(inner, elem) = &place.kind else {
-        return false;
-    };
-    matches!(elem, ProjectionElem::Atom(s) if s == "Deref")
-        && matches!(inner.kind, PlaceKind::Local(i) if i as usize == dest)
+    place_immediate_deref_local(place) == Some(dest)
 }
 
 /// Classify how a read-position operand references `dest`.
@@ -6238,7 +6249,8 @@ pub(in crate::front::mir) fn projection_elem_is_index(elem: &ProjectionElem) -> 
 /// `create_utf8_index_storage` writes `storage[current].baseindex` as the
 /// first shape and `storage[current].ofs[i]` as the second
 /// (`rutf8.py` `create_utf8_index_storage`). A further field, a bare
-/// deref, or `(*dest)[i]` stays residual.
+/// deref, or `(*dest)[i]` stays residual, except
+/// [`place_is_identity_payload_of_struct_field`].
 pub(in crate::front::mir) fn place_is_immediate_struct_field_of(
     place: &Place,
     dest: usize,
@@ -6250,6 +6262,31 @@ pub(in crate::front::mir) fn place_is_immediate_struct_field_of(
         return false;
     };
     projection_elem_is_index(elem) && struct_field_place_local(inner) == Some(dest)
+}
+
+/// `(*dest).field.0` when `.field` is a one-word transparent wrapper
+/// (`tyref_is_identity_field_word`: STR pointer newtype, integer
+/// newtype, thin pointer). That extra hop is identity on the word
+/// (`rordereddict.py` `get_ll_dict` key is STR; construction and `.0`
+/// are identity), so the add dest is still only used as a struct field.
+pub(in crate::front::mir) fn place_is_identity_payload_of_struct_field(
+    place: &Place,
+    dest: usize,
+    llbc: &Llbc,
+) -> bool {
+    let PlaceKind::Projection(inner, elem) = &place.kind else {
+        return false;
+    };
+    let ProjectionElem::Tagged(payload) = elem else {
+        return false;
+    };
+    if !payload
+        .as_object()
+        .is_some_and(|map| map.contains_key("Field"))
+    {
+        return false;
+    }
+    place_is_immediate_struct_field_of(inner, dest) && tyref_is_identity_field_word(&inner.ty, llbc)
 }
 
 /// How a place / operand references the struct-field `add` destination.
@@ -6290,13 +6327,16 @@ pub(in crate::front::mir) fn bump_struct_field_use(
 pub(in crate::front::mir) fn classify_struct_field_write(
     place: &Place,
     dest: usize,
+    llbc: &Llbc,
     defs: &mut usize,
     fields: &mut usize,
     other: &mut usize,
 ) {
     if matches!(place.kind, PlaceKind::Local(local) if local as usize == dest) {
         *defs += 1;
-    } else if place_is_immediate_struct_field_of(place, dest) {
+    } else if place_is_immediate_struct_field_of(place, dest)
+        || place_is_identity_payload_of_struct_field(place, dest, llbc)
+    {
         *fields += 1;
     } else if place_references_local(place, dest) {
         *other += 1;
@@ -6445,6 +6485,7 @@ pub(in crate::front::mir) fn struct_field_census(
                             classify_struct_field_write(
                                 place,
                                 dest,
+                                llbc,
                                 &mut census.defs,
                                 &mut census.fields,
                                 &mut census.other,
@@ -6462,6 +6503,7 @@ pub(in crate::front::mir) fn struct_field_census(
                     classify_struct_field_write(
                         place,
                         dest,
+                        llbc,
                         &mut census.defs,
                         &mut census.fields,
                         &mut census.other,
@@ -6486,6 +6528,7 @@ pub(in crate::front::mir) fn struct_field_census(
                 classify_struct_field_write(
                     &call.dest,
                     dest,
+                    llbc,
                     &mut census.defs,
                     &mut census.fields,
                     &mut census.other,
@@ -6832,6 +6875,7 @@ pub(in crate::front::mir) fn struct_elem_census(
                     classify_struct_field_write(
                         &place,
                         dest,
+                        llbc,
                         &mut census.defs,
                         &mut unused_fields,
                         &mut census.other,
@@ -6869,6 +6913,7 @@ pub(in crate::front::mir) fn struct_elem_census(
                 classify_struct_field_write(
                     &call.dest,
                     dest,
+                    llbc,
                     &mut census.defs,
                     &mut unused_fields,
                     &mut census.other,
@@ -7176,7 +7221,9 @@ pub(in crate::front::mir) fn stmt_has_struct_field_value_use(
     match stmt.stmt_kind_ref() {
         Ok(StmtKind::Assign(place, rvalue)) => {
             scan_rvalue_struct_field(rvalue, dest, llbc, &mut fields, &mut other);
-            if place_is_immediate_struct_field_of(place, dest) {
+            if place_is_immediate_struct_field_of(place, dest)
+                || place_is_identity_payload_of_struct_field(place, dest, llbc)
+            {
                 fields += 1;
             }
         }

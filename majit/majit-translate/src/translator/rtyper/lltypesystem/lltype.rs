@@ -6958,6 +6958,42 @@ impl InteriorPtr {
             _offsets: self.offsets.clone(),
         }
     }
+
+    /// `Ptr(PARENTTYPE)` (`rptr.py` `InteriorPtrRepr.__init__`
+    /// `parentptrtype`).
+    pub fn parent_ptr(&self) -> Option<Ptr> {
+        Some(Ptr {
+            TO: match &*self.PARENTTYPE {
+                LowLevelType::Struct(t) => PtrTarget::Struct((**t).clone()),
+                LowLevelType::Array(t) => PtrTarget::Array((**t).clone()),
+                LowLevelType::FixedSizeArray(t) => PtrTarget::FixedSizeArray((**t).clone()),
+                LowLevelType::Opaque(t) => PtrTarget::Opaque((**t).clone()),
+                LowLevelType::ForwardReference(t) => PtrTarget::ForwardReference((**t).clone()),
+                _ => return None,
+            },
+        })
+    }
+
+    /// `rptr.py` `InteriorPtrRepr.__init__` `self.lowleveltype`: an
+    /// Index offset is `Ptr({ptr, index})`
+    /// (`Ptr._interior_ptr_type_with_index`); otherwise `Ptr(PARENTTYPE)`.
+    pub fn repr_lowleveltype(&self) -> Option<LowLevelType> {
+        let parent_ptr = self.parent_ptr()?;
+        if self
+            .offsets
+            .iter()
+            .any(|offset| matches!(offset, InteriorOffset::Index(_)))
+        {
+            if parent_ptr.TO._gckind() != GcKind::Gc {
+                return None;
+            }
+            Some(LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Struct(parent_ptr._interior_ptr_type_with_index(&self.TO)),
+            })))
+        } else {
+            Some(LowLevelType::Ptr(Box::new(parent_ptr)))
+        }
+    }
 }
 
 pub fn functionptr<C>(

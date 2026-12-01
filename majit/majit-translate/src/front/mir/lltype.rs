@@ -2486,27 +2486,83 @@ pub(in crate::front::mir) fn option_payload_remaining_pointer(
         .is_some_and(|obj| obj.contains_key("RawPtr"))
 }
 
-/// `llmemory.py` `GCREF` intern of a remaining-pointer slot
-/// (`Option<&mut *mut T>` / `&mut *mut T`): the address of a slot,
-/// not class `T` (`rdict.py` `ll_get`). Same intern as a harvested
-/// `taken_by_address` FieldRead (`jtransform.py` `rewrite_op_getsubstruct`).
-pub(in crate::front::mir) const REMAINING_POINTER_SLOT_ROOT: &str = "GCREF";
-
-/// `&mut *mut T` / `&mut AliasToRawPtr`: the address of a remaining-pointer
-/// slot. Shared leftover `Option<&*mut T>` is a remaining pointer
-/// ([`option_payload_remaining_pointer`]) but not this slot intern.
+/// `&mut *mut T` / `&mut AliasToRawPtr`: remaining-pointer leftover
+/// (`rptr.py` `InteriorPtrRepr`). Shared leftover `Option<&*mut T>` is a
+/// remaining pointer ([`option_payload_remaining_pointer`]) but not this
+/// mut-slot intern.
 pub(in crate::front::mir) fn tyref_remaining_mut_pointer_slot(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_mut_ref_pointee(ty, llbc).is_some()
         && tyref_node(ty, llbc).is_some_and(|node| option_payload_remaining_pointer(node, llbc))
 }
 
 /// True when `ty` is `Option<&mut *mut T>` (or alias): leftover intern is
-/// the slot address ([`REMAINING_POINTER_SLOT_ROOT`]).
+/// `InteriorPtrRepr` / parentptrtype (`rptr.py` `InteriorPtrRepr.__init__`),
+/// not `llmemory.GCREF`.
 pub(in crate::front::mir) fn tyref_option_remaining_pointer_slot(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) else {
         return false;
     };
     tyref_remaining_mut_pointer_slot(&payload, llbc)
+}
+
+fn tuple_subst_types<'a>(ty: &'a TyRef, llbc: &'a Llbc) -> Option<Vec<serde_json::Value>> {
+    let node = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
+    let adt = node
+        .as_object()
+        .and_then(|m| m.get("Adt"))
+        .and_then(|a| a.as_object())?;
+    if adt.get("builtin").and_then(|i| i.as_str()) != Some("Tuple") {
+        return None;
+    }
+    Some(adt_node_type_subst(node, llbc))
+}
+
+fn tyref_tuple_unique_subst(ty: &TyRef, llbc: &Llbc, pred: impl Fn(&TyRef, &Llbc) -> bool) -> bool {
+    tuple_subst_types(ty, llbc).is_some_and(|subst| {
+        subst
+            .iter()
+            .filter(|t| pred(&TyRef::Other((*t).clone().into()), llbc))
+            .count()
+            == 1
+    })
+}
+
+/// Unique remaining-pointer field of a tuple (`Option<(&K, &mut V)>` leftover
+/// `.1`, `rptr.py` `InteriorPtrRepr`). Peels `Value` / `Deduplicated` so a
+/// Charon-monomorphized Option payload still counts.
+pub(in crate::front::mir) fn tyref_tuple_unique_remaining_pointer(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_tuple_unique_subst(ty, llbc, tyref_remaining_mut_pointer_slot)
+}
+
+/// Unique `&mut` field of a tuple. A generic `Option<(&K, &mut V)>`
+/// leftover is still InteriorPtr (`InteriorPtrRepr`) when `V` is a
+/// TypeVar in the callee body.
+pub(in crate::front::mir) fn tyref_tuple_unique_mut_ref(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_tuple_unique_subst(ty, llbc, |t, llbc| tyref_mut_ref_pointee(t, llbc).is_some())
+}
+
+/// `Option` of a tuple with a unique remaining-pointer leftover.
+pub(in crate::front::mir) fn tyref_option_tuple_unique_remaining_pointer(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_tuple_unique_remaining_pointer(&payload, llbc))
+}
+
+/// `Option` of a tuple with a unique `&mut` leftover in a generic
+/// callee body (`rptr.py` `InteriorPtrRepr`).
+pub(in crate::front::mir) fn tyref_option_tuple_unique_mut_ref(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_tuple_unique_mut_ref(&payload, llbc))
+}
+
+/// `Option<&mut T>` leftover, including a TypeVar `T` in the callee body
+/// (`rptr.py` `InteriorPtrRepr`). [`tyref_option_remaining_pointer_slot`]
+/// needs a RawPtr pointee and misses the generic `Option<&mut V>` body.
+pub(in crate::front::mir) fn tyref_option_mut_ref(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_mut_ref_pointee(&payload, llbc).is_some())
 }
 
 /// Whether `node` names a harvested `_alloc_flavor_ = raw` ADT
@@ -5712,14 +5768,9 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     if tyref_is_gcref_spelling(kind_src, llbc) {
         return Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE.to_string());
     }
-    // Remaining-pointer `Option<&mut *mut T>` is the slot address
-    // (`rdict.py` `ll_get`), intern'd as `llmemory.GCREF` SomePtr
-    // (`llannotation.py` `lltype_to_annotation`). Token `"ref"` would
-    // keep the Option enum ClassDef beside a harvested FieldRead
-    // `Ptr(GCREF)` (`annrpython.py` `RPythonAnnotator.mergeinputargs`).
-    if tyref_option_remaining_pointer_slot(kind_src, llbc) {
-        return Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE.to_string());
-    }
+    // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
+    // leftover intern is `InteriorPtrRepr` / parentptrtype
+    // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
     // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut f64`.
     // `return_type_string_to_value_type` reads the `i64` token as that int.
     // A byte pointer stays on the `ref` arm below.
@@ -5865,16 +5916,22 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     if let Some(root) = tyref_std_cell_class_root(ty, llbc, tombstoned, struct_fields) {
         return Some(root);
     }
-    // A remaining-pointer `Option<&mut *mut T>` is the slot address
-    // (`rdict.py` `ll_get` / `llmemory.py` `GCREF`). A GC handle
-    // `Option<&mut T>` payload is the MutRef cell
+    // Remaining-pointer `Option<&mut *mut T>` is `InteriorPtrRepr` /
+    // parentptrtype (`rptr.py` `InteriorPtrRepr.__init__`). The Option
+    // type does not name the parent, so residual class_root stays None
+    // before `tyref_niche_option_gc_payload_spelling` could intern class
+    // `T` (`annrpython.py` `RPythonAnnotator.mergeinputargs`).
+    if tyref_option_remaining_pointer_slot(ty, llbc) {
+        return None;
+    }
+    // A GC handle `Option<&mut T>` payload is the MutRef cell
     // (`option_niche_payload_class_root` /
     // `tyref_option_gc_mut_ref_cell_root`). Before the GC-payload
-    // Option spelling so residual intern is that slot / cell, not
+    // Option spelling so residual intern is that cell, not
     // `project_struct_field_type` of the Option
     // (`annrpython.py` `RPythonAnnotator.mergeinputargs` / `unionof`
     // of `s_None` with the Some instance; `rclass.py` `InstanceRepr`).
-    if let Some(root) = tyref_option_gc_mut_ref_or_slot_root(
+    if let Some(root) = tyref_option_gc_mut_ref_cell_root(
         ty,
         llbc,
         tombstoned,
@@ -6132,8 +6189,8 @@ pub(in crate::front::mir) fn dont_look_inside_return_can_be_none(
         )
         .is_some()
         || tyref_raw_ptr_pointee_is_string_value(ty, llbc)
-        // Remaining-pointer `Option<&mut *mut T>` is a nullable slot
-        // address (`rdict.py` `ll_get` / `llmemory.py` `GCREF`).
+        // Remaining-pointer `Option<&mut *mut T>` is a nullable interior
+        // (`rptr.py` `InteriorPtrRepr` / `model.py` `SomeInstance.__init__`).
         || tyref_option_remaining_pointer_slot(ty, llbc)
         // `Option<&mut T>` is the MutRef cell, nullable
         // (`gc_mut_ref_input_stamp` / `model.py` `SomeInstance.__init__`).
@@ -7835,8 +7892,12 @@ fn tyref_by_value_struct_shape<'l>(
     {
         return ByValueStructShape::NotInline;
     }
-    // A transparent wrapper over a scalar is that scalar's one-word field
+    // A transparent wrapper over a scalar or STR pointer is that word
     // (`lltype.py` has no substruct for it), so it is not an inlined struct.
+    // A STR pointer (`StrKey(*mut Utf8Str)`, `BytesKey(*mut BytesBlock)`)
+    // is `Ptr(STR)` (`rordereddict.py` `get_ll_dict` key; construction
+    // and `.0` are identity); leaf-copy would setattr `key.__pos_0` on
+    // the entry STRUCT.
     if let Some(inner) = tyref_transparent_inner_value_type(
         ty,
         llbc,
@@ -7844,7 +7905,7 @@ fn tyref_by_value_struct_shape<'l>(
         gc_struct_ids,
         raw_alloc_flavor_structs,
         struct_fields,
-    ) && value_type_is_transparent_scalar_word(&inner)
+    ) && (value_type_is_transparent_scalar_word(&inner) || matches!(inner, ValueType::Str))
     {
         return ByValueStructShape::NotInline;
     }
@@ -14212,7 +14273,10 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
 /// `&mut T` occupies a MutRef cell when `T` is a GC pointer.
 /// Shared by callee input seeding (`gc_mut_ref_param_locals`), caller
 /// wrapping (`gc_mut_ref_signature`), and Method routing
-/// (`impl_method_owner`).
+/// (`impl_method_owner`). A leftover remaining-pointer binding is
+/// `InteriorPtrRepr` on the live `FieldInterior` (`rptr.py`
+/// `InteriorPtrRepr.__init__`); this predicate still names `&mut T` of
+/// a GC payload, including `&mut *mut T` when `*mut T` is that payload.
 pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -14296,8 +14360,8 @@ pub(in crate::front::mir) fn gc_mut_ref_param_locals(
 /// `Option<&mut T>` occupies a MutRef cell in its Some payload when `T`
 /// is a GC pointer. The Option itself is not a cell:
 /// [`tyref_gc_mut_ref_cell_root`] / [`gc_mut_ref_param_root`] name `&mut T`.
-/// A remaining-pointer payload (`Option<&mut *mut T>`) is the slot
-/// address, not a cell (`rdict.py` `ll_get`).
+/// A remaining-pointer payload (`Option<&mut *mut T>`) is
+/// `InteriorPtrRepr`, not a cell (`rptr.py` `InteriorPtrRepr.__init__`).
 pub(in crate::front::mir) fn tyref_option_gc_mut_ref_cell_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -14318,33 +14382,6 @@ pub(in crate::front::mir) fn tyref_option_gc_mut_ref_cell_root(
         raw_alloc_flavor_structs,
         struct_fields,
     )
-}
-
-/// Recast / leftover intern root of a GC `Option<&mut T>` dest: the
-/// MutRef cell for a handle payload, [`REMAINING_POINTER_SLOT_ROOT`]
-/// for a remaining-pointer payload. Shared by Some construction, dest
-/// recast, and residual intern (`annrpython.py`
-/// `RPythonAnnotator.mergeinputargs`).
-pub(in crate::front::mir) fn tyref_option_gc_mut_ref_or_slot_root(
-    ty: &TyRef,
-    llbc: &Llbc,
-    tombstoned: &std::collections::HashSet<String>,
-    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
-    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
-) -> Option<String> {
-    if tyref_option_remaining_pointer_slot(ty, llbc) {
-        Some(REMAINING_POINTER_SLOT_ROOT.to_string())
-    } else {
-        tyref_option_gc_mut_ref_cell_root(
-            ty,
-            llbc,
-            tombstoned,
-            gc_struct_ids,
-            raw_alloc_flavor_structs,
-            struct_fields,
-        )
-    }
 }
 
 /// Input stamp of a MutRef cell parameter.

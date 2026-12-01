@@ -251,7 +251,27 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
     // `NoneRepr` Void (`fn_null_constant`) and is not a fn-ptr, so this
     // copy is a no-op (`copy_fn_ptr_concretetype`).
     crate::model::FunctionGraph::copy_fn_ptr_concretetype(legacy_var, &var);
+    // `ann_cast_int_to_ptr` returns `SomePtr(PtrT.const)`. A dest
+    // stamped `InteriorPtr` (`InteriorPtrRepr.lowleveltype` nullptr of
+    // a remaining-pointer Option None) is what the flowin overlay reads
+    // (`lltype_to_annotation`) before `setbinding`. The phi is a
+    // different variable and is not an op result, so it is not stamped
+    // here.
+    copy_interior_ptr_concretetype(legacy_var, &var);
     var
+}
+
+/// Copy a `LowLevelType::InteriorPtr` stamp onto the flowspace twin.
+/// `ann_cast_int_to_ptr` does not produce `SomeInteriorPtr`; the flowin
+/// overlay does, from this concretetype.
+fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
+    let Some(LowLevelType::InteriorPtr(inner)) = src.concretetype() else {
+        return;
+    };
+    if matches!(dst.concretetype(), Some(LowLevelType::InteriorPtr(_))) {
+        return;
+    }
+    dst.set_concretetype(Some(LowLevelType::InteriorPtr(inner)));
 }
 
 /// Same spelling-shape check [`derive_subject_inputcells`] uses to
@@ -8409,6 +8429,36 @@ mod tests {
             matches!(shell.as_ref(), SomeValue::Integer(_)),
             "annotation must round-trip the lifted SomeInteger shell"
         );
+    }
+
+    #[test]
+    fn seed_variable_copies_interior_ptr_concretetype() {
+        // Remaining-pointer Option None stamps `InteriorPtr` on the
+        // `cast_int_to_ptr` dest (`ann_cast_int_to_ptr` /
+        // `lltype_to_annotation`). The flowspace twin must keep that
+        // stamp or the flowin overlay never sees it.
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, InteriorOffset, InteriorPtr, Struct,
+        };
+        let interior = InteriorPtr {
+            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(
+                LowLevelType::Struct(Box::new(Struct::new(
+                    "Entry",
+                    vec![("value".into(), LowLevelType::Signed)],
+                ))),
+            )))),
+            TO: Box::new(LowLevelType::Signed),
+            offsets: vec![InteriorOffset::Index(0)],
+        };
+        let legacy = crate::flowspace::model::Variable::new();
+        legacy.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior.clone()))));
+        let twin = seed_variable(&legacy);
+        match twin.concretetype() {
+            Some(LowLevelType::InteriorPtr(got)) => {
+                assert_eq!(got.as_ref(), &interior);
+            }
+            other => panic!("seed_variable must copy InteriorPtr, got {other:?}"),
+        }
     }
 
     #[test]

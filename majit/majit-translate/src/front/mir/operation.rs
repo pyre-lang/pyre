@@ -1972,7 +1972,9 @@ impl<'a> Lowering<'a> {
         // already admits every primitive Scalar, including Float.
         // `rewrite_op_raw_store` takes its kind from the stored type.
         // A VersionTag-style non-transparent integer newtype is still
-        // `IntegerRepr` (`Int` / `Unsigned` / `Bool`).
+        // `IntegerRepr` (`Int` / `Unsigned` / `Bool`). A STR pointer
+        // newtype (`StrKey(*mut Utf8Str)`) is `Ptr(STR)` — `.0` is the
+        // word (`rordereddict.py` `get_ll_dict`).
         let cell_primitive =
             tyref_primitive_or_transparent_primitive_node(&inner.ty, self.llbc).is_some();
         let kind = tyref_transparent_inner_value_type(
@@ -1986,7 +1988,7 @@ impl<'a> Lowering<'a> {
         if !cell_primitive
             && !matches!(
                 kind,
-                Some(ValueType::Int | ValueType::Unsigned | ValueType::Bool)
+                Some(ValueType::Int | ValueType::Unsigned | ValueType::Bool | ValueType::Str)
             )
         {
             return false;
@@ -2208,8 +2210,11 @@ impl<'a> Lowering<'a> {
         }
         // `IntegerRepr` has no field (`rint.py`): a store into the pointee's
         // only field is a store of the whole word — the same op a named
-        // field read loads (`tyref_transparent_nonzst_field`). By-value is
-        // that word; a write through `&mut` stores it through the pointer.
+        // field read loads (`tyref_transparent_nonzst_field`). A STR
+        // pointer newtype is the same one-word peel (`rordereddict.py`
+        // `get_ll_dict` key is STR; construction and `.0` are identity).
+        // By-value is that word; a write through `&mut` stores it through
+        // the pointer.
         if self.integer_newtype_field_projection(&inner, &elem) {
             let borrowed = output_type_is_ref(&inner.ty, self.llbc);
             return match inner.kind {
@@ -2382,6 +2387,23 @@ impl<'a> Lowering<'a> {
         if matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
             && let Some(local) = inner_local
             && self.scalar_address_store_at_use(mir_bb, local, value.clone())?
+        {
+            return Ok(());
+        }
+        // `*(tuple.1) = v` leftover of `Option<(&K, &mut V)>`
+        // (`InteriorPtrRepr.rtype_setattr` field-only). Array leftover
+        // falls through to `StoreThroughPtr`.
+        if matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
+            && let PlaceKind::Projection(base, field_elem) = &inner.kind
+            && field_elem.field_payload().is_some()
+            && let PlaceKind::Local(owner) = base.kind
+            && self.leftover_remaining_pointer_store_at_use(
+                mir_bb,
+                owner as usize,
+                field_elem,
+                &inner.ty,
+                value.clone(),
+            )?
         {
             return Ok(());
         }
@@ -2872,10 +2894,15 @@ impl<'a> Lowering<'a> {
     }
 
     /// A pointer-niche `Option` whose word is a GC pointer: a GC payload
-    /// (`tyref_niche_option_gc_payload_spelling`), or the MutRef cell /
-    /// `GCREF` remaining-pointer slot of `Option<&mut T>` /
-    /// `Option<&mut *mut T>` (`tyref_option_gc_mut_ref_or_slot_root`).
-    /// `llmemory.GCREF` is a GC pointer, so `history.getkind` is `'r'`.
+    /// (`tyref_niche_option_gc_payload_spelling`), the MutRef cell of
+    /// `Option<&mut T>` (`tyref_option_gc_mut_ref_cell_root`), or the
+    /// remaining-pointer interior of `Option<&mut *mut T>`
+    /// (`tyref_option_remaining_pointer_slot` / `rptr.py`
+    /// `InteriorPtrRepr`; `lowleveltype` is parentptrtype, so
+    /// `history.getkind` is `'r'`). Load is `LoadThroughPtr` then
+    /// `getinteriorfield` (`InteriorPtrRepr.rtype_getattr`); store is
+    /// `StoreThroughPtr` then `setinteriorfield`
+    /// (`InteriorPtrRepr.rtype_setattr`).
     fn through_ptr_niche_option_gc_word(&self, ty: &TyRef) -> bool {
         tyref_niche_option_gc_payload_spelling(
             ty,
@@ -2884,7 +2911,7 @@ impl<'a> Lowering<'a> {
             &self.raw_alloc_flavor_structs,
         )
         .is_some()
-            || tyref_option_gc_mut_ref_or_slot_root(
+            || tyref_option_gc_mut_ref_cell_root(
                 ty,
                 self.llbc,
                 self.tombstoned_leaves,
@@ -2893,6 +2920,7 @@ impl<'a> Lowering<'a> {
                 self.struct_fields,
             )
             .is_some()
+            || tyref_option_remaining_pointer_slot(ty, self.llbc)
     }
 
     /// A pointer-niche `Option` whose word is not a GC pointer
@@ -3054,11 +3082,12 @@ impl<'a> Lowering<'a> {
         // (`json_ty_is_copy_scalar`) or a GC pointer word
         // (`json_ty_is_objectptr` / `tyref_is_gcref_spelling` /
         // a pointer-niche `Option` whose word is a GC pointer
-        // (`through_ptr_niche_option_gc_word`), or a thin pointer to a
-        // declared-GC struct, whose `getkind` is `'r'` and so is never a
-        // `raw_store` word), or a pointer-niche `Option` of a raw pointer
-        // (`through_ptr_raw_niche_option_word`, an `'int'` word). A
-        // rust-heap `String`, `Vec`,
+        // (`through_ptr_niche_option_gc_word`: payload, MutRef cell, or
+        // remaining-pointer `InteriorPtrRepr` parentptrtype), or a thin
+        // pointer to a declared-GC struct, whose `getkind` is `'r'` and so
+        // is never a `raw_store` word), or a pointer-niche `Option` of a
+        // raw pointer (`through_ptr_raw_niche_option_word`, an `'int'`
+        // word). A rust-heap `String`, `Vec`,
         // host enum, or fat pointer is not that leaf.
         //
         // The pointer must also be a Call result (a function returning
@@ -3081,6 +3110,22 @@ impl<'a> Lowering<'a> {
                 ptr: base,
                 value,
                 raw,
+            }));
+        }
+        if self.deref_local_is_remaining_pointer_slot(inner_local)
+            || self.deref_local_is_remaining_pointer_slot(provenance_local)
+        {
+            // Remaining-pointer word is InteriorPtr parentptrtype
+            // (`rptr.py` `InteriorPtrRepr.__init__`, `history.getkind`
+            // `'r'`). Field leftover already emitted FieldWrite
+            // (`rtype_setattr`). A call-returned slot, or a leftover
+            // that is not a field place, stores through the pointer
+            // (`rewrite_op_setinteriorfield`). Never `raw_store` of a
+            // GC word (`jtransform.py` `rewrite_op_raw_store`).
+            return Ok(Some(OpKind::StoreThroughPtr {
+                ptr: base,
+                value,
+                raw: None,
             }));
         }
         if let Some((item_ty, itemsize, is_item_signed)) = one_word {
@@ -3106,6 +3151,12 @@ impl<'a> Lowering<'a> {
         )))
     }
 
+    fn deref_local_is_remaining_pointer_slot(&self, local: Option<usize>) -> bool {
+        local
+            .and_then(|i| self.mir_local_ty(i))
+            .is_some_and(|ty| tyref_remaining_mut_pointer_slot(&ty, self.llbc))
+    }
+
     /// Walk `local` through unique Copy/Move, Field projections, and
     /// `&mut *x` reborrows to a Call destination (`defining_call` /
     /// `defining_assign`).
@@ -3113,7 +3164,9 @@ impl<'a> Lowering<'a> {
     /// `Option`/`Result` `unwrap`/`expect` peel to the receiver
     /// argument's origin under the same rules. The remaining callee must
     /// have a body the flow space lowers; the pointer's annotation then
-    /// decides interior vs raw lowering.
+    /// decides interior vs raw lowering. `Option::Some` / unique `&mut`
+    /// tuple leftover is the same peel (`InteriorPtrRepr` leftover of
+    /// `Option<(&K, &mut V)>`).
     pub(in crate::front::mir) fn deref_base_is_call_result(&self, mut local: usize) -> bool {
         for _ in 0..32 {
             if let Some(call) = defining_call(self.llbc, self.body, local) {
@@ -3155,7 +3208,9 @@ impl<'a> Lowering<'a> {
                     let Some(place) = operand_place(op) else {
                         return false;
                     };
-                    let Some(next) = field_chain_root_local(place) else {
+                    let next = field_chain_root_local(place)
+                        .or_else(|| option_payload_src_local(place, self.llbc));
+                    let Some(next) = next else {
                         return false;
                     };
                     if next == local {
@@ -3164,7 +3219,29 @@ impl<'a> Lowering<'a> {
                     local = next;
                 }
                 Some(Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. }) => {
-                    let Some(next) = deref_field_chain_root_local(place) else {
+                    let next = deref_field_chain_root_local(place)
+                        .or_else(|| struct_field_place_local(place));
+                    let Some(next) = next else {
+                        return false;
+                    };
+                    if next == local {
+                        return false;
+                    }
+                    local = next;
+                }
+                Some(Rvalue::Aggregate(kind, operands))
+                    if adt_aggregate_variant_index(kind) == Some(1) && operands.len() == 1 =>
+                {
+                    let Some(next) = operand_local(operands.first()) else {
+                        return false;
+                    };
+                    if next == local {
+                        return false;
+                    }
+                    local = next;
+                }
+                Some(Rvalue::Aggregate(kind, operands)) if aggregate_kind_is_tuple(kind) => {
+                    let Some(next) = unique_leftover_operand_local(operands, self.llbc) else {
                         return false;
                     };
                     if next == local {
@@ -5034,19 +5111,11 @@ impl<'a> Lowering<'a> {
                     address,
                     borrow_kind_is_exclusive(&kind),
                 )?;
-                // Remaining-pointer `&mut *mut T` of a field is the slot
-                // address (`rdict.py` `ll_get` / `jtransform.py`
-                // `rewrite_op_getsubstruct`). Recast onto `llmemory.GCREF`
-                // so a residual `&mut T` argument intern's `SomePtr` with
-                // the Option leftover intern (`annrpython.py`
-                // `RPythonAnnotator.mergeinputargs`).
-                let recast_slot = matches!(address, BorrowAddress::Field)
-                    && tyref_remaining_mut_pointer_slot(dest_ty, self.llbc);
-                let v = if recast_slot {
-                    self.cast_ref_word(mir_bb, v, REMAINING_POINTER_SLOT_ROOT)
-                } else {
-                    v
-                };
+                // Remaining-pointer `&mut owner.gc_field` keeps the
+                // `taken_by_address` FieldRead (`InteriorPtrRepr`
+                // `numitemoffsets==0`). The leftover Variable is that
+                // field; Deref store is setfield of the owner
+                // (`rptr.py` `InteriorPtrRepr.rtype_setattr`).
                 Ok((None, v))
             }
             // `RawPtr { place, ... }` — `&raw const x` / `&raw mut x`.
@@ -5592,14 +5661,10 @@ impl<'a> Lowering<'a> {
                         }
                         // `Some` of a GC `Option<&mut T>` is the MutRef
                         // cell (`option_niche_payload_class_root`). A
-                        // remaining-pointer field address
-                        // (`&mut owner.value` of `*mut T`) is a FieldRead
-                        // of T; recast onto `llmemory.GCREF` so it unions
-                        // with None (`annrpython.py` `unionof` of
-                        // `s_None` with the Some instance; `rclass.py`
-                        // `InstanceRepr` / `llannotation.py`
-                        // `lltype_to_annotation`).
-                        if let Some(root) = tyref_option_gc_mut_ref_or_slot_root(
+                        // remaining-pointer leftover is the parent
+                        // (`rptr.py` `InteriorPtrRepr.__init__`); do not
+                        // recast onto `llmemory.GCREF`.
+                        if let Some(root) = tyref_option_gc_mut_ref_cell_root(
                             dest_ty,
                             self.llbc,
                             self.tombstoned_leaves,
@@ -8346,23 +8411,33 @@ impl<'a> Lowering<'a> {
     /// one shared template has no single value, and `decode_constant`
     /// keeps the opaque-string path. A zero-arg `__trait_const` call is
     /// not a registered graph, so `translate_op` would Skip the copy.
-    pub(in crate::front::mir) fn resolved_trait_const_op(
+    /// NamedConst global a selected `TraitConst` names.
+    ///
+    /// `FunctionDesc.cachedgraph` copies substitute the clause with that
+    /// impl; a template `Clause` has no id.
+    pub(in crate::front::mir) fn resolved_trait_const_global_id(
         &self,
         value: &serde_json::Value,
-    ) -> Option<OpKind> {
+    ) -> Option<u64> {
         let kind = self.llbc.const_expr_kind(value)?;
         let pair = kind.as_object()?.get("TraitConst")?.as_array()?;
         let trait_ref = pair.first()?;
         let index = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
         let impl_id = traitref_impl_id(trait_ref, self.llbc, 0)?;
-        let global_id = self
-            .llbc
+        self.llbc
             .trait_impl_by_id(impl_id)?
             .get("consts")?
             .as_array()?
             .get(index)?
             .get("id")?
-            .as_u64()?;
+            .as_u64()
+    }
+
+    pub(in crate::front::mir) fn resolved_trait_const_op(
+        &self,
+        value: &serde_json::Value,
+    ) -> Option<OpKind> {
+        let global_id = self.resolved_trait_const_global_id(value)?;
         let op = self
             .const_eval_global(global_id)
             .or_else(|| self.fold_size_const_global(global_id))
@@ -8379,6 +8454,17 @@ impl<'a> Lowering<'a> {
             | OpKind::ConstSingleFloat(_) => Some(op),
             _ => None,
         }
+    }
+
+    /// Integer items of a selected `TraitConst` whose NamedConst init is
+    /// `&[integer]` (`rgc.py copy_struct_item` reads `is_empty` of that
+    /// associated slice as the length). A `Clause` that names no impl
+    /// returns `None`.
+    pub(in crate::front::mir) fn resolved_trait_const_slice_items(
+        &self,
+        value: &serde_json::Value,
+    ) -> Option<Vec<i64>> {
+        self.eval_named_const_int_array(self.resolved_trait_const_global_id(value)?)
     }
 
     /// Decode a Charon `Operand::Const` value and emit the matching
@@ -9281,10 +9367,11 @@ impl<'a> Lowering<'a> {
             )
     }
 
-    /// Field-only `InteriorPtrRepr` (`rpython/rtyper/rptr.py`): a primitive
-    /// scalar field of a GC owner reference. `lowleveltype = parentptrtype`,
-    /// so the flow variable is the parent pointer. Enum variant fields,
-    /// array items (`numitemoffsets != 0`, Deref of a RawPtr), transparent
+    /// Field-only `InteriorPtrRepr` (`rptr.py` `InteriorPtrRepr.__init__`
+    /// `numitemoffsets == 0`): a primitive scalar or GC-ref field of a GC
+    /// owner reference. `lowleveltype = parentptrtype`, so the flow
+    /// variable is the parent pointer. Enum variant fields, array items
+    /// (`numitemoffsets != 0`, Deref of a RawPtr), transparent
     /// IntegerRepr wrappers, and cell-address fields stay on their existing
     /// paths.
     pub(in crate::front::mir) fn scalar_gc_field_interior_parts<'p>(
@@ -9321,7 +9408,9 @@ impl<'a> Lowering<'a> {
         {
             return None;
         }
-        if !tyref_is_primitive_scalar(&place.ty, self.llbc) {
+        let gc_ref_field = tyref_peel_one_raw_ptr_node(&place.ty, self.llbc).is_some()
+            && self.registered_gc_ptr_field_root(&place.ty).is_some();
+        if !tyref_is_primitive_scalar(&place.ty, self.llbc) && !gc_ref_field {
             return None;
         }
         if tyref_transparent_inner_value_type(
@@ -10393,6 +10482,53 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
+    /// `*(tuple.1) = v` leftover of a remaining-pointer field
+    /// (`InteriorPtrRepr.rtype_setattr`). The tuple dest stays `One`;
+    /// store through the remaining-pointer operand or the unique field
+    /// place (`leftover_field_place_of_local`).
+    fn leftover_remaining_pointer_store_at_use(
+        &mut self,
+        mir_bb: usize,
+        owner: usize,
+        field_elem: &ProjectionElem,
+        inner_ty: &TyRef,
+        value: LinkArg,
+    ) -> Result<bool, LowerError> {
+        if !tyref_remaining_mut_pointer_slot(inner_ty, self.llbc) {
+            return Ok(false);
+        }
+        if let Some((_, idx)) = field_elem.field_payload().and_then(indexed_field_parts)
+            && let Some(src) = self.tuple_src_operand(owner, idx)
+            && self.field_interior_store_at_use(mir_bb, src, value.clone())?
+        {
+            return Ok(true);
+        }
+        let Some(place) = leftover_field_place_of_local(self.body, self.llbc, owner) else {
+            return Ok(false);
+        };
+        let Some(repr) = self.field_interior_repr_from_place(&place) else {
+            return Ok(false);
+        };
+        let (inner, field_payload) = self
+            .scalar_gc_field_interior_parts(&repr.place)
+            .ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
+                 (`rptr.py` `InteriorPtrRepr.__init__`)"
+                ))
+            })?;
+        let owner_var = self.resolve_place(mir_bb, clone_place(inner))?;
+        self.emit_resolved_adt_field_write(
+            mir_bb,
+            owner_var,
+            inner,
+            field_payload,
+            &repr.place.ty,
+            value,
+        )?;
+        Ok(true)
+    }
+
     /// `&T` of a transparent scalar is the word, so the field read stays a
     /// value. Any other projection borrow is the place address.
     ///
@@ -10893,6 +11029,17 @@ impl<'a> Lowering<'a> {
             // calls / aggregates / residual `&mut Scalar`: getattr of the
             // live parent (`InteriorPtrRepr.rtype_getattr`). Copies skip
             // this path (`apply_field_interior_rvalue` binds the parent).
+            // A remaining-pointer leftover (`&mut *mut T`) is parentptrtype
+            // (`rptr.py` `InteriorPtrRepr.__init__`); the Variable is the
+            // owner, not the field value.
+            PlaceKind::Local(i)
+                if self.is_field_interior_local(i as usize)
+                    && self
+                        .mir_local_ty(i as usize)
+                        .is_some_and(|ty| tyref_remaining_mut_pointer_slot(&ty, self.llbc)) =>
+            {
+                self.defined_local(mir_bb, i as usize)
+            }
             PlaceKind::Local(i) if self.is_field_interior_local(i as usize) => self
                 .field_interior_value_at_use(mir_bb, i as usize)?
                 .ok_or_else(|| {

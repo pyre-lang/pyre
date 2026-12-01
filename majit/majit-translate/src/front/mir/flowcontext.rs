@@ -3703,7 +3703,10 @@ impl<'a> Lowering<'a> {
 
     /// Whether `local` holds the field-only interior owner
     /// (`InteriorPtrRepr`). Stamped on the current binding
-    /// (`InteriorPtrRepr.__init__`).
+    /// (`InteriorPtrRepr.__init__`). Remaining-pointer leftover
+    /// (`&mut *mut T`) is parentptrtype on that binding; an Option dest
+    /// stays `One` (`rtype_setattr` of the leftover is the remaining
+    /// pointer, not the Option word).
     pub(in crate::front::mir) fn is_field_interior_local(&self, local: usize) -> bool {
         self.field_interior_place(local).is_some()
     }
@@ -3757,6 +3760,20 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Shared `InteriorPtrRepr` for a field place (`rtyper.getrepr`;
+    /// `rptr.py` `InteriorPtrRepr.__init__`). Remaining-pointer leftovers
+    /// rebuild from a remapped Field place, not from the Ref rvalue.
+    pub(in crate::front::mir) fn field_interior_repr_from_place(
+        &self,
+        place: &Place,
+    ) -> Option<Rc<FieldInteriorRepr>> {
+        let dict_key = self.field_interior_dict_key(place)?;
+        Some(Rc::new(FieldInteriorRepr {
+            dict_key,
+            place: clone_place(place),
+        }))
+    }
+
     /// Fresh `Rc` per `Rvalue::Ref` / `Rvalue::RawPtr`. Shared among
     /// copies, overlays, and merges of that binding; not interned per
     /// key (unlike `RPythonTyper.getrepr`'s `reprs` cache). Equality is
@@ -3766,11 +3783,181 @@ impl<'a> Lowering<'a> {
             Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
             _ => return None,
         };
-        let dict_key = self.field_interior_dict_key(place)?;
-        Some(Rc::new(FieldInteriorRepr {
-            dict_key,
-            place: clone_place(place),
-        }))
+        self.field_interior_repr_from_place(place)
+    }
+
+    fn leftover_interior_src(&self, rvalue: &Rvalue) -> Option<usize> {
+        match rvalue {
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match src.kind {
+                PlaceKind::Local(i) => Some(i as usize),
+                _ => option_payload_src_local(src, self.llbc)
+                    .or_else(|| self.tuple_field_operand_local(src)),
+            },
+            Rvalue::Aggregate(kind, operands)
+                if adt_aggregate_variant_index(kind) == Some(1) && operands.len() == 1 =>
+            {
+                operand_local(operands.first())
+            }
+            Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(kind) => {
+                unique_remaining_pointer_operand_local(operands, self.llbc)
+            }
+            _ => None,
+        }
+    }
+
+    fn tuple_field_operand_local(&self, place: &Place) -> Option<usize> {
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return None;
+        };
+        if crate::front::result_exc::tyref_is_option(&inner.ty, self.llbc) {
+            return None;
+        }
+        let (variant, idx) = indexed_field_parts(elem.field_payload()?)?;
+        if variant.is_some() {
+            return None;
+        }
+        let PlaceKind::Local(tmp) = inner.kind else {
+            return None;
+        };
+        self.tuple_src_operand(tmp as usize, idx)
+    }
+
+    /// Operand `idx` of a unique tuple aggregate, walking Use copies and
+    /// `Option::Some` unwrap (leftover `.1` of `Option<(&K, &mut V)>`).
+    pub(in crate::front::mir) fn tuple_src_operand(
+        &self,
+        mut local: usize,
+        idx: usize,
+    ) -> Option<usize> {
+        for _ in 0..8 {
+            let rv = unique_assign_rvalue_in_body(self.body, self.llbc, local)?;
+            match rv {
+                Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(&kind) => {
+                    return operand_local(operands.get(idx));
+                }
+                Rvalue::Aggregate(kind, operands)
+                    if adt_aggregate_variant_index(&kind) == Some(1) && operands.len() == 1 =>
+                {
+                    local = operand_local(operands.first())?;
+                }
+                Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match src.kind {
+                    PlaceKind::Local(i) => local = i as usize,
+                    _ => local = option_payload_src_local(&src, self.llbc)?,
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn field_interior_parent_from_repr(
+        &mut self,
+        mir_bb: usize,
+        repr: &FieldInteriorRepr,
+    ) -> Result<Variable, LowerError> {
+        let (inner, _) = self
+            .scalar_gc_field_interior_parts(&repr.place)
+            .ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
+                 (`rptr.py` `InteriorPtrRepr.__init__`)"
+                ))
+            })?;
+        self.resolve_place(mir_bb, clone_place(inner))
+    }
+
+    fn remaining_pointer_interior_from_place(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Rc<FieldInteriorRepr>)>, LowerError> {
+        let Some(repr) = self.field_interior_repr_from_place(place) else {
+            return Ok(None);
+        };
+        let parent = self.field_interior_parent_from_repr(mir_bb, &repr)?;
+        Ok(Some((parent, repr)))
+    }
+
+    /// Unique field place of a remaining-pointer Option return, remapped
+    /// onto caller args (`rptr.py` `InteriorPtrRepr.__init__`).
+    pub(in crate::front::mir) fn remaining_pointer_interior_from_regular(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        arg_locals: &[Option<usize>],
+    ) -> Result<Option<(Variable, Rc<FieldInteriorRepr>)>, LowerError> {
+        let Some(id) = regular_call_fun_decl_id(&reg.kind) else {
+            return Ok(None);
+        };
+        let Some(fd) = self.llbc.fn_by_id(id) else {
+            return Ok(None);
+        };
+        let Some(body) = fd.unstructured_shared() else {
+            return Ok(None);
+        };
+        let Some(place) = remaining_pointer_return_field_place(&body, self.llbc) else {
+            return Ok(None);
+        };
+        let arg_count = body.locals.arg_count as usize;
+        let Some(mapped) = remap_place_arg_locals(&place, arg_count, arg_locals) else {
+            return Ok(None);
+        };
+        self.remaining_pointer_interior_from_place(mir_bb, &mapped)
+    }
+
+    fn remaining_pointer_interior_from_call(
+        &mut self,
+        mir_bb: usize,
+        call: &CallPayload,
+    ) -> Result<Option<(Variable, Rc<FieldInteriorRepr>)>, LowerError> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return Ok(None);
+        };
+        let arg_locals: Vec<Option<usize>> =
+            call.args.iter().map(|op| operand_local(Some(op))).collect();
+        self.remaining_pointer_interior_from_regular(mir_bb, reg, &arg_locals)
+    }
+
+    /// Reconstruct parentptrtype of a remaining-pointer leftover dest
+    /// (`InteriorPtrRepr`). Option dests stay `One`; the leftover extract
+    /// rebuilds from `defining_call` / the unique field place.
+    fn remaining_pointer_interior_of_rvalue(
+        &mut self,
+        mir_bb: usize,
+        rvalue: &Rvalue,
+    ) -> Result<Option<(Variable, Rc<FieldInteriorRepr>)>, LowerError> {
+        if let Some(src) = self.leftover_interior_src(rvalue) {
+            if let Some(LocalValue::FieldInterior(parent, repr)) =
+                self.local_var.get(src).cloned().flatten()
+            {
+                return Ok(Some((parent, repr)));
+            }
+            if let Some(call) = defining_call(self.llbc, self.body, src)
+                && let Some(interior) = self.remaining_pointer_interior_from_call(mir_bb, &call)?
+            {
+                return Ok(Some(interior));
+            }
+            if let Some(place) = leftover_field_place_of_local(self.body, self.llbc, src)
+                && let Some(interior) =
+                    self.remaining_pointer_interior_from_place(mir_bb, &place)?
+            {
+                return Ok(Some(interior));
+            }
+        }
+        if let Some(place) = leftover_field_place_from_rvalue(self.body, self.llbc, rvalue)
+            && let Some(interior) = self.remaining_pointer_interior_from_place(mir_bb, &place)?
+        {
+            return Ok(Some(interior));
+        }
+        if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue
+            && let PlaceKind::Projection(inner, _) = &src.kind
+            && let PlaceKind::Local(owner) = inner.kind
+            && let Some(place) = leftover_field_place_of_local(self.body, self.llbc, owner as usize)
+            && let Some(interior) = self.remaining_pointer_interior_from_place(mir_bb, &place)?
+        {
+            return Ok(Some(interior));
+        }
+        Ok(None)
     }
 
     pub(in crate::front::mir) fn interior_convert_from_to_error(
@@ -3832,6 +4019,18 @@ impl<'a> Lowering<'a> {
             })?;
             let owner = self.resolve_place(mir_bb, clone_place(inner))?;
             self.local_var[dest] = Some(LocalValue::FieldInterior(owner, repr));
+            return Ok(true);
+        }
+        // Remaining-pointer leftover dest is parentptrtype on this
+        // binding (`InteriorPtrRepr.__init__`). Option dests stay `One`;
+        // the leftover extract reconstructs via `defining_call`.
+        if self
+            .mir_local_ty(dest)
+            .is_some_and(|ty| tyref_remaining_mut_pointer_slot(&ty, self.llbc))
+            && let Some((parent, repr)) =
+                self.remaining_pointer_interior_of_rvalue(mir_bb, rvalue)?
+        {
+            self.local_var[dest] = Some(LocalValue::FieldInterior(parent, repr));
             return Ok(true);
         }
         if let Some(src) = whole_local_copy_source(rvalue)
@@ -4590,13 +4789,19 @@ impl<'a> Lowering<'a> {
                 // STR-view local 0 becomes a window here
                 // (`rffi.get_raw_address_of_string`).
                 if self.is_field_interior_local(0) {
-                    let ret = self
-                        .field_interior_value_at_use(mir_bb, 0)?
-                        .ok_or_else(|| {
-                            LowerError::Unsupported(format!(
-                                "bb{mir_bb}: field-interior return lost its owner"
-                            ))
-                        })?;
+                    let ret = if self
+                        .mir_local_ty(0)
+                        .is_some_and(|ty| tyref_remaining_mut_pointer_slot(&ty, self.llbc))
+                    {
+                        self.defined_local(mir_bb, 0)?
+                    } else {
+                        self.field_interior_value_at_use(mir_bb, 0)?
+                            .ok_or_else(|| {
+                                LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: field-interior return lost its owner"
+                                ))
+                            })?
+                    };
                     self.graph.set_return(bb_id, Some(ret));
                     return Ok(());
                 }
@@ -5907,6 +6112,28 @@ impl<'a> Lowering<'a> {
             self.block_list_view_conflict[row].insert(local_idx);
             self.block_entry_list_view_locals[row].remove(local_idx);
         }
+    }
+}
+
+/// `Some` payload of an `Option` place, including Charon's
+/// `Field[null, 0]` on an Option-typed local without a `Downcast`.
+pub(in crate::front::mir) fn option_payload_src_local(place: &Place, llbc: &Llbc) -> Option<usize> {
+    if let Some(local) = option_some_payload_local(place) {
+        return Some(local);
+    }
+    let PlaceKind::Projection(inner, elem) = &place.kind else {
+        return None;
+    };
+    let field = elem.field_payload()?.as_array()?;
+    if field.len() != 2 || !field[0].is_null() || field[1].as_u64() != Some(0) {
+        return None;
+    }
+    if !crate::front::result_exc::tyref_is_option(&inner.ty, llbc) {
+        return None;
+    }
+    match inner.kind {
+        PlaceKind::Local(i) => Some(i as usize),
+        _ => peel_option_base(inner, true),
     }
 }
 

@@ -3297,6 +3297,305 @@ pub(in crate::front::mir) fn unique_assigned_rvalue(
         })
 }
 
+fn unique_operand_local_matching(
+    operands: &[Operand],
+    llbc: &Llbc,
+    pred: impl Fn(&TyRef, &Llbc) -> bool,
+) -> Option<usize> {
+    let mut found = None;
+    for op in operands {
+        let Some(ty) = operand_tyref(op) else {
+            continue;
+        };
+        if !pred(ty, llbc) {
+            continue;
+        }
+        let Some(local) = operand_local(Some(op)) else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some(local);
+    }
+    found
+}
+
+/// Unique remaining-pointer operand of a tuple aggregate.
+pub(in crate::front::mir) fn unique_remaining_pointer_operand_local(
+    operands: &[Operand],
+    llbc: &Llbc,
+) -> Option<usize> {
+    unique_operand_local_matching(operands, llbc, tyref_remaining_mut_pointer_slot)
+}
+
+fn unique_mut_ref_operand_local(operands: &[Operand], llbc: &Llbc) -> Option<usize> {
+    unique_operand_local_matching(operands, llbc, |ty, llbc| {
+        tyref_mut_ref_pointee(ty, llbc).is_some()
+    })
+}
+
+fn unique_operand_place_matching(
+    operands: &[Operand],
+    llbc: &Llbc,
+    pred: impl Fn(&TyRef, &Llbc) -> bool,
+) -> Option<Place> {
+    let mut found = None;
+    for op in operands {
+        let (Operand::Copy(p) | Operand::Move(p)) = op else {
+            continue;
+        };
+        if !pred(&p.ty, llbc) || !place_is_field_projection(p) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(clone_place(p));
+    }
+    found
+}
+
+fn unique_remaining_pointer_operand_place(operands: &[Operand], llbc: &Llbc) -> Option<Place> {
+    unique_operand_place_matching(operands, llbc, tyref_remaining_mut_pointer_slot)
+}
+
+fn unique_mut_ref_operand_place(operands: &[Operand], llbc: &Llbc) -> Option<Place> {
+    unique_operand_place_matching(operands, llbc, |ty, llbc| {
+        tyref_mut_ref_pointee(ty, llbc).is_some()
+    })
+}
+
+pub(in crate::front::mir) fn unique_leftover_operand_local(
+    operands: &[Operand],
+    llbc: &Llbc,
+) -> Option<usize> {
+    unique_remaining_pointer_operand_local(operands, llbc)
+        .or_else(|| unique_mut_ref_operand_local(operands, llbc))
+}
+
+fn unique_leftover_operand_place(operands: &[Operand], llbc: &Llbc) -> Option<Place> {
+    unique_remaining_pointer_operand_place(operands, llbc)
+        .or_else(|| unique_mut_ref_operand_place(operands, llbc))
+}
+
+/// Unique `Assign` of `local` in the forward-reachable body, or `None` when
+/// a Call dest writes it or it is assigned more than once.
+pub(in crate::front::mir) fn unique_assign_rvalue_in_body(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+) -> Option<Rvalue> {
+    let forward = forward_reachable_mask(llbc, body);
+    let mut found = None;
+    for (i, bb) in body.body().iter().enumerate() {
+        if !forward.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        for st in &bb.statements {
+            if let Ok(StmtKind::Assign(place, rv)) = st.stmt_kind_ref()
+                && matches!(place.kind, PlaceKind::Local(l) if l as usize == local)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(rv.clone());
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && matches!(call.dest.kind, PlaceKind::Local(l) if l as usize == local)
+        {
+            return None;
+        }
+    }
+    found
+}
+
+/// Remap callee argument locals (`local 1` is the first argument) onto the
+/// caller's `arg_locals`. A callee temp that is not an argument has no
+/// caller identity.
+pub(in crate::front::mir) fn remap_place_arg_locals(
+    place: &Place,
+    arg_count: usize,
+    arg_locals: &[Option<usize>],
+) -> Option<Place> {
+    match &place.kind {
+        PlaceKind::Local(i) => {
+            let i = *i as usize;
+            if i == 0 || i > arg_count {
+                return None;
+            }
+            let caller = arg_locals.get(i - 1).copied().flatten()?;
+            Some(Place {
+                kind: PlaceKind::Local(caller as u64),
+                ty: clone_tyref(&place.ty),
+            })
+        }
+        PlaceKind::Projection(inner, elem) => {
+            let inner = remap_place_arg_locals(inner, arg_count, arg_locals)?;
+            Some(Place {
+                kind: PlaceKind::Projection(Box::new(inner), clone_projection_elem(elem)),
+                ty: clone_tyref(&place.ty),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::front::mir) fn adt_aggregate_variant_index(kind: &serde_json::Value) -> Option<u64> {
+    kind.get("Adt")?.as_array()?.get(1)?.as_u64()
+}
+
+pub(in crate::front::mir) fn place_is_field_projection(place: &Place) -> bool {
+    matches!(
+        &place.kind,
+        PlaceKind::Projection(_, elem) if elem.field_payload().is_some()
+    )
+}
+
+fn leftover_field_place_from_operand(
+    body: &Unstructured,
+    llbc: &Llbc,
+    op: &Operand,
+) -> Option<Place> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => match p.kind {
+            PlaceKind::Local(i) => leftover_field_place_of_local(body, llbc, i as usize),
+            _ if place_is_field_projection(p) => Some(clone_place(p)),
+            _ if struct_field_place_local(p).is_some() => Some(clone_place(p)),
+            _ => None,
+        },
+        Operand::Const(_) => None,
+    }
+}
+
+pub(in crate::front::mir) fn leftover_field_place_from_rvalue(
+    body: &Unstructured,
+    llbc: &Llbc,
+    rv: &Rvalue,
+) -> Option<Place> {
+    match rv {
+        Rvalue::Aggregate(kind, operands)
+            if operands.len() == 1
+                && (adt_aggregate_variant_index(kind) == Some(1)
+                    || aggregate_kind_is_tuple(kind)) =>
+        {
+            leftover_field_place_from_operand(body, llbc, operands.first()?)
+        }
+        Rvalue::Use(op, _) => leftover_field_place_from_operand(body, llbc, op),
+        _ => None,
+    }
+}
+
+fn leftover_field_index(place: &Place) -> Option<usize> {
+    let PlaceKind::Projection(_, elem) = &place.kind else {
+        return None;
+    };
+    indexed_field_parts(elem.field_payload()?).map(|(_, idx)| idx)
+}
+
+pub(in crate::front::mir) fn leftover_field_place_of_local(
+    body: &Unstructured,
+    llbc: &Llbc,
+    mut local: usize,
+) -> Option<Place> {
+    for _ in 0..12 {
+        let rv = unique_assign_rvalue_in_body(body, llbc, local)?;
+        match rv {
+            Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _) => match p.kind {
+                PlaceKind::Local(i) => local = i as usize,
+                _ if struct_field_place_local(&p).is_some() => {
+                    return Some(clone_place(&p));
+                }
+                _ => local = option_payload_src_local(&p, llbc)?,
+            },
+            Rvalue::Aggregate(kind, operands) => {
+                if adt_aggregate_variant_index(&kind) == Some(1) && operands.len() == 1 {
+                    if let Some(src) = operand_local(operands.first()) {
+                        local = src;
+                        continue;
+                    }
+                    match operands.first()? {
+                        Operand::Copy(p) | Operand::Move(p) if place_is_field_projection(p) => {
+                            return Some(clone_place(p));
+                        }
+                        _ => return None,
+                    }
+                }
+                if aggregate_kind_is_tuple(&kind) {
+                    if let Some(src) = unique_leftover_operand_local(&operands, llbc) {
+                        local = src;
+                        continue;
+                    }
+                    return unique_leftover_operand_place(&operands, llbc);
+                }
+                return None;
+            }
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                if place_is_field_projection(&place) {
+                    return Some(clone_place(&place));
+                }
+                if let Some(src) = place_immediate_deref_local(&place) {
+                    local = src;
+                    continue;
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Unique field place a remaining-pointer `Option<&mut *mut T>` or
+/// `Option<(&K, &mut V)>` leftover return is built from
+/// (`rptr.py` `InteriorPtrRepr`). A None-return assign of local 0 does
+/// not hide the Some leftover. A `FromResidual::from_residual` Call
+/// whose dest is local 0 (`option.rs` `from_residual`, the `?` of an
+/// earlier Option) is not a Some: its residual argument is a different
+/// field (`ControlFlow` / `Result` payload) and must not join this
+/// search. That None is `lltype.nullptr` of the leftover ll type at the
+/// call (`ann_cast_int_to_ptr`).
+pub(in crate::front::mir) fn remaining_pointer_return_field_place(
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> Option<Place> {
+    let ret_ty = &body.locals.locals.first()?.ty;
+    if !tyref_option_remaining_pointer_slot(ret_ty, llbc)
+        && !tyref_option_tuple_unique_remaining_pointer(ret_ty, llbc)
+        && !tyref_option_tuple_unique_mut_ref(ret_ty, llbc)
+        && !tyref_option_mut_ref(ret_ty, llbc)
+    {
+        return None;
+    }
+    let forward = forward_reachable_mask(llbc, body);
+    let mut found = None;
+    for (i, bb) in body.body().iter().enumerate() {
+        if !forward.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        for st in &bb.statements {
+            let Ok(StmtKind::Assign(place, rv)) = st.stmt_kind_ref() else {
+                continue;
+            };
+            if !matches!(place.kind, PlaceKind::Local(0)) {
+                continue;
+            }
+            let Some(leftover) = leftover_field_place_from_rvalue(body, llbc, rv) else {
+                continue;
+            };
+            if let Some(prev) = &found {
+                if leftover_field_index(prev) != leftover_field_index(&leftover) {
+                    return None;
+                }
+            } else {
+                found = Some(leftover);
+            }
+        }
+    }
+    found
+}
+
 /// A `usize` constant held in `local`, walking `Use` copies.
 pub(in crate::front::mir) fn local_usize_literal(
     llbc: &Llbc,

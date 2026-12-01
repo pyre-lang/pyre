@@ -260,6 +260,47 @@ pub fn default_specialize(
         .and_then(|pyobj| pyobj.user_function())
         .and_then(|func| func._jit_look_inside_)
         .unwrap_or(true);
+    // `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
+    // keys `cachedgraph` on `annotation_to_lltype(s_obj)` for every
+    // pointer argument (`specialize__ll` / `default_specialize`). Port
+    // that for `SomePtr` / `SomeInteriorPtr` so one leftover helper is
+    // specialized per leftover `InteriorPtrRepr.lowleveltype`. Integer
+    // / class graphs (no pointer args) keep the unkeyed cache. Compose
+    // before the `access_directly` wrap so that flag stays
+    // `(AccessDirect, key)` (`getuniquenondirectgraph`).
+    let mut ptr_keys = Vec::new();
+    let mut saw_ptr = false;
+    for slot in inputcells.iter() {
+        let Some(s_obj) = slot else {
+            ptr_keys.push(GraphCacheKey::None);
+            continue;
+        };
+        if matches!(s_obj, SomeValue::Ptr(_) | SomeValue::InteriorPtr(_)) {
+            saw_ptr = true;
+            ptr_keys.push(
+                match crate::translator::rtyper::llannotation::annotation_to_lltype(s_obj, None) {
+                    Ok(lltype) => GraphCacheKey::LowLevelType(lltype),
+                    Err(_) => GraphCacheKey::SomeValueTag(s_obj.tag()),
+                },
+            );
+        } else {
+            ptr_keys.push(GraphCacheKey::SomeValueTag(s_obj.tag()));
+        }
+    }
+    if saw_ptr {
+        key = match key {
+            GraphCacheKey::None => GraphCacheKey::Tuple(ptr_keys),
+            GraphCacheKey::Tuple(mut parts) => {
+                parts.extend(ptr_keys);
+                GraphCacheKey::Tuple(parts)
+            }
+            other => {
+                let mut parts = vec![other];
+                parts.extend(ptr_keys);
+                GraphCacheKey::Tuple(parts)
+            }
+        };
+    }
     let mut access_directly = false;
     for slot in inputcells.iter_mut() {
         let Some(s_obj) = slot else {

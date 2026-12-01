@@ -1,5 +1,7 @@
 //! Hand lowering of individual call sites (`lower_call` … `impl_method_owner`).
 
+use std::rc::Rc;
+
 use super::std_call::{
     AtomicClass, interior_deref_root_local, is_char_from_u32_unchecked,
     rewrite_interior_index_slots,
@@ -8,6 +10,34 @@ use super::*;
 use crate::front::std_identity::is_std_cell_module_path;
 
 impl<'a> Lowering<'a> {
+    /// Remaining-pointer dest of a call is parentptrtype on the dest
+    /// binding (`rptr.py` `InteriorPtrRepr`). Overlay after the dest is
+    /// bound. Option dests stay `One`; leftover extract reconstructs.
+    fn remaining_pointer_call_dest_interior(
+        &mut self,
+        mir_bb: usize,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        reg: &RegularCall,
+        arg_locals: &[Option<usize>],
+    ) -> Option<(Variable, Rc<FieldInteriorRepr>)> {
+        if self.multi_assigned_locals.contains(&dest_local) {
+            return None;
+        }
+        if !tyref_remaining_mut_pointer_slot(dest_ty, self.llbc) {
+            return None;
+        }
+        if let Some(arg0) = arg_locals.first().copied().flatten()
+            && let Some(LocalValue::FieldInterior(parent, repr)) =
+                self.local_var.get(arg0).cloned().flatten()
+        {
+            return Some((parent, repr));
+        }
+        self.remaining_pointer_interior_from_regular(mir_bb, reg, arg_locals)
+            .ok()
+            .flatten()
+    }
+
     /// Wrap class-backed arguments of a stored fn-ptr call the way
     /// RPython source writes `cast_instance_to_base_ptr` at the call
     /// site (`annlowlevel.py`). `None` of an instance is still that
@@ -114,6 +144,15 @@ impl<'a> Lowering<'a> {
             }
         };
         self.clear_atomic_slots(dest_local);
+        // `FromResidual::from_residual` of remaining-pointer
+        // `Option<&mut V>` is `None` (`option.rs` `from_residual`).
+        // None is `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`
+        // (`ann_cast_int_to_ptr`).
+        if self
+            .try_lower_remaining_pointer_option_from_residual(mir_bb, &call, dest_local, target)?
+        {
+            return Ok(());
+        }
         // A declared-Never callee (`assert_failed`, `panic_fmt`, a
         // `-> !` helper) is a Rust abort. Upstream that is `ll_assert`
         // / `fatalerror`: the same implicit AssertionError raise
@@ -398,7 +437,7 @@ impl<'a> Lowering<'a> {
                 // residual host call as a classdef-less instance, and
                 // `if let Some(s)` then could not return a `SomeString`.
                 if self.tyref_is_niche_option_ptr(dest_class_ty) {
-                    tyref_option_gc_mut_ref_or_slot_root(
+                    tyref_option_gc_mut_ref_cell_root(
                         dest_class_ty,
                         self.llbc,
                         self.tombstoned_leaves,
@@ -453,10 +492,10 @@ impl<'a> Lowering<'a> {
                 // payload class directly so a generated gateway wrapper's
                 // successful match arm can dispatch `self.method()`.
                 // A GC `&mut T` payload is the MutRef cell, not `T`.
-                // A remaining-pointer payload is the slot address
-                // (`rdict.py` `ll_get` / `llmemory.py` `GCREF`).
+                // A remaining-pointer payload is `InteriorPtrRepr`
+                // (`rptr.py` `InteriorPtrRepr.__init__`).
                 .or_else(|| {
-                    tyref_option_gc_mut_ref_or_slot_root(
+                    tyref_option_gc_mut_ref_cell_root(
                         dest_class_ty,
                         self.llbc,
                         self.tombstoned_leaves,
@@ -931,6 +970,16 @@ impl<'a> Lowering<'a> {
         });
 
         let class = call.func.classify();
+        let remaining_pointer_overlay = match &call.func {
+            CallFunc::Regular(reg) => self.remaining_pointer_call_dest_interior(
+                mir_bb,
+                dest_local,
+                &call.dest.ty,
+                reg,
+                &arg_locals,
+            ),
+            _ => None,
+        };
         // A STR view is one word, so `pair_lens` is empty. Rewrite to
         // `same_as` after Result-scope / combinator capture so identity
         // shares that tail; a true W3 window copies with `charpsize2str`.
@@ -3629,7 +3678,9 @@ impl<'a> Lowering<'a> {
                 // in front of that `setfield_gc` (`handle_write_barrier_setfield`).
                 // The call returns `()`; its destination binds to a unit
                 // constant.
-                if args.len() == 1 && self.is_source_write_barrier_call(&reg) {
+                if (args.len() == 1 && self.is_source_write_barrier_call(&reg))
+                    || (args.len() == 2 && self.is_source_write_barrier_from_array_call(&reg))
+                {
                     self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
@@ -9838,6 +9889,9 @@ impl<'a> Lowering<'a> {
                 (_, Some(kind)) => LocalValue::ScalarAddress(result_var.clone(), kind),
                 _ => LocalValue::One(result_var.clone()),
             });
+            if let Some((parent, repr)) = remaining_pointer_overlay {
+                self.local_var[dest_local] = Some(LocalValue::FieldInterior(parent, repr));
+            }
         }
         // A callee whose output is a window or fat dyn uses the two-word
         // return ABI wherever the call is lowered (`ret_len_slot_local` /

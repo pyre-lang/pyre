@@ -776,22 +776,23 @@ pub(in crate::front::mir) fn compute_interior_field_extra_live(
         if dest >= n_locals {
             continue;
         }
-        let (header_local, index_local) = if let Some(traced) = struct_field_ptr_add_trace(
-            reg,
-            call.args.len(),
-            operand_local(call.args.first()),
-            call.args.first().and_then(operand_tyref),
-            operand_local(call.args.get(1)),
-            dest,
-            body,
-            llbc,
-            tombstoned,
-        ) {
+        let (header_local, index_local, alias_locals) = if let Some(traced) =
+            struct_field_ptr_add_trace(
+                reg,
+                call.args.len(),
+                operand_local(call.args.first()),
+                call.args.first().and_then(operand_tyref),
+                operand_local(call.args.get(1)),
+                dest,
+                body,
+                llbc,
+                tombstoned,
+            ) {
             let header_local = match traced.header {
                 TracedPtrAddHeader::EntriesItem { local } => local,
                 TracedPtrAddHeader::EntryPtr { recv_local, .. } => recv_local,
             };
-            (header_local, traced.index_local)
+            (header_local, traced.index_local, traced.alias_locals)
         } else if let Some(traced) = struct_field_vec_index_trace(
             reg,
             call.args.len(),
@@ -807,11 +808,16 @@ pub(in crate::front::mir) fn compute_interior_field_extra_live(
             tombstoned,
             None,
         ) {
-            (traced.header_local, traced.index_local)
+            (traced.header_local, traced.index_local, traced.alias_locals)
         } else {
             continue;
         };
         dest_of[dest] = Some((header_local, index_local));
+        for alias in alias_locals {
+            if alias < n_locals {
+                dest_of[alias] = Some((header_local, index_local));
+            }
+        }
     }
     if dest_of.iter().all(Option::is_none) {
         return vec![Vec::new(); n_blocks];

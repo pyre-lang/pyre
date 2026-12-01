@@ -2336,38 +2336,23 @@ fn rtype_interior_getitem_malloc(
 pub(crate) fn ptr_from_container_lowleveltype(
     ptrtype: &crate::translator::rtyper::lltypesystem::lltype::InteriorPtr,
 ) -> crate::translator::rtyper::lltypesystem::lltype::Ptr {
-    use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
-
-    Ptr {
-        TO: match &*ptrtype.PARENTTYPE {
-            LowLevelType::Struct(t) => PtrTarget::Struct((**t).clone()),
-            LowLevelType::Array(t) => PtrTarget::Array((**t).clone()),
-            LowLevelType::FixedSizeArray(t) => PtrTarget::FixedSizeArray((**t).clone()),
-            LowLevelType::Opaque(t) => PtrTarget::Opaque((**t).clone()),
-            LowLevelType::ForwardReference(t) => PtrTarget::ForwardReference((**t).clone()),
-            other => panic!("InteriorPtrRepr parent must be a container type, got {other:?}"),
-        },
-    }
+    ptrtype.parent_ptr().unwrap_or_else(|| {
+        panic!(
+            "InteriorPtrRepr parent must be a container type, got {:?}",
+            ptrtype.PARENTTYPE
+        )
+    })
 }
 
 fn interior_ptr_lowleveltype(
     ptrtype: &crate::translator::rtyper::lltypesystem::lltype::InteriorPtr,
 ) -> LowLevelType {
-    use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
-
-    let parent_ptr = ptr_from_container_lowleveltype(ptrtype);
-    if ptrtype.offsets.iter().any(|offset| {
-        matches!(
-            offset,
-            crate::translator::rtyper::lltypesystem::lltype::InteriorOffset::Index(_)
+    ptrtype.repr_lowleveltype().unwrap_or_else(|| {
+        panic!(
+            "InteriorPtrRepr parent must be a container type, got {:?}",
+            ptrtype.PARENTTYPE
         )
-    }) {
-        LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Struct(parent_ptr._interior_ptr_type_with_index(&ptrtype.TO)),
-        }))
-    } else {
-        LowLevelType::Ptr(Box::new(parent_ptr))
-    }
+    })
 }
 
 /// RPython `rptr.py` — `class InteriorPtrRepr(Repr)`.

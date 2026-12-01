@@ -1719,15 +1719,79 @@ pub(crate) fn copy_or_mint_unique_graph(
     signature: crate::flowspace::argument::Signature,
     residual_result: Option<SomeValue>,
 ) -> Rc<PyGraph> {
-    if let Some(s) = residual_result {
-        return crate::translator::rtyper::cutover::build_stub_pygraph_for_somevalue_from_template(
+    let graph = if let Some(s) = residual_result {
+        crate::translator::rtyper::cutover::build_stub_pygraph_for_somevalue_from_template(
             alt_name.to_string(),
             signature,
             s,
             template,
-        );
+        )
+    } else {
+        clone_lifted_graph(template, Some(alt_name))
+    };
+    define_undefined_startblock_link_args(&graph);
+    graph
+}
+
+/// `flowspace/model.py` `checkgraph` defines vars from inputargs then
+/// op results, then uses link.args. A bodyless external
+/// (`register_external` / `SomeExternalFunction.call`) startblock
+/// link arg is the declared-result Variable, not an inputarg.
+/// `cachedgraph` with a non-None key copies or mints that stub
+/// (`description.py` `FunctionDesc.cachedgraph`). Define each
+/// undefined link arg as a `same_as` result so checkgraph accepts
+/// the copy. Empty-args `same_as` is unknown to
+/// `OpKind::from_opname`; `annrpython.py` `flowin` skips and keeps
+/// the pre-annotation. `s_ImpossibleValue` fills a `copyvar`-dropped
+/// annotation so `unionof(s_ImpossibleValue, X) is X`.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity; interior mutation is excluded"
+)]
+fn define_undefined_startblock_link_args(graph: &PyGraph) {
+    use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+    use std::collections::HashSet;
+
+    let start = graph.graph.borrow().startblock.clone();
+    let mut defined: HashSet<Variable> = HashSet::new();
+    let mut to_define = Vec::new();
+    {
+        let b = start.borrow();
+        for w in &b.inputargs {
+            if let Hlvalue::Variable(v) = w {
+                defined.insert(v.clone());
+            }
+        }
+        for op in &b.operations {
+            if let Hlvalue::Variable(v) = &op.result {
+                defined.insert(v.clone());
+            }
+        }
+        for link in &b.exits {
+            for arg in &link.borrow().args {
+                let Some(Hlvalue::Variable(v)) = arg else {
+                    continue;
+                };
+                if defined.insert(v.clone()) {
+                    to_define.push(v.clone());
+                }
+            }
+        }
     }
-    clone_lifted_graph(template, Some(alt_name))
+    if to_define.is_empty() {
+        return;
+    }
+    let mut b = start.borrow_mut();
+    for v in to_define {
+        if v.annotation.borrow().is_none() {
+            *v.annotation.borrow_mut() = Some(Rc::new(SomeValue::Impossible));
+        }
+        b.operations.push(SpaceOperation::new(
+            "same_as",
+            Vec::new(),
+            Hlvalue::Variable(v),
+        ));
+    }
 }
 
 /// Analogue of `translator.buildflowgraph` for a lifted LLBC body:
@@ -3428,7 +3492,7 @@ mod tests {
     use crate::annotator::listdef::ListDef;
     use crate::annotator::model::{
         SomeDict, SomeException, SomeInstance, SomeInteger, SomeIterator, SomeList, SomePBC,
-        SomeString, SomeTuple, SomeValue,
+        SomePtr, SomeString, SomeTuple, SomeValue,
     };
     use crate::annotator::signature::TypeMarker;
     use crate::flowspace::argument::CallShape;
@@ -3884,6 +3948,7 @@ mod tests {
             matches!(link_ann.as_deref(), Some(SomeValue::Integer(_))),
             "per-key stub keeps the External `s_result`, got {link_ann:?}"
         );
+        crate::flowspace::model::checkgraph(&cloned.graph.borrow());
         let input_ann = {
             let g = cloned.graph.borrow();
             match &g.startblock.borrow().inputargs[0] {
@@ -4665,6 +4730,203 @@ mod tests {
             .expect_graph()
             .unwrap();
         assert!(!Rc::ptr_eq(&g_list, &g_inst));
+    }
+
+    #[test]
+    fn default_specialize_splits_distinct_pointer_lltypes() {
+        // `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
+        // keys `cachedgraph` on `annotation_to_lltype(s_obj)` for every
+        // pointer argument. `default_specialize` ports that for
+        // `SomePtr` / `SomeInteriorPtr` so one leftover helper is
+        // specialized per leftover Ptr. Integer graphs keep the unkeyed
+        // cache. No `specialize:ll`.
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+
+        let (_ann, bk) = ann_bk();
+        let func = compiled_graph_func(
+            "def replace_slot(slot, value):\n    return None\n",
+            Vec::new(),
+        );
+        let signature = func.code.as_ref().unwrap().signature.clone();
+        let host = HostObject::new_user_function(func);
+        let desc = bk
+            .newfuncdesc_with_signature(&host, signature.clone())
+            .expect("newfuncdesc");
+        let fd = desc.as_function().expect("FunctionDesc");
+        assert!(
+            matches!(
+                fd.borrow().specializer.as_ref(),
+                Some(Specializer::Default) | None
+            ),
+            "Bookkeeper.newfuncdesc without annspecialcase is Default"
+        );
+        fd.borrow_mut().install_external_stub(
+            dont_look_inside_stub("replace_slot", signature),
+            SomeValue::Impossible,
+        );
+
+        let ptr_of = |ll: &LowLevelType| match ll {
+            LowLevelType::Ptr(p) => (**p).clone(),
+            other => panic!("expected Ptr, got {other:?}"),
+        };
+        let s_gcref = SomeValue::Ptr(SomePtr::new(ptr_of(&GCREF)));
+        let s_object = SomeValue::Ptr(SomePtr::new(ptr_of(&OBJECTPTR)));
+        let s_int = SomeValue::Integer(SomeInteger::default());
+
+        let gcref_args = vec![Some(s_gcref.clone()), Some(s_gcref.clone())];
+        let object_args = vec![Some(s_object.clone()), Some(s_object.clone())];
+        let g_gcref = fd
+            .borrow()
+            .specialize(&mut gcref_args.clone(), None)
+            .expect("gcref specialize")
+            .expect_graph()
+            .unwrap();
+        let g_object = fd
+            .borrow()
+            .specialize(&mut object_args.clone(), None)
+            .expect("object specialize")
+            .expect_graph()
+            .unwrap();
+        let g_gcref_again = fd
+            .borrow()
+            .specialize(&mut gcref_args.clone(), None)
+            .expect("gcref again")
+            .expect_graph()
+            .unwrap();
+        assert!(
+            !Rc::ptr_eq(&g_gcref, &g_object),
+            "distinct leftover Ptr types must not share a cached graph"
+        );
+        assert!(
+            Rc::ptr_eq(&g_gcref, &g_gcref_again),
+            "the same leftover Ptr type reuses the cached graph"
+        );
+        assert_eq!(fd.borrow().cache.borrow().len(), 2);
+
+        let s_interior = SomeValue::InteriorPtr(
+            crate::translator::rtyper::llannotation::SomeInteriorPtr::new(
+                crate::translator::rtyper::lltypesystem::lltype::InteriorPtr {
+                    PARENTTYPE: Box::new(LowLevelType::Array(Box::new(
+                        crate::translator::rtyper::lltypesystem::lltype::Array::gc(
+                            LowLevelType::Struct(Box::new(
+                                crate::translator::rtyper::lltypesystem::lltype::Struct::new(
+                                    "Entry",
+                                    vec![("value".into(), (*OBJECTPTR).clone())],
+                                ),
+                            )),
+                        ),
+                    ))),
+                    TO: Box::new((*OBJECTPTR).clone()),
+                    offsets: vec![
+                        crate::translator::rtyper::lltypesystem::lltype::InteriorOffset::Index(0),
+                        crate::translator::rtyper::lltypesystem::lltype::InteriorOffset::Field(
+                            "value".into(),
+                        ),
+                    ],
+                },
+            ),
+        );
+        let interior_args = vec![Some(s_interior.clone()), Some(s_object.clone())];
+        let g_interior = fd
+            .borrow()
+            .specialize(&mut interior_args.clone(), None)
+            .expect("interior specialize")
+            .expect_graph()
+            .unwrap();
+        assert!(
+            !Rc::ptr_eq(&g_interior, &g_gcref) && !Rc::ptr_eq(&g_interior, &g_object),
+            "SomeInteriorPtr leftover must not share a cached graph with SomePtr"
+        );
+
+        let int_func = compiled_graph_func("def add1(a, b):\n    return None\n", Vec::new());
+        let int_sig = int_func.code.as_ref().unwrap().signature.clone();
+        let int_host = HostObject::new_user_function(int_func);
+        let int_desc = bk
+            .newfuncdesc_with_signature(&int_host, int_sig.clone())
+            .expect("int newfuncdesc");
+        let int_fd = int_desc.as_function().expect("FunctionDesc");
+        int_fd.borrow_mut().install_external_stub(
+            dont_look_inside_stub("add1", int_sig),
+            SomeValue::Impossible,
+        );
+        let int_args = vec![Some(s_int.clone()), Some(s_int.clone())];
+        let g_int = int_fd
+            .borrow()
+            .specialize(&mut int_args.clone(), None)
+            .expect("int specialize")
+            .expect_graph()
+            .unwrap();
+        let g_int_again = int_fd
+            .borrow()
+            .specialize(&mut int_args.clone(), None)
+            .expect("int again")
+            .expect_graph()
+            .unwrap();
+        assert!(
+            Rc::ptr_eq(&g_int, &g_int_again),
+            "integer-only default_specialize keeps the unkeyed cache"
+        );
+        assert_eq!(int_fd.borrow().cache.borrow().len(), 1);
+    }
+
+    /// `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
+    /// keys `cachedgraph` on `annotation_to_lltype` for pointer args.
+    /// The keyed copy of a bodyless external (`register_external` /
+    /// `SomeExternalFunction.call`) must pass `checkgraph`
+    /// (`flowspace/model.py`): startblock link args are operation
+    /// results.
+    #[test]
+    fn default_specialize_pointer_keyed_stub_passes_checkgraph() {
+        use crate::flowspace::model::checkgraph;
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+
+        let (_ann, bk) = ann_bk();
+        let declared = SomeValue::Integer(SomeInteger::default());
+        let fd = residual_function_desc(bk, "replace_slot", "slot", declared);
+        let ptr_of = |ll: &LowLevelType| match ll {
+            LowLevelType::Ptr(p) => (**p).clone(),
+            other => panic!("expected Ptr, got {other:?}"),
+        };
+        let s_gcref = SomeValue::Ptr(SomePtr::new(ptr_of(&GCREF)));
+        let s_object = SomeValue::Ptr(SomePtr::new(ptr_of(&OBJECTPTR)));
+        let gcref_args = vec![Some(s_gcref.clone())];
+        let object_args = vec![Some(s_object.clone())];
+        let g_gcref = fd
+            .specialize(&mut gcref_args.clone(), None)
+            .expect("gcref specialize")
+            .expect_graph()
+            .unwrap();
+        let g_object = fd
+            .specialize(&mut object_args.clone(), None)
+            .expect("object specialize")
+            .expect_graph()
+            .unwrap();
+        assert!(
+            !Rc::ptr_eq(&g_gcref, &g_object),
+            "distinct leftover Ptr types must not share a cached graph"
+        );
+        checkgraph(&g_gcref.graph.borrow());
+        checkgraph(&g_object.graph.borrow());
+        let start_defines_link = |graph: &PyGraph| {
+            let g = graph.graph.borrow();
+            let start = g.startblock.borrow();
+            let link_var = match start.exits[0].borrow().args[0].as_ref() {
+                Some(crate::flowspace::model::Hlvalue::Variable(v)) => v.clone(),
+                other => panic!("stub link arg is a Variable, got {other:?}"),
+            };
+            start.operations.iter().any(|op| {
+                matches!(
+                    &op.result,
+                    crate::flowspace::model::Hlvalue::Variable(v) if v == &link_var
+                )
+            })
+        };
+        assert!(
+            start_defines_link(&g_gcref) && start_defines_link(&g_object),
+            "keyed stub startblock defines the return link arg as an operation result"
+        );
     }
 
     /// Signature-only `dont_look_inside` stub: startblock inputargs

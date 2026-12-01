@@ -9849,10 +9849,22 @@ pub fn try_getkind(
             GcKind::Raw => Ok(ConcreteType::Signed),
             GcKind::Gc | GcKind::Prebuilt => Ok(ConcreteType::GcRef),
         },
+        // Overlay stamp of remaining-pointer Option None
+        // (`InteriorPtrRepr.lowleveltype` nullptr / `ann_cast_int_to_ptr`).
+        // `history.py` `getkind` names a Ptr; the kind is getkind of
+        // that pointer (`rptr.py` `InteriorPtrRepr.__init__`).
+        LowLevelType::InteriorPtr(ip) => match ip.repr_lowleveltype() {
+            Some(ll) => try_getkind(
+                &ll,
+                supports_floats,
+                supports_longlong,
+                supports_singlefloats,
+            ),
+            None => Err(GetkindError::NotSupported),
+        },
         // Not a valid `concretetype`. `history.py` raises
         // `NotImplementedError("type %s not supported" % TYPE)`.
-        LowLevelType::InteriorPtr(_)
-        | LowLevelType::Func(_)
+        LowLevelType::Func(_)
         | LowLevelType::Struct(_)
         | LowLevelType::Array(_)
         | LowLevelType::FixedSizeArray(_)
@@ -13124,6 +13136,38 @@ mod tests {
         assert_eq!(
             try_getkind(&n128, true, true, true),
             Err(GetkindError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn getkind_interior_ptr_is_kind_of_repr_lowleveltype() {
+        // Overlay stamp of remaining-pointer Option None
+        // (`InteriorPtrRepr.lowleveltype` nullptr). `history.py` `getkind`
+        // names a Ptr; the kind is getkind of that pointer
+        // (`rptr.py` `InteriorPtrRepr.__init__`).
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, InteriorOffset, InteriorPtr, LowLevelType, Struct,
+        };
+
+        let interior = InteriorPtr {
+            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(
+                LowLevelType::Struct(Box::new(Struct::new(
+                    "Entry",
+                    vec![("value".into(), LowLevelType::Signed)],
+                ))),
+            )))),
+            TO: Box::new(LowLevelType::Struct(Box::new(Struct::new(
+                "Entry",
+                vec![("value".into(), LowLevelType::Signed)],
+            )))),
+            offsets: vec![InteriorOffset::Index(0)],
+        };
+        let ll = interior
+            .repr_lowleveltype()
+            .expect("Index leftover is Ptr({ptr, index})");
+        assert_eq!(
+            getkind(&LowLevelType::InteriorPtr(Box::new(interior))),
+            getkind(&ll)
         );
     }
 
