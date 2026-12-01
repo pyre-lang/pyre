@@ -1061,38 +1061,92 @@ fn setitem_unlocked(
     Ok(())
 }
 
-fn rotate_unlocked(mut self_obj: PyObjectRef, n: i64) {
-    let mut items = pyre_object::with_roots!(self_obj => snapshot(self_obj));
-    let len = items.len() as i64;
-    if len > 1 {
-        let shift = ((n % len) + len) % len;
-        if shift != 0 {
-            items.rotate_right(shift as usize);
-            store(self_obj, items);
+fn rotate_unlocked(self_obj: PyObjectRef, n: i64) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj]);
+    let len = W_Deque::from_obj(pyre_object::gc_roots::shadow_stack_get(slot))
+        .expect("deque")
+        .len;
+    if len <= 1 {
+        return;
+    }
+    let halflen = len >> 1;
+    let mut n = n;
+    if n > halflen || n < -halflen {
+        n = n.rem_euclid(len);
+        if n > halflen {
+            n -= len;
         }
+    }
+    let mut i = 0;
+    while i < n {
+        let item = pop_right(pyre_object::gc_roots::shadow_stack_get(slot))
+            .expect("rotate on a deque of len > 1");
+        append_left(pyre_object::gc_roots::shadow_stack_get(slot), item);
+        i += 1;
+    }
+    while i > n {
+        let item = pop_left(pyre_object::gc_roots::shadow_stack_get(slot))
+            .expect("rotate on a deque of len > 1");
+        append_right(pyre_object::gc_roots::shadow_stack_get(slot), item);
+        i -= 1;
     }
 }
 
 fn insert_unlocked(
-    mut self_obj: PyObjectRef,
+    self_obj: PyObjectRef,
     index: i64,
-    mut x: PyObjectRef,
+    x: PyObjectRef,
 ) -> Result<(), crate::PyError> {
-    let mut items = pyre_object::with_roots!(self_obj, x => snapshot(self_obj));
-    if maxlen_bound(self_obj).is_some_and(|m| items.len() >= m) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj, x]);
+    let n = W_Deque::from_obj(pyre_object::gc_roots::shadow_stack_get(slot))
+        .expect("deque")
+        .len;
+    if maxlen_bound(pyre_object::gc_roots::shadow_stack_get(slot)).is_some_and(|m| n as usize >= m)
+    {
         return Err(crate::PyError::index_error(
             "deque already at its maximum size",
         ));
     }
-    let len = items.len() as i64;
-    let pos = if index < 0 {
-        (index + len).max(0)
+    if index >= n {
+        append_right(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        );
+        return Ok(());
+    }
+    if index <= -n || index == 0 {
+        append_left(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        );
+        return Ok(());
+    }
+    rotate_unlocked(pyre_object::gc_roots::shadow_stack_get(slot), -index);
+    if index < 0 {
+        append_right(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        );
     } else {
-        index.min(len)
-    } as usize;
-    items.insert(pos, x);
-    store(self_obj, items);
+        append_left(
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        );
+    }
+    rotate_unlocked(pyre_object::gc_roots::shadow_stack_get(slot), index);
     Ok(())
+}
+
+/// `W_Deque.del_item`: rotate the item to the left end, pop it, rotate back.
+fn del_item_unlocked(self_obj: PyObjectRef, i: i64) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[self_obj]);
+    rotate_unlocked(pyre_object::gc_roots::shadow_stack_get(slot), -i);
+    let _ =
+        pop_left(pyre_object::gc_roots::shadow_stack_get(slot)).expect("del_item on a valid index");
+    rotate_unlocked(pyre_object::gc_roots::shadow_stack_get(slot), i);
 }
 
 // [3.14-spec] PyPy `W_Deque.typedef` owns the older constructor-oriented doc;
@@ -1290,7 +1344,7 @@ impl W_Deque {
                 // Python while the stripe is held. It does cover the write-back,
                 // and the epoch is re-read under it so a mutation that landed
                 // after the last comparison is reported rather than silently
-                // overwritten by the snapshot.
+                // deleted at a stale index.
                 let _deque_guard =
                     unsafe { w_deque_lock(pyre_object::gc_roots::shadow_stack_get(own_base)) };
                 let self_obj = pyre_object::gc_roots::shadow_stack_get(own_base);
@@ -1300,11 +1354,7 @@ impl W_Deque {
                         "deque mutated during iteration",
                     ));
                 }
-                let mut items: Vec<PyObjectRef> = (0..items_len)
-                    .map(|i| pyre_object::gc_roots::shadow_stack_get(items_base + i))
-                    .collect();
-                items.remove(pos);
-                store(self_obj, items);
+                del_item_unlocked(self_obj, pos as i64);
                 Ok(())
             }
             None => Err(crate::PyError::value_error(
@@ -1347,10 +1397,9 @@ impl W_Deque {
             Some(v) => pyre_object::with_roots!(self_obj => crate::builtins::getindex_w(v))?,
             None => 1,
         };
-        // Read-modify-write: `snapshot` and `store` are individually atomic,
-        // and the stripe held across both is what stops a concurrent mutation
-        // in between from being overwritten by the stale snapshot. No Python
-        // runs from here on.
+        // The stripe is held across the whole pop/append sequence, so no
+        // other thread observes the deque half-rotated. No Python runs from
+        // here on.
         pyre_object::with_objlock!(w_deque_lock_acquire; self_obj => rotate_unlocked(self_obj, n));
         Ok(())
     }
@@ -1360,8 +1409,7 @@ impl W_Deque {
         // before the deque is inspected), then a bounded deque that is already
         // full raises before the element is placed.
         let index = pyre_object::with_roots!(self_obj, x => crate::builtins::getindex_w(i))?;
-        // See `rotate`: the snapshot/store pair is the read-modify-write that
-        // the stripe has to cover as one.
+        // See `rotate`: the stripe covers the whole rotate/append/rotate sequence.
         pyre_object::with_objlock!(w_deque_lock_acquire; self_obj, x => insert_unlocked(self_obj, index, x))
     }
     fn index(
@@ -1537,17 +1585,15 @@ impl W_Deque {
     fn __delitem__(&mut self, index: PyObjectRef) -> Result<(), crate::PyError> {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
         let idx = pyre_object::with_roots!(self_obj => deque_index(index, self_obj))?;
-        // See `rotate`: the snapshot/store pair is the read-modify-write that
-        // the stripe has to cover as one.
+        // The stripe covers the whole rotate/popleft/rotate
+        // of `W_Deque.del_item`.
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = pyre_object::gc_roots::pin_roots(&[self_obj]);
         // A contended stripe wait may collect: pin the deque before the wait and reload after it.
         let _deque_guard = unsafe { w_deque_lock(pyre_object::gc_roots::shadow_stack_get(slot)) };
         let self_obj = pyre_object::gc_roots::shadow_stack_get(slot);
         check_index_under_guard(self_obj, idx as i64)?;
-        let mut items = snapshot(self_obj);
-        items.remove(idx);
-        store(self_obj, items);
+        del_item_unlocked(self_obj, idx as i64);
         Ok(())
     }
     fn __eq__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
