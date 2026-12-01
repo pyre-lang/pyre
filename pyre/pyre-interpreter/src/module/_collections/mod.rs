@@ -691,9 +691,10 @@ fn extend_from_iterable(
 /// `W_Deque.append` + `trimleft`, ported from `interp_deque.py`.
 fn append_right(self_obj: PyObjectRef, item: PyObjectRef) {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let _ = pyre_object::gc_roots::pin_root(item);
+    // root_base: the deque, root_base + 1: the item. Both are written before
+    // the slots are normalized: the caller may hold the item nowhere else
+    // (`_extend` takes it from `next`, `rotate` from a pop).
+    let root_base = pyre_object::gc_roots::pin_roots(&[self_obj, item]);
     let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
     let _deque_guard = unsafe { w_deque_lock(self_obj) };
     let mut self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
@@ -725,9 +726,10 @@ fn append_right(self_obj: PyObjectRef, item: PyObjectRef) {
 
 fn append_left(self_obj: PyObjectRef, item: PyObjectRef) {
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let _ = pyre_object::gc_roots::pin_root(item);
+    // root_base: the deque, root_base + 1: the item. Both are written before
+    // the slots are normalized: the caller may hold the item nowhere else
+    // (`_extend` takes it from `next`, `rotate` from a pop).
+    let root_base = pyre_object::gc_roots::pin_roots(&[self_obj, item]);
     let self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
     let _deque_guard = unsafe { w_deque_lock(self_obj) };
     let mut self_obj = pyre_object::gc_roots::shadow_stack_get(root_base);
