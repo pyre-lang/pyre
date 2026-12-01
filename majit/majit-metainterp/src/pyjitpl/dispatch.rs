@@ -60,10 +60,11 @@ fn intern_bh_array_descr(
     load_is_acquire: bool,
 ) -> majit_ir::DescrRef {
     let mut cache_key = majit_ir::descr::array_cache_key(type_id, array_type_id, gc_type_id);
-    // `add_raw_*_array_descr` omits `array_type_id` (`type_id = 0`). That
-    // ARRAY is `cpu.arraydescrof(rffi.CArray(T))`; join the producer
-    // spelling `raw_carray_descr` already interned under. Do not invent
-    // a second structural key.
+    // `cpu.arraydescrof(rffi.CArray(T))`. `add_raw_*_array_descr` stamps
+    // `raw_carray_array_type_id`; this fallback still joins an unstamped
+    // producer of that shape onto the same spelling `raw_carray_descr`
+    // interned under. An acquire load is an `Atomic*` item type, so the
+    // fallback spells `raw_carray_atomic_array_type_id`.
     if cache_key == 0
         && base_size == 0
         && len_offset.is_none()
@@ -71,14 +72,17 @@ fn intern_bh_array_descr(
         && !is_array_of_pointers
         && !is_array_of_structs
     {
-        let fallback_atid =
-            majit_ir::descr::raw_carray_array_type_id(item_type, itemsize, is_item_signed);
+        let fallback_atid = if load_is_acquire {
+            majit_ir::descr::raw_carray_atomic_array_type_id(item_type, itemsize, is_item_signed)
+        } else {
+            majit_ir::descr::raw_carray_array_type_id(item_type, itemsize, is_item_signed)
+        };
         cache_key = majit_ir::descr::array_cache_key(0, Some(fallback_atid.as_str()), 0);
     }
     let gc_tid = if gc_type_id != 0 {
         gc_type_id
     } else {
-        type_id as u32
+        majit_ir::descr::UNSET_GC_TYPE_ID
     };
     let mint = |lendescr: Option<majit_ir::DescrRef>| {
         let mut minted = Arc::unwrap_or_clone(majit_ir::descr::make_array_descr_from_lltype_shape(
@@ -110,12 +114,26 @@ fn intern_bh_array_descr(
             len_offset.is_none(),
             "intern_bh_array_descr: ARRAY key 0 cannot intern a lendescr"
         );
-        return mint(None);
+        let lendescr = len_offset.map(|ofs| {
+            // descr.py get_field_arraylen_descr: FieldDescr("len", ofs,
+            // WORD, FLAG_SIGNED). ARRAY key 0 cannot intern that slot.
+            Arc::new(majit_ir::descr::SimpleFieldDescr::new_with_name(
+                majit_ir::descr::intern_field_heapcache_index(u32::MAX),
+                ofs,
+                std::mem::size_of::<usize>(),
+                Type::Int,
+                false,
+                majit_ir::descr::ArrayFlag::Signed,
+                "len".to_string(),
+                "len",
+            )) as majit_ir::DescrRef
+        });
+        return mint(lendescr);
     }
     let llkey = majit_ir::descr::LLType::Array(cache_key);
     let mut gc = majit_ir::descr::gc_cache().lock();
     let lendescr = len_offset.map(|ofs| gc.get_field_arraylen_descr(llkey.clone(), ofs));
-    gc.intern_array_descr_with(llkey, || mint(lendescr))
+    gc.intern_array_descr_with(llkey, load_is_acquire, || mint(lendescr))
 }
 
 /// `GcLLDescr_boehm.malloc_fixedsize` (`llmodel_alloc`).
@@ -6576,21 +6594,254 @@ mod tests {
 
     #[test]
     fn dispatch_array_descr_cache_keeps_acquire_identity() {
-        let a = intern_test_bh_array("majit::raw_carray_u64_w7_dispatch_acquire", None, true);
-        let b = intern_test_bh_array("majit::raw_carray_u64_w7_dispatch_acquire", None, true);
+        let a = intern_test_bh_array(
+            "majit::raw_carray_atomic_u64_w7_dispatch_acquire",
+            None,
+            true,
+        );
+        let b = intern_test_bh_array(
+            "majit::raw_carray_atomic_u64_w7_dispatch_acquire",
+            None,
+            true,
+        );
         assert!(Arc::ptr_eq(&a, &b));
         assert!(a.as_array_descr().expect("ArrayDescr").load_is_acquire());
-        // Acquire is a per-ARRAY mint stamp (`ArrayDescr::load_is_acquire`).
-        // `_cache_array` first-wins, so a later lookup of the same ARRAY
-        // with acquire=false returns the same Arc. Was `!ptr_eq` when the
-        // side table keyed acquire separately.
-        let plain = intern_test_bh_array("majit::raw_carray_u64_w7_dispatch_acquire", None, false);
-        assert!(Arc::ptr_eq(&a, &plain));
+    }
+
+    #[test]
+    fn dispatch_array_descr_plain_then_acquire_are_distinct() {
+        let plain = intern_test_bh_array(
+            "majit::raw_carray_u64_w7_dispatch_plain_then_acquire",
+            None,
+            false,
+        );
+        let acquire = intern_test_bh_array(
+            "majit::raw_carray_atomic_u64_w7_dispatch_plain_then_acquire",
+            None,
+            true,
+        );
+        assert!(!Arc::ptr_eq(&plain, &acquire));
         assert!(
-            plain
+            !plain
                 .as_array_descr()
                 .expect("ArrayDescr")
                 .load_is_acquire()
+        );
+        assert!(
+            acquire
+                .as_array_descr()
+                .expect("ArrayDescr")
+                .load_is_acquire()
+        );
+    }
+
+    #[test]
+    fn dispatch_array_descr_acquire_then_plain_are_distinct() {
+        let acquire = intern_test_bh_array(
+            "majit::raw_carray_atomic_u64_w7_dispatch_acquire_then_plain",
+            None,
+            true,
+        );
+        let plain = intern_test_bh_array(
+            "majit::raw_carray_u64_w7_dispatch_acquire_then_plain",
+            None,
+            false,
+        );
+        assert!(!Arc::ptr_eq(&acquire, &plain));
+        assert!(
+            acquire
+                .as_array_descr()
+                .expect("ArrayDescr")
+                .load_is_acquire()
+        );
+        assert!(
+            !plain
+                .as_array_descr()
+                .expect("ArrayDescr")
+                .load_is_acquire()
+        );
+    }
+
+    #[test]
+    fn intern_bh_array_descr_acquire_fallback_spells_atomic_carray() {
+        let atid = majit_ir::descr::raw_carray_atomic_array_type_id(Type::Int, 8, false);
+        let intern = |array_type_id: Option<&str>| {
+            super::intern_bh_array_descr(
+                0,
+                0,
+                0,
+                8,
+                None,
+                Type::Int,
+                false,
+                false,
+                false,
+                false,
+                u32::MAX,
+                array_type_id,
+                true,
+            )
+        };
+        let fallback = intern(None);
+        let stamped = intern(Some(atid.as_str()));
+        assert!(Arc::ptr_eq(&fallback, &stamped));
+        assert!(
+            fallback
+                .as_array_descr()
+                .expect("ArrayDescr")
+                .load_is_acquire()
+        );
+    }
+
+    #[test]
+    fn intern_raw_carray_producer_twice_is_the_same_arc() {
+        let atid = majit_ir::descr::raw_carray_array_type_id(Type::Int, 8, false);
+        let intern = || {
+            super::intern_bh_array_descr(
+                0,
+                0,
+                0,
+                8,
+                None,
+                Type::Int,
+                false,
+                false,
+                false,
+                false,
+                u32::MAX,
+                Some(atid.as_str()),
+                false,
+            )
+        };
+        let a = intern();
+        let b = intern();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(
+            a.as_array_descr()
+                .expect("ArrayDescr")
+                .len_descr()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn intern_raw_float_carray_producer_twice_is_the_same_arc() {
+        let atid = majit_ir::descr::raw_carray_array_type_id(Type::Float, 8, false);
+        let intern = || {
+            super::intern_bh_array_descr(
+                0,
+                0,
+                0,
+                8,
+                None,
+                Type::Float,
+                false,
+                false,
+                false,
+                false,
+                u32::MAX,
+                Some(atid.as_str()),
+                false,
+            )
+        };
+        let a = intern();
+        let b = intern();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn intern_identified_array_with_len_offset_keeps_lendescr() {
+        let array_type_id = "majit::slice_review_ptr_array_with_len";
+        let ofs = 0usize;
+        let intern = || {
+            super::intern_bh_array_descr(
+                0,
+                0,
+                8,
+                8,
+                Some(ofs),
+                Type::Ref,
+                true,
+                false,
+                false,
+                false,
+                u32::MAX,
+                Some(array_type_id),
+                false,
+            )
+        };
+        let a = intern();
+        let b = intern();
+        assert!(Arc::ptr_eq(&a, &b));
+        let lendescr = a
+            .as_any()
+            .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleArrayDescr>())
+            .expect("SimpleArrayDescr")
+            .lendescr
+            .as_ref()
+            .expect("lendescr");
+        let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_cache_key(
+            0,
+            Some(array_type_id),
+            0,
+        ));
+        let expected = majit_ir::descr::gc_cache()
+            .lock()
+            .get_field_arraylen_descr(key, ofs);
+        assert!(Arc::ptr_eq(lendescr, &expected));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn intern_key_0_with_len_offset_keeps_a_lendescr() {
+        let descr = super::intern_bh_array_descr(
+            0,
+            0,
+            8,
+            8,
+            Some(0),
+            Type::Ref,
+            true,
+            false,
+            false,
+            false,
+            u32::MAX,
+            None,
+            false,
+        );
+        let lendescr = descr
+            .as_any()
+            .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleArrayDescr>())
+            .expect("SimpleArrayDescr")
+            .lendescr
+            .as_ref();
+        assert!(lendescr.is_some());
+    }
+
+    #[test]
+    fn intern_bh_array_descr_does_not_truncate_type_id_into_tid() {
+        let array_type_id = "majit::slice_review_no_tid_truncation";
+        let packed = 0x1_0000_0001_u64;
+        let descr = super::intern_bh_array_descr(
+            packed,
+            0,
+            8,
+            8,
+            None,
+            Type::Int,
+            false,
+            false,
+            false,
+            true,
+            u32::MAX,
+            Some(array_type_id),
+            false,
+        );
+        let tid = descr.as_array_descr().expect("ArrayDescr").type_id();
+        assert_ne!(tid, packed as u32);
+        assert!(
+            tid == majit_ir::descr::UNSET_GC_TYPE_ID
+                || majit_ir::descr::is_collector_array_tid(tid)
         );
     }
 

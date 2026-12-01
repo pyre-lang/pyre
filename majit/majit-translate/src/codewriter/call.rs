@@ -1928,7 +1928,7 @@ impl CallDescriptor {
         majit_ir::descr::gc_cache()
             .lock()
             .intern_call_descr_with(key, || {
-                majit_ir::descr::make_call_descr_full_with_classes(
+                majit_ir::descr::make_call_descr_full_with_classes_and_cell(
                     majit_ir::descr::next_call_descr_heapcache_index(),
                     self.arg_classes.clone(),
                     self.arg_types(),
@@ -1936,7 +1936,7 @@ impl CallDescriptor {
                     self.result_type,
                     self.result_signed,
                     self.result_size,
-                    self.extra_info.clone(),
+                    effect.clone(),
                 )
             })
     }
@@ -2004,6 +2004,40 @@ mod call_descriptor_intern_tests {
             Arc::ptr_eq(&a, &b),
             "descr.py get_call_descr: two calldescrs with the same key are the same object"
         );
+    }
+
+    #[test]
+    fn to_descr_ref_release_gil_keeps_the_func_key_effect_cell() {
+        let mut extra = EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None);
+        extra.call_release_gil_target = (0x1000, 0);
+        let descriptor = CallDescriptor::from_signature(&[Type::Ref], Type::Int, extra);
+        let first = descriptor.to_descr_ref();
+        let second = descriptor.to_descr_ref();
+        for descr in [&first, &second] {
+            let simple = descr
+                .as_any()
+                .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleCallDescr>())
+                .expect("SimpleCallDescr");
+            let cell = simple.extra_info_cell();
+            let key = majit_ir::descr::LLType::func_key(
+                &descriptor.arg_classes,
+                descriptor.result_ir_type(),
+                descriptor.result_type,
+                descriptor.result_signed,
+                descriptor.result_size,
+                cell,
+            );
+            let cached = majit_ir::descr::gc_cache()
+                .lock()
+                ._cache_call
+                .get(&key)
+                .cloned()
+                .expect("_cache_call holds the descr under the key built from its cell");
+            assert!(
+                Arc::ptr_eq(&cached, descr),
+                "descr.py get_call_descr keeps the extrainfo object that is in the key"
+            );
+        }
     }
 }
 

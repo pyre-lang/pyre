@@ -2472,6 +2472,9 @@ impl<'c> Lowerer<'c> {
                         __builder.add_ptr_array_descr(
                             ::core::mem::offset_of!(#header, items),
                             ::core::option::Option::None,
+                            majit_metainterp::virt_array::type_name_of_field(
+                                |__h: &#header| &__h.items,
+                            ),
                         )
                     }
                 });
@@ -2649,6 +2652,9 @@ impl<'c> Lowerer<'c> {
                         __builder.add_ptr_array_descr(
                             ::core::mem::offset_of!(#header, items),
                             ::core::option::Option::None,
+                            majit_metainterp::virt_array::type_name_of_field(
+                                |__h: &#header| &__h.items,
+                            ),
                         )
                     }
                 });
@@ -2773,6 +2779,8 @@ impl<'c> Lowerer<'c> {
             .find(|entry| entry.base == base_name && entry.getter == func_segments)?;
         let element_type = entry.element_type.clone();
         let (base_size, len_offset, layout_witness) = pool_array_layout_tokens(entry);
+        let struct_path = &entry.struct_path;
+        let items = &entry.items_field;
         // Lower the `state.<base>` ref-scalar (declares its ref identity slot
         // live for resume) and the index, then read the pointer element.
         let base = self.lower_state_field_read(&call.args[0])?;
@@ -2794,7 +2802,13 @@ impl<'c> Lowerer<'c> {
             ),
             quote! {
                 #layout_witness
-                let __descr_idx = __builder.add_ptr_array_descr(#base_size, #len_offset);
+                let __descr_idx = __builder.add_ptr_array_descr(
+                    #base_size,
+                    #len_offset,
+                    majit_metainterp::virt_array::type_name_of_field(
+                        |__s: &#struct_path| &__s.#items,
+                    ),
+                );
                 __builder.getarrayitem_gc_r(
                     #result_reg as u16,
                     #base_reg as u16,

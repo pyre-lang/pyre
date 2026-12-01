@@ -414,12 +414,34 @@ pub fn array_cache_key(packed_cache_key: u64, array_type_id: Option<&str>, type_
 /// Identity string `cpu.arraydescrof(rffi.CArray(T))` stamps on a
 /// header-less raw array (`ffisupport.py _get_ffi2descr_dict`).
 pub fn raw_carray_array_type_id(item_type: Type, item_size: usize, is_item_signed: bool) -> String {
+    format!(
+        "majit::raw_carray_{}",
+        raw_carray_item_spelling(item_type, item_size, is_item_signed)
+    )
+}
+
+fn raw_carray_item_spelling(item_type: Type, item_size: usize, is_item_signed: bool) -> String {
     let prefix = match item_type {
         Type::Float => "f",
         _ if is_item_signed => "i",
         _ => "u",
     };
-    format!("majit::raw_carray_{prefix}{}", item_size * 8)
+    format!("{prefix}{}", item_size * 8)
+}
+
+/// Identity string for an acquire raw CArray (`Atomic*` item type).
+///
+/// `cpu.arraydescrof` keys on the ARRAY; an `AtomicU64` item is a
+/// different ARRAY from `u64`, so the two never share `_cache_array`.
+pub fn raw_carray_atomic_array_type_id(
+    item_type: Type,
+    item_size: usize,
+    is_item_signed: bool,
+) -> String {
+    format!(
+        "majit::raw_carray_atomic_{}",
+        raw_carray_item_spelling(item_type, item_size, is_item_signed)
+    )
 }
 
 /// ARRAY identity for `LLType::Array` / `DescrSetMember::Array`.
@@ -4278,10 +4300,19 @@ impl GcCache {
     ///
     /// Direct lift of `descr.py get_array_descr`: `_cache_array[ARRAY]`
     /// is owned by `GcCache`. A miss stores the descriptor the caller
-    /// minted so sites that stamp `is_gc_managed` / `ei_index` / tid /
-    /// `load_is_acquire` still share one object per ARRAY. Do not intern
-    /// under `LLType::Array(0)` — that slot has no identity.
-    pub fn intern_array_descr_with<F>(&mut self, key: LLType, make_descr: F) -> DescrRef
+    /// minted so sites that stamp `is_gc_managed` / `ei_index` / tid
+    /// still share one object per ARRAY, then runs
+    /// [`Self::init_array_descr`] (`gc.py GcLLDescr_framework.init_array_descr`).
+    /// Do not intern under `LLType::Array(0)` — that slot has no identity.
+    ///
+    /// `load_is_acquire` is a property of the ARRAY (`Atomic*` vs plain
+    /// item type). A cache-hit mismatch is a producer bug.
+    pub fn intern_array_descr_with<F>(
+        &mut self,
+        key: LLType,
+        requested_load_is_acquire: bool,
+        make_descr: F,
+    ) -> DescrRef
     where
         F: FnOnce() -> DescrRef,
     {
@@ -4290,9 +4321,26 @@ impl GcCache {
             "intern_array_descr_with must not intern under ARRAY key 0"
         );
         if let Some(descr) = self._cache_array.get(&key) {
+            if let Some(ad) = descr
+                .as_any()
+                .and_then(|any| any.downcast_ref::<SimpleArrayDescr>())
+            {
+                debug_assert_eq!(
+                    requested_load_is_acquire,
+                    ad.load_is_acquire(),
+                    "intern_array_descr_with cache-hit: requested acquire must match the cached ARRAY"
+                );
+            }
             return descr.clone();
         }
         let descr = make_descr();
+        if let Some(ad) = descr
+            .as_any()
+            .and_then(|any| any.downcast_ref::<SimpleArrayDescr>())
+        {
+            // descr.py get_array_descr: gccache.init_array_descr(ARRAY, arraydescr)
+            self.init_array_descr(&key, ad);
+        }
         self._cache_array.insert(key, descr.clone());
         descr
     }
@@ -8888,7 +8936,9 @@ pub struct SimpleArrayDescr {
     /// [`ArrayDescr::non_moving`].  Atomic so a frontend can stamp it onto
     /// an already-shared descr, the way `type_id` is stamped.
     non_moving: AtomicBool,
-    /// Stored Acquire stamp for raw `Atomic*` word loads.
+    /// Acquire load of a raw word (`Atomic*` item type). Fixed at mint
+    /// (`with_load_is_acquire`); `descr.py get_array_descr` does not
+    /// mutate a cached descr.
     load_is_acquire: bool,
 }
 
@@ -9426,9 +9476,18 @@ impl SimpleCallDescr {
             effect,
         }
     }
+
+    /// The interned `EffectInfo` cell this descr keeps (`descr.py`
+    /// `get_call_descr` stores the `extrainfo` object that is in the key).
+    pub fn extra_info_cell(&self) -> &Arc<crate::effectinfo::EffectInfoCell> {
+        &self.effect
+    }
 }
 
 impl Descr for SimpleCallDescr {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn index(&self) -> u32 {
         self.index
     }
@@ -11722,6 +11781,101 @@ mod register_keyed_size_authority_tests {
 mod tests {
     use super::*;
 
+    fn mint_gc_ptr_array(tid: u32) -> DescrRef {
+        Arc::new(SimpleArrayDescr::with_flag(
+            u32::MAX,
+            8,
+            8,
+            tid,
+            Type::Ref,
+            ArrayFlag::Pointer,
+        )) as DescrRef
+    }
+
+    #[test]
+    fn intern_array_descr_with_runs_init_array_descr_on_miss() {
+        let mut gc = GcCache::new();
+        gc.set_collector_tid_register(None, Some(|_, _, _, _, _| 99));
+        let key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_descr_with_init",
+        ));
+        let descr = gc.intern_array_descr_with(key, false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        assert_eq!(descr.as_array_descr().unwrap().type_id(), 99);
+    }
+
+    fn mint_gc_ptr_array_acquire(tid: u32) -> DescrRef {
+        Arc::new(
+            SimpleArrayDescr::with_flag(u32::MAX, 8, 8, tid, Type::Ref, ArrayFlag::Pointer)
+                .with_load_is_acquire(true),
+        ) as DescrRef
+    }
+
+    #[test]
+    fn intern_array_descr_with_plain_then_acquire_gives_two_descrs() {
+        let mut gc = GcCache::new();
+        let plain_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_plain_then_acquire",
+        ));
+        let acquire_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_atomic_plain_then_acquire",
+        ));
+        let plain =
+            gc.intern_array_descr_with(plain_key, false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        let acquire = gc.intern_array_descr_with(acquire_key, true, || {
+            mint_gc_ptr_array_acquire(UNSET_GC_TYPE_ID)
+        });
+        assert!(!Arc::ptr_eq(&plain, &acquire));
+        assert!(!plain.as_array_descr().unwrap().load_is_acquire());
+        assert!(acquire.as_array_descr().unwrap().load_is_acquire());
+    }
+
+    #[test]
+    fn intern_array_descr_with_acquire_then_plain_gives_two_descrs() {
+        let mut gc = GcCache::new();
+        let acquire_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_atomic_acquire_then_plain",
+        ));
+        let plain_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_acquire_then_plain",
+        ));
+        let acquire = gc.intern_array_descr_with(acquire_key, true, || {
+            mint_gc_ptr_array_acquire(UNSET_GC_TYPE_ID)
+        });
+        let plain =
+            gc.intern_array_descr_with(plain_key, false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        assert!(!Arc::ptr_eq(&acquire, &plain));
+        assert!(acquire.as_array_descr().unwrap().load_is_acquire());
+        assert!(!plain.as_array_descr().unwrap().load_is_acquire());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(
+        expected = "intern_array_descr_with cache-hit: requested acquire must match the cached ARRAY"
+    )]
+    fn intern_array_descr_with_cache_hit_acquire_mismatch_panics() {
+        let mut gc = GcCache::new();
+        let key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_acquire_mismatch",
+        ));
+        let _plain =
+            gc.intern_array_descr_with(key.clone(), false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        let _ =
+            gc.intern_array_descr_with(key, true, || mint_gc_ptr_array_acquire(UNSET_GC_TYPE_ID));
+    }
+
+    #[test]
+    fn raw_carray_atomic_array_type_id_spells_atomic_width() {
+        assert_eq!(
+            raw_carray_atomic_array_type_id(Type::Int, 8, false),
+            "majit::raw_carray_atomic_u64"
+        );
+        assert_eq!(
+            raw_carray_array_type_id(Type::Int, 8, false),
+            "majit::raw_carray_u64"
+        );
+    }
+
     #[test]
     fn list_container_spelling_covers_vec_slice_and_charon_slice() {
         assert!(is_list_container_spelling("[PyObjectRef]"));
@@ -13792,10 +13946,36 @@ pub fn make_call_descr_full_with_classes(
     result_size: usize,
     effect: EffectInfo,
 ) -> DescrRef {
-    std::sync::Arc::new(SimpleCallDescr::new_with_arg_classes(
+    make_call_descr_full_with_classes_and_cell(
         index,
         arg_classes,
         arg_types,
+        result_type,
+        result_class,
+        result_signed,
+        result_size,
+        crate::effectinfo::intern_effect_info(effect),
+    )
+}
+
+/// [`make_call_descr_full_with_classes`] with the interned
+/// `EffectInfoCell` already in the `LLType::func_key`
+/// (`descr.py get_call_descr` keeps the `extrainfo` object that is in
+/// the key).
+pub fn make_call_descr_full_with_classes_and_cell(
+    index: u32,
+    arg_classes: String,
+    arg_types: Vec<Type>,
+    result_type: Type,
+    result_class: char,
+    result_signed: bool,
+    result_size: usize,
+    effect: Arc<crate::effectinfo::EffectInfoCell>,
+) -> DescrRef {
+    std::sync::Arc::new(SimpleCallDescr::new_with_effect_cell_and_result_class(
+        index,
+        arg_types,
+        arg_classes,
         result_type,
         result_class,
         result_signed,

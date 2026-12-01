@@ -18,28 +18,43 @@ fn vable_ir_type(field_type: &syn::Ident) -> TokenStream {
 
 /// `descr.py get_array_descr(gccache, ARRAY)` for a virtualizable array.
 ///
-/// Macro sites have no backing type `B`. ARRAY identity is the item type
-/// plus payload offset (`ArrayDescr.base_size`); two fields of the same
-/// ARRAY share one descr (`virtualizable.py VirtualizableInfo.__init__`
-/// keys `cpu.arraydescrof` on the ARRAY, never the field name).
+/// ARRAY identity is the field's Rust backing type
+/// (`virtualizable.py VirtualizableInfo.__init__` keys
+/// `cpu.arraydescrof` on `getattr(VTYPE, name).TO`). Same hash as
+/// `virt_array.rs intern_virt_array_descr` (`array_identity_hash(type_name::<B>())`).
+/// A site with no owner struct (standalone `virtualizable!` offset-only
+/// arrays) has no backing type to name and keeps a layout spelling.
 /// Assumes `__gc: &mut GcCache` is in scope.
 pub(crate) fn vable_interned_array_descr_tokens(
+    owner: Option<&syn::Path>,
+    field: &syn::Ident,
     items_offset: &TokenStream,
     item_size: &TokenStream,
     tp: &TokenStream,
     item_type: &syn::Ident,
 ) -> TokenStream {
-    let item_tag = item_type.to_string();
+    let array_key = if let Some(owner) = owner {
+        quote! {
+            majit_ir::descr::array_identity_hash(
+                majit_metainterp::virt_array::type_name_of_field(
+                    |__s: &#owner| &__s.#field,
+                ),
+            )
+        }
+    } else {
+        let item_tag = item_type.to_string();
+        quote! {
+            majit_ir::descr::array_identity_hash(
+                &::std::format!(
+                    concat!("vable::GcArray<", #item_tag, ">@{}"),
+                    #items_offset,
+                ),
+            )
+        }
+    };
     quote! {
         __gc.get_array_descr(
-            majit_ir::descr::LLType::Array(
-                majit_ir::descr::array_identity_hash(
-                    &::std::format!(
-                        concat!("vable::GcArray<", #item_tag, ">@{}"),
-                        #items_offset,
-                    ),
-                ),
-            ),
+            majit_ir::descr::LLType::Array(#array_key),
             #items_offset,
             #item_size,
             majit_ir::descr::ArrayFlag::from_item_type(#tp, false),
@@ -53,13 +68,14 @@ pub(crate) fn vable_interned_array_descr_tokens(
 }
 
 /// `cpu.sizeof(VTYPE)` → `descr.py get_size_descr(gccache, STRUCT)`.
-/// No existing STRUCT key for a generated heap Frame / stack state;
-/// identity is `path_hash(stringify!(T))`. Assumes `__gc` is in scope.
+/// No `jit_struct!` / `path_hash_stripped_crate` producer keys a generated
+/// heap Frame or stack state; identity is `path_hash(type_name::<T>())`.
+/// Assumes `__gc` is in scope.
 fn interned_size_descr_tokens(ty: &impl quote::ToTokens) -> TokenStream {
     quote! {
         __gc.get_size_descr(
             majit_ir::descr::LLType::Struct(
-                majit_ir::descr::path_hash(stringify!(#ty)),
+                majit_ir::descr::path_hash(::std::any::type_name::<#ty>()),
             ),
             ::std::mem::size_of::<#ty>(),
             0,
@@ -68,7 +84,10 @@ fn interned_size_descr_tokens(ty: &impl quote::ToTokens) -> TokenStream {
     }
 }
 
-pub(crate) fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStream {
+pub(crate) fn vable_array_add_tokens(
+    array: &super::VableArrayDecl,
+    owner: Option<&syn::Path>,
+) -> TokenStream {
     let aname = array.name.to_string();
     let tp = vable_ir_type(&array.item_type);
     let item_size = quote! { majit_metainterp::virtualizable::item_size_for_type(#tp) };
@@ -86,6 +105,8 @@ pub(crate) fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStre
                 .unwrap_or_else(|| syn::parse_quote!(0usize));
             let items_offset_ts = quote! { #items_offset };
             let array_descr = vable_interned_array_descr_tokens(
+                owner,
+                &array.name,
                 &items_offset_ts,
                 &item_size,
                 &tp,
@@ -110,6 +131,8 @@ pub(crate) fn vable_array_add_tokens(array: &super::VableArrayDecl) -> TokenStre
         } => {
             let items_offset_ts = quote! { #items_offset };
             let array_descr = vable_interned_array_descr_tokens(
+                owner,
+                &array.name,
                 &items_offset_ts,
                 &item_size,
                 &tp,
@@ -158,7 +181,11 @@ fn heap_frame_virtualizable_methods(
             }
         })
         .collect();
-    let array_adds: Vec<TokenStream> = decl.arrays.iter().map(vable_array_add_tokens).collect();
+    let array_adds: Vec<TokenStream> = decl
+        .arrays
+        .iter()
+        .map(|array| vable_array_add_tokens(array, Some(struct_path)))
+        .collect();
     let size_descr = interned_size_descr_tokens(struct_path);
     quote! {
         #[allow(non_snake_case)]

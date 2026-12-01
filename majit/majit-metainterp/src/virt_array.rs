@@ -378,6 +378,13 @@ impl<T: Copy> VirtArrayBacking for VirtArray<T> {
     }
 }
 
+/// ARRAY identity of a field's Rust type (`cpu.arraydescrof` keys on
+/// `getattr(VTYPE, name).TO`). Same string `intern_virt_array_descr`
+/// hashes via `type_name::<B>()`.
+pub fn type_name_of_field<S, T>(_: fn(&S) -> &T) -> &'static str {
+    std::any::type_name::<T>()
+}
+
 /// Register one `[..; virt]` state field on `info`, in the shape its declared
 /// container has.
 ///
@@ -600,8 +607,12 @@ mod tests {
         );
 
         let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
-            std::any::type_name::<VirtArray<i64>>(),
+            type_name_of_field(|s: &State| &s.regs),
         ));
+        assert_eq!(
+            type_name_of_field(|s: &State| &s.regs),
+            std::any::type_name::<VirtArray<i64>>()
+        );
         let cached = majit_ir::descr::gc_cache().lock().get_array_descr(
             key,
             VirtArray::<i64>::ITEMS_OFFSET,
