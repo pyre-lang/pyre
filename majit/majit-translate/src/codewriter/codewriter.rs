@@ -844,6 +844,34 @@ impl CodeWriter {
                         .struct_layout_for(name)
                         .is_some_and(|layout| layout.repr_transparent)
                 },
+                &|name| {
+                    let layout = callcontrol.struct_layout_for(name)?;
+                    Some(
+                        crate::translator::backendopt::malloc::MallocStructLayout::from_fields(
+                            layout.fields.iter().map(|f| {
+                                (
+                                    f.name.clone(),
+                                    match f.field_type {
+                                        majit_ir::value::Type::Int => crate::model::ValueType::Int,
+                                        majit_ir::value::Type::Ref => {
+                                            crate::model::ValueType::Ref(None)
+                                        }
+                                        majit_ir::value::Type::Float => {
+                                            crate::model::ValueType::Float
+                                        }
+                                        majit_ir::value::Type::Void => {
+                                            crate::model::ValueType::Void
+                                        }
+                                    },
+                                )
+                            }),
+                            crate::codewriter::assembler::minted_exception_has_destructor(
+                                callcontrol,
+                                name,
+                            ),
+                        ),
+                    )
+                },
             );
         } else {
             crate::codewriter::interior_ptr::lower_through_ptr_without_annotation(&mut graph_owned);
