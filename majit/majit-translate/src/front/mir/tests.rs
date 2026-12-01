@@ -56056,6 +56056,246 @@ fn raw_reborrow_of_field_interior_does_not_inherit() {
     );
 }
 
+/// `p = &obj.field; q = &raw mut *p; *q = v; return obj.field`. The raw
+/// reborrow inherits `InteriorPtrRepr`; setattr then getattr both hit
+/// the live owner (`InteriorPtrRepr.rtype_setattr` / `rtype_getattr`).
+#[test]
+fn raw_mut_reborrow_of_field_interior_write_then_parent_field() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let raw_i64 = interior_raw_mut(i64_ty.clone());
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "raw_reborrow_write_then_parent",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("q"), &raw_i64),
+            interior_local(4, Some("v"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_mut_field_borrow(interior_place(2, &mut_i64), field_place.clone()),
+                assign_raw_mut_deref_reborrow(
+                    interior_place(3, &raw_i64),
+                    interior_deref(2, &mut_i64, &i64_ty),
+                ),
+                interior_assign(
+                    interior_place(4, &i64_ty),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("7", &i64_ty), "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_deref(3, &raw_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(4, &i64_ty)}, "No"]
+                    }),
+                ),
+                interior_assign(interior_place(0, &i64_ty), interior_use(field_place)),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "raw_reborrow_write_then_parent")
+        .expect("lower p = &obj.field; q = &raw mut *p; *q = v; obj.field");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let writes: Vec<_> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, base, .. } if field.name == "field" && base == obj
+            )
+        })
+        .collect();
+    assert_eq!(
+        writes.len(),
+        1,
+        "*q = v must setfield obj.field once; ops={ops:?}"
+    );
+    let field_write_idx = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, base, .. } if field.name == "field" && base == obj
+            )
+        })
+        .expect("setfield index");
+    let post_write_read = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if field.name == "field" && base == obj && i > field_write_idx =>
+            {
+                op.result.as_ref()
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_else(|| panic!("obj.field after *q = v must FieldRead; ops={ops:?}"));
+    let ret = returned_word(&graph).expect("startblock returns obj.field");
+    assert_eq!(
+        ret, post_write_read,
+        "obj.field after *q = v must return the new field value; ops={ops:?}"
+    );
+    assert_ne!(
+        ret, obj,
+        "obj.field must not leak the GC owner; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::RawStore { .. })),
+        "*q = v must not RawStore a temp cell; ops={ops:?}"
+    );
+}
+
+/// `p = &obj.field; q = &raw const *p; t = q; return *t`. The copy
+/// inherits `InteriorPtrRepr`; `*t` is getattr of the live parent
+/// (`InteriorPtrRepr.rtype_getattr`).
+#[test]
+fn copy_of_raw_const_reborrow_of_field_interior_getfields() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let shared_i64 = shared_ref(&i64_ty);
+    let raw_i64 = interior_raw_const(i64_ty.clone());
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "raw_const_reborrow_copy_deref",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &shared_i64),
+            interior_local(3, Some("q"), &raw_i64),
+            interior_local(4, Some("t"), &raw_i64),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_shared_field_borrow(interior_place(2, &shared_i64), field_place),
+                assign_raw_const_deref_reborrow(
+                    interior_place(3, &raw_i64),
+                    interior_deref(2, &shared_i64, &i64_ty),
+                ),
+                interior_assign(
+                    interior_place(4, &raw_i64),
+                    interior_use(interior_place(3, &raw_i64)),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(4, &raw_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "raw_const_reborrow_copy_deref")
+        .expect("lower p = &obj.field; q = &raw const *p; t = q; *t");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let reads: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, base, .. } if field.name == "field" => {
+                Some((base, op.result.as_ref()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "*t must FieldRead the live parent; ops={ops:?}"
+    );
+    assert_eq!(
+        reads[0].0, obj,
+        "*t must getfield obj, not a captured word; ops={ops:?}"
+    );
+    let ret = returned_word(&graph).expect("startblock returns *t");
+    assert_eq!(
+        ret, reads[0].1,
+        "*t must return the FieldRead of the live parent; ops={ops:?}"
+    );
+    assert_ne!(ret, obj, "*t must not leak the GC owner; ops={ops:?}");
+}
+
+/// `p = &obj.field; q = &raw const *p; return q as usize`. Pointer
+/// identity of the interior is `direct_fieldptr`, which `jtransform`
+/// does not rewrite.
+#[test]
+fn raw_const_reborrow_of_field_interior_as_usize_is_unsupported() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let shared_i64 = shared_ref(&i64_ty);
+    let raw_i64 = interior_raw_const(i64_ty.clone());
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "raw_const_reborrow_as_usize",
+        1,
+        vec![mut_obj.clone()],
+        usize_ty.clone(),
+        vec![
+            interior_local(0, None, &usize_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &shared_i64),
+            interior_local(3, Some("q"), &raw_i64),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_shared_field_borrow(interior_place(2, &shared_i64), field_place),
+                assign_raw_const_deref_reborrow(
+                    interior_place(3, &raw_i64),
+                    interior_deref(2, &shared_i64, &i64_ty),
+                ),
+                interior_assign(
+                    interior_place(0, &usize_ty),
+                    serde_json::json!({"UnaryOp": [
+                        {"Cast": {"Scalar": [raw_i64.clone(), usize_ty.clone()]}},
+                        interior_copy(interior_place(3, &raw_i64))
+                    ]}),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let err = crate::test_support::lower_function(&llbc, "raw_const_reborrow_as_usize")
+        .expect_err("q as usize of a field-interior raw reborrow must be Unsupported");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("direct_fieldptr") && msg.contains("jtransform"),
+                "expected direct_fieldptr/jtransform refusal, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
 /// `p = &raw mut obj.field; *p = v; return *p`. A RawPtr of a GC
 /// scalar field is field-only `InteriorPtrRepr`; setattr then getattr
 /// at the use (`InteriorPtrRepr.rtype_setattr` / `rtype_getattr`).
