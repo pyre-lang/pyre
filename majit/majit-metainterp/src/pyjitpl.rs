@@ -2506,9 +2506,6 @@ pub struct MetaInterp<M: Clone> {
     /// for a green key so the loop should finish early instead of repeatedly
     /// aborting once it nears the trace limit.
     pub(crate) force_finish_trace: bool,
-    /// RPython metainterp_sd.callinfocollection parity.
-    /// Maps oopspec indices to (calldescr, func_ptr) for generate_modified_call.
-    pub(crate) callinfocollection: Option<std::sync::Arc<majit_ir::CallInfoCollection>>,
     /// pyjitpl.py:2389: partial trace from a failed bridge compilation attempt.
     /// When bridge optimization returns "not final" (retrace needed), the
     /// partial optimized ops are saved here so compile_retrace can append
@@ -3476,7 +3473,7 @@ impl<M: Clone> MetaInterp<M> {
     /// distinct meta-interpreter for one root or bridge attempt.
     /// `staticdata` is the one shared `MetaInterpStaticData`
     /// (`pyjitpl.py MetaInterp.__init__` `self.staticdata = staticdata`).
-    /// `cpu`, `callinfocollection`, `result_type`, `issubclass`, and
+    /// `cpu`, `result_type`, `issubclass`, and
     /// `guard_failure_diag_enabled` are copied so both objects observe the
     /// same shared values. The backend `Arc` is cloned, matching
     /// `pyjitpl.py MetaInterp.__init__` `self.cpu = staticdata.cpu`.
@@ -3487,7 +3484,6 @@ impl<M: Clone> MetaInterp<M> {
             std::sync::Arc::clone(&self.staticdata),
         );
         fresh.cpu = Arc::clone(&self.cpu);
-        fresh.callinfocollection = self.callinfocollection.clone();
         fresh.result_type = self.result_type;
         fresh.issubclass = self.issubclass;
         fresh.guard_failure_diag_enabled = self.guard_failure_diag_enabled;
@@ -3653,8 +3649,28 @@ impl<M: Clone> MetaInterp<M> {
     /// Extra-root walk for in-flight resume pools, numbering cells, and
     /// `OptUnroll.finalize_short_preamble` / `TargetToken.virtual_state`
     /// ConstPtr fields that MiniMark would trace as ordinary GC fields.
-    pub fn walk_rd_consts_refs(&mut self, mut visitor: impl FnMut(&mut GcRef)) {
-        self.walk_rd_numb_refs(&mut visitor);
+    pub fn walk_rd_consts_refs(&mut self, visitor: impl FnMut(&mut GcRef)) {
+        self.walk_rd_consts_refs_kind(visitor, true);
+    }
+
+    /// In-flight compile slots on this MetaInterp.
+    ///
+    /// Published compiled-loop pools live on shared `staticdata` and are
+    /// walked from the driver template. `RD_CONSTS_WALK_GENERATION` is per
+    /// call, so walking those pools again from every live attempt would
+    /// visit the same graph once per attempt.
+    pub fn walk_in_flight_compile_const_ptrs(&mut self, visitor: impl FnMut(&mut GcRef)) {
+        self.walk_rd_consts_refs_kind(visitor, false);
+    }
+
+    fn walk_rd_consts_refs_kind(
+        &mut self,
+        mut visitor: impl FnMut(&mut GcRef),
+        scan_published: bool,
+    ) {
+        if scan_published {
+            self.walk_rd_numb_refs(&mut visitor);
+        }
         fn walk_target_token_const_ptrs(
             tt: &crate::history::TargetToken,
             visitor: &mut dyn FnMut(&mut GcRef),
@@ -3671,109 +3687,111 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
 
-        fn visit_pool(
-            pool: Option<&majit_ir::SharedConstPool>,
-            generation: u64,
-            visitor: &mut dyn FnMut(&mut GcRef),
-        ) {
-            let Some(pool) = pool else { return };
-            // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` as an
-            // ordinary GC field. A minor visit of a published pool comes from
-            // the remembered set (`remember_const_pool` /
-            // `gcreftracer.py` `llop.gc_writebarrier(tr)`); majors walk every
-            // pool here.
-            // Each pool records the generation of the walk that last visited
-            // it, so a pool reached twice in one walk is visited once without
-            // a visit set.  The counter is process-global because
-            // `register_thread_root_areas` registers this walker per mutator:
-            // per-`MetaInterp` counters would advance independently and
-            // collide, and a collision skips a pool whose slots then never
-            // reach the visitor.
-            if !pool.mark_visited_generation(generation) {
-                return;
-            }
-            // SAFETY: pyre is single-threaded and the minor-collection
-            // walker is the only writer; concurrent readers run outside
-            // GC cycles.
-            // history.py ConstPtr.value is the field; this pool is the
-            // holder, so the walk writes it. ResumeGuardDescr.rd_consts is
-            // a GC list of Const; a constant that no descr still names is
-            // not a root.
-            let consts = unsafe { pool.as_mut_vec_for_gc() };
-            for c in consts.iter_mut() {
-                if let Const::Ref(gcref) = c {
-                    visitor(gcref);
+        if scan_published {
+            fn visit_pool(
+                pool: Option<&majit_ir::SharedConstPool>,
+                generation: u64,
+                visitor: &mut dyn FnMut(&mut GcRef),
+            ) {
+                let Some(pool) = pool else { return };
+                // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` as an
+                // ordinary GC field. A minor visit of a published pool comes from
+                // the remembered set (`remember_const_pool` /
+                // `gcreftracer.py` `llop.gc_writebarrier(tr)`); majors walk every
+                // pool here.
+                // Each pool records the generation of the walk that last visited
+                // it, so a pool reached twice in one walk is visited once without
+                // a visit set.  The counter is process-global because
+                // `register_thread_root_areas` registers this walker per mutator:
+                // per-`MetaInterp` counters would advance independently and
+                // collide, and a collision skips a pool whose slots then never
+                // reach the visitor.
+                if !pool.mark_visited_generation(generation) {
+                    return;
+                }
+                // SAFETY: pyre is single-threaded and the minor-collection
+                // walker is the only writer; concurrent readers run outside
+                // GC cycles.
+                // history.py ConstPtr.value is the field; this pool is the
+                // holder, so the walk writes it. ResumeGuardDescr.rd_consts is
+                // a GC list of Const; a constant that no descr still names is
+                // not a root.
+                let consts = unsafe { pool.as_mut_vec_for_gc() };
+                for c in consts.iter_mut() {
+                    if let Const::Ref(gcref) = c {
+                        visitor(gcref);
+                    }
                 }
             }
-        }
 
-        let generation = RD_CONSTS_WALK_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let is_minor = majit_gc::shadow_stack::extra_root_walk_kind()
-            == majit_gc::shadow_stack::ExtraRootWalkKind::Minor;
-        // MiniMark enters `old_objects_pointing_to_young` directly; it does
-        // not traverse the complete old object graph to inspect each owner's
-        // dirty flag. `compiled_graph_minor_scan_pending` is the off-GC owner
-        // bit for TargetToken graphs, armed at every compilation boundary.
-        // A TargetToken traced-field store also arms the walk: it bumps the
-        // process-global store epoch, and this MetaInterp scans when the
-        // epoch moved since its last walk.
-        let epoch = crate::history::target_token_store_epoch();
-        let token_store_seen = epoch != self.staticdata.seen_target_token_store_epoch();
-        self.staticdata.set_seen_target_token_store_epoch(epoch);
-        let scan_compiled_graph = !is_minor
-            || self.staticdata.take_compiled_graph_minor_scan_pending() | token_store_seen;
-        if scan_compiled_graph {
-            let tokens = self.live_jitcell_tokens();
-            if !is_minor {
-                // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` on
-                // every guard descr, and a bridge's descrs are reachable only
-                // through the backend: `assembler.py gcreftracers.append(tracer)`
-                // pins them on the loop token's `asmmemmgr_gcreftracers`
-                // (`model.py CompiledLoopToken`). Majors walk those tracers so
-                // root and bridge guard pools are roots for the token's
-                // lifetime. A minor visit of a published pool comes from the
-                // remembered set (`remember_const_pool`).
-                // Dynasm registers `FailDescrStore` (shared via
-                // `Arc`, not cloned), cranelift and wasm `Vec<DescrRef>`;
-                // the other tracer kinds (GcTables) are rooted through
-                // the gcreftracer registry.
-                for token in &tokens {
-                    let Some(clt) = token.compiled_loop_token() else {
-                        continue;
-                    };
-                    for tracer in clt.asmmemmgr_gcreftracers.lock().iter() {
-                        let mut visit_descr = |descr: &dyn majit_ir::Descr| {
-                            let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
-                            visit_pool(pool, generation, &mut visitor);
+            let generation = RD_CONSTS_WALK_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let is_minor = majit_gc::shadow_stack::extra_root_walk_kind()
+                == majit_gc::shadow_stack::ExtraRootWalkKind::Minor;
+            // MiniMark enters `old_objects_pointing_to_young` directly; it does
+            // not traverse the complete old object graph to inspect each owner's
+            // dirty flag. `compiled_graph_minor_scan_pending` is the off-GC owner
+            // bit for TargetToken graphs, armed at every compilation boundary.
+            // A TargetToken traced-field store also arms the walk: it bumps the
+            // process-global store epoch, and this MetaInterp scans when the
+            // epoch moved since its last walk.
+            let epoch = crate::history::target_token_store_epoch();
+            let token_store_seen = epoch != self.staticdata.seen_target_token_store_epoch();
+            self.staticdata.set_seen_target_token_store_epoch(epoch);
+            let scan_compiled_graph = !is_minor
+                || self.staticdata.take_compiled_graph_minor_scan_pending() | token_store_seen;
+            if scan_compiled_graph {
+                let tokens = self.live_jitcell_tokens();
+                if !is_minor {
+                    // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` on
+                    // every guard descr, and a bridge's descrs are reachable only
+                    // through the backend: `assembler.py gcreftracers.append(tracer)`
+                    // pins them on the loop token's `asmmemmgr_gcreftracers`
+                    // (`model.py CompiledLoopToken`). Majors walk those tracers so
+                    // root and bridge guard pools are roots for the token's
+                    // lifetime. A minor visit of a published pool comes from the
+                    // remembered set (`remember_const_pool`).
+                    // Dynasm registers `FailDescrStore` (shared via
+                    // `Arc`, not cloned), cranelift and wasm `Vec<DescrRef>`;
+                    // the other tracer kinds (GcTables) are rooted through
+                    // the gcreftracer registry.
+                    for token in &tokens {
+                        let Some(clt) = token.compiled_loop_token() else {
+                            continue;
                         };
-                        if let Some(store) = tracer.downcast_ref::<majit_ir::FailDescrStore>() {
-                            for cell in store.iter() {
-                                visit_descr(&*cell.descr);
-                            }
-                        } else if let Some(descrs) = tracer.downcast_ref::<Vec<DescrRef>>() {
-                            for descr in descrs {
-                                visit_descr(&**descr);
+                        for tracer in clt.asmmemmgr_gcreftracers.lock().iter() {
+                            let mut visit_descr = |descr: &dyn majit_ir::Descr| {
+                                let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
+                                visit_pool(pool, generation, &mut visitor);
+                            };
+                            if let Some(store) = tracer.downcast_ref::<majit_ir::FailDescrStore>() {
+                                for cell in store.iter() {
+                                    visit_descr(&*cell.descr);
+                                }
+                            } else if let Some(descrs) = tracer.downcast_ref::<Vec<DescrRef>>() {
+                                for descr in descrs {
+                                    visit_descr(&**descr);
+                                }
                             }
                         }
                     }
                 }
-            }
-            // A displaced token stays alive while a JUMP still enters it
-            // (`history.py JitCellToken.record_jump_to`), and its
-            // `TargetToken.virtual_state` / `short_preamble` graphs with
-            // it, so the walk covers the same alive_loops + keepalive set
-            // as the descr pools above.
-            let target_tokens = tokens
-                .iter()
-                .flat_map(|token| crate::history::target_tokens_of(token));
-            for tt in target_tokens {
-                // `history.TargetToken` is a GC object upstream. MiniMark
-                // visits it in a minor only while its write barrier is
-                // dirty; after forwarding its graph, clean tokens stay out
-                // of later minor walks until another traced-field store. A
-                // major must still see every token graph.
-                if !is_minor || tt.take_minor_scan_pending() {
-                    walk_target_token_const_ptrs(&tt, &mut visitor);
+                // A displaced token stays alive while a JUMP still enters it
+                // (`history.py JitCellToken.record_jump_to`), and its
+                // `TargetToken.virtual_state` / `short_preamble` graphs with
+                // it, so the walk covers the same alive_loops + keepalive set
+                // as the descr pools above.
+                let target_tokens = tokens
+                    .iter()
+                    .flat_map(|token| crate::history::target_tokens_of(token));
+                for tt in target_tokens {
+                    // `history.TargetToken` is a GC object upstream. MiniMark
+                    // visits it in a minor only while its write barrier is
+                    // dirty; after forwarding its graph, clean tokens stay out
+                    // of later minor walks until another traced-field store. A
+                    // major must still see every token graph.
+                    if !is_minor || tt.take_minor_scan_pending() {
+                        walk_target_token_const_ptrs(&tt, &mut visitor);
+                    }
                 }
             }
         }
@@ -4499,7 +4517,6 @@ impl<M: Clone> MetaInterp<M> {
             vable_array_lengths: Vec::new(),
             result_type: Type::Ref,
             force_finish_trace: false,
-            callinfocollection: None,
             partial_trace: None,
             retracing_from: None,
             exported_state: None,
@@ -4646,16 +4663,6 @@ impl<M: Clone> MetaInterp<M> {
         // production caller of `MetaInterp::finish_setup` picks up
         // `compute_bitstrings` for free.
         self.staticdata.finish_setup_descrs();
-        // pyjitpl.py `self.callinfocollection = codewriter.callcontrol
-        //                                  .callinfocollection`. Upstream
-        // exposes the populated collection through `metainterp.staticdata
-        // .callinfocollection`; pyre's distribution path threads it as the
-        // `Option<Arc<…>>` field on `MetaInterp` (consumed by optimizer /
-        // unroll / cranelift / pyre-jit eval guard-exit). Seeding the Arc
-        // here means every later `self.callinfocollection()` shares
-        // identity through `Arc::clone` and the `vstring`/`Concat` resume
-        // paths see a populated table instead of `None`.
-        self.callinfocollection = Some(std::sync::Arc::new(self.staticdata.callinfocollection()));
         // `finish_setup` assigned a fresh `BlackholeInterpBuilder(codewriter,
         // self)` (`install_wired`). Rebind cpu / control opcodes the way
         // `BlackholeInterpBuilder.__init__` copies `codewriter.cpu` and
@@ -5996,13 +6003,9 @@ impl<M: Clone> MetaInterp<M> {
 
     /// pyjitpl.py `metainterp.staticdata.callinfocollection` accessor.
     ///
-    /// Reads the shared table on `MetaInterpStaticData` so a nested
-    /// `add_oopspec_callinfo` is visible to the outer MetaInterp without
-    /// swapping this field. The `Option<Arc>` on `self` is still cloned at
-    /// [`Self::new_for_attempt`]; `None` means `finish_setup` has not
-    /// seeded it.
+    /// GilCell borrow ends before return; nothing in it runs Python, releases
+    /// the GIL, or re-enters the JIT.
     pub fn callinfocollection(&self) -> Option<std::sync::Arc<majit_ir::CallInfoCollection>> {
-        self.callinfocollection.as_ref()?;
         Some(self.staticdata.callinfocollection())
     }
 
@@ -6012,18 +6015,16 @@ impl<M: Clone> MetaInterp<M> {
     /// Walker-emitted oopspecs (`OS_STR_CONCAT` on `jit_ll_strconcat`)
     /// never pass the codewriter, so seed the table the resume decoder
     /// (`resume.py concat_strings`) reads.
+    /// GilCell borrow ends before return; nothing in it runs Python, releases
+    /// the GIL, or re-enters the JIT.
     pub fn ensure_oopspec_callinfo(
-        &mut self,
+        &self,
         oopspec: majit_ir::OopSpecIndex,
         calldescr: majit_ir::DescrRef,
         func_addr: u64,
         name: &str,
     ) {
-        if self
-            .callinfocollection
-            .as_ref()
-            .is_some_and(|cic| cic.has_oopspec(oopspec))
-        {
+        if self.staticdata.callinfocollection().has_oopspec(oopspec) {
             return;
         }
         self.add_oopspec_callinfo(oopspec, calldescr, func_addr, name);
@@ -6035,28 +6036,19 @@ impl<M: Clone> MetaInterp<M> {
     /// walker seed for the same oopspec cannot hide the residual's
     /// own calldescr. [`Self::ensure_oopspec_callinfo`] stays
     /// skip-if-present for oopspecs that never pass the codewriter.
+    /// GilCell borrow ends before return; nothing in it runs Python, releases
+    /// the GIL, or re-enters the JIT.
     pub fn add_oopspec_callinfo(
-        &mut self,
+        &self,
         oopspec: majit_ir::OopSpecIndex,
         calldescr: majit_ir::DescrRef,
         func_addr: u64,
         name: &str,
     ) {
-        let mut cic = self
-            .callinfocollection
-            .as_ref()
-            .map(|a| (**a).clone())
-            .unwrap_or_default();
-        cic.add(oopspec, calldescr.clone(), func_addr);
-        cic.register_func_name(func_addr, name.to_string());
-        // One table upstream: a staticdata Arc already shared here would
-        // leave `staticdata.callinfocollection` without the row the
-        // per-MetaInterp copy has, and nothing downstream could tell.
         self.staticdata.with_callinfocollection_mut(|sd_cic| {
             sd_cic.add(oopspec, calldescr, func_addr);
             sd_cic.register_func_name(func_addr, name.to_string());
         });
-        self.callinfocollection = Some(std::sync::Arc::new(cic));
     }
 
     /// Decay all counters to avoid stale hotness data.
@@ -6433,6 +6425,12 @@ impl<M: Clone> MetaInterp<M> {
     pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_guard_failure = Some(Box::new(f)));
+        self.enable_guard_failure_diag();
+    }
+
+    /// Open the `record_guard_failure_event` gate for the shared
+    /// `on_guard_failure` hook.
+    pub(crate) fn enable_guard_failure_diag(&mut self) {
         self.guard_failure_diag_enabled = true;
     }
 
