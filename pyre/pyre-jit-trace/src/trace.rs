@@ -1118,12 +1118,6 @@ pub fn trace_bytecode<Sym: WalkSym>(
     allow_propagate_out: bool,
     prepare_resume_from_failure: bool,
 ) -> (TraceAction, bool) {
-    // `llmodel.py:557` parity — install pyre's `Cpu` impl so the
-    // optimizer's `protect_speculative_string` / `bh_strlen` /
-    // `bh_strgetitem` family routes through rstr `STR` `str_descr`
-    // (`pyre_cpu` module).
-    meta.set_cpu(crate::pyre_cpu::shared());
-
     // A fresh cell: a prior trace on this thread cannot leak into this
     // adoption decision. [`trace_bytecode`] returns it with the action.
     let flush_committed = std::cell::Cell::new(false);

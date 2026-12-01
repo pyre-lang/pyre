@@ -277,7 +277,7 @@ fn install_canonical_liveness_registers_dispatch_jitcode_singleton() {
         !jc.code.is_empty(),
         "registered dispatch JitCode body must be non-empty"
     );
-    let live_offsets = collect_bc_live_offsets(jc);
+    let live_offsets = collect_bc_live_offsets(&jc);
     assert!(
         !live_offsets.is_empty(),
         "registered dispatch JitCode must contain at least one BC_LIVE marker"

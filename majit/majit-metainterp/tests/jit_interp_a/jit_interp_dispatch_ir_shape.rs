@@ -665,7 +665,7 @@ fn register_dispatch_jitcode_stores_singleton() {
         "register_dispatch_jitcode_stores_singleton: dispatch_jitcode must be Some after register"
     );
     // Stored as Arc — ensure no panic on access
-    let _arc: &Arc<JitCode> = stored.unwrap();
+    let _arc: Arc<JitCode> = stored.unwrap();
 }
 
 /// A thread that keeps two drivers alive holds ONE state-field store, and it

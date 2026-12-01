@@ -599,7 +599,7 @@ mod virt_array_with_float_scalar {
         let all_liveness = meta.staticdata.liveness_info().snapshot_vec();
         let op_live = meta.staticdata.op_live() as u8;
         let indices = majit_metainterp::resume::read_frame_liveness_reg_indices(
-            jc,
+            &jc,
             live_pc,
             op_live,
             &all_liveness,

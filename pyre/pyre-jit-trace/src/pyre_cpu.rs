@@ -292,8 +292,7 @@ impl Cpu for PyreCpu {
 }
 
 /// Shared `Arc<dyn Cpu>` for pyre.  Initialised once per process and
-/// installed on `MetaInterp<PyreMeta>` via `set_cpu` at the
-/// `trace_bytecode` entry point.
+/// installed on the driver (`JitDriver::set_cpu`) when it is built.
 pub fn shared() -> Arc<dyn Cpu> {
     static CELL: OnceLock<Arc<dyn Cpu>> = OnceLock::new();
     CELL.get_or_init(|| Arc::new(PyreCpu::new()) as Arc<dyn Cpu>)

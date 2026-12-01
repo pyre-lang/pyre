@@ -6998,6 +6998,10 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // warmspot.py:449 — jd.result_type = getkind(portal.getreturnvar().concretetype)[0]
     // PyPy dispatch() returns W_Root → Ref.
     d.set_result_type(majit_ir::Type::Ref);
+    // `llmodel.py` parity: pyre's `Cpu` routes the optimizer's
+    // `protect_speculative_string` / `bh_strlen` / `bh_strgetitem` family
+    // through rstr `STR` `str_descr` (`pyre_cpu` module).
+    d.set_cpu(pyre_jit_trace::pyre_cpu::shared());
     // Register the real portal `JitDriverStaticData` so `get_assembler_token` /
     // `compile_tmp_callback` (warmstate.py, compile.py) have
     // a slot with `portal_runner_adr` + `portal_calldescr` populated.
@@ -7147,7 +7151,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
             majit_ir::Type::Ref,
             pyre_jit_trace::descr::ll_strconcat_effectinfo(),
         );
-        d.meta_interp_mut().ensure_oopspec_callinfo(
+        d.meta_interp().ensure_oopspec_callinfo(
             majit_ir::OopSpecIndex::StrConcat,
             descr,
             pyre_interpreter::residual_word_addr!(2, pyre_object::lowlevel_string::jit_ll_strconcat,) as u64,
@@ -7167,7 +7171,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
                 majit_ir::OopSpecIndex::StrSlice,
             ),
         );
-        d.meta_interp_mut().ensure_oopspec_callinfo(
+        d.meta_interp().ensure_oopspec_callinfo(
             majit_ir::OopSpecIndex::StrSlice,
             descr,
             pyre_interpreter::residual_word_addr!(fn 3, pyre_object::lowlevel_string::_ll_stringslice,) as u64,
@@ -7279,7 +7283,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
                     oopspec,
                 ),
             );
-            d.meta_interp_mut()
+            d.meta_interp()
                 .ensure_oopspec_callinfo(oopspec, descr, func, name);
         }
     }
@@ -7321,6 +7325,9 @@ fn build_jit_driver_pair() -> JitDriverPair {
     d.meta_interp().install_blackhole_builder(
         pyre_jit_trace::jitcode_runtime::build_pyre_production_bh_builder(),
     );
+    // `warmstate.py bound_reached` drops the MetaInterp local; keep only the
+    // driver template until the first attempt.
+    d.release_thread_attempts();
     (d, info)
 }
 
@@ -7429,11 +7436,15 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
     };
     unsafe {
         let mut traced_frame_escaped = false;
-        let tracing_frame = driver.meta_interp_mut().trace_ctx().and_then(|ctx| {
-            traced_frame_escaped =
-                pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
-            ctx.virtualizable_heap_ptr()
-        });
+        let tracing_frame = if driver.has_live_metainterp_attempt() {
+            driver.meta_interp_mut().trace_ctx().and_then(|ctx| {
+                traced_frame_escaped =
+                    pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
+                ctx.virtualizable_heap_ptr()
+            })
+        } else {
+            None
+        };
         let tracing_frame = tracing_frame.map(|ptr| ptr as *mut u8).filter(|ptr| {
             matches!(
                 info.read_token(*ptr),
@@ -7462,7 +7473,7 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
         // fields the caller's compiled loop was still holding in registers.
         let live_frame_armed = match info.read_token(frame.cast()) {
             majit_metainterp::virtualizable::VableToken::Active(token) => {
-                driver.meta_interp_mut().is_force_token_armed(token)
+                driver.is_force_token_armed(token)
             }
             _ => false,
         };
@@ -9120,7 +9131,7 @@ fn drive_portal_metatrace(
         frame_root.frame().get_is_being_profiled(),
         pycode_root.get() as u64,
     );
-    if !driver.meta_interp_mut().bound_reached_prelude(
+    if !driver.bound_reached_prelude(
         pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX,
         &greenargs,
         &majit_ir::PYPYJIT_GREEN_TYPES,
@@ -9902,9 +9913,8 @@ fn genentry_maybe_compile_and_run(
             jd_no,
             pyre_jit_trace::genentry_state::genentry_live_values(w_gen, w_arg),
         );
-        let meta = driver.meta_interp_mut();
         if function_entry {
-            match meta.function_entry_step_on_driver(
+            match driver.function_entry_step_on_driver(
                 jd_no,
                 resolved,
                 pin.save(),
@@ -9917,7 +9927,8 @@ fn genentry_maybe_compile_and_run(
                 FunctionEntryStep::NotHot => return GenentryStep::NotEntered,
             }
         } else {
-            match meta.maybe_compile_and_run_step_on_driver(jd_no, resolved, pin.save(), 0, &reds) {
+            match driver.maybe_compile_and_run_step_on_driver(jd_no, resolved, pin.save(), 0, &reds)
+            {
                 (majit_metainterp::warmstate::HotResult::StartTracing, _, _) => (true, None),
                 (majit_metainterp::warmstate::HotResult::RunCompiled, _, token) => (false, token),
                 (
@@ -10015,10 +10026,7 @@ fn drive_generatorentry_trace(
     let w_arg = roots.get(base + 2);
     let gk = pyre_jit_trace::genentry_state::genentry_green_key(pycode);
     let live_values = pyre_jit_trace::genentry_state::genentry_live_values(w_gen, w_arg);
-    if !driver
-        .meta_interp_mut()
-        .bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values)
-    {
+    if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
         return GenentryStep::NotEntered;
     }
     // warmstate.py bound_reached: a nested MetaInterp run parks the outer
@@ -10073,7 +10081,6 @@ fn drive_generatorentry_trace(
         return GenentryStep::NotEntered;
     }
     driver.arm_close_on_drop();
-    let meta = driver.meta_interp_mut();
     // `JitDriver::force_start_tracing` opens the frontend envelope that
     // `compile_finish_from_active_session` drains. `MetaInterp::force_start_tracing`
     // only arms the tracer; without this the finish compile hits the
@@ -10082,8 +10089,9 @@ fn drive_generatorentry_trace(
         use majit_metainterp::JitState;
         let trace_meta = pyre_jit_trace::genentry_state::GenEntryJitState { pycode }
             .build_meta(0, &pyre_jit_trace::state::PyreEnv);
-        meta.begin_trace_session(trace_meta);
+        driver.meta_interp_mut().begin_trace_session(trace_meta);
     }
+    let meta = driver.meta_interp_mut();
 
     // jd2 is novable and `trace_jitcode_from_merge_point` executes against
     // the live generator frame. An abort mid-body is
@@ -10466,14 +10474,12 @@ fn run_compiled_generatorentry(
 ) -> GenentryStep {
     let extracted = {
         let (driver, _) = driver_pair();
-        let r = driver
-            .meta_interp_mut()
-            .run_compiled_detailed_with_token_on_driver(
-                green_key,
-                &procedure_token,
-                live_values,
-                0,
-            );
+        let r = driver.run_compiled_detailed_with_token_on_driver(
+            green_key,
+            &procedure_token,
+            live_values,
+            0,
+        );
         (
             r.is_finish,
             r.is_exit_frame_with_exception,
@@ -10811,7 +10817,7 @@ fn tuple_hash_function_entry_jit(
     // No confirm_enter_jit on `hash_driver` (`pypyjit_confirm_reds`).
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(hash);
-    let step = driver.meta_interp_mut().function_entry_step_on_driver(
+    let step = driver.function_entry_step_on_driver(
         jd_no,
         resolved,
         pin.save(),
@@ -10908,10 +10914,7 @@ fn drive_tuple_hash_trace(
     let live_values = pyre_jit_trace::tuplehash_state::tuple_hash_live_values(
         len as i64, acc as i64, i as i64, w_tuple,
     );
-    if !driver
-        .meta_interp_mut()
-        .bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values)
-    {
+    if !driver.bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values) {
         return None;
     }
     // warmstate.py bound_reached: a nested MetaInterp run parks the outer
@@ -10966,7 +10969,6 @@ fn drive_tuple_hash_trace(
         return None;
     }
     driver.arm_close_on_drop();
-    let meta = driver.meta_interp_mut();
     // `JitDriver::force_start_tracing` opens the frontend envelope that
     // `compile_finish_from_active_session` drains. `MetaInterp::force_start_tracing`
     // only arms the tracer; without this the finish compile hits the
@@ -10975,8 +10977,9 @@ fn drive_tuple_hash_trace(
         use majit_metainterp::JitState;
         let trace_meta = pyre_jit_trace::tuplehash_state::TupleHashJitState { w_type }
             .build_meta(0, &pyre_jit_trace::state::PyreEnv);
-        meta.begin_trace_session(trace_meta);
+        driver.meta_interp_mut().begin_trace_session(trace_meta);
     }
+    let meta = driver.meta_interp_mut();
 
     // jd3 is novable and `trace_jitcode_from_merge_point` executes against
     // the live tuple. An abort mid-body is
@@ -11440,9 +11443,7 @@ fn run_compiled_tuple_hash_from_frame(
     // `func_execute_token` hands this deadframe to `fail_descr.handle_fail`.
     let extracted = {
         let (driver, _) = driver_pair();
-        let r = driver
-            .meta_interp_mut()
-            .handle_executed_frame_detailed(green_key, frame);
+        let r = driver.handle_executed_frame_detailed(green_key, frame);
         (
             r.is_finish,
             r.is_exit_frame_with_exception,
@@ -11654,7 +11655,6 @@ fn run_compiled_unpack_iterable(
     dbg: bool,
 ) {
     let (driver, _) = driver_pair();
-    let meta = driver.meta_interp_mut();
     // Root the shared reds across the compiled run (it may collect). The
     // scope guard truncates both entries on the way out; `pin_root` without
     // one grows `ln`'s shadow stack by two per jd1 crossing.
@@ -11674,7 +11674,7 @@ fn run_compiled_unpack_iterable(
     // merge-point hook with no return value, so the slot carries it.
     let mut pending_err: Option<pyre_interpreter::error::PyError> = None;
     loop {
-        // Extract owned copies so the `&mut meta` borrow held by the
+        // Extract owned copies so the `&mut driver` borrow held by the
         // `CompileResult` is released before the blackhole resume (which
         // re-acquires `driver_pair()`).
         let Some((
@@ -11686,7 +11686,7 @@ fn run_compiled_unpack_iterable(
             guard_exc,
             savedata,
             deadframe,
-        )) = meta
+        )) = driver
             .run_compiled_detailed_with_values_on_driver(1, green_key, live_values, 0)
             .map(|r| {
                 (
@@ -11897,10 +11897,7 @@ fn drive_unpack_iterable_trace(
     let greenkey = [roots.get(base) as i64];
     let green_types = [majit_ir::GreenType::Ref];
     let live_values = pyre_jit_trace::unpack_state::jd1_live_values_at(portal_root_base);
-    if !driver
-        .meta_interp_mut()
-        .bound_reached_prelude(jd_no, &greenkey, &green_types, &live_values)
-    {
+    if !driver.bound_reached_prelude(jd_no, &greenkey, &green_types, &live_values) {
         return;
     }
     // warmstate.py bound_reached: a nested MetaInterp run parks the outer
@@ -12312,7 +12309,6 @@ fn drive_list_extend_trace(
     } else {
         driver.restore_parked_outer();
     }
-    let meta = driver.meta_interp_mut();
     if matches!(action, BackEdgeAction::RunCompiled) {
         // `EnterJitAssembler(procedure_token)`: the token the decision read;
         // a re-entry looks the token up by key.
@@ -12355,13 +12351,13 @@ fn drive_list_extend_trace(
                 savedata,
                 deadframe,
             )) = match decided_token.take() {
-                Some(token) => Some(meta.run_compiled_detailed_with_token_on_driver(
+                Some(token) => Some(driver.run_compiled_detailed_with_token_on_driver(
                     green_key,
                     &token,
                     &live_values,
                     0,
                 )),
-                None => meta.run_compiled_detailed_with_values_on_driver(
+                None => driver.run_compiled_detailed_with_values_on_driver(
                     jd_no,
                     green_key,
                     &live_values,
@@ -12549,7 +12545,7 @@ fn drive_list_extend_trace(
             if stop {
                 completed = true;
             } else {
-                meta.clear_exception();
+                driver.clear_exception();
                 crate::call_jit::clear_residual_call_exception();
                 majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
                 pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -12587,7 +12583,7 @@ fn drive_list_extend_trace(
         // `handle_jitexception` `promote_stashed_call_error`.
         // Clear even on a deopt so a finished drain's leftover does not
         // escape `list()`.
-        meta.clear_exception();
+        driver.clear_exception();
         crate::call_jit::clear_residual_call_exception();
         majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -12597,6 +12593,7 @@ fn drive_list_extend_trace(
     if !matches!(action, BackEdgeAction::StartedTracing) {
         return None;
     }
+    let meta = driver.meta_interp_mut();
     let greenkey_raw = roots.get(base);
     {
         use majit_metainterp::JitState;
@@ -13182,15 +13179,14 @@ fn run_compiled_filter(
     loop {
         let extracted = {
             let (driver, _) = driver_pair();
-            let meta = driver.meta_interp_mut();
             match decided_token.take() {
-                Some(token) => Some(meta.run_compiled_detailed_with_token_on_driver(
+                Some(token) => Some(driver.run_compiled_detailed_with_token_on_driver(
                     green_key,
                     &token,
                     &live_values,
                     0,
                 )),
-                None => meta.run_compiled_detailed_with_values_on_driver(
+                None => driver.run_compiled_detailed_with_values_on_driver(
                     pyre_jit_trace::filter_state::FILTER_JD_INDEX,
                     green_key,
                     &live_values,
@@ -13397,7 +13393,6 @@ fn drive_unpack_into_trace(
     } else {
         driver.restore_parked_outer();
     }
-    let meta = driver.meta_interp_mut();
     if matches!(action, BackEdgeAction::RunCompiled) {
         // `EnterJitAssembler(procedure_token)`: the token the decision read;
         // a re-entry looks the token up by key.
@@ -13421,13 +13416,13 @@ fn drive_unpack_into_trace(
                 savedata,
                 deadframe,
             )) = match decided_token.take() {
-                Some(token) => Some(meta.run_compiled_detailed_with_token_on_driver(
+                Some(token) => Some(driver.run_compiled_detailed_with_token_on_driver(
                     green_key,
                     &token,
                     &live_values,
                     0,
                 )),
-                None => meta.run_compiled_detailed_with_values_on_driver(
+                None => driver.run_compiled_detailed_with_values_on_driver(
                     jd_no,
                     green_key,
                     &live_values,
@@ -13577,7 +13572,7 @@ fn drive_unpack_into_trace(
             if stop {
                 completed = true;
             } else {
-                meta.clear_exception();
+                driver.clear_exception();
                 crate::call_jit::clear_residual_call_exception();
                 majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
                 pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -13588,7 +13583,7 @@ fn drive_unpack_into_trace(
         if completed {
             pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
         }
-        meta.clear_exception();
+        driver.clear_exception();
         crate::call_jit::clear_residual_call_exception();
         majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -13598,6 +13593,7 @@ fn drive_unpack_into_trace(
     if !matches!(action, BackEdgeAction::StartedTracing) {
         return None;
     }
+    let meta = driver.meta_interp_mut();
     let pycode = roots.get(base);
     {
         use majit_metainterp::JitState;
@@ -14554,7 +14550,11 @@ fn ll_portal_runner(frame: &mut PyFrame) -> PyResult {
     // CALL_ASSEMBLER force, and the blackhole recursive portal call
     // `continue_entered_frame` (`blackhole.py` `_resume_mainloop`,
     // `resume_in_blackhole`, `bhimpl_jit_merge_point`).
-    {
+    //
+    // The idle compiled portal has no MetaInterp local (`warmstate.py`
+    // `bound_reached` finally); the thread word is 0 and this consult is
+    // skipped. A live attempt is the only case that can be bridge-tracing.
+    if majit_gc::threadlocal::current_trace_attempt() != 0 {
         let (drv, _) = driver_pair();
         if drv.is_bridge_tracing() {
             tick_function_entry_from_portal(&mut frame_root);
@@ -16736,10 +16736,7 @@ fn confirm_reds_if_installed(
 }
 
 fn confirm_enter_jit_installed(driver: &JitDriver<PyreJitState>, jd_no: usize) -> bool {
-    driver
-        .meta_interp()
-        .warm_state_ref_for_driver(jd_no)
-        .is_some_and(|ws| ws.has_confirm_enter_jit())
+    driver.confirm_enter_jit_is_installed(jd_no)
 }
 
 /// The portal's reds are read only when the hook is installed, so a door
@@ -18000,6 +17997,9 @@ impl Drop for NestedTraceGuard<'_> {
             self.driver.close_bound_reached_attempt(&cell);
         }
         self.restore_parked_outer();
+        // The nested MetaInterp local is gone; drop the idle base the park
+        // allocated underneath it (`warmstate.py bound_reached` finally).
+        self.driver.drop_idle_base_attempt();
     }
 }
 
@@ -18457,7 +18457,7 @@ fn bound_reached(
     // (`gctransform/shadowstack.py`). The root is popped before the call.
     let frame: *mut PyFrame = {
         let mut prelude_root = FrameRoot::new(frame);
-        if !driver.meta_interp_mut().bound_reached_prelude(
+        if !driver.bound_reached_prelude(
             pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX,
             &greenargs,
             &majit_ir::PYPYJIT_GREEN_TYPES,
@@ -18844,7 +18844,7 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
     // warmstate.py bound_reached steps 1-3, then compile_and_run_once (4-5).
     let greenargs =
         majit_ir::pypyjit_greenargs(entry_pc, is_being_profiled, pycode_root.get() as u64);
-    if !driver.meta_interp_mut().bound_reached_prelude(
+    if !driver.bound_reached_prelude(
         pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX,
         &greenargs,
         &majit_ir::PYPYJIT_GREEN_TYPES,

@@ -2352,7 +2352,7 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
             // `merge_point` borrow so the closure can forward it to
             // `#trace_fn_name` without holding a `JitDriver` reference.
             let __dispatch_jitcode: Option<::std::sync::Arc<majit_metainterp::JitCode>> =
-                __driver.dispatch_jitcode().cloned();
+                __driver.dispatch_jitcode();
             __driver.merge_point(|__meta, __sym| {
                 use majit_metainterp::JitCodeSym;
                 // pyjitpl.py `self.pc = saved_pc`: a merge point whose
