@@ -12,6 +12,7 @@ pub use majit_jitcode::codewriter::call::{
     symbolic_fnaddr_for_path, symbolic_fnaddr_for_segments, symbolic_fnaddr_paths_snapshot,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use majit_ir::descr::{DescrRef, EffectInfo, ExtraEffect, OopSpecIndex};
@@ -2957,7 +2958,7 @@ impl StoredBody {
 
 #[derive(Clone, Default)]
 pub(crate) struct StoreCore {
-    path_to_key: std::cell::RefCell<HashMap<CallPath, GraphKey>>,
+    path_to_key: std::cell::RefCell<HashMap<Rc<CallPath>, GraphKey>>,
     /// Slots are shared with the copies of the store a pending lift holds
     /// ([`GraphStore`]); a write copies the one slot it changes.
     graphs: std::cell::RefCell<HashMap<GraphKey, std::rc::Rc<GraphSlot>>>,
@@ -3045,11 +3046,11 @@ struct GraphSlot {
     /// Spellings of this GraphKey, sorted by `CallPath.segments`. Inverse
     /// of `StoreCore.path_to_key`: the store's alias list for the funcobj
     /// (`bookkeeper.py getdesc`, one desc per callable).
-    paths: Vec<CallPath>,
+    paths: Vec<Rc<CallPath>>,
     /// Declared identity path of this funcobj (`trait_impl_identity_path`
     /// over its self type); the desc `cachedgraph` copies are named from
     /// (`bookkeeper.py Bookkeeper.getdesc`).
-    identity: Option<CallPath>,
+    identity: Option<Rc<CallPath>>,
     /// DISPLAY/harvest spelling of this GraphKey (`spec_segments` /
     /// `harvest_registration_path`). `call.py CallControl.get_jitcode` keys
     /// `self.jitcodes` on the graph object; pyre uses this path as that key.
@@ -3057,7 +3058,7 @@ struct GraphSlot {
     /// otherwise the first-bound path (`add_path`). `paths` is sorted by
     /// segments and is not the representative (crate-prefixed identity
     /// would sort first).
-    canonical: Option<CallPath>,
+    canonical: Option<Rc<CallPath>>,
 }
 
 #[derive(Clone)]
@@ -3395,9 +3396,9 @@ impl GraphSlot {
         }
     }
 
-    fn add_path(&mut self, path: CallPath) {
+    fn add_path(&mut self, path: Rc<CallPath>) {
         if self.canonical.is_none() {
-            self.canonical = Some(path.clone());
+            self.canonical = Some(Rc::clone(&path));
         }
         match self
             .paths
@@ -4157,13 +4158,13 @@ impl StoreCore {
     /// sorts after the origin, as the suffix did when it lived in the leaf.
     pub(crate) fn iter(&self) -> Vec<(CallPath, std::rc::Rc<FunctionGraph>)> {
         self.register_declared();
-        let mut paths: Vec<CallPath> = self.path_to_key.borrow().keys().cloned().collect();
+        let mut paths: Vec<_> = self.path_to_key.borrow().keys().cloned().collect();
         paths.sort_by_cached_key(|p| p.display_name());
         paths
             .into_iter()
             .filter_map(|path| {
                 let graph = self.get(&path)?;
-                Some((path, graph))
+                Some((CallPath::clone(&path), graph))
             })
             .collect()
     }
@@ -4189,7 +4190,7 @@ impl StoreCore {
                     .entry(key)
                     .or_insert_with(|| graphs.get(key).and_then(|slot| self.slot_declaration(slot)))
                     .clone()?;
-                Some((path.clone(), declared))
+                Some((CallPath::clone(path), declared))
             })
             .collect();
         entries.sort_by_cached_key(|e| e.0.display_name());
@@ -4203,10 +4204,10 @@ impl StoreCore {
         key: &GraphKey,
     ) -> Option<(
         FunctionGraph,
-        Vec<CallPath>,
+        Vec<Rc<CallPath>>,
         bool,
-        Option<CallPath>,
-        Option<CallPath>,
+        Option<Rc<CallPath>>,
+        Option<Rc<CallPath>>,
     )> {
         self.register_declared();
         let graphs = self.graphs.get_mut();
@@ -4236,10 +4237,10 @@ impl StoreCore {
         &mut self,
         key: GraphKey,
         graph: FunctionGraph,
-        paths: Vec<CallPath>,
+        paths: Vec<Rc<CallPath>>,
         declared: bool,
-        identity: Option<CallPath>,
-        canonical: Option<CallPath>,
+        identity: Option<Rc<CallPath>>,
+        canonical: Option<Rc<CallPath>>,
     ) {
         let mut slot = GraphSlot::built(std::rc::Rc::new(graph));
         slot.paths = paths;
@@ -4275,18 +4276,21 @@ impl StoreCore {
         let Some(slot) = graphs.get(&key) else {
             return path.clone();
         };
-        let stored = |candidate: &CallPath| slot.paths.iter().any(|p| p == candidate);
+        let stored = |candidate: &CallPath| slot.paths.iter().any(|p| **p == *candidate);
         if let Some(canonical) = &slot.canonical
             && stored(canonical)
         {
-            return canonical.clone();
+            return CallPath::clone(canonical);
         }
         if let Some(identity) = &slot.identity
             && stored(identity)
         {
-            return identity.clone();
+            return CallPath::clone(identity);
         }
-        slot.paths.first().cloned().unwrap_or_else(|| path.clone())
+        slot.paths
+            .first()
+            .map(|p| CallPath::clone(p))
+            .unwrap_or_else(|| path.clone())
     }
 
     /// Stamp `path` as the DISPLAY/harvest representative of its GraphKey
@@ -4303,8 +4307,8 @@ impl StoreCore {
             return;
         };
         let slot = std::rc::Rc::make_mut(slot);
-        if slot.paths.iter().any(|p| p == path) {
-            slot.canonical = Some(path.clone());
+        if let Some(existing) = slot.paths.iter().find(|p| ***p == *path) {
+            slot.canonical = Some(Rc::clone(existing));
         }
     }
 
@@ -4317,7 +4321,7 @@ impl StoreCore {
             return vec![path.clone()];
         };
         match self.graphs.borrow().get(&key) {
-            Some(slot) => slot.paths.clone(),
+            Some(slot) => slot.paths.iter().map(|p| CallPath::clone(p)).collect(),
             None => vec![path.clone()],
         }
     }
@@ -4326,7 +4330,12 @@ impl StoreCore {
     /// `share_trait_impl_funcobj_aliases` recorded one.
     pub(crate) fn funcobj_identity(&self, path: &CallPath) -> Option<CallPath> {
         let key = self.key_for(path)?;
-        self.graphs.borrow().get(&key)?.identity.clone()
+        self.graphs
+            .borrow()
+            .get(&key)?
+            .identity
+            .as_ref()
+            .map(|p| CallPath::clone(p))
     }
 
     /// Record `identity` on the slot `existing` names. The first
@@ -4339,7 +4348,7 @@ impl StoreCore {
             return;
         };
         if slot.identity.is_none() {
-            slot.identity = Some(identity);
+            slot.identity = Some(Rc::new(identity));
         }
     }
 
@@ -4353,17 +4362,18 @@ impl StoreCore {
         self.graphs
             .borrow()
             .get(&key)
-            .map(|slot| slot.paths.clone())
+            .map(|slot| slot.paths.iter().map(|p| CallPath::clone(p)).collect())
             .unwrap_or_default()
     }
 
     /// Record `path` as a spelling of `key`. The slot of `key` owns the
     /// sorted list (`bookkeeper.py getdesc`: one desc per callable).
     fn bind_path(&self, path: CallPath, key: GraphKey) {
+        let path = Rc::new(path);
         let previous = self
             .path_to_key
             .borrow_mut()
-            .insert(path.clone(), key.clone());
+            .insert(Rc::clone(&path), key.clone());
         if let Some(old) = previous
             && old != key
         {
@@ -4382,7 +4392,7 @@ impl StoreCore {
         self.remove_spelling(&old, path);
     }
 
-    fn add_spelling(&self, key: &GraphKey, path: CallPath) {
+    fn add_spelling(&self, key: &GraphKey, path: Rc<CallPath>) {
         let mut graphs = self.graphs.borrow_mut();
         let Some(slot) = graphs.get_mut(key) else {
             return;
