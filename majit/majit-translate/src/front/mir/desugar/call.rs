@@ -684,11 +684,24 @@ impl<'a> Lowering<'a> {
             .get(1)
             .and_then(|op| const_operand_tyref(op, self.llbc));
         // Function-item identity of arg #1, captured before `call.args` is
-        // consumed.  `Option::map(opt, named_fn)` passes a `FnDef` constant
-        // (or a Copy/Move of a `FnDef`-typed local); that shape has no
-        // closure ADT, so `second_arg_ty` alone cannot name the callee.
-        let second_arg_fn_item = operand_fn_item_segments(self.llbc, call.args.get(1));
-        let second_arg_fn_decl = operand_fn_item_decl(self.llbc, call.args.get(1));
+        // consumed.  `Option::map(opt, named_fn)` passes a function item
+        // (`bookkeeper.py` `immutablevalue`); `operand_fn_item_decoded` /
+        // `operand_fn_item_call` accept a `FnDef` constant, a Const whose
+        // type is a function item, or a Copy/Move of a `FnDef`-typed local.
+        let second_arg_fn_item =
+            call.args
+                .get(1)
+                .and_then(|op| match self.operand_fn_item_decoded(op) {
+                    Some(DecodedConst::FnPath { segments, .. }) if !segments.is_empty() => {
+                        Some(segments)
+                    }
+                    _ => None,
+                });
+        let second_arg_fn_decl =
+            operand_fn_item_call(self.llbc, call.args.get(1)).and_then(|reg| match reg.kind {
+                CallKind::Fun(FunId::Regular { id }) => self.llbc.fn_by_id(id),
+                _ => None,
+            });
         // Third argument's MIR-declared type. Captured before the operands
         // are consumed so a 3-arg Regular call (`items_block_set_ref`,
         // `copy_nonoverlapping`) can classify that operand after `call.args`
@@ -8880,12 +8893,14 @@ impl<'a> Lowering<'a> {
                 // `unsigned_repr`). `value_type_of` of a missed type-arg
                 // projection is the Vec header (`Int`), which would stamp
                 // the mapped call as signed and `ll_getitem` (`rlist.py`)
-                // would yield `int`.
-                let call_result_ty =
-                    match tyref_rust_vec_item_spelling(&call.dest.ty, self.llbc).as_deref() {
-                        Some("usize" | "u64") => ValueType::Unsigned,
-                        _ => self.value_type_of(&elem_tyref),
-                    };
+                // would yield `int`. The header spelling is the Vec's
+                // real item: `call_result_ty` is Unsigned for every
+                // unsigned width.
+                let rust_vec_item_spelling = tyref_rust_vec_item_spelling(&call.dest.ty, self.llbc);
+                let call_result_ty = match rust_vec_item_spelling.as_deref() {
+                    Some("usize" | "u64") => ValueType::Unsigned,
+                    _ => self.value_type_of(&elem_tyref),
+                };
                 self.map_collect_sites
                     .push(crate::front::iter_adapter::MapCollectSite {
                         result_var: result_var.clone(),
@@ -8897,6 +8912,7 @@ impl<'a> Lowering<'a> {
                         call_result_ty,
                         inner_item_ty: payload_ty,
                         rust_vec_kind,
+                        rust_vec_item_spelling,
                     });
             }
         }

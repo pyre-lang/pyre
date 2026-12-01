@@ -13045,65 +13045,11 @@ pub(in crate::front::mir) fn type_node_fn_def_fun_id<'l>(
         .as_u64()
 }
 
-/// Direct-call `FunctionPath` segments of a `FnDef` type, or `None` when
-/// `ty` is not a named function item.
-pub(in crate::front::mir) fn tyref_fn_def_call_segments(
-    ty: &TyRef,
-    llbc: &Llbc,
-) -> Option<Vec<String>> {
-    let fun_id = type_node_fn_def_fun_id(tyref_node(ty, llbc)?, llbc)?;
-    let fd = llbc.fn_by_id(fun_id)?;
-    let segments = fundecl_fn_item_segments(llbc, fd);
-    (!segments.is_empty()).then_some(segments)
-}
-
-/// Callable named by a combinator's second argument when that argument is a
-/// function item: a `FnDef` constant, or a Copy/Move of a `FnDef`-typed
-/// local.  `None` for a closure ADT (handled via `call_once`) and for any
-/// unproven shape.
-pub(in crate::front::mir) fn operand_fn_item_segments(
-    llbc: &Llbc,
-    op: Option<&Operand>,
-) -> Option<Vec<String>> {
-    match op? {
-        Operand::Const(value) => match decode_constant(llbc, value) {
-            Ok(DecodedConst::FnPath { segments, .. }) if !segments.is_empty() => Some(segments),
-            _ => None,
-        },
-        Operand::Copy(p) | Operand::Move(p) => tyref_fn_def_call_segments(&p.ty, llbc),
-    }
-}
-
-/// The `FunDecl` a combinator's function-item argument names — the operand
-/// shapes [`operand_fn_item_segments`] accepts.
-pub(in crate::front::mir) fn operand_fn_item_decl<'l>(
-    llbc: &'l Llbc,
-    op: Option<&Operand>,
-) -> Option<&'l FunDecl> {
-    let fun_id = match op? {
-        Operand::Const(value) => {
-            let kind = llbc.const_expr_kind(value)?;
-            let fn_def = kind.get("FnDef")?;
-            fn_def
-                .get("skip_binder")
-                .unwrap_or(fn_def)
-                .get("kind")?
-                .get("Fun")?
-                .as_u64()?
-        }
-        Operand::Copy(p) | Operand::Move(p) => {
-            type_node_fn_def_fun_id(tyref_node(&p.ty, llbc)?, llbc)?
-        }
-    };
-    llbc.fn_by_id(fun_id)
-}
-
 /// The function item a combinator's argument names, spelled as the
 /// [`RegularCall`] a direct call to it would carry — Fun id and the
-/// instantiation `generics` on the `FnDef`.  Same operand shapes as
-/// [`operand_fn_item_decl`]: a `FnDef` constant, a Const whose type is a
-/// function item (zero-sized dummy kind), or a Copy/Move of a
-/// `FnDef`-typed local.  `None` when that node cannot be read as a
+/// instantiation `generics` on the `FnDef`.  A `FnDef` constant, a Const
+/// whose type is a function item (zero-sized dummy kind), or a Copy/Move
+/// of a `FnDef`-typed local.  `None` when that node cannot be read as a
 /// `RegularCall`.
 pub(in crate::front::mir) fn operand_fn_item_call(
     llbc: &Llbc,

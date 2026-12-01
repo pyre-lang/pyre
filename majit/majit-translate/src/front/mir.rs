@@ -2011,6 +2011,25 @@ fn opaque_leaf_interns_as_str0_or_oparg(llbc: &Llbc, leaf: &str) -> bool {
     })
 }
 
+/// True when exactly one TypeDecl in `llbc` has this last path segment.
+/// Declarations are compared by full `name_path`, so one declaration
+/// seen once counts once (`bookkeeper.py` `getuniqueclassdef`).
+fn type_decl_leaf_is_unique(llbc: &Llbc, leaf: &str) -> bool {
+    let mut seen: Option<&str> = None;
+    for td in llbc.iter_type_decls() {
+        let name = td.item_meta.name_path_str();
+        if name.rsplit("::").next() != Some(leaf) {
+            continue;
+        }
+        match seen {
+            None => seen = Some(name),
+            Some(prev) if prev != name => return false,
+            Some(_) => {}
+        }
+    }
+    seen.is_some()
+}
+
 /// Publish an empty struct row for a `TypeDeclKind::Opaque` payload the
 /// interned variant names. `derive_program_metadata` harvests Opaque
 /// TypeDecls after the named field-row special cases; this pass still
@@ -2067,6 +2086,11 @@ fn intern_opaque_payload_spelling(
         }
         let sid = majit_ir::descr::StructId::from_canonical(&identity);
         let layout_kind = type_decl_layout_kind(td, llbc, &[]);
+        // A shared last segment is not a class object (`bookkeeper.py`
+        // `getuniqueclassdef`). `name` / `canon` / `identity` stay
+        // unambiguous; the leaf alias is published only while injective
+        // (`record_struct_id` collapses two ids for one spelling).
+        let leaf_unique = type_decl_leaf_is_unique(llbc, leaf);
         for key in [name, canon.as_str(), identity.as_str(), leaf] {
             if key.is_empty() {
                 continue;
@@ -2075,6 +2099,9 @@ fn intern_opaque_payload_spelling(
                 .fields
                 .entry(key.to_string())
                 .or_insert_with(Vec::new);
+            if key == leaf && !leaf_unique {
+                continue;
+            }
             struct_fields
                 .class_identity
                 .entry(key.to_string())

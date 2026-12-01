@@ -25368,6 +25368,45 @@ fn intern_unique_opaque_payload_unifies_cast_leaf_with_class_identity() {
     );
 }
 
+/// Two Opaque TypeDecls sharing a last path segment must not publish that
+/// leaf as either declaration's class object (`bookkeeper.py`
+/// `getuniqueclassdef`). A unique-leaf Opaque still records under the leaf.
+#[test]
+fn intern_opaque_shared_leaf_does_not_claim_class_identity() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            opaque_type_decl(0, &["a", "m", "Dup"]),
+            opaque_type_decl(1, &["b", "n", "Dup"]),
+            opaque_type_decl(2, &["c", "p", "UniqueOnly"]),
+        ],
+        vec![],
+    );
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    super::intern_opaque_payload_spelling(
+        &llbc,
+        "Dup",
+        &mut fields,
+        super::tombstoned_leaves_of(&llbc),
+    );
+    assert!(
+        !matches!(fields.class_identity.get("Dup"), Some(Some(_))),
+        "shared leaf Dup must not name either declaration; got {:?}",
+        fields.class_identity.get("Dup")
+    );
+    super::intern_opaque_payload_spelling(
+        &llbc,
+        "UniqueOnly",
+        &mut fields,
+        super::tombstoned_leaves_of(&llbc),
+    );
+    assert!(
+        matches!(fields.class_identity.get("UniqueOnly"), Some(Some(_))),
+        "unique-leaf Opaque records identity under the leaf; got {:?}",
+        fields.class_identity.get("UniqueOnly")
+    );
+}
+
 /// `Option<Opaque>` is the noneable payload, not an Option ClassDef.
 /// getattr of that field is the named Instance, not lattice bottom.
 #[test]

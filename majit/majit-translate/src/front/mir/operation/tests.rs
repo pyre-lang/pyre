@@ -1016,3 +1016,112 @@ fn fn_item_move_of_unassigned_local_emits_the_same_fn_const_as_const_operand() {
         "fn-item constant must keep the FunDecl leaf; segments={const_segs:?}"
     );
 }
+
+/// Combinator capture accepts a Const whose type is a function item
+/// (`operand_fn_item_call` dummy-kind arm; `bookkeeper.py`
+/// `immutablevalue`).
+#[test]
+fn combinator_accepts_dummy_kind_fn_item_const() {
+    use crate::front::mir::tests::{
+        empty_generics, graph_ops, interior_bb, interior_caller, interior_i64, interior_local,
+        interior_opaque, interior_place, interior_return, llbc_with_types, result_adt_node,
+        result_enum,
+    };
+    use crate::model::FN_CONST_HEAD;
+    let i64_ty = interior_i64();
+    let result_ty = result_adt_node(0, i64_ty.clone(), i64_ty.clone());
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 2},
+            "generics": empty_generics()
+        }
+    });
+    let map = interior_opaque(
+        1,
+        &["core", "result", "Result", "map"],
+        vec![result_ty.clone(), fn_ty.clone()],
+        result_ty.clone(),
+    );
+    let item = interior_opaque(
+        2,
+        &["fixture", "item"],
+        vec![i64_ty.clone()],
+        i64_ty.clone(),
+    );
+    let mut unwind = interior_return();
+    unwind["kind"] = serde_json::json!("UnwindResume");
+    let caller = interior_caller(
+        "map_fn_item",
+        1,
+        vec![result_ty.clone()],
+        result_ty.clone(),
+        vec![
+            interior_local(0, None, &result_ty),
+            interior_local(1, Some("recv"), &result_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_return()["span"],
+                    "kind": {
+                        "Call": {
+                            "call": {
+                                "func": {
+                                    "Regular": {
+                                        "kind": {"Fun": 1},
+                                        "generics": empty_generics()
+                                    }
+                                },
+                                "args": [
+                                    {"Read": interior_place(1, &result_ty)},
+                                    {"Const": ["ZeroSized", fn_ty]}
+                                ]
+                            },
+                            "dest": interior_place(0, &result_ty),
+                            "target": 2,
+                            "on_unwind": 1
+                        }
+                    }
+                }),
+            ),
+            interior_bb(vec![], unwind),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![result_enum(0)], vec![caller, map, item]);
+    let graph = crate::test_support::lower_function(&llbc, "map_fn_item")
+        .expect("lower Result::map of a dummy-kind function-item Const");
+    let ops = graph_ops(&graph);
+    let residual_map = ops.iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::Method { name, .. },
+            ..
+        } => name == "map",
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str) == Some("map"),
+        _ => false,
+    });
+    assert!(
+        !residual_map,
+        "combinator must fold Result::map; graph={}",
+        graph.dump()
+    );
+    let item_call = ops.iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => {
+            segments.last().map(String::as_str) == Some("item")
+                && segments.first().map(String::as_str) != Some(FN_CONST_HEAD)
+        }
+        _ => false,
+    });
+    assert!(
+        item_call,
+        "Ok arm must call the function item; graph={}",
+        graph.dump()
+    );
+}
