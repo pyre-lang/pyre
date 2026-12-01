@@ -8329,14 +8329,13 @@ fn reattach_instantiation_suffix(registered_key: &str, spelled: &str) -> String 
 }
 
 /// A top-level argument that is still a declaration parameter
-/// (`type_arg_splits_per_instantiation` of `TypeVar` / `??TypeVar`).
+/// (`type_arg_is_unsubstituted_typevar` of `TypeVar` / `??TypeVar`).
 /// Nested spellings (`Result<??scalar, E>`, `(??TypeVar#0,??TypeVar#1)`)
 /// stay instantiations; `??scalar` is Charon Never and is concrete.
 fn spelled_instantiation_is_template(spelling: &str) -> bool {
-    owner_type_args(spelling).iter().any(|arg| {
-        let arg = arg.trim();
-        arg.starts_with("TypeVar") || arg.starts_with("??TypeVar")
-    })
+    owner_type_args(spelling)
+        .iter()
+        .any(|arg| crate::front::typestr::type_arg_is_unsubstituted_typevar(arg.trim()))
 }
 
 fn unique_path_suffix_identity(
@@ -15649,6 +15648,48 @@ mod tests {
         );
         let concrete = bk.intern_class_by_qualname("fixture::Inner<u64,i64>");
         assert_ne!(template, concrete);
+    }
+
+    #[test]
+    fn reattach_instantiation_suffix_keeps_a_typevarpayload_argument() {
+        // `bookkeeper.py` `Bookkeeper.getdesc` keys by the class object:
+        // a concrete ADT named `TypeVarPayload` is not an unsubstituted
+        // parameter, so the instantiation suffix stays.
+        assert_eq!(
+            super::reattach_instantiation_suffix("Holder", "Holder<TypeVarPayload>"),
+            "Holder<TypeVarPayload>"
+        );
+        assert_eq!(
+            super::reattach_instantiation_suffix("Holder", "Holder<??TypeVar#0>"),
+            "Holder"
+        );
+        assert_eq!(
+            super::reattach_instantiation_suffix("Holder", "Holder<TypeVar>"),
+            "Holder"
+        );
+        use crate::front::StructFieldRegistry;
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Holder".to_string(),
+            vec![("value".to_string(), "??TypeVar#0".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let template = bk.intern_class_by_qualname("Holder");
+        let payload = bk.intern_class_by_qualname("Holder<TypeVarPayload>");
+        assert_ne!(template, payload);
+        assert_eq!(
+            bk.intern_class_key("Holder<TypeVarPayload>"),
+            "Holder<TypeVarPayload>"
+        );
+        assert_eq!(
+            bk.intern_class_key("Holder<??TypeVar#0>"),
+            bk.intern_class_key("Holder")
+        );
+        assert_eq!(
+            bk.intern_class_key("Holder<TypeVar>"),
+            bk.intern_class_key("Holder")
+        );
     }
 
     #[test]

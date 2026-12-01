@@ -590,6 +590,10 @@ pub(crate) struct MapCollectSite {
     /// directly (`FunctionReprBase.call`). Empty `call_once_owner` plus
     /// `None` here is a decline.
     pub fn_item_segments: Option<Vec<String>>,
+    /// The function item is an ADT constructor (`classdesc.py`
+    /// `ClassDesc.pycall` / `rclass.py` `InstanceRepr.new_instance`):
+    /// the loop body builds this aggregate instead of calling it.
+    pub fn_item_ctor: Option<crate::front::mir::AggregateShape>,
     /// `I::Item` projected to a [`ValueType`] — the `next` element and the
     /// `(x,)` args-tuple payload the synthesized `call_once` writes.
     pub payload_ty: ValueType,
@@ -987,7 +991,10 @@ pub(crate) fn rewire_map_collect_sites(
 ) -> Vec<(Variable, ValueType)> {
     let mut next_results = Vec::new();
     for site in sites {
-        if site.call_once_owner.is_empty() && site.fn_item_segments.is_none() {
+        if site.call_once_owner.is_empty()
+            && site.fn_item_segments.is_none()
+            && site.fn_item_ctor.is_none()
+        {
             continue;
         }
         match rewire_one_map_collect_site(graph, site) {
@@ -1265,14 +1272,14 @@ fn rewire_one_map_collect_site(
         site.payload_ty.clone(),
         site.payload_class_root.clone(),
     ));
-    let call_result = if let Some(segments) = site.fn_item_segments.as_deref() {
+    let call_result = if site.fn_item_ctor.is_some() || site.fn_item_segments.is_some() {
         crate::front::result_exc::emit_callable(
             graph,
             body_bb,
             None,
             "",
-            Some(segments),
-            None,
+            site.fn_item_segments.as_deref(),
+            site.fn_item_ctor.as_ref(),
             mapped_arg,
             site.call_result_ty.clone(),
             &site.args_tuple_suffix,
@@ -2322,6 +2329,7 @@ mod tests {
             result_var,
             call_once_owner: "test::closure".into(),
             fn_item_segments: None,
+            fn_item_ctor: None,
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
@@ -2910,6 +2918,112 @@ mod tests {
             )),
             1,
             "native next op on the Vec IntoIter"
+        );
+    }
+
+    /// `.map(Wrapper).collect()` — a tuple-struct constructor function
+    /// item has no graph (`AdtConstructor`). The loop body builds the
+    /// aggregate (`constructor_fn_item_shape` / `ClassDesc.pycall`)
+    /// instead of a direct `Call(FunctionPath)`.
+    #[test]
+    fn rewrite_lowers_vec_into_iter_constructor_fn_item_map_collect() {
+        let mut g = FunctionGraph::new("test_vec_into_iter_ctor_fn_item_map_collect");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["some", "container", "make"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: vec_into_iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(7), true).unwrap();
+        let mapped = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"]),
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(Some("Map".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (a, a_args) = g.create_block_with_arg_vars(1);
+        let mapped_a = a_args[0].clone();
+        let collected = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: map_collect_target(),
+                    args: crate::model::call_args(vec![mapped_a]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(n, a, vec![mapped.clone()]);
+        g.set_goto(a, b, vec![collected.clone()]);
+
+        let mut site = collect_site(collected);
+        site.call_once_owner.clear();
+        site.fn_item_segments = Some(vec!["test".into(), "Wrapper".into()]);
+        site.fn_item_ctor = Some(crate::front::mir::AggregateShape::Operand {
+            index: 0,
+            transparent: true,
+        });
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(
+            nexts.len(),
+            1,
+            "Vec IntoIter + constructor fn-item map.collect must fold"
+        );
+        assert_eq!(
+            count_calls(&g, is_map_collect_target),
+            0,
+            "Map::collect residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut")
+            ),
+            0,
+            "a constructor function item is not called through call_mut"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.last().map(String::as_str) == Some("Wrapper")
+            )),
+            0,
+            "an AdtConstructor has no graph to call"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments == &["vec".to_string(), "Vec".to_string(), "push".to_string()]
+            )),
+            1,
+            "one Vec::push on the Some arm"
         );
     }
 

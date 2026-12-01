@@ -1968,12 +1968,21 @@ impl<'a> Lowering<'a> {
         });
         let payload_owner =
             Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
-        self.emit_tagged_pair_aggregate(
+        // `rint.py` `unsigned_repr`: an unsigned dest atom stays
+        // `Unsigned`. `IntegerRepr.convert_from_to` keeps that signedness
+        // on the Ok payload (`emit_tagged_pair_aggregate` hardcodes Int).
+        let payload_ty = if dst_unsigned.is_some() {
+            ValueType::Unsigned
+        } else {
+            ValueType::Int
+        };
+        self.emit_tagged_pair_aggregate_typed(
             mir_bb,
             &owner,
             &payload_owner,
             disc,
             arg,
+            payload_ty,
             dest_local,
             target,
         )?;

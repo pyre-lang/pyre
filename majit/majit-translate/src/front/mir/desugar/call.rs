@@ -8861,6 +8861,21 @@ impl<'a> Lowering<'a> {
                 .map(closure_env_call_once_owner)
                 .filter(|owner| !owner.is_empty())
                 .unwrap_or_default();
+            let fn_item_ty = self
+                .tyref_peel_ref_to_pointee(&f_ty)
+                .unwrap_or_else(|| clone_tyref(&f_ty));
+            let fn_item_fd = tyref_node(&fn_item_ty, self.llbc)
+                .and_then(|n| type_node_fn_def_fun_id(n, self.llbc))
+                .and_then(|id| self.llbc.fn_by_id(id));
+            let elem_tyref = self
+                .tyref_adt_type_arg(&call.dest.ty, 0)
+                .unwrap_or_else(|| clone_tyref(&call.dest.ty));
+            // Tuple-struct / tuple-variant constructor (`AdtConstructor`)
+            // has no graph; `constructor_fn_item_shape` is the aggregate
+            // `ClassDesc.pycall` / `InstanceRepr.new_instance` builds.
+            let fn_item_ctor = fn_item_fd
+                .filter(|fd| fd.is_adt_constructor())
+                .and_then(|fd| self.constructor_fn_item_shape(fd, &elem_tyref));
             let fn_item_segments = if call_once_owner.is_empty() {
                 self.tyref_fn_item_segments(&f_ty).or_else(|| {
                     self.tyref_peel_ref_to_pointee(&f_ty)
@@ -8870,7 +8885,7 @@ impl<'a> Lowering<'a> {
             } else {
                 None
             };
-            if !call_once_owner.is_empty() || fn_item_segments.is_some() {
+            if !call_once_owner.is_empty() || fn_item_segments.is_some() || fn_item_ctor.is_some() {
                 let iter_ty = match self.tyref_peel_ref_to_pointee(&i_ty) {
                     Some(ty) => ty,
                     None => i_ty,
@@ -8885,9 +8900,6 @@ impl<'a> Lowering<'a> {
                     self.tombstoned_leaves,
                 );
                 let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
-                let elem_tyref = self
-                    .tyref_adt_type_arg(&call.dest.ty, 0)
-                    .unwrap_or_else(|| clone_tyref(&call.dest.ty));
                 let rust_vec_kind = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc);
                 // A `usize` / `u64` element is `r_uint` (`rint.py`
                 // `unsigned_repr`). `value_type_of` of a missed type-arg
@@ -8906,6 +8918,7 @@ impl<'a> Lowering<'a> {
                         result_var: result_var.clone(),
                         call_once_owner,
                         fn_item_segments,
+                        fn_item_ctor,
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
                         args_tuple_suffix,

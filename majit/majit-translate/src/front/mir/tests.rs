@@ -31333,6 +31333,74 @@ fn isize_try_from_i64_is_always_ok_result() {
     );
 }
 
+fn try_from_ok_payload_ty(ops: &[&SpaceOperation]) -> Option<ValueType> {
+    ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite { field, ty, .. } if field.name == "__pos_0" => Some(ty.clone()),
+        _ => None,
+    })
+}
+
+/// `usize::try_from(u64)` on a 64-bit word is always `Ok(x)` and the Ok
+/// payload is `r_uint` (`rint.py` `unsigned_repr`).
+#[test]
+fn usize_try_from_u64_ok_payload_is_unsigned() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let llbc = int_try_from_call_fixture(
+        "usize_from_u64",
+        &[
+            "core",
+            "convert",
+            "num",
+            "ptr_try_from_impls",
+            "<Impl>",
+            "try_from",
+        ],
+        u64_ty,
+        usize_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "usize_from_u64")
+        .expect("lower usize::try_from(u64)");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "infallible same-word try_from must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        try_from_ok_payload_ty(&ops),
+        Some(ValueType::Unsigned),
+        "usize::try_from(u64) Ok payload is Unsigned; ops={ops:?}"
+    );
+}
+
+/// `i64::try_from(isize)` on a 64-bit word is always `Ok(x)` and the Ok
+/// payload stays signed (`IntegerRepr.convert_from_to`).
+#[test]
+fn i64_try_from_isize_ok_payload_is_int() {
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let llbc = int_try_from_call_fixture(
+        "i64_from_isize",
+        &["core", "convert", "num", "<Impl>", "try_from"],
+        isize_ty,
+        i64_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "i64_from_isize")
+        .expect("lower i64::try_from(isize)");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "infallible same-word try_from must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        try_from_ok_payload_ty(&ops),
+        Some(ValueType::Int),
+        "i64::try_from(isize) Ok payload is Int; ops={ops:?}"
+    );
+}
+
 /// `i64::try_from(u64)` is the same-width signedness conversion:
 /// `intmask` then `int_lt(x, 0)` (`rarithmetic.py`).
 #[test]

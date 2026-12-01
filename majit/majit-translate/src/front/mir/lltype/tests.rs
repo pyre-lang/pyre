@@ -5402,6 +5402,10 @@ fn type_arg_splits_per_instantiation_defers_singlefloat_unit_and_empty() {
             "{p} is not a concrete instantiation"
         );
     }
+    assert!(
+        type_arg_splits_per_instantiation("TypeVarPayload"),
+        "a concrete ADT whose name begins with TypeVar still splits"
+    );
     use super::type_arg_is_concrete;
     assert!(type_arg_is_concrete("()"));
     assert!(type_arg_is_concrete("f32"));
@@ -5423,6 +5427,14 @@ fn type_arg_splits_per_instantiation_defers_singlefloat_unit_and_empty() {
     );
     assert!(!type_arg_is_concrete("Option<??scalar>"));
     assert!(!type_arg_is_concrete("??TraitType"));
+    assert!(type_arg_is_concrete("TypeVarPayload"));
+    assert!(type_arg_is_concrete("Option<TypeVarPayload>"));
+    assert!(!type_arg_is_concrete("Option<??TypeVar#0>"));
+    use super::type_arg_is_whole_unresolved_projection;
+    assert!(type_arg_is_whole_unresolved_projection("??TraitType"));
+    assert!(type_arg_is_whole_unresolved_projection("??TypeVarPayload"));
+    assert!(!type_arg_is_whole_unresolved_projection("??TypeVar#0"));
+    assert!(!type_arg_is_whole_unresolved_projection("??TypeVar"));
 }
 
 #[test]

@@ -17538,7 +17538,7 @@ pub(in crate::front::mir) fn type_arg_splits_per_instantiation(arg: &str) -> boo
     // Unsubstituted parameters are not an instantiation.
     // `RangeInclusive::new` keeps `types: [TypeVar]` on the Aggregate
     // head; splitting on that interned one class for every spec.
-    if arg.starts_with("TypeVar") || arg.starts_with("??") {
+    if crate::front::typestr::type_arg_is_unsubstituted_typevar(arg) || arg.starts_with("??") {
         return false;
     }
     true
@@ -17560,7 +17560,7 @@ pub(in crate::front::mir) fn type_arg_is_concrete(arg: &str) -> bool {
     if arg == "??scalar" {
         return true;
     }
-    !arg.contains("TypeVar") && !arg.contains("??")
+    !crate::front::typestr::type_arg_contains_unsubstituted_typevar(arg) && !arg.contains("??")
 }
 
 /// Whole-arg unresolved associated-type projection (`??TraitType`).
@@ -17568,7 +17568,7 @@ pub(in crate::front::mir) fn type_arg_is_concrete(arg: &str) -> bool {
 /// constructor and is not this case. An unsubstituted `TypeVar`
 /// (`??TypeVar#0`) is not an instantiation.
 pub(in crate::front::mir) fn type_arg_is_whole_unresolved_projection(arg: &str) -> bool {
-    arg.starts_with("??") && !arg.starts_with("??TypeVar")
+    arg.starts_with("??") && !crate::front::typestr::type_arg_is_unsubstituted_typevar(arg)
 }
 
 /// True when `arg` may appear in an interned `<…>` suffix.
