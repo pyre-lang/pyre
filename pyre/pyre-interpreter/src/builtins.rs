@@ -23725,7 +23725,7 @@ pub(crate) fn build_iterators_from_args(
     if n == 1 {
         let mut a = args_w[0];
         let it = pyre_object::with_roots!(a => crate::baseobjspace::iter(a))?;
-        return Ok(pyre_object::w_list_from_object_items(&[it]));
+        return Ok(pyre_object::w_list_new_one(it));
     }
     if n == 2 {
         let mut a = args_w[0];

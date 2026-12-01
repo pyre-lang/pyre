@@ -2190,6 +2190,52 @@ pub fn w_list_make_empty() -> PyObjectRef {
     crate::lltype::malloc_typed_managed(full) as PyObjectRef
 }
 
+/// One-item Object-strategy list. `listobject.py from_storage_and_strategy`
+/// plus `rlist.py ll_newlist` of length 1. `w_list_new` is
+/// `dont_look_inside`; this body is `new_array_clear(1)`
+/// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
+/// then `new_with_vtable` of `W_ListObject`. `build_iterators_from_args`
+/// calls it for `len(args_w)==1`.
+#[inline(never)]
+pub fn w_list_new_one(a: PyObjectRef) -> PyObjectRef {
+    let _roots = crate::gc_roots::push_roots();
+    let base = _roots.pin_roots(&[a]);
+    let block = unsafe { ll_new_items_array(1) } as PyObjectRef;
+    if block.is_null() {
+        return crate::PY_NULL;
+    }
+    let block_slot = _roots.pin_roots(&[block]);
+    unsafe {
+        items_block_set_ref(
+            crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock,
+            0,
+            _roots.get(base),
+        );
+    }
+    let obj = crate::lltype::malloc_typed_managed(W_ListObject {
+        ob_header: PyObject {
+            ob_type: &LIST_TYPE as *const PyType,
+            w_class: get_instantiate(&LIST_TYPE),
+        },
+        length: AtomicUsize::new(1),
+        items: std::ptr::null_mut(),
+        strategy: ListStrategy::Object,
+        int_items: IntArray::empty(),
+        float_items: FloatArray::empty(),
+        bytes_items: BytesArray::empty(),
+        ascii_items: UnicodeArray::empty(),
+    }) as PyObjectRef;
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    unsafe {
+        (*(obj as *mut W_ListObject)).items =
+            crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
+    }
+    list_write_barrier_impl(obj, true);
+    obj
+}
+
 /// Two-item Object-strategy list. `listobject.py from_storage_and_strategy`
 /// plus `rlist.py ll_newlist` of length 2. `w_list_new` is
 /// `dont_look_inside`; this body is `new_array_clear(2)`
@@ -2250,11 +2296,12 @@ pub fn w_list_new_two(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
 /// `dont_look_inside`; this body is `new_array_clear(n)`
 /// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
 /// then `new_with_vtable` of `W_ListObject`. Empty is `make_empty_list`.
-/// Length 2 is [`w_list_new_two`].
+/// Length 1 is [`w_list_new_one`]. Length 2 is [`w_list_new_two`].
 #[inline(never)]
 pub fn w_list_from_object_items(items: &[PyObjectRef]) -> PyObjectRef {
     match items.len() {
         0 => w_list_make_empty(),
+        1 => w_list_new_one(items[0]),
         2 => w_list_new_two(items[0], items[1]),
         n => {
             let _roots = crate::gc_roots::push_roots();

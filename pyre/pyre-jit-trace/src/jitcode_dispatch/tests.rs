@@ -15176,6 +15176,105 @@ fn build_iterators_from_args_jitcode_is_the_descr_new_leaf() {
 }
 
 #[test]
+fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
+    // `functional.py build_iterators_from_args` length-1 arm is
+    // `rlist.py ll_newlist` / `jtransform.py do_fixed_newlist` of count 1,
+    // the same `new_array_clear` + `new_with_vtable` shape as length 2
+    // (`w_list_new_two`). The generic `w_list_from_object_items` arm opens
+    // on `push_roots` (`dont_look_inside`) and must not own this length.
+    let list = crate::jitcode_runtime::pathed_jitcode("pyre_object::listobject::w_list_new_one")
+        .expect("w_list_new_one must be a discovered jitcode");
+    let _body = list
+        .try_body()
+        .expect("w_list_new_one body must be assembled");
+    let list_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&list.code)
+        .map(|op| op.opname)
+        .collect();
+    assert_eq!(list.calldescr().arg_classes, "r", "ops={list_ops:?}");
+    assert_eq!(list.calldescr().result_type, 'r', "ops={list_ops:?}");
+    assert!(
+        list_ops.iter().any(|op| {
+            *op == "new_array_clear"
+                || *op == "new_array"
+                || *op == "new_with_vtable"
+                || op.starts_with("inline_call_")
+        }),
+        "one-item list must record new_array_clear / new_with_vtable; ops={list_ops:?}"
+    );
+    assert!(
+        list_ops
+            .first()
+            .is_none_or(|op| !op.starts_with("residual_call")),
+        "w_list_new_one must not open on a residual pin; ops={list_ops:?}"
+    );
+
+    let orig = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::builtins::_orig_build_iterators_from_args",
+    )
+    .expect("_orig_build_iterators_from_args must be a discovered jitcode");
+    let orig_calls = jitcode_named_calls(&orig.code);
+    assert!(
+        orig_calls
+            .iter()
+            .any(|(op, name)| { op.starts_with("inline_call") && name.contains("w_list_new_one") }),
+        "length-1 zip/map iterators list is w_list_new_one; calls={orig_calls:?}"
+    );
+    assert!(
+        orig_calls.iter().all(|(op, name)| {
+            !(op.contains("residual") && name.contains("w_list_from_object_items"))
+        }),
+        "one-argument zip descent must not residualise the iterators list; calls={orig_calls:?}"
+    );
+}
+
+fn jitcode_named_calls(code: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pc = 0;
+    while let Some(op) = crate::jitcode_runtime::decode_op_at(code, pc) {
+        if op.opname.contains("call") {
+            let mut cursor = op.pc + 1;
+            let mut descr_idx = None;
+            for c in op.argcodes.chars() {
+                match c {
+                    'i' | 'c' | 'r' | 'f' => cursor += 1,
+                    'L' => cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
+                    'j' => cursor += 2,
+                    'd' => {
+                        let lo = *code.get(cursor).unwrap_or(&0) as u16;
+                        let hi = *code.get(cursor + 1).unwrap_or(&0) as u16;
+                        descr_idx = Some((lo | (hi << 8)) as usize);
+                        cursor += 2;
+                    }
+                    'I' | 'R' | 'F' => {
+                        let n = *code.get(cursor).unwrap_or(&0) as usize;
+                        cursor += 1 + n;
+                    }
+                    '>' => cursor += 1,
+                    _ => {}
+                }
+            }
+            let name = descr_idx
+                .and_then(crate::jitcode_runtime::get_descr_by_index)
+                .map(|d| match d {
+                    majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. } => {
+                        crate::jitcode_runtime::get_jitcode_ref_by_index(*jitcode_index)
+                            .map(|jc| jc.name.clone())
+                            .unwrap_or_else(|| format!("jitcode_idx:{jitcode_index}"))
+                    }
+                    majit_jitcode::jitcode::BhDescr::Call { calldescr } => {
+                        format!("residual:{calldescr:?}")
+                    }
+                    other => format!("{other:?}"),
+                })
+                .unwrap_or_else(|| "?".into());
+            out.push((op.opname.to_string(), name));
+        }
+        pc = op.next_pc;
+    }
+    out
+}
+
+#[test]
 fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
     // `functional.py` `W_Zip.next_w` length==2 arm, recorded by
     // `specialize.rs ZIP_NEXT_DESCENT`. Inner `space.next` is
