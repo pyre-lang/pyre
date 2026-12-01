@@ -5567,11 +5567,13 @@ fn live_merge_point_args(
     Some(live)
 }
 
-/// Reds (`gen`, `w_arg`) of a generatorentry `ContinueRunningNormally`
-/// payload, for `run_compiled_generatorentry` re-entry.
-pub(crate) fn genentry_continue_reds(
+/// Green (`pycode`) and reds (`gen`, `w_arg`) of a generatorentry
+/// merge-point live bank: the `*args` `pyjitpl.py
+/// raise_continue_running_normally` hands to `portal_ptr`.
+pub(crate) fn genentry_continue_args(
     live_args: &[majit_ir::Value],
-) -> Option<(PyObjectRef, PyObjectRef)> {
+) -> Option<(PyObjectRef, PyObjectRef, PyObjectRef)> {
+    let pycode = value_as_ref(live_args.first()?)?;
     let w_gen = value_as_ref(live_args.get(1)?)?;
     if !is_live_generator(w_gen) {
         return None;
@@ -5583,7 +5585,7 @@ pub(crate) fn genentry_continue_reds(
         Some(_) => pyre_object::w_none(),
         None => return None,
     };
-    Some((w_gen, w_arg))
+    Some((pycode, w_gen, w_arg))
 }
 
 /// `jitexc.py ContinueRunningNormally` / `warmspot.py handle_jitexception`
