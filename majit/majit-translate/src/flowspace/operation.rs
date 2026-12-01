@@ -230,8 +230,8 @@ pub enum OpKind {
     /// `setinteriorfield`.
     StoreThroughPtr,
     /// Load through a call-returned scalar reference. Operands are the
-    /// pointer and the TYPE constant; the rtyper form is
-    /// `getinteriorfield` or `raw_load` from the pointer's repr.
+    /// pointer and, for a raw word, the TYPE constant; the rtyper form
+    /// is `getinteriorfield` or `raw_load` from the pointer's repr.
     LoadThroughPtr,
 }
 
@@ -618,8 +618,7 @@ impl OpKind {
             | OpKind::Contains
             | OpKind::GetAttr
             | OpKind::InteriorPtrExpose
-            | OpKind::StoreThroughPtr
-            | OpKind::LoadThroughPtr => Some(2),
+            | OpKind::StoreThroughPtr => Some(2),
 
             // ternary
             OpKind::SetAttr
@@ -644,6 +643,7 @@ impl OpKind {
             | OpKind::LlVecCopyFromSlice
             | OpKind::SimpleCall
             | OpKind::CallArgs
+            | OpKind::LoadThroughPtr
             | OpKind::Hint => None,
 
             // Pyre's synthetic spelling of the one-argument

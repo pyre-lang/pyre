@@ -4705,6 +4705,17 @@ pub(in crate::front::mir) fn tyref_is_object_pointer_gcarray_slice(
     )
 }
 
+/// `&mut T`: an exclusive reference, as opposed to `&T` or a raw pointer.
+pub(in crate::front::mir) fn tyref_is_mut_ref(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|node| strip_ty_indirections(node, llbc))
+        .and_then(|node| node.get("Ref"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.get(2))
+        .and_then(serde_json::Value::as_str)
+        == Some("Mut")
+}
+
 /// `&T` whose pointee is a `PyObject` pointer — the argument of
 /// `slice::from_ref` that becomes `newlist(x)`.
 pub(in crate::front::mir) fn tyref_is_shared_ref_to_object_pointer(

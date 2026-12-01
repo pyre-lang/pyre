@@ -399,7 +399,7 @@ fn raw_load_ops(
 /// words are address words, so a load / store through a call-returned
 /// scalar reference is the offset-0 `raw_load` / `raw_store`, the
 /// lowering every such deref had before it carried a repr choice. A
-/// store without a raw word descr is left for the leftover check.
+/// load or store without a raw word descr is left for the leftover check.
 pub(crate) fn lower_through_ptr_without_annotation(graph: &mut FunctionGraph) {
     let block_ids: Vec<_> = graph.iter_blocks().map(|b| b.id).collect();
     for id in block_ids {
@@ -407,9 +407,10 @@ pub(crate) fn lower_through_ptr_without_annotation(graph: &mut FunctionGraph) {
         let mut new_ops = Vec::with_capacity(ops.len());
         for op in ops {
             match &op.kind {
-                OpKind::LoadThroughPtr { ptr, raw } => {
-                    new_ops.extend(raw_load_ops(graph, op.result.clone(), ptr, raw));
-                }
+                OpKind::LoadThroughPtr {
+                    ptr,
+                    raw: Some(raw),
+                } => new_ops.extend(raw_load_ops(graph, op.result.clone(), ptr, raw)),
                 OpKind::StoreThroughPtr {
                     ptr,
                     value,
@@ -499,14 +500,14 @@ fn rewrite_one_load(
     graph: &mut FunctionGraph,
     result: Option<Variable>,
     ptr: &Variable,
-    raw: &RawWordDescr,
+    raw: Option<&RawWordDescr>,
     value_to_var: &LegacyToTyped,
-) -> Vec<SpaceOperation> {
+) -> Result<Vec<SpaceOperation>, String> {
     if let Some(ip) = interior_ptr_annotation(value_to_var, ptr)
         && !ip.ll_ptrtype.TO.is_container_type()
     {
         if interior_read_result_is_void(result.as_ref()) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let field =
             match setinteriorfield_field_name(&ip.ll_ptrtype.PARENTTYPE, &ip.ll_ptrtype.offsets) {
@@ -515,7 +516,7 @@ fn rewrite_one_load(
             };
         let v_ptr = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         let v_index = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        return vec![
+        return Ok(vec![
             SpaceOperation {
                 result: Some(v_ptr.clone()),
                 kind: OpKind::FieldRead {
@@ -540,21 +541,19 @@ fn rewrite_one_load(
                     base: v_ptr,
                     index: v_index,
                     field: FieldDescriptor::new(field, None),
-                    item_ty: raw.item_ty.clone(),
+                    item_ty: crate::model::load_through_ptr_item_ty(raw),
                     array_type_id: array_type_id_from_parent(&ip.ll_ptrtype.PARENTTYPE),
                     array: parent_array(&ip.ll_ptrtype.PARENTTYPE),
                 },
             },
-        ];
+        ]);
     }
-    if integer_address_annotation(value_to_var, ptr) {
-        return raw_load_ops(graph, result, ptr, raw);
+    if let Some(raw) = raw
+        && integer_address_annotation(value_to_var, ptr)
+    {
+        return Ok(raw_load_ops(graph, result, ptr, raw));
     }
-    panic!(
-        "rewrite_op_getinteriorfield: graph {} load_through_ptr on {:?}",
-        graph.name,
-        published_annotation(value_to_var, ptr)
-    );
+    Err("leftover LoadThroughPtr without a leaf-TO SomeInteriorPtr annotation".into())
 }
 
 fn reject_container_valued_element_field(
@@ -741,13 +740,18 @@ fn rewrite_block_stores(
                     }
                 }
                 OpKind::LoadThroughPtr { ptr, raw } => {
-                    new_ops.extend(rewrite_one_load(
+                    match rewrite_one_load(
                         graph,
                         op.result.clone(),
                         ptr,
-                        raw,
+                        raw.as_ref(),
                         value_to_var,
-                    ));
+                    ) {
+                        Ok(rewritten) => new_ops.extend(rewritten),
+                        Err(msg) => {
+                            panic!("rewrite_op_getinteriorfield: graph {} {msg}", graph.name)
+                        }
+                    }
                 }
                 OpKind::FieldRead {
                     base, field, ty, ..
@@ -1312,7 +1316,10 @@ mod tests {
         SomeValue::Integer(SomeInteger::new(false, false))
     }
 
-    fn load_through_graph(annotation: SomeValue, raw: RawWordDescr) -> (FunctionGraph, Variable) {
+    fn load_through_graph(
+        annotation: SomeValue,
+        raw: Option<RawWordDescr>,
+    ) -> (FunctionGraph, Variable) {
         let mut graph = FunctionGraph::new("caller_load");
         let entry = graph.startblock;
         let ptr = graph
@@ -1346,7 +1353,7 @@ mod tests {
     #[test]
     fn load_through_leaf_interior_ptr_is_getinteriorfield() {
         let (mut graph, ptr) =
-            load_through_graph(leaf_interior_ptr_annotation(), signed_word_descr());
+            load_through_graph(leaf_interior_ptr_annotation(), Some(signed_word_descr()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
         rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
@@ -1366,12 +1373,34 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn load_through_gc_leaf_interior_ptr_is_getinteriorfield() {
+        let (mut graph, ptr) = load_through_graph(leaf_interior_ptr_annotation(), None);
+        let mut value_to_var = HashMap::new();
+        value_to_var.insert(ptr.clone(), ptr.clone());
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        let reads: Vec<_> = graph
+            .iter_block_ops()
+            .filter_map(|(_, op)| match &op.kind {
+                OpKind::InteriorFieldRead { item_ty, field, .. } => {
+                    Some((item_ty.clone(), field.name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, vec![(ValueType::Ref(None), "value".to_string())]);
+        assert!(graph.iter_block_ops().all(|(_, op)| !matches!(
+            op.kind,
+            OpKind::LoadThroughPtr { .. } | OpKind::RawLoad { .. }
+        )));
+    }
+
     /// `rewrite_op_getinteriorfield` returns before the descr for a Void
     /// result, so the load leaves no `getinteriorfield` and no wrapper reads.
     #[test]
     fn load_through_leaf_interior_ptr_with_void_result_emits_nothing() {
         let (mut graph, ptr) =
-            load_through_graph(leaf_interior_ptr_annotation(), signed_word_descr());
+            load_through_graph(leaf_interior_ptr_annotation(), Some(signed_word_descr()));
         let result = graph
             .iter_block_ops()
             .find_map(|(_, op)| match op.kind {
@@ -1394,8 +1423,10 @@ mod tests {
 
     #[test]
     fn load_through_integer_address_is_raw_load() {
-        let (mut graph, ptr) =
-            load_through_graph(integer_address_annotation_value(), signed_word_descr());
+        let (mut graph, ptr) = load_through_graph(
+            integer_address_annotation_value(),
+            Some(signed_word_descr()),
+        );
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
         rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);

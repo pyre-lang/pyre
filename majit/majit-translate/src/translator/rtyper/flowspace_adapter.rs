@@ -4484,21 +4484,21 @@ pub fn translate_op(
             )])
         }
         OpKind::LoadThroughPtr { ptr, raw } => {
-            let item_ll = raw_load_item_lltype(
-                &raw.item_ty,
-                raw.itemsize,
-                raw.is_item_signed,
-                op.result.as_ref(),
-            )?;
-            let type_hl =
-                Hlvalue::Constant(Constant::new(ConstValue::LowLevelType(Box::new(item_ll))));
             let ptr_hl = lookup_operand(value_map, ptr, op, "ptr")?;
             let result = resolve_result_hlvalue(op, value_map)?;
-            Ok(vec![FlowspaceOp::new(
-                "load_through_ptr",
-                vec![ptr_hl, type_hl],
-                result,
-            )])
+            let mut args = vec![ptr_hl];
+            if let Some(raw) = raw {
+                let item_ll = raw_load_item_lltype(
+                    &raw.item_ty,
+                    raw.itemsize,
+                    raw.is_item_signed,
+                    op.result.as_ref(),
+                )?;
+                args.push(Hlvalue::Constant(Constant::new(ConstValue::LowLevelType(
+                    Box::new(item_ll),
+                ))));
+            }
+            Ok(vec![FlowspaceOp::new("load_through_ptr", args, result)])
         }
 
         // ─── Call port (CallTarget per variant) ───
@@ -17762,6 +17762,27 @@ mod tests {
         assert_eq!(translated.len(), 1);
         assert_eq!(translated[0].opname, "store_through_ptr");
         assert_eq!(translated[0].args.len(), 2);
+    }
+
+    #[test]
+    fn translate_op_gc_load_through_ptr_has_one_arg() {
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_fixture");
+        let vars = mint_vars(&mut graph, 2);
+        value_map.insert(vars[0].clone(), Hlvalue::Variable(Variable::new()));
+        value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
+        let op = SpaceOperation {
+            result: Some(vars[1].clone()),
+            kind: OpKind::LoadThroughPtr {
+                ptr: vars[0].clone(),
+                raw: None,
+            },
+        };
+        let translated = translate_op(&op, &value_map, &empty_call_registry())
+            .expect("LoadThroughPtr arm must lower");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "load_through_ptr");
+        assert_eq!(translated[0].args.len(), 1);
     }
 
     #[test]

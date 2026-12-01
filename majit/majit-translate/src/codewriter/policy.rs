@@ -541,6 +541,7 @@ pub fn collect_declared_value_types<'a>(kind: &'a OpKind, out: &mut Vec<&'a Valu
     static UINT128: ValueType = ValueType::UInt128;
     static SINGLEFLOAT: ValueType = ValueType::SingleFloat;
     static FLOAT: ValueType = ValueType::Float;
+    static GCREF: ValueType = ValueType::Ref(None);
 
     match kind {
         // The type of the value the op reads or writes.
@@ -567,7 +568,8 @@ pub fn collect_declared_value_types<'a>(kind: &'a OpKind, out: &mut Vec<&'a Valu
         | OpKind::VableArrayRead { item_ty, .. }
         | OpKind::VableArrayWrite { item_ty, .. }
         | OpKind::VableArrayLen { item_ty, .. } => out.push(item_ty),
-        OpKind::LoadThroughPtr { raw, .. } => out.push(&raw.item_ty),
+        OpKind::LoadThroughPtr { raw: Some(raw), .. } => out.push(&raw.item_ty),
+        OpKind::LoadThroughPtr { raw: None, .. } => out.push(&GCREF),
 
         // The declared type of the op's result.
         OpKind::Call { result_ty, .. }

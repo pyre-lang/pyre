@@ -240,7 +240,7 @@ pub(crate) fn authoritative_result_type_from_op(
         }
         OpKind::LoadThroughPtr { raw, .. } => {
             concrete_if_known(valuetype_to_concrete_for_legacy(
-                &raw.item_ty,
+                &crate::model::load_through_ptr_item_ty(raw.as_ref()),
                 raw_alloc_flavor_structs,
             ))
         }

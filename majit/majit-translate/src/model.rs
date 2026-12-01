@@ -878,6 +878,10 @@ pub struct RawWordDescr {
     pub is_item_signed: bool,
 }
 
+pub fn load_through_ptr_item_ty(raw: Option<&RawWordDescr>) -> ValueType {
+    raw.map_or(ValueType::Ref(None), |raw| raw.item_ty.clone())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldDescriptor {
     pub name: String,
@@ -1808,10 +1812,10 @@ pub enum OpKind {
     /// Load through a call-returned scalar reference (`*p`). The op's
     /// `result` is the loaded value. A leaf `SomeInteriorPtr` lowers to
     /// `getinteriorfield`; an address word (`SomeInteger`) lowers to
-    /// `raw_load` at offset 0 with `raw`.
+    /// `raw_load` at offset 0 with `raw`. `None` is a GC word (kind `'r'`).
     LoadThroughPtr {
         ptr: crate::flowspace::model::Variable,
-        raw: RawWordDescr,
+        raw: Option<RawWordDescr>,
     },
     Call {
         target: CallTarget,
@@ -8644,10 +8648,9 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
 ///          [`has_no_side_effects`] / [`rec_op_has_side_effects`] port
 ///          routes that arm through this Step whenever a
 ///          [`ModelGraphLookup`] is supplied to the shared implementation.
-///          [`prune_dead_phis`] supplies none and therefore preserves its
-///          historical behaviour; [`prune_dead_direct_calls`] supplies the
-///          codewriter lookup and selects only this translator-gated arm for
-///          Spine A.
+///          [`prune_dead_phis`] supplies none (`translator=None`), so it
+///          keeps every direct call; [`transform_dead_op_vars`] supplies
+///          the codewriter lookup.
 ///   6. For each reachable block, walk its exits and drop
 ///      `Link.args[i]` for every `i` where `target.inputargs[i]`
 ///      is not in `read_vars` — inputarg-side trim happens in a
@@ -8659,13 +8662,14 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
 ///      if still present in `block.operations`) for every dead
 ///      Variable (`simplify.py:520-524`).
 pub fn prune_dead_phis(graph: &mut FunctionGraph) {
-    prune_dead_phis_impl(graph, None, false);
+    prune_dead_phis_impl(graph, None);
 }
 
-/// Run only the translator-gated `direct_call` arm of
-/// `simplify.transform_dead_op_vars_in_blocks`.
-pub(crate) fn prune_dead_direct_calls(graph: &mut FunctionGraph, lookup: &dyn ModelGraphLookup) {
-    prune_dead_phis_impl(graph, Some(lookup), true);
+/// `simplify.transform_dead_op_vars(graph, translator)`: the same pass with
+/// the translator, so its `direct_call` arm also removes a dead call to a
+/// graph without side effects (`has_no_side_effects`).
+pub(crate) fn transform_dead_op_vars(graph: &mut FunctionGraph, lookup: &dyn ModelGraphLookup) {
+    prune_dead_phis_impl(graph, Some(lookup));
 }
 
 /// The `translator` argument of `simplify.py has_no_side_effects` /
@@ -8841,11 +8845,7 @@ pub(crate) fn has_no_side_effects(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn prune_dead_phis_impl(
-    graph: &mut FunctionGraph,
-    lookup: Option<&dyn ModelGraphLookup>,
-    only_dead_direct_calls: bool,
-) {
+fn prune_dead_phis_impl(graph: &mut FunctionGraph, lookup: Option<&dyn ModelGraphLookup>) {
     use crate::inline::can_remove_op;
     use std::collections::HashMap;
     let start = graph.startblock;
@@ -8946,15 +8946,12 @@ fn prune_dead_phis_impl(
             // `simplify.py:441-445`:
             //   if not canremove(op, block):    read_vars.update(args)
             //   else:                           dependencies[result] += args
-            // The direct-call-only sweep keeps every other op, so their
-            // operands stay read: a call whose result feeds a dead but
-            // retained op is not dead here.
-            let removable =
-                can_remove_op(&op.kind) && Some(i) != raising_op_idx && !only_dead_direct_calls;
-            if let Some(result_var) = op.result.clone()
-                && removable
-            {
-                dependencies.entry(result_var).or_default().extend(operands);
+            // An op without a result stands for a void result Variable,
+            // which nothing reads, so its operands depend on nothing live.
+            if can_remove_op(&op.kind) && Some(i) != raising_op_idx {
+                if let Some(result_var) = op.result.clone() {
+                    dependencies.entry(result_var).or_default().extend(operands);
+                }
             } else {
                 for var in operands {
                     read_vars.insert(var);
@@ -9074,10 +9071,9 @@ fn prune_dead_phis_impl(
             None
         };
         for (i, op) in block.operations.iter().enumerate() {
-            let dead = match op.result.as_ref() {
-                Some(r) => !read_vars.contains(r),
-                None => false,
-            };
+            // `op.result not in read_vars`: an op without a result is a
+            // void result Variable, which is never read.
+            let dead = op.result.as_ref().is_none_or(|r| !read_vars.contains(r));
             let dead_direct_call = dead
                 && Some(i) != raising_op_idx
                 && lookup.is_some_and(|lookup| {
@@ -9085,12 +9081,7 @@ fn prune_dead_phis_impl(
                         && model_call_llop_name(&op.kind).is_none()
                         && !rec_op_has_side_effects(&op.kind, lookup, None)
                 });
-            if (dead
-                && can_remove_op(&op.kind)
-                && Some(i) != raising_op_idx
-                && !only_dead_direct_calls)
-                || dead_direct_call
-            {
+            if (dead && can_remove_op(&op.kind) && Some(i) != raising_op_idx) || dead_direct_call {
                 dead_op_positions.push((block.id, i));
             }
         }
@@ -9104,10 +9095,6 @@ fn prune_dead_phis_impl(
         for i in dead_indices.into_iter().rev() {
             block.operations.remove(i);
         }
-    }
-
-    if only_dead_direct_calls {
-        return;
     }
 
     // Step 6: trim Link.args at indices whose target inputarg is dead.
@@ -14211,7 +14198,7 @@ mod tests {
             .unwrap();
         graph.set_return(entry, Some(live_pure.clone()));
 
-        prune_dead_direct_calls(&mut graph, &lookup);
+        transform_dead_op_vars(&mut graph, &lookup);
 
         assert!(!graph_has_call(&graph, &dead_pure));
         assert!(graph_has_call(&graph, &dead_write));
@@ -14250,7 +14237,7 @@ mod tests {
         let call = graph.push_op_var(entry, direct_call(target), true).unwrap();
         make_exceptblock_reachable(&mut graph);
 
-        prune_dead_direct_calls(&mut graph, &lookup);
+        transform_dead_op_vars(&mut graph, &lookup);
 
         assert!(graph_has_call(&graph, &call));
     }
@@ -14297,15 +14284,15 @@ mod tests {
         let call = graph.push_op_var(entry, direct_call(target), true).unwrap();
         graph.set_return(entry, None);
 
-        prune_dead_direct_calls(&mut graph, &lookup);
+        transform_dead_op_vars(&mut graph, &lookup);
 
         assert!(graph_has_call(&graph, &call));
     }
 
-    /// A dead call whose result feeds a dead op the direct-call-only sweep
-    /// keeps stays, so the retained op never reads an undefined result.
+    /// A dead pure op is removed, so the dead call it reads is unread too
+    /// and goes with it (`flow_read_var_backward` over `dependencies`).
     #[test]
-    fn dead_direct_call_removal_keeps_a_call_read_by_a_retained_dead_op() {
+    fn dead_direct_call_removal_follows_a_dead_pure_op_reading_the_call() {
         let target = CallTarget::function_path(["pure"]);
         let lookup = TestModelGraphLookup {
             direct: vec![(target.clone(), Rc::new(pure_callee("pure")))],
@@ -14331,15 +14318,63 @@ mod tests {
             .unwrap();
         graph.set_return(entry, None);
 
-        prune_dead_direct_calls(&mut graph, &lookup);
+        transform_dead_op_vars(&mut graph, &lookup);
 
         let sum_kept = graph
             .blocks
             .iter()
             .flat_map(|block| &block.operations)
             .any(|op| op.result.as_ref() == Some(&sum));
-        assert!(sum_kept, "the direct-call-only sweep keeps the dead add");
-        assert!(graph_has_call(&graph, &call));
+        assert!(!sum_kept, "the dead add is removed");
+        assert!(
+            !graph_has_call(&graph, &call),
+            "the call only the dead add read is removed"
+        );
+    }
+
+    /// A call without a result is a void result Variable nothing reads: it
+    /// is removed when its callee has no side effects and kept otherwise.
+    #[test]
+    fn dead_direct_call_removal_covers_void_result_calls() {
+        let pure_target = CallTarget::function_path(["pure"]);
+        let raise_target = CallTarget::function_path(["raises"]);
+        let mut raises = pure_callee("raises");
+        make_exceptblock_reachable(&mut raises);
+        let lookup = TestModelGraphLookup {
+            direct: vec![
+                (pure_target.clone(), Rc::new(pure_callee("pure"))),
+                (raise_target.clone(), Rc::new(raises)),
+            ],
+            indirect: Vec::new(),
+
+            ..Default::default()
+        };
+        let mut graph = FunctionGraph::new("caller");
+        let entry = graph.startblock;
+        assert!(
+            graph
+                .push_op_var(entry, direct_call(pure_target), false)
+                .is_none()
+        );
+        assert!(
+            graph
+                .push_op_var(entry, direct_call(raise_target.clone()), false)
+                .is_none()
+        );
+        graph.set_return(entry, None);
+
+        transform_dead_op_vars(&mut graph, &lookup);
+
+        let calls: Vec<&CallTarget> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec![&raise_target]);
     }
 
     #[test]

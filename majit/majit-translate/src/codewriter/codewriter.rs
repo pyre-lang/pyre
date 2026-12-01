@@ -860,11 +860,9 @@ impl CodeWriter {
 
         // `all.py backend_optimizations` runs
         // `simplify.transform_dead_op_vars(graph, translator)` before
-        // `CodeWriter.transform_graph_to_jitcode` reaches jtransform. Spine A
-        // ports only its translator-gated dead `direct_call` arm here; the
-        // general dead-op pass remains outside this pipeline's scope.
+        // `CodeWriter.transform_graph_to_jitcode` reaches jtransform.
         let registry = self.real_rtyper_registry.borrow().clone();
-        crate::model::prune_dead_direct_calls(
+        crate::model::transform_dead_op_vars(
             &mut graph_owned,
             &DeadCallLookup {
                 callcontrol,

@@ -2135,7 +2135,9 @@ fn infer_op_type(kind: &OpKind) -> ValueType {
         OpKind::RawLoad { item_ty, .. } | OpKind::GcLoadIndexed { item_ty, .. } => {
             item_ty.clone()
         }
-        OpKind::LoadThroughPtr { raw, .. } => raw.item_ty.clone(),
+        OpKind::LoadThroughPtr { raw, .. } => {
+            crate::model::load_through_ptr_item_ty(raw.as_ref())
+        }
         OpKind::RawStore { .. } => ValueType::Void,
         OpKind::FieldRead { ty, .. } => ty.clone(),
         OpKind::FieldWrite { .. } => ValueType::Void,
