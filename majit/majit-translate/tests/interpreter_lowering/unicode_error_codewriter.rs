@@ -2,7 +2,7 @@
 //! The full dispatcher acceptance test separately exercises assembly with all
 //! layouts and callees; this fixture isolates the source-lowering dependency.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, load_llbc};
 use majit_translate::HostStaticAddrs;

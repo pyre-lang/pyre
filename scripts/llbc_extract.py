@@ -431,10 +431,10 @@ def _reject_unresolvable_include(where: str, tail: str) -> None:
         return
     # `concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json")` is the
     # watch const `#[gc_roots]` emits so cargo rebuilds the product crate
-    # when the table changes. The attribute returns the item unchanged when
-    # `pyre-macros` was built with `MAJIT_LLBC_EXTRACTION` (the extraction
-    # build), so no extracted crate ever compiles this include; the table
-    # feeds only the product build.
+    # when the table changes. The extraction build (`pyre-macros` built with
+    # `MAJIT_LLBC_EXTRACTION`) never compiles this include, but it does read
+    # the table for its doc markers; `_collect_inputs` adds each extracted
+    # crate's table to the digest directly.
     if tail.startswith(
         'concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json")'
     ):
@@ -1103,6 +1103,16 @@ def _collect_inputs(
     # covers, and dropping this leg left editing it invisible to `source=`.
     # That is the same escape the walk was written for, one input set along.
     files |= include_closure(root, files)
+    # Both modes. `#[gc_roots]` (`pyre-macros` `mark_extraction`) reads the
+    # crate's `gc-roots.table.json` while expanding under
+    # `MAJIT_LLBC_EXTRACTION` and records every applied row as a doc marker
+    # in the artefact. Neither channel above sees that read: the table sits
+    # beside `Cargo.toml`, outside every `src/` pathspec, and a proc macro's
+    # `std::fs` read never enters the file table Charon records.
+    for crate in crates:
+        table = (eng.spec(crate).crate_dir / "gc-roots.table.json").resolve()
+        if table.is_file() and table.is_relative_to(root):
+            files.add(table.relative_to(root))
     result = (sorted(files, key=lambda path: path.as_posix()), external)
     _inputs_cache[key] = result
     return result

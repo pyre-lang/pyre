@@ -18,7 +18,7 @@
 //! table length are that header word, not `ll_vec_length` of the first
 //! storage word.
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 

@@ -669,13 +669,19 @@ fn mmap_set_name(
         if name.len() + PREFIX.len() > 79 {
             return Err(pyre_interpreter::PyError::value_error("name is too long"));
         }
-        let flags = mmap_native(obj)?.flags;
-        if flags & rmmap::MAP_ANONYMOUS == 0 {
+        // One `mmap_native` read supplies both the flags and the mapping,
+        // so `obj` is dead before any call that can collect.
+        let native = mmap_native(obj)?;
+        if native.flags & rmmap::MAP_ANONYMOUS == 0 {
             return Err(pyre_interpreter::PyError::value_error(
                 "Cannot set annotation on non-anonymous mappings",
             ));
         }
-        let (ptr, len) = mmap_ptr(obj)?;
+        let mapped = native
+            .mapped
+            .as_ref()
+            .ok_or_else(|| pyre_interpreter::PyError::value_error("mmap closed or invalid"))?;
+        let (ptr, len) = (mapped.as_ptr() as *mut u8, mapped.len());
         let mut tagged = String::with_capacity(PREFIX.len() + name.len());
         tagged.push_str(PREFIX);
         tagged.push_str(&name);

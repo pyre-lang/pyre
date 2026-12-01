@@ -18,7 +18,7 @@
 //! produce a false red.  A stale artefact can only under-report, which
 //! passes; a new hint can only over-report, which fails.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, load_llbc};
 use majit_translate::front::llbc_hints::harvest_hints_from_llbcs;

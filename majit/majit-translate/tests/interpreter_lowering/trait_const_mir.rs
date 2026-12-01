@@ -6,7 +6,7 @@
 //! `NamedConst`, folded by `const_eval_init_body`. A zero-arg
 //! `__trait_const` call is not a registered graph.
 
-mod common;
+use crate::common;
 
 use common::build_semantic_program_from_llbcs_with_static_addrs_and_function_names;
 use common::{OBJECT_LLBC, load_llbc};

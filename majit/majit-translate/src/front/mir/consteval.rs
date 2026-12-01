@@ -439,7 +439,7 @@ impl<'a> Lowering<'a> {
     /// (`is_slice` / `is_cell` / `is_range`).
     ///
     /// The bucket carries only the address; the root comes from the
-    /// static's own declared type at the read site ([`tyref_class_root`]),
+    /// static's own declared type at the read site (`tyref_class_root`),
     /// so a host crate whose class root is not pyre's `PyType` — the
     /// `charon-corpus` `CelClass` — narrows to its own root rather than
     /// being stamped with pyre's.

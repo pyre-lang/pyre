@@ -8,7 +8,7 @@
 //! with that shape, and driving it here rather than waiting for a policy that
 //! admits it is what surfaced the element-type defect below.
 
-mod common;
+use crate::common;
 
 use common::{interpreter_llbc, with_shared_lowering};
 use majit_charon_reader::Llbc;

@@ -6,7 +6,7 @@
 //! cluster into `new_with_vtable`, and `jtransform.py rewrite_op_setfield`
 //! / `is_typeptr_getset` drops the typeptr store.
 
-mod common;
+use crate::common;
 
 use common::{
     OBJECT_LLBC, build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,

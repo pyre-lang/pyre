@@ -11,7 +11,7 @@
 //! never carried the iterator and the reserved spelling survived as a
 //! symbolic residual.
 
-mod common;
+use crate::common;
 
 use common::{MODULE_LLBC, load_llbc, lower_named_with_static_addrs};
 use majit_translate::model::{CallTarget, ExitSwitch, FunctionGraph, OpKind};

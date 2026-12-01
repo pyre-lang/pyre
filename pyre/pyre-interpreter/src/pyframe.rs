@@ -808,7 +808,7 @@ pub mod frame_locals_proxy {
         /// and built that dict to do it.
         ///
         /// Named for what it counts rather than `length`, because
-        /// `REVIEWED_UNROLL_SAFE` in `test_unroll_safe_inventory.rs` matches a
+        /// `REVIEWED_UNROLL_SAFE` in `interpreter_lowering/unroll_safe_inventory.rs` matches a
         /// hint by its leaf and `length` is already the leaf of
         /// `bufferview::BufferView::length`.
         ///

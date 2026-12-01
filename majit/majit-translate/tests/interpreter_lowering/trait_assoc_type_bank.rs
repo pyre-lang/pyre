@@ -11,7 +11,7 @@
 //! Without the resolution the two disagree on the bank of one value, and no
 //! kind for the caller's variable satisfies both callees.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, load_llbc, lower_named_with_static_addrs};
 use majit_charon_reader::Llbc;

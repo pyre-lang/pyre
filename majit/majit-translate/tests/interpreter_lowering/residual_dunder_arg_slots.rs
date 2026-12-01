@@ -21,7 +21,7 @@
 //! on: swapping two `&str`s for one enum also changes the count, but
 //! restoring a single `&str` would not.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, load_llbc, lower_named_with_static_addrs};
 use majit_charon_reader::Llbc;

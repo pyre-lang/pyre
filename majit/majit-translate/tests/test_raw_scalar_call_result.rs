@@ -10662,7 +10662,7 @@ fn instance_getclass_live_before_guard_value_includes_guarded_register() {
         let mut callcontrol = CallControl::new();
         callcontrol.set_struct_fields(context.struct_field_registry());
         callcontrol.immutable_fields_by_struct = ranks;
-        // Same install as `test_fast2locals_codewriter`: the graph was lowered
+        // Same install as `interpreter_lowering/fast2locals_codewriter.rs`: the graph was lowered
         // from this LLBC, so `fielddescrof` `getattr`s the harvested field
         // names (`LowerContext::struct_field_registry`).
         callcontrol.set_struct_fields(context.struct_field_registry());

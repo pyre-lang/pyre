@@ -2,7 +2,7 @@
 //! (the kwargsdict getitem family failed when a Signed FieldRead used an
 //! undefined operand).
 
-mod common;
+use crate::common;
 
 use common::{OBJECT_LLBC, load_llbc, lower_named_with_static_addrs};
 use majit_translate::model::{CallTarget, FunctionGraph, IndirectFamilyKey, LinkArg, OpKind};

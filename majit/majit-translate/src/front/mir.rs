@@ -632,9 +632,10 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
     let mut program_raw_alloc_flavor_structs = std::collections::HashSet::new();
     for llbc in llbcs {
         program_raw_alloc_flavor_structs.extend(
-            crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(
-                *llbc,
-            )),
+            value_type_inputs(llbc)
+                .raw_alloc_flavor_structs
+                .iter()
+                .cloned(),
         );
     }
     let mut duplicate_leaf_facts = DuplicateLeafFacts::default();
@@ -3111,22 +3112,50 @@ struct ForeignStructInst {
     args: Vec<String>,
 }
 
-fn consider_foreign_struct_ty(
+fn foreign_generic_adt_node(
     ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<(u64, serde_json::Map<String, serde_json::Value>)> {
+    let node = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc))?;
+    let adt = node.get("Adt").and_then(|v| v.as_object())?;
+    let def_id = type_decl_ref_adt_id(adt)?;
+    Some((def_id, adt.clone()))
+}
+
+/// Record one distinct struct ADT node. The artefact repeats the same
+/// node at every field, signature and local that names it, and the
+/// cached list lives as long as the `Llbc`, so equal nodes are kept once.
+/// Only a `Struct` declaration can yield an instantiation suffix
+/// (`foreign_body_generic_struct_own_instantiation_suffix`).
+fn push_foreign_generic_adt_node(
+    ty: &TyRef,
+    llbc: &Llbc,
+    found: &mut std::collections::BTreeMap<
+        (u64, String),
+        serde_json::Map<String, serde_json::Value>,
+    >,
+) {
+    let Some((def_id, adt)) = foreign_generic_adt_node(ty, llbc) else {
+        return;
+    };
+    if !llbc
+        .type_by_id(def_id)
+        .is_some_and(|td| matches!(td.kind, TypeDeclKind::Struct(_)))
+    {
+        return;
+    }
+    let key = serde_json::to_string(&adt).expect("an ADT node serializes");
+    found.entry((def_id, key)).or_insert(adt);
+}
+
+fn consider_foreign_struct_adt(
+    adt: &(u64, serde_json::Map<String, serde_json::Value>),
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
     found: &mut std::collections::BTreeSet<(u64, String, Vec<String>)>,
 ) {
-    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
-        return;
-    };
-    let Some(adt) = node.get("Adt").and_then(|v| v.as_object()) else {
-        return;
-    };
-    let Some(def_id) = type_decl_ref_adt_id(adt) else {
-        return;
-    };
-    let Some(td) = llbc.type_by_id(def_id) else {
+    let (def_id, adt) = adt;
+    let Some(td) = llbc.type_by_id(*def_id) else {
         return;
     };
     let name = td.item_meta.name_path_str();
@@ -3142,25 +3171,24 @@ fn consider_foreign_struct_ty(
     {
         return;
     }
-    found.insert((def_id, suffix, args));
+    found.insert((*def_id, suffix, args));
 }
 
-fn collect_foreign_generic_struct_instantiations(
+fn collect_foreign_generic_adt_nodes_compute(
     llbc: &Llbc,
-    tombstoned: &std::collections::HashSet<String>,
-) -> Vec<ForeignStructInst> {
-    let mut found = std::collections::BTreeSet::new();
+) -> Vec<(u64, serde_json::Map<String, serde_json::Value>)> {
+    let mut found = std::collections::BTreeMap::new();
     for td in llbc.iter_type_decls() {
         match &td.kind {
             TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => {
                 for f in fields {
-                    consider_foreign_struct_ty(&f.ty, llbc, tombstoned, &mut found);
+                    push_foreign_generic_adt_node(&f.ty, llbc, &mut found);
                 }
             }
             TypeDeclKind::Enum(variants) => {
                 for v in variants {
                     for f in &v.fields {
-                        consider_foreign_struct_ty(&f.ty, llbc, tombstoned, &mut found);
+                        push_foreign_generic_adt_node(&f.ty, llbc, &mut found);
                     }
                 }
             }
@@ -3176,11 +3204,11 @@ fn collect_foreign_generic_struct_instantiations(
             .iter()
             .chain(std::iter::once(&fd.signature.output))
         {
-            consider_foreign_struct_ty(ty, llbc, tombstoned, &mut found);
+            push_foreign_generic_adt_node(ty, llbc, &mut found);
         }
         if let Some(locals) = fd.unstructured_locals() {
             for local in &locals.locals {
-                consider_foreign_struct_ty(&local.ty, llbc, tombstoned, &mut found);
+                push_foreign_generic_adt_node(&local.ty, llbc, &mut found);
             }
         }
         let Some(u) = fd.unstructured() else {
@@ -3199,7 +3227,7 @@ fn collect_foreign_generic_struct_instantiations(
             &const_generics,
         );
         for ty in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
-            consider_foreign_struct_ty(ty, llbc, tombstoned, &mut found);
+            push_foreign_generic_adt_node(ty, llbc, &mut found);
         }
         if let Some(u) = crate::front::clause_spec::substituted_unstructured(
             callee,
@@ -3209,10 +3237,32 @@ fn collect_foreign_generic_struct_instantiations(
             &const_generics,
         ) {
             for local in &u.locals.locals {
-                consider_foreign_struct_ty(&local.ty, llbc, tombstoned, &mut found);
+                push_foreign_generic_adt_node(&local.ty, llbc, &mut found);
             }
             intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
         }
+    }
+    found
+        .into_iter()
+        .map(|((def_id, _), adt)| (def_id, adt))
+        .collect()
+}
+
+fn artefact_foreign_generic_adt_nodes(
+    llbc: &Llbc,
+) -> &Vec<(u64, serde_json::Map<String, serde_json::Value>)> {
+    llbc_derived(llbc)
+        .foreign_generic_adt_nodes
+        .get_or_init(|| collect_foreign_generic_adt_nodes_compute(llbc))
+}
+
+fn collect_foreign_generic_struct_instantiations(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<ForeignStructInst> {
+    let mut found = std::collections::BTreeSet::new();
+    for adt in artefact_foreign_generic_adt_nodes(llbc) {
+        consider_foreign_struct_adt(adt, llbc, tombstoned, &mut found);
     }
     found
         .into_iter()
@@ -3612,15 +3662,10 @@ impl CrateLoweringState {
         // re-enters through `is_unit_type`). Class-root spelling during
         // `ensure_stack_sensitive_fns` / `derive_program_metadata` then
         // sees the declared-GC set.
-        let _ = value_type_inputs(llbc);
+        let inputs = value_type_inputs(llbc);
         shadow_stack_erase::ensure_stack_sensitive_fns(llbc);
-        let immutable_fields = crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
-            std::slice::from_ref(llbc),
-        );
-        let mut raw_alloc_flavor_structs =
-            crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(
-                llbc,
-            ));
+        let immutable_fields = artefact_immutable_fields(llbc).clone();
+        let mut raw_alloc_flavor_structs = inputs.raw_alloc_flavor_structs.clone();
         // Flavor is a program-wide class property; a dependency's raw classes count here too.
         raw_alloc_flavor_structs.extend(program_raw_alloc_flavor_structs.iter().cloned());
         // Read the seeded set first. An unseeded artefact's first read
@@ -3868,9 +3913,7 @@ impl CrateLoweringState {
             })
             .map(|(path, _)| path.clone())
             .collect();
-        for fd in llbc.iter_local_fns() {
-            note_body_crate_root_into(fd, &mut struct_fields);
-        }
+        apply_artefact_body_crate_notes(llbc, &mut struct_fields);
         Self {
             known_trait_names,
             struct_field_attrs,
@@ -3907,9 +3950,7 @@ impl CrateLoweringState {
     /// Opaque import is a regular call
     /// (`StructFieldRegistry::foreign_callables`).
     pub(crate) fn note_loaded_crate_bodies(&mut self, llbc: &Llbc) {
-        for fd in llbc.iter_local_fns() {
-            note_body_crate_root_into(fd, &mut self.struct_fields);
-        }
+        apply_artefact_body_crate_notes(llbc, &mut self.struct_fields);
     }
 
     /// Union `other`'s harvested rows into this crate's registry. Later
@@ -4990,6 +5031,29 @@ fn fun_decl_is_jit_conditional_call(fd: &FunDecl) -> bool {
 /// `TranslationContext.buildflowgraph`). An Opaque FunDecl is
 /// `extfunc.py` / `lloperation.py` and stays residual. Tables live on
 /// the translation's `StructFieldRegistry`.
+fn artefact_body_crate_notes(llbc: &Llbc) -> &(Vec<String>, Vec<(String, String)>) {
+    llbc_derived(llbc).body_crate_notes.get_or_init(|| {
+        let mut fields = crate::front::semantic::StructFieldRegistry::default();
+        for fd in llbc.iter_local_fns() {
+            note_body_crate_root_into(fd, &mut fields);
+        }
+        (fields.foreign_body_roots, fields.foreign_callables)
+    })
+}
+
+fn apply_artefact_body_crate_notes(
+    llbc: &Llbc,
+    fields: &mut crate::front::semantic::StructFieldRegistry,
+) {
+    let (roots, callables) = artefact_body_crate_notes(llbc);
+    for root in roots {
+        fields.note_foreign_body_crate_root(root);
+    }
+    for (crate_root, stripped) in callables {
+        fields.note_foreign_body_callable(crate_root, stripped);
+    }
+}
+
 fn note_body_crate_root_into(
     fd: &FunDecl,
     fields: &mut crate::front::semantic::StructFieldRegistry,
@@ -9150,10 +9214,8 @@ impl DuplicateLeafFacts {
         llbc: &Llbc,
         program_raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     ) -> Self {
-        let mut raw_alloc_flavor_structs =
-            crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(
-                llbc,
-            ));
+        let inputs = value_type_inputs(llbc);
+        let mut raw_alloc_flavor_structs = inputs.raw_alloc_flavor_structs.clone();
         // `_alloc_flavor_` is a class property (`rclass.py` `getgcflavor`,
         // `ClassDesc.get_param`), one set for the program. This artefact's
         // markers are harvested above; callers pass the same set
@@ -9873,20 +9935,15 @@ impl<'a> LowerContext<'a> {
         // reads that OnceLock with `get` (it cannot `get_or_init`: harvest
         // re-enters through `is_unit_type`). Class-root spelling during
         // `ensure_stack_sensitive_fns` then sees the declared-GC set.
-        let _ = value_type_inputs(llbc);
+        let inputs = value_type_inputs(llbc);
         shadow_stack_erase::ensure_stack_sensitive_fns(llbc);
         // Single-function lowering is its own complete translation input.
         // Publish scalar kinds discovered from its TypeDecl layouts just as
         // [`link_transparent_scalar_types`] does for the whole-program path.
         llbc.register_transparent_scalar_kinds(discover_transparent_scalar_kinds(llbc));
         let gc_struct_ids = harvest_declared_gc_facts(llbc).gc_struct_ids();
-        let immutable_fields = crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
-            std::slice::from_ref(llbc),
-        );
-        let mut raw_alloc_flavor_structs =
-            crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(
-                llbc,
-            ));
+        let immutable_fields = artefact_immutable_fields(llbc).clone();
+        let mut raw_alloc_flavor_structs = inputs.raw_alloc_flavor_structs.clone();
         // Flavor is a program-wide class property; a dependency's raw classes count here too.
         raw_alloc_flavor_structs.extend(dependency_raw_alloc_flavor_structs.iter().cloned());
         let (_, _, mut struct_fields, _, _, struct_field_attrs, _, _) = derive_program_metadata(
@@ -9899,22 +9956,23 @@ impl<'a> LowerContext<'a> {
         // Same harvest `CrateLoweringState::new` runs, so a stand-alone
         // lowering sees this artefact's bodies before
         // `refuse_borrowed_transparent_scalar_residual`.
-        for fd in llbc.iter_local_fns() {
-            note_body_crate_root_into(fd, &mut struct_fields);
-        }
+        apply_artefact_body_crate_notes(llbc, &mut struct_fields);
         let tombstoned_leaves = tombstoned_leaves_of(llbc).clone();
         // Same cell-instantiation pass [`CrateLoweringState::new`] runs
         // after the artefact's tombstone set is final.
         register_std_cell_instantiation_rows(llbc, &mut struct_fields, &tombstoned_leaves);
+        // One harvest: `dont_look_inside_set_of` used to call
+        // `harvest_hints_from_llbcs` again for the residual set.
+        let func_hints =
+            crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
+        let dont_look_inside = dont_look_inside_from_hints(&func_hints);
         Self {
             llbc,
             struct_field_attrs,
             foreign_callables: struct_fields.foreign_callables,
             struct_fields: struct_fields.fields.into(),
-            dont_look_inside: dont_look_inside_set_of(llbc),
-            func_hints: crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(
-                llbc,
-            )),
+            dont_look_inside,
+            func_hints,
             tombstoned_leaves,
             gc_struct_ids,
             raw_alloc_flavor_structs,
@@ -9960,9 +10018,7 @@ impl<'a> LowerContext<'a> {
             foreign_callables: std::mem::take(&mut self.foreign_callables),
             ..Default::default()
         };
-        for fd in llbc.iter_local_fns() {
-            note_body_crate_root_into(fd, &mut fields);
-        }
+        apply_artefact_body_crate_notes(llbc, &mut fields);
         self.foreign_callables = fields.foreign_callables;
     }
 }
@@ -10046,10 +10102,18 @@ fn lower_fun_decl_with_static_addrs_and_root_stack(
 /// the `CallTarget::Method` hint for the same residual callees the
 /// whole-program build does.
 pub(crate) fn dont_look_inside_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
-    crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
-        .into_iter()
-        .filter(|(_, hints)| hints.iter().any(|h| h == "dont_look_inside"))
-        .map(|(path, _)| path)
+    dont_look_inside_from_hints(&crate::front::llbc_hints::harvest_hints_from_llbcs(
+        std::slice::from_ref(llbc),
+    ))
+}
+
+fn dont_look_inside_from_hints(
+    hints: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<String> {
+    hints
+        .iter()
+        .filter(|(_, hs)| hs.iter().any(|h| h == "dont_look_inside"))
+        .map(|(path, _)| path.clone())
         .collect()
 }
 

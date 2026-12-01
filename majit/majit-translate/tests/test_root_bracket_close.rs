@@ -51,6 +51,7 @@ use majit_translate::front::mir::{
     lower_fun_decl_with_static_addrs,
 };
 use majit_translate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind};
+use std::sync::OnceLock;
 
 fn fun_decl_named<'a>(llbc: &'a Llbc, leaf: &str) -> &'a majit_charon_reader::FunDecl {
     let suffix = format!("::{leaf}");
@@ -83,6 +84,23 @@ fn context_with_extras<'a>(llbc: &'a Llbc, extras: &[&Llbc]) -> LowerContext<'a>
     context
 }
 
+/// Linked context with other crates' bodies noted. Separate from
+/// `with_shared_lowering`'s bare cache: tests that use that helper must
+/// not see the extras.
+fn cached_linked_context(llbc: &'static Llbc) -> &'static LowerContext<'static> {
+    match llbc.crate_name() {
+        "pyre_interpreter" => {
+            static SLOT: OnceLock<LowerContext<'static>> = OnceLock::new();
+            SLOT.get_or_init(|| context_with_extras(llbc, &extras_for(llbc)))
+        }
+        "pyre_module" => {
+            static SLOT: OnceLock<LowerContext<'static>> = OnceLock::new();
+            SLOT.get_or_init(|| context_with_extras(llbc, &extras_for(llbc)))
+        }
+        other => panic!("linked LowerContext is per interpreter/module artefact, got {other}"),
+    }
+}
+
 /// `with_shared_lowering`'s cached context does not record other crates'
 /// bodies. Note them on a local context; the cached value is `&'static`
 /// and not `Clone`.
@@ -92,8 +110,7 @@ fn with_linked_lowering<R>(llbc: &'static Llbc, f: impl FnOnce(&LowerContext<'_>
         if extras.is_empty() {
             f(shared)
         } else {
-            let ctx = context_with_extras(llbc, &extras);
-            f(&ctx)
+            f(cached_linked_context(llbc))
         }
     })
 }

@@ -2,7 +2,7 @@
 //! on `PYRE_DYN_IMPL_VTABLES`. A new impl without `register_dyn_impl_vtable!`
 //! fails this test.
 
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, OBJECT_LLBC, load_llbc};
 use majit_charon_reader::ullbc::{Operand, PlaceKind, Rvalue, StmtKind};

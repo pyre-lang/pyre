@@ -124,42 +124,48 @@ fn classify_call(
     let path = fd.item_meta.name_path_str();
     let segments: Vec<&str> = path.split("::").collect();
     let leaf = *segments.last()?;
-    let names_type = |ty: &majit_charon_reader::ullbc::TyRef, name: &str| {
-        super::tyref_class_root(ty, llbc).is_some_and(|root| root.rsplit("::").next() == Some(name))
-    };
+    // Last TypeDecl segment, not `tyref_class_root`: the class-root walk
+    // builds the foreign generic-instantiation table and then scans it
+    // (`unique_foreign_generic_struct_instantiation_suffix`). These
+    // leaves only need the ADT's own name (`DictOperationGuard`,
+    // `RootScope`, `RootedOnceRef`).
+    let names_type = |ty: &TyRef, name: &str| tyref_adt_last_segment(ty, llbc) == Some(name);
     let receiver_ty = match call.args.first() {
         Some(Operand::Copy(p) | Operand::Move(p)) => Some(&p.ty),
         _ => None,
     };
-    let dest_items = is_rooted_items_ty(&call.dest.ty, llbc);
-    let recv_items = receiver_ty.is_some_and(|ty| is_rooted_items_ty(ty, llbc));
     // `DictOperationGuard` lives in `dictmultiobject`, not `gc_roots`.
     // Charon names the constructor `dictmultiobject::<Impl>::new`, so the
     // type is read off the destination (and the receiver for `root`).
-    if (names_type(&call.dest.ty, "DictOperationGuard") && leaf == "new")
-        || (leaf == "new" && segments.contains(&"DictOperationGuard"))
+    // Gate the dest/receiver type walk on the leaf: `names_type` of every
+    // `Call` dest used to force the class-root table on ordinary `new`.
+    if leaf == "new"
+        && (segments.contains(&"DictOperationGuard")
+            || names_type(&call.dest.ty, "DictOperationGuard"))
     {
         return Some((Leaf::GuardNew, false));
     }
-    if receiver_ty.is_some_and(|ty| names_type(ty, "DictOperationGuard"))
-        || segments.contains(&"DictOperationGuard")
+    if matches!(leaf, "root" | "drop" | "drop_in_place")
+        && (segments.contains(&"DictOperationGuard")
+            || receiver_ty.is_some_and(|ty| names_type(ty, "DictOperationGuard")))
     {
         match leaf {
             "root" => return Some((Leaf::GuardRoot, true)),
             "drop" | "drop_in_place" => return Some((Leaf::Close, true)),
-            "new" => {}
             _ => {}
         }
     }
     if !segments.contains(&super::ROOT_SCOPE_MODULE) {
         return None;
     }
+    let dest_items = is_rooted_items_ty(&call.dest.ty, llbc);
+    let recv_items = receiver_ty.is_some_and(|ty| is_rooted_items_ty(ty, llbc));
     let is_method = segments.contains(&super::ROOT_SCOPE_TYPE)
         || segments.iter().any(|s| s.starts_with('<'))
         || dest_items
         || recv_items;
     if is_method {
-        if names_type(&call.dest.ty, super::ROOT_SCOPE_TYPE) && leaf == "new" {
+        if leaf == "new" && names_type(&call.dest.ty, super::ROOT_SCOPE_TYPE) {
             return Some((Leaf::Open, false));
         }
         if dest_items && matches!(leaf, "new" | "default") {
@@ -245,16 +251,38 @@ fn special_open_guard(specials: &HashMap<usize, Special>, local: usize) -> Optio
     }
 }
 
-/// Unique `RootedItems` ADT: class-root / type-decl identity. FunDecl
-/// path segments are not consulted.
+/// Unique `RootedItems` ADT: TypeDecl path after stripping Ref / Dedup
+/// wrappers. FunDecl path segments are not consulted. The last segment
+/// `gc_rooted_items_type_path` used to read off `tyref_class_root` is
+/// this TypeDecl name when the class-root has no instantiation suffix.
 fn is_rooted_items_ty(ty: &TyRef, llbc: &Llbc) -> bool {
-    if super::tyref_class_root(ty, llbc).is_some_and(|root| super::gc_rooted_items_type_path(&root))
+    if let Some(path) = tyref_adt_name_path(ty, llbc)
+        && super::gc_rooted_items_type_path(path)
     {
         return true;
     }
     super::output_adt_def_id_free(ty, llbc)
         .and_then(|id| llbc.type_by_id(id))
         .is_some_and(|t| super::gc_rooted_items_type_path(&t.item_meta.name_path()))
+}
+
+/// Nominal ADT `ItemMeta::name_path` of `ty`, peeling Ref / Dedup /
+/// HashConsed wrappers (`strip_ty_wrappers`) and one `RawPtr` level, the
+/// same shapes `tyref_class_root_with` accepts. `output_adt_def_id_free`
+/// does not peel `Ref`.
+fn tyref_adt_name_path<'a>(ty: &TyRef, llbc: &'a Llbc) -> Option<&'a str> {
+    let node = super::strip_ty_wrappers(super::tyref_node(ty, llbc)?, llbc)?;
+    let node = match node.as_object().and_then(|obj| obj.get("RawPtr")) {
+        Some(raw) => super::strip_ty_wrappers(raw.as_array()?.first()?, llbc)?,
+        None => node,
+    };
+    super::adt_node_def_id(node)
+        .and_then(|id| llbc.type_by_id(id))
+        .map(|td| td.item_meta.name_path_str())
+}
+
+fn tyref_adt_last_segment<'a>(ty: &TyRef, llbc: &'a Llbc) -> Option<&'a str> {
+    tyref_adt_name_path(ty, llbc).map(|path| path.rsplit("::").next().unwrap_or(path))
 }
 
 fn slice_of_special(special: Special) -> Option<usize> {
@@ -6157,22 +6185,6 @@ pub fn discover_stack_fn_effects(
     discover_stack_effects(llbc)
 }
 
-fn local_callee_answer(
-    llbc: &Llbc,
-    identity: &str,
-    local: &HashSet<&str>,
-    class: &HashMap<String, CalleeEffect>,
-) -> CalleeEffect {
-    if local.contains(identity) {
-        class
-            .get(identity)
-            .cloned()
-            .unwrap_or_else(CalleeEffect::bottom)
-    } else {
-        callee_effect_of(llbc, identity)
-    }
-}
-
 /// Least consistent assignment of per-body [`stack_walk`] over this artefact.
 ///
 /// `GraphAnalyzer.analyze` / `analyze_direct_call`: every local body
@@ -6185,10 +6197,13 @@ fn local_callee_answer(
 /// (`param_slots` bounded by arity). Depth-neutral is the same
 /// assignment: `effect().is_none() && saw_open`.
 ///
-/// `class`, `identities[i]`, and `callers` are keyed by
-/// [`super::scope_owner_identity`], matching
-/// `GraphAnalyzer.analyze_direct_call` / `DependencyTracker` which key
-/// by graph object. `ItemMeta::name_path` is a label, not an identity.
+/// The assignment is keyed by interned [`super::scope_owner_identity`],
+/// matching `GraphAnalyzer.analyze_direct_call` / `DependencyTracker`
+/// which key by graph object. Duplicate identities share one slot, the
+/// way `DependencyTracker.enter` unions graphs that are the same
+/// object. `ItemMeta::name_path` is a label, not an identity. FunDecl
+/// `def_id` is only a cache onto that intern; a foreign declaration
+/// whose identity collides with a local one reuses the local slot.
 fn discover_stack_effects(
     llbc: &Llbc,
 ) -> (
@@ -6208,17 +6223,30 @@ fn discover_stack_effects(
         .iter()
         .map(|fd| super::scope_owner_identity(llbc, fd))
         .collect();
-    let local: HashSet<&str> = identities.iter().map(String::as_str).collect();
-    let mut callers: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut intern: HashMap<&str, u32> = HashMap::new();
+    let mut intern_of: Vec<u32> = Vec::with_capacity(fds.len());
+    for identity in &identities {
+        let id = if let Some(&id) = intern.get(identity.as_str()) {
+            id
+        } else {
+            let id = intern.len() as u32;
+            intern.insert(identity.as_str(), id);
+            id
+        };
+        intern_of.push(id);
+    }
+    let nclass = intern.len();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); nclass];
     // Concrete assignment, including resolved None. Missing is only the
     // pre-init state; lookup must not revive `bottom` (`returns_index`)
     // for a body already joined to None.
-    let mut class: HashMap<String, CalleeEffect> = HashMap::new();
-    for identity in &identities {
-        class.insert(identity.clone(), CalleeEffect::bottom());
-    }
-    let mut last_walk: Vec<Option<(Vec<(String, CalleeEffect)>, CalleeEffect, bool)>> =
+    let mut class: Vec<CalleeEffect> = vec![CalleeEffect::bottom(); nclass];
+    let mut last_walk: Vec<Option<(Vec<(u32, CalleeEffect)>, CalleeEffect, bool)>> =
         vec![None; fds.len()];
+    let mut fd_intern: HashMap<u64, u32> = HashMap::with_capacity(fds.len());
+    for (i, fd) in fds.iter().enumerate() {
+        fd_intern.insert(fd.def_id, intern_of[i]);
+    }
     for (i, fd) in fds.iter().enumerate() {
         let Some(body) = fd.unstructured_shared() else {
             continue;
@@ -6229,9 +6257,23 @@ fn discover_stack_effects(
                 continue;
             }
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-                && let Some(identity) = callee_identity(call, llbc)
+                && let Some(callee) = callee_fun_decl(call, llbc)
             {
-                callers.entry(identity).or_default().push(i);
+                let callee_id = if let Some(&id) = fd_intern.get(&callee.def_id) {
+                    Some(id)
+                } else {
+                    let identity = super::scope_owner_identity(llbc, callee);
+                    match intern.get(identity.as_str()).copied() {
+                        Some(id) => {
+                            fd_intern.insert(callee.def_id, id);
+                            Some(id)
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(id) = callee_id {
+                    callers[id as usize].push(i);
+                }
             }
         }
     }
@@ -6246,6 +6288,16 @@ fn discover_stack_effects(
     let mut skips = 0usize;
     let mut max_visits = 0u32;
     let mut visits = vec![0u32; fds.len()];
+    let enqueue_callers =
+        |id: usize, queued: &mut [bool], queue: &mut VecDeque<usize>, callers: &[Vec<usize>]| {
+            for &caller in &callers[id] {
+                if queued[caller] {
+                    continue;
+                }
+                queued[caller] = true;
+                queue.push_back(caller);
+            }
+        };
     while let Some(i) = queue.pop_front() {
         queued[i] = false;
         pops += 1;
@@ -6253,10 +6305,12 @@ fn discover_stack_effects(
         if visits[i] > max_visits {
             max_visits = visits[i];
         }
+        let class_id = intern_of[i] as usize;
         let walk_effect = if let Some((queried, prev, _)) = &last_walk[i]
-            && queried.iter().all(|(identity, answer)| {
-                local_callee_answer(llbc, identity, &local, &class) == *answer
-            }) {
+            && queried
+                .iter()
+                .all(|(id, answer)| class[*id as usize] == *answer)
+        {
             skips += 1;
             prev.clone()
         } else if is_origportal_alias_fd(llbc, fds[i]) {
@@ -6264,10 +6318,7 @@ fn discover_stack_effects(
         } else {
             let Some(body) = fds[i].unstructured_shared() else {
                 let none = CalleeEffect::none();
-                let old = class
-                    .get(&identities[i])
-                    .cloned()
-                    .unwrap_or_else(CalleeEffect::bottom);
+                let old = class[class_id].clone();
                 let joined = old.join_two_results(&none);
                 debug_assert!(
                     old.leq(&joined),
@@ -6276,37 +6327,28 @@ fn discover_stack_effects(
                     joined.describe()
                 );
                 if joined != old {
-                    class.insert(identities[i].clone(), joined);
-                    for &caller in callers.get(&identities[i]).into_iter().flatten() {
-                        if queued[caller] {
-                            continue;
-                        }
-                        queued[caller] = true;
-                        queue.push_back(caller);
-                    }
+                    class[class_id] = joined;
+                    enqueue_callers(class_id, &mut queued, &mut queue, &callers);
                 }
                 continue;
             };
             walks += 1;
             let queried = std::cell::RefCell::new(Vec::new());
             let effect = |identity: &str| {
-                let answer = local_callee_answer(llbc, identity, &local, &class);
-                if local.contains(identity) {
-                    queried
-                        .borrow_mut()
-                        .push((identity.to_string(), answer.clone()));
+                if let Some(&id) = intern.get(identity) {
+                    let answer = class[id as usize].clone();
+                    queried.borrow_mut().push((id, answer.clone()));
+                    answer
+                } else {
+                    callee_effect_of(llbc, identity)
                 }
-                answer
             };
             let walk = stack_walk(&body, llbc, &effect);
             let walk_effect = walk.effect();
             last_walk[i] = Some((queried.into_inner(), walk_effect.clone(), walk.saw_open));
             walk_effect
         };
-        let old = class
-            .get(&identities[i])
-            .cloned()
-            .unwrap_or_else(CalleeEffect::bottom);
+        let old = class[class_id].clone();
         let joined = old.join_two_results(&walk_effect);
         debug_assert!(
             old.leq(&joined),
@@ -6317,14 +6359,8 @@ fn discover_stack_effects(
         if joined == old {
             continue;
         }
-        class.insert(identities[i].clone(), joined);
-        for &caller in callers.get(&identities[i]).into_iter().flatten() {
-            if queued[caller] {
-                continue;
-            }
-            queued[caller] = true;
-            queue.push_back(caller);
-        }
+        class[class_id] = joined;
+        enqueue_callers(class_id, &mut queued, &mut queue, &callers);
     }
     let mut sensitive: Vec<String> = Vec::new();
     let mut leaves: Vec<String> = Vec::new();
@@ -6333,10 +6369,7 @@ fn discover_stack_effects(
     let mut observes: Vec<String> = Vec::new();
     let mut neutrals: Vec<String> = Vec::new();
     for (i, identity) in identities.iter().enumerate() {
-        let effect = class
-            .get(identity)
-            .cloned()
-            .unwrap_or_else(CalleeEffect::none);
+        let effect = class[intern_of[i] as usize].clone();
         let saw_open = last_walk[i]
             .as_ref()
             .map(|(_, _, open)| *open)

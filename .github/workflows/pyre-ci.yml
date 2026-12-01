@@ -685,8 +685,13 @@ jobs:
     - name: Build test binaries (dynasm)
       shell: bash
       # Separate compilation failures from test failures in the job log. The
-      # following test command reuses these artifacts.
-      run: cargo test --all --no-run --no-default-features --features dynasm,cpyext,pyre-module
+      # following test command reuses these artifacts. The package selection
+      # matches the run below, `--exclude majit-backend-wasm` included:
+      # leaving the wasm crate in `--all` here unifies its dependencies'
+      # features differently, so the run step recompiled them.
+      run: |
+        cargo test --all --no-run --no-default-features --features dynasm,cpyext,pyre-module \
+          --exclude majit-backend-wasm
 
     - name: Run cargo tests (dynasm)
       shell: bash

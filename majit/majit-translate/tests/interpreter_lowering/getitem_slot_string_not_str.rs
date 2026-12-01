@@ -2,7 +2,7 @@
 //! `getitem_slot`'s `format!("'{}' object is not subscriptable", …)` may
 //! collapse via `str(value)` then `add` of rstr `STR` pieces; the
 //! `type_name_of` result itself must not be an `add` operand.
-mod common;
+use crate::common;
 
 use common::{INTERPRETER_LLBC, load_llbc, lower_named_with_static_addrs};
 use majit_translate::model::{CallTarget, LinkArg, OpKind, ValueType};

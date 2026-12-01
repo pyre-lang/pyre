@@ -4812,7 +4812,7 @@ impl<'a> Transformer<'a> {
     /// `simplify_lowered_graph` runs `prune_dead_phis` unconditionally, as
     /// `all_passes` does (simplify.py).
     ///
-    /// `tests/test_vable_array_len.rs` holds the regression: not just
+    /// `tests/interpreter_lowering/vable_array_len.rs` holds the regression: not just
     /// "the `len` lowered to `ArrayLen`", but that the array appears in no
     /// link's args and is no block's inputarg anywhere in the graph.
     /// Enumerating individual escape routes is what let `_check_stack_index`

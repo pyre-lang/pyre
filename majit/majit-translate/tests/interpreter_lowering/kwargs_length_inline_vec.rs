@@ -5,7 +5,7 @@
 //! `VecFieldPart::Len` getfield of that parent, not `ll_vec_length` of
 //! the first header word (the data pointer) plus `raw_load` at +16.
 
-mod common;
+use crate::common;
 
 use common::{
     OBJECT_LLBC, build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,

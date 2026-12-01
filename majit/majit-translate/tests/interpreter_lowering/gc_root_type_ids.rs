@@ -5,7 +5,7 @@
 //! an empty answer here means the slice or the `{"Value": [id, body]}`
 //! spelling went unread, not that the crate has none.
 
-mod common;
+use crate::common;
 
 use common::{OBJECT_LLBC, load_llbc};
 use majit_translate::memory::gctransform::liveness;

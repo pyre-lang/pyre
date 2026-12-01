@@ -3475,13 +3475,13 @@
       "live": [
         "obj"
       ],
-      "line": 779,
+      "line": 785,
       "col": 7
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire",
-      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@852",
+      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@858",
       "fn_ident": "acquire",
       "impl_self": "MmapPattern",
       "segment": "map_err",
@@ -3490,13 +3490,13 @@
       "live": [
         "obj"
       ],
-      "line": 857,
+      "line": 863,
       "col": 8
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire",
-      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@852",
+      "func_key": "pyre_module::module::mmap::interp_mmap::<Impl>::acquire@858",
       "fn_ident": "acquire",
       "impl_self": "MmapPattern",
       "segment": "acquire_readbuf",
@@ -3505,7 +3505,7 @@
       "live": [
         "obj"
       ],
-      "line": 857,
+      "line": 863,
       "col": 17
     },
     {
@@ -3520,7 +3520,7 @@
       "live": [
         "obj"
       ],
-      "line": 1112,
+      "line": 1118,
       "col": 9
     },
     {
@@ -3535,13 +3535,13 @@
       "live": [
         "m"
       ],
-      "line": 1152,
+      "line": 1158,
       "col": 17
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_iterator_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_iterator_type::<Impl>::call@1179",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_iterator_type::<Impl>::call@1185",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "mmap_ptr",
@@ -3550,13 +3550,13 @@
       "live": [
         "it"
       ],
-      "line": 1184,
+      "line": 1190,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1346",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1352",
       "fn_ident": "call",
       "impl_self": "closure#5",
       "segment": "mmap_ptr",
@@ -3565,13 +3565,13 @@
       "live": [
         "obj"
       ],
-      "line": 1373,
+      "line": 1379,
       "col": 27
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1395",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1401",
       "fn_ident": "call",
       "impl_self": "closure#6",
       "segment": "mmap_ptr",
@@ -3580,13 +3580,13 @@
       "live": [
         "obj"
       ],
-      "line": 1407,
+      "line": 1413,
       "col": 31
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1433",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1439",
       "fn_ident": "call",
       "impl_self": "closure#7",
       "segment": "mmap_ptr",
@@ -3595,13 +3595,13 @@
       "live": [
         "obj"
       ],
-      "line": 1435,
+      "line": 1441,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1461",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1467",
       "fn_ident": "call",
       "impl_self": "closure#8",
       "segment": "mmap_ptr",
@@ -3610,13 +3610,13 @@
       "live": [
         "obj"
       ],
-      "line": 1463,
+      "line": 1469,
       "col": 35
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1600",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1606",
       "fn_ident": "call",
       "impl_self": "closure#13",
       "segment": "mmap_check_valid",
@@ -3625,13 +3625,13 @@
       "live": [
         "obj"
       ],
-      "line": 1602,
+      "line": 1608,
       "col": 16
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1630",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1636",
       "fn_ident": "call",
       "impl_self": "closure#15",
       "segment": "mmap_check_valid",
@@ -3640,13 +3640,13 @@
       "live": [
         "obj"
       ],
-      "line": 1632,
+      "line": 1638,
       "col": 16
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
       "func": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call",
-      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1648",
+      "func_key": "pyre_module::module::mmap::interp_mmap::init_mmap_type::<Impl>::call@1654",
       "fn_ident": "call",
       "impl_self": "closure#16",
       "segment": "mmap_ptr",
@@ -3656,7 +3656,7 @@
         "index",
         "obj"
       ],
-      "line": 1656,
+      "line": 1662,
       "col": 28
     },
     {
@@ -3671,7 +3671,7 @@
       "live": [
         "cls"
       ],
-      "line": 2400,
+      "line": 2406,
       "col": 16
     },
     {
@@ -3686,7 +3686,7 @@
       "live": [
         "cls"
       ],
-      "line": 2417,
+      "line": 2423,
       "col": 13
     },
     {
@@ -3701,7 +3701,7 @@
       "live": [
         "cls"
       ],
-      "line": 2465,
+      "line": 2471,
       "col": 21
     },
     {

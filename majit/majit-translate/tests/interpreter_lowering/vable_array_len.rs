@@ -7,7 +7,7 @@
 //! a call argument, a link argument — reaches `_check_no_vable_array` and
 //! aborts the build with "a virtualizable array is passed around".
 
-mod common;
+use crate::common;
 
 use common::interpreter_llbc;
 use majit_translate::flowspace::model::Variable;
