@@ -5518,7 +5518,8 @@ impl SemanticFunctionHeader {
                 error_carrier,
             )
             .is_none();
-        let return_is_str = dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
+        let mut return_is_str =
+            dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
         let return_container_root = dont_look_inside_return_container_root(
             &signature.output,
             llbc,
@@ -5572,7 +5573,7 @@ impl SemanticFunctionHeader {
             } else {
                 None
             };
-        let return_class_root = dont_look_inside_return_class_root(
+        let mut return_class_root = dont_look_inside_return_class_root(
             &signature.output,
             llbc,
             error_carrier,
@@ -5600,6 +5601,13 @@ impl SemanticFunctionHeader {
             gc_struct_ids,
             raw_alloc_flavor_structs,
         );
+        // `GraphStamp::apply` overwrites `finish()`'s `return_is_str`.
+        // `AbstractStringRepr.ll_str` identity: a `-> String` body that
+        // is `to_string` of an already-STR value yields `Ptr(STR)`.
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            return_is_str = true;
+            return_class_root = None;
+        }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
         // to `look_inside_graph` and the BFS, so the first registration
         // already sees `unroll_safe`. A spec copy misses `fn_path` in the
@@ -11037,6 +11045,12 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         );
         lo.graph.return_is_str =
             dont_look_inside_return_is_str(output, llbc, static_addrs.error_carrier);
+        // `-> String` whose body is `to_string` of an already-STR value
+        // yields `Ptr(STR)` (`rstr.py AbstractStringRepr.ll_str`).
+        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            lo.graph.return_is_str = true;
+            lo.graph.return_class_root = None;
+        }
         lo.graph.return_container_root = dont_look_inside_return_container_root(
             output,
             llbc,
