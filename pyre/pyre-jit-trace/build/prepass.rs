@@ -1346,6 +1346,11 @@ fn real_main() {
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
                     "listobject",
+                    "w_list_new_one",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "listobject",
                     "w_list_new_two",
                 ]),
                 majit_translate::CallPath::from_segments([
