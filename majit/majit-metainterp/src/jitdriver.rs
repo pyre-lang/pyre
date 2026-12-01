@@ -2208,30 +2208,12 @@ impl<S: JitState> JitDriver<S> {
         self.bridge_attempt_declined = parked.bridge_attempt_declined;
     }
 
-    /// `warmstate.py bound_reached` finally: clear `JC_TRACING` and drop the
-    /// attempt's History. Nested `park_nested_trace` state is not touched.
-    ///
-    /// The cell is the one `compile_and_run_once` bound as `self.jitdriver_sd`
-    /// (`active_jitdriver_sd`); `JitDriver::index` is only the fallback when
-    /// no attempt is live (jd0).
-    pub fn close_bound_reached_attempt(&mut self, starting_tracing_key: u64) {
-        let jd_no = self
-            .meta
-            .active_jitdriver_sd
-            .unwrap_or(self.index().unwrap_or(0));
-        self.close_bound_reached_attempt_on_driver(jd_no, starting_tracing_key);
-    }
-
-    /// `warmstate.py bound_reached` finally on `jitdriver_sd.warmstate` for
-    /// `jd_no`. NestedTraceGuard records that number at arm time.
-    pub fn close_bound_reached_attempt_on_driver(
-        &mut self,
-        jd_no: usize,
-        starting_tracing_key: u64,
-    ) {
-        self.abort_entry_tracing_on_driver(jd_no, starting_tracing_key);
-        self.meta
-            .discard_unfinished_compile_and_run_once(starting_tracing_key);
+    /// `warmstate.py bound_reached` finally: `cell.flags &= ~JC_TRACING`
+    /// on the cell the attempt marked, then drop the attempt's History.
+    /// Nested `park_nested_trace` state is not touched.
+    pub fn close_bound_reached_attempt(&mut self, cell: &BaseJitCell) {
+        cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+        self.meta.discard_unfinished_compile_and_run_once();
         self.sym = None;
     }
 }
@@ -3251,12 +3233,10 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// `warmstate.py bound_reached` `cell.flags |= JC_TRACING`.
-    /// Kept set through `convert_and_run_from_pyjitpl`; [`Self::abort_entry_tracing`]
-    /// is the `finally` that clears it.
-    pub fn mark_entry_tracing(&mut self, green_key: u64) {
-        self.meta
-            .warm_state_for_driver(self.index().unwrap_or(0))
-            .set_tracing_flag(green_key);
+    /// Re-marks the attempt's cell. Kept set through `convert_and_run_from_pyjitpl`;
+    /// [`Self::close_bound_reached_attempt`] is the `finally` that clears it.
+    pub fn mark_entry_tracing(&self, cell: &BaseJitCell) {
+        cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
     }
 
     /// Attach a GC allocator to the active backend.
@@ -11779,11 +11759,9 @@ impl<S: JitState> JitDriver<S> {
         self.meta.starting_green_key()
     }
 
-    /// pyjitpl.py `compile_and_run_once` `self.jitdriver_sd` of the live
-    /// attempt (`active_jitdriver_sd`). NestedTraceGuard records this at
-    /// arm time with [`Self::starting_green_key`].
-    pub fn starting_jitdriver_sd(&self) -> Option<usize> {
-        self.meta.active_jitdriver_sd
+    /// `warmstate.py bound_reached` `cell` of the active attempt.
+    pub fn starting_jitcell(&self) -> Option<std::rc::Rc<BaseJitCell>> {
+        self.meta.starting_jitcell()
     }
 
     /// interp_jit.py releaseall → memmgr.py release_all_loops.
@@ -13783,7 +13761,8 @@ mod tests {
         assert!(driver.is_tracing());
         assert!(driver.meta.profiler_tracing_active);
 
-        driver.close_bound_reached_attempt(inner.get_uhash());
+        let cell = driver.starting_jitcell().expect("attempt marked a cell");
+        driver.close_bound_reached_attempt(&cell);
         driver.restore_nested_trace();
         assert!(driver.meta.compile_tracing.is_some());
         assert!(driver.meta.profiler_tracing_active);
@@ -13825,7 +13804,8 @@ mod tests {
             "pending_vable_ptr and the MIFrame ConstPtr are extra roots"
         );
 
-        driver.close_bound_reached_attempt(key.get_uhash());
+        let cell = driver.starting_jitcell().expect("attempt marked a cell");
+        driver.close_bound_reached_attempt(&cell);
         assert!(!driver.is_tracing());
         assert!(driver.sym.is_none());
         assert!(driver.meta.single_pass_ref_scalar_values.is_none());
@@ -13872,7 +13852,8 @@ mod tests {
             )
         };
         assert!(driver.is_tracing());
-        driver.close_bound_reached_attempt(inner.get_uhash());
+        let cell = driver.starting_jitcell().expect("attempt marked a cell");
+        driver.close_bound_reached_attempt(&cell);
         assert!(!driver.is_tracing());
         driver.restore_nested_trace();
         assert!(driver.is_tracing());
@@ -16448,7 +16429,8 @@ mod tests {
         assert!(driver.cell_is_tracing_on_driver(idx1, hash));
         assert!(driver.cell_is_tracing_on_driver(idx0, hash));
 
-        driver.close_bound_reached_attempt(hash);
+        let cell = driver.starting_jitcell().expect("attempt marked a cell");
+        driver.close_bound_reached_attempt(&cell);
 
         assert!(
             !driver.cell_is_tracing_on_driver(idx1, hash),

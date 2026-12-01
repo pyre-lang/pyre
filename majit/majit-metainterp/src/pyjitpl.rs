@@ -3767,9 +3767,9 @@ impl<M: Clone> MetaInterp<M> {
     /// so the next `bound_reached` sees the same empty attempt fields a fresh
     /// MetaInterp would.
     ///
-    /// `JC_TRACING` is cleared by [`JitDriver::abort_entry_tracing`] on the
-    /// entering driver's `WarmEnterState`, not here.
-    pub fn discard_unfinished_compile_and_run_once(&mut self, _starting_tracing_key: u64) {
+    /// `JC_TRACING` is cleared on the marked cell by
+    /// [`JitDriver::close_bound_reached_attempt`], not here.
+    pub fn discard_unfinished_compile_and_run_once(&mut self) {
         let _ = self.tracing.take();
         let _ = self.compile_tracing.take();
         self.clear_trace_session();
@@ -7036,6 +7036,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut typed_values,
             finish_pin,
             force_finish,
+            marked,
         )
     }
 
@@ -7049,6 +7050,7 @@ impl<M: Clone> MetaInterp<M> {
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
+        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         // The commit marked this cell. Carry that cell's identity into
         // the TraceCtx, JitCellToken and the unconditional
@@ -7085,6 +7087,7 @@ impl<M: Clone> MetaInterp<M> {
             typed_values.clone(),
             self.staticdata.clone(),
         );
+        ctx.jitcell = Some(jitcell);
         live_greenkey_after_collect(pin, typed_values);
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &typed_values.types) as usize,
@@ -7271,6 +7274,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut typed_values,
             finish_pin,
             force_finish,
+            marked,
         )
     }
 
@@ -7283,6 +7287,7 @@ impl<M: Clone> MetaInterp<M> {
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
+        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         pin.reload(typed_values);
         self.prepare_trace_start_runtime();
@@ -7299,6 +7304,7 @@ impl<M: Clone> MetaInterp<M> {
             live_values,
             pin,
             force_finish,
+            jitcell,
         )
     }
 
@@ -7455,8 +7461,8 @@ impl<M: Clone> MetaInterp<M> {
     /// pycode]` that matches `warmstate.py make_green_key`.
     ///
     /// `code_slot` is the live pin of the portal `W_Code`. The pin is the
-    /// only Ref root; Int greens live in a function-local TLS key that is
-    /// not walked. After a collecting call, reload the Ref from `pin`
+    /// only Ref root; the key's Ref word is a copy that is not walked.
+    /// After a collecting call, reload the Ref from `pin`
     /// (`gctransform/shadowstack.py`).
     ///
     /// Returns `None` when the slot is not a live Ref pin (out of range
@@ -7475,13 +7481,6 @@ impl<M: Clone> MetaInterp<M> {
             return None;
         }
         let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
-        thread_local! {
-            static DECISION_KEY: std::cell::RefCell<majit_ir::GreenKey> =
-                std::cell::RefCell::new(majit_ir::GreenKey::with_types(
-                    vec![0_i64, 0, 0],
-                    vec![Type::Int, Type::Int, Type::Ref],
-                ));
-        }
         let live_code = pin.get();
         let profiled = majit_ir::pypyjit_greenkey_uhash(pc, true, live_code as u64) == green_key;
         if !profiled && majit_ir::pypyjit_greenkey_uhash(pc, false, live_code as u64) != green_key {
@@ -7490,13 +7489,14 @@ impl<M: Clone> MetaInterp<M> {
             // driver's spec, or the hash-only fallback.
             return None;
         }
-        Some(DECISION_KEY.with(|cell| {
-            let mut key = cell.borrow_mut();
-            key.values[0] = pc as i64;
-            key.values[1] = profiled as i64;
-            key.values[2] = live_code as i64;
-            f(&key, &pin)
-        }))
+        // `warmstate.py maybe_compile_and_run(*args)`: the greenargs are the
+        // caller's own arguments. `GreenKey` keeps three greens inline, so
+        // the key lives in this frame.
+        let key = majit_ir::GreenKey::with_types(
+            &[pc as i64, profiled as i64, live_code as i64][..],
+            [Type::Int, Type::Int, Type::Ref],
+        );
+        Some(f(&key, &pin))
     }
 
     /// `warmstate.py bound_reached` steps 4-5: mark the matched cell, or
@@ -7782,6 +7782,7 @@ impl<M: Clone> MetaInterp<M> {
         live_values: &[Value],
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
+        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         // warmstate.py bound_reached: MetaInterp(...) then
         // compile_and_run_once. The long-lived object stays; attempt
@@ -7812,6 +7813,7 @@ impl<M: Clone> MetaInterp<M> {
             green_key_values.clone(),
             self.staticdata.clone(),
         );
+        ctx.jitcell = Some(jitcell);
         live_greenkey_after_collect(pin, &mut green_key_values);
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &green_key_values.types) as usize,
@@ -14182,6 +14184,11 @@ impl<M: Clone> MetaInterp<M> {
     /// no trace is in progress.
     pub fn starting_green_key(&self) -> Option<u64> {
         self.tracing.as_ref().map(|ctx| ctx.green_key)
+    }
+
+    /// `warmstate.py bound_reached` `cell` of the active attempt.
+    pub fn starting_jitcell(&self) -> Option<std::rc::Rc<crate::warmstate::BaseJitCell>> {
+        self.tracing.as_ref().and_then(|ctx| ctx.jitcell.clone())
     }
 
     /// Run compiled code and return detailed guard failure information.
@@ -38102,7 +38109,7 @@ mod loop_side_table_tests {
             "pending_vable_ptr and the MIFrame ConstPtr are extra roots"
         );
 
-        meta.discard_unfinished_compile_and_run_once(0);
+        meta.discard_unfinished_compile_and_run_once();
 
         let mut after = 0usize;
         meta.walk_active_trace_refs(|_| after += 1);

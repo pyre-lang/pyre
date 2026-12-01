@@ -9044,8 +9044,7 @@ fn drive_portal_metatrace(
     if !driver.is_tracing() {
         return None;
     }
-    let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-    driver.arm_close_on_drop(starting_tracing_key);
+    driver.arm_close_on_drop();
     let meta = driver.meta_interp_mut();
     let live_frame = frame_root.frame() as *mut PyFrame;
     let pycode = pycode_root.get() as i64;
@@ -9587,8 +9586,7 @@ fn drive_generatorentry_trace(
         driver.restore_parked_outer();
         return None;
     }
-    let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-    driver.arm_close_on_drop(starting_tracing_key);
+    driver.arm_close_on_drop();
     let meta = driver.meta_interp_mut();
     // `JitDriver::force_start_tracing` opens the frontend envelope that
     // `compile_finish_from_active_session` drains. `MetaInterp::force_start_tracing`
@@ -10442,8 +10440,7 @@ fn drive_tuple_hash_trace(
         driver.restore_parked_outer();
         return None;
     }
-    let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-    driver.arm_close_on_drop(starting_tracing_key);
+    driver.arm_close_on_drop();
     let meta = driver.meta_interp_mut();
     // `JitDriver::force_start_tracing` opens the frontend envelope that
     // `compile_finish_from_active_session` drains. `MetaInterp::force_start_tracing`
@@ -11413,8 +11410,7 @@ fn drive_unpack_iterable_trace(
         driver.restore_parked_outer();
         return;
     }
-    let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-    driver.arm_close_on_drop(starting_tracing_key);
+    driver.arm_close_on_drop();
     let meta = driver.meta_interp_mut();
 
     // Seed every bank the extracted `jit_merge_point` names.  Green is
@@ -15418,9 +15414,9 @@ struct NestedTraceGuard<'a> {
     /// `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
     /// plus dropping the throwaway MetaInterp. Armed once this attempt
     /// has started tracing so every exit (compile, abort, exception,
-    /// unfinished walk) reaches `close_bound_reached_attempt`. The pair
-    /// is the cell captured at entry and that driver's `jitdriver_sd.index`.
-    close_attempt: Option<(u64, usize)>,
+    /// unfinished walk) reaches `close_bound_reached_attempt`. The cell
+    /// is the one the attempt marked.
+    close_attempt: Option<std::rc::Rc<majit_metainterp::warmstate::BaseJitCell>>,
 }
 
 /// `warmstate.py bound_reached` builds a fresh `MetaInterp`; pyre reuses
@@ -15461,12 +15457,14 @@ impl<'a> NestedTraceGuard<'a> {
         }
     }
 
-    fn arm_close_on_drop(&mut self, starting_tracing_key: u64) {
-        let jd_no = self
-            .driver
-            .starting_jitdriver_sd()
-            .unwrap_or(self.driver.index().unwrap_or(0));
-        self.close_attempt = Some((starting_tracing_key, jd_no));
+    fn arm_close_on_drop(&mut self) {
+        self.close_attempt = self.driver.starting_jitcell();
+    }
+
+    fn remark_entry_tracing(&self) {
+        if let Some(cell) = &self.close_attempt {
+            self.driver.mark_entry_tracing(cell);
+        }
     }
 
     /// Restore a parked outer attempt without closing this one.
@@ -15499,9 +15497,8 @@ impl DerefMut for NestedTraceGuard<'_> {
 
 impl Drop for NestedTraceGuard<'_> {
     fn drop(&mut self) {
-        if let Some((key, jd_no)) = self.close_attempt.take() {
-            self.driver
-                .close_bound_reached_attempt_on_driver(jd_no, key);
+        if let Some(cell) = self.close_attempt.take() {
+            self.driver.close_bound_reached_attempt(&cell);
         }
         self.restore_parked_outer();
     }
@@ -15643,8 +15640,7 @@ fn compile_and_run_once(
         }
     }
 
-    let starting_tracing_key = driver.starting_green_key().unwrap_or(green_key);
-    driver.arm_close_on_drop(starting_tracing_key);
+    driver.arm_close_on_drop();
     let mut propagated_exception = None;
     let mut published_abort_image = false;
     let first_segment = std::cell::Cell::new(true);
@@ -15770,9 +15766,9 @@ fn compile_and_run_once(
             // `warmstate.py bound_reached` keeps `JC_TRACING` set through
             // `convert_and_run_from_pyjitpl`; `abort_tracing` cleared it in
             // the Abort arm. Re-mark so a recursive portal sees the flag the
-            // way `bound_reached`'s try body does; `abort_entry_tracing` below
-            // is the `finally`.
-            driver.mark_entry_tracing(starting_tracing_key);
+            // way `bound_reached`'s try body does; the guard's
+            // `close_bound_reached_attempt` is the `finally`.
+            driver.remark_entry_tracing();
             let _ = pyre_jit_trace::trace::run_staged_walker_blackhole(
                 frame_root.frame() as *mut PyFrame,
                 pending,
@@ -20011,18 +20007,30 @@ mod tests {
         impl Drop for CloseKeys {
             fn drop(&mut self) {
                 let (driver, _) = driver_pair();
-                if let Some(k) = driver.starting_green_key() {
-                    driver.close_bound_reached_attempt(k);
+                if let Some(cell) = driver.starting_jitcell() {
+                    driver.close_bound_reached_attempt(&cell);
                 }
-                driver.close_bound_reached_attempt(self.outer);
-                driver.close_bound_reached_attempt(self.inner);
+                let outer = driver
+                    .meta_interp_mut()
+                    .warm_state_for_driver(0)
+                    .cell_by_key(self.outer);
+                if let Some(cell) = outer {
+                    driver.close_bound_reached_attempt(&cell);
+                }
+                let inner = driver
+                    .meta_interp_mut()
+                    .warm_state_for_driver(0)
+                    .cell_by_key(self.inner);
+                if let Some(cell) = inner {
+                    driver.close_bound_reached_attempt(&cell);
+                }
             }
         }
         let _cleanup = CloseKeys { outer, inner };
 
         let (driver, _) = driver_pair();
-        if let Some(k) = driver.starting_green_key() {
-            driver.close_bound_reached_attempt(k);
+        if let Some(cell) = driver.starting_jitcell() {
+            driver.close_bound_reached_attempt(&cell);
         }
         publish_kind0_descrs_before_trace();
         install_build_time_liveness_before_trace(driver.meta_interp_mut());
@@ -20079,8 +20087,7 @@ mod tests {
             assert!(driver.cell_is_tracing(inner));
             driver.meta_interp_mut().last_exc_value = 0xDEAD;
             driver.meta_interp_mut().portal_call_depth = 9;
-            let starting = driver.starting_green_key().unwrap_or(inner);
-            driver.arm_close_on_drop(starting);
+            driver.arm_close_on_drop();
         }
 
         assert!(
@@ -20150,17 +20157,23 @@ mod tests {
         impl Drop for CloseKey {
             fn drop(&mut self) {
                 let (driver, _) = driver_pair();
-                if let Some(k) = driver.starting_green_key() {
-                    driver.close_bound_reached_attempt(k);
+                if let Some(cell) = driver.starting_jitcell() {
+                    driver.close_bound_reached_attempt(&cell);
                 }
-                driver.close_bound_reached_attempt(self.0);
+                let cell = driver
+                    .meta_interp_mut()
+                    .warm_state_for_driver(0)
+                    .cell_by_key(self.0);
+                if let Some(cell) = cell {
+                    driver.close_bound_reached_attempt(&cell);
+                }
             }
         }
         let _cleanup = CloseKey(outer);
 
         let (driver, _) = driver_pair();
-        if let Some(k) = driver.starting_green_key() {
-            driver.close_bound_reached_attempt(k);
+        if let Some(cell) = driver.starting_jitcell() {
+            driver.close_bound_reached_attempt(&cell);
         }
         publish_kind0_descrs_before_trace();
         install_build_time_liveness_before_trace(driver.meta_interp_mut());
