@@ -152,6 +152,29 @@ pub(crate) fn is_deque(obj: PyObjectRef) -> bool {
     W_Deque::from_obj(obj).is_some()
 }
 
+/// `typedef.py _install_shortcuts` `shortcut___next__` for the exact deque
+/// iterators: whether `obj` is a deque (reverse) iterator, and its
+/// `descr_next`.
+pub(crate) fn is_deque_iter(obj: PyObjectRef) -> bool {
+    deque_iter::W_DequeIter::from_obj(obj).is_some()
+}
+
+pub(crate) fn deque_iter_descr_next(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    deque_iter::W_DequeIter::from_obj(obj)
+        .expect("deque iterator")
+        .__next__()
+}
+
+pub(crate) fn is_deque_rev_iter(obj: PyObjectRef) -> bool {
+    deque_rev_iter::W_DequeRevIter::from_obj(obj).is_some()
+}
+
+pub(crate) fn deque_rev_iter_descr_next(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    deque_rev_iter::W_DequeRevIter::from_obj(obj)
+        .expect("deque reverse iterator")
+        .__next__()
+}
+
 /// `interp_deque.py W_Deque._find_or_count`: walk the blocks from the left,
 /// compare every entry with `x` and check the lock after each `eq_w`.
 /// Answers the first matching position (`-1` when there is none) when
@@ -391,7 +414,7 @@ pub mod deque_iter {
             self.counter.max(0)
         }
 
-        fn __next__(&mut self) -> Result<PyObjectRef, crate::PyError> {
+        pub(crate) fn __next__(&mut self) -> Result<PyObjectRef, crate::PyError> {
             if let Err(error) = checklock(self.deque, self.lock) {
                 self.counter = 0;
                 return Err(error);
@@ -540,7 +563,7 @@ pub mod deque_rev_iter {
             self.counter.max(0)
         }
 
-        fn __next__(&mut self) -> Result<PyObjectRef, crate::PyError> {
+        pub(crate) fn __next__(&mut self) -> Result<PyObjectRef, crate::PyError> {
             if let Err(error) = checklock(self.deque, self.lock) {
                 self.counter = 0;
                 return Err(error);

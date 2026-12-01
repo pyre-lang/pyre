@@ -23437,6 +23437,12 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
     if crate::module::r#struct::is_unpack_iter(w_obj) {
         return unpack_iter_descr_next(w_obj).map(Some);
     }
+    if crate::module::_collections::is_deque_iter(w_obj) {
+        return crate::module::_collections::deque_iter_descr_next(w_obj).map(Some);
+    }
+    if crate::module::_collections::is_deque_rev_iter(w_obj) {
+        return crate::module::_collections::deque_rev_iter_descr_next(w_obj).map(Some);
+    }
     Ok(None)
 }
 
