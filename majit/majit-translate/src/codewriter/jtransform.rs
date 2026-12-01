@@ -6795,6 +6795,19 @@ impl<'a> Transformer<'a> {
             {
                 split
             }
+            // ── rewrite_op_getarraysubstruct ──
+            // `jtransform.py` `rewrite_op_getarraysubstruct` asserts raw +
+            // nolength and rewrites to `rewrite_op_direct_ptradd`.
+            OpKind::ArrayRead {
+                base,
+                index,
+                array,
+                nolength,
+                gckind,
+                ..
+            } if self.array_read_is_getarraysubstruct(base, array.as_ref(), *nolength, *gckind) => {
+                self.rewrite_op_getarraysubstruct(op, base, index, graph)
+            }
             // ── rewrite_op_getarrayitem ──
             OpKind::ArrayRead {
                 base,
@@ -10245,8 +10258,18 @@ impl<'a> Transformer<'a> {
             shift_v = prod;
         }
         if let Some(result) = op.result.clone() {
-            if let Some(ty) = ptr_ty.clone() {
-                result.set_concretetype(Some(ty));
+            // `rewrite_op_getarraysubstruct` keeps `op.result`
+            // (`jtransform.py`), whose type is `Ptr(Struct)`
+            // (`rptr.py` `PtrRepr.rtype_getitem`). Do not restamp that
+            // as `CArrayPtr`.
+            let keep_substruct = result.concretetype().as_ref().is_some_and(|ty| {
+                use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+                matches!(ty, LowLevelType::Ptr(ptr) if matches!(ptr.TO, PtrTarget::Struct(_)))
+            });
+            if !keep_substruct {
+                if let Some(ty) = ptr_ty.clone() {
+                    result.set_concretetype(Some(ty));
+                }
             }
             self.stamp_value_kind(
                 graph,
@@ -11728,6 +11751,63 @@ impl<'a> Transformer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// `getitem` of a raw nolength ARRAY of a container item
+    /// (`rptr.py` `PtrRepr.rtype_getitem` non-`InteriorPtrRepr`).
+    fn array_read_is_getarraysubstruct(
+        &self,
+        base: &crate::flowspace::model::Variable,
+        array: Option<&crate::translator::rtyper::lltypesystem::lltype::Array>,
+        nolength: bool,
+        gckind: crate::model::ArrayGcKind,
+    ) -> bool {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        if let Some(arr) =
+            crate::codewriter::call::array_from_concretetype(base.concretetype().as_ref())
+        {
+            return arr._gckind == GcKind::Raw
+                && matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
+                && arr.OF.is_container_type();
+        }
+        gckind == crate::model::ArrayGcKind::Raw
+            && nolength
+            && array.is_some_and(|arr| {
+                arr._gckind == GcKind::Raw
+                    && matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
+                    && arr.OF.is_container_type()
+            })
+    }
+
+    /// `jtransform.py` `rewrite_op_getarraysubstruct`: assert
+    /// `ARRAY._gckind == 'raw'` and `ARRAY._hints.get('nolength') is True`,
+    /// then `rewrite_op_direct_ptradd`.
+    fn rewrite_op_getarraysubstruct(
+        &mut self,
+        op: &SpaceOperation,
+        base: &crate::flowspace::model::Variable,
+        index: &crate::flowspace::model::Variable,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        let array = crate::codewriter::call::array_from_concretetype(base.concretetype().as_ref())
+            .or_else(|| match &op.kind {
+                OpKind::ArrayRead { array, .. } => array.clone(),
+                _ => None,
+            })
+            .expect("getarraysubstruct ARRAY = op.args[0].concretetype.TO");
+        assert!(
+            array._gckind == GcKind::Raw,
+            "getarraysubstruct ARRAY._gckind == 'raw'"
+        );
+        assert!(
+            matches!(array._hints.get("nolength"), Some(ConstValue::Bool(true))),
+            "getarraysubstruct ARRAY._hints.get('nolength') is True"
+        );
+        let args = [base.clone(), index.clone()];
+        self.rewrite_op_direct_ptradd(op, &args, &ValueType::Int, graph)
     }
 
     /// RPython: rewrite_op_getarrayitem
@@ -22661,6 +22741,153 @@ mod tests {
         assert_eq!(
             w_class_base, &frame,
             "w_class is read off the outer object; ops={ops:?}"
+        );
+    }
+
+    /// `taken_by_address` of a FLAG_STRUCT at offset 0 of a GC owner
+    /// (`ObjectKey` at `Entry`+0). `jtransform.py`
+    /// `Transformer.rewrite_op_getsubstruct` refuses every owner whose
+    /// `_gckind != 'raw'`, so a GC wide-inline borrow aborts with
+    /// `RawAddr`.
+    #[test]
+    fn rewrite_op_getfield_gc_wide_inline_borrow_offset_zero_aborts() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::FieldDescriptor;
+
+        let owner = "jtransform_entry::Entry";
+        let key = "jtransform_entry::ObjectKey";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let key_id = majit_ir::descr::StructId::from_canonical(key);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+                (key.to_string(), Some(key_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 3 * word,
+                align: word,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![
+                    StructFieldLayout {
+                        name: "key".into(),
+                        offset: 0,
+                        size: 2 * word,
+                        flag: majit_ir::descr::ArrayFlag::Struct,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "value".into(),
+                        offset: 2 * word,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        cc.set_struct_layout(
+            key_id,
+            StructLayout {
+                size: 2 * word,
+                align: word,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    StructFieldLayout {
+                        name: "hash".into(),
+                        offset: 0,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "obj".into(),
+                        offset: word,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        cc.set_struct_storage(&[crate::StructStorageDescriptor::headerless(owner)]);
+
+        let mut graph = FunctionGraph::new("get_slot_key");
+        let entry = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "entry".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, entry.clone());
+        let key_ref = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: entry.clone(),
+                    field: FieldDescriptor::new("key", Some(owner.into()))
+                        .with_taken_by_address(true),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        // Returned so `simplify.py transform_dead_op_vars` /
+        // `prune_dead_phis` keeps the read (`lloperation.py`
+        // `enum_ops_without_sideeffects` of `getfield`).
+        let hash_result = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: key_ref,
+                    field: FieldDescriptor::new("hash", Some(key.into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(hash_result));
+
+        let config = GraphTransformConfig::default();
+        let out = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = out
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .collect();
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
+                    if *variant == crate::model::UnsupportedExprKind::RawAddr
+            )),
+            "a GC wide-inline borrow aborts; ops={ops:?}"
         );
     }
 

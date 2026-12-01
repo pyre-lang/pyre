@@ -2768,7 +2768,8 @@ fn add_dest_struct_field_guard_classifies_uses() {
         serde_json::from_value(body_json).expect("fixture Unstructured parses")
     };
     let llbc = fixture_llbc();
-    let accepts = |body: &Unstructured| super::add_dest_used_only_as_struct_field(&llbc, body, 1);
+    let accepts =
+        |body: &Unstructured| super::struct_field_whole_entry_aliases(&llbc, body, 1).is_some();
     let elem_accepts = |body: &Unstructured| super::add_dest_used_as_struct_elem(&llbc, body, 1);
 
     let read = body_of(vec![

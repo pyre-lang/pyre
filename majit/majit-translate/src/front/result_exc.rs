@@ -4844,8 +4844,7 @@ fn emit_fn_item_call(
 
 /// Emit `call_once(env, args)` in `block`, returning the call result.  `arg` is
 /// the single closure argument (a `(x,)` tuple) or `None` for a niladic closure
-/// (an empty tuple the opaque body ignores) — the same `Args`-tuple shape
-/// `Rvalue::Aggregate` emits.
+/// (`rtuple.py` `TUPLE_TYPE` of zero fields is Void).
 pub(crate) fn emit_call_once(
     graph: &mut FunctionGraph,
     block: BlockId,
@@ -4856,55 +4855,53 @@ pub(crate) fn emit_call_once(
     args_tuple_suffix: &str,
 ) -> Variable {
     // The `(payload,)` Args tuple keys under the per-shape `Tuple<X>` leaf the
-    // extracted `call_once` reads `.0` from at `resolve_place`; a niladic
-    // closure's `()` tuple has no `.0` and stays bare `Tuple` (empty types →
-    // "" on both sides), so the suffix applies only when an argument is written.
-    let tuple_owner = if arg.is_some() {
-        format!("Tuple{args_tuple_suffix}")
-    } else {
-        "Tuple".to_string()
-    };
-    let args_tuple = graph.alloc_value_var();
-    graph.block_mut(block).operations.push(SpaceOperation {
-        result: Some(args_tuple.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(&tuple_owner),
-            args: Vec::new(),
-            result_ty: ValueType::Ref(Some(tuple_owner.clone())),
-        },
-    });
-    if let Some((value, value_ty, class_root)) =
-        arg.filter(|_| majit_ir::descr::is_shaped_tuple_name(&tuple_owner))
-    {
-        // RPython derives an instance field's low-level repr from the concrete
-        // annotation stored on that field (`rclass.py` `InstanceRepr._setup_repr`).
-        // Preserve the source payload class before this synthetic tuple write
-        // instead of widening every `Tuple<*mut T>.__pos_0` reader to OBJECTPTR.
-        // Bare `Tuple` is unit `()`: `TupleRepr.newtuple` of zero items is
-        // `inputconst(Void, ())`, so `getattr(Tuple, __pos_0)` raises.
-        let value = emit_narrow(graph, block, value, &class_root);
+    // extracted `call_once` reads `.0` from at `resolve_place`. A niladic
+    // closure's `()` is Void (`TUPLE_TYPE`), not a boxed empty Tuple.
+    let args_tuple = if let Some((value, value_ty, class_root)) = arg {
+        let tuple_owner = format!("Tuple{args_tuple_suffix}");
+        let args_tuple = graph.alloc_value_var();
         graph.block_mut(block).operations.push(SpaceOperation {
-            result: None,
-            kind: OpKind::FieldWrite {
-                base: args_tuple.clone(),
-                field: FieldDescriptor {
-                    name: "__pos_0".to_string(),
-                    owner_root: Some(tuple_owner.clone()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
-                value: LinkArg::Value(value),
-                ty: value_ty,
+            result: Some(args_tuple.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor(&tuple_owner),
+                args: Vec::new(),
+                result_ty: ValueType::Ref(Some(tuple_owner.clone())),
             },
         });
-    }
+        if majit_ir::descr::is_shaped_tuple_name(&tuple_owner) {
+            // RPython derives an instance field's low-level repr from the concrete
+            // annotation stored on that field (`rclass.py` `InstanceRepr._setup_repr`).
+            // Preserve the source payload class before this synthetic tuple write
+            // instead of widening every `Tuple<*mut T>.__pos_0` reader to OBJECTPTR.
+            // Bare `Tuple` is unit `()`: `TupleRepr.newtuple` of zero items is
+            // `inputconst(Void, ())`, so `getattr(Tuple, __pos_0)` raises.
+            let value = emit_narrow(graph, block, value, &class_root);
+            graph.block_mut(block).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: args_tuple.clone(),
+                    field: FieldDescriptor {
+                        name: "__pos_0".to_string(),
+                        owner_root: Some(tuple_owner.clone()),
+                        owner_id: None,
+                        base_is_deref: None,
+                        taken_by_address: false,
+                        inline_vec: false,
+                        vec_part: None,
+                        owner_declared_gc: None,
+                        owner_typeptr_hint: false,
+                        host_index: None,
+                        scalar_word: None,
+                    },
+                    value: LinkArg::Value(value),
+                    ty: value_ty,
+                },
+            });
+        }
+        args_tuple
+    } else {
+        graph.push_const_none(block)
+    };
     let call_result = graph.alloc_value_var();
     graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(call_result.clone()),
@@ -4990,6 +4987,61 @@ mod emit_callable_tests {
         assert!(
             !wrote_unit,
             "unit Tuple has no __pos_0 (getattr(Tuple, __pos_0) raises)"
+        );
+    }
+
+    #[test]
+    fn niladic_call_once_tuple_arg_is_const_none_void() {
+        let mut g = FunctionGraph::new("test_call_once_niladic");
+        let block = g.startblock;
+        let env = g.push_op_var(block, OpKind::ConstInt(7), true).unwrap();
+
+        emit_call_once(
+            &mut g,
+            block,
+            env,
+            None,
+            "test::closure",
+            ValueType::Int,
+            "",
+        );
+
+        let (args, _) = g.blocks[block.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    args,
+                    ..
+                } if name == "call_once" => Some((args.clone(), op.result.clone())),
+                _ => None,
+            })
+            .expect("call_once");
+        assert_eq!(args.len(), 2, "call_once(env, tupled_args)");
+        let tupled = args[1].as_variable().expect("niladic tupled_args").clone();
+        assert_eq!(
+            FunctionGraph::concretetype_of(&tupled),
+            ConcreteType::Void,
+            "rtuple.py TUPLE_TYPE of zero fields is Void"
+        );
+        assert!(
+            g.blocks[block.0].operations.iter().any(|op| {
+                op.result.as_ref() == Some(&tupled) && matches!(op.kind, OpKind::ConstNone)
+            }),
+            "niladic call_once passes ConstNone, not a boxed Tuple"
+        );
+        assert!(
+            !g.blocks[block.0].operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, .. },
+                        ..
+                    } if name == "Tuple"
+                )
+            }),
+            "niladic call_once must not mint SyntheticTransparentCtor(Tuple)"
         );
     }
 }

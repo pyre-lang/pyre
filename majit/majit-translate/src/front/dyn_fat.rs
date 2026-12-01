@@ -1,22 +1,11 @@
-//! Keep the metadata word of a fat `&dyn` / `Box<dyn>` across a call.
+//! Keep `{vtable}` `method_*` reads on the metadata word of a one-word
+//! field copy. Call-boundary fat `&dyn` / `Box<dyn>` values use the pair
+//! ABI (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
 //!
-//! `FunctionGraph::set_return` carries one value, and `jtransform.py`
-//! rewrites `direct_call` to `inline_call_*` so the meta-interpreter
-//! descends into the callee jitcode at runtime. A `&dyn` is two words
-//! (data, vtable). The one-word return keeps the data pointer and drops
-//! the vtable, so a later `method_*` read on `{vtable}` loads the slot
-//! from the data pointer.
-//!
-//! RPython never hits that shape: the trace-time `inline_call_*` descent
-//! sees the callee body, where both words are still field reads. This
-//! pass does the same when that body is in this LLBC: splice it
-//! (`inline::splice_direct_call`), then retarget each `method_*` read so
-//! its base is the metadata word (`FatMeta`) of the fat field. The data
-//! word stays the call's receiver. `dont_look_inside` and a splice cycle
-//! stay residual. A cross-crate fat return has no body here and is left
-//! unchanged. A size cutoff is not a substitute: the one-word return
-//! would still drop the vtable, and the later `method_*` read would load
-//! the slot from the data pointer.
+//! A field copy of a dyn-fat slot stays one word
+//! (`dyn_trait_field_vtable_slot_reads_the_metadata_word`). This pass
+//! retargets each `method_*` read so its base is the metadata word
+//! (`FatMeta`) of that field. The data word stays the call's receiver.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,84 +14,19 @@ use majit_charon_reader::ullbc::TypeDeclKind;
 
 use crate::flowspace::model::Variable;
 use crate::front::mir::{fat_part_concretetype, fat_part_value_type, tyref_is_fat_dyn};
-use crate::inline::splice_direct_call;
 use crate::model::{
     BlockId, CallTarget, ConcreteType, FieldDescriptor, FunctionGraph, LinkArg, OpKind,
     SpaceOperation, ValueType, VecFieldPart,
 };
 
-thread_local! {
-    static SPLICE_STACK: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct SpliceGuard(u64);
-
-impl Drop for SpliceGuard {
-    fn drop(&mut self) {
-        SPLICE_STACK.with(|stack| {
-            let mut stack = stack.borrow_mut();
-            if let Some(pos) = stack.iter().rposition(|id| *id == self.0) {
-                stack.remove(pos);
-            }
-        });
-    }
-}
-
-pub(crate) fn splice_in_progress(def_id: u64) -> bool {
-    SPLICE_STACK.with(|stack| stack.borrow().contains(&def_id))
-}
-
-fn enter_splice(def_id: u64) -> Option<SpliceGuard> {
-    if splice_in_progress(def_id) {
-        return None;
-    }
-    SPLICE_STACK.with(|stack| stack.borrow_mut().push(def_id));
-    Some(SpliceGuard(def_id))
-}
-
-struct DynCallSite {
-    block: BlockId,
-    op_index: usize,
-    def_id: u64,
-}
-
-/// Splice recorded fat-dyn calls, then point `{vtable}` `method_*` reads
-/// at the metadata word. `lower_callee` returns the callee graph already
-/// run through this pass, or `None` when the body must stay a call.
-pub(crate) fn splice_fat_dyn_returns(
-    graph: &mut FunctionGraph,
-    llbc: &Llbc,
-    fun_id: u64,
-    dyn_results: &[Variable],
-    lower_callee: &mut dyn FnMut(u64) -> Option<FunctionGraph>,
-) {
-    // Most graphs never form a fat-dyn value. Skip the type-decl walk
-    // unless this body recorded a fat return or already reads a vtable
-    // slot (a same-function `method_*` whose base is still the data word).
-    if dyn_results.is_empty() && !graph_has_vtable_method(graph) {
+/// Point `{vtable}` `method_*` reads at the metadata word of a one-word
+/// field copy. Call-boundary fat dyn values already carry both words.
+pub(crate) fn retarget_fat_dyn_method_bases(graph: &mut FunctionGraph, llbc: &Llbc) {
+    if !graph_has_vtable_method(graph) {
         return;
-    }
-    let Some(_guard) = enter_splice(fun_id) else {
-        return;
-    };
-    let sites = fat_dyn_call_sites(graph, dyn_results);
-    let mut prepared = Vec::new();
-    for site in &sites {
-        if splice_in_progress(site.def_id) {
-            continue;
-        }
-        if let Some(callee) = lower_callee(site.def_id) {
-            prepared.push((site.block, site.op_index, callee));
-        }
-    }
-    let mut spliced = 0usize;
-    for (block, op_index, callee) in prepared.into_iter().rev() {
-        if splice_direct_call(graph, block, op_index, callee) {
-            spliced += 1;
-        }
     }
     let (retargeted, fat_len) = retarget_vtable_method_bases(graph, llbc);
-    if spliced > 0 || retargeted > 0 || !fat_len.is_empty() {
+    if retargeted > 0 || !fat_len.is_empty() {
         crate::model::clear_unreachable_blocks(graph);
         crate::model::prune_dead_phis(graph);
     }
@@ -117,11 +41,6 @@ pub(crate) fn splice_fat_dyn_returns(
     // the compiled loop.
     rewrite_remaining_fat_vtable_reads(graph, &fat_len);
     drop_unused_fat_len_casts(graph);
-    // Splice remaps callee `Input` results onto a caller Variable
-    // (`remap_value_in_graph`) that later ops in the spliced body use
-    // as a dominating name. `SSA_to_SSI` (`ssa.py`) threads every
-    // used-but-not-defined Variable through incoming link args —
-    // `thread_undefined_op_operands` is that census on this graph.
     crate::model::thread_undefined_op_operands(graph);
 }
 
@@ -132,33 +51,6 @@ fn graph_has_vtable_method(graph: &FunctionGraph) -> bool {
             _ => false,
         })
     })
-}
-
-fn fat_dyn_call_sites(graph: &FunctionGraph, dyn_results: &[Variable]) -> Vec<DynCallSite> {
-    let ids: HashSet<u64> = dyn_results.iter().map(Variable::id).collect();
-    let mut sites = Vec::new();
-    for block in &graph.blocks {
-        for (op_index, op) in block.operations.iter().enumerate() {
-            let Some(result) = op.result.as_ref() else {
-                continue;
-            };
-            if !ids.contains(&result.id()) {
-                continue;
-            }
-            let OpKind::Call { target, .. } = &op.kind else {
-                continue;
-            };
-            let Some(def_id) = target.fun_decl_id() else {
-                continue;
-            };
-            sites.push(DynCallSite {
-                block: block.id,
-                op_index,
-                def_id,
-            });
-        }
-    }
-    sites
 }
 
 fn cast_instance_operand(kind: &OpKind) -> Option<Variable> {

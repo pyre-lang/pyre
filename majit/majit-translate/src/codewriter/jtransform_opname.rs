@@ -1403,6 +1403,9 @@ fn transduce_op(
         // is one `int_add`; otherwise scale the shift by
         // `llmemory.sizeof(TO.OF)` then `int_add`.
         "direct_ptradd" => emit_direct_ptradd(out, block, op),
+        // `jtransform.py Transformer.rewrite_op_getarraysubstruct`:
+        // assert raw + nolength, then `rewrite_op_direct_ptradd`.
+        "getarraysubstruct" => emit_getarraysubstruct(out, block, op),
         // `jtransform.py Transformer.rewrite_op_indirect_call`: emit
         // the same `OpKind::IndirectCall` the shared Transformer
         // residualizes / `handle_regular_indirect_call`s. Trailing
@@ -2827,6 +2830,34 @@ fn emit_raw_load_or_store(
             false,
         );
     }
+}
+
+/// `jtransform.py Transformer.rewrite_op_getarraysubstruct`.
+fn emit_getarraysubstruct(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    op: &crate::flowspace::model::SpaceOperation,
+) {
+    assert!(
+        op.args.len() >= 2,
+        "jtransform_opname::lower_graph: getarraysubstruct needs array and index"
+    );
+    let array = array_type_of_operand(&op.args[0])
+        .expect("getarraysubstruct ARRAY = op.args[0].concretetype.TO");
+    match &array {
+        LowLevelType::Array(arr) => {
+            assert!(
+                arr._gckind == GcKind::Raw,
+                "getarraysubstruct ARRAY._gckind == 'raw'"
+            );
+            assert!(
+                array_nolength(arr),
+                "getarraysubstruct ARRAY._hints.get('nolength') is True"
+            );
+        }
+        other => panic!("getarraysubstruct ARRAY is Array, got {other:?}"),
+    }
+    emit_direct_ptradd(out, block, op);
 }
 
 /// `jtransform.py Transformer.rewrite_op_direct_ptradd`.

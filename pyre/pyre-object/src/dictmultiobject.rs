@@ -383,9 +383,7 @@ pub unsafe fn dict_entries_probe_str(
     hash: i64,
     key: &str,
 ) -> Option<PyObjectRef> {
-    entries
-        .get_with_hash(hash as u64, &StrLookupKey { hash, key })
-        .copied()
+    entries.get_value_with_hash(hash as u64, &StrLookupKey { hash, key })
 }
 
 /// The owned-key probe [`dict_entries_get_str`]'s no-hook arm runs — the same
@@ -408,7 +406,7 @@ pub unsafe fn dict_entries_probe_object(
     key: PyObjectRef,
 ) -> Option<PyObjectRef> {
     let (object_key, hash) = object_key_for(key);
-    entries.get_with_hash(hash as u64, &object_key).copied()
+    entries.get_value_with_hash(hash as u64, &object_key)
 }
 
 /// The object-keyed remove side of the same table — `dictmultiobject.py delitem
@@ -461,7 +459,7 @@ pub unsafe fn dict_entries_probe_hashed(
     hash: i64,
     obj: PyObjectRef,
 ) -> Option<PyObjectRef> {
-    entries.get_with_hash(hash as u64, &ObjectKey(obj)).copied()
+    entries.get_value_with_hash(hash as u64, &ObjectKey(obj))
 }
 
 /// The store side of [`dict_entries_probe_hashed`] —
@@ -508,7 +506,9 @@ pub unsafe fn dict_entries_insert_hashed(
 /// # Safety
 /// Same as [`dict_entries_probe_hashed`]; `index` must be a live entry index.
 pub unsafe fn dict_entries_value_at(entries: &ObjectDictStorage, index: usize) -> PyObjectRef {
-    *entries.get_slot(index).unwrap().1
+    debug_assert!(entries.get_slot(index).is_some());
+    // SAFETY: live-index contract of `dict_entries_value_at`.
+    unsafe { entries.value_at(index) }
 }
 
 /// Overwrite the value at an entry index the caller already settled on —
@@ -2129,18 +2129,17 @@ pub fn w_module_dict_new() -> PyObjectRef {
     // holder's `owner` field, traced through `DictStrategyRef`'s own type
     // (`gctypelayout.py offsets_to_gc_pointers`), keeps the box alive, so
     // the unbounded lifetime of a raw-pointer deref expresses that GC
-    // ownership without leaking a process-global strategy.
-    let imp: &'static dyn DictStrategy = unsafe { &*strategy };
+    // ownership without leaking a process-global strategy. The vtable is
+    // the one `DYN_IMPL_ModuleDictStrategy_canonical_dyn` published
+    // (`getfunctionptr` / `rclass.getvtable`).
+    let imp: &'static dyn DictStrategy =
+        unsafe { &*crate::celldict::DYN_IMPL_ModuleDictStrategy_canonical_dyn(strategy) };
     debug_assert_eq!(
         imp as *const dyn DictStrategy as *const u8 as usize,
         strategy as usize
     );
     let strategy_ref = crate::gc_storage::gc_alloc_storage_box(
-        DictStrategyRef {
-            kind: StrategyKind::Module,
-            imp,
-            owner: strategy as GCREF,
-        },
+        DictStrategyRef::new(StrategyKind::Module, imp, strategy as GCREF),
         dict_strategy_ref_gc_type_id(),
     );
     let strategy_ref_slot = roots.publish(&[strategy_ref as PyObjectRef]);
@@ -2937,7 +2936,7 @@ unsafe fn key_equality_is_builtin(key: PyObjectRef) -> bool {
 /// not installed (pyre-object lib tests, snapshot tools) we fall back
 /// to the limited-type builtin equality below — sufficient for the
 /// hashable-builtin smoke tests but not for arbitrary user types.
-pub(crate) unsafe fn dict_keys_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
+pub unsafe fn dict_keys_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
     // Once `space.eq_w` has raised earlier in this probe, nothing may match —
     // not by user comparison and not by identity.  The Rust `Eq` callback
     // cannot abort the `IndexMap` scan, so answering `false` for the rest of it
@@ -3441,7 +3440,7 @@ pub unsafe fn w_module_dict_lookup_object_entries(
 ) -> Option<PyObjectRef> {
     let entries = w_module_dict_object_storage(obj)?;
     let (object_key, hash) = object_key_for(key);
-    entries.get_with_hash(hash as u64, &object_key).copied()
+    entries.get_value_with_hash(hash as u64, &object_key)
 }
 
 /// # Safety
@@ -5310,9 +5309,9 @@ pub unsafe fn w_dict_popitem(obj: PyObjectRef) -> Option<(PyObjectRef, PyObjectR
     w_dict_get_strategy(obj).popitem(obj)
 }
 
-/// `w_dict_get_strategy(obj).nth_item(obj, index)` — single-entry dispatch
-/// for a slot the caller already holds.  A walk wants [`w_dict_next_item`],
-/// which steps over the tombstones a delete leaves behind.
+/// Single-entry dispatch for a slot the caller already holds.  A walk wants
+/// [`w_dict_next_item`], which steps over the tombstones a delete leaves
+/// behind.
 ///
 /// # Safety
 /// `obj` must be a valid `W_DictObject` PyObjectRef.
@@ -5321,7 +5320,20 @@ pub unsafe fn w_dict_nth_item(
     index: usize,
 ) -> Option<(PyObjectRef, PyObjectRef)> {
     lock_dict_refs!(_dict_guard, obj);
-    w_dict_get_strategy(obj).nth_item(obj, index)
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
+    let s = w_dict_get_strategy(obj());
+    let k = s.nth_key(obj(), index);
+    if k.is_null() {
+        None
+    } else {
+        let key_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(k);
+        let v = s.nth_value(obj(), index);
+        Some((crate::gc_roots::shadow_stack_get(key_slot), v))
+    }
 }
 
 /// The next `(slot, key, value)` at or after `from`, and the slot to resume
@@ -5337,10 +5349,24 @@ pub unsafe fn w_dict_next_item(
     from: usize,
 ) -> Option<(usize, PyObjectRef, PyObjectRef)> {
     lock_dict_refs!(_dict_guard, obj);
-    let strategy = w_dict_get_strategy(obj);
-    let slot = strategy.next_slot(obj, from)?;
-    let (key, value) = strategy.nth_item(obj, slot)?;
-    Some((slot, key, value))
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
+    let strategy = w_dict_get_strategy(obj());
+    let slot = strategy.next_slot(obj(), from);
+    if slot < 0 {
+        return None;
+    }
+    let slot = slot as usize;
+    let key = strategy.nth_key(obj(), slot);
+    if key.is_null() {
+        return None;
+    }
+    let key_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(key);
+    let value = strategy.nth_value(obj(), slot);
+    Some((slot, crate::gc_roots::shadow_stack_get(key_slot), value))
 }
 
 /// The first live entry slot at or after `from`, for a walk that reads the
@@ -5351,7 +5377,8 @@ pub unsafe fn w_dict_next_item(
 /// `obj` must be a valid `W_DictObject` PyObjectRef.
 pub unsafe fn w_dict_next_slot(obj: PyObjectRef, from: usize) -> Option<usize> {
     lock_dict_refs!(_dict_guard, obj);
-    w_dict_get_strategy(obj).next_slot(obj, from)
+    let slot = w_dict_get_strategy(obj).next_slot(obj, from);
+    if slot < 0 { None } else { Some(slot as usize) }
 }
 
 /// [`w_dict_next_item`] descending, for `reversed(d)` —
@@ -5365,10 +5392,24 @@ pub unsafe fn w_dict_prev_item(
     before: usize,
 ) -> Option<(usize, PyObjectRef, PyObjectRef)> {
     lock_dict_refs!(_dict_guard, obj);
-    let strategy = w_dict_get_strategy(obj);
-    let slot = strategy.prev_slot(obj, before)?;
-    let (key, value) = strategy.nth_item(obj, slot)?;
-    Some((slot, key, value))
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
+    let strategy = w_dict_get_strategy(obj());
+    let slot = strategy.prev_slot(obj(), before);
+    if slot < 0 {
+        return None;
+    }
+    let slot = slot as usize;
+    let key = strategy.nth_key(obj(), slot);
+    if key.is_null() {
+        return None;
+    }
+    let key_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(key);
+    let value = strategy.nth_value(obj(), slot);
+    Some((slot, crate::gc_roots::shadow_stack_get(key_slot), value))
 }
 
 /// Read only the value in slot `index`.
@@ -5491,7 +5532,7 @@ pub unsafe fn w_dict_lookup_int_strategy(
     lock_dict_refs!(_dict_guard, obj, key);
     let entries = w_dict_int_storage(obj);
     let k = crate::listobject::plain_int_w(key);
-    entries.get(&k).copied()
+    entries.get_value(&k)
 }
 
 /// Return the insertion-order index selected by an int-strategy lookup.
@@ -5689,29 +5730,6 @@ pub unsafe fn w_dict_items_int_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef, P
     items
 }
 
-/// Internal helper: single-entry accessor for `IntDictStrategy` — the
-/// `(newint(key), value)` pair in slot `index`, read in O(1).  Backs the dict
-/// view iterator's per-step fetch (`baseobjspace.rs` `next()`), replacing a
-/// full `w_dict_items_int_strategy` re-materialisation per step.
-///
-/// # Safety
-/// Same as [`w_dict_items_int_strategy`].
-pub unsafe fn w_dict_nth_item_int_strategy(
-    obj: PyObjectRef,
-    index: usize,
-) -> Option<(PyObjectRef, PyObjectRef)> {
-    lock_dict_refs!(_dict_guard, obj);
-    let (k, v) = w_dict_int_storage(obj)
-        .get_slot(index)
-        .map(|(&k, &v)| (k, v))?;
-    // Wrapping the key collects, and `v` is a bare local by then.
-    let roots = crate::gc_roots::push_roots();
-    let value_slot = roots.base();
-    let _ = roots.pin_root(v);
-    let w_key = crate::w_int_new(k);
-    Some((w_key, roots.get(value_slot)))
-}
-
 /// Internal helper: `IntDictStrategy::clear` body —
 /// `dictmultiobject.py self.unerase(w_dict.dstorage).clear()`.
 ///
@@ -5850,7 +5868,7 @@ pub unsafe fn w_dict_lookup_bytes_strategy(
     lock_dict_refs!(_dict_guard, obj, key);
     let entries = w_dict_bytes_storage(obj);
     let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
-    entries.get(&k).copied()
+    entries.get_value(&k)
 }
 
 /// Internal helper: `BytesDictStrategy::delitem` body —
@@ -5917,26 +5935,6 @@ pub unsafe fn w_dict_items_bytes_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef,
         i += 1;
     }
     items
-}
-
-/// Internal helper: single-entry accessor for `BytesDictStrategy`.
-///
-/// # Safety
-/// Same as [`w_dict_items_bytes_strategy`].
-pub unsafe fn w_dict_nth_item_bytes_strategy(
-    obj: PyObjectRef,
-    index: usize,
-) -> Option<(PyObjectRef, PyObjectRef)> {
-    lock_dict_refs!(_dict_guard, obj);
-    let entries = w_dict_bytes_storage(obj);
-    let (k, v) = entries.get_slot(index)?;
-    let block = k.0;
-    // `wrap` allocates, and `value` is a bare local by then.
-    let roots = crate::gc_roots::push_roots();
-    let value_slot = roots.base();
-    let _ = roots.pin_root(*v);
-    let w_key = crate::w_bytes_from_block(block);
-    Some((w_key, roots.get(value_slot)))
 }
 
 /// Internal helper: `BytesDictStrategy::clear` body.
@@ -6030,21 +6028,6 @@ pub unsafe fn w_dict_items_object_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef
         slot = i + 1;
     }
     items
-}
-
-/// Internal helper: single-entry accessor for `ObjectDictStrategy` /
-/// `UnicodeDictStrategy`, reading the slot directly.
-///
-/// # Safety
-/// `obj` must point to a valid `W_DictObject`.
-pub unsafe fn w_dict_nth_item_object_strategy(
-    obj: PyObjectRef,
-    index: usize,
-) -> Option<(PyObjectRef, PyObjectRef)> {
-    lock_dict_refs!(_dict_guard, obj);
-    let dict = &*(obj as *const W_DictObject);
-    let entries = &*(dict.dstorage as *const ObjectDictStorage);
-    entries.get_slot(index).map(|(k, &v)| (k.0, v))
 }
 
 /// `rordereddict.py ll_call_lookup_function` — the `dict.lookup` oopspec
@@ -6236,47 +6219,43 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
     }
 }
 
-/// [`w_module_dict_items_inner`] for one iteration position.
+/// [`w_module_dict_items_inner`] for one iteration key.
 ///
-/// The dict view's integer cursor asks for a single entry, and both storage
-/// halves are `IndexMap`s, so this reads that entry rather than building the
-/// whole list. Only the one name is wrapped.
+/// The dict view's integer cursor asks for a single entry, so this reads that
+/// slot rather than building the whole list. Only the one name is wrapped.
 ///
 /// `celldict.py getiterkeys`/`getitervalues` are lazy iterators
 /// upstream; the cursor stands in for them here because the GC-object layout
-/// cannot hold a live iterator ([`DictStrategy::nth_item`]).  Serving that
-/// cursor from the default `nth_item` — `self.items(w_dict).into_iter()
+/// cannot hold a live iterator ([`DictStrategy::nth_key`]).  Serving that
+/// cursor from the default `nth_key` — `self.items(w_dict).into_iter()
 /// .nth(index)` — makes the stand-in quadratic: [`w_module_dict_items_inner`]
-/// wraps EVERY name, so an `n`-entry dict costs `n` wraps per step: measured, a
-/// 350-name module dict walked ten times grew peak RSS by 156.8 MB where
-/// CPython grew none, and removing it took 10.3 MB off interpreter startup —
-/// `dir(module)` inside `importlib._bootstrap` pays this walk.  The wrap
-/// itself is [`crate::celldict::_wrapkey`], which interns rather than minting;
-/// what it costs on a repeat is a table hit, and the per-step count is still
-/// what this cursor exists to hold at one.
+/// wraps EVERY name, so an `n`-entry dict costs `n` wraps per step.
+/// The wrap itself is [`crate::celldict::_wrapkey`], which interns rather
+/// than minting; what it costs on a repeat is a table hit, and the per-step
+/// count is still what this cursor exists to hold at one.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ModuleDictObject`.
-pub unsafe fn w_module_dict_nth_item_inner(
-    obj: PyObjectRef,
-    index: usize,
-) -> Option<(PyObjectRef, PyObjectRef)> {
+pub unsafe fn w_module_dict_nth_key_inner(obj: PyObjectRef, index: usize) -> PyObjectRef {
     lock_dict_refs!(_module_guard, obj);
-    if let Some(entries) = w_module_dict_object_storage(obj) {
-        return entries.get_slot(index).map(|(k, &v)| (k.0, v));
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
+    if let Some(entries) = w_module_dict_object_storage(obj()) {
+        return match entries.get_slot(index) {
+            Some((k, _)) => k.0,
+            None => PY_NULL,
+        };
     }
-    let strategy = &*w_module_dict_get_strategy(obj);
-    let key = strategy.nth_key(w_module_dict_module_storage(obj), index)?;
-    // Wrapping the name allocates, so root the wrapper and read the value
-    // back afterwards — the cell storage keeps it traced.
-    let roots = crate::gc_roots::push_roots();
-    let key_slot = roots.base();
-    let _ = roots.pin_root(crate::celldict::_wrapkey(key));
-    let value = strategy.nth_unwrapped_value(w_module_dict_module_storage(obj), index)?;
-    Some((roots.get(key_slot), value))
+    let strategy = &*w_module_dict_get_strategy(obj());
+    let Some(key) = strategy.nth_key(w_module_dict_module_storage(obj()), index) else {
+        return PY_NULL;
+    };
+    crate::celldict::_wrapkey(key)
 }
 
-/// [`w_module_dict_nth_item_inner`]'s value half, which wraps no name —
+/// [`w_module_dict_nth_key_inner`]'s value half, which wraps no name —
 /// `dictmultiobject.py AbstractTypedStrategy.getitem` reads the typed storage
 /// value without
 /// wrapping its key, and here that skips the whole allocation.
@@ -7034,10 +7013,9 @@ pub trait DictStrategy {
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn items(&self, w_dict: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)>;
 
-    /// Fetch the `(key, value)` entry in slot `index`, wrapping only that one
-    /// key — O(1) per step for the typed strategies.  Answers `None` for a
-    /// slot past the end and for a tombstone, which is `entries.valid(i)`
-    /// (`rordereddict.py`).
+    /// Fetch the key in slot `index`, wrapping only that one key —
+    /// `entries[index].key` (`rordereddict.py`).  Returns `PY_NULL` on a miss
+    /// (past the end, or a tombstone).
     ///
     /// `index` is a slot, not the n-th live pair; [`Self::next_slot`] is what
     /// walks from one to the next.  Stands in for PyPy's `next_*_entry`
@@ -7049,12 +7027,16 @@ pub trait DictStrategy {
     ///
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
-    unsafe fn nth_item(
-        &self,
-        w_dict: PyObjectRef,
-        index: usize,
-    ) -> Option<(PyObjectRef, PyObjectRef)> {
-        self.items(w_dict).into_iter().nth(index)
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        let _roots = crate::gc_roots::push_roots();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        let items = self.items(crate::gc_roots::shadow_stack_get(dict_slot));
+        if index < items.len() {
+            items[index].0
+        } else {
+            PY_NULL
+        }
     }
 
     /// Read the value at iteration position `index` without requiring a
@@ -7065,15 +7047,19 @@ pub trait DictStrategy {
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
-        match self.nth_item(w_dict, index) {
-            Some((_, value)) => value,
-            None => PY_NULL,
+        let _roots = crate::gc_roots::push_roots();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        let items = self.items(crate::gc_roots::shadow_stack_get(dict_slot));
+        if index < items.len() {
+            items[index].1
+        } else {
+            PY_NULL
         }
     }
 
-    /// The first live slot at or after `from` — `_ll_dictnext`'s scan,
-    /// "while i < num_ever_used_items: if entries.valid(i)"
-    /// (`rordereddict.py`).
+    /// The first live slot at or after `from` — `_ll_dictnext`'s Signed
+    /// index (`rordereddict.py`), or `-1` when none remain.
     ///
     /// A delete leaves a tombstone rather than closing the hole, so a slot
     /// number is not an iteration position and a walk has to skip.  The
@@ -7082,20 +7068,26 @@ pub trait DictStrategy {
     ///
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
-    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> Option<usize> {
-        (from < self.length(w_dict)).then_some(from)
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        if from < self.length(w_dict) {
+            from as isize
+        } else {
+            -1
+        }
     }
 
     /// [`Self::next_slot`] descending, for `reversed(d)`: PyPy's
     /// `getiterreversed` is `objectmodel.reversed_dict`
     /// (`dictmultiobject.py`), itself a descending slot walk with the
     /// same `valid()` skip.  `before` is exclusive, so a fresh reverse walk
-    /// starts at `usize::MAX`.
+    /// starts at `usize::MAX`.  `_ll_dictnext_reversed`'s Signed index, or
+    /// `-1` when none remain.
     ///
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
-    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> Option<usize> {
-        before.min(self.length(w_dict)).checked_sub(1)
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        let n = before.min(self.length(w_dict));
+        if n == 0 { -1 } else { (n - 1) as isize }
     }
 
     /// `dictmultiobject.py DictStrategy.pop` — remove and
@@ -7393,6 +7385,27 @@ impl std::ops::Deref for DictStrategyRef {
     }
 }
 
+impl DictStrategyRef {
+    /// Holder whose `imp` vtable is the rustc vtable
+    /// [`crate::register_dyn_impl_vtable!`] published for this impl
+    /// (`CallControl.getfunctionptr` / `bytecode_for_address`).
+    #[inline]
+    pub fn new(
+        kind: StrategyKind,
+        imp: &'static dyn crate::dictmultiobject::DictStrategy,
+        owner: GCREF,
+    ) -> Self {
+        debug_assert!(
+            crate::lltype::is_registered_dyn_impl_vtable(
+                crate::lltype::fat_vtable_word(imp),
+                "DictStrategy",
+            ),
+            "DictStrategyRef vtable is not the registered rustc vtable (`getfunctionptr`)"
+        );
+        Self { kind, imp, owner }
+    }
+}
+
 /// `pypy/objspace/std/dictmultiobject.py+ ObjectDictStrategy`
 /// process-wide singleton.  PyPy's `space.fromcache(ObjectDictStrategy)`
 /// returns the same instance for every space, and `W_DictObject`'s
@@ -7432,25 +7445,32 @@ pub static INT_DICT_STRATEGY: IntDictStrategy = IntDictStrategy;
 /// itself, so the word the JIT reads as `imp`'s data is the prebuilt
 /// strategy instance (a GC object), as `space.fromcache(StrategyCls)` is.
 /// Every stateless strategy is zero-sized, so a reference to it is valid at
-/// the holder's address.
+/// the holder's address. The vtable word is copied from `strategy`, which
+/// must already have been coerced through that impl's `canonical_dyn`
+/// (`CallControl.getfunctionptr` / `rclass.getvtable`).
 ///
 /// # Safety
 ///
 /// `holder` must be the non-null, pointer-aligned address of a live immortal
 /// allocation (the prebuilt holder itself) that is never freed, since the
 /// returned reference is `'static`.
-pub unsafe fn prebuilt_strategy_imp<T: DictStrategy + 'static>(
-    _strategy: &'static T,
+pub unsafe fn prebuilt_strategy_imp(
+    strategy: &'static dyn DictStrategy,
     holder: usize,
 ) -> &'static dyn DictStrategy {
     assert_ne!(holder, 0);
     assert_eq!(
-        std::mem::size_of::<T>(),
+        std::mem::size_of_val(strategy),
         0,
         "a prebuilt strategy is stateless"
     );
     assert_eq!(holder % std::mem::align_of::<usize>(), 0);
-    unsafe { &*(holder as *const T) }
+    let vtable = crate::lltype::fat_vtable_word(strategy);
+    debug_assert!(
+        crate::lltype::is_registered_dyn_impl_vtable(vtable, "DictStrategy"),
+        "prebuilt DictStrategy vtable is not the registered rustc vtable (`getfunctionptr`)"
+    );
+    unsafe { &*crate::lltype::fat_ptr_from_parts::<dyn DictStrategy>(holder as *const (), vtable) }
 }
 
 /// Same-file `LOAD_GLOBAL` of the OnceLock plus `get_or_init`, matching
@@ -7459,23 +7479,26 @@ pub unsafe fn prebuilt_strategy_imp<T: DictStrategy + 'static>(
 /// folds it to `ConstRefAddr`.
 #[macro_export]
 macro_rules! define_prebuilt_dict_strategy_ref {
-    ($cell:ident, $accessor:ident, $kind:expr, $imp:expr) => {
+    ($cell:ident, $accessor:ident, $kind:expr, $imp:expr, $canonical_dyn:path) => {
         static $cell: ::std::sync::OnceLock<usize> = ::std::sync::OnceLock::new();
         /// Process-wide `space.fromcache(StrategyCls)` holder. Prebuilt GC
         /// object (`malloc_typed_immortal`), matching `w_not_implemented`.
-        /// The holder's `imp` data word is the holder itself.
+        /// The holder's `imp` data word is the holder itself; the vtable
+        /// word is `$canonical_dyn`'s rustc vtable (`getfunctionptr`).
         #[inline]
         pub fn $accessor() -> &'static $crate::dictmultiobject::DictStrategyRef {
             let addr = *$cell.get_or_init(|| {
+                let imp: &'static dyn $crate::dictmultiobject::DictStrategy =
+                    unsafe { &*$canonical_dyn($imp) };
                 let p = $crate::lltype::malloc_typed_immortal(
-                    $crate::dictmultiobject::DictStrategyRef {
-                        kind: $kind,
-                        imp: $imp,
-                        owner: ::std::ptr::null_mut(),
-                    },
+                    $crate::dictmultiobject::DictStrategyRef::new(
+                        $kind,
+                        imp,
+                        ::std::ptr::null_mut(),
+                    ),
                 );
                 unsafe {
-                    (*p).imp = $crate::dictmultiobject::prebuilt_strategy_imp($imp, p as usize);
+                    (*p).imp = $crate::dictmultiobject::prebuilt_strategy_imp(imp, p as usize);
                 }
                 p as usize
             });
@@ -7488,37 +7511,43 @@ define_prebuilt_dict_strategy_ref!(
     OBJECT_DICT_STRATEGY_REF,
     object_dict_strategy_ref,
     StrategyKind::Object,
-    &OBJECT_DICT_STRATEGY
+    &OBJECT_DICT_STRATEGY,
+    DYN_IMPL_ObjectDictStrategy_canonical_dyn
 );
 define_prebuilt_dict_strategy_ref!(
     EMPTY_DICT_STRATEGY_REF,
     empty_dict_strategy_ref,
     StrategyKind::Empty,
-    &EMPTY_DICT_STRATEGY
+    &EMPTY_DICT_STRATEGY,
+    DYN_IMPL_EmptyDictStrategy_canonical_dyn
 );
 define_prebuilt_dict_strategy_ref!(
     EMPTY_KWARGS_DICT_STRATEGY_REF,
     empty_kwargs_dict_strategy_ref,
     StrategyKind::EmptyKwargs,
-    &EMPTY_KWARGS_DICT_STRATEGY
+    &EMPTY_KWARGS_DICT_STRATEGY,
+    DYN_IMPL_EmptyKwargsDictStrategy_canonical_dyn
 );
 define_prebuilt_dict_strategy_ref!(
     BYTES_DICT_STRATEGY_REF,
     bytes_dict_strategy_ref,
     StrategyKind::Bytes,
-    &BYTES_DICT_STRATEGY
+    &BYTES_DICT_STRATEGY,
+    DYN_IMPL_BytesDictStrategy_canonical_dyn
 );
 define_prebuilt_dict_strategy_ref!(
     UNICODE_DICT_STRATEGY_REF,
     unicode_dict_strategy_ref,
     StrategyKind::Unicode,
-    &UNICODE_DICT_STRATEGY
+    &UNICODE_DICT_STRATEGY,
+    DYN_IMPL_UnicodeDictStrategy_canonical_dyn
 );
 define_prebuilt_dict_strategy_ref!(
     INT_DICT_STRATEGY_REF,
     int_dict_strategy_ref,
     StrategyKind::Int,
-    &INT_DICT_STRATEGY
+    &INT_DICT_STRATEGY,
+    DYN_IMPL_IntDictStrategy_canonical_dyn
 );
 
 /// `dictmultiobject.py EmptyDictStrategy`.
@@ -8177,20 +8206,32 @@ impl DictStrategy for ObjectDictStrategy {
         crate::dictmultiobject::w_dict_items_object_strategy(w_dict)
     }
 
-    unsafe fn nth_item(
-        &self,
-        w_dict: PyObjectRef,
-        index: usize,
-    ) -> Option<(PyObjectRef, PyObjectRef)> {
-        crate::dictmultiobject::w_dict_nth_item_object_strategy(w_dict, index)
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        match crate::dictmultiobject::w_dict_object_storage(w_dict).get_slot(index) {
+            Some((k, _)) => k.0,
+            None => PY_NULL,
+        }
     }
 
-    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_object_storage(w_dict).next_valid_slot(from)
+    unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        match crate::dictmultiobject::w_dict_object_storage(w_dict).get_slot(index) {
+            Some((_, &v)) => v,
+            None => PY_NULL,
+        }
     }
 
-    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_object_storage(w_dict).prev_valid_slot(before)
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        crate::rordereddict::ll_dictnext(
+            crate::dictmultiobject::w_dict_object_storage(w_dict),
+            from,
+        )
+    }
+
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        crate::rordereddict::ll_dictprev(
+            crate::dictmultiobject::w_dict_object_storage(w_dict),
+            before,
+        )
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.popitem`.
@@ -8363,20 +8404,29 @@ impl DictStrategy for BytesDictStrategy {
         crate::dictmultiobject::w_dict_items_bytes_strategy(w_dict)
     }
 
-    unsafe fn nth_item(
-        &self,
-        w_dict: PyObjectRef,
-        index: usize,
-    ) -> Option<(PyObjectRef, PyObjectRef)> {
-        crate::dictmultiobject::w_dict_nth_item_bytes_strategy(w_dict, index)
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        let _roots = crate::gc_roots::push_roots();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        match crate::dictmultiobject::w_dict_bytes_storage(crate::gc_roots::shadow_stack_get(
+            dict_slot,
+        ))
+        .get_slot(index)
+        {
+            Some((k, _)) => crate::w_bytes_from_block(k.0),
+            None => PY_NULL,
+        }
     }
 
-    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_bytes_storage(w_dict).next_valid_slot(from)
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        crate::rordereddict::ll_dictnext(crate::dictmultiobject::w_dict_bytes_storage(w_dict), from)
     }
 
-    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_bytes_storage(w_dict).prev_valid_slot(before)
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        crate::rordereddict::ll_dictprev(
+            crate::dictmultiobject::w_dict_bytes_storage(w_dict),
+            before,
+        )
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.popitem`.
@@ -8630,20 +8680,32 @@ impl DictStrategy for UnicodeDictStrategy {
         crate::dictmultiobject::w_dict_items_object_strategy(w_dict)
     }
 
-    unsafe fn nth_item(
-        &self,
-        w_dict: PyObjectRef,
-        index: usize,
-    ) -> Option<(PyObjectRef, PyObjectRef)> {
-        crate::dictmultiobject::w_dict_nth_item_object_strategy(w_dict, index)
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        match crate::dictmultiobject::w_dict_object_storage(w_dict).get_slot(index) {
+            Some((k, _)) => k.0,
+            None => PY_NULL,
+        }
     }
 
-    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_object_storage(w_dict).next_valid_slot(from)
+    unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        match crate::dictmultiobject::w_dict_object_storage(w_dict).get_slot(index) {
+            Some((_, &v)) => v,
+            None => PY_NULL,
+        }
     }
 
-    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_object_storage(w_dict).prev_valid_slot(before)
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        crate::rordereddict::ll_dictnext(
+            crate::dictmultiobject::w_dict_object_storage(w_dict),
+            from,
+        )
+    }
+
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        crate::rordereddict::ll_dictprev(
+            crate::dictmultiobject::w_dict_object_storage(w_dict),
+            before,
+        )
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.popitem`.
@@ -8855,20 +8917,26 @@ impl DictStrategy for IntDictStrategy {
         crate::dictmultiobject::w_dict_items_int_strategy(w_dict)
     }
 
-    unsafe fn nth_item(
-        &self,
-        w_dict: PyObjectRef,
-        index: usize,
-    ) -> Option<(PyObjectRef, PyObjectRef)> {
-        crate::dictmultiobject::w_dict_nth_item_int_strategy(w_dict, index)
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        let _roots = crate::gc_roots::push_roots();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        match crate::dictmultiobject::w_dict_int_storage(crate::gc_roots::shadow_stack_get(
+            dict_slot,
+        ))
+        .get_slot(index)
+        {
+            Some((&k, _)) => crate::w_int_new(k),
+            None => PY_NULL,
+        }
     }
 
-    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_int_storage(w_dict).next_valid_slot(from)
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        crate::rordereddict::ll_dictnext(crate::dictmultiobject::w_dict_int_storage(w_dict), from)
     }
 
-    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> Option<usize> {
-        crate::dictmultiobject::w_dict_int_storage(w_dict).prev_valid_slot(before)
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        crate::rordereddict::ll_dictprev(crate::dictmultiobject::w_dict_int_storage(w_dict), before)
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.popitem`.
@@ -9464,11 +9532,11 @@ mod tests {
         assert_eq!(dict_strategy_ref_gc_type_id(), 0);
         let holder: &'static DictStrategyRef = unsafe {
             &*majit_gc::header::alloc_with_gc_header_immortal(
-                DictStrategyRef {
-                    kind: StrategyKind::Object,
-                    imp: &OBJECT_DICT_STRATEGY,
-                    owner: std::ptr::null_mut(),
-                },
+                DictStrategyRef::new(
+                    StrategyKind::Object,
+                    &*DYN_IMPL_ObjectDictStrategy_canonical_dyn(&OBJECT_DICT_STRATEGY),
+                    std::ptr::null_mut(),
+                ),
                 dict_strategy_ref_gc_type_id(),
             )
         };
@@ -9499,7 +9567,21 @@ mod tests {
                 holder.imp as *const dyn DictStrategy as *const u8 as usize,
                 holder as *const _ as usize
             );
+            assert!(crate::lltype::is_registered_dyn_impl_vtable(
+                crate::lltype::fat_vtable_word(holder.imp),
+                "DictStrategy",
+            ));
         }
+    }
+
+    #[test]
+    fn module_dict_strategy_vtable_matches_registered() {
+        let md = w_module_dict_new();
+        let imp = unsafe { w_dict_get_strategy(md) };
+        assert!(crate::lltype::is_registered_dyn_impl_vtable(
+            crate::lltype::fat_vtable_word(imp),
+            "DictStrategy",
+        ));
     }
 
     #[test]

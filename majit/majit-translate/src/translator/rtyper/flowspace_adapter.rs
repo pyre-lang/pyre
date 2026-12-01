@@ -6497,11 +6497,14 @@ pub(crate) fn derive_subject_inputcells(
                 );
                 continue;
             }
-            // `*mut T` / `*const T` onto a harvested owner layout is a
-            // raw pointer (`SomeInstance.__init__(can_be_None=True)`).
-            // `llannotation.py` `lltype_to_annotation` of `lltype.Ptr`;
-            // gckind follows `lltype.py` `Struct._first_struct`. A
-            // peeled `pyobject::PyObject` Input is a non-null instance.
+            // `*mut T` / `*const T` onto a harvested owner is a raw
+            // pointer (`llannotation.py` `lltype_to_annotation` of
+            // `lltype.Ptr`). A two-field declared-Gc `{integer, [T; 0]}`
+            // wrapper is `GcArray` (`rptr.py` `PtrRepr.rtype_len`,
+            // `rlist.py` `ll_length`) even when ArrayLen never installed
+            // a Struct row. gckind follows `lltype.py`
+            // `Struct._first_struct`. A peeled `pyobject::PyObject`
+            // Input is a non-null instance.
             if let (Some(bk), Some(root)) = (bookkeeper, class_root.as_deref())
                 && bk.raw_ptr_declared_owner_pointee(root).is_some()
             {
@@ -10036,6 +10039,327 @@ mod tests {
             matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
             "leaf TypedItemsBlock input must be Ptr(GcArray), got {:?}",
             ptr.ll_ptrtype.TO
+        );
+    }
+
+    #[test]
+    fn derive_subject_inputcells_seeds_raw_ptr_typed_items_block_as_gcarray_ptr() {
+        // Production Input of `typed_items_block_capacity` is `*mut T`
+        // (`tyref_raw_ptr_to_classed_instance_spelling`). ArrayLen of
+        // the two-field wrapper does not install a Struct row, so the
+        // harvested declared-Gc `{integer, [T; 0]}` still has to seed
+        // `SomePtr(GcArray)` (`rptr.py` `PtrRepr.rtype_len`,
+        // `rlist.py` `ll_length`).
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
+
+        let owner = "lltypesystem::rlist::TypedItemsBlock";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+                ("TypedItemsBlock".to_string(), Some(owner_id)),
+            ]));
+
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("capacity".to_string(), "usize".to_string()),
+                ("items".to_string(), "[u64; 0]".to_string()),
+            ],
+        );
+        fields.note_declared_gc_name(owner);
+        fields.note_declared_gc_name("TypedItemsBlock");
+
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 8,
+                align: 8,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+
+        for with_layout in [true, false] {
+            for class_root in [
+                "*mut TypedItemsBlock",
+                "*mut lltypesystem::rlist::TypedItemsBlock",
+            ] {
+                let mut graph = LegacyGraph::new("typed_items_block_capacity");
+                let entry = graph.startblock;
+                let receiver = graph
+                    .push_op_var(
+                        entry,
+                        OpKind::Input {
+                            name: "block".to_string(),
+                            ty: ValueType::Ref(None),
+                            class_root: Some(class_root.to_string()),
+                            param: None,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                graph.push_inputarg_var(entry, receiver);
+
+                let bk = Rc::new(Bookkeeper::new());
+                bk.set_struct_fields(Rc::new(fields.clone()));
+                if with_layout {
+                    bk.set_struct_layouts(cc.struct_layouts_handle());
+                }
+
+                let cells = derive_subject_inputcells(&graph, Some(&bk)).unwrap_or_else(|e| {
+                    panic!("{class_root} layout={with_layout} input must seed: {e}")
+                });
+                let SomeValue::Ptr(ptr) = &cells[0] else {
+                    panic!(
+                        "{class_root} layout={with_layout} must seed SomePtr(GcArray), got {:?}",
+                        cells[0]
+                    );
+                };
+                assert!(
+                    matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+                    "{class_root} layout={with_layout} input must be Ptr(GcArray), got {:?}",
+                    ptr.ll_ptrtype.TO
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn derive_subject_inputcells_seeds_raw_ptr_when_qualified_gcarray_rows_empty() {
+        // 5-crate join: foreign Opaque identity keys land empty first
+        // (`register_ambiguous_opaque_or_union_identity`); the leaf
+        // keeps `{integer, [T; 0]}`. `rptr.py` `PtrRepr.rtype_len` /
+        // `rlist.py` `ll_length`.
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+
+        let identity = "lltypesystem::rlist::TypedItemsBlock";
+        let full = "majit_rlib::lltypesystem::rlist::TypedItemsBlock";
+        let leaf = "TypedItemsBlock";
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert(identity.to_string(), Vec::<(String, String)>::new());
+        fields
+            .fields
+            .insert(full.to_string(), Vec::<(String, String)>::new());
+        fields.fields.insert(
+            leaf.to_string(),
+            vec![
+                ("capacity".to_string(), "usize".to_string()),
+                ("items".to_string(), "[u64;0]".to_string()),
+            ],
+        );
+        let sid = majit_ir::descr::StructId::from_canonical(identity);
+        for alias in [full, identity, leaf] {
+            fields.class_identity.insert(
+                alias.to_string(),
+                Some(crate::front::semantic::ClassIdentity::new(
+                    sid,
+                    identity,
+                    crate::front::semantic::LayoutKind::Record,
+                )),
+            );
+            fields.note_declared_gc_name(alias);
+        }
+
+        let mut graph = LegacyGraph::new("typed_items_block_capacity");
+        let entry = graph.startblock;
+        let receiver = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "block".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some("*mut TypedItemsBlock".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, receiver);
+
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let cells = derive_subject_inputcells(&graph, Some(&bk))
+            .expect("*mut TypedItemsBlock with empty identity rows must seed");
+        let SomeValue::Ptr(ptr) = &cells[0] else {
+            panic!(
+                "empty identity rows must still seed SomePtr(GcArray), got {:?}",
+                cells[0]
+            );
+        };
+        assert!(
+            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+            "empty identity rows must seed Ptr(GcArray), got {:?}",
+            ptr.ll_ptrtype.TO
+        );
+    }
+
+    #[test]
+    fn harvested_typed_items_block_capacity_seeds_gcarray_ptr() {
+        // Joined-program `typed_items_block_capacity` must keep `len` as
+        // `getarraysize` (`rptr.py` `PtrRepr.rtype_len`, `rlist.py`
+        // `ll_length`). `unaryop.py` `len_SomeInstance` rewrites `len` to
+        // getattr `__len__` when the Input intern's as ClassDef.
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+
+        let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
+        let llbc = crate::test_support::load_ullbc(path);
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            std::slice::from_ref(&llbc),
+            crate::HostStaticAddrs::default(),
+            &[],
+            &["typed_items_block_capacity"],
+        )
+        .expect("lower typed_items_block_capacity");
+        let _regs = crate::test_support::register_struct_registries_serialized(
+            program.struct_ids.clone(),
+            program.struct_origins.clone(),
+        );
+
+        let harvest: Vec<String> = program
+            .struct_fields
+            .fields
+            .iter()
+            .filter(|(key, _)| key.contains("TypedItemsBlock"))
+            .map(|(key, rows)| {
+                format!(
+                    "{key} gc={} rows={rows:?}",
+                    crate::front::mir::spelling_is_declared_gc(
+                        &program.struct_fields.gc_struct_ids,
+                        key
+                    )
+                )
+            })
+            .collect();
+        let func = program
+            .functions
+            .iter()
+            .find(|func| {
+                func.name.contains("typed_items_block_capacity")
+                    || func.graph().name.contains("typed_items_block_capacity")
+                    || func
+                        .harvest_segments
+                        .iter()
+                        .any(|seg| seg.contains("typed_items_block_capacity"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "typed_items_block_capacity not lowered; harvest={}",
+                    harvest.join(" | ")
+                )
+            });
+        let graph = func.graph();
+        let mut inputs = Vec::new();
+        for block in &graph.blocks {
+            for op in &block.operations {
+                if let OpKind::Input {
+                    name,
+                    ty,
+                    class_root,
+                    ..
+                } = &op.kind
+                {
+                    inputs.push(format!("{name} ty={ty:?} class_root={class_root:?}"));
+                }
+            }
+        }
+        let has_arraylen = graph.blocks.iter().any(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::ArrayLen { .. }))
+        });
+
+        let cc = crate::call::CallControl::with_struct_layouts(program.struct_layouts.clone());
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        registry.set_struct_fields(Rc::new(program.struct_fields.clone()));
+        registry.set_struct_layouts(cc.struct_layouts_handle());
+
+        let projected: Vec<String> = [
+            "TypedItemsBlock",
+            "*mut TypedItemsBlock",
+            "lltypesystem::rlist::TypedItemsBlock",
+            "*mut lltypesystem::rlist::TypedItemsBlock",
+            "majit_rlib::lltypesystem::rlist::TypedItemsBlock",
+            "*mut majit_rlib::lltypesystem::rlist::TypedItemsBlock",
+        ]
+        .into_iter()
+        .map(|spelling| {
+            format!(
+                "{spelling} => {:?}",
+                ann.bookkeeper.project_struct_field_type(spelling)
+            )
+        })
+        .collect();
+
+        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper)).unwrap_or_else(|e| {
+            panic!(
+                "typed_items_block_capacity Input must seed: {e}; harvest={}; inputs={}; arraylen={has_arraylen}; projected={}",
+                harvest.join(" | "),
+                inputs.join(" | "),
+                projected.join(" | ")
+            )
+        });
+        let SomeValue::Ptr(ptr) = &cells[0] else {
+            panic!(
+                "typed_items_block_capacity must seed SomePtr(GcArray), got {:?}; harvest={}; inputs={}; arraylen={has_arraylen}; projected={}",
+                cells[0],
+                harvest.join(" | "),
+                inputs.join(" | "),
+                projected.join(" | ")
+            );
+        };
+        assert!(
+            matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+            "typed_items_block_capacity Input must be Ptr(GcArray), got {:?}; harvest={}; inputs={}; arraylen={has_arraylen}; projected={}",
+            ptr.ll_ptrtype.TO,
+            harvest.join(" | "),
+            inputs.join(" | "),
+            projected.join(" | ")
+        );
+        assert!(
+            has_arraylen,
+            "typed_items_block_capacity must emit ArrayLen; graph={}",
+            graph.dump()
+        );
+
+        let lifted = function_graph_to_flowspace(&graph, &registry)
+            .expect("lift typed_items_block_capacity");
+        crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+        let start = lifted.graph.borrow().startblock.clone();
+        let opt_cells: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+        ann.addpendingblock(&lifted.graph, &start, &opt_cells);
+        ann.complete_pending_blocks()
+            .expect("typed_items_block_capacity length must annotate as getarraysize");
+        let has_getattr_len = lifted.graph.borrow().iterblocks().iter().any(|block| {
+            block.borrow().operations.iter().any(|op| {
+                op.opname == "getattr"
+                    && op.args.iter().any(|arg| match arg {
+                        crate::flowspace::model::Hlvalue::Constant(c) => {
+                            matches!(
+                                &c.value,
+                                crate::flowspace::model::ConstValue::ByteStr(bytes)
+                                    if bytes.as_slice() == b"__len__"
+                            )
+                        }
+                        _ => false,
+                    })
+            })
+        });
+        assert!(
+            !has_getattr_len,
+            "typed_items_block_capacity must not getattr __len__; graph={}",
+            graph.dump()
         );
     }
 

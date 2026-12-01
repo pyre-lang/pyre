@@ -239,6 +239,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `slice_next_iter[opt] = Some(iter)` when `opt` is the destination of
     /// `next` on pair-slice iterator local `iter`. One-shot, from the body.
     pub(in crate::front::mir) slice_next_iter: Vec<Option<usize>>,
+    /// Address-only call destinations erased after the interior-field use proof.
+    /// Indexed by MIR local.
+    pub(in crate::front::mir) interior_pointer_alias_calls: Vec<bool>,
     /// `block_id[i]` = FunctionGraph BlockId for MIR basic block `i`,
     /// when `i` is in the lowered closure. Incoming edges always target
     /// this entry. A bounds fork does not retarget it.
@@ -512,11 +515,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// rust-heap `String` ABI. `finish` rejects the graph when that
     /// call is still a `Call` after format collapse.
     pub(in crate::front::mir) rust_heap_string_attr_call_results: Vec<u64>,
-    /// Results of calls whose declared type is a fat `&dyn` or `Box<dyn>`.
-    /// `FunctionGraph::set_return` carries one word, so
-    /// [`crate::front::dyn_fat`] splices these callees and reads `method_*`
-    /// from the metadata word of the fat field.
-    pub(in crate::front::mir) dyn_return_calls: Vec<Variable>,
     /// MIR locals bound by [`Lowering::is_prebuilt_once_lock_get_or_init`].
     /// Each holds the `&usize` a `OnceLock<usize>` singleton hands back, and
     /// its word is the registered GC object, so a later `*local as *mut T`
@@ -763,6 +761,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     locals: &majit_charon_reader::ullbc::Locals,
     llbc: &Llbc,
     generics: Option<&FunGenerics>,
+    trait_impl_id: Option<u64>,
     tombstoned_leaves: &std::collections::HashSet<String>,
     gc_mut_ref_params: &std::collections::HashSet<usize>,
     gc_mut_ref_option_params: &std::collections::HashSet<usize>,
@@ -819,8 +818,11 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // `Ptr(STR)` from the pointee declaration (`rstr.py` `STR`).
         stamp_rstr_str_ptr_from_pointee(&var, &local.ty, llbc);
         stamp_cell_pointer(&var, &local.ty, llbc);
+        // `FnOnce::Args` from the selected impl before `TUPLE_TYPE`.
+        let resolved_fn_args = resolve_fn_family_args_ty(&local.ty, llbc, trait_impl_id);
+        let param_ty = resolved_fn_args.as_ref().unwrap_or(&local.ty);
         let ty = tyref_to_value_type_with(
-            &local.ty,
+            param_ty,
             llbc,
             tombstoned_leaves,
             gc_struct_ids,
@@ -870,14 +872,8 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // (RPython `DictStrategy` instance / `history.getkind` of a Gc
         // Ptr): rustc still passes the pointer, and RPython method
         // `indirect_call` always has self. See [`fundecl_keeps_zst_self`].
-        let mut ty = input_param_value_type(
-            ty,
-            &local.ty,
-            llbc,
-            keep_zst_self,
-            i == 1,
-            tombstoned_leaves,
-        );
+        let mut ty =
+            input_param_value_type(ty, param_ty, llbc, keep_zst_self, i == 1, tombstoned_leaves);
         // Same membership as [`gc_mut_ref_param_locals`] /
         // [`gc_mut_ref_option_param_locals`], including the residual
         // exclusion: a cell parameter is the `MutRef<T>` the caller
@@ -933,7 +929,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
                     .or_else(|| {
                         tyref_ref_param_class_root(
-                            &local.ty,
+                            param_ty,
                             llbc,
                             tombstoned_leaves,
                             generics,
@@ -1029,6 +1025,11 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                 // seed `SomePtr` so `ann_direct_ptradd` (`s_p`) unions.
                 (ValueType::Unsigned, Some("CCHARP".to_string()))
             }
+            Some(_) if tyref_is_fat_dyn(&local.ty, llbc) => {
+                // Fat dyn data word is the GC instance pointer
+                // (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+                (ty, class_root)
+            }
             Some(_) => (ValueType::Unsigned, None),
             None if tyref_raw_u8_ptr_param_is_ccharp(&local.ty, llbc) => {
                 // Every raw `*u8` parameter is CCHARP (`rffi.py` `CCHARP`).
@@ -1063,7 +1064,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                 result: Some(len_var.clone()),
                 kind: OpKind::Input {
                     name: len_name,
-                    ty: ValueType::Unsigned,
+                    ty: pair_len_input_value_type(&local.ty, llbc),
                     class_root: None,
                     param: Some(crate::model::InputParam::Length(i)),
                 },
@@ -1627,6 +1628,7 @@ impl<'a> Lowering<'a> {
             static_addrs,
             jitdriver_receiver_roots,
             generics,
+            None,
             dont_look_inside,
             tombstoned_leaves,
             gc_struct_ids,
@@ -1649,6 +1651,7 @@ impl<'a> Lowering<'a> {
         static_addrs: crate::HostStaticAddrs<'a>,
         jitdriver_receiver_roots: &'a [String],
         generics: Option<&FunGenerics>,
+        trait_impl_id: Option<u64>,
         dont_look_inside: &'a std::collections::HashSet<String>,
         tombstoned_leaves: &'a std::collections::HashSet<String>,
         gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
@@ -1706,12 +1709,14 @@ impl<'a> Lowering<'a> {
             owner_end,
         );
         let n_slots = owner_end + atomic_shadow_slot_count(&atomic_shadow);
-        // A body returning a pair slice or a window takes the address of
-        // the caller's length slot as a trailing parameter. A STR-view
-        // local 0 of a transparent STR-pointer wrapper is one `Ptr(STR)`
-        // word (`space.bytes_w`); a slot would convert it to a window at
-        // return (`emit_str_to_window`). A `Utf8Str` header still takes
-        // the slot (STR → window at the function boundary).
+        // A body returning a pair slice, a window, or a fat dyn takes
+        // the address of the caller's length/metadata slot as a trailing
+        // parameter (`rtuple.py` `TupleRepr`; `rclass.py`
+        // `ClassRepr.getvtable`). A STR-view local 0 of a transparent
+        // STR-pointer wrapper is one `Ptr(STR)` word (`space.bytes_w`); a
+        // slot would convert it to a window at return
+        // (`emit_str_to_window`). A `Utf8Str` header still takes the slot
+        // (STR → window at the function boundary).
         let ret_len_slot_local =
             ret_len_slot_index(&body.locals, llbc, &len_shadow, &str_view_locals, n_slots);
         let mut n_slots = n_slots + usize::from(ret_len_slot_local.is_some());
@@ -1770,8 +1775,11 @@ impl<'a> Lowering<'a> {
             // `Ptr(STR)` from the pointee declaration (`rstr.py` `STR`).
             // Same helper as [`pygraph_initial_block`].
             stamp_rstr_str_ptr_from_pointee(&var, &local.ty, llbc);
+            // `FnOnce::Args` from the selected impl before `TUPLE_TYPE`.
+            let resolved_fn_args = resolve_fn_family_args_ty(&local.ty, llbc, trait_impl_id);
+            let param_ty = resolved_fn_args.as_ref().unwrap_or(&local.ty);
             let ty = tyref_to_value_type_with(
-                &local.ty,
+                param_ty,
                 llbc,
                 tombstoned_leaves,
                 gc_struct_ids,
@@ -1811,7 +1819,7 @@ impl<'a> Lowering<'a> {
             // [`fundecl_keeps_zst_self`].
             let mut ty = input_param_value_type(
                 ty,
-                &local.ty,
+                param_ty,
                 llbc,
                 keep_zst_self,
                 i == 1,
@@ -1870,7 +1878,7 @@ impl<'a> Lowering<'a> {
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
                     .or_else(|| {
                         tyref_ref_param_class_root(
-                            &local.ty,
+                            param_ty,
                             llbc,
                             tombstoned_leaves,
                             generics,
@@ -1950,6 +1958,11 @@ impl<'a> Lowering<'a> {
                     // seed `SomePtr` so `ann_direct_ptradd` (`s_p`) unions.
                     (ValueType::Unsigned, Some("CCHARP".to_string()))
                 }
+                Some(_) if tyref_is_fat_dyn(&local.ty, llbc) => {
+                    // Fat dyn data word is the GC instance pointer
+                    // (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+                    (ty, class_root)
+                }
                 Some(_) => (ValueType::Unsigned, None),
                 None if str_view_locals.get(i).copied().unwrap_or(false)
                     && tyref_is_u8_window(&local.ty, llbc) =>
@@ -1989,7 +2002,7 @@ impl<'a> Lowering<'a> {
                     result: Some(len_var.clone()),
                     kind: OpKind::Input {
                         name: len_name,
-                        ty: ValueType::Unsigned,
+                        ty: pair_len_input_value_type(&local.ty, llbc),
                         class_root: None,
                         param: Some(crate::model::InputParam::Length(i)),
                     },
@@ -2066,6 +2079,8 @@ impl<'a> Lowering<'a> {
             compute_index_write_extra_live(body, llbc, gc_struct_ids, struct_fields);
         let interior_live =
             compute_interior_field_extra_live(body, llbc, gc_struct_ids, tombstoned_leaves);
+        let interior_pointer_alias_calls =
+            interior_pointer_alias_calls(body, llbc, tombstoned_leaves);
         if extra_live.len() < interior_live.len() {
             extra_live.resize(interior_live.len(), Vec::new());
         }
@@ -2364,7 +2379,7 @@ impl<'a> Lowering<'a> {
                 block_entry_local_var[row].set(local_idx, var);
             }
         }
-        let mut lowering = Self {
+        let lowering = Self {
             graph,
             llbc,
             struct_fields,
@@ -2391,6 +2406,7 @@ impl<'a> Lowering<'a> {
             raw_array,
             item_addr,
             slice_next_iter,
+            interior_pointer_alias_calls,
             emit_block: block_id.clone(),
             block_id,
             forward_reached,
@@ -2488,7 +2504,6 @@ impl<'a> Lowering<'a> {
             fat_box_vars: Vec::new(),
             exception_rstr_attr_vars: Vec::new(),
             rust_heap_string_attr_call_results: Vec::new(),
-            dyn_return_calls: Vec::new(),
             prebuilt_once_value_locals: Vec::new(),
             string_array_view_locals: Vec::new(),
             numeric_array_view_locals: Vec::new(),
@@ -4067,9 +4082,10 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
-            // Body-local `&dyn Trait` gets a length shadow so `Unsize`
-            // can bind `{data, vtable}`. A one-word producer (Call,
-            // field copy, param copy) keeps the helper ABI.
+            // A fat `&dyn Trait` formal, return, Call dest, or `Unsize`
+            // dest has a metadata shadow so `{data, vtable}` is the pair
+            // ABI (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+            // A field copy of a dyn-fat slot stays one word.
             if !const_byte_str_unsize
                 && (!tyref_is_fat_dyn(&dest.ty, self.llbc)
                     || self.rvalue_is_dyn_fat_pair(&rvalue, &dest.ty))
@@ -4517,9 +4533,11 @@ impl<'a> Lowering<'a> {
                     self.graph.set_return(bb_id, None);
                     return Ok(());
                 }
-                // A pair slice returns its pointer and stores its length
-                // through the caller's slot. A STR-view local 0 becomes a
-                // window here (`rffi.get_raw_address_of_string`).
+                // A pair slice or fat dyn returns its data word and stores
+                // its metadata through the caller's slot (`rtuple.py`
+                // `TupleRepr`; `rclass.py` `ClassRepr.getvtable`). A
+                // STR-view local 0 becomes a window here
+                // (`rffi.get_raw_address_of_string`).
                 if self.is_field_interior_local(0) {
                     let ret = self
                         .field_interior_value_at_use(mir_bb, 0)?
@@ -4564,10 +4582,31 @@ impl<'a> Lowering<'a> {
                         .as_ref()
                         .and_then(|value| value.one().ok())
                         .expect("return length slot is bound in every block");
+                    // A fat-dyn return stores the metadata word
+                    // (`two_word_fat_struct` item 1; `rclass.py`
+                    // `ClassRepr.getvtable`) through `ll_dyn_meta_slot_store`.
+                    // A slice/str/Vec return stores the `usize` length through
+                    // `ll_slice_len_slot_store` (`rtuple.py` `TupleRepr`).
+                    // `__len` / FatLen is Signed (`rlist.py` `ll_length`);
+                    // `r_uint` is the machine-word identity onto Unsigned
+                    // (`rarithmetic.r_uint`), the same packing `pair_of_vec`
+                    // uses for a Vec length.
+                    let store_path = self
+                        .body
+                        .locals
+                        .locals
+                        .first()
+                        .map(|local| pair_out_slot_store_path(&local.ty, self.llbc))
+                        .unwrap_or(majit_ir::rvec::SLICE_LEN_SLOT_STORE);
+                    let store_word = if store_path == majit_ir::rvec::SLICE_LEN_SLOT_STORE {
+                        self.retype_word(mir_bb, len, &ValueType::Int, &ValueType::Unsigned)
+                    } else {
+                        len
+                    };
                     self.emit_path_call(
                         mir_bb,
-                        majit_ir::rvec::SLICE_LEN_SLOT_STORE,
-                        vec![slot, len],
+                        store_path,
+                        vec![slot, store_word],
                         ValueType::Void,
                     );
                     // After the last use of `(data, len)` in this graph

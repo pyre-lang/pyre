@@ -611,6 +611,12 @@ pub const SLICE_LEN_SLOT_NEW: &str = "majit_rlib::lltypesystem::rvec::ll_slice_l
 pub const SLICE_LEN_SLOT_STORE: &str = "majit_rlib::lltypesystem::rvec::ll_slice_len_slot_store";
 /// `ll_slice_len_slot_take`: the caller reads the length and frees the slot.
 pub const SLICE_LEN_SLOT_TAKE: &str = "majit_rlib::lltypesystem::rvec::ll_slice_len_slot_take";
+/// `ll_dyn_meta_slot_store`: the callee stores a fat-dyn metadata word
+/// (`two_word_fat_struct` item 1; `rclass.py` `ClassRepr.getvtable`).
+pub const DYN_META_SLOT_STORE: &str = "majit_rlib::lltypesystem::rvec::ll_dyn_meta_slot_store";
+/// `ll_dyn_meta_slot_take`: the caller reads the fat-dyn metadata word
+/// and frees the slot.
+pub const DYN_META_SLOT_TAKE: &str = "majit_rlib::lltypesystem::rvec::ll_dyn_meta_slot_take";
 
 /// Signed-word specialization of `SliceOp::ToVec`.
 ///

@@ -4433,6 +4433,49 @@ mod tests {
     }
 
     #[test]
+    fn getitem_on_raw_struct_array_is_getarraysubstruct() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget, Struct};
+        use crate::translator::rtyper::lltypesystem::rffi::CArray;
+
+        let item = Struct::new("Entry", vec![("key".into(), LowLevelType::Signed)]);
+        let ptr = Ptr {
+            TO: PtrTarget::Array(CArray(LowLevelType::Struct(Box::new(item.clone())))),
+        };
+        let result_ptr = Ptr {
+            TO: PtrTarget::Struct(item),
+        };
+        let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
+        let r_ptr_dyn: Arc<dyn Repr> = r_ptr.clone();
+        let r_result: Arc<dyn Repr> = Arc::new(PtrRepr::new(result_ptr));
+        let (_ann, rtyper) = live_rtyper_for_hop();
+        let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
+        let hop = empty_hop(&rtyper, "getitem");
+        let v_array = Variable::new();
+        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        hop.args_v.borrow_mut().extend([
+            Hlvalue::Variable(v_array),
+            Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Int(0),
+                LowLevelType::Signed,
+            )),
+        ]);
+        hop.args_s.borrow_mut().extend([
+            SomeValue::Ptr(SomePtr::new(ptr)),
+            SomeValue::Integer(SomeInteger::new(false, false)),
+        ]);
+        hop.args_r
+            .borrow_mut()
+            .extend([Some(r_ptr_dyn), Some(r_signed)]);
+        *hop.r_result.borrow_mut() = Some(r_result);
+
+        let result = r_ptr.rtype_getitem(&hop).unwrap().unwrap();
+        assert!(matches!(result, Hlvalue::Variable(_)));
+        let ops = hop.llops.borrow();
+        assert_eq!(ops.ops.len(), 1);
+        assert_eq!(ops.ops[0].opname, "getarraysubstruct");
+    }
+
+    #[test]
     fn ptrrepr_rtype_eq_ne_emit_pointer_comparisons_like_rptr() {
         use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
 

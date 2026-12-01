@@ -822,6 +822,34 @@ impl<K, V, S> RDict<K, V, S> {
         unsafe { (*self.entry_ptr().add(slot)).f_valid }
     }
 
+    /// `ll_dict_getitem`'s `d.entries[index].value`: one interior-field read.
+    ///
+    /// # Safety
+    /// `slot` must be below `num_ever_used_items`, `entries` must be allocated
+    /// for it, and the slot must be live (`f_valid`).
+    #[inline]
+    pub(crate) unsafe fn value_at(&self, slot: usize) -> V
+    where
+        V: Copy,
+    {
+        unsafe { (*self.entry_ptr().add(slot)).value }
+    }
+
+    /// `entries[i].f_hash`: one interior-field read of the entries array.
+    #[inline]
+    fn hash_at(&self, slot: usize) -> u64 {
+        unsafe { (*self.entry_ptr().add(slot)).f_hash }
+    }
+
+    /// `entries[i].key`: one interior-field read of the entries array.
+    #[inline]
+    fn key_at(&self, slot: usize) -> K
+    where
+        K: Copy,
+    {
+        unsafe { (*self.entry_ptr().add(slot)).key }
+    }
+
     /// `ll_getitem_nonneg` / `ll_getitem_fast` on `d.entries`.
     #[inline]
     fn entry_at(&self, slot: usize) -> &Entry<K, V> {
@@ -879,41 +907,23 @@ impl<K, V, S> RDict<K, V, S> {
     /// entries.valid(i)".  A cursor stays valid across an unrelated delete
     /// because nothing renumbers; it goes stale only when [`Self::generation`]
     /// moves.
+    ///
+    /// The scan is [`ll_dictnext`]'s.
     #[inline]
     pub fn next_valid_slot(&self, from: usize) -> Option<usize> {
-        let mut i = from;
-        while i < self.num_ever_used_items {
-            if self.entry_valid(i) {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        let slot = ll_dictnext(self, from);
+        if slot < 0 { None } else { Some(slot as usize) }
     }
 
     /// [`Self::next_valid_slot`] descending: the last live slot strictly below
     /// `before`, which is `ll_dictiter_reversed`'s walk.  A fresh reverse walk
     /// starts at `usize::MAX`.
     ///
-    /// [3.15-spec] A cursor above `num_ever_used_items` is clamped and the walk
-    /// continues into whatever the table holds now; `_ll_dictnext_reversed`
-    /// (`rordereddict.py`, PyPy issue 5596) stops there instead.  The
-    /// observable difference: after `clear` and a refill below the cursor,
-    /// `dictreviter_iter_lock_held` keeps walking and raises "dictionary keys
-    /// changed during iteration" once its count runs out
-    /// (`test_dict.test_reversed_dict_keys_changed_during_iteration`), which
-    /// the clamp reproduces through the `startlen` check in
-    /// `dict_iter_descr_next`; stopping would end the iteration silently.
+    /// The scan is [`ll_dictprev`]'s.
     #[inline]
     pub fn prev_valid_slot(&self, before: usize) -> Option<usize> {
-        let mut i = before.min(self.num_ever_used_items);
-        while i > 0 {
-            i -= 1;
-            if self.entry_valid(i) {
-                return Some(i);
-            }
-        }
-        None
+        let slot = ll_dictprev(self, before);
+        if slot < 0 { None } else { Some(slot as usize) }
     }
 
     /// `d.num_ever_used_items` — one past the highest slot ever filled, and so
@@ -1154,11 +1164,10 @@ where
         if index >= VALID_OFFSET {
             let slot = (index - VALID_OFFSET) as usize;
             if slot < d.num_ever_used_items && d.entry_valid(slot) {
-                let e = d.entry_at(slot);
-                if key.direct_compare(&e.key) {
+                if key.direct_compare(&d.key_at(slot)) {
                     return slot as isize;
                 }
-                if e.f_hash == hash && key.equivalent(&e.key) {
+                if d.hash_at(slot) == hash && key.equivalent(&d.key_at(slot)) {
                     return slot as isize;
                 }
             }
@@ -1215,17 +1224,61 @@ pub fn ll_dictnext<K, V, S>(d: &RDict<K, V, S>, from: usize) -> isize {
     }
 }
 
+/// `_ll_dictnext` (`rordereddict.py`). `look_inside_iff` (`jit.py`)
+/// applies `unroll_safe` on the orig.
+#[majit_macros::unroll_safe]
 fn ll_dictnext_orig<K, V, S>(d: &RDict<K, V, S>, from: usize) -> isize {
-    match d.next_valid_slot(from) {
-        Some(slot) => slot as isize,
-        None => -1,
+    let mut i = from;
+    while i < d.num_ever_used_items {
+        if d.entry_valid(i) {
+            return i as isize;
+        }
+        i += 1;
     }
+    -1
 }
 
 #[inline(never)]
 #[majit_macros::dont_look_inside]
 pub fn ll_dictnext_trampoline<K, V, S>(d: &RDict<K, V, S>, from: usize) -> isize {
     ll_dictnext_orig(d, from)
+}
+
+/// `_ll_dictnext_reversed` (`rordereddict.py`). Last live slot strictly
+/// below `before`, or `-1`. look_inside_iff(isvirtual(d)).
+pub fn ll_dictprev<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
+    if !majit_rlib::jit::we_are_jitted() || rdict_isvirtual(d) {
+        ll_dictprev_orig(d, before)
+    } else {
+        ll_dictprev_trampoline(d, before)
+    }
+}
+
+/// [3.15-spec] A cursor above `num_ever_used_items` is clamped and the walk
+/// continues into whatever the table holds now; `_ll_dictnext_reversed`
+/// (`rordereddict.py`, PyPy issue 5596) stops there instead.  The
+/// observable difference: after `clear` and a refill below the cursor,
+/// `dictreviter_iter_lock_held` keeps walking and raises "dictionary keys
+/// changed during iteration" once its count runs out
+/// (`test_dict.test_reversed_dict_keys_changed_during_iteration`), which
+/// the clamp reproduces through the `startlen` check in
+/// `dict_iter_descr_next`; stopping would end the iteration silently.
+#[majit_macros::unroll_safe]
+fn ll_dictprev_orig<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
+    let mut i = before.min(d.num_ever_used_items);
+    while i > 0 {
+        i -= 1;
+        if d.entry_valid(i) {
+            return i as isize;
+        }
+    }
+    -1
+}
+
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn ll_dictprev_trampoline<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
+    ll_dictprev_orig(d, before)
 }
 
 /// `ll_dict_contains`. look_inside_iff(isvirtual(d)).
@@ -1579,7 +1632,7 @@ where
         let mut slot = 0usize;
         while slot < self.num_ever_used_items {
             if self.entry_valid(slot) {
-                let hash = self.entry_at(slot).f_hash;
+                let hash = self.hash_at(slot);
                 self.insert_clean(hash, slot as u32);
             }
             slot += 1;
@@ -1671,11 +1724,10 @@ where
             } else {
                 let slot = (index - VALID_OFFSET) as usize;
                 if slot < self.num_ever_used_items && self.entry_valid(slot) {
-                    let e = self.entry_at(slot);
-                    if key.direct_compare(&e.key) {
+                    if key.direct_compare(&self.key_at(slot)) {
                         return Ok(slot);
                     }
-                    if e.f_hash == hash && key.equivalent(&e.key) {
+                    if self.hash_at(slot) == hash && key.equivalent(&self.key_at(slot)) {
                         return Ok(slot);
                     }
                 }
@@ -1800,6 +1852,31 @@ where
             return None;
         }
         Some(&self.entry_at(slot).value)
+    }
+
+    /// `ll_dict_get`: the found entry's value, `d.entries[index].value`,
+    /// read as one interior field instead of a reference into the array.
+    pub fn get_value<Q>(&self, key: &Q) -> Option<V>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+        V: Copy,
+    {
+        self.get_value_with_hash(self.hash_of(key), key)
+    }
+
+    /// [`Self::get_value`] with the caller's digest (`ll_dict_getitem_with_hash`).
+    pub fn get_value_with_hash<Q>(&self, hash: u64, key: &Q) -> Option<V>
+    where
+        Q: Equivalent<K> + ?Sized,
+        V: Copy,
+    {
+        let slot = self.lookup(hash, key)?;
+        // Same stale-slot bound as `get`.
+        if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
+            return None;
+        }
+        // SAFETY: `slot` is below `num_ever_used_items` and `f_valid` holds.
+        Some(unsafe { self.value_at(slot) })
     }
 
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
@@ -2055,7 +2132,7 @@ where
         if !self.entry_valid(slot) {
             return None;
         }
-        let hash = self.entry_at(slot).f_hash;
+        let hash = self.hash_at(slot);
         Some(self.take_slot(hash, slot))
     }
 
@@ -2064,8 +2141,9 @@ where
         K: EntryDummy,
         V: EntryDummy,
     {
-        let key = self.entry_at(slot).key;
-        let value = self.entry_at(slot).value;
+        let key = self.key_at(slot);
+        // SAFETY: the caller settled a live slot (`f_valid`) below `num_ever_used_items`.
+        let value = unsafe { self.value_at(slot) };
         ll_dict_del(self, hash, slot);
         (key, value)
     }
@@ -2108,7 +2186,7 @@ where
         if !self.entry_valid(slot) {
             return false;
         }
-        let hash = self.entry_at(slot).f_hash;
+        let hash = self.hash_at(slot);
         if last {
             if slot + 1 == self.num_ever_used_items {
                 return false;
@@ -2130,10 +2208,11 @@ where
             let mut rest = Vec::with_capacity(self.num_live_items);
             for i in 0..self.num_ever_used_items {
                 if self.entry_valid(i) {
-                    let e = self.entry_at(i);
-                    Self::pin_gcrefs_of(e.key);
-                    Self::pin_gcrefs_of(e.value);
-                    rest.push((e.f_hash, e.key, e.value));
+                    // SAFETY: `entry_valid(i)` just established this slot is live.
+                    let (h, k, v) = (self.hash_at(i), self.key_at(i), unsafe { self.value_at(i) });
+                    Self::pin_gcrefs_of(k);
+                    Self::pin_gcrefs_of(v);
+                    rest.push((h, k, v));
                 }
             }
             // The old array is left to the collector, as `ll_dict_clear` does.

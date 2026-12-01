@@ -6234,11 +6234,13 @@ pub(in crate::front::mir) fn classify_struct_field_write(
 }
 
 /// `&(*dest).field` / `&raw (*dest).field` of a copy scalar, thin
-/// pointer, GCREF word, transparent wrapper of those, or a TypeVar
-/// (generic `Entry<K, V>` payloads). `Rvalue::Ref` aliases the
-/// referent, so that borrow is `entries[i].key` (`ll_getitem_fast`).
-/// A nested aggregate's address, a whole-struct `&*p`, and an
-/// unresolved fixture type stay other.
+/// pointer, GCREF word, transparent wrapper of those, a TypeVar
+/// (generic `Entry<K, V>` payloads), or a zero-sized field (`()`,
+/// empty tuple, field-less struct). A ZST carries no addressable
+/// word (`lltype.Void`; `Struct._names_without_voids`) and the
+/// borrow is still `entries[i].value` (`ll_getitem_fast` /
+/// `InteriorPtrRepr.rtype_getattr`). A nested aggregate's address,
+/// a whole-struct `&*p`, and an unresolved fixture type stay other.
 pub(in crate::front::mir) fn tyref_is_identity_field_word(ty: &TyRef, llbc: &Llbc) -> bool {
     fn leaf(ty: &TyRef, llbc: &Llbc) -> bool {
         tyref_is_copy_scalar_or_thin_ptr(ty, llbc)
@@ -6246,6 +6248,7 @@ pub(in crate::front::mir) fn tyref_is_identity_field_word(ty: &TyRef, llbc: &Llb
             || tyref_node(ty, llbc)
                 .and_then(|n| strip_ty_indirections(n, llbc))
                 .is_some_and(|n| n.get("TypeVar").is_some())
+            || field_is_zst(ty, llbc)
     }
     if leaf(ty, llbc) {
         return true;
@@ -6317,6 +6320,31 @@ pub(in crate::front::mir) struct StructFieldCensus {
     pub(in crate::front::mir) defs: usize,
     pub(in crate::front::mir) fields: usize,
     pub(in crate::front::mir) other: usize,
+    /// Locals defined as a transparent whole-entry alias of `dest`:
+    /// `alias = &*dest`, `alias = &mut *dest`, or `alias = copy/move dest`.
+    pub(in crate::front::mir) aliases: Vec<usize>,
+}
+
+/// Source local of a whole-entry alias rvalue (`rordereddict.py`
+/// `entries[i].f_valid` via `e = entries[i]` then `e.f_valid`).
+/// `alias = &*src`, `alias = &mut *src`, and `alias = copy/move src`.
+pub(in crate::front::mir) fn whole_entry_alias_source(rvalue: &Rvalue) -> Option<usize> {
+    match rvalue {
+        Rvalue::Use(op, _) => operand_local(Some(op)),
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
+                return None;
+            };
+            if name != "Deref" {
+                return None;
+            }
+            match inner.kind {
+                PlaceKind::Local(local) => Some(local as usize),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(in crate::front::mir) fn struct_field_census(
@@ -6328,6 +6356,7 @@ pub(in crate::front::mir) fn struct_field_census(
         defs: 0,
         fields: 0,
         other: 0,
+        aliases: Vec::new(),
     };
     let forward_blocks = forward_reachable_mask(llbc, body);
     for (bb_idx, bb) in body.body().iter().enumerate() {
@@ -6337,6 +6366,22 @@ pub(in crate::front::mir) fn struct_field_census(
         for stmt in &bb.statements {
             match stmt.stmt_kind_ref() {
                 Ok(StmtKind::Assign(place, rvalue)) => {
+                    if let PlaceKind::Local(bind) = place.kind {
+                        let bind = bind as usize;
+                        if bind != dest && whole_entry_alias_source(rvalue) == Some(dest) {
+                            if !census.aliases.contains(&bind) {
+                                census.aliases.push(bind);
+                            }
+                            classify_struct_field_write(
+                                place,
+                                dest,
+                                &mut census.defs,
+                                &mut census.fields,
+                                &mut census.other,
+                            );
+                            continue;
+                        }
+                    }
                     scan_rvalue_struct_field(
                         rvalue,
                         dest,
@@ -6400,19 +6445,39 @@ pub(in crate::front::mir) fn struct_field_census(
     census
 }
 
-/// `ptr::add` / `Vec::index_mut`'s destination is used only as one or more
-/// `(*dest).field` or `(*dest).field[i]` value reads or writes, including
-/// an identity-word `&(*dest).field`. A bare deref, a copy of the
-/// pointer, a whole-struct reborrow, or a second definition keeps the
-/// call residual. `StorageLive` / `StorageDead` / `PlaceMention` are
-/// ignored, same as [`add_dest_used_only_as_single_deref`].
-pub(in crate::front::mir) fn add_dest_used_only_as_struct_field(
+/// Accepted whole-entry alias locals of `dest`, not including `dest`.
+/// `None` when `dest` or an alias escapes.
+pub(in crate::front::mir) fn struct_field_whole_entry_aliases(
     llbc: &Llbc,
     body: &Unstructured,
     dest: usize,
-) -> bool {
-    let census = struct_field_census(llbc, body, dest);
-    census.defs == 1 && census.fields >= 1 && census.other == 0
+) -> Option<Vec<usize>> {
+    if dest == 0 {
+        return None;
+    }
+    let mut work = vec![dest];
+    let mut aliases = Vec::new();
+    let mut total_fields = 0usize;
+    let mut i = 0;
+    while i < work.len() {
+        let local = work[i];
+        i += 1;
+        let census = struct_field_census(llbc, body, local);
+        if census.defs != 1 || census.other != 0 {
+            return None;
+        }
+        total_fields += census.fields;
+        for alias in census.aliases {
+            if alias == 0 {
+                return None;
+            }
+            if !work.contains(&alias) {
+                work.push(alias);
+                aliases.push(alias);
+            }
+        }
+    }
+    (total_fields >= 1).then_some(aliases)
 }
 
 fn place_enum_payload_of(place: &Place, dest: usize) -> Option<(u64, usize)> {
@@ -6820,6 +6885,11 @@ pub(in crate::front::mir) struct StructFieldPtrAdd {
     pub(in crate::front::mir) header: TracedPtrAddHeader,
     pub(in crate::front::mir) index_local: usize,
     pub(in crate::front::mir) array_type_id: String,
+    /// Call destinations erased only after the full ptr-add/use proof succeeds.
+    /// Dense MIR-local indices; this is flowspace work order, not semantic state.
+    pub(in crate::front::mir) pointer_call_locals: Vec<usize>,
+    /// Whole-entry alias locals of the add destination (`e = &*dest`).
+    pub(in crate::front::mir) alias_locals: Vec<usize>,
 }
 
 pub(in crate::front::mir) fn path_leaf_is(path: &str, leaf: &str) -> bool {
@@ -6933,6 +7003,35 @@ pub(in crate::front::mir) fn peel_unique_mut_ref_local(
     }
 }
 
+/// The live `self` a reborrow temporary names.
+///
+/// Charon spells `entry_ptr(&*self)` as `tmp = &*self; entry_ptr(tmp)`
+/// and `StorageDead`s `tmp` before `ptr::add`. `getinteriorfield` reads
+/// `self.entries` (`rordereddict.py` `ll_dict_lookup` `entries[i].key`,
+/// `rptr.py` `InteriorPtrRepr`). A `Use` copy of `src` is the same hop.
+/// A `Ref` / `RawPtr` of anything but a place deref keeps `local`.
+pub(in crate::front::mir) fn follow_reborrow_receiver(
+    llbc: &Llbc,
+    body: &Unstructured,
+    local: usize,
+) -> usize {
+    let Some(src) = peel_copies(llbc, body, local) else {
+        return local;
+    };
+    match defining_assign(llbc, body, src) {
+        Some(Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. }) => match &place.kind {
+            PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                match &inner.kind {
+                    PlaceKind::Local(header) => *header as usize,
+                    _ => src,
+                }
+            }
+            _ => src,
+        },
+        _ => src,
+    }
+}
+
 pub(in crate::front::mir) enum HeaderProd {
     Copy(Option<usize>),
     EntriesItem(Option<usize>),
@@ -6944,8 +7043,13 @@ pub(in crate::front::mir) enum HeaderProd {
 }
 
 pub(in crate::front::mir) enum HeaderStep {
-    Follow(usize),
-    Done(TracedPtrAddHeader),
+    Follow {
+        next: usize,
+    },
+    Done {
+        header: TracedPtrAddHeader,
+        pointer_call_local: Option<usize>,
+    },
 }
 
 pub(in crate::front::mir) fn copy_prod_if_raw_ptr(
@@ -6964,7 +7068,7 @@ pub(in crate::front::mir) fn copy_prod_if_raw_ptr(
 
 /// The `ptr::add` that writes `dest`, and its normal successor.
 ///
-/// [`add_dest_used_only_as_struct_field`] already requires one definition.
+/// [`struct_field_whole_entry_aliases`] already requires one definition.
 /// A missing or repeated call declines the interior alias.
 pub(in crate::front::mir) fn ptr_add_def_site(
     llbc: &Llbc,
@@ -7067,7 +7171,8 @@ pub(in crate::front::mir) fn term_has_struct_field_value_use(term: &TermKind, de
     fields > 0
 }
 
-/// Every `(*dest).field` use sees `local` as `ptr::add` captured it.
+/// Every `(*dest).field` use, including a whole-entry alias of `dest`,
+/// sees `local` as `ptr::add` captured it.
 ///
 /// The walk starts at the add's normal successor, where the local still
 /// holds that captured value. An assignment marks the local stale.
@@ -7075,10 +7180,11 @@ pub(in crate::front::mir) fn term_has_struct_field_value_use(term: &TermKind, de
 /// call's operands are the values in that block, and the unwind edge
 /// keeps the incoming stale bit. A join that has seen a stale predecessor
 /// stays stale.
-pub(in crate::front::mir) fn captured_local_reaches_field_uses(
+pub(in crate::front::mir) fn captured_local_reaches_field_uses_on(
     llbc: &Llbc,
     body: &Unstructured,
     dest: usize,
+    field_locals: &[usize],
     local: usize,
 ) -> bool {
     let Some((add_bb, add_target)) = ptr_add_def_site(llbc, body, dest) else {
@@ -7095,7 +7201,11 @@ pub(in crate::front::mir) fn captured_local_reaches_field_uses(
         let mut stale = state[bb].unwrap_or(false);
         let block = &body.body()[bb];
         for stmt in &block.statements {
-            if stale && stmt_has_struct_field_value_use(llbc, stmt, dest) {
+            if stale
+                && field_locals
+                    .iter()
+                    .any(|&d| stmt_has_struct_field_value_use(llbc, stmt, d))
+            {
                 return false;
             }
             if stmt_assigns_local(stmt, local) {
@@ -7105,7 +7215,11 @@ pub(in crate::front::mir) fn captured_local_reaches_field_uses(
         let Ok(term) = block.term_ref(llbc) else {
             continue;
         };
-        if stale && term_has_struct_field_value_use(term, dest) {
+        if stale
+            && field_locals
+                .iter()
+                .any(|&d| term_has_struct_field_value_use(term, d))
+        {
             return false;
         }
         let term_assigns = term_assigns_local(term, local);
@@ -7277,26 +7391,36 @@ pub(in crate::front::mir) fn header_producer(
     // No producer means the local is already the pointer that was
     // passed in. A struct-field `ptr::add` of that pointer is the header.
     if producers == 0 {
-        return Some(HeaderStep::Done(TracedPtrAddHeader::EntriesItem {
-            local: cur,
-        }));
+        return Some(HeaderStep::Done {
+            header: TracedPtrAddHeader::EntriesItem { local: cur },
+            pointer_call_local: None,
+        });
     }
     if producers != 1 {
         return None;
     }
     match kind {
-        HeaderProd::Copy(Some(src)) if src != cur => Some(HeaderStep::Follow(src)),
-        HeaderProd::EntriesItem(Some(local)) => {
-            Some(HeaderStep::Done(TracedPtrAddHeader::EntriesItem { local }))
-        }
+        HeaderProd::Copy(Some(src)) if src != cur => Some(HeaderStep::Follow { next: src }),
+        HeaderProd::EntriesItem(Some(local)) => Some(HeaderStep::Done {
+            header: TracedPtrAddHeader::EntriesItem {
+                // `entries_item_ptr(*self.entries)` stores the loaded
+                // array object in a temp; a `Use` copy of a live header
+                // peels to that header (`rordereddict.py` `_ll_dictnext`).
+                local: follow_reborrow_receiver(llbc, body, local),
+            },
+            pointer_call_local: Some(cur),
+        }),
         HeaderProd::EntryPtr {
             recv: Some(recv_local),
             recv_ty: Some(recv_ty),
         } if struct_field_index_named(&recv_ty, llbc, "entries").is_some() => {
-            Some(HeaderStep::Done(TracedPtrAddHeader::EntryPtr {
-                recv_local,
-                recv_ty,
-            }))
+            Some(HeaderStep::Done {
+                header: TracedPtrAddHeader::EntryPtr {
+                    recv_local: follow_reborrow_receiver(llbc, body, recv_local),
+                    recv_ty,
+                },
+                pointer_call_local: Some(cur),
+            })
         }
         _ => None,
     }
@@ -7306,12 +7430,21 @@ pub(in crate::front::mir) fn trace_struct_ptr_add_header(
     body: &Unstructured,
     llbc: &Llbc,
     base: usize,
-) -> Option<TracedPtrAddHeader> {
+) -> Option<(TracedPtrAddHeader, Vec<usize>)> {
     let mut cur = base;
+    let mut pointer_call_locals = Vec::new();
     for _ in 0..32 {
         match header_producer(body, llbc, cur)? {
-            HeaderStep::Done(done) => return Some(done),
-            HeaderStep::Follow(next) => cur = next,
+            HeaderStep::Done {
+                header,
+                pointer_call_local,
+            } => {
+                if let Some(local) = pointer_call_local {
+                    pointer_call_locals.push(local);
+                }
+                return Some((header, pointer_call_locals));
+            }
+            HeaderStep::Follow { next } => cur = next,
         }
     }
     None
@@ -7347,19 +7480,25 @@ pub(in crate::front::mir) fn struct_field_ptr_add_trace(
     let base_local = base_local?;
     let index_local = index_local?;
     let array_type_id = struct_pointee_array_type_id(base_ty?, llbc, tombstoned)?;
-    if !add_dest_used_only_as_struct_field(llbc, body, dest_local) {
-        return None;
-    }
-    let header = trace_struct_ptr_add_header(body, llbc, base_local)?;
+    let alias_locals = struct_field_whole_entry_aliases(llbc, body, dest_local)?;
+    let (header, pointer_call_locals) = trace_struct_ptr_add_header(body, llbc, base_local)?;
     let header_local = match &header {
         TracedPtrAddHeader::EntriesItem { local } => *local,
         TracedPtrAddHeader::EntryPtr { recv_local, .. } => *recv_local,
     };
-    if !captured_local_reaches_field_uses(llbc, body, dest_local, index_local) {
+    let mut field_locals = vec![dest_local];
+    field_locals.extend_from_slice(&alias_locals);
+    if !captured_local_reaches_field_uses_on(llbc, body, dest_local, &field_locals, index_local) {
         return None;
     }
     if header_local != index_local
-        && !captured_local_reaches_field_uses(llbc, body, dest_local, header_local)
+        && !captured_local_reaches_field_uses_on(
+            llbc,
+            body,
+            dest_local,
+            &field_locals,
+            header_local,
+        )
     {
         return None;
     }
@@ -7367,6 +7506,8 @@ pub(in crate::front::mir) fn struct_field_ptr_add_trace(
         header,
         index_local,
         array_type_id,
+        pointer_call_locals,
+        alias_locals,
     })
 }
 
@@ -7396,18 +7537,293 @@ pub(in crate::front::mir) fn struct_elem_ptr_add_trace(
     if !add_dest_used_as_struct_elem(llbc, body, dest_local) {
         return None;
     }
-    let header = trace_struct_ptr_add_header(body, llbc, base_local)?;
+    let (header, pointer_call_locals) = trace_struct_ptr_add_header(body, llbc, base_local)?;
+    let alias_locals = struct_field_whole_entry_aliases(llbc, body, dest_local).unwrap_or_default();
     Some(StructFieldPtrAdd {
         header,
         index_local,
         array_type_id,
+        pointer_call_locals,
+        alias_locals,
     })
+}
+
+/// Header local `try_lower_struct_field_ptr_add` looks up in `local_var`.
+/// Copies and `tmp = &*self` reborrows peel to the live receiver, matching
+/// [`follow_reborrow_receiver`].
+pub(in crate::front::mir) fn traced_header_local(
+    llbc: &Llbc,
+    body: &Unstructured,
+    header: &TracedPtrAddHeader,
+) -> usize {
+    match header {
+        TracedPtrAddHeader::EntriesItem { local } => follow_reborrow_receiver(llbc, body, *local),
+        TracedPtrAddHeader::EntryPtr { recv_local, .. } => {
+            follow_reborrow_receiver(llbc, body, *recv_local)
+        }
+    }
+}
+
+/// True when [`Lowering::try_lower_struct_field_ptr_add`] will recover a
+/// live header Variable at the add site. The producer-erasure gate uses
+/// this so it does not drop `entries_item_ptr` / `entry_ptr` when the
+/// later intercept would return `Ok(false)`.
+pub(in crate::front::mir) fn struct_field_ptr_add_will_lower(
+    body: &Unstructured,
+    llbc: &Llbc,
+    traced: &StructFieldPtrAdd,
+    dest_local: usize,
+) -> bool {
+    let Some((add_bb, add_target)) = ptr_add_def_site(llbc, body, dest_local) else {
+        return false;
+    };
+    let header_local = traced_header_local(llbc, body, &traced.header);
+    let watched = [header_local, traced.index_local];
+    if locals_assigned_reachable(body, llbc, add_target, &watched) {
+        return false;
+    }
+    header_local_available_at_add(body, llbc, dest_local, header_local, add_bb, add_target)
+}
+
+fn header_local_available_at_add(
+    body: &Unstructured,
+    llbc: &Llbc,
+    dest_local: usize,
+    header_local: usize,
+    add_bb: usize,
+    add_target: usize,
+) -> bool {
+    let n = body.body().len();
+    if add_bb >= n {
+        return false;
+    }
+    let add_block = &body.body()[add_bb];
+    if block_assigns_local(llbc, add_block, header_local) {
+        return true;
+    }
+    let arg_count = body.locals.arg_count as usize;
+    if add_bb == 0 && header_local > 0 && header_local <= arg_count {
+        return true;
+    }
+    extra_live_keeps_header_from_add(body, llbc, dest_local, header_local, add_target)
+}
+
+/// `compute_interior_field_extra_live` marks the header live at a field-use
+/// block of the add dest (including a same-block whole-entry alias). That
+/// use threads the header backward through the add block.
+fn extra_live_keeps_header_from_add(
+    body: &Unstructured,
+    llbc: &Llbc,
+    dest_local: usize,
+    header_local: usize,
+    add_target: usize,
+) -> bool {
+    let n = body.body().len();
+    let mut seen = vec![false; n];
+    let mut stack = vec![add_target];
+    while let Some(bb_id) = stack.pop() {
+        if bb_id >= n || seen[bb_id] {
+            continue;
+        }
+        seen[bb_id] = true;
+        let bb = &body.body()[bb_id];
+        if block_assigns_local(llbc, bb, header_local) {
+            continue;
+        }
+        let mut dests = bit_set::BitSet::new();
+        struct_field_value_dests_in_block(llbc, bb, &mut dests);
+        if dests.contains(dest_local) {
+            return true;
+        }
+        stack.extend(mir_successor_ids(llbc, bb));
+    }
+    false
+}
+
+/// True when every use of `local` is a raw-pointer copy/cast chain whose
+/// leaves are proven `struct_field_ptr_add_trace` calls. A switch,
+/// assertion, aggregate, arithmetic/address call, return path, projection,
+/// or unproven call keeps the producer.
+fn pointer_alias_uses_are_proven(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+    tombstoned: &std::collections::HashSet<String>,
+    active: &mut Vec<usize>,
+) -> bool {
+    if active.contains(&local) {
+        return false;
+    }
+    active.push(local);
+    let ok = (|| {
+        let forward = forward_reachable_mask(llbc, body);
+        let mut uses = 0usize;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                match stmt.stmt_kind_ref() {
+                    Ok(StmtKind::Assign(place, rvalue)) => {
+                        if !matches!(place.kind, PlaceKind::Local(i) if i as usize == local)
+                            && place_references_local(place, local)
+                        {
+                            return false;
+                        }
+                        let mut derefs = 0;
+                        let mut other = 0;
+                        scan_rvalue_dest_ref(rvalue, local, &mut derefs, &mut other);
+                        if derefs == 0 && other == 0 {
+                            continue;
+                        }
+                        if derefs != 0 {
+                            return false;
+                        }
+                        let PlaceKind::Local(next) = place.kind else {
+                            return false;
+                        };
+                        let next = next as usize;
+                        let follows = match rvalue {
+                            Rvalue::Use(op, _) => operand_local(Some(op)) == Some(local),
+                            Rvalue::Cast(_, op, target_ty) => matches!(
+                                copy_prod_if_raw_ptr(op, operand_tyref(op), target_ty, llbc),
+                                HeaderProd::Copy(Some(source)) if source == local
+                            ),
+                            Rvalue::UnaryOp(kind, op) if unary_op_is_cast(kind) => matches!(
+                                copy_prod_if_raw_ptr(op, operand_tyref(op), &place.ty, llbc),
+                                HeaderProd::Copy(Some(source)) if source == local
+                            ),
+                            _ => false,
+                        };
+                        if !follows {
+                            return false;
+                        }
+                        uses += 1;
+                        if !pointer_alias_uses_are_proven(body, llbc, next, tombstoned, active) {
+                            return false;
+                        }
+                    }
+                    Ok(StmtKind::Assert(assert))
+                        if operand_place(&assert.cond)
+                            .is_some_and(|place| place_references_local(place, local)) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            match bb.term_ref(llbc) {
+                Ok(TermKind::Call { call, .. }) => {
+                    for (arg_index, arg) in call.args.iter().enumerate() {
+                        if !operand_place(arg)
+                            .is_some_and(|place| place_references_local(place, local))
+                        {
+                            continue;
+                        }
+                        uses += 1;
+                        let CallFunc::Regular(reg) = &call.func else {
+                            return false;
+                        };
+                        let PlaceKind::Local(dest) = call.dest.kind else {
+                            return false;
+                        };
+                        if arg_index != 0 || operand_local(Some(arg)) != Some(local) {
+                            return false;
+                        }
+                        let Some(traced) = struct_field_ptr_add_trace(
+                            reg,
+                            call.args.len(),
+                            operand_local(call.args.first()),
+                            call.args.first().and_then(operand_tyref),
+                            operand_local(call.args.get(1)),
+                            dest as usize,
+                            body,
+                            llbc,
+                            tombstoned,
+                        ) else {
+                            return false;
+                        };
+                        if !struct_field_ptr_add_will_lower(body, llbc, &traced, dest as usize) {
+                            return false;
+                        }
+                    }
+                }
+                Ok(TermKind::Switch { discr, .. })
+                    if operand_place(discr)
+                        .is_some_and(|place| place_references_local(place, local)) =>
+                {
+                    return false;
+                }
+                Ok(TermKind::Assert { assert, .. })
+                    if operand_place(&assert.cond)
+                        .is_some_and(|place| place_references_local(place, local)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        uses != 0
+    })();
+    active.pop();
+    ok
+}
+
+/// MIR call destinations that exist only to recover the base of a proven
+/// `getinteriorfield`/`setinteriorfield` access.
+pub(in crate::front::mir) fn interior_pointer_alias_calls(
+    body: &Unstructured,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<bool> {
+    let mut aliases = vec![false; body.locals.locals.len()];
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward_blocks[bb_idx] {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        let PlaceKind::Local(dest) = call.dest.kind else {
+            continue;
+        };
+        let Some(traced) = struct_field_ptr_add_trace(
+            reg,
+            call.args.len(),
+            operand_local(call.args.first()),
+            call.args.first().and_then(operand_tyref),
+            operand_local(call.args.get(1)),
+            dest as usize,
+            body,
+            llbc,
+            tombstoned,
+        ) else {
+            continue;
+        };
+        if !struct_field_ptr_add_will_lower(body, llbc, &traced, dest as usize) {
+            continue;
+        }
+        for local in traced.pointer_call_locals {
+            let mut active = Vec::new();
+            if pointer_alias_uses_are_proven(body, llbc, local, tombstoned, &mut active)
+                && let Some(alias) = aliases.get_mut(local)
+            {
+                *alias = true;
+            }
+        }
+    }
+    aliases
 }
 
 pub(in crate::front::mir) struct StructFieldVecIndex {
     pub(in crate::front::mir) header_local: usize,
     pub(in crate::front::mir) index_local: usize,
     pub(in crate::front::mir) array_type_id: String,
+    pub(in crate::front::mir) alias_locals: Vec<usize>,
 }
 
 /// Shared gate for the extra-live pass and the `Vec::index_mut` intercept.
@@ -7416,7 +7832,7 @@ pub(in crate::front::mir) struct StructFieldVecIndex {
 /// index, and a destination used only as `(*dest).field` or
 /// `(*dest).field[i]`. The array identity is taken from the `&mut T`
 /// destination. A reassignment of the index or the Vec header that
-/// reaches a field use is a miss (`captured_local_reaches_field_uses`).
+/// reaches a field use is a miss (`captured_local_reaches_field_uses_on`).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::front::mir) fn struct_field_vec_index_trace(
     reg: &RegularCall,
@@ -7448,15 +7864,21 @@ pub(in crate::front::mir) fn struct_field_vec_index_trace(
     let base_local = base_local?;
     let index_local = index_local?;
     let array_type_id = struct_ref_pointee_array_type_id(dest_ty?, llbc, tombstoned)?;
-    if !add_dest_used_only_as_struct_field(llbc, body, dest_local) {
-        return None;
-    }
+    let alias_locals = struct_field_whole_entry_aliases(llbc, body, dest_local)?;
     let header_local = peel_unique_mut_ref_local(llbc, body, base_local);
-    if !captured_local_reaches_field_uses(llbc, body, dest_local, index_local) {
+    let mut field_locals = vec![dest_local];
+    field_locals.extend_from_slice(&alias_locals);
+    if !captured_local_reaches_field_uses_on(llbc, body, dest_local, &field_locals, index_local) {
         return None;
     }
     if header_local != index_local
-        && !captured_local_reaches_field_uses(llbc, body, dest_local, header_local)
+        && !captured_local_reaches_field_uses_on(
+            llbc,
+            body,
+            dest_local,
+            &field_locals,
+            header_local,
+        )
     {
         return None;
     }
@@ -7464,6 +7886,7 @@ pub(in crate::front::mir) fn struct_field_vec_index_trace(
         header_local,
         index_local,
         array_type_id,
+        alias_locals,
     })
 }
 
@@ -7499,6 +7922,33 @@ pub(in crate::front::mir) fn struct_field_value_dests_in_block(
             collect_struct_field_dest_from_operand(&assert.cond, dests)
         }
         _ => {}
+    }
+    remap_whole_entry_alias_field_dests(bb, dests);
+}
+
+/// A same-block `e = &*dest` / `e = copy dest` field use is a use of `dest`
+/// (`compute_interior_field_extra_live` keys on the add destination).
+fn remap_whole_entry_alias_field_dests(bb: &BasicBlock, dests: &mut bit_set::BitSet) {
+    for _ in 0..8 {
+        let mut added = false;
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(alias) = place.kind else {
+                continue;
+            };
+            let Some(src) = whole_entry_alias_source(rvalue) else {
+                continue;
+            };
+            if dests.contains(alias as usize) && !dests.contains(src) {
+                dests.insert(src);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
     }
 }
 
@@ -7543,13 +7993,11 @@ pub(in crate::front::mir) fn collect_struct_field_dests_from_rvalue(
                 collect_struct_field_dest_from_operand(op, dests);
             }
         }
-        // Address-of, length, and discriminant are not value field uses.
-        Rvalue::Ref { .. }
-        | Rvalue::RawPtr { .. }
-        | Rvalue::Len(_)
-        | Rvalue::Discriminant(_)
-        | Rvalue::NullaryOp(_, _)
-        | Rvalue::Unknown => {}
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            collect_struct_field_dest_from_place(place, dests);
+        }
+        // Length and discriminant are not value field uses.
+        Rvalue::Len(_) | Rvalue::Discriminant(_) | Rvalue::NullaryOp(_, _) | Rvalue::Unknown => {}
     }
 }
 

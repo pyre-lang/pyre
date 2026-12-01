@@ -583,10 +583,10 @@ fn write_object(
                 for _ in 0..len {
                     let slot = setobject::w_set_next_slot(obj_root.get(), cursor)
                         .ok_or_else(|| PyError::value_error("unmarshallable object"))?;
-                    let item = setobject::w_set_key_at(obj_root.get(), slot)
-                        .ok_or_else(|| PyError::value_error("unmarshallable object"))?
-                        .0
-                        .0;
+                    let item = setobject::w_set_key_at(obj_root.get(), slot);
+                    if item.is_null() {
+                        return Err(PyError::value_error("unmarshallable object"));
+                    }
                     cursor = slot + 1;
                     let item_root = Rooted::new(item);
                     write_object(out, item_root.get(), refs, version, depth - 1)?;

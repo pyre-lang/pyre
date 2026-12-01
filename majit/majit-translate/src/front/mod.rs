@@ -60,10 +60,11 @@
 //! (type-flow devirtualization only if a hot path later demands it).
 //! Dict dispatch is statically-resolved `Trait`-kind, not virtual: none
 //! of the `Dynamic` fat-pointer calls in `pyre-interpreter.ullbc` are
-//! `DictStrategy::*`.  A same-crate `&dyn` / `Box<dyn>` return is still
-//! two words; `front::dyn_fat` splices that callee so the caller's
-//! `method_*` read loads the vtable word.  The `Dynamic` call itself
-//! stays an opaque indirect call.  No RPITIT / GAT / trait alias appears
+//! `DictStrategy::*`.  A fat `&dyn` / `Box<dyn>` at a call boundary is
+//! the two-word pair ABI; `front::dyn_fat` retargets `{vtable}`
+//! `method_*` reads of a one-word field copy onto the metadata word.
+//! The `Dynamic` call itself stays an opaque indirect call.  No RPITIT /
+//! GAT / trait alias appears
 //! in scope;
 //! the only extraction gap is std `thread_local!` accessor stubs,
 //! treated as opaque ops.

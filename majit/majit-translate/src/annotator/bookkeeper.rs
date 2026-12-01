@@ -2391,10 +2391,20 @@ impl Bookkeeper {
     }
 
     /// Pointee of `*mut T` / `*const T` when T has a harvested owner
-    /// layout. No layouts, or a non-ADT pointee, is unknown.
+    /// layout, or is a declared-Gc two-field `{integer, [T; 0]}`
+    /// wrapper (`lltype.py` `GcArray`). ArrayLen of that wrapper does
+    /// not install a Struct row (`rptr.py` `PtrRepr.rtype_len`,
+    /// `rlist.py` `ll_length`), so a layout-table miss is not unknown.
     pub fn raw_ptr_declared_owner_pointee<'a>(&self, class_root: &'a str) -> Option<&'a str> {
-        let layouts = self.struct_layouts.borrow();
-        raw_ptr_declared_owner_pointee(layouts.as_ref()?, class_root)
+        let pointee = raw_ptr_adt_pointee(class_root)?;
+        if self.owner_layout_is_declared(pointee) {
+            return Some(pointee);
+        }
+        let fields = self.struct_fields.borrow();
+        if struct_root_is_gcarray_ptr_wrapper(pointee, fields.as_deref()) {
+            return Some(pointee);
+        }
+        None
     }
 
     /// Classdef-less `SomeInstance(can_be_None=True)` for a `*mut T` /
@@ -2413,6 +2423,11 @@ impl Bookkeeper {
     ) -> Option<super::model::SomeValue> {
         let layouts = self.struct_layouts.borrow();
         raw_ptr_undeclared_opaque_pointee(layouts.as_ref(), class_root)?;
+        let pointee = raw_ptr_adt_pointee(class_root)?;
+        let fields = self.struct_fields.borrow();
+        if struct_root_is_gcarray_ptr_wrapper(pointee, fields.as_deref()) {
+            return None;
+        }
         Some(undeclared_raw_ptr_nullable_instance())
     }
 
@@ -4713,6 +4728,10 @@ impl Bookkeeper {
     /// subclass — mirroring the trait's default-vs-required split, so the MRO
     /// getattr binds each method to its correct owner.
     ///
+    /// An impl already interned with a non-empty `__bases__` keeps that class
+    /// object (`bookkeeper.py` `getuniqueclassdef(cls)`: one class per class
+    /// object, one `__bases__`).
+    ///
     /// OPT-IN: only a trait registered through this entry point gets a
     /// member-carrying host in `struct_root_classes`.  Every other
     /// (unregistered) multi-impl trait keeps its current classdef-less /
@@ -4750,6 +4769,16 @@ impl Bookkeeper {
         // `basedef` and `_init_classdef` pushes each into `base.subdefs`.
         for (impl_root, members) in impls {
             let impl_key = majit_ir::descr::canonical_struct_name(&impl_root);
+            // `getuniqueclassdef(cls)` keys one ClassDesc per class object;
+            // a class already interned with a base keeps that `__bases__`.
+            if self
+                .struct_root_classes
+                .borrow()
+                .get(&impl_key)
+                .is_some_and(|host| host.class_bases().is_some_and(|bases| !bases.is_empty()))
+            {
+                continue;
+            }
             let impl_host = crate::flowspace::model::HostObject::new_class_with_members(
                 impl_key.clone(),
                 vec![base_host.clone()],
@@ -6734,13 +6763,10 @@ impl Bookkeeper {
         // the declared two-field wrapper replaces the owner. Shape
         // alone is not a `GcArray`. The tail field is read from the
         // declared rows, not from an owner-leaf allowlist.
-        let items_field = self.struct_fields.borrow().as_ref().and_then(|reg| {
-            if !crate::front::mir::spelling_is_declared_gc(&reg.gc_struct_ids, gcarray_root) {
-                return None;
-            }
-            let rows = reg.field_rows(gcarray_root)?;
-            flexible_gcarray_wrapper_items_field(rows)
-        });
+        let items_field = {
+            let guard = self.struct_fields.borrow();
+            gcarray_wrapper_items_field(gcarray_root, guard.as_deref())
+        };
         if let Some((items_field, items_ty)) = items_field {
             if let Some(s_ptr) = flexible_gcarray_block_annotation(&items_ty) {
                 return s_ptr;
@@ -8572,14 +8598,26 @@ fn struct_root_is_gcarray_ptr_wrapper(
     root: &str,
     registry: Option<&crate::front::StructFieldRegistry>,
 ) -> bool {
-    registry.is_some_and(|reg| {
-        if !crate::front::mir::spelling_is_declared_gc(&reg.gc_struct_ids, root) {
-            return false;
-        }
-        let Some(rows) = reg.intern_field_rows(root) else {
-            return false;
-        };
-        flexible_gcarray_wrapper_items_field(rows).is_some()
+    gcarray_wrapper_items_field(root, registry).is_some()
+}
+
+/// Harvested `{integer, [T; 0]}` rows for a declared-Gc wrapper
+/// (`lltype.py` `GcArray`). A foreign-crate Opaque identity key can
+/// land empty first (`register_ambiguous_opaque_or_union_identity`);
+/// the leaf keeps the defining TypeDecl's `_flds`.
+fn gcarray_wrapper_items_field(
+    root: &str,
+    registry: Option<&crate::front::StructFieldRegistry>,
+) -> Option<(String, String)> {
+    let reg = registry?;
+    if !crate::front::mir::spelling_is_declared_gc(&reg.gc_struct_ids, root) {
+        return None;
+    }
+    let try_spelling =
+        |spelling: &str| flexible_gcarray_wrapper_items_field(reg.intern_field_rows(spelling)?);
+    try_spelling(root).or_else(|| {
+        let leaf = root.rsplit("::").next().unwrap_or(root);
+        (leaf != root).then(|| try_spelling(leaf)).flatten()
     })
 }
 
@@ -13999,6 +14037,62 @@ mod tests {
         };
         assert!(matches!(t.items[0], SomeValue::List(_)));
         assert!(matches!(t.items[1], SomeValue::Bool(_)));
+    }
+
+    #[test]
+    fn project_struct_field_type_gcarray_wrapper_uses_leaf_when_qualified_empty() {
+        // 5-crate join: a foreign Opaque identity key lands empty
+        // (`register_ambiguous_opaque_or_union_identity`); the leaf
+        // keeps the defining `{integer, [T; 0]}` rows. `intern_class_key`
+        // still rewrites the leaf onto that identity spelling.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        let identity = "lltypesystem::rlist::TypedItemsBlock";
+        let full = "majit_rlib::lltypesystem::rlist::TypedItemsBlock";
+        let leaf = "TypedItemsBlock";
+        let wrapper_rows = vec![
+            ("capacity".to_string(), "usize".to_string()),
+            ("items".to_string(), "[u64;0]".to_string()),
+        ];
+        reg.fields
+            .insert(identity.to_string(), Vec::<(String, String)>::new());
+        reg.fields
+            .insert(full.to_string(), Vec::<(String, String)>::new());
+        reg.fields.insert(leaf.to_string(), wrapper_rows);
+        harvest_class_identity(
+            &mut reg,
+            identity,
+            &[full, identity, leaf],
+            crate::front::semantic::LayoutKind::Record,
+        );
+        note_declared_gc(&mut reg, &[full, identity, leaf]);
+        let fields = Rc::new(reg);
+        bk.set_struct_fields(Rc::clone(&fields));
+
+        for spelling in [
+            leaf,
+            identity,
+            full,
+            "*mut TypedItemsBlock",
+            "*mut lltypesystem::rlist::TypedItemsBlock",
+        ] {
+            let got = bk.project_struct_field_type(spelling);
+            let SomeValue::Ptr(ptr) = got else {
+                panic!("{spelling} must be SomePtr(GcArray), got {got:?}");
+            };
+            assert!(
+                matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
+                "{spelling} must be Ptr(GcArray), got {:?}",
+                ptr.ll_ptrtype.TO
+            );
+        }
+        assert!(
+            struct_root_refuses_classdef_intern(identity, Some(fields.as_ref())),
+            "empty identity key must still refuse ClassDef intern"
+        );
     }
 
     #[test]
@@ -22563,6 +22657,7 @@ mod tests {
             "dyn SetStrategy",
             "Box<dyn SetStrategy>",
             "*mut dyn SetStrategy",
+            "*const dyn SetStrategy",
             // Charon `DynTrait { id }` with no resolved leaf renders `dyn`.
             "&dyn",
             "dyn",
@@ -23085,6 +23180,68 @@ mod tests {
             n_methods, 3,
             "subclass-only `req` must surface all 3 impl MethodDescs on the \
              base via attrfamily merge, got {n_methods}: {s_req:?}"
+        );
+    }
+
+    /// An impl interned with a base (`alias_exception_carrier_handle`) keeps
+    /// that class object when later registered as a trait impl
+    /// (`bookkeeper.py` `getuniqueclassdef(cls)`).
+    #[test]
+    fn register_trait_family_keeps_an_impl_interned_with_a_base() {
+        use crate::annotator::classdesc::ClassDef;
+        use indexmap::IndexMap;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        bk.set_exception_carrier("error::PyErrorObject");
+        bk.alias_exception_carrier_handle("error::PyError");
+
+        let base_cd = bk
+            .register_trait_family(
+                "adapter::WordRet",
+                IndexMap::new(),
+                vec![
+                    ("error::PyError".to_string(), IndexMap::new()),
+                    ("other::Thing".to_string(), IndexMap::new()),
+                ],
+            )
+            .expect("register_trait_family must succeed");
+
+        let handle = bk.intern_class_by_qualname("error::PyError");
+        let handle_cd = bk.getuniqueclassdef(&handle).expect("handle classdef");
+        let carrier = bk.exception_carrier_class().expect("carrier class");
+        let carrier_cd = bk.getuniqueclassdef(&carrier).expect("carrier classdef");
+        assert!(
+            handle_cd
+                .borrow()
+                .basedef
+                .as_ref()
+                .is_some_and(|b| Rc::ptr_eq(b, &carrier_cd)),
+            "handle basedef is the carrier"
+        );
+        let exception = bk
+            .getuniqueclassdef(
+                &crate::flowspace::model::HOST_ENV
+                    .lookup_exception_class("Exception")
+                    .unwrap(),
+            )
+            .expect("Exception classdef");
+        assert!(
+            ClassDef::getmro(&handle_cd)
+                .iter()
+                .any(|cd| Rc::ptr_eq(cd, &exception)),
+            "handle MRO reaches Exception"
+        );
+
+        let thing = bk.intern_class_by_qualname("other::Thing");
+        let thing_cd = bk.getuniqueclassdef(&thing).expect("thing classdef");
+        assert!(
+            thing_cd
+                .borrow()
+                .basedef
+                .as_ref()
+                .is_some_and(|b| Rc::ptr_eq(b, &base_cd)),
+            "Thing basedef is the trait base"
         );
     }
 

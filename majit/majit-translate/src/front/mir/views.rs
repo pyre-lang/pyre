@@ -124,6 +124,24 @@ impl<'a> Lowering<'a> {
             .map_err(|_| uninit())
     }
 
+    /// Bind a fat dyn `{data, vtable}` without a GC owner word.
+    /// `rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`.
+    /// A window's `owner == None` plants `ConstRefNull`; a dyn pair has
+    /// no string/list header, so the third word stays absent.
+    pub(in crate::front::mir) fn bind_fat_dyn_pair(
+        &mut self,
+        local: usize,
+        data: Variable,
+        meta: Variable,
+    ) {
+        let len_slot = self.len_shadow[local].expect("fat dyn local has a metadata slot");
+        self.local_var[local] = Some(LocalValue::Pair(data, meta.clone(), None));
+        self.local_var[len_slot] = Some(LocalValue::One(meta));
+        self.positional_aggregate_locals.remove(&local);
+        self.string_byte_view_locals.retain(|&l| l != local);
+        self.list_view_locals.retain(|&l| l != local);
+    }
+
     /// Bind a pair window's `(ptr, len)` and GC owner. `owner == None` is a
     /// defined GC null (`emit_gc_null` / `ConstRefNull`): `framestate.py`
     /// `union` kills the other path's value when a local is undefined; a
@@ -546,13 +564,26 @@ impl<'a> Lowering<'a> {
     }
 
     /// `(ptr, len)` of a pair-slice or window operand.
+    ///
+    /// A fat `&dyn Trait` / `*const dyn Trait` is a call-site pair only
+    /// when the callee's declared formal at that position is itself fat
+    /// dyn ([`Self::pair_or_window_fun_inputs`]). A trait-method receiver
+    /// is the data word: the vtable word selects the function and is not
+    /// an argument (`rclass.py` `ClassRepr.getvtable`; `rpbc.py`
+    /// `MethodsPBCRepr` / `indirect_call`).
     pub(in crate::front::mir) fn pair_or_window_operand(
         &mut self,
         mir_bb: usize,
         op: &Operand,
     ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        if operand_tyref(op).is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc)) {
+            return Ok(None);
+        }
         if let Some((ptr, len, _)) = self.pair_operand(mir_bb, op)? {
             return Ok(Some((ptr, len)));
+        }
+        if let Some(parts) = self.pair_value_operand(mir_bb, op)? {
+            return Ok(Some(parts));
         }
         self.window_operand(mir_bb, op)
     }
@@ -605,10 +636,25 @@ impl<'a> Lowering<'a> {
                 {
                     Some(LocalValue::One(_))
                         if self.local_holds_str_view(*local as usize)
-                            || self.local_holds_list_view(*local as usize)
-                            || tyref_is_fat_dyn(&place.ty, self.llbc) =>
+                            || self.local_holds_list_view(*local as usize) =>
                     {
                         Ok(None)
+                    }
+                    Some(LocalValue::One(data)) if tyref_is_fat_dyn(&place.ty, self.llbc) => {
+                        match self
+                            .len_shadow
+                            .get(*local as usize)
+                            .copied()
+                            .flatten()
+                            .and_then(|slot| {
+                                self.local_var
+                                    .get(slot)
+                                    .and_then(|entry| entry.as_ref())
+                                    .and_then(|value| value.one().ok())
+                            }) {
+                            Some(meta) => Ok(Some((data.clone(), meta))),
+                            None => Ok(None),
+                        }
                     }
                     _ => {
                         let (ptr, len) = self.pair_local_parts(mir_bb, *local as usize)?;
@@ -1892,6 +1938,13 @@ impl<'a> Lowering<'a> {
                 self.pair_unsize_source(mir_bb, src)
                     .map(|(ptr, len, _)| (ptr, len))
             }
+            // `CastKind::RawPtr` of an already-fat `*const dyn Trait`
+            // is the same `{data, vtable}` (`rtuple.py` `TupleRepr`).
+            Rvalue::UnaryOp(_, Operand::Copy(src) | Operand::Move(src))
+                if tyref_is_fat_dyn(&src.ty, self.llbc) =>
+            {
+                self.pair_place_parts(mir_bb, src)?
+            }
             Rvalue::Cast(cast, op, _) => match op {
                 Operand::Copy(src) | Operand::Move(src) if cast_kind_is_unsize(cast) => {
                     match self.pair_unsize_source(mir_bb, src) {
@@ -2294,13 +2347,15 @@ impl<'a> Lowering<'a> {
     }
 
     /// Whether `rvalue` produces the two-word `{data, vtable}` pair of a
-    /// fat `&dyn Trait`: an `Unsize` of a thin instance pointer whose
-    /// `impl Trait for Src` vtable key resolves against `dest_ty`, or a
-    /// copy of a local already bound as that pair. `rclass.py`
-    /// `OBJECT.typeptr`. Charon records `Unsize(tgt, VTable(impl), extra)`;
-    /// the assignment dest names the trait, not the metadata word. An
-    /// `Unsize` whose source is already a one-word dyn (a parameter),
-    /// or whose vtable is unregistered, stays one word.
+    /// fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait`: an
+    /// `Unsize` of a thin instance pointer whose `impl Trait for Src`
+    /// vtable key resolves against `dest_ty`, a copy or `RawPtr` of a
+    /// local already bound as that pair, or an `Unsize` of one (a
+    /// `VTableUpcast` keeps the same words). `rclass.py` `OBJECT.typeptr`.
+    /// Charon records `Unsize(tgt, VTable(impl), extra)`; the assignment
+    /// dest names the trait, not the metadata word. A field copy of a
+    /// dyn-fat slot, or an `Unsize` whose vtable is unregistered, stays
+    /// one word.
     pub(in crate::front::mir) fn rvalue_is_dyn_fat_pair(
         &self,
         rvalue: &Rvalue,
@@ -2313,7 +2368,9 @@ impl<'a> Lowering<'a> {
             Rvalue::Cast(cast, op, _) if cast_kind_is_unsize(cast) => {
                 self.unsize_rvalue_is_pair(op, dest_ty)
             }
-            Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => self.operand_is_dyn_fat_pair(op),
+            Rvalue::UnaryOp(_, op) | Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+                self.operand_is_dyn_fat_pair(op)
+            }
             Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
                 self.place_is_dyn_fat_pair(place)
             }
@@ -2335,31 +2392,46 @@ impl<'a> Lowering<'a> {
 
     fn operand_is_dyn_fat_pair(&self, op: &Operand) -> bool {
         match op {
-            Operand::Copy(place) | Operand::Move(place) => self.place_is_dyn_fat_pair(place),
+            Operand::Copy(place) | Operand::Move(place) => {
+                tyref_is_fat_dyn(&place.ty, self.llbc) && self.place_is_dyn_fat_pair(place)
+            }
             Operand::Const(_) => false,
         }
     }
 
     fn place_is_dyn_fat_pair(&self, place: &Place) -> bool {
-        let local = match &place.kind {
-            PlaceKind::Local(local) => *local as usize,
+        let (local, ty) = match &place.kind {
+            PlaceKind::Local(local) => (*local as usize, &place.ty),
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
                 let PlaceKind::Local(local) = inner.kind else {
                     return false;
                 };
-                local as usize
+                (local as usize, &inner.ty)
             }
             _ => return false,
         };
-        matches!(
-            self.local_var.get(local).and_then(|slot| slot.as_ref()),
-            Some(LocalValue::Pair(_, _, _))
-        )
+        match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
+            Some(LocalValue::Pair(_, _, _)) => true,
+            Some(LocalValue::One(_)) if tyref_is_fat_dyn(ty, self.llbc) => self
+                .len_shadow
+                .get(local)
+                .copied()
+                .flatten()
+                .and_then(|slot| {
+                    self.local_var
+                        .get(slot)
+                        .and_then(|entry| entry.as_ref())
+                        .and_then(|value| value.one().ok())
+                })
+                .is_some(),
+            _ => false,
+        }
     }
 
-    /// `{data, vtable}` of an rvalue whose dest type is fat `&dyn Trait`.
-    /// `Unsize` of a thin instance pointer is the source pointer plus the
-    /// `impl Trait for Src` vtable constant (`rclass.py` `getvtable`).
+    /// `{data, vtable}` of an rvalue whose dest type is fat `&dyn Trait`
+    /// / `*const dyn Trait` / `*mut dyn Trait`. `Unsize` of a thin
+    /// instance pointer is the source pointer plus the `impl Trait for Src`
+    /// vtable constant (`rclass.py` `getvtable`).
     pub(in crate::front::mir) fn dyn_fat_rvalue_parts(
         &mut self,
         mir_bb: usize,
@@ -2380,7 +2452,7 @@ impl<'a> Lowering<'a> {
             {
                 self.dyn_fat_unsize_source(mir_bb, src, dest_ty)
             }
-            Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => match op {
+            Rvalue::UnaryOp(_, op) | Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => match op {
                 Operand::Copy(place) | Operand::Move(place)
                     if tyref_is_fat_dyn(&place.ty, self.llbc) =>
                 {
@@ -2646,40 +2718,44 @@ impl<'a> Lowering<'a> {
             .unwrap_or_default();
         for op in &call.args {
             let index = args.len();
-            match self.pair_or_window_operand(mir_bb, op)? {
-                Some((ptr, len)) => {
-                    if host_dict && index != 0 {
-                        return Err(LowerError::Unsupported(format!(
-                            "bb{mir_bb}: window argument of {name}"
-                        )));
-                    }
-                    pair_lens.push((index, len));
-                    args.push(ptr);
+            if let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, op)? {
+                if host_dict && index != 0 {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: window argument of {name}"
+                    )));
                 }
-                None => {
-                    if !host_dict
-                        && input_flags.get(index).copied().unwrap_or(false)
-                        && self.operand_is_string_byte_view(op)
-                        && !self.is_wtf8_from_bytes_identity(reg, &dest_ty)
-                        && !tyref_is_u8_window(&dest_ty, self.llbc)
-                        && !tyref_is_string_value(&dest_ty, self.llbc)
-                    {
-                        let var = self.resolve_operand(mir_bb, op.clone())?;
-                        let (ptr, len) = self.owner_to_window(mir_bb, var, operand_tyref(op))?;
-                        pair_lens.push((index, len));
-                        args.push(self.ensure_window_ccharp(mir_bb, ptr));
-                    } else if !host_dict
-                        && input_flags.get(index).copied().unwrap_or(false)
-                        && self.operand_is_list_view(op)
-                    {
-                        let var = self.resolve_operand(mir_bb, op.clone())?;
-                        let (ptr, len) = self.emit_list_view_to_window(mir_bb, var)?;
-                        pair_lens.push((index, len));
-                        args.push(self.ensure_window_ccharp(mir_bb, ptr));
-                    } else {
-                        args.push(self.resolve_operand(mir_bb, op.clone())?);
-                    }
-                }
+                pair_lens.push((index, len));
+                args.push(ptr);
+            } else if !host_dict
+                && input_flags.get(index).copied().unwrap_or(false)
+                && operand_tyref(op).is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
+                && let Some((ptr, len)) = self.pair_value_operand(mir_bb, op)?
+            {
+                // Callee formal is a registered fat dyn: pass `{data, metadata}`.
+                // A trait-method receiver is not this (`getvtable`).
+                pair_lens.push((index, len));
+                args.push(ptr);
+            } else if !host_dict
+                && input_flags.get(index).copied().unwrap_or(false)
+                && self.operand_is_string_byte_view(op)
+                && !self.is_wtf8_from_bytes_identity(reg, &dest_ty)
+                && !tyref_is_u8_window(&dest_ty, self.llbc)
+                && !tyref_is_string_value(&dest_ty, self.llbc)
+            {
+                let var = self.resolve_operand(mir_bb, op.clone())?;
+                let (ptr, len) = self.owner_to_window(mir_bb, var, operand_tyref(op))?;
+                pair_lens.push((index, len));
+                args.push(self.ensure_window_ccharp(mir_bb, ptr));
+            } else if !host_dict
+                && input_flags.get(index).copied().unwrap_or(false)
+                && self.operand_is_list_view(op)
+            {
+                let var = self.resolve_operand(mir_bb, op.clone())?;
+                let (ptr, len) = self.emit_list_view_to_window(mir_bb, var)?;
+                pair_lens.push((index, len));
+                args.push(self.ensure_window_ccharp(mir_bb, ptr));
+            } else {
+                args.push(self.resolve_operand(mir_bb, op.clone())?);
             }
         }
         // Whole-list `&mut vec` / `&mut vec[..]` of `Vec<PyObjectRef>` is
@@ -3031,9 +3107,9 @@ impl<'a> Lowering<'a> {
                     });
                     let len = self.emit_path_call(
                         mir_bb,
-                        majit_ir::rvec::SLICE_LEN_SLOT_TAKE,
+                        pair_out_slot_take_path(&dest_ty, self.llbc),
                         vec![slot],
-                        ValueType::Unsigned,
+                        pair_len_input_value_type(&dest_ty, self.llbc),
                     );
                     (ptr, len)
                 }
@@ -3593,6 +3669,13 @@ impl<'a> Lowering<'a> {
     /// body. An opaque std helper (`core::slice::<Impl>::get`) has no
     /// body to specialize: its unsubstituted `&[T]` stays one word and
     /// the length stays in the caller frame.
+    ///
+    /// A fat `&dyn Trait` / `*const dyn Trait` formal of a registered
+    /// trait is the same pair ABI (`rclass.py` `ClassRepr.getvtable`).
+    /// A trait-method receiver is not this: `Dynamic` / `Trait` calls
+    /// have no FunDecl, and an impl method takes a thin `&self`
+    /// (`rpbc.py` `MethodsPBCRepr` / `indirect_call`). An unregistered
+    /// fat-dyn formal stays one word, matching an unregistered Unsize dest.
     pub(in crate::front::mir) fn pair_or_window_fun_inputs(
         &self,
         fd: &FunDecl,
@@ -3621,6 +3704,7 @@ impl<'a> Lowering<'a> {
             self.pair_slice_kind(ty).is_some()
                 || tyref_is_u8_window(ty, self.llbc)
                 || self.result_pair_slice_kind(ty).is_some()
+                || tyref_fat_dyn_takes_pair_abi(ty, self.llbc)
         };
         (
             inputs.iter().map(is_pair_or_window).collect(),
@@ -3683,7 +3767,9 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .and_then(|fd| fd.signature.inputs.first())
             .is_some_and(|ty| {
-                self.pair_slice_kind(ty).is_some() || tyref_is_u8_window(ty, self.llbc)
+                self.pair_slice_kind(ty).is_some()
+                    || tyref_is_u8_window(ty, self.llbc)
+                    || tyref_fat_dyn_takes_pair_abi(ty, self.llbc)
             })
             || pair_lens.iter().any(|(at, _)| *at == 0);
         let non_receiver_pair = pair_lens.iter().any(|(at, _)| *at != 0);
@@ -4951,11 +5037,18 @@ pub(in crate::front::mir) fn iter_mut_item_is_object_pointer(ty: &TyRef, llbc: &
         .is_some_and(|item| slice_item_node_is_object_pointer(item, llbc))
 }
 
-/// The value type of the pointee of a `&T` / `&mut T`.
-/// The pointee of `&T` / `&mut T`, if `ty` is a reference.
+/// The pointee of `&T` / `&mut T` / `*const T` / `*mut T`, if `ty` is
+/// that pointer. Raw Unsize of `*const T as *const dyn Trait` reads the
+/// source ADT the same way `&T as &dyn Trait` does (`rclass.py`
+/// `getvtable`). `frame_anchor.rs` `ref_pointee_ty` peels both.
 pub(in crate::front::mir) fn ref_pointee_ty(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
-    let pointee = node.get("Ref")?.as_array()?.get(1)?;
+    let obj = node.as_object()?;
+    let pointee = if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
+        arr.get(1)?
+    } else {
+        obj.get("RawPtr")?.as_array()?.first()?
+    };
     Some(TyRef::Other(pointee.clone().into()))
 }
 
@@ -6432,6 +6525,158 @@ fn registered_dyn_impl_vtable_pairs(llbc: &Llbc) -> &[(String, String)] {
         .get_or_init(|| harvest_registered_dyn_impl_vtables(llbc))
 }
 
+/// True when `ty` is a fat `&dyn Trait` / `*const dyn Trait` that takes
+/// the pair ABI (`rclass.py` `getvtable`). A trait with a registered
+/// vtable is pair. An identified trait with no registration stays one
+/// word, matching an unregistered Unsize dest. A `DynTrait` that does
+/// not name a trait decl keeps the pair ABI.
+fn tyref_fat_dyn_takes_pair_abi(ty: &TyRef, llbc: &Llbc) -> bool {
+    if !tyref_is_fat_dyn(ty, llbc) {
+        return false;
+    }
+    let Some(trait_id) = tyref_dyn_trait_decl_id(ty, llbc) else {
+        return true;
+    };
+    let Some(trait_decl) = llbc.trait_by_id(trait_id) else {
+        return true;
+    };
+    let path = trait_decl.item_meta.name_path();
+    let trait_leaf = path.rsplit("::").next().unwrap_or(path.as_str());
+    registered_dyn_impl_vtable_pairs(llbc)
+        .iter()
+        .any(|(_, leaf)| leaf == trait_leaf)
+}
+
+/// `(impl_key, trait_leaf, method)` of each registered dyn-impl vtable
+/// slot that uses the trait's provided default body.
+///
+/// Charon `TraitImpl.methods` lists every slot, including provided
+/// methods the impl did not override: those rows keep
+/// `TraitDecl.methods[].default` as `fn_id`. An override's `fn_id` is a
+/// different FunDecl (`trait_impl_id_for_fundecl` is `Some`). RPython
+/// `CallControl.graphs_from` / `getfunctionptr(graph)` has no
+/// per-subclass copy of an inherited method, so
+/// `MetaInterpStaticData.bytecode_for_address` finds the base jitcode.
+pub fn inherited_dyn_impl_methods(llbc: &Llbc) -> Vec<(String, String, String)> {
+    llbc_derived(llbc)
+        .inherited_dyn_impl_methods
+        .get_or_init(|| harvest_inherited_dyn_impl_methods(llbc))
+        .clone()
+}
+
+pub(crate) fn inherited_dyn_impl_methods_across(llbcs: &[&Llbc]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for llbc in llbcs {
+        out.extend(inherited_dyn_impl_methods(llbc));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn harvest_inherited_dyn_impl_methods(llbc: &Llbc) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let registered = registered_dyn_impl_vtable_pairs(llbc);
+    if registered.is_empty() {
+        return out;
+    }
+    for (impl_key, trait_leaf) in registered {
+        for td in llbc.iter_trait_decls() {
+            let trait_path = td.item_meta.name_path_str();
+            let leaf = trait_path.rsplit("::").next().unwrap_or(trait_path);
+            if leaf != trait_leaf.as_str() {
+                continue;
+            }
+            for (row_index, row) in llbc.trait_impl_rows_of(td.def_id) {
+                let Some(self_ty) = row
+                    .get("impl_trait")
+                    .and_then(|impl_trait| impl_trait.get("generics"))
+                    .and_then(|generics| generics.get("types"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|types| types.first())
+                else {
+                    continue;
+                };
+                let Some(src_id) = json_ty_adt_def_id(llbc, self_ty) else {
+                    continue;
+                };
+                let Some(src_path) = llbc.type_by_id(src_id).map(|t| t.item_meta.name_path())
+                else {
+                    continue;
+                };
+                if src_path != *impl_key {
+                    continue;
+                }
+                let methods = llbc.trait_impl_methods(row_index);
+                let n = td.methods.len().max(methods.len());
+                for i in 0..n {
+                    let Some(name) = inherited_trait_method_name(llbc, td, i) else {
+                        continue;
+                    };
+                    if impl_method_is_inherited_default(llbc, td, methods, i, &name) {
+                        out.push((impl_key.clone(), trait_leaf.clone(), name));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn inherited_trait_method_name(
+    llbc: &Llbc,
+    td: &majit_charon_reader::TraitDecl,
+    i: usize,
+) -> Option<String> {
+    td.methods
+        .get(i)
+        .and_then(|method| method.name.clone())
+        .or_else(|| {
+            llbc.trait_method_name(td.def_id, i as u64)
+                .map(str::to_string)
+        })
+}
+
+fn impl_method_is_inherited_default(
+    llbc: &Llbc,
+    td: &majit_charon_reader::TraitDecl,
+    methods: &[Option<majit_charon_reader::ImplMethod>],
+    i: usize,
+    name: &str,
+) -> bool {
+    let default_id = td.methods.get(i).and_then(|method| method.default_id);
+    let impl_fn = impl_method_fn_id(llbc, td.def_id, methods, i, name);
+    match (impl_fn, default_id) {
+        (None, Some(_)) => true,
+        (None, None) => false,
+        (Some(fn_id), Some(default_id)) if fn_id == default_id => true,
+        (Some(fn_id), _) => llbc
+            .fn_by_id(fn_id)
+            .is_some_and(|fd| trait_impl_id_for_fundecl(fd).is_none()),
+    }
+}
+
+fn impl_method_fn_id(
+    llbc: &Llbc,
+    trait_id: u64,
+    methods: &[Option<majit_charon_reader::ImplMethod>],
+    i: usize,
+    name: &str,
+) -> Option<u64> {
+    if let Some(Some(method)) = methods.get(i)
+        && let Some(fn_id) = method.fn_id
+    {
+        return Some(fn_id);
+    }
+    methods.iter().flatten().find_map(|method| {
+        let idx = method.method_idx.unwrap_or(i as u64);
+        let method_name = llbc.trait_method_name(method.trait_id.unwrap_or(trait_id), idx)?;
+        (method_name == name).then_some(method.fn_id).flatten()
+    })
+}
+
 /// `(impl_key, trait_leaf)` of each static whose declared type is
 /// `pyre_object::lltype::DynImplVtableDesc` (`register_dyn_impl_vtable!`).
 /// The static ident is caller-chosen; selection is the ADT name path
@@ -6550,14 +6795,22 @@ pub(in crate::front::mir) fn dyn_unsize_src_trait_names(
     (src_name, trait_name)
 }
 
-/// Body locals that hold the two-word `{data, vtable}` of an `Unsize`
-/// to `&dyn Trait` whose vtable key resolves (`rclass.py`
-/// `OBJECT.typeptr`). A field copy of a dyn-fat slot stays one word
+/// Body locals that hold the two-word `{data, vtable}` of a fat dyn
+/// value (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+/// Formals, the return local, and Call dests of a registered fat-dyn
+/// trait, plus a registered `Unsize` dest (and copies of those) take
+/// the pair ABI. A field copy of a dyn-fat slot stays one word
 /// (`dyn_trait_field_vtable_slot_reads_the_metadata_word`). An
-/// unregistered Unsize stays one word.
+/// unregistered Unsize or unregistered fat-dyn formal stays one word.
 fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
     let n = body.locals.locals.len();
+    let arg_count = body.locals.arg_count as usize;
     let mut pair = vec![false; n];
+    for (index, local) in body.locals.locals.iter().enumerate() {
+        if index <= arg_count && tyref_fat_dyn_takes_pair_abi(&local.ty, llbc) {
+            pair[index] = true;
+        }
+    }
     for bb in body.body() {
         for stmt in &bb.statements {
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
@@ -6571,6 +6824,14 @@ fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
                 continue;
             }
             if rvalue_unsize_vtable_resolves(rvalue, &place.ty, llbc) {
+                pair[dest] = true;
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && let PlaceKind::Local(dest) = call.dest.kind
+        {
+            let dest = dest as usize;
+            if dest < n && tyref_fat_dyn_takes_pair_abi(&call.dest.ty, llbc) {
                 pair[dest] = true;
             }
         }
@@ -6723,10 +6984,11 @@ fn place_dyn_fat_src_local(place: &Place) -> Option<usize> {
 
 fn rvalue_copies_dyn_fat_pair(rvalue: &Rvalue, pair: &[bool]) -> bool {
     match rvalue {
-        Rvalue::UnaryOp(cast, op) | Rvalue::Cast(cast, op, _) if cast_kind_is_unsize(cast) => {
+        // `RawPtr` / `VTableUpcast` of an already-fat pair is the same
+        // two words (`rtuple.py` `TupleRepr`).
+        Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _) | Rvalue::Use(op, _) => {
             operand_is_dyn_fat_pair_local(op, pair)
         }
-        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => operand_is_dyn_fat_pair_local(op, pair),
         Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
             place_is_dyn_fat_pair_local(place, pair)
         }
@@ -6751,6 +7013,40 @@ fn place_is_dyn_fat_pair_local(place: &Place, pair: &[bool]) -> bool {
             )
         }
         _ => false,
+    }
+}
+
+/// Integer kind of a pair length/metadata Input word.
+///
+/// Ordinary slice/str/Vec lengths are Unsigned (`usize`). Fat-dyn
+/// metadata is Signed (`two_word_fat_struct` / `dyn_fat_field_annotation`;
+/// `ConstVtable`; `rclass.py` `ClassRepr.getvtable`).
+pub(in crate::front::mir) fn pair_len_input_value_type(ty: &TyRef, llbc: &Llbc) -> ValueType {
+    if tyref_is_fat_dyn(ty, llbc) {
+        fat_part_value_type(crate::model::VecFieldPart::FatMeta, None)
+    } else {
+        ValueType::Unsigned
+    }
+}
+
+/// Out-slot store helper for a pair return. Fat-dyn metadata uses
+/// `ll_dyn_meta_slot_store` (`two_word_fat_struct` item 1); slice/str/Vec
+/// lengths use `ll_slice_len_slot_store`.
+pub(in crate::front::mir) fn pair_out_slot_store_path(ty: &TyRef, llbc: &Llbc) -> &'static str {
+    if tyref_is_fat_dyn(ty, llbc) {
+        majit_ir::rvec::DYN_META_SLOT_STORE
+    } else {
+        majit_ir::rvec::SLICE_LEN_SLOT_STORE
+    }
+}
+
+/// Out-slot take helper for a pair return. Fat-dyn metadata uses
+/// `ll_dyn_meta_slot_take`; slice/str/Vec lengths use `ll_slice_len_slot_take`.
+pub(in crate::front::mir) fn pair_out_slot_take_path(ty: &TyRef, llbc: &Llbc) -> &'static str {
+    if tyref_is_fat_dyn(ty, llbc) {
+        majit_ir::rvec::DYN_META_SLOT_TAKE
+    } else {
+        majit_ir::rvec::SLICE_LEN_SLOT_TAKE
     }
 }
 
@@ -6791,13 +7087,13 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
                 next += 1;
                 return Some(next - 1);
             }
-            // An `Unsize` dest (and copies of it) is `{data, vtable}`.
-            // Other body-local `&dyn Trait` slots keep the one-word ABI
-            // (`new_with_vtable` takes the class vtable as a prebuilt
-            // constant only at the Unsize).
-            if index > arg_count
-                && tyref_is_fat_dyn(&local.ty, llbc)
-                && dyn_fat_pair_locals.get(index).copied().unwrap_or(false)
+            // A fat `&dyn Trait` / `*const dyn Trait` formal, return, or
+            // `Unsize` dest of a registered trait is `{data, vtable}`
+            // (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+            // A field copy of a dyn-fat slot stays one word. An
+            // unregistered trait stays one word.
+            if tyref_fat_dyn_takes_pair_abi(&local.ty, llbc)
+                && (index <= arg_count || dyn_fat_pair_locals.get(index).copied().unwrap_or(false))
             {
                 next += 1;
                 return Some(next - 1);

@@ -82,6 +82,29 @@ impl DictStrategy for ClassDictStrategySlot {
         CLASS_DICT_METHODS.items(w_dict)
     }
 
+    /// `classdict.py getiterkeys` — `dict_w.iterkeys()`, one slot.
+    /// `create_iterator_classes` `next_key_entry` wraps with `wrapkey`.
+    /// The trait default rebuilds `items()` per step, which makes a
+    /// `dir(type)` walk quadratic.
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        CLASS_DICT_METHODS.nth_key(w_dict, index)
+    }
+
+    /// `classdict.py getitervalues` then `wrapvalue` = `unwrap_cell`.
+    unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        CLASS_DICT_METHODS.nth_value(w_dict, index)
+    }
+
+    /// `_ll_dictnext` on the type namespace (`rordereddict.py`).  A delete
+    /// leaves a tombstone there; the default numbers entries densely.
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        CLASS_DICT_METHODS.next_slot(w_dict, from)
+    }
+
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        CLASS_DICT_METHODS.prev_slot(w_dict, before)
+    }
+
     unsafe fn clear(&self, w_dict: PyObjectRef) {
         CLASS_DICT_METHODS.clear(w_dict)
     }
@@ -101,7 +124,8 @@ pyre_object::define_prebuilt_dict_strategy_ref!(
     CLASS_DICT_STRATEGY_REF,
     class_dict_strategy_ref,
     pyre_object::dictmultiobject::StrategyKind::Class,
-    &CLASS_DICT_SLOT
+    &CLASS_DICT_SLOT,
+    DYN_IMPL_ClassDictStrategySlot_canonical_dyn
 );
 
 struct ClassDictMethods;
@@ -208,11 +232,23 @@ impl ClassDictMethods {
         if ns.is_null() {
             return Vec::new();
         }
-        pyre_object::dictmultiobject::w_dict_get_strategy(ns)
-            .values(ns)
-            .into_iter()
-            .map(|value| pyre_object::celldict::unwrap_cell(value))
-            .collect()
+        let raw = pyre_object::dictmultiobject::w_dict_get_strategy(ns).values(ns);
+        let n = raw.len();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::pin_roots(&raw);
+        drop(raw);
+        let mut result = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let unwrapped = pyre_object::celldict::unwrap_cell(
+                pyre_object::gc_roots::shadow_stack_get(base + i),
+            );
+            let unwrapped_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(unwrapped);
+            result.push(pyre_object::gc_roots::shadow_stack_get(unwrapped_slot));
+            i += 1;
+        }
+        result
     }
 
     unsafe fn items(&self, w_dict: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)> {
@@ -220,11 +256,79 @@ impl ClassDictMethods {
         if ns.is_null() {
             return Vec::new();
         }
-        pyre_object::dictmultiobject::w_dict_get_strategy(ns)
-            .items(ns)
-            .into_iter()
-            .map(|(key, value)| (key, pyre_object::celldict::unwrap_cell(value)))
-            .collect()
+        let raw = pyre_object::dictmultiobject::w_dict_get_strategy(ns).items(ns);
+        let n = raw.len();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::shadow_stack_len();
+        let mut i = 0;
+        while i < n {
+            let _ = pyre_object::gc_roots::publish_roots(&[raw[i].0, raw[i].1]);
+            i += 1;
+        }
+        drop(raw);
+        pyre_object::gc_roots::normalize_roots(base, n.saturating_mul(2));
+        let mut result = Vec::with_capacity(n);
+        i = 0;
+        while i < n {
+            let unwrapped = pyre_object::celldict::unwrap_cell(
+                pyre_object::gc_roots::shadow_stack_get(base + 2 * i + 1),
+            );
+            let unwrapped_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(unwrapped);
+            result.push((
+                pyre_object::gc_roots::shadow_stack_get(base + 2 * i),
+                pyre_object::gc_roots::shadow_stack_get(unwrapped_slot),
+            ));
+            i += 1;
+        }
+        result
+    }
+
+    /// `classdict.py getiterkeys` — one slot of the type's `dict_w`.
+    /// Keys are already objects in pyre's namespace dict; upstream `wrapkey`
+    /// is `space.newtext` because that `dict_w` stores RPython `str`.
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        let ns = type_namespace(unerase(w_dict));
+        if ns.is_null() {
+            return PY_NULL;
+        }
+        pyre_object::dictmultiobject::w_dict_get_strategy(ns).nth_key(ns, index)
+    }
+
+    /// `classdict.py getitervalues` then `wrapvalue` = `unwrap_cell`.
+    unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        let ns = type_namespace(unerase(w_dict));
+        if ns.is_null() {
+            return PY_NULL;
+        }
+        let _roots = pyre_object::gc_roots::push_roots();
+        let ns_slot = pyre_object::gc_roots::pin_roots(&[ns]);
+        let raw = pyre_object::dictmultiobject::w_dict_get_strategy(
+            pyre_object::gc_roots::shadow_stack_get(ns_slot),
+        )
+        .nth_value(pyre_object::gc_roots::shadow_stack_get(ns_slot), index);
+        if raw.is_null() {
+            return PY_NULL;
+        }
+        let raw_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(raw);
+        pyre_object::celldict::unwrap_cell(pyre_object::gc_roots::shadow_stack_get(raw_slot))
+    }
+
+    unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        let ns = type_namespace(unerase(w_dict));
+        if ns.is_null() {
+            return -1;
+        }
+        pyre_object::dictmultiobject::w_dict_get_strategy(ns).next_slot(ns, from)
+    }
+
+    unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        let ns = type_namespace(unerase(w_dict));
+        if ns.is_null() {
+            return -1;
+        }
+        pyre_object::dictmultiobject::w_dict_get_strategy(ns).prev_slot(ns, before)
     }
 
     unsafe fn clear(&self, w_dict: PyObjectRef) {

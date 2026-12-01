@@ -52,6 +52,32 @@ impl<'a> Lowering<'a> {
         }
         wrapped
     }
+
+    /// `TO.OF` of `<*T>::add` (`lltype.py` `direct_ptradd`). A GcArray-item
+    /// STRUCT (`rordereddict.py` `get_ll_dict` `DICTENTRY`) whose
+    /// `llmemory.sizeof` matches the pointee is that named item.
+    fn ptr_add_item_lltype(
+        &self,
+        first_arg_ty: Option<&TyRef>,
+        pointee_size: i64,
+    ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+        let Some(ty) = first_arg_ty else {
+            return item_lltype_for_size(pointee_size);
+        };
+        let Some(spelling) =
+            instantiated_struct_item_spelling(ty, self.llbc, self.tombstoned_leaves)
+        else {
+            return item_lltype_for_size(pointee_size);
+        };
+        ptradd_item_lltype(
+            self.struct_fields,
+            &spelling,
+            &spelling,
+            pointee_size,
+            &self.struct_layouts,
+        )
+    }
+
     pub(in crate::front::mir) fn lower_call(
         &mut self,
         mir_bb: usize,
@@ -737,15 +763,20 @@ impl<'a> Lowering<'a> {
             }
             _ => None,
         };
-        // A monomorphic `&[T]` / `&[u8]` FunDecl takes the two-word ABI.
-        // A generic translation subject is substituted with the call's
-        // `generics.types` (`hash_of<Q>` with `Q = [u8]` → `&[u8]`).
-        // Generic `core::slice::<Impl>::get` is opaque (no unstructured
-        // body) and still spells `&[T]`; splicing the window length there
-        // makes `pair_callee_decl` reject the call. Those sites keep the
-        // data word as the receiver and leave the length in the frame
-        // (`slice_get` reads it via FatLen / the recorded diamond).
-        let (pair_input_is_pair_or_window, callee_output_is_window): (Vec<bool>, bool) =
+        // A monomorphic `&[T]` / `&[u8]` / fat `&dyn Trait` FunDecl takes
+        // the two-word ABI (`rtuple.py` `TupleRepr`; `rclass.py`
+        // `ClassRepr.getvtable`). A generic translation subject is
+        // substituted with the call's `generics.types` (`hash_of<Q>` with
+        // `Q = [u8]` → `&[u8]`). Generic `core::slice::<Impl>::get` is
+        // opaque (no unstructured body) and still spells `&[T]`; splicing
+        // the window length there makes `pair_callee_decl` reject the
+        // call. Those sites keep the data word as the receiver and leave
+        // the length in the frame (`slice_get` reads it via FatLen / the
+        // recorded diamond). A trait-method receiver is the data word
+        // even when the call-site operand is fat dyn: the vtable word
+        // selects the function (`MethodsPBCRepr` / `indirect_call`).
+        let dest_is_fat_dyn = tyref_is_fat_dyn(&call.dest.ty, self.llbc);
+        let (pair_input_is_pair_or_window, callee_output_is_pair): (Vec<bool>, bool) =
             match &call.func {
                 CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
                     .and_then(|id| self.llbc.fn_by_id(id))
@@ -761,6 +792,8 @@ impl<'a> Lowering<'a> {
                     .unwrap_or_default(),
                 _ => (Vec::new(), false),
             };
+        let callee_output_is_fat_dyn = callee_output_is_pair && dest_is_fat_dyn;
+        let callee_output_is_window = callee_output_is_pair && !dest_is_fat_dyn;
         let mut pair_lens: Vec<(usize, Variable)> = Vec::new();
         let from_bytes_identity = match &call.func {
             CallFunc::Regular(reg) => self.is_wtf8_from_bytes_identity(reg, &call.dest.ty),
@@ -822,6 +855,18 @@ impl<'a> Lowering<'a> {
                 } else {
                     ptr
                 };
+                args.push(ptr);
+                continue;
+            }
+            // Fat dyn is a pair only when this FunDecl formal is a
+            // registered fat dyn. A trait-method receiver (Dynamic /
+            // thin `&self` impl) is the data word (`ClassRepr.getvtable`;
+            // `MethodsPBCRepr`). An unregistered formal stays one word.
+            if decl_wants_pair
+                && operand_tyref(&op).is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
+                && let Some((ptr, len)) = self.pair_value_operand(mir_bb, &op)?
+            {
+                pair_lens.push((index, len));
                 args.push(ptr);
                 continue;
             }
@@ -1001,6 +1046,29 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
+        // The whole-body interior-field proof recovered the GC array header from this
+        // address-only producer, including whole-entry aliases of the later `ptr::add`,
+        // and the header is recoverable at that add (`struct_field_ptr_add_will_lower`).
+        // PyPy's source has no call here: it carries the array object directly into
+        // `getinteriorfield` (`rewrite_op_getinteriorfield`).
+        if self
+            .interior_pointer_alias_calls
+            .get(dest_local)
+            .copied()
+            .unwrap_or(false)
+        {
+            let source = args.first().cloned().ok_or_else(|| {
+                LowerError::Schema(format!(
+                    "bb{mir_bb}: interior pointer alias call has no source operand"
+                ))
+            })?;
+            self.alias_dest_to_arg0_inherit(dest_local, source, &arg_locals);
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(());
+        }
+
         let op_kind = match (class, call.func) {
             (CallClass::Direct | CallClass::Trait, CallFunc::Regular(_))
                 if let Some(kind) = vec_extend_kind =>
@@ -1141,7 +1209,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 let name = regular_call_name_path(&reg, self.llbc).unwrap_or_default();
-                self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, false)?;
+                self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, callee_output_is_pair)?;
                 // The `?`-site capture below keys the callee's scope on it.
                 callee_name_path = Some(name);
                 let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
@@ -2356,8 +2424,10 @@ impl<'a> Lowering<'a> {
                 // `lltype.direct_ptradd(ptr, unscaled_count)`.  `sub`
                 // negates the count.  The pointer's concretetype carries
                 // `TO.OF` so `rewrite_op_direct_ptradd` can scale; a char
-                // pointer is `CCHARP` and stays unscaled.  The result is
-                // a raw pointer (int kind).
+                // pointer is `CCHARP` and stays unscaled.  A GcArray-item
+                // STRUCT (`rordereddict.py` `DICTENTRY`) is that named
+                // item when `llmemory.sizeof` matches the pointee.
+                // The result is a raw pointer (int kind).
                 //
                 // Brick-1 accessors and brick-3 getarrayitem `.add`s have
                 // their own intercepts later in this match; do not steal
@@ -2410,7 +2480,7 @@ impl<'a> Lowering<'a> {
                             });
                             count = neg;
                         }
-                        let item = item_lltype_for_size(pointee_size);
+                        let item = self.ptr_add_item_lltype(first_arg_ty.as_ref(), pointee_size);
                         push_direct_ptradd(&mut self.graph, bb_id, args[0].clone(), count, &item)
                     };
                     self.local_var[dest_local] = Some(LocalValue::One(offset));
@@ -7261,7 +7331,13 @@ impl<'a> Lowering<'a> {
                     }
                     if !pair_lens.is_empty() {
                         let name = regular_call_name_path(&reg, self.llbc).unwrap_or_default();
-                        self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, false)?;
+                        self.pair_callee_decl(
+                            mir_bb,
+                            &reg,
+                            &name,
+                            &pair_lens,
+                            callee_output_is_pair,
+                        )?;
                         callee_name_path = Some(name);
                         let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
                         let args = splice_pair_lens(args, pair_lens);
@@ -9644,18 +9720,14 @@ impl<'a> Lowering<'a> {
                 _ => LocalValue::One(result_var.clone()),
             });
         }
-        // A fat `&dyn` / `Box<dyn>` result is two words. Record it so
-        // `front::dyn_fat` can splice the callee before the vtable word
-        // is dropped on the one-word return.
-        if matches!(&op_kind, OpKind::Call { .. }) && tyref_is_fat_dyn(&call.dest.ty, self.llbc) {
-            self.dyn_return_calls.push(result_var.clone());
-        }
-        // A callee whose output is a window uses the two-word return ABI
-        // wherever the call is lowered (`ret_len_slot_local` /
-        // `SLICE_LEN_SLOT_NEW` / `TAKE`), including a dest that is a STR
-        // view, a list, or unused. Identity wrappers returned above, so a
-        // W1 source whose output type is also `&[u8]` does not leave a
-        // dead slot. A STR-view range index stays two arguments so
+        // A callee whose output is a window or fat dyn uses the two-word
+        // return ABI wherever the call is lowered (`ret_len_slot_local` /
+        // `SLICE_LEN_SLOT_NEW`; slice `TAKE` or fat-dyn `DYN_META_SLOT_TAKE`;
+        // `rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`),
+        // including a dest that is a
+        // STR view, a list, or unused. Identity wrappers returned above,
+        // so a W1 source whose output type is also `&[u8]` does not leave
+        // a dead slot. A STR-view range index stays two arguments so
         // `front::slice_index` can rewrite it to `__getslice_*`
         // (`rewire_one_slice_index_site` requires `args.len() == 2`).
         let range_index_consumer = matches!(
@@ -9715,23 +9787,25 @@ impl<'a> Lowering<'a> {
                 return Ok(());
             }
         }
-        let window_ret_slot =
-            if callee_output_is_window && !first_arg_is_string_byte_view && !range_index_consumer {
-                if let OpKind::Call { args, .. } = &mut op_kind {
-                    let slot = self.emit_path_call(
-                        mir_bb,
-                        majit_ir::rvec::SLICE_LEN_SLOT_NEW,
-                        vec![],
-                        ValueType::Unsigned,
-                    );
-                    args.push(crate::model::LinkArg::from(slot.clone()));
-                    Some(slot)
-                } else {
-                    None
-                }
+        let window_ret_slot = if (callee_output_is_window || callee_output_is_fat_dyn)
+            && !first_arg_is_string_byte_view
+            && !range_index_consumer
+        {
+            if let OpKind::Call { args, .. } = &mut op_kind {
+                let slot = self.emit_path_call(
+                    mir_bb,
+                    majit_ir::rvec::SLICE_LEN_SLOT_NEW,
+                    vec![],
+                    ValueType::Unsigned,
+                );
+                args.push(crate::model::LinkArg::from(slot.clone()));
+                Some(slot)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         // Dual-gate Skip wipes the ARRAY stamp on the result Variable.
         // `do_fixed_newlist` then recovers from the Call's `result_ty`
         // naming TypedItemsBlock (`newlist_typed_items_block_from_call`).
@@ -9764,17 +9838,25 @@ impl<'a> Lowering<'a> {
         if !dest_is_cell && let Some(slot) = window_ret_slot {
             let len = self.emit_path_call(
                 mir_bb,
-                majit_ir::rvec::SLICE_LEN_SLOT_TAKE,
+                pair_out_slot_take_path(&call.dest.ty, self.llbc),
                 vec![slot],
-                ValueType::Unsigned,
+                pair_len_input_value_type(&call.dest.ty, self.llbc),
             );
-            let ptr = self.ensure_window_ccharp(mir_bb, result_var.clone());
             self.string_byte_view_locals
                 .retain(|&local| local != dest_local);
-            if self.len_shadow.get(dest_local).copied().flatten().is_some() {
-                self.bind_pair_local(mir_bb, dest_local, ptr, len, None);
+            if callee_output_is_fat_dyn {
+                if self.len_shadow.get(dest_local).copied().flatten().is_some() {
+                    self.bind_fat_dyn_pair(dest_local, result_var.clone(), len);
+                } else {
+                    self.local_var[dest_local] = Some(LocalValue::One(result_var.clone()));
+                }
             } else {
-                self.local_var[dest_local] = Some(LocalValue::One(ptr));
+                let ptr = self.ensure_window_ccharp(mir_bb, result_var.clone());
+                if self.len_shadow.get(dest_local).copied().flatten().is_some() {
+                    self.bind_pair_local(mir_bb, dest_local, ptr, len, None);
+                } else {
+                    self.local_var[dest_local] = Some(LocalValue::One(ptr));
+                }
             }
         }
         if self.len_shadow.get(dest_local).copied().flatten().is_some()

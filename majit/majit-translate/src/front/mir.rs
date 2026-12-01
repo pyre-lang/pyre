@@ -756,6 +756,11 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
     } else {
         publish_fnptr_field_families_across(llbcs)
     };
+    let inherited_trait_defaults = if function_filter.is_some() {
+        Vec::new()
+    } else {
+        inherited_dyn_impl_methods_across(llbcs)
+    };
     let mut merged: Option<crate::front::semantic::SemanticProgram> = None;
     // Dedup key is [`crate::model::graph_key_of`] when `funcobj_identity`
     // is present: `FunctionDesc.cachedgraph` keeps one graph per (desc,
@@ -807,6 +812,7 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
         acc.fnptr_field_families = fnptr_field_families;
         acc.struct_fields
             .promote_cross_crate_object_headed_layouts();
+        acc.inherited_trait_defaults = inherited_trait_defaults;
     }
     Ok(
         merged.unwrap_or_else(|| crate::front::semantic::SemanticProgram {
@@ -828,6 +834,7 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             foreign_opaque_method_externals: Vec::new(),
             atomic_load_decls: Vec::new(),
             fnptr_field_families: Vec::new(),
+            inherited_trait_defaults: Vec::new(),
             struct_layouts: Default::default(),
         }),
     )
@@ -922,18 +929,22 @@ fn is_known_lowering_gap(msg: &str) -> bool {
 }
 
 /// A discovered reference-payload generic-enum instantiation: the enum's
-/// Charon def id and qualified name, the concrete type arguments in
-/// generic-parameter order (`["Tuple", "PyError"]`), and the `<…>` suffix
-/// the per-instantiation classdef carries (`<Tuple,PyError>`).
+/// Charon def id and qualified name, the intern payload rows in
+/// generic-parameter order (`["Tuple", "PyError"]`), the `<…>` suffix
+/// the per-instantiation classdef carries (`<Tuple,PyError>`), and the
+/// `render_adt_type_args` spellings [`concrete_adt_struct_id`] uses for
+/// the layout STRUCT.
 ///
-/// Ordered by `(name_path, suffix, args, def_id)` so intern registration
-/// walks one stable sequence; `{base}{suffix}::{variant}` is first-writer.
+/// Ordered by `(name_path, suffix, args, layout_args, def_id)` so intern
+/// registration walks one stable sequence; `{base}{suffix}::{variant}` is
+/// first-writer.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RefEnumInst {
     def_id: u64,
     name_path: String,
     args: Vec<String>,
     suffix: String,
+    layout_args: Vec<String>,
 }
 
 impl PartialOrd for RefEnumInst {
@@ -948,6 +959,7 @@ impl Ord for RefEnumInst {
             .cmp(&other.name_path)
             .then_with(|| self.suffix.cmp(&other.suffix))
             .then_with(|| self.args.cmp(&other.args))
+            .then_with(|| self.layout_args.cmp(&other.layout_args))
             .then_with(|| self.def_id.cmp(&other.def_id))
     }
 }
@@ -1050,11 +1062,17 @@ fn ref_enum_instantiation_of_adt(
         &std::collections::HashSet::<String>::new(),
         tombstoned,
     );
+    // Same type-arg spellings `resolve_adt_field` / `stamp_enum_variant_instance_layout`
+    // pass to `concrete_adt_struct_id`. Intern suffix keeps `&` on a scalar
+    // Ref (`charon_type_value_to_enum_arg`); the layout STRUCT does not
+    // (`render_adt_type_args` / `type_arg_referent_is_raw_storage`).
+    let layout_args = render_adt_type_args(adt, llbc, 0, tombstoned);
     Some(RefEnumInst {
         def_id,
         name_path,
         args,
         suffix,
+        layout_args,
     })
 }
 
@@ -1781,18 +1799,28 @@ fn register_ref_enum_instantiation_rows(
             // the discriminant-map guard) — a withdrawn leaf fails closed
             // rather than projecting whichever colliding decl was inserted
             // first.
-            let identity = format!("{canon_base}{}::{}", inst.suffix, v.name);
-            let sid = majit_ir::descr::StructId::from_canonical_spelling(&identity);
+            // `descr.py get_field_descr`: `parent_descr = get_size_descr(STRUCT)`.
+            // FieldRead `owner_id` is `concrete_adt_struct_id` of the variant
+            // template. NEW looks that STRUCT up through `struct_id_for_name`
+            // of `{base}{suffix}::{variant}`, so intern mints the same
+            // identity rather than `from_canonical_spelling` of the intern
+            // suffix (which keeps `&` on a scalar Ref).
+            let template =
+                majit_ir::descr::StructId::from_canonical(&format!("{canon_base}::{}", v.name));
+            let sid = if inst.layout_args.is_empty() {
+                template
+            } else {
+                template.instantiate(&format!("<{}>", inst.layout_args.join(",")))
+            };
             for base in &bases {
                 let key = format!("{base}{}::{}", inst.suffix, v.name);
                 struct_fields
                     .fields
                     .entry(key.clone())
                     .or_insert_with(|| rows.clone());
-                // Layout id stays the crate-stripped spelling
-                // (`StructId::from_canonical_spelling`). Class identity
-                // is not published here: `Bookkeeper.getdesc` of a
-                // constructed generic is the template class object plus
+                // Layout id is the instance STRUCT (`concrete_adt_struct_id`).
+                // Class identity is not published here: `Bookkeeper.getdesc`
+                // of a constructed generic is the template class object plus
                 // its args (`intern_class_key_from_registry` reattaches
                 // them).
                 record_layout_struct_id(struct_ids, key, sid);
@@ -4292,6 +4320,7 @@ impl<'l> CrateLowering<'l> {
             &locals,
             self.llbc,
             fd.generics.as_ref(),
+            trait_impl_id_for_fundecl(fd),
             &self.state.tombstoned_leaves,
             &cells,
             &option_cells,
@@ -4630,6 +4659,7 @@ impl<'l> CrateLowering<'l> {
             &spec.body.body.locals,
             self.llbc,
             fd.generics.as_ref(),
+            trait_impl_id_for_fundecl(fd),
             &self.state.tombstoned_leaves,
             &cells,
             &option_cells,
@@ -4871,6 +4901,7 @@ impl CrateLoweringState {
             foreign_opaque_method_externals: Vec::new(),
             atomic_load_decls,
             fnptr_field_families: Vec::new(),
+            inherited_trait_defaults: Vec::new(),
             struct_layouts: self.struct_layouts.clone(),
         }
     }
@@ -10223,116 +10254,6 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         .with_fun_decl_id(fd.def_id))
 }
 
-/// Lower a same-crate callee whose return is a fat `&dyn` / `Box<dyn>`,
-/// so the caller can splice the body instead of taking the one-word
-/// jitcode return. `None` leaves the call residual: the body is missing,
-/// `dont_look_inside`, or this `def_id` is already being spliced (a
-/// cycle). The body is spliced at any size. A cutoff would keep the
-/// one-word return, and the caller's `method_*` read would load the slot
-/// from the data pointer.
-fn lower_fat_dyn_callee(
-    llbc: &Llbc,
-    def_id: u64,
-    static_addrs: crate::HostStaticAddrs<'_>,
-    jitdriver_receiver_roots: &[String],
-    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
-    struct_fields: &crate::front::semantic::StructFieldRegistry,
-    struct_layouts: crate::codewriter::call::StructLayoutTable,
-    dont_look_inside: &std::collections::HashSet<String>,
-    tombstoned_leaves: &std::collections::HashSet<String>,
-    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-    immutable_fields: &ImmutableFieldsTable,
-    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
-    func_hints: &std::collections::HashMap<String, Vec<String>>,
-) -> Option<FunctionGraph> {
-    if crate::front::dyn_fat::splice_in_progress(def_id) {
-        return None;
-    }
-    let decl = llbc.fn_by_id(def_id)?;
-    if fun_decl_is_dont_look_inside(llbc, decl, dont_look_inside) || !decl.has_unstructured_body() {
-        return None;
-    }
-    let nblocks = decl.unstructured()?.body().len();
-    if nblocks == 0 {
-        return None;
-    }
-    let gc_root_effects = std::sync::Mutex::new(std::collections::HashMap::new());
-    lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
-        llbc,
-        decl,
-        static_addrs,
-        jitdriver_receiver_roots,
-        struct_field_attrs,
-        struct_fields,
-        struct_layouts,
-        dont_look_inside,
-        tombstoned_leaves,
-        gc_struct_ids,
-        immutable_fields,
-        raw_alloc_flavor_structs,
-        &RootStackState::new(llbc),
-        &gc_root_effects,
-        func_hints,
-    )
-    .ok()
-}
-
-/// Splice recorded fat-dyn calls, then point `{vtable}` `method_*` reads
-/// at the metadata word. The cache is per body: Charon `def_id`s restart
-/// on the next LLBC, and a `None` while that callee is already on the
-/// splice stack must not stick.
-fn splice_recorded_fat_dyn_returns(
-    lo: &mut Lowering<'_>,
-    llbc: &Llbc,
-    fd: &FunDecl,
-    static_addrs: crate::HostStaticAddrs<'_>,
-    jitdriver_receiver_roots: &[String],
-    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
-    struct_fields: &crate::front::semantic::StructFieldRegistry,
-    dont_look_inside: &std::collections::HashSet<String>,
-    tombstoned_leaves: &std::collections::HashSet<String>,
-    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-    immutable_fields: &ImmutableFieldsTable,
-    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
-    func_hints: &std::collections::HashMap<String, Vec<String>>,
-) {
-    let dyn_results = lo.dyn_return_calls.clone();
-    let cache =
-        std::cell::RefCell::new(std::collections::HashMap::<u64, Option<FunctionGraph>>::new());
-    let mut lower_callee = |def_id: u64| -> Option<FunctionGraph> {
-        if let Some(cached) = cache.borrow().get(&def_id).cloned() {
-            return cached;
-        }
-        if crate::front::dyn_fat::splice_in_progress(def_id) {
-            return None;
-        }
-        let lowered = lower_fat_dyn_callee(
-            llbc,
-            def_id,
-            static_addrs,
-            jitdriver_receiver_roots,
-            struct_field_attrs,
-            struct_fields,
-            lo.struct_layouts.clone(),
-            dont_look_inside,
-            tombstoned_leaves,
-            gc_struct_ids,
-            immutable_fields,
-            raw_alloc_flavor_structs,
-            func_hints,
-        );
-        cache.borrow_mut().insert(def_id, lowered.clone());
-        lowered
-    };
-    crate::front::dyn_fat::splice_fat_dyn_returns(
-        &mut lo.graph,
-        llbc,
-        fd.def_id,
-        &dyn_results,
-        &mut lower_callee,
-    );
-}
-
 #[path = "shadow_stack_erase.rs"]
 mod shadow_stack_erase;
 pub use shadow_stack_erase::census as shadow_stack_erase_census;
@@ -10389,6 +10310,8 @@ use self::operation::*;
 use self::removeassert::*;
 use self::simplify::*;
 use self::strformat::*;
+pub use self::views::inherited_dyn_impl_methods;
+pub(crate) use self::views::inherited_dyn_impl_methods_across;
 use self::views::*;
 
 pub(crate) use self::consteval::{
@@ -10429,12 +10352,12 @@ pub(crate) use self::lltype::{
     collect_foreign_opaque_method_externals, collect_fun_decl_identity_aliases,
     collect_policy_opaque_fn_stubs_from_llbc, entry_family_is_entry_path, entry_family_name_path,
     fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
-    gcarray_item_struct_ptr_lltype, host_rthread_threadlocalref_llop,
-    impl_method_owner_for_fundecl, impl_owner_from_item_meta, is_cow_str_family_class_root,
-    is_flattened_storage_leaf, is_mut_ref_cell_name, is_niche_option_gc_payload_spelling,
-    is_oparg_newtype_spelling, is_os_path_family_root, is_raw_ptr_to_str_family_spelling,
-    is_rstr_str_family_spelling, is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling,
-    is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
+    host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
+    int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
+    is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
+    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
+    is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root,
+    is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
@@ -11530,21 +11453,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 func_hints,
             )?;
         }
-        splice_recorded_fat_dyn_returns(
-            lo,
-            llbc,
-            fd,
-            static_addrs,
-            jitdriver_receiver_roots,
-            struct_field_attrs,
-            struct_fields,
-            dont_look_inside,
-            tombstoned_leaves,
-            gc_struct_ids,
-            immutable_fields,
-            raw_alloc_flavor_structs,
-            func_hints,
-        );
+        crate::front::dyn_fat::retarget_fat_dyn_method_bases(&mut lo.graph, llbc);
         // Field reads emitted while blocks were still being closed name a
         // base defined only in a predecessor. Thread once every edge exists.
         // Doing so earlier leaves a later edge short one link arg
@@ -11577,6 +11486,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             static_addrs,
             jitdriver_receiver_roots,
             fd.generics.as_ref(),
+            trait_impl_id_for_fundecl(fd),
             dont_look_inside,
             tombstoned_leaves,
             gc_struct_ids,
@@ -11645,6 +11555,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         static_addrs,
         jitdriver_receiver_roots,
         fd.generics.as_ref(),
+        trait_impl_id_for_fundecl(fd),
         dont_look_inside,
         tombstoned_leaves,
         gc_struct_ids,
@@ -11699,6 +11610,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 static_addrs,
                 jitdriver_receiver_roots,
                 fd.generics.as_ref(),
+                trait_impl_id_for_fundecl(fd),
                 dont_look_inside,
                 tombstoned_leaves,
                 gc_struct_ids,

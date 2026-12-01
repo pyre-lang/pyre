@@ -282,21 +282,19 @@ pub trait SetStrategy {
 
     /// Next live iteration slot at or after `from`
     /// (`EmptyIteratorImplementation.next_entry`,
-    /// `IntegerIteratorImplementation`, the object table's `next_valid_slot`).
+    /// `IntegerIteratorImplementation`, `_ll_dictnext` Signed index).
+    /// `-1` when none remain.
     ///
     /// # Safety
     /// `w_set` must point at a valid `W_SetObject`. Caller holds `w_set_lock`.
-    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> Option<usize>;
+    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize;
 
-    /// One `iterkeys_with_hash` step: the key stored at `slot`.
+    /// One `iterkeys_with_hash` step: the key stored at `slot`, or
+    /// `PY_NULL` on a miss.
     ///
     /// # Safety
     /// `w_set` must point at a valid `W_SetObject`. Caller holds `w_set_lock`.
-    unsafe fn key_at(
-        &self,
-        w_set: PyObjectRef,
-        slot: usize,
-    ) -> Option<(crate::dictmultiobject::ObjectKey, i64)>;
+    unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef;
 
     /// `num_ever_used_items` (`rordereddict.py` `_ll_dictnext`).
     ///
@@ -389,6 +387,23 @@ impl std::ops::Deref for SetStrategyRef {
     }
 }
 
+impl SetStrategyRef {
+    /// Holder whose `imp` vtable is the rustc vtable
+    /// [`crate::register_dyn_impl_vtable!`] published for this impl
+    /// (`CallControl.getfunctionptr` / `bytecode_for_address`).
+    #[inline]
+    pub fn new(kind: SetStrategyKind, imp: &'static dyn SetStrategy, owner: GCREF) -> Self {
+        debug_assert!(
+            crate::lltype::is_registered_dyn_impl_vtable(
+                crate::lltype::fat_vtable_word(imp),
+                "SetStrategy",
+            ),
+            "SetStrategyRef vtable is not the registered rustc vtable (`getfunctionptr`)"
+        );
+        Self { kind, imp, owner }
+    }
+}
+
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `SetStrategyRef`.
 pub static SET_STRATEGY_REF_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::auto();
@@ -427,25 +442,32 @@ pub fn stamp_prebuilt_set_strategy_ref(holder: &'static SetStrategyRef, tid: u32
 /// itself, so the word the JIT reads as `imp`'s data is the prebuilt
 /// strategy instance (a GC object), as `space.fromcache(StrategyCls)` is.
 /// Every stateless strategy is zero-sized, so a reference to it is valid at
-/// the holder's address.
+/// the holder's address. The vtable word is copied from `strategy`, which
+/// must already have been coerced through that impl's `canonical_dyn`
+/// (`CallControl.getfunctionptr` / `rclass.getvtable`).
 ///
 /// # Safety
 ///
 /// `holder` must be the non-null, pointer-aligned address of a live immortal
 /// allocation (the prebuilt holder itself) that is never freed, since the
 /// returned reference is `'static`.
-pub unsafe fn prebuilt_set_strategy_imp<T: SetStrategy + 'static>(
-    _strategy: &'static T,
+pub unsafe fn prebuilt_set_strategy_imp(
+    strategy: &'static dyn SetStrategy,
     holder: usize,
 ) -> &'static dyn SetStrategy {
     assert_ne!(holder, 0);
     assert_eq!(
-        std::mem::size_of::<T>(),
+        std::mem::size_of_val(strategy),
         0,
         "a prebuilt strategy is stateless"
     );
     assert_eq!(holder % std::mem::align_of::<usize>(), 0);
-    unsafe { &*(holder as *const T) }
+    let vtable = crate::lltype::fat_vtable_word(strategy);
+    debug_assert!(
+        crate::lltype::is_registered_dyn_impl_vtable(vtable, "SetStrategy"),
+        "prebuilt SetStrategy vtable is not the registered rustc vtable (`getfunctionptr`)"
+    );
+    unsafe { &*crate::lltype::fat_ptr_from_parts::<dyn SetStrategy>(holder as *const (), vtable) }
 }
 
 /// Same-file `LOAD_GLOBAL` of the OnceLock plus `get_or_init`, matching
@@ -453,21 +475,22 @@ pub unsafe fn prebuilt_set_strategy_imp<T: SetStrategy + 'static>(
 /// not the lock. `get_or_init` lives in the accessor body so the translator
 /// folds it to `ConstRefAddr`.
 macro_rules! define_prebuilt_set_strategy_ref {
-    ($cell:ident, $accessor:ident, $kind:expr, $imp:expr) => {
+    ($cell:ident, $accessor:ident, $kind:expr, $imp:expr, $canonical_dyn:path) => {
         static $cell: ::std::sync::OnceLock<usize> = ::std::sync::OnceLock::new();
         /// Process-wide `space.fromcache(StrategyCls)` holder. Prebuilt GC
         /// object (`malloc_typed_immortal`), matching `w_not_implemented`.
-        /// The holder's `imp` data word is the holder itself.
+        /// The holder's `imp` data word is the holder itself; the vtable
+        /// word is `$canonical_dyn`'s rustc vtable (`getfunctionptr`).
         #[inline]
         pub fn $accessor() -> &'static crate::setobject::SetStrategyRef {
             let addr = *$cell.get_or_init(|| {
-                let p = crate::lltype::malloc_typed_immortal(crate::setobject::SetStrategyRef {
-                    kind: $kind,
-                    imp: $imp,
-                    owner: ::std::ptr::null_mut(),
-                });
+                let imp: &'static dyn crate::setobject::SetStrategy =
+                    unsafe { &*$canonical_dyn($imp) };
+                let p = crate::lltype::malloc_typed_immortal(
+                    crate::setobject::SetStrategyRef::new($kind, imp, ::std::ptr::null_mut()),
+                );
                 unsafe {
-                    (*p).imp = crate::setobject::prebuilt_set_strategy_imp($imp, p as usize);
+                    (*p).imp = crate::setobject::prebuilt_set_strategy_imp(imp, p as usize);
                 }
                 p as usize
             });
@@ -492,7 +515,8 @@ define_prebuilt_set_strategy_ref!(
     OBJECT_SET_STRATEGY_REF,
     object_set_strategy_ref,
     SetStrategyKind::Object,
-    &OBJECT_SET_STRATEGY
+    &OBJECT_SET_STRATEGY,
+    DYN_IMPL_ObjectSetStrategy_canonical_dyn
 );
 
 /// `setobject.py EmptySetStrategy`. `get_empty_storage` is `erase(None)`.
@@ -507,7 +531,8 @@ define_prebuilt_set_strategy_ref!(
     EMPTY_SET_STRATEGY_REF,
     empty_set_strategy_ref,
     SetStrategyKind::Empty,
-    &EMPTY_SET_STRATEGY
+    &EMPTY_SET_STRATEGY,
+    DYN_IMPL_EmptySetStrategy_canonical_dyn
 );
 
 /// `setobject.py IntegerSetStrategy`. The erased box is [`IntSetStorage`]
@@ -523,7 +548,8 @@ define_prebuilt_set_strategy_ref!(
     INTEGER_SET_STRATEGY_REF,
     integer_set_strategy_ref,
     SetStrategyKind::Int,
-    &INTEGER_SET_STRATEGY
+    &INTEGER_SET_STRATEGY,
+    DYN_IMPL_IntegerSetStrategy_canonical_dyn
 );
 
 /// `setobject.py BytesSetStrategy`. The erased box is [`BytesSetStorage`]
@@ -540,7 +566,8 @@ define_prebuilt_set_strategy_ref!(
     BYTES_SET_STRATEGY_REF,
     bytes_set_strategy_ref,
     SetStrategyKind::Bytes,
-    &BYTES_SET_STRATEGY
+    &BYTES_SET_STRATEGY,
+    DYN_IMPL_BytesSetStrategy_canonical_dyn
 );
 
 /// `setobject.py AsciiSetStrategy`. The erased box is [`AsciiSetStorage`]
@@ -557,7 +584,8 @@ define_prebuilt_set_strategy_ref!(
     ASCII_SET_STRATEGY_REF,
     ascii_set_strategy_ref,
     SetStrategyKind::Ascii,
-    &ASCII_SET_STRATEGY
+    &ASCII_SET_STRATEGY,
+    DYN_IMPL_AsciiSetStrategy_canonical_dyn
 );
 
 /// `setobject.py IdentitySetStrategy`. The erased box is [`IdentitySetStorage`]
@@ -574,7 +602,8 @@ define_prebuilt_set_strategy_ref!(
     IDENTITY_SET_STRATEGY_REF,
     identity_set_strategy_ref,
     SetStrategyKind::Identity,
-    &IDENTITY_SET_STRATEGY
+    &IDENTITY_SET_STRATEGY,
+    DYN_IMPL_IdentitySetStrategy_canonical_dyn
 );
 
 /// Python set object.
@@ -2279,17 +2308,16 @@ where
         unwrapped_getkeys(self, w_set)
     }
 
-    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> Option<usize> {
+    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize {
         let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { (*self.storage_ptr(set)).next_valid_slot(from) }
+        unsafe { crate::rordereddict::ll_dictnext(&*self.storage_ptr(set), from) }
     }
 
-    unsafe fn key_at(
-        &self,
-        w_set: PyObjectRef,
-        slot: usize,
-    ) -> Option<(crate::dictmultiobject::ObjectKey, i64)> {
-        unwrapped_key_object(self, w_set, slot)
+    unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef {
+        match unwrapped_key_object(self, w_set, slot) {
+            Some((key, _)) => key.0,
+            None => PY_NULL,
+        }
     }
 
     unsafe fn num_ever_used_items(&self, w_set: PyObjectRef) -> usize {
@@ -2361,7 +2389,8 @@ pub unsafe fn w_set_next_slot(mut obj: PyObjectRef, from: usize) -> Option<usize
     // `W_BaseSetObject` iteration reads through `self.strategy`.
     crate::with_objlock!(w_set_lock_acquire; obj => {
         let s = &*(obj as *const W_SetObject);
-        s.strategy.next_slot(obj, from)
+        let slot = s.strategy.next_slot(obj, from);
+        if slot < 0 { None } else { Some(slot as usize) }
     })
 }
 
@@ -3546,7 +3575,7 @@ unsafe fn difference_remove_src_keys(
             break;
         };
         let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let Some((key, hash)) = w_set_key_at(src, slot) else {
+        let Some((key, hash)) = object_key_at(src, slot) else {
             return Err(SetUpdateError::ChangedSize);
         };
         let src_set = &*(crate::gc_roots::shadow_stack_get(src_slot) as *const W_SetObject);
@@ -3638,7 +3667,7 @@ unsafe fn difference_update_object_storage(
         let mut i = 0;
         while let Some(slot) = w_set_next_slot(crate::gc_roots::shadow_stack_get(dst_slot), i) {
             let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-            let Some(key) = w_set_key_at(dst, slot) else {
+            let Some(key) = object_key_at(dst, slot) else {
                 return Err(SetUpdateError::ChangedSize);
             };
             if !w_set_contains_key_for_update(
@@ -3656,7 +3685,7 @@ unsafe fn difference_update_object_storage(
                 // The set probe restarts when `entry->key` changes;
                 // once this live index disappeared there is no surviving
                 // entry to copy into the difference result.
-                let Some(key) = w_set_key_at(dst, slot) else {
+                let Some(key) = object_key_at(dst, slot) else {
                     return Err(SetUpdateError::ChangedSize);
                 };
                 w_set_insert_key_checked(
@@ -3683,7 +3712,7 @@ unsafe fn difference_update_object_storage(
     let mut i = 0;
     while let Some(slot) = w_set_next_slot(crate::gc_roots::shadow_stack_get(src_slot), i) {
         let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let Some(key) = w_set_key_at(src, slot) else {
+        let Some(key) = object_key_at(src, slot) else {
             return Err(SetUpdateError::ChangedSize);
         };
         w_set_remove_key_for_update(crate::gc_roots::shadow_stack_get(dst_slot), key.0, key.1)?;
@@ -4135,9 +4164,9 @@ pub unsafe fn w_set_stored_hashes(mut obj: PyObjectRef) -> Vec<i64> {
     crate::with_objlock!(w_set_lock_acquire; obj => (*(obj as *const W_SetObject)).strategy.stored_hashes(obj))
 }
 
-/// The key in `slot`, carrying the digest it was stored under, or `None` when
-/// nothing occupies it — past the last entry, or in the hole a delete left.
-/// [`w_set_next_slot`] finds the slots that answer.
+/// The key in `slot`, or `PY_NULL` when nothing occupies it — past the last
+/// entry, or in the hole a delete left. [`w_set_next_slot`] finds the slots
+/// that answer. The stored digest is [`w_set_iterkey_hash_at`].
 ///
 /// `setobject.py iterkeys_with_hash` walks a storage handing out
 /// `(key, keyhash)` pairs so the walk's consumer can place or probe the key
@@ -4149,12 +4178,24 @@ pub unsafe fn w_set_stored_hashes(mut obj: PyObjectRef) -> Vec<i64> {
 ///
 /// # Safety
 /// `obj` must point to a valid `W_SetObject`.
-pub unsafe fn w_set_key_at(
-    mut obj: PyObjectRef,
-    slot: usize,
-) -> Option<(crate::dictmultiobject::ObjectKey, i64)> {
+pub unsafe fn w_set_key_at(mut obj: PyObjectRef, slot: usize) -> PyObjectRef {
     // `IntegerIteratorImplementation.next_entry` is `space.newint`.
     crate::with_objlock!(w_set_lock_acquire; obj => (*(obj as *const W_SetObject)).strategy.key_at(obj, slot))
+}
+
+unsafe fn object_key_at(
+    obj: PyObjectRef,
+    slot: usize,
+) -> Option<(crate::dictmultiobject::ObjectKey, i64)> {
+    let obj_key = w_set_key_at(obj, slot);
+    if obj_key.is_null() {
+        None
+    } else {
+        Some((
+            crate::dictmultiobject::ObjectKey(obj_key),
+            w_set_iterkey_hash_at(obj, slot),
+        ))
+    }
 }
 
 /// `num_ever_used_items` (`rordereddict.py` `_ll_dictnext`): one past the
@@ -4392,16 +4433,12 @@ impl SetStrategy for EmptySetStrategy {
     }
 
     /// `EmptyIteratorImplementation.next_entry` is always None.
-    unsafe fn next_slot(&self, _w_set: PyObjectRef, _from: usize) -> Option<usize> {
-        None
+    unsafe fn next_slot(&self, _w_set: PyObjectRef, _from: usize) -> isize {
+        -1
     }
 
-    unsafe fn key_at(
-        &self,
-        _w_set: PyObjectRef,
-        _slot: usize,
-    ) -> Option<(crate::dictmultiobject::ObjectKey, i64)> {
-        None
+    unsafe fn key_at(&self, _w_set: PyObjectRef, _slot: usize) -> PyObjectRef {
+        PY_NULL
     }
 
     unsafe fn num_ever_used_items(&self, _w_set: PyObjectRef) -> usize {
@@ -4606,21 +4643,17 @@ impl SetStrategy for ObjectSetStrategy {
         items
     }
 
-    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> Option<usize> {
+    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize {
         let s = &*(w_set as *const W_SetObject);
-        (*object_set_storage_ptr(s)).next_valid_slot(from)
+        crate::rordereddict::ll_dictnext(&*object_set_storage_ptr(s), from)
     }
 
-    unsafe fn key_at(
-        &self,
-        w_set: PyObjectRef,
-        slot: usize,
-    ) -> Option<(crate::dictmultiobject::ObjectKey, i64)> {
+    unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef {
         let s = &*(w_set as *const W_SetObject);
-        let items = object_set_storage_ptr(s);
-        (*items)
-            .get_slot(slot)
-            .map(|(&key, _)| (key, (*items).slot_hash(slot).unwrap_or(0) as i64))
+        match (*object_set_storage_ptr(s)).get_slot(slot) {
+            Some((key, _)) => key.0,
+            None => PY_NULL,
+        }
     }
 
     unsafe fn num_ever_used_items(&self, w_set: PyObjectRef) -> usize {
@@ -5557,7 +5590,7 @@ mod tests {
             assert!(set.sstorage.is_null());
             assert!(w_set_popitem(s).is_none());
             assert!(w_set_next_slot(s, 0).is_none());
-            assert!(w_set_key_at(s, 0).is_none());
+            assert!(w_set_key_at(s, 0).is_null());
             assert!(w_set_items(s).is_empty());
             assert!(w_set_stored_hashes(s).is_empty());
             assert_eq!(w_set_num_ever_used_items(s), 0);
@@ -5648,15 +5681,15 @@ mod tests {
             w_set_add(s, w_int_new(3));
             assert!(w_set_discard(s, w_int_new(2)));
             let slot_a = w_set_next_slot(s, 0).unwrap();
-            let key_a = w_set_key_at(s, slot_a).unwrap();
+            let key_a = object_key_at(s, slot_a).unwrap();
             assert_eq!(crate::w_int_get_value(key_a.0.0), 1);
             assert_eq!(key_a.1, 1);
             let slot_b = w_set_next_slot(s, slot_a + 1).unwrap();
-            let key_b = w_set_key_at(s, slot_b).unwrap();
+            let key_b = object_key_at(s, slot_b).unwrap();
             assert_eq!(crate::w_int_get_value(key_b.0.0), 3);
             let hole = slot_a + 1;
             if hole != slot_b {
-                assert!(w_set_key_at(s, hole).is_none());
+                assert!(w_set_key_at(s, hole).is_null());
             }
             w_set_add(s, crate::w_str_new("x"));
             assert_eq!(
@@ -5664,16 +5697,10 @@ mod tests {
                 SetStrategyKind::Object
             );
             assert_eq!(w_set_len(s), 3);
-            assert_eq!(
-                crate::w_int_get_value(w_set_key_at(s, slot_a).unwrap().0.0),
-                1
-            );
-            assert_eq!(
-                crate::w_int_get_value(w_set_key_at(s, slot_b).unwrap().0.0),
-                3
-            );
+            assert_eq!(crate::w_int_get_value(w_set_key_at(s, slot_a)), 1);
+            assert_eq!(crate::w_int_get_value(w_set_key_at(s, slot_b)), 3);
             if hole != slot_b {
-                assert!(w_set_key_at(s, hole).is_none());
+                assert!(w_set_key_at(s, hole).is_null());
             }
             assert!(w_set_contains(s, w_int_new(1)));
             assert!(w_set_contains(s, w_int_new(3)));
@@ -5738,7 +5765,7 @@ mod tests {
             assert!(w_set_contains(s, crate::w_bytes_from_bytes(b"cd")));
             assert!(!w_set_contains(s, crate::w_bytes_from_bytes(b"ef")));
             let slot = w_set_next_slot(s, 0).unwrap();
-            let key = w_set_key_at(s, slot).unwrap();
+            let key = object_key_at(s, slot).unwrap();
             assert_eq!(crate::w_bytes_data(key.0.0), b"ab");
             assert_eq!(key.1, crate::dictmultiobject::object_key_for(first).1);
             assert_eq!(key.1, crate::dictmultiobject::object_key_for(key.0.0).1);
@@ -5768,7 +5795,7 @@ mod tests {
             assert!(w_set_contains(s, crate::w_str_new("cd")));
             assert!(!w_set_contains(s, crate::w_str_new("ef")));
             let slot = w_set_next_slot(s, 0).unwrap();
-            let key = w_set_key_at(s, slot).unwrap();
+            let key = object_key_at(s, slot).unwrap();
             assert_eq!(crate::w_str_get_wtf8(key.0.0).as_bytes(), b"ab");
             assert_eq!(key.1, crate::dictmultiobject::object_key_for(first).1);
             assert_eq!(key.1, crate::dictmultiobject::object_key_for(key.0.0).1);
@@ -5826,34 +5853,28 @@ mod tests {
             assert!(w_set_discard(s, crate::w_bytes_from_bytes(b"b")));
             assert_eq!(strategy_kind(s), SetStrategyKind::Bytes);
             let slot_a = w_set_next_slot(s, 0).unwrap();
-            let key_a = w_set_key_at(s, slot_a).unwrap();
+            let key_a = object_key_at(s, slot_a).unwrap();
             assert_eq!(crate::w_bytes_data(key_a.0.0), b"a");
             let slot_c = w_set_next_slot(s, slot_a + 1).unwrap();
-            let key_c = w_set_key_at(s, slot_c).unwrap();
+            let key_c = object_key_at(s, slot_c).unwrap();
             assert_eq!(crate::w_bytes_data(key_c.0.0), b"c");
             let hole = slot_a + 1;
             if hole != slot_c {
-                assert!(w_set_key_at(s, hole).is_none());
+                assert!(w_set_key_at(s, hole).is_null());
             }
             w_set_add(s, w_int_new(7));
             assert_eq!(strategy_kind(s), SetStrategyKind::Object);
             assert_eq!(w_set_len(s), 3);
-            assert_eq!(
-                crate::w_bytes_data(w_set_key_at(s, slot_a).unwrap().0.0),
-                b"a"
-            );
-            assert_eq!(
-                crate::w_bytes_data(w_set_key_at(s, slot_c).unwrap().0.0),
-                b"c"
-            );
+            assert_eq!(crate::w_bytes_data(w_set_key_at(s, slot_a)), b"a");
+            assert_eq!(crate::w_bytes_data(w_set_key_at(s, slot_c)), b"c");
             if hole != slot_c {
-                assert!(w_set_key_at(s, hole).is_none());
+                assert!(w_set_key_at(s, hole).is_null());
             }
             assert!(w_set_contains(s, crate::w_bytes_from_bytes(b"a")));
             assert!(w_set_contains(s, crate::w_bytes_from_bytes(b"c")));
             assert!(w_set_contains(s, w_int_new(7)));
             assert!(!w_set_contains(s, crate::w_bytes_from_bytes(b"b")));
-            let stored = w_set_key_at(s, slot_a).unwrap();
+            let stored = object_key_at(s, slot_a).unwrap();
             assert_eq!(
                 stored.1,
                 crate::dictmultiobject::object_key_for(crate::w_bytes_from_bytes(b"a")).1
@@ -5873,37 +5894,37 @@ mod tests {
             assert_eq!(strategy_kind(s), SetStrategyKind::Ascii);
             let slot_a = w_set_next_slot(s, 0).unwrap();
             assert_eq!(
-                crate::w_str_get_wtf8(w_set_key_at(s, slot_a).unwrap().0.0).as_bytes(),
+                crate::w_str_get_wtf8(w_set_key_at(s, slot_a)).as_bytes(),
                 b"a"
             );
             let slot_c = w_set_next_slot(s, slot_a + 1).unwrap();
             assert_eq!(
-                crate::w_str_get_wtf8(w_set_key_at(s, slot_c).unwrap().0.0).as_bytes(),
+                crate::w_str_get_wtf8(w_set_key_at(s, slot_c)).as_bytes(),
                 b"c"
             );
             let hole = slot_a + 1;
             if hole != slot_c {
-                assert!(w_set_key_at(s, hole).is_none());
+                assert!(w_set_key_at(s, hole).is_null());
             }
             w_set_add(s, crate::w_bytes_from_bytes(b"z"));
             assert_eq!(strategy_kind(s), SetStrategyKind::Object);
             assert_eq!(w_set_len(s), 3);
             assert_eq!(
-                crate::w_str_get_wtf8(w_set_key_at(s, slot_a).unwrap().0.0).as_bytes(),
+                crate::w_str_get_wtf8(w_set_key_at(s, slot_a)).as_bytes(),
                 b"a"
             );
             assert_eq!(
-                crate::w_str_get_wtf8(w_set_key_at(s, slot_c).unwrap().0.0).as_bytes(),
+                crate::w_str_get_wtf8(w_set_key_at(s, slot_c)).as_bytes(),
                 b"c"
             );
             if hole != slot_c {
-                assert!(w_set_key_at(s, hole).is_none());
+                assert!(w_set_key_at(s, hole).is_null());
             }
             assert!(w_set_contains(s, crate::w_str_new("a")));
             assert!(w_set_contains(s, crate::w_str_new("c")));
             assert!(w_set_contains(s, crate::w_bytes_from_bytes(b"z")));
             assert!(!w_set_contains(s, crate::w_str_new("b")));
-            let stored = w_set_key_at(s, slot_a).unwrap();
+            let stored = object_key_at(s, slot_a).unwrap();
             assert_eq!(
                 stored.1,
                 crate::dictmultiobject::object_key_for(crate::w_str_new("a")).1
@@ -6185,12 +6206,12 @@ mod tests {
             w_set_add(s, inst);
             assert_eq!(strategy_kind(s), SetStrategyKind::Identity);
             let slot = w_set_next_slot(s, 0).unwrap();
-            assert_eq!(w_set_key_at(s, slot).unwrap().1, 11);
+            assert_eq!(w_set_iterkey_hash_at(s, slot), 11);
             assert_eq!(w_set_stored_hashes(s), vec![11]);
 
             INSTANCE_HASH.with(|cell| cell.set(99));
             assert_eq!(w_set_stored_hashes(s), vec![11]);
-            assert_eq!(w_set_key_at(s, slot).unwrap().1, 11);
+            assert_eq!(w_set_iterkey_hash_at(s, slot), 11);
             assert_eq!(w_set_iterkey_hash_at(s, slot), 11);
             assert!(w_set_contains(s, inst));
 
@@ -6633,11 +6654,11 @@ mod tests {
     fn prebuilt_set_strategy_holders_carry_immortal_gc_header() {
         let holder: &'static SetStrategyRef = unsafe {
             &*majit_gc::header::alloc_with_gc_header_immortal(
-                SetStrategyRef {
-                    kind: SetStrategyKind::Object,
-                    imp: &OBJECT_SET_STRATEGY,
-                    owner: std::ptr::null_mut(),
-                },
+                SetStrategyRef::new(
+                    SetStrategyKind::Object,
+                    &*DYN_IMPL_ObjectSetStrategy_canonical_dyn(&OBJECT_SET_STRATEGY),
+                    std::ptr::null_mut(),
+                ),
                 set_strategy_ref_gc_type_id(),
             )
         };
@@ -6666,6 +6687,10 @@ mod tests {
                 holder.imp as *const dyn SetStrategy as *const u8 as usize,
                 holder as *const _ as usize
             );
+            assert!(crate::lltype::is_registered_dyn_impl_vtable(
+                crate::lltype::fat_vtable_word(holder.imp),
+                "SetStrategy",
+            ));
         }
     }
 

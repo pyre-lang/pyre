@@ -968,12 +968,16 @@ impl<'a> Lowering<'a> {
         if !crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, root) {
             return (false, None);
         }
-        let ptr_ty =
-            match instantiated_struct_item_spelling(item_ty, self.llbc, self.tombstoned_leaves) {
-                Some(spelling) => gcarray_item_struct_ptr_lltype(reg, &spelling),
-                None => gcarray_item_struct_ptr_lltype(reg, root),
-            };
-        (true, ptr_ty)
+        (
+            true,
+            gcarray_item_struct_ptr_from_item_ty(
+                reg,
+                root,
+                item_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+            ),
+        )
     }
 
     /// Integer operand of `cast_int_to_ptr`. Offset 0 is `addr` itself
@@ -4617,9 +4621,9 @@ impl<'a> Lowering<'a> {
             });
             let len = self.emit_path_call(
                 mir_bb,
-                majit_ir::rvec::SLICE_LEN_SLOT_TAKE,
+                pair_out_slot_take_path(&dest_ty, self.llbc),
                 vec![slot],
-                ValueType::Unsigned,
+                pair_len_input_value_type(&dest_ty, self.llbc),
             );
             return Ok((self.ensure_window_ccharp(mir_bb, ptr), len));
         }

@@ -2,6 +2,12 @@
 # Main #2196 widest 27.5x (31.7 = 15% over that). Native 7.0x..17.0x on
 # PR run 37225763286 and main run 37213275404. 22 fails 27.5x; 31.7's
 # floor 7.925 fails 7.0x. 28 covers 27.5x with floor 7.0x.
+# pyre-check: jitstats-band=guard_failures=8,loops_compiled=1
+# The fixture drives minor and major collections on purpose, and the loop
+# count moves 11 <-> 12 across a minor-collection boundary. CI run
+# 46573117253 read 11 loops / 1362 guard failures on ubuntu and windows
+# dynasm and 12 / 1370 on ubuntu cranelift and wasm; local darwin cranelift
+# reads 12 / 1370. 5 bridges everywhere.
 # collections.deque holds its backing list solely through the deque object.
 # If the marker traces the deque with an empty offset set, that list is not
 # forwarded and is swept/moved on a collection driven by a hot allocator loop

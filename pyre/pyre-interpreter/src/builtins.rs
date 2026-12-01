@@ -14272,7 +14272,8 @@ pub fn call_and_check(
     Ok(result)
 }
 
-/// intobject.py _new_baseint
+/// intobject.py `_new_int` / `_new_baseint` — arity check on the
+/// `x`, `base` pair (`PY_NULL` omitted).
 pub fn builtin_int(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     // Bound scope from `parse_obj` on `int.__new__`: `x`, `base`
     // (`PY_NULL` omitted). intobject.py `descr_new`.
@@ -14282,75 +14283,101 @@ pub fn builtin_int(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
             args.len()
         )));
     }
-    let w_base = if args.len() > 1 && !args[1].is_null() {
-        Some(args[1])
+    builtin_int_from(
+        args.first().copied().unwrap_or(PY_NULL),
+        args.get(1).copied().unwrap_or(PY_NULL),
+    )
+}
+
+/// intobject.py `_new_int(space, w_inttype, w_x, w_base)` / `_new_baseint`
+/// — `w_x` / `w_base` are the unwrapped arguments (`PY_NULL` omitted).
+pub(crate) fn builtin_int_from(
+    w_x: PyObjectRef,
+    w_base: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_base = if !w_base.is_null() {
+        Some(w_base)
     } else {
         None
     };
-    let mut obj = if args.is_empty() || args[0].is_null() {
+    let obj = if w_x.is_null() {
         // intobject.py descr_new — a base without a value is a missing source.
         if w_base.is_some() {
             return Err(crate::PyError::type_error("int() missing string argument"));
         }
         return Ok(w_int_new(0));
     } else {
-        args[0]
+        w_x
     };
+
+    let _obj_roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    let obj = || pyre_object::gc_roots::shadow_stack_get(obj_slot);
 
     if w_base.is_none() {
         // intobject.py: space.is_w(space.type(w_value), space.w_int)
-        let w_type = crate::typedef::r#type(obj);
+        let w_type = crate::typedef::r#type(obj());
         let w_int = crate::typedef::gettypefor(&INT_TYPE);
         if w_type.is_some() && w_type == w_int {
-            return Ok(obj);
+            return Ok(obj());
         }
         // intobject.py:994: space.lookup(w_value, '__int__')
-        if unsafe { crate::baseobjspace::lookup(obj, "__int__") }.is_some() {
+        if unsafe { crate::baseobjspace::lookup(obj(), "__int__") }.is_some() {
             // intobject.py: w_intvalue = space.int(w_value)
-            let w_intvalue = crate::baseobjspace::space_int(obj)?;
+            let w_intvalue = crate::baseobjspace::space_int(obj())?;
             return ensure_baseint_result(w_intvalue);
         }
         // Python 3.14 difference: the deprecated `__trunc__` delegation in
         // this PyPy source was removed from `int()` after Python 3.11.  Our
         // language target is 3.14, so proceed directly to `__index__`.
         // intobject.py: space.lookup(w_value, '__index__')
-        if unsafe { crate::baseobjspace::lookup(obj, "__index__") }.is_some() {
+        if unsafe { crate::baseobjspace::lookup(obj(), "__index__") }.is_some() {
             // intobject.py:1016: w_obj = space.index(w_value)
-            let w_obj = crate::baseobjspace::space_index(obj)?;
+            let w_obj = crate::baseobjspace::space_index(obj())?;
             return ensure_baseint_result(w_obj);
         }
         // intobject.py:1047 — unicode is normalized through
         // `unicode_to_decimal_w` so non-ASCII decimal digits parse.
-        if unsafe { is_str(obj) } {
-            return _string_to_int_or_long_unicode(obj);
+        if unsafe { is_str(obj()) } {
+            return _string_to_int_or_long_unicode(obj());
         }
         // intobject.py:1056-1070 — bytes / bytearray, then any object
         // exposing a readable buffer (`space.charbuf_w`).
-        if let Some(src) = crate::typedef::buffer_as_bytes_like(obj)? {
-            let data = unsafe { pyre_object::bytesobject::bytes_like_data(src) }.to_vec();
+        if let Some(src) = crate::typedef::buffer_as_bytes_like(obj())? {
+            let src_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(src);
+            let data = unsafe {
+                pyre_object::bytesobject::bytes_like_data(pyre_object::gc_roots::shadow_stack_get(
+                    src_slot,
+                ))
+            }
+            .to_vec();
             let s = String::from_utf8_lossy(&data);
-            return parse_int_from_str(obj, &s, 10);
+            return parse_int_from_str(obj(), &s, 10);
         }
         return Err(crate::PyError::type_error(format!(
             "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-            crate::type_methods::arg_type_name(obj)
+            crate::type_methods::arg_type_name(obj())
         )));
     }
 
     // intobject.py:1051-1072: w_base is not None — parse with base
-    let base = pyre_object::with_roots!(obj => getindex_w_for_base(w_base.unwrap()))?;
+    let base_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_base.unwrap());
+    let base = getindex_w_for_base(pyre_object::gc_roots::shadow_stack_get(base_slot))?;
     unsafe {
         // intobject.py:1079 — unicode normalized through `unicode_to_decimal_w`.
-        if is_str(obj) {
-            let normalized = pyre_object::with_roots!(obj => unicode_to_decimal_w(obj))
-                .map_err(|_| invalid_int_literal(obj, base))?;
-            return parse_int_from_str(obj, &normalized, base);
+        if is_str(obj()) {
+            let normalized =
+                unicode_to_decimal_w(obj()).map_err(|_| invalid_int_literal(obj(), base))?;
+            return parse_int_from_str(obj(), &normalized, base);
         }
         // With an explicit base only str / bytes / bytearray are accepted.
-        if pyre_object::bytesobject::is_bytes_like(obj) {
-            let data = pyre_object::bytesobject::bytes_like_data(obj).to_vec();
+        if pyre_object::bytesobject::is_bytes_like(obj()) {
+            let data = pyre_object::bytesobject::bytes_like_data(obj()).to_vec();
             let s = String::from_utf8_lossy(&data);
-            return parse_int_from_str(obj, &s, base);
+            return parse_int_from_str(obj(), &s, base);
         }
     }
     Err(crate::PyError::type_error(
@@ -14456,31 +14483,39 @@ pub fn getindex_w(mut w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
 /// `unicodeobject.py unicode_to_decimal_w` — normalize a unicode string for
 /// numeric parsing: a non-ASCII decimal digit (`Numeric_Type=Decimal`)
 /// becomes its ASCII digit and non-ASCII whitespace becomes a space, so
-/// `int("４２")` and `float("١٫٥")`-style inputs parse.  An all-ASCII string
-/// is returned untouched.
+/// `int("４２")` and `float("١٫٥")`-style inputs parse.  A string that
+/// `W_UnicodeObject.is_ascii` reports as ASCII is returned untouched.
 fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyError> {
     let utf8 = unsafe { w_str_get_wtf8(w_unistr) };
-    if let Ok(s) = utf8.as_str()
-        && s.is_ascii()
+    if unsafe { w_str_is_ascii(w_unistr) }
+        && let Ok(s) = utf8.as_str()
     {
         // Copy off the nursery unicode buffer. A borrowed `&str` is not
         // forwarded when a later digit allocation collects.
         return Ok(s.to_string());
     }
+    _unicode_to_decimal_w(w_unistr)
+}
 
-    // unicodeobject.py `_unicode_to_decimal_w`: iterate the internal UTF-8
-    // representation by code point, translate Unicode decimal digits and
-    // whitespace, then encode each result as strict UTF-8.  WTF-8 exposes the
-    // same surrogate-bearing representation as RPython's rutf8 iterator.
+/// `unicodeobject.py _unicode_to_decimal_w` — the non-ASCII code-point loop,
+/// a residual call (`@jit.dont_look_inside`) because the
+/// `rustpython_unicode` table lookups are not lowerable.
+#[majit_macros::dont_look_inside]
+fn _unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyError> {
+    let _unistr_roots = pyre_object::gc_roots::push_roots();
+    let unistr_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_unistr);
+    let owned = unsafe { w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(unistr_slot)) }
+        .to_wtf8_buf();
     let ucd = rustpython_unicode::Ucd::new(true);
-    let mut out = String::with_capacity(utf8.len());
-    for (pos, cp) in utf8.code_points().enumerate() {
+    let mut out = String::with_capacity(owned.len());
+    for (pos, cp) in owned.code_points().enumerate() {
         let mut c = cp;
         if c.to_u32() > 127 {
             let Some(ch) = c.to_char() else {
                 return Err(crate::typedef::unicode_encode_error(
                     "utf-8",
-                    w_unistr,
+                    pyre_object::gc_roots::shadow_stack_get(unistr_slot),
                     pos as i64,
                     (pos + 1) as i64,
                     "surrogates not allowed",
@@ -14497,7 +14532,7 @@ fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyError>
         let Some(ch) = c.to_char() else {
             return Err(crate::typedef::unicode_encode_error(
                 "utf-8",
-                w_unistr,
+                pyre_object::gc_roots::shadow_stack_get(unistr_slot),
                 pos as i64,
                 (pos + 1) as i64,
                 "surrogates not allowed",
@@ -14515,11 +14550,15 @@ fn unicode_to_decimal_w(w_unistr: PyObjectRef) -> Result<String, crate::PyError>
 /// `string_to_int` is a residual call in the trace.
 #[majit_macros::dont_look_inside]
 pub(crate) fn _string_to_int_or_long_unicode(
-    mut w_value: PyObjectRef,
+    w_value: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let normalized = pyre_object::with_roots!(w_value => unicode_to_decimal_w(w_value))
-        .map_err(|_| invalid_int_literal(w_value, 10))?;
-    parse_int_from_str(w_value, &normalized, 10)
+    let _value_roots = pyre_object::gc_roots::push_roots();
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_value);
+    let w_value = || pyre_object::gc_roots::shadow_stack_get(value_slot);
+    let normalized =
+        unicode_to_decimal_w(w_value()).map_err(|_| invalid_int_literal(w_value(), 10))?;
+    parse_int_from_str(w_value(), &normalized, 10)
 }
 
 /// `wrap_parsestringerror(space, e, w_source)` — report the original Python
@@ -14603,7 +14642,154 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
     )
 }
 
+/// `rpython.rlib.rstring` failures of `rarithmetic.string_to_int`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StringToIntError {
+    ParseString,
+    Overflow,
+    MaxDigits { digits: i64 },
+    Memory,
+}
+
+fn string_to_int_parser_error(error: majit_rlib::rbigint::RBigIntError) -> StringToIntError {
+    match error {
+        majit_rlib::rbigint::RBigIntError::Memory => StringToIntError::Memory,
+        _ => StringToIntError::ParseString,
+    }
+}
+
+/// `rarithmetic.py string_to_int`. Residual elidable call
+/// (`string_to_int._elidable_function_ = True`; `effectinfo.py`
+/// `EF_ELIDABLE_CAN_RAISE`). Raises `ParseStringError` /
+/// `ParseStringOverflowError` / `MaxDigitsError`.
+///
+/// `NumberStringParser` is constructed with a zero digit limit so
+/// `MaxDigitsError.digits` can be the count `rstring.py` records
+/// (`end - start - s.count('_')`).
+#[majit_macros::elidable]
+pub(crate) fn string_to_int(
+    s: &str,
+    base: u32,
+    max_str_digits: i64,
+) -> Result<i64, StringToIntError> {
+    // `rarithmetic.py` `OVF_DIGITS = len(str(sys.maxint))` on a 64-bit
+    // Signed target. Short, plain decimal strings skip the parser.
+    const OVF_DIGITS: usize = 19;
+    if base == 10 && 0 < s.len() && s.len() < OVF_DIGITS {
+        let bytes = s.as_bytes();
+        let (start, sign) = match bytes[0] {
+            b'-' => (1, -1_i64),
+            b'+' => (1, 1_i64),
+            _ => (0, 1_i64),
+        };
+        if start != bytes.len() {
+            let mut result = 0_i64;
+            let mut all_decimal = true;
+            let mut i = start;
+            while i < bytes.len() {
+                let byte = bytes[i];
+                let value = byte as i64 - b'0' as i64;
+                if value >= 0 && value <= 9 {
+                    result = result * 10 + value;
+                } else {
+                    all_decimal = false;
+                    break;
+                }
+                i += 1;
+            }
+            if all_decimal {
+                return Ok(result * sign);
+            }
+        }
+    }
+
+    let mut parser =
+        majit_rlib::rbigint::NumberStringParser::new(s, base as i64, true, true, 0, None, 0, true)
+            .map_err(string_to_int_parser_error)?;
+    if max_str_digits != 0 {
+        let bytes = s.as_bytes();
+        let mut underscore_count = 0_i64;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'_' {
+                underscore_count += 1;
+            }
+            i += 1;
+        }
+        let digit_count = parser.end - parser.start - underscore_count;
+        if digit_count > max_str_digits {
+            return Err(StringToIntError::MaxDigits {
+                digits: digit_count,
+            });
+        }
+    }
+
+    let parsed_base = parser.base;
+    let parsed_sign = parser.sign;
+    let mut machine_value = 0_i64;
+    loop {
+        let digit = parser.next_digit().map_err(string_to_int_parser_error)?;
+        if digit < 0 {
+            return Ok(machine_value);
+        }
+        let signed_digit = if parsed_sign < 0 { -digit } else { digit };
+        let Some(value) = machine_value
+            .checked_mul(parsed_base)
+            .and_then(|value| value.checked_add(signed_digit))
+        else {
+            return Err(StringToIntError::Overflow);
+        };
+        machine_value = value;
+    }
+}
+
+fn wrap_string_to_int_error(
+    error: StringToIntError,
+    w_source: PyObjectRef,
+    base: u32,
+    maxdigits: i32,
+) -> crate::PyError {
+    match error {
+        StringToIntError::Memory => crate::PyError::memory_error(""),
+        StringToIntError::ParseString => invalid_int_literal(w_source, base),
+        StringToIntError::MaxDigits { digits } => crate::PyError::value_error(format!(
+            "Exceeds the limit ({maxdigits} digits) for integer string conversion: value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
+        )),
+        StringToIntError::Overflow => unreachable!("overflow retries through _retry_to_w_long"),
+    }
+}
+
+/// `intobject.py _retry_to_w_long`. Recreates `NumberStringParser` from
+/// the same inputs (`rewind` of the elidable's parser).
+fn _retry_to_w_long(
+    s: &str,
+    base: u32,
+    w_source: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let _source_roots = pyre_object::gc_roots::push_roots();
+    let source_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_source);
+    let mut parser =
+        majit_rlib::rbigint::NumberStringParser::new(s, base as i64, true, true, 0, None, 0, true)
+            .map_err(|error| match error {
+                majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
+                _ => {
+                    invalid_int_literal(pyre_object::gc_roots::shadow_stack_get(source_slot), base)
+                }
+            })?;
+    let value = BigInt::_from_numberstring_parser(&mut parser).map_err(|error| match error {
+        majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
+        majit_rlib::rbigint::RBigIntError::MaxStrDigits => unreachable!("limit checked above"),
+        _ => invalid_int_literal(pyre_object::gc_roots::shadow_stack_get(source_slot), base),
+    })?;
+    Ok(w_long_new(value))
+}
+
 /// Parse an integer from a string with the given base.
+///
+/// `intobject.py _string_to_int_or_long`: `string_to_int` then
+/// `wrapint`; `ParseStringOverflowError` retries through
+/// `_retry_to_w_long`.
 pub fn parse_int_from_str(
     w_source: PyObjectRef,
     s: &str,
@@ -14617,92 +14803,17 @@ pub fn parse_int_from_str(
     // collect and move a nursery unicode buffer; parse from a Rust copy.
     let owned = s.to_string();
     let s = owned.as_str();
-    // rarithmetic.py `string_to_int` first handles short, plain
-    // decimal strings without constructing a NumberStringParser.
-    const OVF_DIGITS: usize = 19; // len(str(sys.maxint)) on pyre's i64 target
-    if base == 10 && !s.is_empty() && s.len() < OVF_DIGITS {
-        let bytes = s.as_bytes();
-        let (start, sign) = match bytes[0] {
-            b'-' => (1, -1_i64),
-            b'+' => (1, 1_i64),
-            _ => (0, 1_i64),
-        };
-        if start != bytes.len() {
-            let mut result = 0_i64;
-            let mut all_decimal = true;
-            for &byte in &bytes[start..] {
-                if !byte.is_ascii_digit() {
-                    all_decimal = false;
-                    break;
-                }
-                result = result * 10 + (byte - b'0') as i64;
-            }
-            if all_decimal {
-                return Ok(w_int_new(result * sign));
-            }
-        }
-    }
-
-    // intobject.py `_string_to_int_or_long` constructs the one
-    // NumberStringParser used by both the machine-int attempt and the
-    // rbigint overflow retry.  Do not maintain a second parser here: it
-    // diverges on prefix/underscore ordering and erases rbigint allocation
-    // failures into an "invalid literal" error.
-    let maxdigits = if base == 0 || base.is_power_of_two() {
-        0
-    } else {
+    // `_string_to_int_or_long`: digit limit iff `base != 0 && (base & (base - 1)) != 0`.
+    let maxdigits = if base != 0 && (base & (base - 1)) != 0 {
         crate::module::sys::state::int_max_str_digits()
+    } else {
+        0
     };
-    let mut parser =
-        majit_rlib::rbigint::NumberStringParser::new(s, base as i64, true, true, 0, None, 0, true)
-            .map_err(|error| match error {
-                majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
-                _ => invalid_int_literal(w_source(), base),
-            })?;
-
-    // NumberStringParser performs this check immediately after its structural
-    // initialization.  Constructing it with a zero limit lets us retain
-    // PyPy's `MaxDigitsError.digits` value in the application-level message.
-    if maxdigits != 0 {
-        let digit_count =
-            parser.end - parser.start - s.bytes().filter(|&c| c == b'_').count() as i64;
-        if digit_count > maxdigits as i64 {
-            return Err(crate::PyError::value_error(format!(
-                "Exceeds the limit ({maxdigits} digits) for integer string conversion: value has {digit_count} digits; use sys.set_int_max_str_digits() to increase the limit"
-            )));
-        }
+    match string_to_int(s, base, maxdigits as i64) {
+        Ok(value) => Ok(w_int_new(value)),
+        Err(StringToIntError::Overflow) => _retry_to_w_long(s, base, w_source()),
+        Err(error) => Err(wrap_string_to_int_error(error, w_source(), base, maxdigits)),
     }
-
-    // rarithmetic.py:962-977 accumulates a signed machine word and hands the
-    // same rewound parser to rbigint only after `ovfcheck` fails.
-    let parsed_base = parser.base;
-    let parsed_sign = parser.sign;
-    let mut machine_value = 0_i64;
-    loop {
-        let digit = parser.next_digit().map_err(|error| match error {
-            majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
-            _ => invalid_int_literal(w_source(), base),
-        })?;
-        if digit < 0 {
-            return Ok(w_int_new(machine_value));
-        }
-        let signed_digit = if parsed_sign < 0 { -digit } else { digit };
-        let Some(value) = machine_value
-            .checked_mul(parsed_base)
-            .and_then(|value| value.checked_add(signed_digit))
-        else {
-            parser.rewind();
-            break;
-        };
-        machine_value = value;
-    }
-
-    let value = BigInt::_from_numberstring_parser(&mut parser).map_err(|error| match error {
-        majit_rlib::rbigint::RBigIntError::Memory => crate::PyError::memory_error(""),
-        majit_rlib::rbigint::RBigIntError::MaxStrDigits => unreachable!("limit checked above"),
-        _ => invalid_int_literal(w_source(), base),
-    })?;
-    Ok(w_long_new(value))
 }
 
 /// The error every decimal `int` conversion raises once the result would
@@ -31026,6 +31137,42 @@ mod tests {
     }
 
     #[test]
+    fn string_to_int_matches_rarithmetic_cases() {
+        assert_eq!(string_to_int("42", 10, 0), Ok(42));
+        assert_eq!(string_to_int("+42", 10, 0), Ok(42));
+        assert_eq!(string_to_int("-42", 10, 0), Ok(-42));
+        assert_eq!(string_to_int("4_2", 10, 0), Ok(42));
+        assert_eq!(string_to_int("1_0000_0000", 10, 0), Ok(100_000_000));
+        assert_eq!(string_to_int("0x_10", 0, 0), Ok(16));
+        assert_eq!(string_to_int("0b1001_0100", 0, 0), Ok(0b1001_0100));
+        assert_eq!(string_to_int("0o5_7_7", 0, 0), Ok(0o577));
+        assert_eq!(string_to_int(&i64::MAX.to_string(), 10, 0), Ok(i64::MAX));
+        assert_eq!(string_to_int(&i64::MIN.to_string(), 10, 0), Ok(i64::MIN));
+        assert_eq!(
+            string_to_int("9223372036854775808", 10, 0),
+            Err(StringToIntError::Overflow)
+        );
+        assert_eq!(
+            string_to_int("-9223372036854775809", 10, 0),
+            Err(StringToIntError::Overflow)
+        );
+        let over_limit = "7".repeat(crate::module::sys::state::DEFAULT_MAX_STR_DIGITS as usize + 1);
+        assert_eq!(
+            string_to_int(
+                &over_limit,
+                10,
+                crate::module::sys::state::DEFAULT_MAX_STR_DIGITS as i64
+            ),
+            Err(StringToIntError::MaxDigits { digits: 4301 })
+        );
+        assert_eq!(string_to_int("", 10, 0), Err(StringToIntError::ParseString));
+        assert_eq!(
+            string_to_int("_42", 10, 0),
+            Err(StringToIntError::ParseString)
+        );
+    }
+
+    #[test]
     fn int_string_digit_limit_precedes_digit_buffer_allocation() {
         crate::typedef::init_typeobjects();
         let text = "7".repeat(crate::module::sys::state::DEFAULT_MAX_STR_DIGITS as usize + 1);
@@ -31036,6 +31183,31 @@ mod tests {
             err.message_text(),
             "Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
         );
+
+        // Digit `1` is valid in every listed base, so the limit (or its
+        // absence) is what decides the outcome rather than an invalid digit.
+        let digits = "1".repeat(crate::module::sys::state::DEFAULT_MAX_STR_DIGITS as usize + 1);
+        let source = w_str_new(&digits);
+        let limit_prefix = "Exceeds the limit (4300 digits) for integer string conversion:";
+        for base in [3u32, 10, 36] {
+            let err = parse_int_from_str(source, &digits, base).unwrap_err();
+            assert_eq!(err.kind, crate::PyErrorKind::ValueError);
+            assert!(
+                err.message_text().starts_with(limit_prefix),
+                "base {base} must enforce the digit limit, got {}",
+                err.message_text()
+            );
+        }
+        for base in [0u32, 2, 4, 8, 16, 32] {
+            match parse_int_from_str(source, &digits, base) {
+                Ok(_) => {}
+                Err(err) => assert!(
+                    !err.message_text().starts_with(limit_prefix),
+                    "base {base} must bypass the digit limit, got {}",
+                    err.message_text()
+                ),
+            }
+        }
     }
 
     #[test]

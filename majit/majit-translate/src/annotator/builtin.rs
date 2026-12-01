@@ -9586,13 +9586,17 @@ mod tests {
             ],
         );
         let spelling = "storage::Slot<i64,*mut u8>";
-        let ptr_ty = crate::front::mir::gcarray_item_struct_ptr_lltype(&reg, spelling)
-            .expect("instantiated item is Ptr(Struct)");
-        let LowLevelType::Ptr(built) = &ptr_ty else {
-            panic!("item pointer is Ptr, got {ptr_ty:?}");
+        let SomeValue::Ptr(built) =
+            crate::front::mir::gcarray_item_struct_ptr_annotation(&reg, spelling)
+                .expect("instantiated item is Ptr(Struct)")
+        else {
+            panic!("item pointer is Ptr");
         };
-        let PtrTarget::Struct(st) = &built.TO else {
-            panic!("item pointer targets a Struct, got {:?}", built.TO);
+        let PtrTarget::Struct(st) = &built.ll_ptrtype.TO else {
+            panic!(
+                "item pointer targets a Struct, got {:?}",
+                built.ll_ptrtype.TO
+            );
         };
         assert_eq!(st._name, spelling);
         assert!(
@@ -9600,6 +9604,7 @@ mod tests {
             "template-only build would drop the instantiation, got {}",
             st._name
         );
+        let ptr_ty = LowLevelType::Ptr(Box::new(built.ll_ptrtype.clone()));
 
         let mut s_ptrt = SomeValue::Type(super::super::model::SomeType::new());
         s_ptrt.set_const_box(Constant::new(ConstValue::LowLevelType(Box::new(ptr_ty))));

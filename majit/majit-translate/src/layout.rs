@@ -262,6 +262,24 @@ impl HeuristicLayoutProvider {
     }
 }
 
+/// Pair-field rows for the heuristic layout provider, with by-value
+/// `#[repr(transparent)]` wrappers peeled to the inner field spelling
+/// (`rordereddict.py` `get_ll_dict` `DICTKEY`; `field_row_lltype`).
+pub(crate) fn provider_pair_fields(
+    struct_fields: &crate::front::semantic::StructFieldRegistry,
+) -> HashMap<String, Vec<(String, String)>> {
+    let mut pair_fields: HashMap<String, Vec<(String, String)>> =
+        struct_fields.fields.clone().into();
+    for rows in pair_fields.values_mut() {
+        for (_name, ty) in rows.iter_mut() {
+            if let Some(inner) = struct_fields.transparent_inner_field(ty) {
+                *ty = inner;
+            }
+        }
+    }
+    pair_fields
+}
+
 impl LayoutProvider for HeuristicLayoutProvider {
     fn get_struct_layout(&self, struct_name: &str) -> Option<StructLayout> {
         let fields = self.fields_by_struct.get(struct_name)?;
@@ -762,5 +780,60 @@ mod tests {
             !installed.contains(&orphan),
             "orphan exact layout must not borrow OtherStruct rows"
         );
+    }
+
+    #[test]
+    fn transparent_pointer_wrapper_key_field_is_flag_pointer_word() {
+        use crate::front::semantic::{FieldRow, StructFieldRegistry};
+
+        let wrapper = "dictmultiobject::ObjectKey";
+        let entry = "rordereddict::Entry<dictmultiobject::ObjectKey,*mut pyobject::PyObject>";
+        let inner = "*mut pyobject::PyObject";
+
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(wrapper.to_string(), vec![FieldRow::named("0", inner)]);
+        reg.fields.insert(
+            entry.to_string(),
+            vec![
+                FieldRow::named("key", wrapper),
+                FieldRow::named("value", inner),
+                FieldRow::named("f_hash", "u64"),
+                FieldRow::named("f_valid", "bool"),
+            ],
+        );
+        reg.note_transparent_inner(wrapper, inner);
+
+        let known = HashSet::from([wrapper.to_string(), entry.to_string()]);
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &provider_pair_fields(&reg),
+            &known,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let layout = provider.get_struct_layout(entry).unwrap();
+        let key = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "key")
+            .expect("key");
+        assert_eq!(key.flag, majit_ir::descr::ArrayFlag::Pointer);
+        assert_eq!(key.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(key.size, target_word_size());
+
+        let unpeeled: HashMap<String, Vec<(String, String)>> = reg.fields.clone().into();
+        let unpeeled_provider = HeuristicLayoutProvider::from_struct_fields(
+            &unpeeled,
+            &known,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let unpeeled_layout = unpeeled_provider.get_struct_layout(entry).unwrap();
+        let unpeeled_key = unpeeled_layout
+            .fields
+            .iter()
+            .find(|field| field.name == "key")
+            .expect("key");
+        assert_eq!(unpeeled_key.flag, majit_ir::descr::ArrayFlag::Struct);
     }
 }

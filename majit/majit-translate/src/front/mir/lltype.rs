@@ -1952,6 +1952,78 @@ pub(in crate::front::mir) fn fundecl_keeps_zst_self(
     matches!(ty, ValueType::Ref(None)) && tyref_is_void_zst(&local.ty, llbc)
 }
 
+/// `FnOnce::Args` (and `FnMut`/`Fn`) bound by the selected impl.
+///
+/// Charon stores `Args` as the trait generic after `Self`
+/// (`impl_trait.generics.types[1]`), not as `types[]` associated type
+/// (`Output`). Unique-impl lookup cannot pick among the many `FnOnce`
+/// impls; the FunDecl's selected impl is the one `TUPLE_TYPE` sees.
+/// Feed the result through [`tyref_to_value_type_with`] /
+/// [`input_param_value_type`]: `()` is `Void`, `(T, ...)` keeps its shape
+/// ([`tyref_shaped_tuple_root`]).
+pub(in crate::front::mir) fn resolve_fn_family_args_ty(
+    ty: &TyRef,
+    llbc: &Llbc,
+    trait_impl_id: Option<u64>,
+) -> Option<TyRef> {
+    let impl_id = trait_impl_id?;
+    let args_ty = fn_family_impl_args_ty(llbc, impl_id)?;
+    tyref_is_fn_family_args_projection(ty, llbc).then_some(args_ty)
+}
+
+fn fn_family_impl_args_ty(llbc: &Llbc, impl_id: u64) -> Option<TyRef> {
+    let ti = llbc.trait_impl_by_id(impl_id)?;
+    let impl_trait = ti.get("impl_trait")?;
+    let trait_id = impl_trait.get("id")?.as_u64()?;
+    let td = llbc.trait_by_id(trait_id)?;
+    if !is_fn_family_trait_path(td.item_meta.name_path_str()) {
+        return None;
+    }
+    let args = impl_trait
+        .get("generics")?
+        .get("types")?
+        .as_array()?
+        .get(1)?;
+    serde_json::from_value(args.clone()).ok()
+}
+
+fn is_fn_family_trait_path(path: &str) -> bool {
+    matches!(
+        path,
+        "core::ops::function::FnOnce"
+            | "core::ops::function::FnMut"
+            | "core::ops::function::Fn"
+            | "core::ops::FnOnce"
+            | "core::ops::FnMut"
+            | "core::ops::Fn"
+            | "std::ops::function::FnOnce"
+            | "std::ops::function::FnMut"
+            | "std::ops::function::Fn"
+    )
+}
+
+fn tyref_is_fn_family_args_projection(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
+        return false;
+    };
+    if typevar_bound_index(node) == Some(1) || depth0_typevar_index(node) == Some(1) {
+        return true;
+    }
+    let Some(arr) = trait_type_projection_args(node) else {
+        return false;
+    };
+    let Some(trait_id) = traitref_decl_id(&arr[0], llbc, 0) else {
+        return false;
+    };
+    let Some(td) = llbc.trait_by_id(trait_id) else {
+        return false;
+    };
+    is_fn_family_trait_path(td.item_meta.name_path_str())
+        && arr
+            .get(1)
+            .is_some_and(|assoc| assoc.as_str() == Some("Args"))
+}
+
 /// Declared-parameter ValueType, matching [`pygraph_initial_block`] /
 /// [`Lowering::new`]. A ZST `&self` on an `indirectcalltarget` trait impl
 /// stays `Ref`; a named empty-ADT ZST stays an instance of its empty class;
@@ -3871,6 +3943,12 @@ pub(in crate::front::mir) struct LlbcDerived {
     /// equality (`rclass.py` `getvtable` / `OBJECT.typeptr`).
     pub(in crate::front::mir) registered_dyn_impl_vtables:
         std::sync::OnceLock<Vec<(String, String)>>,
+    /// `(impl_key, trait_leaf, method)` whose vtable slot is the trait
+    /// default body (`TraitDecl.methods[].default` / a `TraitImpl`
+    /// row that did not override). `CallControl.graphs_from` /
+    /// `getfunctionptr(graph)` share that graph across subclasses.
+    pub(in crate::front::mir) inherited_dyn_impl_methods:
+        std::sync::OnceLock<Vec<(String, String, String)>>,
     pub(in crate::front::mir) fnptr_field_families:
         std::sync::OnceLock<Vec<(String, String, String)>>,
     /// `(overrides, plain)` of the EvalFn family (`discover_eval_hook_families`).
@@ -5475,9 +5553,41 @@ pub(in crate::front::mir) fn tyref_exception_class_key(ty: &TyRef, llbc: &Llbc) 
 /// every aggregate onto a GC reference, which the call-signature validator
 /// must not start enforcing for ordinary struct returns. `"()"` is Void,
 /// the declared result of a `fn(...) -> ()` (and of `Result<(), PyError>`
-/// after the `Ok` projection).
+/// after the `Ok` projection). Integer widths are the precise scalar
+/// spellings [`dont_look_inside_return_token`] stamps (`getcalldescr`
+/// `FUNC.RESULT` / `get_call_descr` `symbolic.get_size`).
 pub(in crate::front::mir) fn scalar_result_token(token: &str) -> bool {
-    matches!(token, "bool" | "i64" | "u64" | "f32" | "f64" | "()")
+    matches!(
+        token,
+        "bool"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "char"
+            | "f32"
+            | "f64"
+            | "()"
+    )
+}
+
+/// Signedness of an integer FUNC.RESULT token. `Some(true)` is signed
+/// (`i8`/`i16`/`i32`/`i64`/`isize`); `Some(false)` is unsigned
+/// (`u8`/`u16`/`u32`/`u64`/`usize`/`char`). Other tokens are `None`.
+/// Annotation stays `SomeInteger` signed/unsigned; descr width is
+/// `get_call_descr` / `declared_int_result_layout`.
+pub(crate) fn int_result_token_kind(token: &str) -> Option<bool> {
+    match token {
+        "i8" | "i16" | "i32" | "i64" | "isize" => Some(true),
+        "u8" | "u16" | "u32" | "u64" | "usize" | "char" => Some(false),
+        _ => None,
+    }
 }
 
 /// FUNC.RESULT token for a non-unit tuple return: `Tuple<t0,t1,…>` of
@@ -5528,13 +5638,15 @@ pub(in crate::front::mir) fn tuple_residual_return_token(
 /// and the legacy walker converge by construction.
 ///
 /// The tokens are the Rust primitive spellings the codewriter's
-/// `return_type_string_to_value_type` already recognizes (`bool`/`i64`/
-/// `u64`/`f64` → int/float), plus the `ref` sentinel for any pointer /
-/// reference / opaque-ADT return (codewriter wildcards it to
+/// `return_type_string_to_value_type` already recognizes (`bool`/`i32`/
+/// `i64`/`u8`/`u64`/`f64` → int/float), plus the `ref` sentinel for any
+/// pointer / reference / opaque-ADT return (codewriter wildcards it to
 /// `Type::Ref`, matching `valuetype_to_concrete(Ref) = GcRef`).  A
 /// declared unit return stamps `"()"` (`extfunc.py` `register_external`
 /// `result=None` is declared `None`). `None` is only an unknown /
-/// unspellable result (`ValueType::Unknown` / `State`).
+/// unspellable result (`ValueType::Unknown` / `State`). Integer
+/// FUNC.RESULT is the precise scalar (`get_call_descr`
+/// `symbolic.get_size`).
 pub(in crate::front::mir) fn dont_look_inside_return_token(
     output: &TyRef,
     llbc: &Llbc,
@@ -5637,9 +5749,22 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
             ) {
                 return Some(format!("raw:{root}"));
             }
-            "i64"
+            // `getcalldescr` reads FUNC.RESULT; `get_call_descr` takes
+            // `symbolic.get_size(RESULT)`. Stamp the precise scalar
+            // (`rffi.INT` is I32), not a collapsed i64.
+            return Some(
+                tyref_node(kind_src, llbc)
+                    .and_then(|node| json_ty_scalar_element_spelling(node, llbc))
+                    .unwrap_or_else(|| "i64".to_string()),
+            );
         }
-        ValueType::Unsigned => "u64",
+        ValueType::Unsigned => {
+            return Some(
+                tyref_node(kind_src, llbc)
+                    .and_then(|node| json_ty_scalar_element_spelling(node, llbc))
+                    .unwrap_or_else(|| "u64".to_string()),
+            );
+        }
         ValueType::Int128 => "i128",
         ValueType::UInt128 => "u128",
         ValueType::Float => "f64",
@@ -13147,11 +13272,14 @@ pub(in crate::front::mir) fn tyref_is_fat_ref(ty: &TyRef, llbc: &Llbc) -> bool {
     !json_ty_is_statically_sized(pointee, llbc)
 }
 
-/// A fat `Box<dyn Trait>`, or exactly one `&dyn Trait` / `&mut dyn Trait`.
+/// A fat `Box<dyn Trait>`, or exactly one `&dyn Trait` / `&mut dyn Trait`
+/// / `*const dyn Trait` / `*mut dyn Trait`.
 ///
 /// `Box<[T]>` and `Box<str>` are fat pointers and are not dyn.
 /// `&&dyn Trait` is a thin pointer to a fat pointer: peeling every `Ref`
-/// would accept it, so this stops after one.
+/// would accept it, so this stops after one (`one_level_pointer_pointee`).
+/// A raw Unsize dest is the same `{data, vtable}` pair as `&T as &dyn Trait`
+/// (`rclass.py` `getvtable` / `OBJECT.typeptr`).
 pub(crate) fn tyref_is_fat_dyn(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(node) = tyref_node(ty, llbc) else {
         return false;
@@ -13162,15 +13290,10 @@ pub(crate) fn tyref_is_fat_dyn(ty: &TyRef, llbc: &Llbc) -> bool {
         }
         return node_is_dyn_trait(pointee, llbc);
     }
-    let Some(inner) = strip_ty_indirections(node, llbc)
-        .and_then(|node| node.as_object())
-        .and_then(|obj| obj.get("Ref"))
-        .and_then(serde_json::Value::as_array)
-        .and_then(|reference| reference.get(1))
-    else {
+    let Some(node) = strip_ty_indirections(node, llbc) else {
         return false;
     };
-    node_is_dyn_trait(inner, llbc)
+    one_level_pointer_pointee(node, llbc).is_some_and(|inner| node_is_dyn_trait(inner, llbc))
 }
 
 pub(in crate::front::mir) fn node_is_dyn_trait(node: &serde_json::Value, llbc: &Llbc) -> bool {
@@ -13179,9 +13302,10 @@ pub(in crate::front::mir) fn node_is_dyn_trait(node: &serde_json::Value, llbc: &
         .is_some_and(|obj| obj.contains_key("DynTrait"))
 }
 
-/// Trait decl id of a fat `&dyn Trait` / `Box<dyn Trait>` type, if the
-/// `DynTrait` body names one. Used to look up `impl Trait for Src` when
-/// an `Unsize` forms the vtable word (`rclass.py` `getvtable`).
+/// Trait decl id of a fat `&dyn Trait` / `*const dyn Trait` /
+/// `Box<dyn Trait>` type, if the `DynTrait` body names one. Used to
+/// look up `impl Trait for Src` when an `Unsize` forms the vtable word
+/// (`rclass.py` `getvtable`).
 pub(in crate::front::mir) fn tyref_dyn_trait_decl_id(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
     let node = tyref_node(ty, llbc)?;
     let inner = if let Some(pointee) = type_node_box_pointee(node, llbc) {
@@ -13190,11 +13314,8 @@ pub(in crate::front::mir) fn tyref_dyn_trait_decl_id(ty: &TyRef, llbc: &Llbc) ->
         }
         pointee
     } else {
-        strip_ty_indirections(node, llbc)?
-            .as_object()?
-            .get("Ref")?
-            .as_array()?
-            .get(1)?
+        let node = strip_ty_indirections(node, llbc)?;
+        one_level_pointer_pointee(node, llbc)?
     };
     // Charon wraps the `DynTrait` predicate in `Value` / `Deduplicated`.
     // `node_is_dyn_trait` peels those; the principal trait lives on the
@@ -14457,9 +14578,17 @@ pub(in crate::front::mir) fn json_ty_byte_size(
     {
         return Some(size as i64);
     }
-    decl.size_align_for_target(llbc, &target)?
-        .0
-        .map(|size| size as i64)
+    if let Some(size) = decl
+        .size_align_for_target(llbc, &target)
+        .and_then(|(s, _)| s)
+    {
+        return Some(size as i64);
+    }
+    // Generic `repr(C)` Adt: Charon leaves size/offsets as OffsetOf.
+    // Walk declaration order with the node's type arguments
+    // (`instantiated_field_size_align` / `llmemory.sizeof` after subst).
+    super::consteval::instantiated_field_size_align(llbc, node, &[], &[], 0)
+        .map(|(size, _)| size as i64)
 }
 
 /// Immediate pointee of a thin pointer is a declared-GC ADT
@@ -18113,6 +18242,128 @@ pub(crate) fn gcarray_item_struct_ptr_lltype(
     Some(LowLevelType::Ptr(Box::new(Ptr {
         TO: PtrTarget::Struct(*st),
     })))
+}
+
+/// `Ptr(ITEM)` for a GcArray-item dest (`rordereddict.py` `get_ll_dict`
+/// `DICTENTRY`, `lltype.py` `direct_arrayitems`). Instantiated spelling
+/// when `item_ty` names one; the template `root` otherwise.
+pub(in crate::front::mir) fn gcarray_item_struct_ptr_from_item_ty(
+    reg: &crate::front::StructFieldRegistry,
+    root: &str,
+    item_ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    match instantiated_struct_item_spelling(item_ty, llbc, tombstoned) {
+        Some(spelling) => gcarray_item_struct_ptr_lltype(reg, &spelling),
+        None => gcarray_item_struct_ptr_lltype(reg, root),
+    }
+}
+
+/// ITEM STRUCT of a GcArray-item spelling (`rordereddict.py` `DICTENTRY`,
+/// `lltype.py` `Struct` inlined in `GcArray`).
+pub(in crate::front::mir) fn gcarray_item_struct_lltype(
+    reg: &crate::front::StructFieldRegistry,
+    spelling: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    ptr_to_struct_item(gcarray_item_struct_ptr_lltype(reg, spelling)?)
+}
+
+fn ptr_to_struct_item(
+    ptr_ty: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    match ptr_ty {
+        LowLevelType::Ptr(ptr) => match ptr.TO {
+            PtrTarget::Struct(st) => Some(LowLevelType::Struct(Box::new(st))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `llmemory.sizeof(TYPE)` as a byte count, the same resolution
+/// `jtransform.py` `rewrite_op_direct_ptradd` / `SizeDescr` uses
+/// (`symbolic.get_size`). A STRUCT needs a row in `layouts`.
+pub(in crate::front::mir) fn llmemory_sizeof_bytes(
+    ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+) -> Option<i64> {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::llmemory;
+
+    let ConstValue::AddressOffset(addr) = llmemory::sizeof(ty, None).ok()? else {
+        return None;
+    };
+    addr.byte_size(&LayoutTableOffsetLayout(layouts)).ok()
+}
+
+/// `CallControl`'s `OffsetLayout`: name → harvested `StructLayout`.
+///
+/// `register_ordereddict_entry_rows` keys a monomorph by
+/// `from_canonical(template).instantiate(args)` before
+/// `register_struct_ids`. `from_canonical_spelling` is that identity
+/// without the intern table; `struct_id_for_name` is the later
+/// `CallControl.struct_layout_for` path.
+struct LayoutTableOffsetLayout<'a>(&'a crate::codewriter::call::StructLayoutTable);
+
+fn layout_table_layout(
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    name: &str,
+) -> Option<std::rc::Rc<crate::codewriter::call::StructLayout>> {
+    let table = layouts.borrow();
+    if let Some(sid) = majit_ir::descr::struct_id_for_name(name)
+        && let Some(layout) = table.get(&sid)
+    {
+        return Some(layout.clone());
+    }
+    let spelling = majit_ir::descr::StructId::from_canonical_spelling(name);
+    if let Some(layout) = table.get(&spelling) {
+        return Some(layout.clone());
+    }
+    table
+        .get(&majit_ir::descr::StructId::from_canonical(name))
+        .cloned()
+}
+
+impl crate::translator::rtyper::lltypesystem::llmemory::OffsetLayout
+    for LayoutTableOffsetLayout<'_>
+{
+    fn field_offset(&self, struct_name: &str, fldname: &str) -> Option<i64> {
+        layout_table_layout(self.0, struct_name).and_then(|layout| {
+            layout
+                .fields
+                .iter()
+                .find(|field| field.name == fldname)
+                .map(|field| field.offset as i64)
+        })
+    }
+
+    fn struct_size(&self, struct_name: &str) -> Option<i64> {
+        layout_table_layout(self.0, struct_name).map(|layout| layout.size as i64)
+    }
+}
+
+/// `TO.OF` of `<*T>::add` (`lltype.py` `direct_ptradd`). A GcArray-item
+/// STRUCT (`rordereddict.py` `DICTENTRY`) whose `llmemory.sizeof` matches
+/// `pointee_size` is that named item so `SomePtr.getattr` sees `key` /
+/// `f_valid` / `value` / `f_hash`. Any other pointee keeps the size-based
+/// Char / Signed / FixedSizeArray item.
+pub(in crate::front::mir) fn ptradd_item_lltype(
+    reg: Option<&crate::front::StructFieldRegistry>,
+    root: &str,
+    spelling: &str,
+    pointee_size: i64,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+    if let Some(reg) = reg
+        && crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, root)
+        && let Some(item) = gcarray_item_struct_lltype(reg, spelling)
+        && llmemory_sizeof_bytes(&item, layouts) == Some(pointee_size)
+    {
+        return item;
+    }
+    item_lltype_for_size(pointee_size)
 }
 
 /// `lltype.Ptr(STRUCT)` of a non-GC `GcArray` ITEM (`rordereddict.py`

@@ -102,12 +102,17 @@ impl<'a> Lowering<'a> {
     ///
     /// Same-body `(*dest).field` value uses record `interior_field_alias` and
     /// leave the dest as the item pointer; the field use emits
-    /// `getinteriorfield` / `setinteriorfield`. An element use
-    /// (`&(*dest).field` / `&mut *dest`) mallocs Interior `{ptr, index}`
-    /// (`rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem` /
-    /// `rtype_interior_getitem_malloc`). Field uses through that dest are
+    /// `getinteriorfield` / `setinteriorfield` (`rewrite_op_getinteriorfield`).
+    /// An element use (`&(*dest).field` / `&mut *dest`) mallocs Interior
+    /// `{ptr, index}` (`rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem`
+    /// / `rtype_interior_getitem_malloc`). Field uses through that dest are
     /// `getinteriorfield`. A miss returns `Ok(false)` so `direct_ptradd`
-    /// still owns byte, integer, and `sub` offsets.
+    /// still owns byte, integer, and `sub` offsets. Declines without inserting
+    /// the alias when the recovered header has no Variable in this block. A
+    /// reborrow temporary `tmp = &*self` that Charon `StorageDead`s before
+    /// `ptr::add` is followed to `self`. Whole-entry aliases of the add dest
+    /// (`e = &*dest`) get the same [`InteriorFieldAlias`] so `e.f_valid` is
+    /// `getinteriorfield`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::front::mir) fn try_lower_struct_field_ptr_add(
         &mut self,
@@ -157,7 +162,10 @@ impl<'a> Lowering<'a> {
                     "bb{mir_bb}: struct-field ptr::add lost its pointer operand"
                 ))
             })?;
-            self.interior_field_alias.insert(dest_local, alias);
+            self.interior_field_alias.insert(dest_local, alias.clone());
+            for local in &traced.alias_locals {
+                self.interior_field_alias.insert(*local, alias.clone());
+            }
             self.alias_dest_to_arg0_inherit(dest_local, base, arg_locals);
         } else {
             let bb_id = self.emit_bb(mir_bb);
@@ -182,7 +190,10 @@ impl<'a> Lowering<'a> {
             }
             let res = self.emit_interior_getitem(bb_id, base, index, &alias.array_type_id);
             self.interior_elem_locals.insert(dest_local);
-            self.interior_field_alias.insert(dest_local, alias);
+            self.interior_field_alias.insert(dest_local, alias.clone());
+            for local in &traced.alias_locals {
+                self.interior_field_alias.insert(*local, alias.clone());
+            }
             self.local_var[dest_local] = Some(LocalValue::One(res));
         }
         let bb_id = self.emit_bb(mir_bb);
@@ -218,11 +229,11 @@ impl<'a> Lowering<'a> {
         })?;
         let header = match &traced.header {
             TracedPtrAddHeader::EntriesItem { local } => {
-                let Some(var) = self.local_var.get(*local).cloned().flatten() else {
+                let Some((local, var)) = self.recover_interior_header_var(*local) else {
                     return Ok(None);
                 };
                 InteriorHeader::Local {
-                    local: *local,
+                    local,
                     var: var.one()?,
                 }
             }
@@ -230,14 +241,14 @@ impl<'a> Lowering<'a> {
                 recv_local,
                 recv_ty,
             } => {
-                let Some(var) = self.local_var.get(*recv_local).cloned().flatten() else {
+                let Some((recv_local, var)) = self.recover_interior_header_var(*recv_local) else {
                     return Ok(None);
                 };
                 let Some((field, ty)) = self.entries_field_descriptor(recv_ty) else {
                     return Ok(None);
                 };
                 InteriorHeader::Entries {
-                    recv_local: *recv_local,
+                    recv_local,
                     recv_var: var.one()?,
                     field,
                     ty,
@@ -250,6 +261,139 @@ impl<'a> Lowering<'a> {
             index_var,
             array_type_id: traced.array_type_id.clone(),
         }))
+    }
+
+    /// Live Variable for a traced interior header local.
+    ///
+    /// A reborrow temporary `tmp = &*self` that Charon `StorageDead`s
+    /// before `ptr::add` peels to `self`. A `Use` copy of the loaded
+    /// `*self.entries` peels to that live header
+    /// (`rordereddict.py` `_ll_dictnext` / `entries_item_ptr`).
+    fn recover_interior_header_var(&self, local: usize) -> Option<(usize, LocalValue)> {
+        if let Some(var) = self.local_var.get(local).cloned().flatten() {
+            return Some((local, var));
+        }
+        let src = follow_reborrow_receiver(self.llbc, self.body, local);
+        let var = self.local_var.get(src).cloned().flatten()?;
+        Some((src, var))
+    }
+
+    /// `e = &*add_dest` of a proven interior alias: skip the reborrow so
+    /// field uses of `e` emit `getinteriorfield` (`InteriorPtrRepr`).
+    fn whole_entry_interior_alias_var(
+        &self,
+        dest_local: Option<usize>,
+        place: &Place,
+    ) -> Option<Variable> {
+        let dest = dest_local?;
+        if !self.interior_field_alias.contains_key(&dest) {
+            return None;
+        }
+        let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
+            return None;
+        };
+        if name != "Deref" {
+            return None;
+        }
+        let PlaceKind::Local(src) = inner.kind else {
+            return None;
+        };
+        let src = src as usize;
+        if !self.interior_field_alias.contains_key(&src) {
+            return None;
+        }
+        self.local_var
+            .get(src)
+            .cloned()
+            .flatten()
+            .and_then(|value| value.one().ok())
+    }
+
+    /// `*q` of a raw nolength ARRAY of STRUCT (`lltype.py` `_ptr.__getitem__`
+    /// / `rptr.py` `PtrRepr.rtype_getitem`). The high-level op is
+    /// `getitem(q, Constant(0, Signed))` (`flowspace/operation.py`
+    /// `GetItem`); rtyper emits `getarraysubstruct` when the result is not
+    /// `InteriorPtrRepr`. A proven interior alias keeps
+    /// `getinteriorfield` (`rewrite_op_getinteriorfield`).
+    fn try_emit_raw_struct_array_getitem_zero(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+    ) -> Option<Variable> {
+        if self.interior_field_alias.contains_key(&local) {
+            return None;
+        }
+        let q = self.local_var.get(local).cloned().flatten()?.one().ok()?;
+        let item = raw_nolength_array_struct_item(q.concretetype().as_ref())?;
+        let bb_id = self.emit_bb(mir_bb);
+        let index = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        index.set_concretetype(Some(
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+        ));
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(index.clone()),
+            kind: OpKind::ConstInt(0),
+        });
+        let result_ty = crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(
+            Box::new(crate::translator::rtyper::lltypesystem::lltype::Ptr {
+                TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(
+                    item.clone(),
+                ),
+            }),
+        );
+        let loaded = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        loaded.set_concretetype(Some(result_ty));
+        let array = crate::translator::rtyper::lltypesystem::rffi::CArray(
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Struct(Box::new(item)),
+        );
+        let array_type_id = Some(crate::codewriter::call::array_type_id_of_lltype(&array));
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(loaded.clone()),
+            kind: OpKind::ArrayRead {
+                base: q,
+                index,
+                item_ty: ValueType::Int,
+                array_type_id,
+                array: Some(array),
+                nolength: true,
+                gckind: crate::model::ArrayGcKind::Raw,
+                pure: false,
+            },
+        });
+        Some(loaded)
+    }
+
+    /// A field whose lowered type is Void (`()`, empty tuple, field-less
+    /// struct, `tyref_is_void_zst`). `Struct._names_without_voids`
+    /// (`lltype.py`) drops it; `rewrite_op_getfield` (`jtransform.py`)
+    /// skips a Void result. Named empty classes stay instances
+    /// (`InstanceRepr.getfield`).
+    fn field_lowers_as_void(&self, ty: &TyRef) -> bool {
+        (field_is_zst(ty, self.llbc) || tyref_is_void_zst(ty, self.llbc))
+            && !tyref_keeps_empty_class_instance(ty, self.llbc, self.tombstoned_leaves)
+    }
+
+    /// `&(*alias).field` / `&raw (*alias).field` of a Void field on a
+    /// proven interior alias: `Constant(None, Void)` (`VoidRepr`). No
+    /// `getinteriorfield` and no header recovery
+    /// (`InteriorPtrRepr.rtype_getattr` has no Void field).
+    fn emit_void_interior_field_borrow(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Option<Variable> {
+        let src = struct_field_place_local(place)?;
+        if !self.interior_field_alias.contains_key(&src) {
+            return None;
+        }
+        if !self.field_lowers_as_void(&place.ty) {
+            return None;
+        }
+        Some(self.emit_unit(self.emit_bb(mir_bb)))
     }
 
     /// `<[T]>::get(s, i)` of a Copy struct used only as `get(i)?.field`.
@@ -536,7 +680,7 @@ impl<'a> Lowering<'a> {
     /// `index_mut` is not in CallRegistry.
     ///
     /// The loop increments `current` after the field writes of that
-    /// iteration; [`captured_local_reaches_field_uses`] already requires
+    /// iteration; [`captured_local_reaches_field_uses_on`] already requires
     /// the captured index at each field use, so a later increment does
     /// not decline the intercept.
     #[allow(clippy::too_many_arguments)]
@@ -578,18 +722,19 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: struct-field Vec::index_mut lost its Vec operand"
             ))
         })?;
-        self.interior_field_alias.insert(
-            dest_local,
-            InteriorFieldAlias {
-                header: InteriorHeader::Local {
-                    local: traced.header_local,
-                    var: header_var.clone(),
-                },
-                index_local: traced.index_local,
-                index_var,
-                array_type_id: traced.array_type_id,
+        let alias = InteriorFieldAlias {
+            header: InteriorHeader::Local {
+                local: traced.header_local,
+                var: header_var.clone(),
             },
-        );
+            index_local: traced.index_local,
+            index_var,
+            array_type_id: traced.array_type_id,
+        };
+        self.interior_field_alias.insert(dest_local, alias.clone());
+        for local in traced.alias_locals {
+            self.interior_field_alias.insert(local, alias.clone());
+        }
         self.alias_dest_to_arg0_inherit(dest_local, header_var, arg_locals);
         let bb_id = self.emit_bb(mir_bb);
         let target_bb = self.block_id[target];
@@ -855,11 +1000,11 @@ impl<'a> Lowering<'a> {
         let Some(alias) = self.interior_field_alias.get(&(local as usize)).cloned() else {
             return Ok(None);
         };
-        // `jtransform.py rewrite_op_getinteriorfield` drops a getinteriorfield
-        // whose result is Void, as the plain field read below does.
-        if tyref_is_void_zst(place_ty, self.llbc)
-            && !tyref_keeps_empty_class_instance(place_ty, self.llbc, self.tombstoned_leaves)
-        {
+        // Void fields occupy no storage (`Struct._names_without_voids`).
+        // `rewrite_op_getinteriorfield` is not emitted; the value is
+        // `Constant(None, Void)` (`VoidRepr`) and the array header is
+        // left untouched.
+        if self.field_lowers_as_void(field_ty) || self.field_lowers_as_void(place_ty) {
             return Ok(Some(self.emit_unit(self.emit_bb(mir_bb))));
         }
         let bb_id = self.emit_bb(mir_bb);
@@ -4212,6 +4357,12 @@ impl<'a> Lowering<'a> {
             // itself. Aliasing the dest local to the referent Variable
             // keeps the IR small, treating `&x` as a same-Variable copy.
             Rvalue::Ref { place, kind, .. } => {
+                if let Some(v) = self.whole_entry_interior_alias_var(dest_local, &place) {
+                    return Ok((None, v));
+                }
+                if let Some(v) = self.emit_void_interior_field_borrow(mir_bb, &place) {
+                    return Ok((None, v));
+                }
                 if let Some(cell) = self.cell_local_of_address_place(&place) {
                     // A shared `&bool` is the Bool scalar (`tyref_cell_pointer_lltype`
                     // answers None), so the borrow reads the cell: `p[0]` of the
@@ -4362,6 +4513,12 @@ impl<'a> Lowering<'a> {
             // `&raw const *p` is the address `p`. Resolving the deref
             // would `RawLoad` the pointee (`rewrite_op_raw_load`).
             Rvalue::RawPtr { place, .. } => {
+                if let Some(v) = self.whole_entry_interior_alias_var(dest_local, &place) {
+                    return Ok((None, v));
+                }
+                if let Some(v) = self.emit_void_interior_field_borrow(mir_bb, &place) {
+                    return Ok((None, v));
+                }
                 if let Some(cell) = self.cell_local_of_address_place(&place) {
                     let v = self.defined_local(mir_bb, cell)?;
                     let v = self.emit_cell_pointer_cast(mir_bb, dest_ty, v);
@@ -4550,8 +4707,9 @@ impl<'a> Lowering<'a> {
                 // (`lltype.py`) is pointer-to-pointer. UnaryOp Cast already
                 // calls `ptr_cast_marker` without a Charon kind gate;
                 // `ptr_cast_marker` requires a Ref source for a class
-                // narrow, and a Ref or Str source for dest-Str restore, so
-                // an int-to-ptr Scalar still falls through. A flavor-raw
+                // narrow and for dest-Str restore, so an int-to-ptr Scalar
+                // still falls through. A `Str` source of an rstr dest
+                // aliases. A flavor-raw
                 // dest, a dest rstr `STR` (`*mut Utf8Str` /
                 // `shadow_stack_get as *mut Utf8Str`), and a dest GCREF
                 // (`rgc.cast_instance_to_gcref`) must reach the marker even
@@ -6960,15 +7118,10 @@ impl<'a> Lowering<'a> {
     /// Address-stamped word (`llmemory.Address`) is `gen_cast`
     /// `cast_adr_to_ptr` ([`Self::address_to_classed_ptr`]). Dest-Str is
     /// the STR exception for a pointer source (`rbuiltin.py` `gen_cast`).
-    /// Dest-Str restore
-    /// also accepts a `Str` source — the same rstr `STR` header at a
-    /// different pointer mutability (`*mut UnicodeValueStorage` →
-    /// `*const UnicodeValueStorage`). Two-phase may seed that Input as
-    /// `SomeInstance(PyObject)`; the dest of this cast is still
-    /// `Ptr(STR)` / `SomeString`. A `Str` source is the same physical
-    /// pointer ([`Self::cast_src_is_pointer`]): dest-Str recasts it onto
-    /// rstr `STR`; a GCREF dest recasts it to GCREF. Aliasing would
-    /// keep `SomeString` on a slot that later phis with `null` PyObjectRef.
+    /// Dest-Str restore is `Ref → Str` only (`op_gc_restore_root` /
+    /// `GCRefRepr.convert_from_to`). A `Str` source is already the
+    /// string representation; an rstr dest aliases that word. A GCREF
+    /// dest still recasts a `Str` source ([`Self::cast_src_is_pointer`]).
     pub(in crate::front::mir) fn dest_ty_is_rstr_str(&self, dest_ty: &TyRef) -> bool {
         self.dest_rstr_str_layout_root(dest_ty).is_some()
             || tyref_is_string_value(dest_ty, self.llbc)
@@ -6994,7 +7147,8 @@ impl<'a> Lowering<'a> {
     /// string-family value (`tyref_is_string_value`: rstr `STR` is
     /// `Ptr(STR)`). Otherwise `Ref(_)` / `Str` or a stamped CCHARP /
     /// GCREF concretetype (`<*mut T>::cast`). A `Str` source is that
-    /// same pointer: dest-Str and the GCREF recast both take it.
+    /// same pointer: dest-Str restore aliases it, and a GCREF dest
+    /// recasts it.
     pub(in crate::front::mir) fn cast_src_is_pointer(
         &self,
         src_ty: Option<&TyRef>,
@@ -7069,9 +7223,18 @@ impl<'a> Lowering<'a> {
         // `__cast_instance_intrinsic` of a string root (`builtin.py`)
         // requires a pointer operand; `i64 as *mut Utf8Str`
         // (`alloc_utf8_payload`) stays the identity alias.
+        // Dest-Str restore is `Ref → Str` only. A `Str` source is
+        // already the string representation (`ValueType::Str`);
+        // recasting it onto rstr `STR` manufactures a Wtf8 instance
+        // view (`rewrite_wtf8_view_strlen`).
+        if matches!(src_kind, Some(ValueType::Str))
+            && self.dest_rstr_str_layout_root(dest_ty).is_some()
+        {
+            return None;
+        }
         if let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)
             && is_rstr_str_layout_declaration(&root)
-            && matches!(src_kind, Some(ValueType::Ref(_)) | Some(ValueType::Str))
+            && matches!(src_kind, Some(ValueType::Ref(_)))
         {
             if !src_is_pointer {
                 return None;
@@ -7094,8 +7257,8 @@ impl<'a> Lowering<'a> {
         // (`cast_instance_intrinsic` `root == "GCREF"`). After dest-Str
         // so a dest rstr `STR` with dest_kind `Ref(Utf8Str)` is not
         // stolen into GCREF. A `Str` source is a pointer under
-        // [`Self::cast_src_is_pointer`]; dest-Str already took those dests.
-        // Only a GCREF dest recasts here. `as PyObjectRef` of a `Str`
+        // [`Self::cast_src_is_pointer`]; dest-Str aliases an rstr dest
+        // and only a GCREF dest recasts here. `as PyObjectRef` of a `Str`
         // aliases so `is_(s, None)` keeps `SomeString.can_be_none`
         // (`binaryop.py` `is__default`). `cast_instance_call("GCREF")`
         // is `Ref(Some("GCREF"))`, the same dest as
@@ -8482,6 +8645,15 @@ impl<'a> Lowering<'a> {
             return None;
         }
         if tyref_peel_one_ref_node(&ptr_place.ty, self.llbc).is_none() {
+            return None;
+        }
+        // `e = &*ptr.add(i)` reborrows the item as `&Entry`. `e.field` is
+        // still array-item `InteriorPtrRepr` (`numitemoffsets != 0` /
+        // `rewrite_op_getinteriorfield`), not a GC-object field address
+        // (`ann_direct_fieldptr`).
+        if let PlaceKind::Local(local) = ptr_place.kind
+            && self.interior_field_alias.contains_key(&(local as usize))
+        {
             return None;
         }
         if !tyref_is_primitive_scalar(&place.ty, self.llbc) {
@@ -10969,6 +11141,13 @@ impl<'a> Lowering<'a> {
                             pure: false,
                         },
                     });
+                    return Ok(loaded);
+                }
+                if let ProjectionElem::Atom(name) = &elem
+                    && name == "Deref"
+                    && let Some(local) = deref_local
+                    && let Some(loaded) = self.try_emit_raw_struct_array_getitem_zero(mir_bb, local)
+                {
                     return Ok(loaded);
                 }
                 if let ProjectionElem::Atom(name) = &elem
@@ -14963,6 +15142,31 @@ pub(in crate::front::mir) fn raw_array_ptr_item(
         return None;
     };
     Some(&arr.OF)
+}
+
+/// Item STRUCT of `Ptr(Array(OF: Struct, Raw, nolength))`
+/// (`rffi.py` `CArrayPtr`; `rptr.py` `PtrRepr.rtype_getitem`).
+fn raw_nolength_array_struct_item(
+    ty: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+    let LowLevelType::Ptr(ptr) = ty? else {
+        return None;
+    };
+    let PtrTarget::Array(arr) = &ptr.TO else {
+        return None;
+    };
+    if arr._gckind != GcKind::Raw {
+        return None;
+    }
+    if !matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true))) {
+        return None;
+    }
+    match &arr.OF {
+        LowLevelType::Struct(st) => Some((**st).clone()),
+        _ => None,
+    }
 }
 
 /// `CArrayPtr(item)`, or `CCHARP` when the item is a byte (`lltype.Char`).

@@ -10907,6 +10907,20 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         }
     }
 
+    // Containment until the descended locals body reads the live frame through
+    // `fast2locals`: keep the existing locals gate ahead of generic builtin
+    // descent so wrapper admission cannot bypass it.
+    if ctx.is_authoritative_executor
+        && dst_bank == 'r'
+        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
+        && spec_gate(SpecFold::BuiltinLocals, || {
+            try_walker_specialize_builtin_locals(ctx, code, op, &r_args, dst)
+        })?
+        .is_some()
+    {
+        return Ok((DispatchOutcome::Continue, op.next_pc));
+    }
+
     // BuiltinCode.func is an indirect PBC target exactly like RPython's
     // gateway wrappers.  Enter its generated JitCode before considering the
     // user-function-only full-body walk below. A substitution already
@@ -11608,26 +11622,6 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         && let Some(outcome) = try_walker_orthodox_zip_new(ctx, code, op, &r_args, dst)?
     {
         return Ok((outcome, op.next_pc));
-    }
-
-    // Zero-argument `locals()` / `vars()` / `dir()` on the walk's own portal
-    // frame: model `fast2locals`' fastlocals reads as `getarrayitem_vable_r`
-    // plus a non-forcing dict-build chain — the shape the meta-tracer produces
-    // upstream, where `pyframe.py fast2locals` is `@jit.unroll_safe` and
-    // therefore looked into.  This arm runs BEFORE
-    // `try_execute_residual_call_via_executor_inner` arms the vable token protocol,
-    // which is the point: the opaque residual is what turns the locals-read
-    // barrier into `VableEscapedDuringResidualCall`.  Any non-matching shape
-    // falls through to the generic residual (SAFE).
-    if ctx.is_authoritative_executor
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && spec_gate(SpecFold::BuiltinLocals, || {
-            try_walker_specialize_builtin_locals(ctx, code, op, &r_args, dst)
-        })?
-        .is_some()
-    {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
     // `sys._getframe()` / `sys._getframe(depth)` : publish the per-level red

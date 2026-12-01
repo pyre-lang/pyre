@@ -4641,6 +4641,169 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
     );
 }
 
+#[test]
+fn shaped_tuple_param_class_root() {
+    // `FnOnce::Args` is the selected impl's generic (`TUPLE_TYPE`):
+    // `()` is Void, `(T, ...)` is the shaped Tuple.
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+    });
+    let i64_tuple = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "types": [{"Scalar": {"Integer": {"Signed": "I64"}}}]
+            }
+        }
+    });
+    let impl_row = |def_id: u64, args: &serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "types": [
+                        {"Adt": {"id": 1, "generics": {"types": []}}},
+                        args
+                    ]
+                }
+            },
+            "types": []
+        })
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": type_decl_meta(&["core", "ops", "function", "FnOnce"]),
+                "methods": [{"skip_binder": {"name": "call_once"}}]
+            }],
+            "trait_impls": [impl_row(0, &unit), impl_row(1, &i64_tuple)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let typevar = serde_json::from_value::<TyRef>(serde_json::json!({
+        "TypeVar": {"Bound": [1, 1]}
+    }))
+    .expect("TypeVar Args parses");
+    let assoc = serde_json::from_value::<TyRef>(serde_json::json!({
+        "TraitType": [
+            {"trait_decl_ref": {"skip_binder": {"id": 0}}},
+            "Args",
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    }))
+    .expect("TraitType Args parses");
+    let empty_gc: std::collections::HashSet<majit_ir::descr::StructId> =
+        std::collections::HashSet::new();
+    let empty_raw: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let project = |ty: &TyRef, impl_id: u64| {
+        let resolved = super::resolve_fn_family_args_ty(ty, &llbc, Some(impl_id))
+            .expect("FnOnce::Args resolves from the selected impl");
+        let value = tyref_to_value_type_with(
+            &resolved,
+            &llbc,
+            no_tombstoned_leaves(),
+            &empty_gc,
+            &empty_raw,
+            None,
+        );
+        let value = super::input_param_value_type(
+            value,
+            &resolved,
+            &llbc,
+            false,
+            false,
+            no_tombstoned_leaves(),
+        );
+        let root = tyref_ref_param_class_root(&resolved, &llbc, no_tombstoned_leaves(), None, None);
+        (resolved, value, root)
+    };
+    for projection in [&typevar, &assoc] {
+        let (resolved, value, root) = project(projection, 0);
+        assert!(super::is_unit_type(&resolved, &llbc));
+        assert_eq!(value, ValueType::Void, "() is Void (TUPLE_TYPE)");
+        assert_eq!(tyref_shaped_tuple_root(&resolved, &llbc), None);
+        assert_eq!(root, None);
+
+        let (resolved, value, root) = project(projection, 1);
+        let shaped = tyref_shaped_tuple_root(&resolved, &llbc)
+            .expect("non-empty FnOnce::Args names a Tuple");
+        assert!(
+            majit_ir::descr::is_shaped_tuple_name(&shaped),
+            "shaped root must not be the bare Tuple leaf: {shaped}"
+        );
+        assert_eq!(root.as_deref(), Some(shaped.as_str()));
+        assert!(
+            matches!(value, ValueType::Ref(_)),
+            "non-empty tuple stays a Tuple, got {value:?}"
+        );
+    }
+    assert!(super::resolve_fn_family_args_ty(&typevar, &llbc, None).is_none());
+
+    let span = fixture_span();
+    let locals: Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 1,
+        "locals": [
+            {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
+            {"index": 1, "name": "tupled_args", "span": span, "ty": {"TypeVar": {"Bound": [1, 1]}}}
+        ]
+    }))
+    .expect("fixture Locals");
+    let empty_s: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_u: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let stamp = |impl_id: u64| {
+        let mut graph = FunctionGraph::new("call_once");
+        super::super::flowcontext::pygraph_initial_block(
+            &mut graph,
+            &locals,
+            &llbc,
+            None,
+            Some(impl_id),
+            &empty_s,
+            &empty_u,
+            &empty_u,
+            &empty_gc,
+            false,
+            &empty_s,
+            &[],
+            crate::ErrorCarrierSpec::default(),
+            None,
+        );
+        graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Input {
+                    name,
+                    ty,
+                    class_root,
+                    ..
+                } if name == "tupled_args" => Some((ty.clone(), class_root.clone())),
+                _ => None,
+            })
+            .expect("tupled_args Input")
+    };
+    let (ty, root) = stamp(0);
+    assert_eq!(ty, ValueType::Void);
+    assert_eq!(root, None);
+    let (ty, root) = stamp(1);
+    assert!(matches!(ty, ValueType::Ref(_)));
+    assert!(
+        root.as_deref()
+            .is_some_and(majit_ir::descr::is_shaped_tuple_name),
+        "non-empty tupled_args class_root must be a shaped Tuple, got {root:?}"
+    );
+}
+
 /// A one-word pointer to a harvested `_alloc_flavor_ = raw` ADT is
 /// front `Ref(Some(root))` so the annotator seeds `SomeInstance`.
 /// The int bank is `get_type_flag` / `valuetype_to_concrete_for_legacy`
@@ -8510,6 +8673,30 @@ fn a_scalar_element_names_its_width_and_a_thin_pointer_needs_no_name() {
     assert!(!thin(uint("U8")));
 }
 
+/// `dont_look_inside_return_token` stamps the precise integer FUNC.RESULT
+/// spelling (`getcalldescr` / `get_call_descr` `symbolic.get_size`).
+#[test]
+fn dont_look_inside_return_token_stamps_precise_integer_width() {
+    let llbc = empty_llbc();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let token = |ty: serde_json::Value| {
+        dont_look_inside_return_token(
+            &fixture_ty(ty),
+            &llbc,
+            crate::ErrorCarrierSpec::default(),
+            &gc,
+            &raw,
+            None,
+        )
+    };
+    let int = |w: &str| serde_json::json!({"Scalar": {"Integer": {"Signed": w}}});
+    let uint = |w: &str| serde_json::json!({"Scalar": {"Integer": {"Unsigned": w}}});
+    assert_eq!(token(int("I32")).as_deref(), Some("i32"));
+    assert_eq!(token(uint("U8")).as_deref(), Some("u8"));
+    assert_eq!(token(int("I64")).as_deref(), Some("i64"));
+}
+
 fn named_copy_field(name: &str, ty: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"name": name, "ty": ty, "attr_info": null})
 }
@@ -9719,10 +9906,21 @@ fn box_dyn_ptr_metadata_is_fat_meta() {
     };
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let slice = serde_json::json!({"Slice": [u8_ty, null]});
+    let raw = |pointee: serde_json::Value| {
+        super::TyRef::Other(serde_json::json!({"RawPtr": [pointee, "Const"]}).into())
+    };
     assert!(super::tyref_is_fat_dyn(&boxed(dyn_trait.clone()), &llbc));
     assert!(super::tyref_is_fat_dyn(&shared(dyn_trait.clone()), &llbc));
+    assert!(super::tyref_is_fat_dyn(&raw(dyn_trait.clone()), &llbc));
     assert!(!super::tyref_is_fat_dyn(&boxed(slice.clone()), &llbc));
     assert!(!super::tyref_is_fat_dyn(&shared(slice), &llbc));
+    assert!(!super::tyref_is_fat_dyn(
+        &super::TyRef::Other(
+            serde_json::json!({"Ref": ["_", {"Ref": ["_", dyn_trait.clone(), "Shared"]}, "Shared"]})
+                .into()
+        ),
+        &llbc
+    ));
     assert!(!super::tyref_is_dyn_pointer(
         &boxed(dyn_trait.clone()),
         &llbc
@@ -10645,8 +10843,9 @@ fn bodyless_trait_method_on_a_trait_object_uses_indirect_dispatch() {
 }
 
 /// Nested `Deref+Field+Deref` through a RawPtr cast onto a GC struct,
-/// then `SetStrategyRef::deref` (`self.imp`) and a Dynamic `getkeys`.
-/// Every FieldRead base must be a block inputarg or op result —
+/// then `SetStrategyRef::deref` returning `{data, vtable}`
+/// (`rtuple.py` `TupleRepr`) and a Dynamic `getkeys`. Every FieldRead
+/// base must be a block inputarg or op result —
 /// `rclass.py InstanceRepr.getfield`'s `vinst`.
 #[test]
 fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
@@ -10927,13 +11126,11 @@ fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
         "must FieldRead strategy\n{}",
         graph.dump()
     );
+    let leafs = call_leafs(&graph_ops(&graph));
     assert!(
-        graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "imp")),
-        "must FieldRead imp\n{}",
+        leafs.iter().any(|leaf| leaf == "ll_slice_len_slot_new")
+            && leafs.iter().any(|leaf| leaf == "ll_dyn_meta_slot_take"),
+        "deref of a fat-dyn field returns the pair ABI; leafs={leafs:?}\n{}",
         graph.dump()
     );
     let method_reads = graph
@@ -18882,6 +19079,7 @@ fn stamp_option_method_inputs(
         &mut graph,
         &locals,
         llbc,
+        None,
         None,
         &empty_s,
         &empty_u,

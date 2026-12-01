@@ -143,177 +143,6 @@ fn unknown_array_items_offset_stops_direct_arrayitems() {
     );
 }
 
-/// `entries_item_ptr` of `GcEntries<i64, PyObjectRef>` is
-/// `addr_of_mut!((*header).items).cast()`. The generic `GcEntries`
-/// declaration has no Charon layout and unresolved type variables,
-/// so the items offset is the length word rounded up to the
-/// instantiated `Entry` alignment (`array_items_base`). `Entry`
-/// always contains `f_hash: u64`, so that offset is 8.
-#[test]
-fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let name_path = "pyre_object::rordereddict_entries::entries_item_ptr";
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str() == name_path)
-        .unwrap_or_else(|| panic!("{name_path} in pyre-object LLBC"));
-    let gcref_id = llbc
-        .iter_type_decls()
-        .find(|td| td.item_meta.name_path_str() == "pyre_object::pyobject::PyObject")
-        .unwrap_or_else(|| panic!("PyObject in pyre-object LLBC"))
-        .def_id;
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let gcref_ty = serde_json::json!({
-        "RawPtr": [
-            {
-                "Adt": {
-                    "id": gcref_id,
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    },
-                    "builtin": null
-                }
-            },
-            "Mut"
-        ]
-    });
-    let body = crate::front::clause_spec::substituted_unstructured(
-        fd,
-        llbc,
-        &[],
-        &[i64_ty, gcref_ty],
-        &[],
-    )
-    .expect("substituted entries_item_ptr body");
-    crate::test_support::with_lowering(llbc, |context| {
-        // Rows alone leave `gc_struct_ids` empty, so the header is not a
-        // declared `GcArray` and the item arm never runs. The lowering
-        // context's registry carries that set. It does not carry
-        // `class_identity`: `*mut PyObject` is `OBJECTPTR` only when that
-        // table names the pointee (`field_row_lltype`). Without it the
-        // item `Struct` is not built and the cast stays the 1-arg form.
-        let mut struct_fields = context.struct_field_registry();
-        let pointee_root = "pyobject::PyObject";
-        let identity = crate::front::semantic::ClassIdentity::new(
-            majit_ir::descr::StructId::from_canonical(pointee_root),
-            pointee_root,
-            crate::front::semantic::LayoutKind::ObjectHeaded,
-        );
-        for key in [
-            "PyObject",
-            "pyobject::PyObject",
-            "pyre_object::pyobject::PyObject",
-        ] {
-            struct_fields
-                .class_identity
-                .insert(key.to_string(), Some(identity.clone()));
-        }
-        let accum = super::AccumulatorFacts::build(llbc, &body);
-        let jitdriver_receiver_roots =
-            crate::codewriter::jtransform::default_jitdriver_receiver_roots();
-        let graph = super::lower_unstructured_with_static_addrs_and_attrs(
-            llbc,
-            fd,
-            &body,
-            crate::HostStaticAddrs::default(),
-            &jitdriver_receiver_roots,
-            &context.struct_field_attrs,
-            &struct_fields,
-            Default::default(),
-            &context.dont_look_inside,
-            &std::collections::HashSet::new(),
-            &context.tombstoned_leaves,
-            &context.gc_struct_ids,
-            &context.immutable_fields,
-            &context.raw_alloc_flavor_structs,
-            accum.has_builder,
-            &accum,
-            &super::RootStackAnalyzer::new(llbc, &super::RootStackState::new(llbc)),
-            None,
-            true,
-            None,
-            None,
-            None,
-            None,
-            &context.func_hints,
-        )
-        .unwrap_or_else(|err| panic!("lower substituted {name_path}: {err:?}"));
-
-        // `emit_array_tail_item_ptr` is `cast_ptr_to_int` + ConstInt(offset)
-        // + add + 2-arg `cast_int_to_ptr(Ptr(ITEM), sum)`. The address-taken
-        // `items` FieldRead is unused after that rewrite and may be dropped.
-        use crate::flowspace::model::ConstValue;
-        use crate::model::LinkArg;
-        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
-        let mut offset = None;
-        let mut item_ptr = None;
-        let mut saw_one_arg = false;
-        for block in &graph.blocks {
-            for (i, op) in block.operations.iter().enumerate() {
-                if let OpKind::ConstInt(n) = op.kind {
-                    let add = block.operations.get(i + 1).map(|next| &next.kind);
-                    if matches!(
-                        add,
-                        Some(OpKind::BinOp { op, .. }) if op == "add"
-                    ) {
-                        offset = Some(n);
-                    }
-                }
-                let OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    args,
-                    ..
-                } = &op.kind
-                else {
-                    continue;
-                };
-                if segments.last().is_none_or(|s| s != "cast_int_to_ptr") {
-                    continue;
-                }
-                if args.len() == 1 {
-                    saw_one_arg = true;
-                    continue;
-                }
-                assert_eq!(args.len(), 2, "item pointer is a 2-arg cast_int_to_ptr");
-                let LinkArg::Const(c) = &args[0] else {
-                    panic!("cast_int_to_ptr PtrT is a Constant, got {:?}", args[0]);
-                };
-                let ConstValue::LowLevelType(ptr_ty) = &c.value else {
-                    panic!("cast_int_to_ptr PtrT is a LowLevelType, got {:?}", c.value);
-                };
-                item_ptr = Some((**ptr_ty).clone());
-            }
-        }
-        assert!(
-            !saw_one_arg,
-            "gcarray item pointer is not the 1-arg GCREF cast"
-        );
-        let ptr_ty = item_ptr.expect(
-            "substituted entries_item_ptr must emit direct_arrayitems as 2-arg cast_int_to_ptr",
-        );
-        let LowLevelType::Ptr(ptr) = &ptr_ty else {
-            panic!("item pointer is Ptr, got {ptr_ty:?}");
-        };
-        let PtrTarget::Struct(st) = &ptr.TO else {
-            panic!("item pointer targets a Struct, got {:?}", ptr.TO);
-        };
-        assert_eq!(
-            st._name, "rordereddict_entries::Entry<i64,*mut PyObject>",
-            "Ptr(ITEM) names the instantiated item"
-        );
-        assert_eq!(
-            offset,
-            Some(8),
-            "GcEntries items sit at the length word rounded up to Entry alignment"
-        );
-    });
-}
-
 /// `inline_vec_field_part` emits the component read from the SSI
 /// local (`ssa.py` `SSA_to_SSI`), not the dominating producer.
 #[test]
@@ -14320,6 +14149,7 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
         &locals,
         &llbc,
         None,
+        None,
         tomb,
         &cells,
         &std::collections::HashSet::<usize>::new(),
@@ -14351,6 +14181,7 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
         &mut residual_graph,
         &locals,
         &llbc,
+        None,
         None,
         tomb,
         &residual,

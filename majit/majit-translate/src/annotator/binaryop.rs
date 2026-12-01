@@ -3643,6 +3643,36 @@ mod tests {
     }
 
     #[test]
+    fn getitem_on_raw_struct_array_is_getarraysubstruct() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        use crate::translator::rtyper::lltypesystem::rffi::CArray;
+
+        let item = Struct::new("Entry", vec![("key".into(), LowLevelType::Signed)]);
+        let ptr = Ptr {
+            TO: PtrTarget::Array(CArray(LowLevelType::Struct(Box::new(item)))),
+        };
+        let ann = mk_ann();
+        let mut v0 = Variable::named("q");
+        let mut v1 = Variable::named("i");
+        ann.setbinding(&mut v0, SomeValue::Ptr(model::SomePtr::new(ptr)));
+        ann.setbinding(&mut v1, SomeValue::Integer(SomeInteger::default()));
+        let hl = HLOperation::new(
+            OpKind::GetItem,
+            vec![Hlvalue::Variable(v0), Hlvalue::Variable(v1)],
+        );
+        let r = hl.consider(&ann).unwrap().unwrap();
+        match r {
+            SomeValue::Ptr(p) => match &p.ll_ptrtype.TO {
+                PtrTarget::Struct(st) => assert_eq!(st._name, "Entry"),
+                other => panic!("getitem of a raw ARRAY of STRUCT is Ptr(Struct), got {other:?}"),
+            },
+            other => panic!("getitem of a raw ARRAY of STRUCT is SomePtr, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn consider_ptr_integer_getitem_zero_length_fixed_array_returns_none() {
         use crate::translator::rtyper::lltypesystem::lltype::{
             FixedSizeArray, LowLevelType, Ptr, PtrTarget,

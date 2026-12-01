@@ -905,21 +905,24 @@ pub(crate) fn getfield_vable_via_metainterp<Sym: WalkSym>(
     // stays line-by-line equivalent even if `begin_nonstandard_virtualizable`
     // currently ignores the pc at the leaf (`trace_ctx.rs let _ = pc;`).
     let pc = op.pc;
-    // Concrete struct pointer for pyjitpl.py cache-hit sanity
-    // check.  The walker keeps a parallel concrete Ref-bank shadow;
-    // thread the same live pointer that RPython's `box.getref_base()`
-    // would expose to `executor.execute(...)`.
-    let vable_struct_ptr = match read_ref_reg_concrete(code, op, 0, ctx) {
-        ConcreteValue::Ref(ptr) => ptr as i64,
-        ConcreteValue::Null => 0,
-        ConcreteValue::Int(_) | ConcreteValue::Float(_) | ConcreteValue::Bool(_) => 0,
-    };
     // The cpu the read folds through has to be the one the MetaInterp stamps
     // with, or the trace and the optimizer could disagree about the constant;
     // `trace.rs` installs this same `shared()` handle via `set_cpu`.
     let cpu = crate::pyre_cpu::shared();
     let (result, shadow_value) = with_replace_frames(ctx, |ctx| {
         let nonstandard = walker_nonstandard_virtualizable(ctx, pc, obj, &descr)?;
+        // Concrete struct pointer for pyjitpl.py cache-hit sanity
+        // check.  The walker keeps a parallel concrete Ref-bank shadow;
+        // thread the same live pointer that RPython's `box.getref_base()`
+        // would expose to `executor.execute(...)`.
+        // Read after the guard because recording it can move the frame, as
+        // `opimpl_getfield_gc_*` reads `box.getref_base()` after
+        // `_nonstandard_virtualizable`.
+        let vable_struct_ptr = match read_ref_reg_concrete(code, op, 0, ctx) {
+            ConcreteValue::Ref(ptr) => ptr as i64,
+            ConcreteValue::Null => 0,
+            ConcreteValue::Int(_) | ConcreteValue::Float(_) | ConcreteValue::Bool(_) => 0,
+        };
         // Seeded virtual callee frame: fold a scalar field through the heapcache
         // `emit_new_pyframe_inline_with_params` and `setfield_vable_*` install
         // under the parent-struct descr (`vable_static_record_descr`). Twin of
@@ -2005,17 +2008,21 @@ pub(crate) fn arraylen_vable_via_metainterp<Sym: WalkSym>(
     if vable.is_none() {
         return Err(DispatchError::VableBoxNotSeeded { pc: op.pc });
     }
-    let vable_struct_ptr = match read_ref_reg_concrete(code, op, 0, ctx) {
-        ConcreteValue::Ref(ptr) => ptr as i64,
-        ConcreteValue::Null
-        | ConcreteValue::Int(_)
-        | ConcreteValue::Float(_)
-        | ConcreteValue::Bool(_) => 0,
-    };
     let (fdescr, adescr) = vable_array_descrs_from_jitcode(code, op, 1, 3, ctx)?;
     let cpu = crate::pyre_cpu::shared();
     let result = with_replace_frames(ctx, |ctx| {
         let nonstandard = walker_nonstandard_virtualizable(ctx, op.pc, vable, &fdescr)?;
+        // Concrete struct pointer for the nonstandard ARRAYLEN_GC load.
+        // Read after the guard because recording it can move the frame, as
+        // `opimpl_getfield_gc_*` reads `box.getref_base()` after
+        // `_nonstandard_virtualizable`.
+        let vable_struct_ptr = match read_ref_reg_concrete(code, op, 0, ctx) {
+            ConcreteValue::Ref(ptr) => ptr as i64,
+            ConcreteValue::Null
+            | ConcreteValue::Int(_)
+            | ConcreteValue::Float(_)
+            | ConcreteValue::Bool(_) => 0,
+        };
         Ok(ctx.trace_ctx.vable_arraylen_vable_checked(
             nonstandard,
             cpu.as_ref(),

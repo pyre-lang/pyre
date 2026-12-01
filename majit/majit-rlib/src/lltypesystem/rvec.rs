@@ -237,6 +237,21 @@ pub fn ll_slice_len_slot_take(slot: usize) -> usize {
     length
 }
 
+/// The callee side: store a fat-dyn metadata word (`two_word_fat_struct`
+/// item 1; `rclass.py` `ClassRepr.getvtable`) into the caller's slot.
+/// The slot is the same raw word `ll_slice_len_slot_new` allocates.
+pub fn ll_dyn_meta_slot_store(slot: usize, meta: i64) {
+    raw_write_ptr(slot, meta as usize)
+}
+
+/// The caller side: read the fat-dyn metadata word and free the slot at
+/// the end of its scope, which is this read.
+pub fn ll_dyn_meta_slot_take(slot: usize) -> i64 {
+    let meta = raw_read_ptr(slot);
+    raw_free(slot);
+    meta as i64
+}
+
 // ── raw item buffer of an array borrowed as a slice ─────────────────────
 
 /// `lltype.free(buf, flavor='raw')` of an `ll_slice_buffer_new_*` buffer when
@@ -1978,6 +1993,10 @@ mod tests {
         let slot = ll_slice_len_slot_new();
         ll_slice_len_slot_store(slot, 17);
         assert_eq!(ll_slice_len_slot_take(slot), 17);
+
+        let slot = ll_slice_len_slot_new();
+        ll_dyn_meta_slot_store(slot, 17);
+        assert_eq!(ll_dyn_meta_slot_take(slot), 17);
     }
 
     #[test]

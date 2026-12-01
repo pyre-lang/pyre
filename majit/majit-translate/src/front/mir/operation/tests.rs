@@ -493,6 +493,135 @@ fn restore_offset_pointer_type_keeps_ccharp_for_gc_entry() {
     );
 }
 
+/// `<*mut DICTENTRY>::add` (`rordereddict.py` `get_ll_dict` /
+/// `lltype.py` `direct_ptradd`) stamps `CArrayPtr` of the named ITEM
+/// STRUCT so `SomePtr.getattr` sees `key` / `f_valid` / `value` /
+/// `f_hash`. A struct that is not that ITEM keeps the size-based item.
+#[test]
+fn ptradd_over_gcarray_item_struct_keeps_the_named_item() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::codewriter::call::{StructLayout, StructLayoutTable};
+    use crate::front::StructFieldRegistry;
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+
+    let mut reg = StructFieldRegistry::default();
+    reg.fields.insert(
+        "rordereddict_entries::GcEntries".to_string(),
+        vec![
+            ("length".to_string(), "usize".to_string()),
+            (
+                "items".to_string(),
+                "[rordereddict_entries::Entry<??TypeVar#0,??TypeVar#1>;0]".to_string(),
+            ),
+        ],
+    );
+    reg.fields.insert(
+        "rordereddict_entries::Entry".to_string(),
+        vec![
+            ("key".to_string(), "??TypeVar#0".to_string()),
+            ("f_valid".to_string(), "bool".to_string()),
+            ("value".to_string(), "??TypeVar#1".to_string()),
+            ("f_hash".to_string(), "u64".to_string()),
+        ],
+    );
+    reg.fields.insert(
+        "storage::Meta".to_string(),
+        vec![("n".to_string(), "i64".to_string())],
+    );
+    reg.note_declared_gc_name("rordereddict_entries::GcEntries");
+
+    let spelling = "rordereddict_entries::Entry<i64,*mut u8>";
+    let item = crate::front::mir::gcarray_item_struct_lltype(&reg, spelling)
+        .expect("GcArray-item Entry is a named STRUCT");
+    let LowLevelType::Struct(st) = &item else {
+        panic!("item is Struct, got {item:?}");
+    };
+    assert_eq!(st._name, spelling);
+    assert!(
+        st._flds.get("f_hash").is_some()
+            && st._flds.get("key").is_some()
+            && st._flds.get("value").is_some()
+            && st._flds.get("f_valid").is_some(),
+        "DICTENTRY fields, got {:?}",
+        st._flds
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    let pointee_size = 32;
+    let layouts: StructLayoutTable = StructLayoutTable::default();
+    // Harvest keys `Entry<K,V>` by `from_canonical_spelling` before
+    // `register_struct_ids` (`register_ordereddict_entry_rows`).
+    let sid = majit_ir::descr::StructId::from_canonical_spelling(&st._name);
+    layouts.borrow_mut().insert(
+        sid,
+        Rc::new(StructLayout {
+            size: pointee_size as usize,
+            align: 8,
+            gckind: GcKind::Raw,
+            repr_transparent: false,
+            fields: vec![],
+            host: None,
+            ll_struct: RefCell::new(None),
+            ll_struct_by_args: RefCell::new(std::collections::HashMap::new()),
+        }),
+    );
+
+    let named = crate::front::mir::ptradd_item_lltype(
+        Some(&reg),
+        spelling,
+        spelling,
+        pointee_size,
+        &layouts,
+    );
+    match &named {
+        LowLevelType::Struct(named_st) => assert_eq!(named_st._name, spelling),
+        other => panic!("GcArray-item ptradd item is the named STRUCT, got {other:?}"),
+    }
+
+    let size_based = super::item_lltype_for_size(pointee_size);
+    let non_item = crate::front::mir::ptradd_item_lltype(
+        Some(&reg),
+        "storage::Meta",
+        "storage::Meta",
+        pointee_size,
+        &layouts,
+    );
+    assert_eq!(
+        non_item, size_based,
+        "a non-item struct keeps the size-based item"
+    );
+
+    let mut graph = FunctionGraph::new("test");
+    let bb = graph.startblock;
+    let ptr = graph
+        .push_op_var(bb, OpKind::ConstRefAddr(0x1000), true)
+        .expect("pointer value");
+    let count = graph
+        .push_op_var(bb, OpKind::ConstInt(1), true)
+        .expect("count");
+    let ptradd = super::push_direct_ptradd(&mut graph, bb, ptr, count, &named);
+    let expected = super::lltype_for_direct_ptradd_pointer(None, &named);
+    assert_eq!(
+        ptradd.concretetype().as_ref(),
+        Some(&expected),
+        "direct_ptradd of a STRUCT item is CArrayPtr(Struct)"
+    );
+    match ptradd.concretetype().as_ref() {
+        Some(LowLevelType::Ptr(p)) => match &p.TO {
+            PtrTarget::Array(arr) => match &arr.OF {
+                LowLevelType::Struct(of) => assert_eq!(of._name, spelling),
+                other => panic!("CArrayPtr item is Struct, got {other:?}"),
+            },
+            other => panic!("direct_ptradd result is Ptr(Array), got {other:?}"),
+        },
+        other => panic!("direct_ptradd result is a pointer, got {other:?}"),
+    }
+}
+
 fn two_arg_cast_int_to_ptr_type(
     graph: &FunctionGraph,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {

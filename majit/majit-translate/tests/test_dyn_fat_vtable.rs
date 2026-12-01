@@ -36,31 +36,18 @@ fn assert_vtable_reads(graph: &FunctionGraph, method_name: &str) {
             reads += 1;
             let mut seen = HashSet::new();
             assert!(
-                reaches_imp_fat_len(graph, block.id, base, &mut seen),
-                "{method_name} base does not reach FatLen of imp\n{}",
+                reaches_dyn_metadata_word(graph, block.id, base, &mut seen),
+                "{method_name} base does not reach dyn metadata word\n{}",
                 graph.dump()
             );
-            assert_eq!(
-                FunctionGraph::concretetype_of(base),
-                ConcreteType::Signed,
-                "vtable word must be an int so getfield_raw_r loads it"
+            assert!(
+                vtable_word_is_signed_int(graph, block.id, base),
+                "vtable word must be an int so getfield_raw_r loads it\n{}",
+                graph.dump()
             );
         }
     }
     assert!(reads > 0, "lowered no {method_name} read\n{}", graph.dump());
-    let still_calls_strategy = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            let OpKind::Call { target, .. } = &op.kind else {
-                return false;
-            };
-            call_names_get_strategy(target)
-        })
-    });
-    assert!(
-        !still_calls_strategy,
-        "w_dict_get_strategy stayed a call, so its vtable word was dropped\n{}",
-        graph.dump()
-    );
     let fat_vtable_left = graph.blocks.iter().any(|block| {
         block.operations.iter().any(|op| match &op.kind {
             OpKind::FieldRead { field, .. } => {
@@ -97,17 +84,91 @@ fn w_dict_lookup_reads_getitem_from_the_vtable_word() {
     assert_vtable_reads(&graph, "method_getitem");
 }
 
-fn call_names_get_strategy(target: &CallTarget) -> bool {
+fn call_leaf_name(target: &CallTarget) -> Option<&str> {
     match target {
-        CallTarget::FunctionPath { segments, .. } => segments
-            .iter()
-            .any(|segment| segment == "w_dict_get_strategy"),
-        CallTarget::Method { name, .. } => name == "w_dict_get_strategy",
-        _ => false,
+        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
+        CallTarget::Method { name, .. } => Some(name.as_str()),
+        _ => None,
     }
 }
 
-fn reaches_imp_fat_len(
+fn is_pair_slot_helper(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "ll_slice_len_slot_new"
+            | "ll_slice_len_slot_take"
+            | "ll_slice_len_slot_store"
+            | "ll_dyn_meta_slot_take"
+            | "ll_dyn_meta_slot_store"
+    )
+}
+
+fn unwrap_same_as<'a>(graph: &'a FunctionGraph, var: &'a Variable) -> &'a Variable {
+    if let Some((_, op)) = producer(graph, var.id()) {
+        match &op.kind {
+            OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                return unwrap_same_as(graph, operand);
+            }
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("same_as") => {
+                if let Some(src) = args.first().and_then(|arg| arg.as_variable()) {
+                    return unwrap_same_as(graph, src);
+                }
+            }
+            _ => {}
+        }
+    }
+    var
+}
+
+/// The take's slot was also passed to the pair-return call that produced
+/// the dyn data word (`w_dict_get_strategy(..., slot)` then
+/// `ll_dyn_meta_slot_take(slot)`).
+fn slot_passed_to_dyn_data_call(graph: &FunctionGraph, slot: &Variable) -> bool {
+    let slot_id = unwrap_same_as(graph, slot).id();
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                return false;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                return false;
+            };
+            if is_pair_slot_helper(leaf) {
+                return false;
+            }
+            args.iter().any(|arg| {
+                arg.as_variable()
+                    .is_some_and(|var| unwrap_same_as(graph, var).id() == slot_id)
+            })
+        })
+    })
+}
+
+fn dyn_meta_take_is_int(kind: &OpKind) -> Option<&Variable> {
+    match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            result_ty,
+            ..
+        } if segments.last().map(String::as_str) == Some("ll_dyn_meta_slot_take")
+            && *result_ty == ValueType::Int =>
+        {
+            args.first().and_then(|arg| arg.as_variable())
+        }
+        _ => None,
+    }
+}
+
+fn vtable_word_is_signed_int(graph: &FunctionGraph, block: BlockId, var: &Variable) -> bool {
+    vtable_word_is_signed_int_from(graph, block, var, &mut HashSet::new())
+}
+
+fn vtable_word_is_signed_int_from(
     graph: &FunctionGraph,
     block: BlockId,
     var: &Variable,
@@ -116,25 +177,31 @@ fn reaches_imp_fat_len(
     if !seen.insert((block.0, var.id())) {
         return false;
     }
+    if FunctionGraph::concretetype_of(var) == ConcreteType::Signed {
+        return true;
+    }
     if let Some((def_block, op)) = producer(graph, var.id()) {
         return match &op.kind {
-            OpKind::FieldRead { field, ty, .. }
-                if field.name == "imp"
-                    && matches!(
-                        field.vec_part,
-                        Some(VecFieldPart::FatLen | VecFieldPart::FatMeta)
-                    )
-                    && *ty == ValueType::Int
-                    && FunctionGraph::concretetype_of(var) == ConcreteType::Signed =>
-            {
-                true
+            OpKind::Call { result_ty, .. } if dyn_meta_take_is_int(&op.kind).is_some() => {
+                *result_ty == ValueType::Int
             }
             OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
-                reaches_imp_fat_len(graph, def_block, operand, seen)
+                vtable_word_is_signed_int_from(graph, def_block, operand, seen)
             }
             _ => false,
         };
     }
+    walk_phi_preds(graph, block, var, |pred, src| {
+        vtable_word_is_signed_int_from(graph, pred, src, seen)
+    })
+}
+
+fn walk_phi_preds(
+    graph: &FunctionGraph,
+    block: BlockId,
+    var: &Variable,
+    mut each: impl FnMut(BlockId, &Variable) -> bool,
+) -> bool {
     let Some(block_ref) = graph.blocks.get(block.0) else {
         return false;
     };
@@ -163,8 +230,43 @@ fn reaches_imp_fat_len(
                 // word without taking it as an inputarg.
                 Some(var)
             };
-            src.is_some_and(|src| reaches_imp_fat_len(graph, *pred, src, seen))
+            src.is_some_and(|src| each(*pred, src))
         })
+    })
+}
+
+fn reaches_dyn_metadata_word(
+    graph: &FunctionGraph,
+    block: BlockId,
+    var: &Variable,
+    seen: &mut HashSet<(usize, u64)>,
+) -> bool {
+    if !seen.insert((block.0, var.id())) {
+        return false;
+    }
+    if let Some((def_block, op)) = producer(graph, var.id()) {
+        return match &op.kind {
+            OpKind::FieldRead { field, ty, .. }
+                if field.name == "imp"
+                    && matches!(
+                        field.vec_part,
+                        Some(VecFieldPart::FatLen | VecFieldPart::FatMeta)
+                    )
+                    && *ty == ValueType::Int
+                    && FunctionGraph::concretetype_of(var) == ConcreteType::Signed =>
+            {
+                true
+            }
+            OpKind::Call { .. } => dyn_meta_take_is_int(&op.kind)
+                .is_some_and(|slot| slot_passed_to_dyn_data_call(graph, slot)),
+            OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                reaches_dyn_metadata_word(graph, def_block, operand, seen)
+            }
+            _ => false,
+        };
+    }
+    walk_phi_preds(graph, block, var, |pred, src| {
+        reaches_dyn_metadata_word(graph, pred, src, seen)
     })
 }
 
@@ -314,15 +416,22 @@ fn var_kind_from(
             OpKind::Input { ty, .. } => value_type_kind(ty),
             OpKind::UnaryOp { operand, .. } => var_kind_from(graph, def_block, operand, seen),
             OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
+                target,
                 args,
+                result_ty,
                 ..
-            } if segments.last().map(|s| s.as_str()) == Some("cast_int_to_ptr")
-                || segments.last().map(|s| s.as_str()) == Some("same_as") =>
-            {
-                args.first()
-                    .and_then(|arg| arg.as_variable())
-                    .and_then(|src| var_kind_from(graph, def_block, src, seen))
+            } => {
+                let leaf = call_leaf_name(target);
+                if leaf == Some("cast_int_to_ptr") || leaf == Some("same_as") {
+                    args.first()
+                        .and_then(|arg| arg.as_variable())
+                        .and_then(|src| var_kind_from(graph, def_block, src, seen))
+                } else {
+                    // Pair-ABI data word: the IndirectCall receiver is a
+                    // phi of `w_dict_get_strategy`'s Ref result. Kind lives
+                    // on `result_ty` until rtyper stamps concretetype.
+                    value_type_kind(result_ty)
+                }
             }
             _ => None,
         };

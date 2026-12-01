@@ -299,9 +299,6 @@ impl<'a> NumberStringParser<'a> {
         max_str_digits: i64,
         disallow_whitespace_after_sign: bool,
     ) -> Result<Self, RBigIntError> {
-        if !s.is_ascii() {
-            return Err(RBigIntError::ParseString);
-        }
         let mut parser = Self {
             s,
             start,
@@ -346,13 +343,12 @@ impl<'a> NumberStringParser<'a> {
             } else {
                 parsed_base = 10;
             }
-        } else if !(2..=36).contains(&parsed_base) {
+        } else if parsed_base < 2 || parsed_base > 36 {
             return Err(RBigIntError::InvalidBase);
         }
         parser.base = parsed_base;
 
-        // This check intentionally precedes base-prefix removal.  It permits
-        // the CPython-compatible `0x_1`, but rejects `_1`.
+        // Leading underscores are not allowed
         if parser._startswith1(b'_') {
             return Err(RBigIntError::ParseString);
         }
@@ -370,10 +366,8 @@ impl<'a> NumberStringParser<'a> {
         }
         parser.i = parser.start;
         if max_str_digits > 0 {
-            // Keep the upstream count over `self.s`, not merely the active
-            // slice.  NumberStringParser does this before consuming digits.
-            let length =
-                parser.end - parser.start - s.bytes().filter(|&c| c == b'_').count() as i64;
+            // NumberStringParser.__init__: length = end - start - self.s.count('_')
+            let length = parser.end - parser.start - count_underscores(s.as_bytes());
             if length > max_str_digits {
                 return Err(RBigIntError::MaxStrDigits);
             }
@@ -394,13 +388,18 @@ impl<'a> NumberStringParser<'a> {
     }
 
     fn _strip_spaces(&mut self) {
-        let bytes = self.s.as_bytes();
-        while self.start < self.end && is_parser_space(bytes[self.start as usize]) {
-            self.start += 1;
+        let mut p = self.start;
+        let mut q = self.end;
+        let s = self.s.as_bytes();
+        while p < q && is_parser_space(s[p as usize]) {
+            p += 1;
         }
-        while self.start < self.end && is_parser_space(bytes[(self.end - 1) as usize]) {
-            self.end -= 1;
+        while p < q && is_parser_space(s[(q - 1) as usize]) {
+            q -= 1;
         }
+        debug_assert!(q >= p);
+        self.start = p;
+        self.end = q;
     }
 
     pub fn rewind(&mut self) {
@@ -408,40 +407,53 @@ impl<'a> NumberStringParser<'a> {
     }
 
     pub fn next_digit(&mut self) -> Result<i64, RBigIntError> {
-        if self.i >= self.end {
-            return Ok(-1);
-        }
-        let bytes = self.s.as_bytes();
-        let mut c = bytes[self.i as usize];
-        if self.allow_underscores && c == b'_' {
-            self.i += 1;
-            if self.i >= self.end {
+        if self.i < self.end {
+            let bytes = self.s.as_bytes();
+            let mut c = bytes[self.i as usize];
+            if self.allow_underscores && c == b'_' {
+                self.i += 1;
+                if self.i >= self.end {
+                    return Err(RBigIntError::ParseString);
+                }
+                c = bytes[self.i as usize];
+            }
+            let mut digit = c as i64;
+            if c >= b'0' && c <= b'9' {
+                digit -= b'0' as i64;
+            } else if c >= b'A' && c <= b'Z' {
+                digit = (digit - b'A' as i64) + 10;
+            } else if c >= b'a' && c <= b'z' {
+                digit = (digit - b'a' as i64) + 10;
+            } else {
                 return Err(RBigIntError::ParseString);
             }
-            c = bytes[self.i as usize];
+            if digit >= self.base {
+                return Err(RBigIntError::ParseString);
+            }
+            self.i += 1;
+            Ok(digit)
+        } else {
+            Ok(-1)
         }
-        let digit = ascii_digit(c).ok_or(RBigIntError::ParseString)?;
-        if digit >= self.base {
-            return Err(RBigIntError::ParseString);
-        }
-        self.i += 1;
-        Ok(digit)
     }
 
     fn _all_digits10(&mut self) -> Result<(Cow<'a, str>, i64, i64), RBigIntError> {
-        for index in self.start..self.end {
-            let c = self.s.as_bytes()[index as usize];
-            if !c.is_ascii_digit() {
+        let bytes = self.s.as_bytes();
+        let mut index = self.start;
+        let mut found_underscore = false;
+        while index < self.end {
+            let c = bytes[index as usize];
+            if !(c >= b'0' && c <= b'9') {
                 if c == b'_' && self.allow_underscores {
+                    found_underscore = true;
                     break;
+                } else {
+                    return Err(RBigIntError::ParseString);
                 }
-                return Err(RBigIntError::ParseString);
             }
+            index += 1;
         }
-        if self.s.as_bytes()[self.start as usize..self.end as usize]
-            .iter()
-            .all(u8::is_ascii_digit)
-        {
+        if !found_underscore {
             return Ok((Cow::Borrowed(self.s), self.start, self.end));
         }
 
@@ -462,38 +474,51 @@ impl<'a> NumberStringParser<'a> {
     }
 
     pub fn prev_digit(&mut self) -> Result<i64, RBigIntError> {
-        if self.i <= self.start {
+        let mut i = self.i - 1;
+        if i < self.start {
             return Err(RBigIntError::ParseString);
         }
-        self.i -= 1;
-        let mut c = self.s.as_bytes()[self.i as usize];
+        self.i = i;
+        let bytes = self.s.as_bytes();
+        let mut c = bytes[i as usize];
         if self.allow_underscores && c == b'_' {
-            if self.i == 0 {
+            i = self.i - 1;
+            if i < 0 {
                 return Err(RBigIntError::ParseString);
             }
-            self.i -= 1;
-            c = self.s.as_bytes()[self.i as usize];
+            self.i = i;
+            c = bytes[i as usize];
         }
-        ascii_digit(c).ok_or(RBigIntError::ParseString)
+        let mut digit = c as i64;
+        if c >= b'0' && c <= b'9' {
+            digit -= b'0' as i64;
+        } else if c >= b'A' && c <= b'Z' {
+            digit = (digit - b'A' as i64) + 10;
+        } else if c >= b'a' && c <= b'z' {
+            digit = (digit - b'a' as i64) + 10;
+        } else {
+            return Err(RBigIntError::ParseString);
+        }
+        Ok(digit)
     }
 }
 
 #[inline]
 const fn is_parser_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\x0c' | b'\n' | b'\r' | b'\t' | b'\x0b')
+    c == b' ' || c == b'\x0c' || c == b'\n' || c == b'\r' || c == b'\t' || c == b'\x0b'
 }
 
-#[inline]
-const fn ascii_digit(c: u8) -> Option<i64> {
-    if c >= b'0' && c <= b'9' {
-        Some((c - b'0') as i64)
-    } else if c >= b'A' && c <= b'Z' {
-        Some((c - b'A') as i64 + 10)
-    } else if c >= b'a' && c <= b'z' {
-        Some((c - b'a') as i64 + 10)
-    } else {
-        None
+/// `str.count('_')` used by `NumberStringParser.__init__`.
+fn count_underscores(s: &[u8]) -> i64 {
+    let mut n = 0_i64;
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'_' {
+            n += 1;
+        }
+        i += 1;
     }
+    n
 }
 
 // The object is immutable after construction in every public operation.
@@ -5536,7 +5561,6 @@ fn _decimalstr_to_bigint(s: &str, start: i64, lim: i64) -> RBigInt {
     // Like upstream, this helper is only for a decimal string that has
     // already been parsed and validated. Validation belongs to
     // NumberStringParser, not this arithmetic graph.
-    debug_assert!(s.is_ascii());
     debug_assert!(start < lim && lim <= s.len() as i64);
     let bytes = s.as_bytes();
     let mut p = start;
@@ -5554,7 +5578,6 @@ fn _decimalstr_to_bigint(s: &str, start: i64, lim: i64) -> RBigInt {
     let mut dig = 0_i64;
     while p < lim {
         let c = bytes[p as usize];
-        debug_assert!(c.is_ascii_digit());
         dig = dig * 10 + (c - b'0') as i64;
         p += 1;
         tens *= 10;
@@ -5623,14 +5646,26 @@ impl FivePowCache {
     }
 
     fn get(&self, key: i64) -> Option<RBigInt> {
-        self.entries
-            .iter()
-            .find(|(candidate, _)| *candidate == key)
-            .map(|(_, value)| value.translated_alias())
+        let mut i = 0;
+        while i < self.entries.len() {
+            let (candidate, value) = &self.entries[i];
+            if *candidate == key {
+                return Some(value.translated_alias());
+            }
+            i += 1;
+        }
+        None
     }
 
     fn contains(&self, key: i64) -> bool {
-        self.entries.iter().any(|(candidate, _)| *candidate == key)
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].0 == key {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     fn insert(&mut self, key: i64, value: RBigInt) {
@@ -5724,7 +5759,8 @@ fn parse_string_from_binary_base(
     let mut accum = 0_u128;
     let mut bits_in_accum = 0_i64;
     let mut pdigit = 0_i64;
-    for _ in 0..n {
+    let mut i = 0_i64;
+    while i < n {
         let k = parser.prev_digit()? as u128;
         accum |= k << bits_in_accum as u32;
         bits_in_accum += bits_per_char;
@@ -5735,6 +5771,7 @@ fn parse_string_from_binary_base(
             accum >>= SHIFT;
             bits_in_accum -= SHIFT;
         }
+        i += 1;
     }
     if bits_in_accum != 0 {
         z.setdigit_uwidedigit(pdigit, accum);
