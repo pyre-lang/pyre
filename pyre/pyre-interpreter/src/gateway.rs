@@ -1166,19 +1166,28 @@ pub fn with_module(module: &'static str, func: PyObjectRef) -> PyObjectRef {
 /// Allocate a `BuiltinCode` carrying an argument `Signature`.  The
 /// signature is leaked to `'static` so the raw pointer stored on the
 /// object has no Drop obligation, matching the `func`/`name` convention.
-/// `fast_natural_arity` is `HOPELESS`: a builtin with a declared
-/// signature takes the keyword-binding slow path, not the fixed-arity
-/// fast path.  Callers that need both (a matching positional slice on
-/// `fastcall_N`, keywords through `parse_obj`) pass an explicit arity
-/// through [`builtin_code_new_full`].
+/// `BuiltinCode.__init__`'s speed hack: a signature of at most four
+/// positional arguments with no `*args`, `**kwargs` or keyword-only
+/// arguments also records that count as `fast_natural_arity`
+/// (`BuiltinCode0`..`BuiltinCode4`), so an exact positional call takes
+/// `fastcall_N`.  Any other call still binds through the signature.
 pub fn builtin_code_new_with_signature(
     name: &'static str,
     func: BuiltinCodeFn,
     docstring: Option<&'static str>,
     signature: Signature,
 ) -> PyObjectRef {
+    let arity = if signature.has_vararg()
+        || signature.has_kwarg()
+        || signature.num_kwonlyargnames() > 0
+        || signature.num_argnames() > 4
+    {
+        HOPELESS
+    } else {
+        signature.num_argnames() as u16
+    };
     let sig: *const Signature = Box::into_raw(Box::new(signature));
-    builtin_code_new_full(name, func, docstring, HOPELESS, sig)
+    builtin_code_new_full(name, func, docstring, arity, sig)
 }
 
 /// Check if an object is a built-in function.
