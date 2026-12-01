@@ -997,175 +997,23 @@ fn interior_malloc_results(graph: &FunctionGraph) -> HashSet<Variable> {
         .collect()
 }
 
-/// Forward `getfield` of Interior.ptr / Interior.index to the matching
-/// `setfield` (`jtransform.py` `getinteriorfield` / `setinteriorfield`
-/// read the array and index directly). A wrapper field is forwarded only
-/// from its unique write, in the same block, and only to a later read.
-/// Then `remove_simple_mallocs` / `remove_dead_aggregates` and
-/// `simplify.transform_dead_op_vars` (`prune_dead_phis`).
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
-fn forward_interior_field_reads(graph: &mut FunctionGraph) {
-    let interiors = interior_malloc_results(graph);
-    if interiors.is_empty() {
-        return;
-    }
-    let mut stored: HashMap<(Variable, String), Option<(crate::model::BlockId, usize, Variable)>> =
-        HashMap::new();
-    for block in graph.iter_blocks() {
-        let block_id = block.id;
-        for (op_index, op) in block.operations.iter().enumerate() {
-            let OpKind::FieldWrite {
-                base, field, value, ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            if !interiors.contains(base) || !is_interior_wrapper_field(field) {
-                continue;
-            }
-            let key = (base.clone(), field.name.clone());
-            if stored.contains_key(&key) {
-                stored.insert(key, None);
-            } else {
-                stored.insert(
-                    key,
-                    value
-                        .as_variable()
-                        .cloned()
-                        .map(|var| (block_id, op_index, var)),
-                );
-            }
-        }
-    }
-    let mut aliases: HashMap<Variable, Variable> = HashMap::new();
-    for block in graph.iter_blocks() {
-        let block_id = block.id;
-        for (op_index, op) in block.operations.iter().enumerate() {
-            let (OpKind::FieldRead { base, field, .. }, Some(result)) =
-                (&op.kind, op.result.as_ref())
-            else {
-                continue;
-            };
-            if !is_interior_wrapper_field(field) {
-                continue;
-            }
-            let Some(Some((write_block, write_index, src))) =
-                stored.get(&(base.clone(), field.name.clone()))
-            else {
-                continue;
-            };
-            if block_id == *write_block && op_index > *write_index {
-                aliases.insert(result.clone(), src.clone());
-            }
-        }
-    }
-    if aliases.is_empty() {
-        return;
-    }
-    remap_graph_uses(graph, &|var| resolve_alias(var, &aliases));
-    let forwarded: HashSet<Variable> = aliases.keys().cloned().collect();
-    let block_ids: Vec<_> = graph.iter_blocks().map(|b| b.id).collect();
-    for id in block_ids {
-        graph.block_mut(id).operations.retain(|op| {
-            op.result
-                .as_ref()
-                .is_none_or(|result| !forwarded.contains(result))
-        });
-    }
-}
-
-#[expect(
-    clippy::mutable_key_type,
-    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
-)]
-fn drop_dead_interior_mallocs(graph: &mut FunctionGraph) {
-    let interiors = interior_malloc_results(graph);
-    if interiors.is_empty() {
-        return;
-    }
-    let mut real_read: HashSet<Variable> = HashSet::new();
-    for block in graph.iter_blocks() {
-        for op in &block.operations {
-            if let OpKind::FieldWrite { base, value, .. } = &op.kind
-                && interiors.contains(base)
-            {
-                if let Some(var) = value.as_variable() {
-                    real_read.insert(var.clone());
-                }
-                continue;
-            }
-            for var in crate::inline::op_variable_refs(&op.kind) {
-                real_read.insert(var);
-            }
-        }
-        match &block.exitswitch {
-            Some(ExitSwitch::Value(var)) => {
-                real_read.insert(var.clone());
-            }
-            Some(ExitSwitch::Fused { args, .. }) => {
-                for arg in args {
-                    real_read.insert(arg.clone());
-                }
-            }
-            Some(ExitSwitch::LastException) | None => {}
-        }
-        for link in &block.exits {
-            for arg in &link.args {
-                if let Some(var) = arg.as_variable() {
-                    real_read.insert(var.clone());
-                }
-            }
-            if let Some(arg) = &link.last_exception
-                && let Some(var) = arg.as_variable()
-            {
-                real_read.insert(var.clone());
-            }
-            if let Some(arg) = &link.last_exc_value
-                && let Some(var) = arg.as_variable()
-            {
-                real_read.insert(var.clone());
-            }
-        }
-        if block.exits.is_empty() {
-            for iarg in &block.inputargs {
-                real_read.insert(iarg.clone());
-            }
-        }
-    }
-    let dead: HashSet<Variable> = interiors
-        .into_iter()
-        .filter(|var| !real_read.contains(var))
-        .collect();
-    if dead.is_empty() {
-        return;
-    }
-    let block_ids: Vec<_> = graph.iter_blocks().map(|b| b.id).collect();
-    for id in block_ids {
-        graph.block_mut(id).operations.retain(|op| {
-            if op
-                .result
-                .as_ref()
-                .is_some_and(|result| dead.contains(result))
-            {
-                return false;
-            }
-            if let OpKind::FieldWrite { base, .. } = &op.kind
-                && dead.contains(base)
-            {
-                return false;
-            }
-            true
-        });
-    }
-}
-
-fn cleanup_virtual_interior_mallocs(graph: &mut FunctionGraph) {
+/// `malloc.py remove_simple_mallocs` / leftover `removenoops.remove_same_as`
+/// (`malloc.py remove_mallocs`). Wrapper `getfield` of Interior.ptr /
+/// Interior.index becomes the SSA values last stored (or the field's
+/// zero default); the Interior malloc is dropped when it does not escape.
+fn cleanup_virtual_interior_mallocs(
+    graph: &mut FunctionGraph,
+    layout: &dyn Fn(&str) -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+) {
     remove_same_as_ops(graph);
-    forward_interior_field_reads(graph);
-    drop_dead_interior_mallocs(graph);
+    // `malloc.py remove_mallocs`: when mallocs were removed, drop the typical
+    // leftovers with `removenoops.remove_same_as` and
+    // `simplify.eliminate_empty_blocks`; the codewriter's later
+    // `transform_dead_op_vars` is the third step.
+    if crate::translator::backendopt::malloc::remove_simple_mallocs(graph, layout) > 0 {
+        remove_same_as_ops(graph);
+        crate::model::eliminate_empty_blocks(graph);
+    }
 }
 
 /// Replace Interior-typed element `getitem` with malloc + `setfield`
@@ -1178,12 +1026,16 @@ pub(crate) fn rewrite_store_through_ptr(
     graph: &mut FunctionGraph,
     value_to_var: &LegacyToTyped,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
+    struct_layout: &dyn Fn(
+        &str,
+    )
+        -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
 ) {
     rewrite_interior_getitem_producers(graph, value_to_var);
     rewrite_block_stores(graph, value_to_var, struct_is_repr_transparent);
     identity_exposes_after_stores(graph);
     reject_leftover_interior_ops(graph);
-    cleanup_virtual_interior_mallocs(graph);
+    cleanup_virtual_interior_mallocs(graph, struct_layout);
 }
 
 #[cfg(test)]
@@ -1265,7 +1117,7 @@ mod tests {
         let (mut graph, ptr, _value) = store_through_graph(Some(annotation));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
     }
 
     #[test]
@@ -1273,7 +1125,7 @@ mod tests {
         let (mut graph, ptr, _value) = store_through_graph(Some(leaf_interior_ptr_annotation()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1356,7 +1208,7 @@ mod tests {
             load_through_graph(leaf_interior_ptr_annotation(), Some(signed_word_descr()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1378,7 +1230,7 @@ mod tests {
         let (mut graph, ptr) = load_through_graph(leaf_interior_ptr_annotation(), None);
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1411,7 +1263,7 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&result, ConcreteType::Void);
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
         assert!(graph.iter_block_ops().all(|(_, op)| !matches!(
             op.kind,
             OpKind::LoadThroughPtr { .. }
@@ -1429,7 +1281,7 @@ mod tests {
         );
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
         let loads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1503,7 +1355,7 @@ mod tests {
         *ptr.annotation.borrow_mut() = Some(Rc::new(integer_address_annotation_value()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
         let stores: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1682,7 +1534,7 @@ mod tests {
         let mut value_to_var = HashMap::new();
         value_to_var.insert(elem.clone(), elem.clone());
         value_to_var.insert(exposed.clone(), exposed.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
 
         let ops: Vec<_> = graph
             .iter_block_ops()
@@ -1786,7 +1638,7 @@ mod tests {
 
         let mut value_to_var = HashMap::new();
         value_to_var.insert(elem.clone(), elem.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
 
         let ops: Vec<_> = graph.iter_block_ops().map(|(_, op)| op).collect();
         let dump: Vec<_> = ops.iter().map(|op| format!("{:?}", op.kind)).collect();
@@ -1886,7 +1738,7 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(key));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1968,7 +1820,7 @@ mod tests {
             false,
         );
         graph.set_return(entry, None);
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -2050,7 +1902,7 @@ mod tests {
             false,
         );
         graph.set_return(entry, None);
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -2152,7 +2004,7 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(inner_read));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
     }
 
     fn one_field_key_struct() -> Struct {
@@ -2226,7 +2078,12 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(key));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), struct_is_repr_transparent);
+        rewrite_store_through_ptr(
+            &mut graph,
+            &HashMap::new(),
+            struct_is_repr_transparent,
+            &|_| None,
+        );
         graph
     }
 
@@ -2300,7 +2157,7 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(read));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -2376,7 +2233,7 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(r0));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
         let ops: Vec<_> = graph
             .iter_block_ops()
             .map(|(_, op)| format!("{:?}", op.kind))
@@ -2394,166 +2251,6 @@ mod tests {
                     if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
             )),
             "FieldRead Interior.ptr stays; ops={ops:?}"
-        );
-    }
-
-    #[test]
-    fn interior_field_read_before_write_is_not_forwarded() {
-        use crate::model::FieldDescriptor;
-
-        let mut graph = FunctionGraph::new("read_before_write");
-        let entry = graph.startblock;
-        let a = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "a".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_inputarg_var(entry, a.clone());
-        let interior = graph
-            .push_op_var(
-                entry,
-                OpKind::New {
-                    owner: "Interior".into(),
-                    owner_id: None,
-                },
-                true,
-            )
-            .unwrap();
-        stamp_interior_concretetype(&interior);
-        let r0 = graph
-            .push_op_var(
-                entry,
-                OpKind::FieldRead {
-                    base: interior.clone(),
-                    field: FieldDescriptor::new("ptr", Some("Interior".into())),
-                    ty: ValueType::Ref(None),
-                    pure: false,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_op_var(
-            entry,
-            OpKind::FieldWrite {
-                base: interior,
-                field: FieldDescriptor::new("ptr", Some("Interior".into())),
-                value: LinkArg::Value(a),
-                ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(entry, Some(r0.clone()));
-        super::forward_interior_field_reads(&mut graph);
-        assert!(
-            graph.iter_block_ops().any(|(_, op)| {
-                op.result.as_ref() == Some(&r0)
-                    && matches!(
-                        &op.kind,
-                        OpKind::FieldRead { field, .. }
-                            if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
-                    )
-            }),
-            "FieldRead before the write stays; ops={:?}",
-            graph
-                .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn interior_field_written_twice_is_not_forwarded() {
-        use crate::model::FieldDescriptor;
-
-        let mut graph = FunctionGraph::new("index_written_twice");
-        let entry = graph.startblock;
-        let i0 = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "i0".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        let i1 = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "i1".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_inputarg_var(entry, i0.clone());
-        graph.push_inputarg_var(entry, i1.clone());
-        let interior = graph
-            .push_op_var(
-                entry,
-                OpKind::New {
-                    owner: "Interior".into(),
-                    owner_id: None,
-                },
-                true,
-            )
-            .unwrap();
-        stamp_interior_concretetype(&interior);
-        let write = |graph: &mut FunctionGraph, value: Variable| {
-            graph.push_op_var(
-                entry,
-                OpKind::FieldWrite {
-                    base: interior.clone(),
-                    field: FieldDescriptor::new("index", Some("Interior".into())),
-                    value: LinkArg::Value(value),
-                    ty: ValueType::Int,
-                },
-                false,
-            )
-        };
-        write(&mut graph, i0);
-        write(&mut graph, i1);
-        let r0 = graph
-            .push_op_var(
-                entry,
-                OpKind::FieldRead {
-                    base: interior,
-                    field: FieldDescriptor::new("index", Some("Interior".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(r0.clone()));
-        super::forward_interior_field_reads(&mut graph);
-        assert!(
-            graph.iter_block_ops().any(|(_, op)| {
-                op.result.as_ref() == Some(&r0)
-                    && matches!(
-                        &op.kind,
-                        OpKind::FieldRead { field, .. }
-                            if field.name == "index"
-                                && field.owner_root.as_deref() == Some("Interior")
-                    )
-            }),
-            "FieldRead after two writes stays; ops={:?}",
-            graph
-                .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
         );
     }
 }
