@@ -7299,9 +7299,12 @@ impl<'a> Transformer<'a> {
                 self.abort_unwired_ref_result(op.result.clone())
             }
             // Leftover `str` of a Ref that is not rstr `STR`. A rust-heap
-            // `String` copies into `STR` (`Repr.rtype_str` of a non-STR
-            // layout); any other leftover Ref would assemble as the
-            // unwired `int_str/r>r`.
+            // `String` copies into `STR` (`rmodel.py Repr.rtype_str` of a
+            // non-STR layout); any other leftover Ref would assemble as the
+            // unwired `int_str/r>r`. The residual descr is one `Ref`
+            // (`*const String`, one `ResidualSlot`) — not a fat pointer.
+            // `rstr.py AbstractStringRepr.ll_str` is identity for
+            // `Ptr(STR)`; that arm runs first (`operand_is_rstr_str`).
             OpKind::UnaryOp {
                 op: unop_name,
                 operand,
@@ -29517,10 +29520,38 @@ mod tests {
                 assert!(args_f.is_empty());
                 assert_eq!(*result_kind, 'r');
                 assert!(indirect_targets.is_none());
+                assert_eq!(
+                    descriptor.arg_types().len(),
+                    1,
+                    "one ResidualSlot (*const String), not a fat pointer: {descriptor:?}"
+                );
             }
             other => panic!("expected CallResidual, got {other:?}"),
         }
         assert!(matches!(ops[3].kind, OpKind::Live { .. }));
+    }
+
+    /// `rstr.py AbstractStringRepr.ll_str`: `str` of a `Ptr(STR)` is
+    /// identity even when the SSA `ValueType` still says rust-heap
+    /// `String`. The residual copy helper must not fire.
+    #[test]
+    fn transform_graph_str_of_strptr_stamped_rust_heap_string_is_identity() {
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        let (graph, s_var) = rust_string_str_graph();
+        s_var.set_concretetype(Some(STRPTR.clone()));
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config).transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
+            "Ptr(STR) ll_str is identity; no copy residual: {ops:?}",
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::UnaryOp { op: name, .. } if name == "str")),
+            "UnaryOp str of Ptr(STR) is rewritten away: {ops:?}",
+        );
     }
 
     #[test]

@@ -1,10 +1,13 @@
-//! A Rust-heap `String` is not rstr `STR`. `type_name_of` returns `string::String`.
-//! `getitem_slot`'s `format!("'{}' object is not subscriptable", …)` may
-//! collapse via `str(value)` then `add` of rstr `STR` pieces; the
-//! `type_name_of` result itself must not be an `add` operand.
+//! `type_name_of` is `to_string` of a string-family value
+//! (`rstr.py AbstractStringRepr.ll_str` identity), so the result is
+//! `Ptr(STR)` even though the rust signature is `String`.
+//! `getitem_slot`'s `format!("'{}' object is not subscriptable", …)`
+//! collapses via `str(value)` then `add` of rstr `STR` pieces; leftover
+//! `str` of that Call is identity, not `jit_ll_str_from_rust_string`.
 use crate::common;
 
 use common::{INTERPRETER_LLBC, load_llbc, lower_named_with_static_addrs};
+use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer};
 use majit_translate::model::{CallTarget, LinkArg, OpKind, ValueType};
 use majit_translate::{ErrorCarrierSpec, HostStaticAddrs};
 use std::collections::HashSet;
@@ -29,14 +32,13 @@ fn lower(name: &str) -> majit_translate::model::FunctionGraph {
 }
 
 #[test]
-fn type_name_of_returns_instance_string_not_rstr() {
+fn type_name_of_ll_str_identity_is_rstr() {
     let graph = lower("pyre_interpreter::error::type_name_of");
     assert!(
-        !graph.return_is_str,
-        "by-value String is not Ptr(STR): return_is_str={}",
+        graph.return_is_str,
+        "to_string of type_name_str is AbstractStringRepr.ll_str: return_is_str={}",
         graph.return_is_str
     );
-    assert_eq!(graph.return_class_root.as_deref(), Some("string::String"));
 }
 
 #[test]
@@ -102,8 +104,8 @@ fn getitem_slot_does_not_concat_rust_string_as_rstr() {
         }
     }
     assert!(
-        type_name_tys.iter().all(|ty| !matches!(ty, ValueType::Str)),
-        "type_name_of must not paint as Str: {type_name_tys:?}"
+        type_name_tys.iter().all(|ty| matches!(ty, ValueType::Str)),
+        "type_name_of yields Ptr(STR): {type_name_tys:?}"
     );
     assert_eq!(
         raw_string_adds, 0,
@@ -119,9 +121,9 @@ fn getitem_slot_does_not_concat_rust_string_as_rstr() {
     );
 
     // Follow SSA through `__cast_instance_intrinsic` and block inputargs so
-    // `str()` of the rust-heap String sits between `type_name_of` and `add`.
+    // `str()` of the type-name `STR` sits between `type_name_of` and `add`.
     // The front end emits `UnaryOp str` (`Repr.rtype_str`); jtransform
-    // residualizes that op through `rust_string_str_helper` (not identity).
+    // folds that op as `AbstractStringRepr.ll_str` identity.
     let aliases = ssa_aliases_of(&graph, &type_name_ids);
     let mut conversion_results = Vec::new();
     for block in &graph.blocks {
@@ -173,6 +175,55 @@ fn getitem_slot_does_not_concat_rust_string_as_rstr() {
         "str() of type_name_of must sit between the call and add: \
          conversions={} add_uses_converted={add_uses_converted} unary_str={unary_str}",
         conversion_results.len()
+    );
+}
+
+/// The crash graph: leftover `str` of `type_name_of` was
+/// `jit_ll_str_from_rust_string` over a `Ptr(STR)` typed `Ref("String")`.
+/// After the Call result is `Str`, `operand_is_rstr_str` identity fires.
+#[test]
+fn getitem_slot_str_of_type_name_of_is_ll_str_identity() {
+    let graph = lower("pyre_interpreter::baseobjspace::getitem_slot");
+    let type_name_ids: Vec<u64> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("type_name_of") => {
+                op.result.as_ref().map(|r| r.id())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!type_name_ids.is_empty(), "getitem_slot calls type_name_of");
+    let aliases = ssa_aliases_of(&graph, &type_name_ids);
+    let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+    let mut copy_of_type_name = 0usize;
+    for block in &transformed.graph.blocks {
+        for (i, op) in block.operations.iter().enumerate() {
+            let OpKind::ConstFnAddr { path, .. } = &op.kind else {
+                continue;
+            };
+            if path != "jit_ll_str_from_rust_string" {
+                continue;
+            }
+            let Some(call) = block.operations.get(i + 1) else {
+                continue;
+            };
+            let OpKind::CallResidual { args_r, .. } = &call.kind else {
+                continue;
+            };
+            if args_r.iter().any(|v| aliases.contains(&v.id())) {
+                copy_of_type_name += 1;
+            }
+        }
+    }
+    assert_eq!(
+        copy_of_type_name, 0,
+        "str(type_name_of) is AbstractStringRepr.ll_str identity, not a rust-heap copy"
     );
 }
 

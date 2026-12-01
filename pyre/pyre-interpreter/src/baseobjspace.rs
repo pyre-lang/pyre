@@ -18766,6 +18766,23 @@ pub unsafe fn index_fast_path(
     }
 }
 
+/// `descroperation.py _index`: `oefmt(space.w_TypeError, fmt, w_obj)`.
+/// Twin of [`not_iterable_type_error`]. `oefmt_one` is malloc + setfield
+/// (`make_pyerror_deferred_t`); `oefmt` / `oefmt_single_t` wrap that in
+/// `push_roots`, which residualizes as a nested helper inside a walked
+/// `space.index` (`RANGE_NEW` descent through `range_index_bound`).
+fn index_not_integer_type_error(obj: PyObjectRef, valuefmt: &'static str) -> PyError {
+    let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::TypeError,
+    );
+    crate::error::oefmt_one(
+        crate::PyErrorKind::TypeError,
+        w_type,
+        obj as pyre_object::gc_hook::GCREF,
+        valuefmt,
+    )
+}
+
 pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
     if obj.is_null() {
         return Err(PyError::type_error("space.index: null object"));
@@ -18774,10 +18791,10 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
         return Ok(obj);
     }
     let Some(method) = (unsafe { lookup(obj, "__index__") }) else {
-        return Err(PyError::type_error(format!(
-            "'{}' object cannot be interpreted as an integer",
-            object_functionstr_type_name(obj),
-        )));
+        return Err(index_not_integer_type_error(
+            obj,
+            "'%T' object cannot be interpreted as an integer",
+        ));
     };
     let w_type = crate::typedef::r#type(obj)
         .map(|w_type| w_type.as_ptr())
@@ -18797,10 +18814,10 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
         // never the strict subclass supplied by `__index__`.
         return Ok(unsafe { int_as_base(w_result) });
     }
-    Err(PyError::type_error(format!(
-        "__index__ returned non-int (type {})",
-        object_functionstr_type_name(w_result),
-    )))
+    Err(index_not_integer_type_error(
+        w_result,
+        "__index__ returned non-int (type %T)",
+    ))
 }
 
 /// baseobjspace.py `float_w` — the `space.float` coercion

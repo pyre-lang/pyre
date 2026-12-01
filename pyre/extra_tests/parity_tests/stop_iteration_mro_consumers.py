@@ -218,4 +218,53 @@ zip_iter_call_counts()
 zip_iter_call_counts_isolated_c_5()
 zip_iter_call_counts_isolated_c_bad()
 
+
+N_RANGE = 5000
+
+
+def range_typeerror_hot():
+    errs = 0
+    for _ in range(N_RANGE):
+        try:
+            range("x")
+        except TypeError:
+            errs += 1
+        try:
+            range(1, "x")
+        except TypeError:
+            errs += 1
+        try:
+            range(1, 2, "x")
+        except TypeError:
+            errs += 1
+        try:
+            range(1.5)
+        except TypeError:
+            errs += 1
+    assert errs == N_RANGE * 4, errs
+
+
+class RangeIndexRaises:
+    calls = 0
+
+    def __index__(self):
+        RangeIndexRaises.calls += 1
+        raise ValueError("no")
+
+
+def range_index_raises_hot():
+    RangeIndexRaises.calls = 0
+    errs = 0
+    for _ in range(N_RANGE):
+        try:
+            range(RangeIndexRaises())
+        except ValueError:
+            errs += 1
+    assert errs == N_RANGE, errs
+    assert RangeIndexRaises.calls == N_RANGE, RangeIndexRaises.calls
+
+
+range_typeerror_hot()
+range_index_raises_hot()
+
 print("OK")
