@@ -137,10 +137,10 @@ pub struct PyreFieldDescr {
 /// entries still collide on the remaining structural tuple just as
 /// the pre-bridge baseline did.
 ///
-/// `load_is_acquire` is part of ARRAY identity: an Acquire raw load
-/// is a distinct ARRAY from the plain twin of the same width, so the
-/// registry returns one Arc per `(shape, acquire)` the way
-/// `descr.py` `cache[ARRAY]` returns one object per ARRAY.
+/// `load_is_acquire` is a property of the ARRAY (`Atomic*` vs plain
+/// item type), not a registry key. Producers that disagree on the bit
+/// must disagree on `array_type_id`; a cache-hit mismatch is a
+/// producer bug.
 #[derive(Hash, Eq, PartialEq, Clone)]
 struct ArrayDescrKey {
     base_size: usize,
@@ -150,7 +150,6 @@ struct ArrayDescrKey {
     signed: bool,
     len_offset: Option<usize>,
     array_type_id: Option<String>,
-    load_is_acquire: bool,
     is_gc_managed: bool,
 }
 
@@ -275,7 +274,6 @@ fn get_or_create_array_descr_with_full_id(
         signed,
         len_offset,
         array_type_id,
-        load_is_acquire,
         is_gc_managed,
     };
     let mut cache = ARRAY_DESCR_REGISTRY.lock();
@@ -283,7 +281,14 @@ fn get_or_create_array_descr_with_full_id(
     // key (`descr.py get_array_descr` `_cache_array[ARRAY]`). Dump
     // spelling is not that ARRAY and is not a second gccache slot.
     if let Some(existing) = cache.get(&key) {
-        if packed_cache_key != 0 && !key.load_is_acquire {
+        debug_assert_eq!(
+            load_is_acquire,
+            existing
+                .as_array_descr()
+                .is_some_and(|ad| ad.load_is_acquire()),
+            "get_or_create_array_descr_with_full_id cache-hit: requested acquire must match the cached ARRAY"
+        );
+        if packed_cache_key != 0 {
             majit_ir::descr_registry::register_keyed_array(
                 majit_ir::descr::LLType::Array(packed_cache_key),
                 existing.clone(),
@@ -298,12 +303,14 @@ fn get_or_create_array_descr_with_full_id(
             ._cache_array
             .get(&gc_key)
             .cloned()
-            .filter(|existing| {
+        {
+            debug_assert_eq!(
+                load_is_acquire,
                 existing
                     .as_array_descr()
-                    .is_some_and(|ad| ad.load_is_acquire() == key.load_is_acquire)
-            })
-        {
+                    .is_some_and(|ad| ad.load_is_acquire()),
+                "get_or_create_array_descr_with_full_id cache-hit: requested acquire must match the cached ARRAY"
+            );
             if !majit_ir::descr::array_tid_is_unresolved(type_id)
                 && type_id != 0
                 && let Some(ad) = existing.as_array_descr()
@@ -332,15 +339,8 @@ fn get_or_create_array_descr_with_full_id(
     // Packed `BhDescr::Array.type_id` is the producer `cache_key`
     // (`cpu.arraydescrof` / `descr.py get_array_descr`). Dump spelling
     // is not a second `_cache_array` key.
-    let cache_key = if packed_cache_key != 0 {
-        packed_cache_key
-    } else {
-        match key.array_type_id.as_deref() {
-            Some(atid) => majit_ir::descr::path_hash(atid),
-            None if type_id != 0 => type_id as u64,
-            None => 0,
-        }
-    };
+    let cache_key =
+        majit_ir::descr::array_cache_key(packed_cache_key, key.array_type_id.as_deref(), type_id);
     // `descr.py` ArrayDescr — a single flag-bearing descriptor.
     // The runtime mint produces the same `SimpleArrayDescr` the
     // analyzer / `make_descr_from_bh` path mints, stamping the
@@ -366,7 +366,7 @@ fn get_or_create_array_descr_with_full_id(
         array_lendescr_at_offset_for(key, off)
     });
     array_descr.set_cache_key(cache_key);
-    array_descr = array_descr.with_load_is_acquire(key.load_is_acquire);
+    array_descr = array_descr.with_load_is_acquire(load_is_acquire);
     // `cpu.arraydescrof(rffi.CArray(TYPE))`: no GC header, so
     // `ArrayPtrInfo::make_guards` must not emit `GUARD_GC_TYPE` at
     // `ptr - GcHeader::SIZE`.  The jitcode intern path is
@@ -388,10 +388,9 @@ fn get_or_create_array_descr_with_full_id(
     // returns this exact Arc.  Without an `array_type_id` (legacy
     // `make_array_descr` callers), only the local
     // `ARRAY_DESCR_REGISTRY` carries the descr — gc_cache cannot
-    // identify it.  Acquire descrs stay on the registry key that
-    // includes `load_is_acquire`; `_cache_array` cannot distinguish
-    // that bit.
-    if !key.load_is_acquire && cache_key != 0 {
+    // identify it. Acquire is a property of that ARRAY, not a
+    // second `_cache_array` slot.
+    if cache_key != 0 {
         majit_ir::descr_registry::register_keyed_array(
             majit_ir::descr::LLType::Array(cache_key),
             arc.clone(),
@@ -411,11 +410,6 @@ fn get_or_create_array_descr_with_full_id(
 /// codewriter and a read recorded here land on one cache slot and the
 /// virtual raw buffer sees a single descr per width.
 pub fn raw_carray_descr(item_type: Type, item_size: usize, is_item_signed: bool) -> DescrRef {
-    let prefix = match item_type {
-        Type::Float => "f",
-        _ if is_item_signed => "i",
-        _ => "u",
-    };
     get_or_create_array_descr_with_full_id(
         0,
         item_size,
@@ -423,7 +417,11 @@ pub fn raw_carray_descr(item_type: Type, item_size: usize, is_item_signed: bool)
         item_type,
         is_item_signed,
         None,
-        Some(format!("majit::raw_carray_{prefix}{}", item_size * 8)),
+        Some(majit_ir::descr::raw_carray_array_type_id(
+            item_type,
+            item_size,
+            is_item_signed,
+        )),
         false,
         false,
         0,
@@ -12827,6 +12825,80 @@ mod tests {
         assert!(!call.is_result_signed());
     }
 
+    #[test]
+    fn make_call_descr_from_bh_without_translated_effect_interns() {
+        use majit_ir::EffectInfo;
+        use majit_jitcode::jitcode::BhCallDescr;
+
+        let bh = BhCallDescr::from_arg_classes("r".to_string(), 'r', EffectInfo::MOST_GENERAL);
+        assert!(bh.translated_effect_info_id.is_none());
+        let a = make_call_descr_from_bh(&bh);
+        let b = make_call_descr_from_bh(&bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "descr.py get_call_descr: two calldescrs with the same key are the same object"
+        );
+    }
+
+    #[test]
+    fn make_call_descr_from_bh_keeps_s_and_l_result_class_apart() {
+        use majit_ir::EffectInfo;
+        use majit_jitcode::jitcode::{BhCallDescr, CallResultErasedKey};
+
+        let extra = EffectInfo::MOST_GENERAL;
+        let word = std::mem::size_of::<usize>();
+        let bh_s = BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'S',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Float,
+            void_word_abi: false,
+            extra_info: extra.clone(),
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        };
+        let bh_l = BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'L',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Float,
+            void_word_abi: false,
+            extra_info: extra,
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        };
+        let s = make_call_descr_from_bh(&bh_s);
+        let l = make_call_descr_from_bh(&bh_l);
+        assert_eq!(s.as_call_descr().unwrap().result_class(), 'S');
+        assert_eq!(l.as_call_descr().unwrap().result_class(), 'L');
+        assert!(
+            !std::sync::Arc::ptr_eq(&s, &l),
+            "func_key keeps result_class so 'S' and 'L' do not share a CallDescr"
+        );
+    }
+
+    #[test]
+    fn make_jit_w_long_calldescrs_intern() {
+        let fits_a = make_jit_w_long_fits_int_calldescr();
+        let fits_b = make_jit_w_long_fits_int_calldescr();
+        assert!(
+            std::sync::Arc::ptr_eq(&fits_a, &fits_b),
+            "descr.py get_call_descr: jit_w_long_fits_int is one interned CallDescr"
+        );
+        let toint_a = make_jit_w_long_toint_calldescr();
+        let toint_b = make_jit_w_long_toint_calldescr();
+        assert!(
+            std::sync::Arc::ptr_eq(&toint_a, &toint_b),
+            "descr.py get_call_descr: jit_w_long_toint is one interned CallDescr"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&fits_a, &toint_a),
+            "CannotRaise and ElidableCannotRaise are distinct EffectInfo keys"
+        );
+    }
+
     /// A class-word declaration must survive serialization into a blackhole
     /// spec and back.
     ///
@@ -13528,7 +13600,11 @@ mod tests {
             is_item_signed: false,
             is_gc_managed: false,
             ei_index: u32::MAX,
-            array_type_id: Some("majit::raw_carray_u64_w7_acquire_roundtrip".into()),
+            array_type_id: Some(if load_is_acquire {
+                "majit::raw_carray_atomic_u64_w7_acquire_roundtrip".into()
+            } else {
+                "majit::raw_carray_u64_w7_acquire_roundtrip".into()
+            }),
             interior_fields: Vec::new(),
             load_is_acquire,
         };
@@ -16419,9 +16495,13 @@ mod tests {
 /// `rbigint.fits_int()` is not annotated `@jit.elidable` upstream; it is only
 /// used as a cannot-raise runtime guard before the elidable `toint()` call.
 pub fn make_jit_w_long_fits_int_calldescr() -> DescrRef {
-    majit_ir::make_call_descr(
+    // llmodel.py calldescrof → descr.py get_call_descr. Signature is
+    // (Ref) -> Int, EF_CANNOT_RAISE; result_class is result_class_of(Int).
+    majit_ir::descr::gc_cache().lock().get_call_descr(
         vec![Type::Ref],
         Type::Int,
+        true,
+        std::mem::size_of::<usize>(),
         majit_ir::EffectInfo::new(
             majit_ir::ExtraEffect::CannotRaise,
             majit_ir::OopSpecIndex::None,
@@ -16435,9 +16515,13 @@ pub fn make_jit_w_long_fits_int_calldescr() -> DescrRef {
 /// emits a fits_int GUARD_TRUE before invoking; OverflowError is
 /// statically unreachable post-guard.
 pub fn make_jit_w_long_toint_calldescr() -> DescrRef {
-    majit_ir::make_call_descr(
+    // llmodel.py calldescrof → descr.py get_call_descr. Signature is
+    // (Ref) -> Int, EF_ELIDABLE_CANNOT_RAISE; result_class is result_class_of(Int).
+    majit_ir::descr::gc_cache().lock().get_call_descr(
         vec![Type::Ref],
         Type::Int,
+        true,
+        std::mem::size_of::<usize>(),
         majit_ir::EffectInfo::new(
             majit_ir::ExtraEffect::ElidableCannotRaise,
             majit_ir::OopSpecIndex::None,
@@ -18983,7 +19067,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     *base_size,
                     *itemsize,
                 );
-                if *type_id != 0 && !*load_is_acquire {
+                if *type_id != 0 {
                     majit_ir::descr_registry::register_keyed_array(
                         majit_ir::descr::LLType::Array(*type_id),
                         runtime.clone(),
@@ -20636,16 +20720,33 @@ pub fn make_call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> Desc
             translated_id,
         )
     } else {
-        majit_ir::descr::make_call_descr_full_with_classes(
-            u32::MAX,
-            bh.arg_classes.clone(),
-            arg_types,
+        // descr.py get_call_descr: cache-or-create in gccache._cache_call.
+        // get_call_descr derives result_class via result_class_of and would
+        // collapse 'S' onto 'i' and 'L' onto 'f'; intern through func_key
+        // so the raw class stays in the key (make_call_descr_sized_with_cell).
+        let effect = majit_ir::effectinfo::intern_effect_info(bh.extra_info.clone());
+        let key = majit_ir::descr::LLType::func_key(
+            &bh.arg_classes,
             result_type,
             bh.result_type,
             bh.result_signed,
             result_size,
-            bh.extra_info.clone(),
-        )
+            &effect,
+        );
+        majit_ir::descr::gc_cache()
+            .lock()
+            .intern_call_descr_with(key, || {
+                majit_ir::descr::make_call_descr_full_with_classes_and_cell(
+                    majit_ir::descr::next_call_descr_heapcache_index(),
+                    bh.arg_classes.clone(),
+                    arg_types,
+                    result_type,
+                    bh.result_type,
+                    bh.result_signed,
+                    result_size,
+                    effect.clone(),
+                )
+            })
     }
 }
 

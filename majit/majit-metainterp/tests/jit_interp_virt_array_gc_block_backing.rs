@@ -141,6 +141,80 @@ fn a_block_backed_field_registers_the_storage_a_compiled_entry_can_reload() {
     }
 }
 
+/// Two generated builders share interned ArrayDescr / SizeDescr Arcs
+/// (`cpu.arraydescrof` / `cpu.sizeof` → `get_array_descr` / `get_size_descr`).
+#[test]
+fn generated_vable_info_interns_array_and_size_descrs_in_gc_cache() {
+    let first = <Machine as majit_metainterp::JitState>::__build_virtualizable_info()
+        .expect("a state with virt arrays builds a vinfo");
+    let second = <Machine as majit_metainterp::JitState>::__build_virtualizable_info()
+        .expect("a second build shares the interned descrs");
+
+    assert_eq!(first.array_descrs.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(
+        &first.array_descrs[0],
+        &second.array_descrs[0]
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &first.array_descrs[1],
+        &second.array_descrs[1]
+    ));
+    let parent = first
+        .parent_descr
+        .as_ref()
+        .expect("finalize_arc sets parent SizeDescr");
+    let parent_again = second
+        .parent_descr
+        .as_ref()
+        .expect("finalize_arc sets parent SizeDescr");
+    assert!(std::sync::Arc::ptr_eq(parent, parent_again));
+
+    let regs_key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+        std::any::type_name::<VirtArray<i64>>(),
+    ));
+    let regs_cached = majit_ir::descr::gc_cache().lock().get_array_descr(
+        regs_key,
+        VirtArray::<i64>::ITEMS_OFFSET,
+        size_of::<i64>(),
+        majit_ir::descr::ArrayFlag::from_item_type(majit_ir::Type::Int, false),
+        majit_ir::Type::Int,
+        true,
+        0,
+        false,
+        '\x00',
+    );
+    assert!(std::sync::Arc::ptr_eq(&first.array_descrs[0], &regs_cached));
+
+    let fregs_key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+        std::any::type_name::<VirtArray<f64>>(),
+    ));
+    let fregs_cached = majit_ir::descr::gc_cache().lock().get_array_descr(
+        fregs_key,
+        VirtArray::<f64>::ITEMS_OFFSET,
+        size_of::<f64>(),
+        majit_ir::descr::ArrayFlag::from_item_type(majit_ir::Type::Float, false),
+        majit_ir::Type::Float,
+        true,
+        0,
+        false,
+        '\x00',
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &first.array_descrs[1],
+        &fregs_cached
+    ));
+
+    let size_cached = majit_ir::descr::gc_cache().lock().get_size_descr(
+        majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(
+            std::any::type_name::<Machine>(),
+        )),
+        size_of::<Machine>(),
+        0,
+        false,
+    );
+    assert!(std::sync::Arc::ptr_eq(parent, &size_cached));
+}
+
 /// The container the field is declared with is what the array reads and writes
 /// through, so a live state's arrays are addressable from the state pointer by
 /// those same offsets.

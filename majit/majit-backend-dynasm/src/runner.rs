@@ -2068,7 +2068,7 @@ pub extern "C" fn dynasm_malloc_big_fixedsize_oldgen(size: u64, type_id: u64) ->
 /// `str_type_id` from `self.str_descr.tid` at generate-time.  `extern
 /// "C" fn` cannot capture, so the type id is threaded through the
 /// CALL_R as an explicit Signed arg and the calldescr's first param is
-/// it (see `make_malloc_str_calldescr`).
+/// it (see `malloc_str_calldescr`).
 pub extern "C" fn dynasm_malloc_str(type_id: u64, length: u64) -> u64 {
     oom_signal_if_zero(dynasm_alloc_varsize_typed_and_set_len(
         type_id as u32,
@@ -2543,6 +2543,9 @@ impl DynasmBackend {
         let is_boehm = collector.is_none();
         let (max_nursery_size, wb_descr, headerless_fixedsize) =
             collector.unwrap_or((0, None, false));
+        // gc.py `GcLLDescription` is `self`; take the process cache once
+        // and pass it into `get_call_descr` helpers. Do not re-lock.
+        let mut cache = majit_ir::descr::gc_cache().lock();
         majit_gc::rewrite::GcRewriterImpl {
             nursery_free_addr: 0,
             nursery_top_addr: 0,
@@ -2587,8 +2590,8 @@ impl DynasmBackend {
             // gc.py `self.memcpy_fn = memcpy_fn` cast through
             // `cast_ptr_to_adr` + `cast_adr_to_int` (rewrite.py).
             memcpy_fn: majit_ir::memcpy_fn_addr(),
-            // gc.py:40-43 `self.memcpy_descr = get_call_descr(...)`.
-            memcpy_descr: majit_ir::make_memcpy_calldescr(),
+            // gc.py `GcLLDescription.__init__` `self.memcpy_descr = get_call_descr(...)`.
+            memcpy_descr: majit_ir::memcpy_calldescr(&mut cache),
             // gc.py:46 `self.str_descr = get_array_descr(self, rstr.STR)`.
             str_descr: builtin_string_array_descr(majit_ir::OpCode::Newstr)
                 .expect("Newstr must produce a str ArrayDescr"),
@@ -2601,22 +2604,26 @@ impl DynasmBackend {
             // gc.py `self.unicode_hash_descr = get_field_descr(self, rstr.UNICODE, 'hash')`.
             unicode_hash_descr: builtin_string_hash_field_descr(majit_ir::OpCode::Unicodehash)
                 .expect("Unicodehash must produce a unicode hash FieldDescr"),
-            // gc.py:33-37 `self.fielddescr_vtable = get_field_descr(
-            // self, rclass.OBJECT, 'typeptr')`.  pyre always emits
-            // a typeptr slot (no `gcremovetypeptr` build), so we
+            // gc.py `GcLLDescription.__init__` `self.fielddescr_vtable =
+            // get_field_descr(self, rclass.OBJECT, 'typeptr')`.  pyre always
+            // emits a typeptr slot (no `gcremovetypeptr` build), so we
             // install Some unconditionally.
-            fielddescr_vtable: Some(majit_ir::make_vtable_field_descr()),
-            // gc.py:394 `self.fielddescr_tid = get_field_descr(self,
-            // self.GCClass.HDR, 'tid')` — framework GC.  pyre's GC
-            // is always framework-style; gen_initialize_tid translates
-            // the descr's offset by `-HDR_SIZE` because pyre's HDR
-            // sits before the object pointer. gc.py:157
-            // `GcLLDescr_boehm.fielddescr_tid = None` makes
+            fielddescr_vtable: Some(majit_ir::vtable_field_descr(&mut cache)),
+            // gc.py `GcLLDescr_framework._setup_tid` `self.fielddescr_tid =
+            // get_field_descr(self, self.GCClass.HDR, 'tid')` — framework GC.
+            // pyre's GC is always framework-style; gen_initialize_tid
+            // translates the descr's offset by `-HDR_SIZE` because pyre's HDR
+            // sits before the object pointer.
+            // `gc.py` `GcLLDescr_boehm.fielddescr_tid = None` makes
             // gen_initialize_tid (rewrite.py) emit nothing, which is
             // right with no collector: the raw malloc fallbacks stamp the
             // header themselves, so a second tid GC_STORE has no producer to
             // agree with.
-            fielddescr_tid: (!is_boehm).then(majit_ir::make_tid_field_descr),
+            fielddescr_tid: if is_boehm {
+                None
+            } else {
+                Some(majit_ir::tid_field_descr(&mut cache))
+            },
             malloc_array_fn: dynasm_malloc_array as *const () as i64,
             malloc_array_nonstandard_fn: dynasm_malloc_array_nonstandard as *const () as i64,
             malloc_array_oldgen_fn: dynasm_malloc_array_oldgen as *const () as i64,
@@ -2626,11 +2633,17 @@ impl DynasmBackend {
             malloc_unicode_fn: dynasm_malloc_unicode as *const () as i64,
             malloc_big_fixedsize_fn: dynasm_malloc_big_fixedsize as *const () as i64,
             malloc_big_fixedsize_oldgen_fn: dynasm_malloc_big_fixedsize_oldgen as *const () as i64,
-            malloc_array_descr: majit_ir::make_malloc_array_calldescr(),
-            malloc_array_nonstandard_descr: majit_ir::make_malloc_array_nonstandard_calldescr(),
-            malloc_str_descr: majit_ir::make_malloc_str_calldescr(),
-            malloc_unicode_descr: majit_ir::make_malloc_unicode_calldescr(),
-            malloc_big_fixedsize_descr: majit_ir::make_malloc_big_fixedsize_calldescr(),
+            malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
+            malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
+                &mut cache,
+            ),
+            malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
+            malloc_unicode_descr: majit_ir::malloc_unicode_calldescr(&mut cache),
+            malloc_big_fixedsize_descr: majit_ir::malloc_big_fixedsize_calldescr(&mut cache),
+            boehm_malloc_fixedsize_descr: majit_gc::rewrite::boehm_malloc_fixedsize_descr(
+                &mut cache,
+            ),
+            boehm_malloc_array_descr: majit_gc::rewrite::boehm_malloc_array_descr(&mut cache),
             standard_array_basesize: std::mem::size_of::<usize>(),
             standard_array_length_ofs: 0,
             headerless_fixedsize,

@@ -2531,7 +2531,11 @@ impl JitCodeBuilder {
             is_array_of_structs: false,
             is_item_signed,
             ei_index: u32::MAX,
-            array_type_id: None,
+            array_type_id: Some(majit_ir::descr::raw_carray_array_type_id(
+                majit_ir::value::Type::Int,
+                item_size,
+                is_item_signed,
+            )),
             interior_fields: Vec::new(),
             is_gc_managed: false,
             load_is_acquire: false,
@@ -2554,7 +2558,11 @@ impl JitCodeBuilder {
             is_array_of_structs: false,
             is_item_signed: false,
             ei_index: u32::MAX,
-            array_type_id: None,
+            array_type_id: Some(majit_ir::descr::raw_carray_array_type_id(
+                majit_ir::value::Type::Float,
+                std::mem::size_of::<f64>(),
+                false,
+            )),
             interior_fields: Vec::new(),
             is_gc_managed: false,
             load_is_acquire: false,
@@ -2634,8 +2642,14 @@ impl JitCodeBuilder {
     /// declared, the read keeps the `len > index` bound the optimizer narrows
     /// on a constant index (`heap.py:676 getlenbound().make_gt_const(index)`).
     ///
-    /// Deduped structurally by `add_bh_descr`.
-    pub fn add_ptr_array_descr(&mut self, base_size: usize, len_offset: Option<usize>) -> u16 {
+    /// `array_type_id` is the items field's Rust type (`cpu.arraydescrof`
+    /// keys on the ARRAY). Deduped structurally by `add_bh_descr`.
+    pub fn add_ptr_array_descr(
+        &mut self,
+        base_size: usize,
+        len_offset: Option<usize>,
+        array_type_id: &str,
+    ) -> u16 {
         self.add_array_descr(CanonicalBhDescr::Array {
             base_size,
             itemsize: scalar_size(majit_ir::value::Type::Ref),
@@ -2651,7 +2665,7 @@ impl JitCodeBuilder {
             // GUARD_GC_TYPE against `ptr - GcHeader::SIZE`.
             is_gc_managed: false,
             ei_index: u32::MAX,
-            array_type_id: None,
+            array_type_id: Some(array_type_id.to_string()),
             interior_fields: Vec::new(),
             load_is_acquire: false,
         })
@@ -9123,8 +9137,68 @@ mod tests {
         assert_eq!(modulo.code.len(), before);
     }
 
+    #[test]
+    fn add_ptr_array_descr_stamps_array_type_id() {
+        let mut builder = JitCodeBuilder::new();
+        let idx = builder.add_ptr_array_descr(8, Some(0), "test::PtrArrayItems");
+        let again = builder.add_ptr_array_descr(8, Some(0), "test::PtrArrayItems");
+        assert_eq!(idx, again);
+        match builder.finish().exec.descrs[idx as usize].as_bh_descr() {
+            Some(CanonicalBhDescr::Array { array_type_id, .. }) => {
+                assert_eq!(array_type_id.as_deref(), Some("test::PtrArrayItems"));
+            }
+            other => panic!("expected Array descr, got {other:?}"),
+        }
+    }
+
     /// `init_array_descr` `descr.tid` is the 7th argument, not a truncated
     /// `path_hash` left in `type_id`.
+    #[test]
+    fn add_raw_int_array_descr_stamps_carray_array_type_id() {
+        let mut builder = JitCodeBuilder::new();
+        let idx = builder.add_raw_int_array_descr(8);
+        let again = builder.add_raw_int_array_descr(8);
+        assert_eq!(idx, again);
+        match builder.finish().exec.descrs[idx as usize].as_bh_descr() {
+            Some(CanonicalBhDescr::Array { array_type_id, .. }) => {
+                assert_eq!(
+                    array_type_id.as_deref(),
+                    Some(
+                        majit_ir::descr::raw_carray_array_type_id(
+                            majit_ir::value::Type::Int,
+                            8,
+                            false,
+                        )
+                        .as_str()
+                    )
+                );
+            }
+            other => panic!("expected Array descr, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_raw_float_array_descr_stamps_carray_array_type_id() {
+        let mut builder = JitCodeBuilder::new();
+        let idx = builder.add_raw_float_array_descr();
+        match builder.finish().exec.descrs[idx as usize].as_bh_descr() {
+            Some(CanonicalBhDescr::Array { array_type_id, .. }) => {
+                assert_eq!(
+                    array_type_id.as_deref(),
+                    Some(
+                        majit_ir::descr::raw_carray_array_type_id(
+                            majit_ir::value::Type::Float,
+                            std::mem::size_of::<f64>(),
+                            false,
+                        )
+                        .as_str()
+                    )
+                );
+            }
+            other => panic!("expected Array descr, got {other:?}"),
+        }
+    }
+
     #[test]
     fn add_gc_varsize_array_descr_stores_the_gc_type_id() {
         let mut builder = JitCodeBuilder::new();

@@ -391,6 +391,59 @@ pub fn path_hash(s: &str) -> u64 {
     h.finish()
 }
 
+/// ARRAY `_cache_array` identity (`descr.py get_array_descr`).
+///
+/// Packed `BhDescr::Array.type_id` if non-zero, else `path_hash` of the
+/// codewriter `array_type_id`, else the gc `type_id` widened to u64, else
+/// 0 (no identity carrier). Shared by the runtime mint
+/// (`get_or_create_array_descr_with_full_id`) and the dispatch
+/// reconstruction (`dispatch_array_descr_ref`) so both land on the same
+/// `LLType::Array` slot.
+pub fn array_cache_key(packed_cache_key: u64, array_type_id: Option<&str>, type_id: u32) -> u64 {
+    if packed_cache_key != 0 {
+        packed_cache_key
+    } else if let Some(atid) = array_type_id {
+        path_hash(atid)
+    } else if type_id != 0 {
+        type_id as u64
+    } else {
+        0
+    }
+}
+
+/// Identity string `cpu.arraydescrof(rffi.CArray(T))` stamps on a
+/// header-less raw array (`ffisupport.py _get_ffi2descr_dict`).
+pub fn raw_carray_array_type_id(item_type: Type, item_size: usize, is_item_signed: bool) -> String {
+    format!(
+        "majit::raw_carray_{}",
+        raw_carray_item_spelling(item_type, item_size, is_item_signed)
+    )
+}
+
+fn raw_carray_item_spelling(item_type: Type, item_size: usize, is_item_signed: bool) -> String {
+    let prefix = match item_type {
+        Type::Float => "f",
+        _ if is_item_signed => "i",
+        _ => "u",
+    };
+    format!("{prefix}{}", item_size * 8)
+}
+
+/// Identity string for an acquire raw CArray (`Atomic*` item type).
+///
+/// `cpu.arraydescrof` keys on the ARRAY; an `AtomicU64` item is a
+/// different ARRAY from `u64`, so the two never share `_cache_array`.
+pub fn raw_carray_atomic_array_type_id(
+    item_type: Type,
+    item_size: usize,
+    is_item_signed: bool,
+) -> String {
+    format!(
+        "majit::raw_carray_atomic_{}",
+        raw_carray_item_spelling(item_type, item_size, is_item_signed)
+    )
+}
+
 /// ARRAY identity for `LLType::Array` / `DescrSetMember::Array`.
 ///
 /// `path_hash` can theoretically be 0, and `ArrayDescr::cache_key`
@@ -1382,9 +1435,8 @@ static NEXT_CALL_DESCR_HEAPCACHE_INDEX: AtomicU32 = AtomicU32::new(1_000_000_000
 /// `get_field_descr` (`gccache._cache_field[STRUCT][fieldname]`). Sequential
 /// in `0x1000_0000 ..= 0x1FFF_FFFF`. Disjoint from ARRAY (`0x2xxx_xxxx`),
 /// SIZE (`0x3xxx_xxxx`), call descrs (`next_call_descr_heapcache_index` from
-/// 1_000_000_000), `object.typeptr` (`0x6000_0000`), GC tid (`0x7000_0000`),
-/// reserved owner tags (`0x40` / `0x50`–`0x57` / `0x61` high bytes),
-/// FailDescr / TargetToken small integers, and `u32::MAX`.
+/// 1_000_000_000), reserved owner tags (`0x40` / `0x50`–`0x57` / `0x61`
+/// high bytes), FailDescr / TargetToken small integers, and `u32::MAX`.
 const FIELD_HEAPCACHE_INDEX_MIN: u32 = 0x1000_0000;
 const FIELD_HEAPCACHE_INDEX_MAX: u32 = 0x1FFF_FFFF;
 static NEXT_FIELD_HEAPCACHE_INDEX: AtomicU32 = AtomicU32::new(FIELD_HEAPCACHE_INDEX_MIN);
@@ -1414,14 +1466,14 @@ pub fn next_field_heapcache_index() -> u32 {
 }
 
 /// Reserved owner-identity tags (CELL / MAPDICT / PROPERTY / WRAPPER /
-/// CELL_FAMILY / EC / OBJECT_W_CLASS / GIL_READY / PYCODE / typeptr /
-/// NATIVE_MAPDICT / tid). A vacant `get_field_descr` insert keeps these;
+/// CELL_FAMILY / EC / OBJECT_W_CLASS / GIL_READY / PYCODE /
+/// NATIVE_MAPDICT). A vacant `get_field_descr` insert keeps these;
 /// every other requested number — including leftover layout hashes in
 /// `0x1xxxxxxx` — is replaced by [`next_field_heapcache_index`].
 pub fn is_reserved_field_heapcache_index(index: u32) -> bool {
     matches!(
         (index >> 24) as u8,
-        0x40 | 0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x60 | 0x61 | 0x70
+        0x40 | 0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x61
     )
 }
 
@@ -4243,6 +4295,56 @@ impl GcCache {
         descr
     }
 
+    /// Keyed array-descr interning for production factories outside
+    /// `get_array_descr`.
+    ///
+    /// Direct lift of `descr.py get_array_descr`: `_cache_array[ARRAY]`
+    /// is owned by `GcCache`. A miss stores the descriptor the caller
+    /// minted so sites that stamp `is_gc_managed` / `ei_index` / tid
+    /// still share one object per ARRAY, then runs
+    /// [`Self::init_array_descr`] (`gc.py GcLLDescr_framework.init_array_descr`).
+    /// Do not intern under `LLType::Array(0)` — that slot has no identity.
+    ///
+    /// `load_is_acquire` is a property of the ARRAY (`Atomic*` vs plain
+    /// item type). A cache-hit mismatch is a producer bug.
+    pub fn intern_array_descr_with<F>(
+        &mut self,
+        key: LLType,
+        requested_load_is_acquire: bool,
+        make_descr: F,
+    ) -> DescrRef
+    where
+        F: FnOnce() -> DescrRef,
+    {
+        debug_assert!(
+            !matches!(key, LLType::Array(0) | LLType::Struct(0)),
+            "intern_array_descr_with must not intern under ARRAY key 0"
+        );
+        if let Some(descr) = self._cache_array.get(&key) {
+            if let Some(ad) = descr
+                .as_any()
+                .and_then(|any| any.downcast_ref::<SimpleArrayDescr>())
+            {
+                debug_assert_eq!(
+                    requested_load_is_acquire,
+                    ad.load_is_acquire(),
+                    "intern_array_descr_with cache-hit: requested acquire must match the cached ARRAY"
+                );
+            }
+            return descr.clone();
+        }
+        let descr = make_descr();
+        if let Some(ad) = descr
+            .as_any()
+            .and_then(|any| any.downcast_ref::<SimpleArrayDescr>())
+        {
+            // descr.py get_array_descr: gccache.init_array_descr(ARRAY, arraydescr)
+            self.init_array_descr(&key, ad);
+        }
+        self._cache_array.insert(key, descr.clone());
+        descr
+    }
+
     //
     // `setup_descrs()` returns the full enumeration in PyPy group order;
     // these accessors expose individual groups for callers that need to
@@ -6402,7 +6504,7 @@ pub trait FieldDescr: Descr {
 
     /// descr.py:227 — field name. Format is either:
     /// - `"STRUCT.fieldname"` (from codewriter: descr.py:227)
-    /// - `"object.typeptr"` (the vtable field, `make_vtable_field_descr`)
+    /// - `"object.typeptr"` (the vtable field, `vtable_field_descr`)
     /// - `""` (unnamed/dynamic field descriptors)
     fn field_name(&self) -> &str {
         ""
@@ -8834,7 +8936,9 @@ pub struct SimpleArrayDescr {
     /// [`ArrayDescr::non_moving`].  Atomic so a frontend can stamp it onto
     /// an already-shared descr, the way `type_id` is stamped.
     non_moving: AtomicBool,
-    /// Stored Acquire stamp for raw `Atomic*` word loads.
+    /// Acquire load of a raw word (`Atomic*` item type). Fixed at mint
+    /// (`with_load_is_acquire`); `descr.py get_array_descr` does not
+    /// mutate a cached descr.
     load_is_acquire: bool,
 }
 
@@ -9372,9 +9476,18 @@ impl SimpleCallDescr {
             effect,
         }
     }
+
+    /// The interned `EffectInfo` cell this descr keeps (`descr.py`
+    /// `get_call_descr` stores the `extrainfo` object that is in the key).
+    pub fn extra_info_cell(&self) -> &Arc<crate::effectinfo::EffectInfoCell> {
+        &self.effect
+    }
 }
 
 impl Descr for SimpleCallDescr {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn index(&self) -> u32 {
         self.index
     }
@@ -9487,93 +9600,67 @@ extern "C" fn memcpy_word(dest: i64, src: i64, n: i64) {
     }
 }
 
-/// llsupport/gc.py `GcLLDescr_framework.memcpy_descr`.
+/// STRUCT identity for `rclass.OBJECT` (`rclass.py` `OBJECT`).
 ///
-/// CallDescr used by `rewrite_copy_str_content` for the lowered
-/// CALL_N(memcpy_fn, dst, src, n) emitted in place of
-/// COPYSTRCONTENT / COPYUNICODECONTENT.  Upstream:
-///
-/// ```text
-/// self.memcpy_descr = get_call_descr(self,
-///     [lltype.Signed, lltype.Signed, lltype.Signed], lltype.Void,
-///     EffectInfo([], [], [], [], [], [], EffectInfo.EF_CANNOT_RAISE,
-///         can_collect=False))
-/// ```
-///
-/// gc.py builds a single instance per `GcLLDescription`; pyre keeps
-/// the same identity invariant by returning a `OnceLock`-cached `Arc`,
-/// so every caller (`GcRewriterImpl::new` per-backend, optimizer
-/// virtualstate import, …) sees the same `DescrRef`.
-///
-/// llsupport/gc.py `self.fielddescr_vtable = get_field_descr(
-/// self, rclass.OBJECT, 'typeptr')`. FieldDescr describing the
-/// `typeptr` slot at the head of every `rclass.OBJECT` (offset 0,
-/// `Signed` size). Consumed by `rewrite.py:482-484` to stamp the
-/// vtable onto a freshly-allocated NEW_WITH_VTABLE result. None when
-/// the translator was built with `gcremovetypeptr=True`; pyre's
-/// production backends always emit a typeptr slot, so they install
-/// a Some value.
-///
-/// Cached as a process-wide singleton via `OnceLock` to mirror the
-/// "single instance per CPU" semantic; identity stability matters
-/// when downstream optimizer caches key on `descr_identity`.
-pub fn make_vtable_field_descr() -> DescrRef {
-    static VTABLE_DESCR_GROUP: OnceLock<SimpleDescrGroup> = OnceLock::new();
-    VTABLE_DESCR_GROUP
-        .get_or_init(|| {
-            let field_descr_cell = std::cell::RefCell::new(None);
-            let size_descr = Arc::new_cyclic(|weak_size: &Weak<SimpleSizeDescr>| {
-                let parent_descr: Weak<dyn Descr> = weak_size.clone();
-                // rclass.py / objectmodel.py: typeptr lives at object head
-                // with `Signed`-sized vtable pointer; is_immutable=true
-                // because the class identity does not change after malloc.
-                let field_descr = Arc::new(SimpleFieldDescr {
-                    index: AtomicU32::new(0x6000_0000),
-                    descr_index: AtomicI32::new(-1),
-                    ei_index: AtomicU32::new(u32::MAX),
-                    name: Cow::Borrowed("object.typeptr"),
-                    field_key_start: field_key_start("object.typeptr", "typeptr"),
-                    offset: 0,
-                    field_size: std::mem::size_of::<usize>(),
-                    field_type: crate::Type::Int,
-                    is_immutable: true,
-                    is_quasi_immutable: false,
-                    flag: ArrayFlag::Signed,
-                    virtualizable: false,
-                    // `typeptr` is the other header field, not the class
-                    // word; `is_typeptr()` answers for it.
-                    class_word: AtomicU8::new(ClassWordDeclaration::DeclaredNot as u8),
-                    index_in_parent: 0,
-                    load_is_acquire: false,
-                    store_is_release: false,
-                    parent_descr: RwLock::new(Some(parent_descr)),
-                    vinfo: RwLock::new(None),
-                });
-                *field_descr_cell.borrow_mut() = Some(field_descr.clone());
-                let all_fielddescrs = vec![field_descr as Arc<dyn FieldDescr>];
-                // descr.py:234-238: OBJECT gets a nullptr vtable, so
-                // its SizeDescr is not an object descriptor.
-                SimpleSizeDescr::new(u32::MAX, std::mem::size_of::<usize>(), 0)
-                    .with_all_fielddescrs(all_fielddescrs)
-            });
-            SimpleDescrGroup {
-                size_descr,
-                field_descrs: vec![
-                    field_descr_cell
-                        .into_inner()
-                        .expect("Arc::new_cyclic must initialize the typeptr field descriptor"),
-                ],
-            }
-        })
-        .field_descrs[0]
-        .clone()
+/// `gc.py` `GcLLDescription.__init__` keys `fielddescr_vtable` as
+/// `get_field_descr(self, rclass.OBJECT, 'typeptr')`. Codewriter
+/// `fielddescrof_concrete` skips `typeptr` (`heaptracker.py`
+/// `all_fielddescrs`), so this is the first intern of that pair.
+fn rclass_object_struct_key() -> LLType {
+    LLType::Struct(path_hash("rclass.OBJECT"))
 }
 
-/// llsupport/gc.py:394 `self.fielddescr_tid = get_field_descr(self,
-/// self.GCClass.HDR, 'tid')`. FieldDescr describing the `tid` slot
-/// inside the GC header.  Consumed by `rewrite.py:914-918`
-/// `gen_initialize_tid` to stamp the type id onto every freshly-allocated
-/// framework-GC object's header.  None on Boehm builds (gc.py:157), where
+/// STRUCT identity for `MiniMarkGC.HDR` (`incminimark.py` `HDR`).
+///
+/// `gc.py` `GcLLDescr_framework._setup_tid` keys `fielddescr_tid` as
+/// `get_field_descr(self, self.GCClass.HDR, 'tid')`.
+fn incminimark_hdr_struct_key() -> LLType {
+    LLType::Struct(path_hash("incminimark.HDR"))
+}
+
+/// `gc.py` `GcLLDescription.__init__` `self.fielddescr_vtable =
+/// get_field_descr(self, rclass.OBJECT, 'typeptr')`.
+///
+/// FieldDescr for the `typeptr` slot at the head of every `rclass.OBJECT`
+/// (offset 0, Signed word). Consumed by `rewrite.py` `handle_malloc_operation`
+/// to stamp the vtable onto a freshly-allocated NEW_WITH_VTABLE result.
+/// None when the translator was built with `gcremovetypeptr=True`; pyre's
+/// production backends always emit a typeptr slot, so they install a Some.
+///
+/// Interned through `descr.py` `get_field_descr`. Parent SizeDescr is
+/// `descr.py` `get_size_descr` of the same STRUCT; OBJECT gets a nullptr
+/// vtable (`descr.py` `if STRUCT is rclass.OBJECT`). SizeDescr.tid stays
+/// unset until #2663 (`descr.py get_size_descr` /
+/// `gc.py GcLLDescr_framework.init_size_descr`).
+pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
+    let key = rclass_object_struct_key();
+    let word = std::mem::size_of::<usize>();
+    cache.get_size_descr(key.clone(), word, 0, false);
+    cache.get_field_descr(
+        key,
+        "typeptr",
+        Some("object.typeptr"),
+        0,
+        word,
+        crate::Type::Int,
+        true,
+        false,
+        ArrayFlag::Signed,
+        u32::MAX,
+        false,
+        Some(0),
+        false,
+        false,
+    ) as DescrRef
+}
+
+/// `gc.py` `GcLLDescr_framework._setup_tid` `self.fielddescr_tid =
+/// get_field_descr(self, self.GCClass.HDR, 'tid')`.
+///
+/// FieldDescr for the `tid` slot inside the GC header. Consumed by
+/// `rewrite.py` `gen_initialize_tid` to stamp the type id onto every
+/// freshly-allocated framework-GC object's header. None on Boehm
+/// (`gc.py` `GcLLDescr_boehm.fielddescr_tid = None`), where
 /// `gen_initialize_tid` is a no-op.
 ///
 /// pyre's `GcHeader` stores the logical RPython word in `tid_and_flags`:
@@ -9599,156 +9686,119 @@ pub fn make_vtable_field_descr() -> DescrRef {
 /// object pointer; `gen_initialize_tid` translates the descr's offset by
 /// `-HDR_SIZE` to point at the header word.
 ///
-/// Cached as a process-wide singleton via `OnceLock` to mirror gc.py's
-/// "single instance per CPU" semantic.
-pub fn make_tid_field_descr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static TID_FIELD_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    TID_FIELD_DESCR
-        .get_or_init(|| {
-            // header.rs packs type id and flags (TRACK_YOUNG_PTRS /
-            // VISITED / PINNED / HAS_CARDS …) into one native word.
-            // is_immutable=false: incminimark mutates flag bits on mark
-            // and rewrites the whole word on forwarding.
-            Arc::new(SimpleFieldDescr::new(
-                0x7000_0000,
-                0,                            // offset within HDR
-                std::mem::size_of::<usize>(), // Signed HDR.tid
-                crate::Type::Int,
-                false, // is_immutable — flags / forwarding marker mutate
-            ))
-        })
-        .clone()
+/// Interned through `descr.py` `get_field_descr`. Parent SizeDescr is
+/// `descr.py` `get_size_descr` of the same STRUCT. SizeDescr.tid stays
+/// unset until #2663 (`descr.py get_size_descr` /
+/// `gc.py GcLLDescr_framework.init_size_descr`).
+pub fn tid_field_descr(cache: &mut GcCache) -> DescrRef {
+    let key = incminimark_hdr_struct_key();
+    let word = std::mem::size_of::<usize>();
+    cache.get_size_descr(key.clone(), word, 0, false);
+    cache.get_field_descr(
+        key,
+        "tid",
+        Some("header.tid"),
+        0,
+        word,
+        crate::Type::Int,
+        false,
+        false,
+        ArrayFlag::Signed,
+        u32::MAX,
+        false,
+        Some(0),
+        false,
+        false,
+    ) as DescrRef
 }
 
-pub fn make_memcpy_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MEMCPY_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MEMCPY_DESCR
-        .get_or_init(|| {
-            let effect = EffectInfo {
-                // EF_CANNOT_RAISE — memcpy is leaf; does not raise.
-                extraeffect: ExtraEffect::CannotRaise,
-                // can_collect=False — regalloc can skip saving GC-ref regs across
-                // the call (rewrite.rs `SAVE_DEFAULT_REGS` path).
-                can_collect: false,
-                ..EffectInfo::default()
-            };
-            // memcpy returns void.  `result_size=0` / `result_signed=false`
-            // are the SimpleCallDescr defaults for a Void return.
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0000,
-                vec![crate::Type::Int, crate::Type::Int, crate::Type::Int],
-                crate::Type::Void,
-                false,
-                0,
-                effect,
-            ))
-        })
-        .clone()
-}
-
-/// gc.py + gc.py generate_function('malloc_array', ...).
-/// CallDescr for CALL_R(malloc_array_fn, itemsize, type_id, num_elem) -> Ref.
-pub fn make_malloc_array_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_ARRAY_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_ARRAY_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0001,
-                vec![crate::Type::Int, crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
-}
-
-/// gc.py:45 + gc.py:432-444
-/// generate_function('malloc_array_nonstandard', ...).
-/// CallDescr for CALL_R(malloc_array_nonstandard_fn,
-///                     basesize, itemsize, lengthofs, type_id, num_elem) -> Ref.
-pub fn make_malloc_array_nonstandard_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_ARRAY_NONSTANDARD_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_ARRAY_NONSTANDARD_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0002,
-                vec![
-                    crate::Type::Int,
-                    crate::Type::Int,
-                    crate::Type::Int,
-                    crate::Type::Int,
-                    crate::Type::Int,
-                ],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
-}
-
-/// gc.py + gc.py generate_function('malloc_str', ...).
-/// CallDescr for CALL_R(malloc_str_fn, type_id, length) -> Ref.
+/// gc.py `GcLLDescription.__init__` `self.memcpy_descr`.
 ///
-/// TODO: upstream `malloc_str` is generated as
-/// `[lltype.Signed]` (length only) and captures `str_type_id` via Python
-/// closure scope (gc.py:451 `str_type_id = self.str_descr.tid`).  Rust
-/// `extern "C" fn` cannot lexically capture, so the type id is threaded
-/// through the call as an explicit Signed arg — same pattern pyre
-/// already uses for `malloc_array_nonstandard` (rewrite.py:825-832 +
-/// `make_malloc_array_nonstandard_calldescr` below).  The descr's first
-/// param is the type id, the second is the requested length.
-pub fn make_malloc_str_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_STR_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_STR_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0003,
-                vec![crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+/// CallDescr used by `rewrite_copy_str_content` for the lowered
+/// `CALL_N(memcpy_fn, dst, src, n)` emitted in place of
+/// COPYSTRCONTENT / COPYUNICODECONTENT.
+/// `[lltype.Signed]*3 -> lltype.Void`, `EffectInfo.EF_CANNOT_RAISE`,
+/// `can_collect=False`. Void RESULT is `result_size=0` / unsigned
+/// (`descr.py get_call_descr`).
+pub fn memcpy_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int],
+        Type::Void,
+        false,
+        0,
+        EffectInfo {
+            extraeffect: ExtraEffect::CannotRaise,
+            can_collect: false,
+            ..EffectInfo::default()
+        },
+    )
 }
 
-/// gc.py + gc.py generate_function('malloc_unicode', ...).
-/// CallDescr for CALL_R(malloc_unicode_fn, type_id, length) -> Ref.
+/// gc.py `GcLLDescription.generate_function('malloc_array', ...)`.
+/// CallDescr for `CALL_R(malloc_array_fn, itemsize, type_id, num_elem) -> GCREF`.
+/// A GCREF RESULT is pointer-sized and unsigned (`descr.py get_call_descr`).
+pub fn malloc_array_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
+}
+
+/// gc.py `GcLLDescription.generate_function('malloc_array_nonstandard', ...)`.
+/// CallDescr for `CALL_R(malloc_array_nonstandard_fn,
+/// basesize, itemsize, lengthofs, type_id, num_elem) -> GCREF`.
+pub fn malloc_array_nonstandard_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int, Type::Int, Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
+}
+
+/// gc.py `GcLLDescription.generate_function('malloc_str', ...)`.
+/// CallDescr for `CALL_R(malloc_str_fn, type_id, length) -> GCREF`.
 ///
-/// TODO: see `make_malloc_str_calldescr` — the type
-/// id is threaded as an explicit arg because `extern "C" fn` cannot
-/// lexically capture `unicode_type_id` the way upstream's
-/// `malloc_unicode` closure does (gc.py `unicode_type_id =
-/// self.unicode_descr.tid`).
-pub fn make_malloc_unicode_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_UNICODE_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_UNICODE_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0004,
-                vec![crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+/// TODO: upstream `malloc_str` is generated as `[lltype.Signed]` (length
+/// only) and captures `str_type_id` via Python closure scope
+/// (`gc.py` `str_type_id = self.str_descr.tid`). Rust `extern "C" fn`
+/// cannot lexically capture, so the type id is threaded through the call
+/// as an explicit Signed arg — same pattern pyre already uses for
+/// `malloc_array_nonstandard` (`rewrite.py` `gen_malloc_array`). The
+/// descr's first param is the type id, the second is the requested length.
+pub fn malloc_str_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
 }
 
-/// gc.py + gc.py generate_function('malloc_big_fixedsize', ...).
-/// CallDescr for CALL_R(malloc_big_fixedsize_fn, size, type_id) -> Ref.
+/// gc.py `GcLLDescription.generate_function('malloc_unicode', ...)`.
+/// CallDescr for `CALL_R(malloc_unicode_fn, type_id, length) -> GCREF`.
+///
+/// TODO: see `malloc_str_calldescr` — the type id is threaded as an
+/// explicit arg because `extern "C" fn` cannot lexically capture
+/// `unicode_type_id` the way upstream's `malloc_unicode` closure does
+/// (`gc.py` `unicode_type_id = self.unicode_descr.tid`).
+pub fn malloc_unicode_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
+}
+
+/// gc.py `GcLLDescription.generate_function('malloc_big_fixedsize', ...)`.
+/// CallDescr for `CALL_R(malloc_big_fixedsize_fn, size, type_id) -> GCREF`.
 ///
 /// rewrite.py `gen_malloc_fixedsize` framework-GC arm, reached when the
 /// requested size is too large for the nursery (gc.py `malloc_big_fixedsize`
@@ -9760,23 +9810,16 @@ pub fn make_malloc_unicode_calldescr() -> DescrRef {
 /// old-generation twin for the descrs that need one.
 ///
 /// Shares `EffectInfo::MOST_GENERAL` and the rest of its shape with
-/// `make_malloc_array_calldescr`, whose helper has always been able to collect;
+/// `malloc_array_calldescr`, whose helper has always been able to collect;
 /// the CALL_R therefore carries the same gcmap contract.
-pub fn make_malloc_big_fixedsize_calldescr() -> DescrRef {
-    use std::sync::{Arc, OnceLock};
-    static MALLOC_BIG_FIXEDSIZE_DESCR: OnceLock<DescrRef> = OnceLock::new();
-    MALLOC_BIG_FIXEDSIZE_DESCR
-        .get_or_init(|| {
-            Arc::new(SimpleCallDescr::new(
-                0x5000_0005,
-                vec![crate::Type::Int, crate::Type::Int],
-                crate::Type::Ref,
-                false,
-                std::mem::size_of::<usize>(),
-                EffectInfo::MOST_GENERAL,
-            ))
-        })
-        .clone()
+pub fn malloc_big_fixedsize_calldescr(cache: &mut GcCache) -> DescrRef {
+    cache.get_call_descr(
+        vec![Type::Int, Type::Int],
+        Type::Ref,
+        false,
+        std::mem::size_of::<usize>(),
+        EffectInfo::MOST_GENERAL,
+    )
 }
 
 /// Simple concrete FailDescr for guard failure descriptors.
@@ -11738,6 +11781,101 @@ mod register_keyed_size_authority_tests {
 mod tests {
     use super::*;
 
+    fn mint_gc_ptr_array(tid: u32) -> DescrRef {
+        Arc::new(SimpleArrayDescr::with_flag(
+            u32::MAX,
+            8,
+            8,
+            tid,
+            Type::Ref,
+            ArrayFlag::Pointer,
+        )) as DescrRef
+    }
+
+    #[test]
+    fn intern_array_descr_with_runs_init_array_descr_on_miss() {
+        let mut gc = GcCache::new();
+        gc.set_collector_tid_register(None, Some(|_, _, _, _, _| 99));
+        let key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_descr_with_init",
+        ));
+        let descr = gc.intern_array_descr_with(key, false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        assert_eq!(descr.as_array_descr().unwrap().type_id(), 99);
+    }
+
+    fn mint_gc_ptr_array_acquire(tid: u32) -> DescrRef {
+        Arc::new(
+            SimpleArrayDescr::with_flag(u32::MAX, 8, 8, tid, Type::Ref, ArrayFlag::Pointer)
+                .with_load_is_acquire(true),
+        ) as DescrRef
+    }
+
+    #[test]
+    fn intern_array_descr_with_plain_then_acquire_gives_two_descrs() {
+        let mut gc = GcCache::new();
+        let plain_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_plain_then_acquire",
+        ));
+        let acquire_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_atomic_plain_then_acquire",
+        ));
+        let plain =
+            gc.intern_array_descr_with(plain_key, false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        let acquire = gc.intern_array_descr_with(acquire_key, true, || {
+            mint_gc_ptr_array_acquire(UNSET_GC_TYPE_ID)
+        });
+        assert!(!Arc::ptr_eq(&plain, &acquire));
+        assert!(!plain.as_array_descr().unwrap().load_is_acquire());
+        assert!(acquire.as_array_descr().unwrap().load_is_acquire());
+    }
+
+    #[test]
+    fn intern_array_descr_with_acquire_then_plain_gives_two_descrs() {
+        let mut gc = GcCache::new();
+        let acquire_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_atomic_acquire_then_plain",
+        ));
+        let plain_key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_acquire_then_plain",
+        ));
+        let acquire = gc.intern_array_descr_with(acquire_key, true, || {
+            mint_gc_ptr_array_acquire(UNSET_GC_TYPE_ID)
+        });
+        let plain =
+            gc.intern_array_descr_with(plain_key, false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        assert!(!Arc::ptr_eq(&acquire, &plain));
+        assert!(acquire.as_array_descr().unwrap().load_is_acquire());
+        assert!(!plain.as_array_descr().unwrap().load_is_acquire());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(
+        expected = "intern_array_descr_with cache-hit: requested acquire must match the cached ARRAY"
+    )]
+    fn intern_array_descr_with_cache_hit_acquire_mismatch_panics() {
+        let mut gc = GcCache::new();
+        let key = LLType::Array(array_identity_hash(
+            "majit::test_intern_array_acquire_mismatch",
+        ));
+        let _plain =
+            gc.intern_array_descr_with(key.clone(), false, || mint_gc_ptr_array(UNSET_GC_TYPE_ID));
+        let _ =
+            gc.intern_array_descr_with(key, true, || mint_gc_ptr_array_acquire(UNSET_GC_TYPE_ID));
+    }
+
+    #[test]
+    fn raw_carray_atomic_array_type_id_spells_atomic_width() {
+        assert_eq!(
+            raw_carray_atomic_array_type_id(Type::Int, 8, false),
+            "majit::raw_carray_atomic_u64"
+        );
+        assert_eq!(
+            raw_carray_array_type_id(Type::Int, 8, false),
+            "majit::raw_carray_u64"
+        );
+    }
+
     #[test]
     fn list_container_spelling_covers_vec_slice_and_charon_slice() {
         assert!(is_list_container_spelling("[PyObjectRef]"));
@@ -12165,7 +12303,7 @@ mod tests {
         assert!(bare.with_class_word(true).is_w_class());
 
         // `typeptr` is the other header field: header, but not the class word.
-        let vtable_descr = make_vtable_field_descr();
+        let vtable_descr = vtable_field_descr(&mut gc_cache().lock());
         let typeptr = vtable_descr.as_field_descr().expect("a FieldDescr");
         assert!(typeptr.is_typeptr());
         assert!(!typeptr.is_w_class());
@@ -13269,6 +13407,159 @@ mod tests {
         assert!(repr.contains("pc=12"));
         assert!(repr.contains("depth=0"));
     }
+
+    fn memcpy_effect() -> EffectInfo {
+        EffectInfo {
+            extraeffect: ExtraEffect::CannotRaise,
+            can_collect: false,
+            ..EffectInfo::default()
+        }
+    }
+
+    #[test]
+    fn memcpy_calldescr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = memcpy_calldescr(&mut cache);
+        let b = memcpy_calldescr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let direct = cache.get_call_descr(
+            vec![Type::Int, Type::Int, Type::Int],
+            Type::Void,
+            false,
+            0,
+            memcpy_effect(),
+        );
+        assert!(Arc::ptr_eq(&a, &direct));
+    }
+
+    #[test]
+    fn malloc_array_calldescr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = malloc_array_calldescr(&mut cache);
+        let b = malloc_array_calldescr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let direct = cache.get_call_descr(
+            vec![Type::Int, Type::Int, Type::Int],
+            Type::Ref,
+            false,
+            std::mem::size_of::<usize>(),
+            EffectInfo::MOST_GENERAL,
+        );
+        assert!(Arc::ptr_eq(&a, &direct));
+    }
+
+    #[test]
+    fn generate_function_calldescrs_intern_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let cases: [(fn(&mut GcCache) -> DescrRef, Vec<Type>); 4] = [
+            (
+                malloc_array_nonstandard_calldescr,
+                vec![Type::Int, Type::Int, Type::Int, Type::Int, Type::Int],
+            ),
+            (malloc_str_calldescr, vec![Type::Int, Type::Int]),
+            (malloc_unicode_calldescr, vec![Type::Int, Type::Int]),
+            (malloc_big_fixedsize_calldescr, vec![Type::Int, Type::Int]),
+        ];
+        for (helper, args) in cases {
+            let a = helper(&mut cache);
+            let b = helper(&mut cache);
+            assert!(Arc::ptr_eq(&a, &b));
+            let direct = cache.get_call_descr(
+                args,
+                Type::Ref,
+                false,
+                std::mem::size_of::<usize>(),
+                EffectInfo::MOST_GENERAL,
+            );
+            assert!(Arc::ptr_eq(&a, &direct));
+        }
+    }
+
+    #[test]
+    fn memcpy_and_malloc_array_appear_in_snapshot_calls() {
+        let mut cache = gc_cache().lock();
+        let memcpy = memcpy_calldescr(&mut cache);
+        let malloc_array = malloc_array_calldescr(&mut cache);
+        let snap = cache.snapshot_calls();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &memcpy)));
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &malloc_array)));
+    }
+
+    #[test]
+    fn vtable_field_descr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = vtable_field_descr(&mut cache);
+        let b = vtable_field_descr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let key = LLType::Struct(path_hash("rclass.OBJECT"));
+        let word = std::mem::size_of::<usize>();
+        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let direct = cache.get_field_descr(
+            key,
+            "typeptr",
+            Some("object.typeptr"),
+            0,
+            word,
+            Type::Int,
+            true,
+            false,
+            ArrayFlag::Signed,
+            u32::MAX,
+            false,
+            Some(0),
+            false,
+            false,
+        ) as DescrRef;
+        assert!(Arc::ptr_eq(&a, &direct));
+        let from_field = a
+            .as_field_descr()
+            .expect("FieldDescr")
+            .get_parent_descr()
+            .expect("parent SizeDescr");
+        assert!(Arc::ptr_eq(&from_field, &parent));
+        let snap = cache.snapshot_fields();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &a)));
+        let sizes = cache.snapshot_sizes();
+        assert!(sizes.iter().any(|d| Arc::ptr_eq(d, &parent)));
+    }
+
+    #[test]
+    fn tid_field_descr_interns_in_gc_cache() {
+        let mut cache = gc_cache().lock();
+        let a = tid_field_descr(&mut cache);
+        let b = tid_field_descr(&mut cache);
+        assert!(Arc::ptr_eq(&a, &b));
+        let key = LLType::Struct(path_hash("incminimark.HDR"));
+        let word = std::mem::size_of::<usize>();
+        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let direct = cache.get_field_descr(
+            key,
+            "tid",
+            Some("header.tid"),
+            0,
+            word,
+            Type::Int,
+            false,
+            false,
+            ArrayFlag::Signed,
+            u32::MAX,
+            false,
+            Some(0),
+            false,
+            false,
+        ) as DescrRef;
+        assert!(Arc::ptr_eq(&a, &direct));
+        let from_field = a
+            .as_field_descr()
+            .expect("FieldDescr")
+            .get_parent_descr()
+            .expect("parent SizeDescr");
+        assert!(Arc::ptr_eq(&from_field, &parent));
+        let snap = cache.snapshot_fields();
+        assert!(snap.iter().any(|d| Arc::ptr_eq(d, &a)));
+        let sizes = cache.snapshot_sizes();
+        assert!(sizes.iter().any(|d| Arc::ptr_eq(d, &parent)));
+    }
 }
 
 // ── Factory functions (descr.py: get_field_descr, get_size_descr, etc.) ──
@@ -13466,25 +13757,10 @@ pub fn make_array_descr_full(
 /// [`ArrayFlag`]), `lendescr`, and `is_pure` onto the resulting
 /// `SimpleArrayDescr`.
 ///
-/// Caller-side caching contract: the resulting Arc identity is
-/// stable per-call (each invocation mints a fresh Arc), so any
-/// caller that wants `Arc::ptr_eq`-stable identity for repeated
-/// calls with the same `BhDescr::Array` shape must memoise on its
-/// own.  RPython's `descr.py get_array_descr` keys the cache on
-/// the lltype object itself, which encodes ALL of `type_id`,
-/// `is_array_of_pointers`, `is_array_of_structs`, `lendescr`,
-/// `is_pure`, `interior_fields`, etc; pyre callers MUST use a key
-/// that distinguishes every pair of inputs that could resolve to a
-/// different `SimpleArrayDescr` shape, otherwise two distinct
-/// lltypes will collapse to a single cached Arc and break optimizer
-/// invariants that read those fields.  Pyre's only current caller
-/// (`pyjitpl::dispatch::dispatch_array_descr_ref`) uses
-/// `DispatchArrayDescrKey` which captures the eight `BhDescr::Array`
-/// discriminants and pins `lendescr=None` / `is_pure=false` /
-/// empty `interior_fields` for the bytecode-array
-/// (`program: &[u8]`) opcode-fetch path; future general-purpose
-/// callers must extend their cache key to cover whichever inputs
-/// they vary.
+/// Caller-side caching contract: each invocation mints a fresh Arc.
+/// Callers that need `Arc::ptr_eq`-stable identity intern through
+/// `GcCache::intern_array_descr_with` on `_cache_array[LLType::Array(key)]`
+/// (`descr.py get_array_descr`). The key is [`array_cache_key`].
 ///
 /// `lendescr` mirrors `descr.py self.lendescr = lendescr` —
 /// the caller passes a pre-built `FieldDescr` for `nolength=False`
@@ -13670,10 +13946,36 @@ pub fn make_call_descr_full_with_classes(
     result_size: usize,
     effect: EffectInfo,
 ) -> DescrRef {
-    std::sync::Arc::new(SimpleCallDescr::new_with_arg_classes(
+    make_call_descr_full_with_classes_and_cell(
         index,
         arg_classes,
         arg_types,
+        result_type,
+        result_class,
+        result_signed,
+        result_size,
+        crate::effectinfo::intern_effect_info(effect),
+    )
+}
+
+/// [`make_call_descr_full_with_classes`] with the interned
+/// `EffectInfoCell` already in the `LLType::func_key`
+/// (`descr.py get_call_descr` keeps the `extrainfo` object that is in
+/// the key).
+pub fn make_call_descr_full_with_classes_and_cell(
+    index: u32,
+    arg_classes: String,
+    arg_types: Vec<Type>,
+    result_type: Type,
+    result_class: char,
+    result_signed: bool,
+    result_size: usize,
+    effect: Arc<crate::effectinfo::EffectInfoCell>,
+) -> DescrRef {
+    std::sync::Arc::new(SimpleCallDescr::new_with_effect_cell_and_result_class(
+        index,
+        arg_types,
+        arg_classes,
         result_type,
         result_class,
         result_signed,

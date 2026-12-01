@@ -1614,7 +1614,7 @@ impl EffectInfo {
     /// single producer — `gc_cache()._cache_field`, which both the getfield
     /// lowering and the write-EI builder mint through — so two references to
     /// one field are always the same `Arc`.  An array descr on this path is
-    /// minted per-`MetaInterpStaticData` in `dispatch_array_descr_cache` at
+    /// minted through `GcCache._cache_array` (`descr.py get_array_descr`) at
     /// trace time, while the write-EI is built during jitcode assembly, so the
     /// two are never the same `Arc`.  Structure is the right key regardless:
     /// `Assembler::add_raw_int_array_descr_signed` already dedups on exactly this
