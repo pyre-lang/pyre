@@ -309,8 +309,12 @@ pub(in crate::front::mir) enum LocalValue {
     /// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
     /// equality is by `dict_key`.
     FieldInterior(crate::flowspace::model::Variable, Rc<FieldInteriorRepr>),
-    /// Address of a primitive. The word is the address; a value use
-    /// loads the pointee (`RawLoad` or `LoadThroughPtr` per the kind).
+    /// Address of a primitive. The word is the address. Kind is the one
+    /// stamped on the Call dest. An explicit `*p` loads the pointee
+    /// (`InteriorPtrRepr.rtype_getattr`: `LoadThroughPtr` /
+    /// `rewrite_op_raw_load`). A raw address still loads at a whole-local
+    /// escape; an exposed interior passes the pointer word
+    /// (`RETURN_VALUE` of the existing flow value).
     ScalarAddress(crate::flowspace::model::Variable, ScalarAddressKind),
     Pair(
         crate::flowspace::model::Variable,

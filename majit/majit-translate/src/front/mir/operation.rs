@@ -10100,9 +10100,11 @@ impl<'a> Lowering<'a> {
     }
 
     /// Load the pointee of a scalar-address binding. Kind is the one
-    /// stamped on the Call dest: exposed interior is `LoadThroughPtr`,
-    /// a raw address is `rewrite_op_raw_load`. Uses the address word in
-    /// `local`, not `resolve_place` of that local.
+    /// stamped on the Call dest: exposed interior is `LoadThroughPtr`
+    /// (`InteriorPtrRepr.rtype_getattr`), a raw address is
+    /// `rewrite_op_raw_load`. Uses the address word in `local`, not
+    /// `resolve_place` of that local. Whole-local escapes use
+    /// [`Self::scalar_address_escape_value`].
     pub(in crate::front::mir) fn scalar_address_value_at_use(
         &mut self,
         mir_bb: usize,
@@ -10131,6 +10133,29 @@ impl<'a> Lowering<'a> {
             is_item_signed,
             kind,
         )))
+    }
+
+    /// Whole-local escape of a scalar-address binding: return, call
+    /// argument, aggregate field, cast. Kind is the one on the binding.
+    /// Exposed interior passes the pointer word (`RETURN_VALUE` of the
+    /// existing flow value / `InteriorPtrRepr`). A raw address still
+    /// loads the pointee (`rewrite_op_raw_load`). Deref is
+    /// [`Self::scalar_address_value_at_use`].
+    pub(in crate::front::mir) fn scalar_address_escape_value(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+    ) -> Result<Option<Variable>, LowerError> {
+        match self
+            .local_var
+            .get(local)
+            .and_then(Option::as_ref)
+            .and_then(LocalValue::scalar_address_kind)
+        {
+            Some(ScalarAddressKind::Interior) => Ok(Some(self.defined_local(mir_bb, local)?)),
+            Some(ScalarAddressKind::Raw) => self.scalar_address_value_at_use(mir_bb, local),
+            None => Ok(None),
+        }
     }
 
     /// Store through a scalar-address binding. Kind is the one stamped
@@ -10705,7 +10730,7 @@ impl<'a> Lowering<'a> {
                     ))
                 }),
             PlaceKind::Local(i) if self.is_scalar_address_local(i as usize) => self
-                .scalar_address_value_at_use(mir_bb, i as usize)?
+                .scalar_address_escape_value(mir_bb, i as usize)?
                 .ok_or_else(|| {
                     LowerError::Unsupported(format!(
                         "bb{mir_bb}: scalar-address local {i} lost its pointee"

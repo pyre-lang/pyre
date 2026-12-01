@@ -3850,8 +3850,10 @@ impl<'a> Lowering<'a> {
 
     /// Stamp `cast_ptr_to_adr` / exposed interior on the dest binding
     /// (`STORE_FAST`). A copy inherits the address and its kind.
-    /// `q = &*p` / `q = &raw *p` of a live address is that address
-    /// (`InteriorPtrRepr.convert_from_to`). `q = &*p` of a raw primitive
+    /// `q = &*p` / `q = &mut *p` of a live address is that address
+    /// (`InteriorPtrRepr.convert_from_to`). `q = &raw *p` of a
+    /// ScalarAddress is the address word as `One` (`cast_ptr_to_adr`);
+    /// `*q` is the raw-pointer arm. `q = &*p` of a raw primitive
     /// pointer is `cast_ptr_to_adr`.
     fn apply_scalar_address_rvalue(&mut self, dest: usize, rvalue: &Rvalue) -> bool {
         if dest >= self.local_var.len() {
@@ -3864,12 +3866,20 @@ impl<'a> Lowering<'a> {
             self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, kind));
             return true;
         }
-        if let Rvalue::Ref { .. } | Rvalue::RawPtr { .. } = rvalue
+        if let Rvalue::Ref { .. } = rvalue
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
             && let Some(LocalValue::ScalarAddress(addr, kind)) =
                 self.local_var.get(src).cloned().flatten()
         {
             self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, kind));
+            return true;
+        }
+        if let Rvalue::RawPtr { .. } = rvalue
+            && let Some(src) = atomic_pure_reborrow_source(rvalue)
+            && let Some(LocalValue::ScalarAddress(addr, _)) =
+                self.local_var.get(src).cloned().flatten()
+        {
+            self.local_var[dest] = Some(LocalValue::One(addr));
             return true;
         }
         if let Rvalue::Ref { .. } = rvalue
@@ -4155,8 +4165,10 @@ impl<'a> Lowering<'a> {
                     // (Deref of the interior is getattr,
                     // `InteriorPtrRepr.rtype_getattr`). `q = &*p` /
                     // `q = &raw *p` of an interior inherit the current
-                    // binding (`apply_field_interior_rvalue`). A
-                    // raw-address reborrow of `p`'s current binding is `p`
+                    // binding (`apply_field_interior_rvalue`). `q = &*p`
+                    // of a ScalarAddress inherits that binding;
+                    // `q = &raw *p` of one is the address word as `One`.
+                    // A raw-address reborrow of `p`'s current binding is `p`
                     // (`cast_ptr_to_adr`); it is not recorded.
                     // Ordinary `&mut local` still records here
                     // (`PtrRepr.rtype_getattr`).
@@ -4558,7 +4570,7 @@ impl<'a> Lowering<'a> {
                 }
                 if self.is_scalar_address_local(0) {
                     let ret = self
-                        .scalar_address_value_at_use(mir_bb, 0)?
+                        .scalar_address_escape_value(mir_bb, 0)?
                         .ok_or_else(|| {
                             LowerError::Unsupported(format!(
                                 "bb{mir_bb}: scalar-address return lost its pointee"

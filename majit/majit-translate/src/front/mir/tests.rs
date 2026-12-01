@@ -53276,6 +53276,94 @@ fn param_vs_interior_join_llbc() -> Llbc {
     llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller])
 }
 
+/// Decline vs main: `if cond { p = identity(p) }; *p` of a `&mut bool`
+/// parameter. The identity helper has an unstructured body, so
+/// `dest_scalar_address_kind` tags the Call dest `Interior`
+/// (`deref_base_is_call_result` / `defining_call` / `has_unstructured_body`).
+/// The incoming parameter is `One` (`tyref_cell_pointer_lltype` /
+/// `CArrayPtr(Bool)`). `merge_field_interior` then refuses the join.
+///
+/// Main bound that dest as `One`: `dest_is_scalar_address` required
+/// `!deref_base_is_call_result`. `FrameState.union` joined two Ones.
+/// After that join `*p` still saw `defining_call` of local `p`: the
+/// identity Call is the only Assign/Call producer (`producers == 1`; a
+/// parameter is not a producer). The Deref arm's `call_result_interior`
+/// was therefore true and emitted `LoadThroughPtr`. That was incorrect:
+/// a `&mut bool` parameter word is a cell (`tyref_cell_pointer_lltype` /
+/// `CArrayPtr(Bool)`), not `InteriorPtrRepr` and not a bare raw address.
+/// Identity forwards that cell.
+///
+/// `deref_base_is_call_result` classifies the identity helper as an
+/// exposed interior because it only checks that the callee has a
+/// lowerable body, not whether it returns a forwarded parameter.
+#[test]
+fn identity_mut_bool_join_with_param_is_convert_from_to() {
+    let bool_ty = interior_bool();
+    let mut_bool = mut_ref(&bool_ty);
+    let p_place = interior_place(2, &mut_bool);
+    let identity = interior_fun(
+        1,
+        "identity",
+        1,
+        vec![mut_bool.clone()],
+        mut_bool.clone(),
+        vec![
+            interior_local(0, None, &mut_bool),
+            interior_local(1, Some("x"), &mut_bool),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &mut_bool),
+                interior_use(interior_place(1, &mut_bool)),
+            )],
+            interior_return(),
+        )],
+    );
+    let caller = interior_caller(
+        "join_identity",
+        2,
+        vec![bool_ty.clone(), mut_bool.clone()],
+        bool_ty.clone(),
+        vec![
+            interior_local(0, None, &bool_ty),
+            interior_local(1, Some("cond"), &bool_ty),
+            interior_local(2, Some("p"), &mut_bool),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(1, &bool_ty)), 2, 1),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &bool_ty),
+                    interior_use(interior_deref(2, &mut_bool, &bool_ty)),
+                )],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(1, vec![interior_copy(p_place.clone())], p_place, 1, 4),
+            ),
+            interior_trailing_return(),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, identity]);
+    let err = crate::test_support::lower_function(&llbc, "join_identity")
+        .expect_err("join of &mut bool param and identity Interior must be convert_from_to");
+    assert_interior_convert_from_to(err);
+    for order in [
+        super::BlockOrder::Linear,
+        super::BlockOrder::ReversePostorder,
+    ] {
+        let err = lower_unstructured_order(&llbc, "join_identity", order).expect_err(
+            "monotonic join of &mut bool param and identity Interior must be convert_from_to",
+        );
+        assert_interior_convert_from_to(err);
+    }
+}
+
 /// `if cond { p = &obj.field }; *p` with `p` a parameter. The join of the
 /// incoming parameter and the interior is `convert_from_to` (`FrameState.union`).
 #[test]
@@ -60423,6 +60511,436 @@ fn call_result_reborrow_copy_deref_store_emits_store_through_ptr() {
             .iter()
             .all(|op| !matches!(op.kind, OpKind::RawStore { .. })),
         "reborrow-copy of a call-result interior must not emit RawStore; ops={caller_ops:?}"
+    );
+}
+
+/// Lowerable `get_slot_mut` returning `&mut (*elem).field` of a Point, plus
+/// `ptr::add`. The dest is exposed interior (`dest_scalar_address_kind`).
+fn mut_i64_field_slot_helper() -> (serde_json::Value, serde_json::Value) {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt.clone());
+    let v_ref = interior_mut_ref(i64_ty.clone());
+    let value_field = interior_field(3, &ptr, &adt, &i64_ty, 1);
+    let helper = interior_fun(
+        0,
+        "get_slot_mut",
+        2,
+        vec![ptr.clone(), usize_ty.clone()],
+        v_ref.clone(),
+        vec![
+            interior_local(0, None, &v_ref),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &v_ref),
+                    serde_json::json!({
+                        "Ref": {"place": value_field, "kind": "Mut", "ptr_metadata": null}
+                    }),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![ptr.clone(), usize_ty],
+        ptr,
+    );
+    (helper, add)
+}
+
+fn graph_return_var(graph: &FunctionGraph) -> Variable {
+    graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.exits.iter().find_map(|link| {
+                (link.target == graph.returnblock)
+                    .then(|| link.args.first())
+                    .flatten()
+                    .and_then(LinkArg::as_variable)
+                    .cloned()
+            })
+        })
+        .unwrap_or_else(|| panic!("return link missing"))
+}
+
+fn call_named_result(ops: &[&SpaceOperation], name: &str) -> Variable {
+    ops.iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some(name) => op.result.clone(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name} call missing; ops={ops:?}"))
+}
+
+fn call_named_arg0<'a>(ops: &'a [&SpaceOperation], name: &str) -> &'a Variable {
+    let args = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some(name) => Some(args.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name} call missing; ops={ops:?}"));
+    match args.first() {
+        Some(LinkArg::Value(v)) => v,
+        other => panic!("{name} arg0 {other:?}; ops={ops:?}"),
+    }
+}
+
+fn var_is_call_word(
+    graph: &FunctionGraph,
+    ops: &[&SpaceOperation],
+    var: &Variable,
+    call: &Variable,
+) -> bool {
+    let mut aliases = vec![call.clone()];
+    let mut i = 0;
+    while i < aliases.len() {
+        let cur = aliases[i].clone();
+        for block in &graph.blocks {
+            for link in &block.exits {
+                let Some(target) = graph.blocks.iter().find(|b| b.id == link.target) else {
+                    continue;
+                };
+                for (arg, input) in link.args.iter().zip(target.inputargs.iter()) {
+                    if arg.as_variable() == Some(&cur) && aliases.iter().all(|v| v != input) {
+                        aliases.push(input.clone());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if aliases.iter().any(|v| v == var) {
+        return true;
+    }
+    ops.iter().any(|op| {
+        if matches!(
+            op.kind,
+            OpKind::RawLoad { .. }
+                | OpKind::LoadThroughPtr { .. }
+                | OpKind::Call { .. }
+                | OpKind::FieldRead { .. }
+                | OpKind::ArrayRead { .. }
+                | OpKind::InteriorFieldRead { .. }
+        ) {
+            return false;
+        }
+        let refs = crate::inline::op_variable_refs(&op.kind);
+        op.result.as_ref() == Some(var) && refs.len() == 1 && aliases.iter().any(|v| v == &refs[0])
+    })
+}
+
+fn assert_no_pointee_load(ops: &[&SpaceOperation], label: &str) {
+    assert!(
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::RawLoad { .. } | OpKind::LoadThroughPtr { .. }
+        )),
+        "{label}: must not load the pointee; ops={ops:?}"
+    );
+}
+
+/// `p = get_slot_mut(..); return p` of a lowerable `&mut i64`. The dest is
+/// `ScalarAddress(Interior)`; the return is the Call result Variable
+/// (`RETURN_VALUE` of the existing flow value).
+#[test]
+fn call_result_interior_return_is_the_pointer_word() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt);
+    let v_ref = interior_mut_ref(i64_ty);
+    let (helper, add) = mut_i64_field_slot_helper();
+    let p_place = interior_place(3, &v_ref);
+    let caller = interior_fun(
+        2,
+        "return_slot",
+        2,
+        vec![ptr.clone(), usize_ty.clone()],
+        v_ref.clone(),
+        vec![
+            interior_local(0, None, &v_ref),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &v_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    p_place.clone(),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &v_ref),
+                    interior_use(p_place),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![interior_point()], vec![helper, add, caller]);
+    let graph = lower_interior(&llbc, "return_slot");
+    let ops = graph_ops(&graph);
+    assert_no_pointee_load(&ops, "return_slot");
+    let call_res = call_named_result(&ops, "get_slot_mut");
+    let returned = graph_return_var(&graph);
+    assert!(
+        var_is_call_word(&graph, &ops, &returned, &call_res),
+        "return p must be the Call result Variable; returned={returned:?} call={call_res:?} ops={ops:?}"
+    );
+}
+
+/// `p = get_slot_mut(..); take_slot(p)` of a lowerable `&mut i64` into
+/// look-inside `f(x: &mut i64)`. The call argument is the Call result
+/// Variable (`LOAD_FAST` of the existing flow value).
+#[test]
+fn call_result_interior_look_inside_arg_is_the_pointer_word() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt);
+    let v_ref = interior_mut_ref(i64_ty.clone());
+    let (helper, add) = mut_i64_field_slot_helper();
+    let p_place = interior_place(3, &v_ref);
+    let take_slot = interior_fun(
+        3,
+        "take_slot",
+        1,
+        vec![v_ref.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("x"), &v_ref),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &i64_ty),
+                serde_json::json!({
+                    "Use": [interior_const_i64("0", &i64_ty), "No"]
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let caller = interior_fun(
+        2,
+        "call_take_slot",
+        2,
+        vec![ptr.clone(), usize_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &v_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    p_place.clone(),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    3,
+                    vec![interior_copy(p_place)],
+                    interior_place(0, &i64_ty),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![interior_point()],
+        vec![helper, add, caller, take_slot],
+    );
+    let graph = lower_interior(&llbc, "call_take_slot");
+    let ops = graph_ops(&graph);
+    assert_no_pointee_load(&ops, "call_take_slot");
+    let call_res = call_named_result(&ops, "get_slot_mut");
+    let arg0 = call_named_arg0(&ops, "take_slot");
+    assert!(
+        var_is_call_word(&graph, &ops, arg0, &call_res),
+        "take_slot must receive the Call result Variable; arg0={arg0:?} call={call_res:?} ops={ops:?}"
+    );
+}
+
+/// Opaque `get_mut_bool() -> &mut bool`, then `q = &raw mut *p; return q`.
+/// The raw reborrow dest is the address word as `One`; it must lower
+/// (no "lost its pointee") and `q` is the Call result word.
+#[test]
+fn raw_reborrow_of_call_returned_mut_bool_return_is_the_pointer_word() {
+    let bool_ty = interior_bool();
+    let mut_bool = interior_mut_ref(bool_ty.clone());
+    let raw_bool = interior_raw_mut(bool_ty.clone());
+    let p_place = interior_place(1, &mut_bool);
+    let q_place = interior_place(2, &raw_bool);
+    let get_mut_bool = interior_opaque(1, &["fixture", "get_mut_bool"], vec![], mut_bool.clone());
+    let caller = interior_fun(
+        0,
+        "return_raw_reborrow",
+        0,
+        vec![],
+        raw_bool.clone(),
+        vec![
+            interior_local(0, None, &raw_bool),
+            interior_local(1, Some("p"), &mut_bool),
+            interior_local(2, Some("q"), &raw_bool),
+        ],
+        vec![
+            interior_bb(vec![], interior_call(1, vec![], p_place, 2, 1)),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    assign_raw_mut_deref_reborrow(
+                        q_place.clone(),
+                        interior_deref(1, &mut_bool, &bool_ty),
+                    ),
+                    interior_assign(interior_place(0, &raw_bool), interior_use(q_place)),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, get_mut_bool]);
+    let graph = crate::test_support::lower_function(&llbc, "return_raw_reborrow")
+        .expect("lower q = &raw mut *get_mut_bool(); return q");
+    let ops = graph_ops(&graph);
+    assert_no_pointee_load(&ops, "return_raw_reborrow");
+    let call_res = call_named_result(&ops, "get_mut_bool");
+    let returned = graph_return_var(&graph);
+    assert!(
+        var_is_call_word(&graph, &ops, &returned, &call_res),
+        "return q must be the Call result Variable; returned={returned:?} call={call_res:?} ops={ops:?}"
+    );
+}
+
+/// Opaque `get_mut_bool() -> &mut bool`, then `q = &raw mut *p; take_raw(q)`.
+/// Passing `q` must lower (no "lost its pointee") and is the Call result word.
+#[test]
+fn raw_reborrow_of_call_returned_mut_bool_look_inside_arg_is_the_pointer_word() {
+    let bool_ty = interior_bool();
+    let i64_ty = interior_i64();
+    let mut_bool = interior_mut_ref(bool_ty.clone());
+    let raw_bool = interior_raw_mut(bool_ty.clone());
+    let p_place = interior_place(1, &mut_bool);
+    let q_place = interior_place(2, &raw_bool);
+    let get_mut_bool = interior_opaque(1, &["fixture", "get_mut_bool"], vec![], mut_bool.clone());
+    let take_raw = interior_fun(
+        2,
+        "take_raw",
+        1,
+        vec![raw_bool.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("q"), &raw_bool),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &i64_ty),
+                serde_json::json!({
+                    "Use": [interior_const_i64("0", &i64_ty), "No"]
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    let caller = interior_fun(
+        0,
+        "call_take_raw",
+        0,
+        vec![],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &mut_bool),
+            interior_local(2, Some("q"), &raw_bool),
+        ],
+        vec![
+            interior_bb(vec![], interior_call(1, vec![], p_place, 2, 1)),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![assign_raw_mut_deref_reborrow(
+                    q_place.clone(),
+                    interior_deref(1, &mut_bool, &bool_ty),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(q_place)],
+                    interior_place(0, &i64_ty),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, get_mut_bool, take_raw]);
+    let graph = crate::test_support::lower_function(&llbc, "call_take_raw")
+        .expect("lower take_raw(&raw mut *get_mut_bool())");
+    let ops = graph_ops(&graph);
+    assert_no_pointee_load(&ops, "call_take_raw");
+    let call_res = call_named_result(&ops, "get_mut_bool");
+    let arg0 = call_named_arg0(&ops, "take_raw");
+    assert!(
+        var_is_call_word(&graph, &ops, arg0, &call_res),
+        "take_raw must receive the Call result Variable; arg0={arg0:?} call={call_res:?} ops={ops:?}"
     );
 }
 
