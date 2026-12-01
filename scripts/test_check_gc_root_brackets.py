@@ -24,6 +24,7 @@ MODULE_NO_FRAME = """\
    unbracketed calls that can collect with a live PyObjectRef: 1 in 1 fn
    unbracketed calls if host malloc collected: 6 in 2 fn
    inserted_by_table: 0
+   annotated_not_inserted: 0
        counting unresolved dispatch as collecting too: 3 in 2 fn(s)
        tier 1 (callee IS a dispatch seed): 0 call(s) in 0 fn
        tier 1.5 (live ptr later addressed as list/dict): 0 call(s) in 0 fn
@@ -42,6 +43,7 @@ INTERPRETER_WITH_FRAMES = """\
    unbracketed calls that can collect with a live PyObjectRef: 1 in 1 fn(s)
    unbracketed calls if host malloc collected: 9 in 4 fn(s)
    inserted_by_table: 0
+   annotated_not_inserted: 0
        counting unresolved dispatch as collecting too: 7452 in 1629 fn(s)
        tier 1 (callee IS a dispatch seed): 0 call(s) in 0 fn(s)
        tier 1.5 (live ptr later addressed as list/dict): 0 call(s) in 0 fn(s)
@@ -61,6 +63,7 @@ MODULE_WITH_LIVENESS = """\
    unbracketed calls that can collect with a live PyObjectRef: 3 in 2 fn(s)
    unbracketed calls if host malloc collected: 5 in 3 fn(s)
    inserted_by_table: 0
+   annotated_not_inserted: 0
        counting unresolved dispatch as collecting too: 3479 in 482 fn(s)
        tier 1 (callee IS a dispatch seed): 0 call(s) in 0 fn(s)
        tier 1.5 (live ptr later addressed as list/dict): 0 call(s) in 0 fn(s)
@@ -96,6 +99,7 @@ class GcRootParseTests(unittest.TestCase):
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 6)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 2)
         self.assertEqual(got["inserted_by_table"], 0)
+        self.assertEqual(got["annotated_not_inserted"], 0)
         self.assertEqual(got["frames_across_collecting"], 0)
         self.assertEqual(got["frame_tier1_calls"], 0)
         self.assertEqual(got["frames_unresolved_calls"], 0)
@@ -115,6 +119,7 @@ class GcRootParseTests(unittest.TestCase):
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 0)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 0)
         self.assertEqual(got["inserted_by_table"], 0)
+        self.assertEqual(got["annotated_not_inserted"], 0)
         self.assertEqual(got["tier15_unresolved_calls"], 0)
         self.assertEqual(got["frames_unresolved_calls"], 0)
         self.assertEqual(got["unbracketed_calls"], 0)
@@ -134,6 +139,7 @@ class RealReportParseTests(unittest.TestCase):
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 9)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 4)
         self.assertEqual(got["inserted_by_table"], 0)
+        self.assertEqual(got["annotated_not_inserted"], 0)
         self.assertEqual(got["tier15_unresolved_calls"], 3567)
         self.assertEqual(got["frames_unresolved_calls"], 37)
         self.assertEqual(got["frames_across_collecting"], 2)
@@ -151,6 +157,7 @@ class RealReportParseTests(unittest.TestCase):
         self.assertEqual(got["unbracketed_if_host_malloc_collects"], 5)
         self.assertEqual(got["unbracketed_if_host_malloc_collects_fns"], 3)
         self.assertEqual(got["inserted_by_table"], 0)
+        self.assertEqual(got["annotated_not_inserted"], 0)
         self.assertEqual(got["tier15_unresolved_calls"], 832)
         self.assertEqual(got["frames_unresolved_calls"], 0)
         self.assertEqual(got["frames_across_collecting"], 0)
@@ -169,6 +176,7 @@ class RealReportParseTests(unittest.TestCase):
         self.assertEqual(merged["unresolved_collecting_calls_fns"], 1629 + 482)
         self.assertEqual(merged["unbracketed_if_host_malloc_collects"], 9 + 5)
         self.assertEqual(merged["unbracketed_if_host_malloc_collects_fns"], 4 + 3)
+        self.assertEqual(merged["annotated_not_inserted"], 0)
         self.assertEqual(merged["tier15_unresolved_calls"], 3567 + 832)
         self.assertEqual(merged["frames_unresolved_calls"], 37)
 
@@ -187,6 +195,7 @@ def measured(**overrides: object) -> dict:
         "unbracketed_calls_fns": 3,
         "unbracketed_if_host_malloc_collects": 12,
         "unbracketed_if_host_malloc_collects_fns": 5,
+        "annotated_not_inserted": 0,
         "unresolved_collecting_calls": 20,
         "unresolved_collecting_calls_fns": 6,
         "tier1_calls": 0,
@@ -242,6 +251,15 @@ class GateTests(unittest.TestCase):
         text, rc = run_compare(got, want)
         self.assertEqual(rc, 1)
         self.assertIn("tier15_calls is 4", text)
+        self.assertIn("held at zero", text)
+
+    def test_annotated_not_inserted_above_zero_fails_as_invariant(self) -> None:
+        got = measured(annotated_not_inserted=2)
+        want = measured(annotated_not_inserted=2)
+        text, rc = run_compare(got, want)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL", text)
+        self.assertIn("annotated_not_inserted is 2", text)
         self.assertIn("held at zero", text)
 
     def test_run_one_counts_option_refs_and_slice_args(self) -> None:

@@ -5,9 +5,10 @@
 //! `pyre-macros` itself was compiled with `MAJIT_LLBC_EXTRACTION` set, this
 //! attribute leaves each body unchanged and, for every table row the
 //! product `row_matches` / `decide_row` path applies, prepends
-//! `#[doc = " gc_roots <segment> <ordinal>"]` so Charon's ULLBC records
-//! the wrap the product would insert. A fn with no applied row is left
-//! unmarked.
+//! `#[doc = " gc_roots <segment> <ordinal> <live>"]` so Charon's ULLBC records
+//! the wrap the product would insert. `<live>` is that row's `live` names
+//! sorted and joined with `,`. Every fn / impl method the attribute is on
+//! also gets `#[doc = " gc_roots"]`, whether or not a row applied.
 
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
@@ -22,8 +23,10 @@ use syn::{
 const EXTRACTION: Option<&str> = option_env!("MAJIT_LLBC_EXTRACTION");
 
 /// Prefix of each extraction-mode doc Charon records. The full text is
-/// `" gc_roots {segment} {ordinal}"` (single spaces) for every table row
-/// `decide_row` applied, e.g. `" gc_roots raw_alloc 0"`.
+/// `" gc_roots {segment} {ordinal} {live}"` (single spaces) for every table row
+/// `decide_row` applied, e.g. `" gc_roots raw_alloc 0 w_ctype"`. `{live}` is
+/// the row's `live` names sorted and joined with `,` (no spaces). Every
+/// annotated fn / impl method also carries the bare `" gc_roots"` prefix.
 const MARKER_DOC: &str = " gc_roots";
 
 pub(crate) fn extraction_is_on() -> bool {
@@ -31,11 +34,13 @@ pub(crate) fn extraction_is_on() -> bool {
 }
 
 /// Extraction-mode expansion: run the product `row_matches` selection and
-/// `decide_row` decision, keep bodies unchanged, and prepend one
-/// `#[doc = " gc_roots <segment> <ordinal>"]` per applied row so the
-/// ULLBC gate can see which wraps the product would insert. A selected
+/// `decide_row` decision, keep bodies unchanged, prepend
+/// `#[doc = " gc_roots"]` on every fn / impl method, and prepend one
+/// `#[doc = " gc_roots <segment> <ordinal> <live>"]` per applied row so the
+/// ULLBC gate can see which wraps the product would insert. `<live>` is
+/// the row's `live` names sorted and joined with `,`. A selected
 /// row that does not apply is the same compile error as the product
-/// build. A fn with no applied row is emitted unmarked.
+/// build.
 pub fn mark_extraction(item: Item) -> syn::Result<TokenStream> {
     let rows = load_table()?;
     mark_item(item, rows)
@@ -52,18 +57,26 @@ fn mark_item(item: Item, rows: &[TableRow]) -> syn::Result<TokenStream> {
     }
 }
 
-fn applied_marker_doc(segment: &str, ordinal: usize) -> String {
-    format!("{MARKER_DOC} {segment} {ordinal}")
+fn live_marker(live: &[String]) -> String {
+    let mut names = live.to_vec();
+    names.sort();
+    names.join(",")
 }
 
-fn prepend_applied_docs(attrs: &mut Vec<syn::Attribute>, applied: &[AppliedRow<'_>]) {
-    let docs: Vec<syn::Attribute> = applied
+fn applied_marker_doc(segment: &str, ordinal: usize, live: &[String]) -> String {
+    format!("{MARKER_DOC} {segment} {ordinal} {}", live_marker(live))
+}
+
+fn prepend_extraction_docs(attrs: &mut Vec<syn::Attribute>, applied: &[AppliedRow<'_>]) {
+    let mut docs: Vec<syn::Attribute> = applied
         .iter()
         .map(|applied| {
-            let text = applied_marker_doc(&applied.row.segment, applied.row.ordinal);
+            let text = applied_marker_doc(&applied.row.segment, applied.row.ordinal, &applied.live);
             parse_quote!(#[doc = #text])
         })
         .collect();
+    let bare = MARKER_DOC;
+    docs.insert(0, parse_quote!(#[doc = #bare]));
     for (index, doc) in docs.into_iter().enumerate() {
         attrs.insert(index, doc);
     }
@@ -104,8 +117,9 @@ pub(crate) fn expand_item(item: Item) -> syn::Result<TokenStream> {
 }
 
 /// Watch the crate's `gc-roots.table.json` so cargo rebuilds when it changes.
-/// Extraction never compiles this include: `#[gc_roots]` prepends one
-/// `#[doc = " gc_roots <segment> <ordinal>"]` per applied row when
+/// Extraction never compiles this include: `#[gc_roots]` prepends
+/// `#[doc = " gc_roots"]` on every annotated fn and one
+/// `#[doc = " gc_roots <segment> <ordinal> <live>"]` per applied row when
 /// `pyre-macros` was built with `MAJIT_LLBC_EXTRACTION`, so
 /// `CodeWriter.make_jitcodes` still sees the unbracketed body.
 fn table_watch_const() -> TokenStream {
@@ -132,7 +146,7 @@ fn expand_fn(mut func: ItemFn, rows: &[TableRow], wrap: bool) -> syn::Result<Tok
     if wrap {
         apply_applied(&mut func.sig, &mut func.block, &applied);
     } else {
-        prepend_applied_docs(&mut func.attrs, &applied);
+        prepend_extraction_docs(&mut func.attrs, &applied);
     }
     Ok(quote! { #func })
 }
@@ -161,7 +175,7 @@ fn expand_impl(imp: ItemImpl, rows: &[TableRow], wrap: bool) -> syn::Result<Toke
         if wrap {
             apply_applied(&mut method.sig, &mut method.block, &applied);
         } else {
-            prepend_applied_docs(&mut method.attrs, &applied);
+            prepend_extraction_docs(&mut method.attrs, &applied);
         }
     }
     Ok(quote! { #imp })
@@ -854,6 +868,27 @@ mod tests {
     }
 
     #[test]
+    fn extraction_marks_applied_row_with_sorted_live_and_bare_marker() {
+        let func = parse_fn("fn f(a: T, b: T) { foo(a); }");
+        let tokens =
+            mark_item(Item::Fn(func), &[row("f", None, "foo", 0, 1, &["b", "a"])]).unwrap();
+        assert_eq!(
+            norm(tokens),
+            r#"# [doc = " gc_roots"] # [doc = " gc_roots foo 0 a,b"] fn f (a : T , b : T) { foo (a) ; }"#
+        );
+    }
+
+    #[test]
+    fn extraction_marks_bare_marker_when_no_row_applies() {
+        let func = parse_fn("fn f(a: T) { foo(a); }");
+        let tokens = mark_item(Item::Fn(func), &[]).unwrap();
+        assert_eq!(
+            norm(tokens),
+            r#"# [doc = " gc_roots"] fn f (a : T) { foo (a) ; }"#
+        );
+    }
+
+    #[test]
     fn extraction_marks_only_the_applied_row() {
         let func = parse_fn("fn f(a: T) { foo(a); }");
         let tokens = mark_item(
@@ -866,7 +901,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             norm(tokens),
-            r#"# [doc = " gc_roots foo 0"] fn f (a : T) { foo (a) ; }"#
+            r#"# [doc = " gc_roots"] # [doc = " gc_roots foo 0 a"] fn f (a : T) { foo (a) ; }"#
         );
     }
 
@@ -909,8 +944,12 @@ mod tests {
         assert_eq!(applied[0].row.segment, "foo");
         assert_eq!(applied[0].row.ordinal, 0);
         assert_eq!(
-            applied_marker_doc(&applied[0].row.segment, applied[0].row.ordinal),
-            " gc_roots foo 0"
+            applied_marker_doc(
+                &applied[0].row.segment,
+                applied[0].row.ordinal,
+                &applied[0].live,
+            ),
+            " gc_roots foo 0 a"
         );
     }
 
@@ -990,7 +1029,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             norm(tokens),
-            r#"impl Foo { # [doc = " gc_roots foo 0"] fn f (a : T) { foo (a) ; } fn g () { bar () ; } }"#
+            r#"impl Foo { # [doc = " gc_roots"] # [doc = " gc_roots foo 0 a"] fn f (a : T) { foo (a) ; } # [doc = " gc_roots"] fn g () { bar () ; } }"#
         );
     }
 

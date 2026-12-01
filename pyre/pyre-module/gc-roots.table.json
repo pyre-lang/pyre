@@ -651,7 +651,7 @@
       "live": [
         "w_ctype"
       ],
-      "line": 499,
+      "line": 490,
       "col": 13
     },
     {
@@ -2784,7 +2784,7 @@
       "live": [
         "termname"
       ],
-      "line": 50,
+      "line": 49,
       "col": 22
     },
     {

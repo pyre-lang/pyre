@@ -78,14 +78,33 @@ fn last_path_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
+/// Sorted `,`-joined union of the finding's live names (`livevars_after_op`).
+fn finding_live_marker(f: &liveness::Finding) -> String {
+    let mut live: Vec<&str> = f
+        .live_non_arg
+        .iter()
+        .chain(f.live_arg.iter())
+        .map(String::as_str)
+        .collect();
+    live.sort_unstable();
+    live.dedup();
+    live.join(",")
+}
+
 fn host_malloc_inserted(llbc: &majit_charon_reader::Llbc, f: &liveness::Finding) -> bool {
     let want = format!(
-        " gc_roots {} {}",
+        " gc_roots {} {} {}",
         last_path_segment(&f.callee_name),
-        f.callee_ordinal
+        f.callee_ordinal,
+        finding_live_marker(f)
     );
     llbc.fn_by_id(f.func)
         .is_some_and(|fd| fd.item_meta.attr_info.has_doc_comment(&want))
+}
+
+fn host_malloc_annotated(llbc: &majit_charon_reader::Llbc, f: &liveness::Finding) -> bool {
+    llbc.fn_by_id(f.func)
+        .is_some_and(|fd| fd.item_meta.attr_info.has_doc_comment(" gc_roots"))
 }
 
 /// Last path segment of the `impl` self type for a method, else `None`.
@@ -885,7 +904,16 @@ fn main() {
             .iter()
             .map(|f| host_malloc_inserted(&llbc, f))
             .collect();
+        let annotated_flags: Vec<bool> = found_host_malloc
+            .iter()
+            .map(|f| host_malloc_annotated(&llbc, f))
+            .collect();
         let inserted_n = inserted_flags.iter().filter(|flag| **flag).count();
+        let annotated_not_inserted = inserted_flags
+            .iter()
+            .zip(annotated_flags.iter())
+            .filter(|(inserted, annotated)| **annotated && !**inserted)
+            .count();
         let host_malloc_fns: std::collections::BTreeSet<&str> = found_host_malloc
             .iter()
             .zip(inserted_flags.iter())
@@ -898,6 +926,7 @@ fn main() {
             host_malloc_fns.len()
         );
         println!("   inserted_by_table: {inserted_n}");
+        println!("   annotated_not_inserted: {annotated_not_inserted}");
         println!(
             "       counting unresolved dispatch as collecting too: {} in {} fn(s)",
             found_conservative.len(),
@@ -959,7 +988,11 @@ fn main() {
         if let Ok(path) = std::env::var("GC_HOST_MALLOC_JSON") {
             let subject = llbc.crate_name();
             let mut out = String::new();
-            for (f, inserted) in found_host_malloc.iter().zip(inserted_flags.iter()) {
+            for ((f, inserted), annotated) in found_host_malloc
+                .iter()
+                .zip(inserted_flags.iter())
+                .zip(annotated_flags.iter())
+            {
                 let row = serde_json::json!({
                     "subject": subject,
                     "file": f.file,
@@ -982,6 +1015,7 @@ fn main() {
                     "nameable": live_names_nameable(&f.live_non_arg, &f.live_arg),
                     "impl_self": impl_self_leaf(&llbc, f.func),
                     "inserted": inserted,
+                    "annotated": annotated,
                 });
                 out.push_str(&row.to_string());
                 out.push('\n');
