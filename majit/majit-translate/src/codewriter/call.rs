@@ -3640,8 +3640,17 @@ impl StoreCore {
 
     /// The slot of the funcobj `path` names.
     fn slot_for(&self, path: &CallPath) -> Option<std::rc::Rc<GraphSlot>> {
-        let key = self.key_for(path)?;
-        self.graphs.borrow().get(&key).cloned()
+        self.register_declared();
+        let map = self.path_to_key.borrow();
+        let graphs = self.graphs.borrow();
+        if let Some(key) = map.get(path) {
+            return graphs.get(key).cloned();
+        }
+        let stripped = crate::local_crates::strip_alias_crate_prefix(&path.segments)?;
+        if stripped.is_empty() {
+            return None;
+        }
+        graphs.get(map.get(&path.with_segments(stripped))?).cloned()
     }
 
     /// The slot registered under `key`, for writing. A slot a copy of the
@@ -4169,10 +4178,18 @@ impl StoreCore {
     /// (`call.py graphs_from`).
     pub(crate) fn contains_key(&self, path: &CallPath) -> bool {
         self.register_declared();
-        if !self.path_to_key.borrow().contains_key(path) {
-            return false;
-        }
-        self.get(path).is_some()
+        let slot = {
+            let map = self.path_to_key.borrow();
+            let Some(key) = map.get(path) else {
+                return false;
+            };
+            let graphs = self.graphs.borrow();
+            match graphs.get(key) {
+                Some(slot) => std::rc::Rc::clone(slot),
+                None => return false,
+            }
+        };
+        self.slot_graph(&slot).is_some()
     }
 
     /// `funcobj.graph` for a direct-call target (`call.py graphs_from`).
@@ -12390,6 +12407,16 @@ impl CallControl {
         target: &CallTarget,
         _caller: Option<&CallPath>,
     ) -> Option<CallPath> {
+        if let CallTarget::FunctionPath { resolved_path, .. } = target
+            && crate::model::fn_const_segments(target).is_none()
+        {
+            if let Some(path) = resolved_path
+                && self.has_callable_graph(path)
+            {
+                return Some(path.clone());
+            }
+            return self.callable_graph_path(&target.function_call_path()?);
+        }
         let path = self.target_to_path(target)?;
         self.callable_graph_path(&path)
     }
