@@ -937,10 +937,14 @@ fn inplace_repeat(self_obj: PyObjectRef, num: i64) -> Result<PyObjectRef, crate:
         clear_blocks(pyre_object::gc_roots::shadow_stack_get(slot));
         return Ok(pyre_object::gc_roots::shadow_stack_get(slot));
     }
-    // `ovfcheck(self.len * num)` raises MemoryError.
-    let Some(_) = len.checked_mul(num) else {
+    // `ovfcheck(self.len * num)` raises MemoryError. `ovfcheck` guards the
+    // machine-signed word, so on a 32-bit target the edge is `isize::MAX`.
+    let Some(product) = len.checked_mul(num) else {
         return Err(crate::PyError::memory_error(""));
     };
+    if product > isize::MAX as i64 {
+        return Err(crate::PyError::memory_error(""));
+    }
     let maxlen = W_Deque::from_obj(pyre_object::gc_roots::shadow_stack_get(slot))
         .expect("deque")
         .maxlen;
