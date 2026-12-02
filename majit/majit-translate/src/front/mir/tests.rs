@@ -46064,15 +46064,115 @@ fn str_findlike_lowers_as_method_and_option_dest() {
             .flat_map(|b| &b.operations)
             .any(|op| matches!(&op.kind, crate::model::OpKind::ConstInt(-1)));
         assert!(has_neg1, "not-found is RPython -1; graph={}", graph.dump());
-        let has_ne = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                crate::model::OpKind::BinOp { op, .. } if op == "ne"
-            )
-        });
+        let method_result = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                crate::model::OpKind::Call {
+                    target: crate::model::CallTarget::Method { name, .. },
+                    ..
+                } if name == method => op.result.clone(),
+                _ => None,
+            })
+            .expect("method result");
+        let ne = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                crate::model::OpKind::BinOp { op, lhs, .. } if op == "ne" => Some(lhs.clone()),
+                _ => None,
+            })
+            .expect("ne compare");
+        assert_eq!(
+            ne,
+            method_result,
+            "compare uses the raw Signed find/rfind result; graph={}",
+            graph.dump()
+        );
+        let some_arm = graph
+            .blocks
+            .iter()
+            .find(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        crate::model::OpKind::FieldWrite { field, ty, .. }
+                            if field.name == "__pos_0"
+                                && *ty == crate::model::ValueType::Unsigned
+                    )
+                })
+            })
+            .unwrap_or_else(|| panic!("Some-arm __pos_0; graph={}", graph.dump()));
+        let r_uint_idx = some_arm
+            .operations
+            .iter()
+            .position(|op| match &op.kind {
+                crate::model::OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    result_ty,
+                    ..
+                } => {
+                    segments.iter().map(String::as_str).eq([
+                        "rpython",
+                        "rlib",
+                        "rarithmetic",
+                        "r_uint",
+                    ]) && *result_ty == crate::model::ValueType::Unsigned
+                }
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("Some-arm r_uint; graph={}", graph.dump()));
+        let pos0_idx = some_arm
+            .operations
+            .iter()
+            .position(|op| {
+                matches!(
+                    &op.kind,
+                    crate::model::OpKind::FieldWrite { field, .. } if field.name == "__pos_0"
+                )
+            })
+            .expect("__pos_0 in Some arm");
         assert!(
-            has_ne,
-            "Option dest branches on idx != -1; graph={}",
+            r_uint_idx < pos0_idx,
+            "r_uint before variant construction; graph={}",
+            graph.dump()
+        );
+        let r_uint_result = some_arm.operations[r_uint_idx]
+            .result
+            .as_ref()
+            .expect("r_uint result");
+        assert_ne!(
+            &ne,
+            r_uint_result,
+            "compare stays on Signed, not r_uint; graph={}",
+            graph.dump()
+        );
+        match &some_arm.operations[pos0_idx].kind {
+            crate::model::OpKind::FieldWrite { value, ty, .. } => {
+                assert_eq!(*ty, crate::model::ValueType::Unsigned);
+                assert_eq!(
+                    value.as_variable(),
+                    Some(r_uint_result),
+                    "Some payload is the r_uint result; graph={}",
+                    graph.dump()
+                );
+            }
+            other => panic!("expected __pos_0 FieldWrite, got {other:?}"),
+        }
+        let r_uint_arg = match &some_arm.operations[r_uint_idx].kind {
+            crate::model::OpKind::Call { args, .. } => args
+                .first()
+                .and_then(crate::model::LinkArg::as_variable)
+                .cloned(),
+            _ => None,
+        };
+        assert!(
+            r_uint_arg
+                .as_ref()
+                .is_some_and(|v| some_arm.inputargs.contains(v)),
+            "r_uint consumes the mapped Signed idx; graph={}",
             graph.dump()
         );
         let has_disc = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {

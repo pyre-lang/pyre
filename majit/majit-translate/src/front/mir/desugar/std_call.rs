@@ -7651,10 +7651,13 @@ impl<'a> Lowering<'a> {
     /// `str::find` / `str::rfind` is the flowspace method call
     /// (`getattr(s, 'find'/'rfind')` + `simple_call(needle)`), then the
     /// `Option<usize>` dest is `None` when the RPython result is `-1`
-    /// and `Some(res)` otherwise (`rstr.py` `rtype_method_find`). A
-    /// `char` Pattern stays a char needle (`rtype_method_find` has a
-    /// `char_repr` arm); `&str` / `&String` stay a string needle. Any
-    /// other Pattern keeps the residual FunctionPath.
+    /// and `Some(res)` otherwise (`rstr.py` `rtype_method_find`). The
+    /// method result stays Signed; a usize Some payload is `r_uint`
+    /// (`rarithmetic.py` `r_uint`, the same `gen_cast` to Unsigned the
+    /// front already does). A `char` Pattern stays a char needle
+    /// (`rtype_method_find` has a `char_repr` arm); `&str` / `&String`
+    /// stay a string needle. Any other Pattern keeps the residual
+    /// FunctionPath.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::front::mir) fn try_lower_str_findlike(
         &mut self,
@@ -7744,6 +7747,15 @@ impl<'a> Lowering<'a> {
                 if niche {
                     mapped[0].clone()
                 } else {
+                    let v = mapped[0].clone();
+                    // `rarithmetic.py` `r_uint(x)` / `rbuiltin.py` `gen_cast`
+                    // to Unsigned when the dest is usize. The `ne -1`
+                    // compare stays on the Signed find/rfind result.
+                    let payload = if payload_ty == ValueType::Unsigned {
+                        crate::front::mir::operation::push_r_uint(&mut this.graph, some_bb, v)
+                    } else {
+                        v
+                    };
                     crate::front::option_variant::emit_option_variant(
                         &mut this.graph,
                         some_bb,
@@ -7751,7 +7763,7 @@ impl<'a> Lowering<'a> {
                         1,
                         Some((
                             some_owner.as_ref().expect("tagged Some owner").as_str(),
-                            mapped[0].clone(),
+                            payload,
                             payload_ty.clone(),
                         )),
                         some_vsid,
