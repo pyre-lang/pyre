@@ -117,6 +117,28 @@ pub fn rust_vec_item_key_segment(item: &LowLevelType) -> Option<&'static str> {
     }
 }
 
+/// Kind of a RustVec item lltype: the [`rust_vec_item_key_segment`] set,
+/// then [`vec_item_kind_of`].
+///
+/// [`vec_item_kind_of`] is `getkind`-based and maps Char / Bool /
+/// UniChar / SingleFloat / narrow ints to `Int`; those are not RustVec
+/// items. The key-segment check runs first so this never calls
+/// `getkind` on an inline Struct, FixedSizeArray, or wide primitive.
+///
+/// [`RustVecRepr`] stores `VecItemKind::Ref` as `OBJECTPTR`, not
+/// `GCREF`. `rust_vec_item_key_segment` names `GCREF` for the registry;
+/// a GC pointer that is not `GCREF` still uses the `_r` leaf.
+/// [`crate::model::try_getkind`] admits that Ref without panicking.
+pub fn rust_vec_item_kind_of_item(item: &LowLevelType) -> Option<VecItemKind> {
+    if rust_vec_item_key_segment(item).is_some() {
+        return vec_item_kind_of(item);
+    }
+    match crate::model::try_getkind(item, true, true, true) {
+        Ok(crate::model::ConcreteType::GcRef) => Some(VecItemKind::Ref),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub struct RustVecRepr {
     state: ReprState,
@@ -766,6 +788,68 @@ mod tests {
             assert_eq!(names, expected.map(|(_, n)| n));
         }
         assert_eq!(rust_vec_item_kind(&LowLevelType::Signed), None);
+    }
+
+    /// RustVec items are the [`rust_vec_item_key_segment`] set. Char /
+    /// Bool / a narrow int floor to Int under [`vec_item_kind_of`] and
+    /// an inline Struct panics `getkind`; the admission helper refuses
+    /// them without calling `getkind`.
+    #[test]
+    fn rust_vec_item_kind_of_item_is_key_segment_then_kind() {
+        for (item, kind) in [
+            (LowLevelType::Signed, VecItemKind::Int),
+            (LowLevelType::Unsigned, VecItemKind::Int),
+            (LowLevelType::Float, VecItemKind::Float),
+            ((*GCREF).clone(), VecItemKind::Ref),
+        ] {
+            assert!(rust_vec_item_key_segment(&item).is_some());
+            assert_eq!(rust_vec_item_kind_of_item(&item), Some(kind));
+            assert_eq!(vec_item_kind_of(&item), Some(kind));
+        }
+        let narrow = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+            "r_int32_rust_vec_item",
+            true,
+            32,
+        );
+        let inline = LowLevelType::Struct(Box::new(Struct::new(
+            "InlineCopyItem",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        for item in [
+            LowLevelType::Char,
+            LowLevelType::Bool,
+            LowLevelType::UniChar,
+            LowLevelType::SingleFloat,
+            narrow,
+            inline,
+        ] {
+            assert_eq!(
+                rust_vec_item_key_segment(&item),
+                None,
+                "{}",
+                item.short_name()
+            );
+            assert_eq!(
+                rust_vec_item_kind_of_item(&item),
+                None,
+                "{}",
+                item.short_name()
+            );
+        }
+        assert_eq!(
+            vec_item_kind_of(&LowLevelType::Char),
+            Some(VecItemKind::Int)
+        );
+        assert_eq!(
+            vec_item_kind_of(&LowLevelType::Bool),
+            Some(VecItemKind::Int)
+        );
+        let objectptr = crate::translator::rtyper::rclass::OBJECTPTR.clone();
+        assert_eq!(rust_vec_item_key_segment(&objectptr), None);
+        assert_eq!(
+            rust_vec_item_kind_of_item(&objectptr),
+            Some(VecItemKind::Ref)
+        );
     }
 
     fn setup_rtyper() -> (

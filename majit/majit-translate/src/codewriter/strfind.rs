@@ -43,7 +43,7 @@ use crate::translator::rtyper::lltypesystem::rstr::{
     build_ll_search_helper_graph_on, chars_array_ptr_lltype_from_strptr, direct_call_funcobjs,
     graph_ref_for_funcptr_id,
 };
-use crate::translator::rtyper::rrustvec::vec_item_kind_of;
+use crate::translator::rtyper::rrustvec::rust_vec_item_kind_of_item;
 use crate::translator::rtyper::rtyper::RPythonTyper;
 use majit_ir::rvec::VecItemKind;
 
@@ -853,34 +853,34 @@ fn array_item_of_ptr(ty: &LowLevelType) -> Option<&LowLevelType> {
     }
 }
 
-/// Item kind of `args[0]` when it is `Ptr(Array(ITEM))` / `Ptr(GcArray(ITEM))`.
-/// Same mapping as every other rvec helper: [`vec_item_kind_of`]
-/// (`RustVecRepr::item_kind`, `vec_helper_path`, the `_i` get/set leaves).
+/// Item kind of `args[0]` when it is `Ptr(Array(ITEM))` / `Ptr(GcArray(ITEM))`
+/// and ITEM is a RustVec item ([`rust_vec_item_kind_of_item`]).
 fn copy_item_kind_leaf(args: &[LowLevelType]) -> Option<VecItemKind> {
     let item = args.first().and_then(array_item_of_ptr)?;
-    vec_item_kind_of(item)
+    rust_vec_item_kind_of_item(item)
 }
 
 /// `HELPER_FNADDRS` row for a minted raw-copy residual. `None` when `name`
 /// is not a copy family or `args[0]` is not an array pointer of a
-/// `VecItemKind` item.
+/// RustVec item ([`rust_vec_item_kind_of_item`]).
 ///
 /// Kind → `_i` / `_r` / `_f`. The compiled leaf already bakes the
 /// target's `size_of` (`ITEM_SIZE_{I,F,R}` in `rvec.rs`); this row does
 /// not compute a byte count. The Ref leaf writes into raw Vec storage
 /// (`nolength` `Array`), not a GC array, so it needs no write barrier
 /// (`rgc.ll_arraycopy` `gc_writebarrier_before_copy` is the GC-array
-/// path).
+/// path). Kind is read only after the name is a copy family:
+/// `residual_native_fnaddr_row` calls this for every residual helper,
+/// and `getkind` panics on an inline Struct / FixedSizeArray.
 fn copy_residual_native_fnaddr_row(name: &str, args: &[LowLevelType]) -> Option<CallPath> {
-    let kind = copy_item_kind_leaf(args)?;
     let leaf = if name == LL_COPY_RAW_ARRAY_TO_RAW_ARRAY {
-        match kind {
+        match copy_item_kind_leaf(args)? {
             VecItemKind::Int => "ll_copy_raw_array_to_raw_array_i",
             VecItemKind::Float => "ll_copy_raw_array_to_raw_array_f",
             VecItemKind::Ref => "ll_copy_raw_array_to_raw_array_r",
         }
     } else if name == LL_COPY_LIST_TO_RAW_ARRAY || name.starts_with("ll_copy_list_to_raw_array_") {
-        match kind {
+        match copy_item_kind_leaf(args)? {
             VecItemKind::Int => "ll_copy_list_to_raw_array_i",
             VecItemKind::Float => "ll_copy_list_to_raw_array_f",
             VecItemKind::Ref => "ll_copy_list_to_raw_array_r",
@@ -1052,6 +1052,7 @@ mod tests {
     use crate::translator::rtyper::rlist::{
         items_array_ptr_lltype, mint_ll_copy_raw_array, rust_vec_items_array_ptr_lltype,
     };
+    use crate::translator::rtyper::rrustvec::vec_item_kind_of;
     use crate::translator::rtyper::rtyper::{constant_with_lltype, variable_with_lltype};
     use majit_ir::descr::ExtraEffect;
 
@@ -3132,7 +3133,7 @@ mod tests {
         );
     }
 
-    /// Residual native row is `vec_item_kind_of` → `_i` / `_r` / `_f`
+    /// Residual native row is `rust_vec_item_kind_of_item` → `_i` / `_r` / `_f`
     /// for every `VecItemKind`.
     #[test]
     fn copy_residual_native_fnaddr_row_selects_by_vec_item_kind() {
@@ -3141,10 +3142,12 @@ mod tests {
             LowLevelType::Unsigned,
             LowLevelType::Float,
             (*GCREF).clone(),
+            crate::translator::rtyper::rclass::OBJECTPTR.clone(),
         ];
         let mut seen = Vec::new();
         for item in &items {
-            let kind = vec_item_kind_of(item).expect("RustVec item kind");
+            let kind = rust_vec_item_kind_of_item(item).expect("RustVec item kind");
+            assert_eq!(vec_item_kind_of(item), Some(kind));
             let suffix = kind.kind_char();
             let raw = residual_native_fnaddr_row(
                 &CallPath::from_segments([LL_COPY_RAW_ARRAY_TO_RAW_ARRAY]),
@@ -3208,6 +3211,83 @@ mod tests {
                 "rvec",
                 "ll_copy_raw_array_to_raw_array_i",
             ])),
+        );
+    }
+
+    fn inline_struct_item() -> LowLevelType {
+        LowLevelType::Struct(Box::new(Struct::new(
+            "InlineCopyItem",
+            vec![("x".into(), LowLevelType::Signed)],
+        )))
+    }
+
+    fn non_rustvec_copy_items() -> [LowLevelType; 4] {
+        let narrow = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+            "r_int32_copy_leaf",
+            true,
+            32,
+        );
+        [
+            LowLevelType::Char,
+            LowLevelType::Bool,
+            narrow,
+            inline_struct_item(),
+        ]
+    }
+
+    /// Char / Bool / a narrow int / an inline Struct are not RustVec
+    /// items. Residual copy rows stay unbound; mint names the item.
+    #[test]
+    fn copy_residual_and_mint_refuse_non_rustvec_items() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = RPythonTyper::new(&ann);
+        for item in non_rustvec_copy_items() {
+            let raw_args = copy_raw_array_args(&item);
+            let list_args = copy_list_to_raw_args(&item);
+            assert_eq!(
+                residual_native_fnaddr_row(
+                    &CallPath::from_segments([LL_COPY_RAW_ARRAY_TO_RAW_ARRAY]),
+                    &raw_args,
+                ),
+                None,
+                "raw-copy row for {}",
+                item.short_name()
+            );
+            assert_eq!(
+                residual_native_fnaddr_row(
+                    &CallPath::from_segments([LL_COPY_LIST_TO_RAW_ARRAY]),
+                    &list_args,
+                ),
+                None,
+                "list-to-raw row for {}",
+                item.short_name()
+            );
+            let specialized = format!("ll_copy_list_to_raw_array_{}", item.short_name());
+            assert_eq!(
+                residual_native_fnaddr_row(&CallPath::from_segments([&specialized]), &list_args),
+                None,
+                "specialized list-to-raw row for {}",
+                item.short_name()
+            );
+            let err = mint_ll_copy_raw_array(&rtyper, item.clone())
+                .expect_err("non-RustVec item must not mint");
+            let text = err.to_string();
+            assert!(
+                text.contains(&item.short_name()),
+                "mint names the item type, got {text}"
+            );
+        }
+    }
+
+    /// `residual_native_fnaddr_row` is called for every residual helper.
+    /// A non-copy name with `Ptr(Array(Struct))` must not probe
+    /// `getkind` (which panics on an inline Struct).
+    #[test]
+    fn residual_native_fnaddr_row_does_not_probe_kind_for_non_copy_helper() {
+        let args = copy_raw_array_args(&inline_struct_item());
+        assert_eq!(
+            residual_native_fnaddr_row(&CallPath::from_segments([LL_FIND_CHAR]), &args),
+            None,
         );
     }
 

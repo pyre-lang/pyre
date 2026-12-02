@@ -38,8 +38,8 @@ use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, gc_flavor_const, inputconst_from_lltype,
 };
 use crate::translator::rtyper::rrustvec::{
-    RUST_VEC_HINT, rust_vec_item_key_segment, rust_vec_item_lltype, rust_vec_lltype,
-    rust_vec_ptr_lltype, vec_item_kind_of,
+    RUST_VEC_HINT, rust_vec_item_key_segment, rust_vec_item_kind_of_item, rust_vec_item_lltype,
+    rust_vec_lltype, rust_vec_ptr_lltype, vec_item_kind_of,
 };
 use crate::translator::rtyper::rtyper::{
     ConvertedTo, GenopResult, HighLevelOp, LowLevelFunction, RPythonTyper, SliceKind,
@@ -2898,19 +2898,26 @@ pub(crate) fn mint_ll_arraycopy(
 /// (`jtransform.py` `_handle_list_call` asserts LIST is GcStruct or
 /// GcArray).
 ///
-/// The native residual leaf is chosen by [`vec_item_kind_of`]
-/// (`RustVecRepr::item_kind`, the same mapping as `vec_helper_path`
-/// / the `_i` get/set leaves): `Int` → `_i`, `Ref` → `_r`, `Float` →
-/// `_f`. The compiled leaf already bakes the target's `size_of`
+/// The native residual leaf is chosen by [`rust_vec_item_kind_of_item`]
+/// (the [`rust_vec_item_key_segment`] RustVec item set, then
+/// [`vec_item_kind_of`]): `Int` → `_i`, `Ref` → `_r`, `Float` → `_f`.
+/// The compiled leaf already bakes the target's `size_of`
 /// (`ITEM_SIZE_{I,F,R}` in `rvec.rs`); this mint does not compute a
 /// byte count. The Ref leaf writes into raw Vec storage (`nolength`
 /// `Array`), not a GC array, so it needs no write barrier
 /// (`rgc.ll_arraycopy` `gc_writebarrier_before_copy` is the GC-array
-/// path).
+/// path). An item outside the RustVec set is a TyperError: this helper
+/// is RustVec-only.
 pub(crate) fn mint_ll_copy_raw_array(
     rtyper: &RPythonTyper,
     item: LowLevelType,
 ) -> Result<LowLevelFunction, TyperError> {
+    if rust_vec_item_kind_of_item(&item).is_none() {
+        return Err(TyperError::message(format!(
+            "ll_copy_raw_array_to_raw_array: item lltype {} is not a RustVec item",
+            item.short_name()
+        )));
+    }
     let items_ptr = rust_vec_items_array_ptr_lltype(&item);
     rtyper.lowlevel_helper_function_with_builder(
         "ll_copy_raw_array_to_raw_array".to_string(),
@@ -17278,6 +17285,34 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), VecItemKind::ALL.len());
+    }
+
+    /// `mint_ll_copy_raw_array` is RustVec-only: Char / Bool / a narrow
+    /// int / an inline Struct are refused with a TyperError that names
+    /// the item.
+    #[test]
+    fn mint_ll_copy_raw_array_refuses_non_rustvec_item() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        let narrow = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+            "r_int32_mint_raw_copy",
+            true,
+            32,
+        );
+        let inline = LowLevelType::Struct(Box::new(Struct::new(
+            "InlineCopyItem",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        for item in [LowLevelType::Char, LowLevelType::Bool, narrow, inline] {
+            let err = mint_ll_copy_raw_array(&rtyper, item.clone())
+                .expect_err("non-RustVec item must not mint");
+            let text = err.to_string();
+            assert!(
+                text.contains(&item.short_name()),
+                "mint names the item type, got {text}"
+            );
+        }
+        let _keep = ann;
     }
 
     /// A `GCREF` source copied into an `OBJECTPTR` header is its own
