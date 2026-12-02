@@ -1413,7 +1413,7 @@ fn discover_foldable_const_lits_harvests_size_of_usize() {
     );
 
     // Charon spells a nominal ADT as `"builtin": null`. The inline
-    // `size_of` fold shares `size_align_const_from_tyexpr` with
+    // `size_of` fold shares `size_align_const_uint` with
     // `fold_size_const_global`; `nominal_adt_pointee` folds only when
     // that ADT's declaration has `ptr_metadata: "None"` (a thin
     // `lltype.Ptr`, one word). `size_of::<*mut Adt>()` must not
@@ -1428,14 +1428,14 @@ fn discover_foldable_const_lits_harvests_size_of_usize() {
     );
     let graph = crate::test_support::lower_function(&inline, "ptr_size")
         .expect("lower size_of of *mut nominal ADT");
-    let word = crate::layout::target_word_size() as i64;
+    let word = crate::layout::target_word_size() as u64;
     assert!(
         graph
             .blocks
             .iter()
             .flat_map(|block| &block.operations)
-            .any(|op| matches!(op.kind, OpKind::ConstInt(n) if n == word)),
-        "size_of of a raw pointer to a nominal ADT with ptr_metadata None folds to the target word: {graph:#?}"
+            .any(|op| matches!(op.kind, OpKind::ConstUInt(n) if n == word)),
+        "size_of of a raw pointer to a nominal ADT with ptr_metadata None folds to the target word as ConstUInt: {graph:#?}"
     );
     assert_eq!(
         nullary_calls_ending(&graph, "size_of"),

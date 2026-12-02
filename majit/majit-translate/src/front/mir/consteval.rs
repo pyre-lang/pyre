@@ -592,10 +592,14 @@ impl<'a> Lowering<'a> {
     /// Fold a `NamedConst` global whose initializer is exactly
     /// `size_of::<T>()` / `align_of::<T>()` to the concrete byte size /
     /// alignment Charon resolved for `T`'s layout.  The const's value is
-    /// a build-time constant of the extraction target, so folding it to
-    /// a `ConstInt` removes the residual accessor call the layout-size
+    /// a build-time `usize` of the extraction target, so folding it to
+    /// a `ConstUInt` removes the residual accessor call the layout-size
     /// consts (`FUNCTION_OBJECT_SIZE`, `W_DICT_OBJECT_SIZE`, …) otherwise
     /// lower to (a `FunctionPath` the rtyper cannot register).
+    /// `const_eval_size_align_call` / `const_lit_to_op` already harvest
+    /// the same initializer as `ConstUInt`; this lane must match so
+    /// `bookkeeper.immutablevalue` / `SomeInteger(unsigned=True)`
+    /// (`rarithmetic.py` `r_uint`) agrees with a `usize` FUNC argument.
     ///
     /// Accepts only the *exact* shape — `_0` (the const's value) is written
     /// once, by a single `size_of`/`align_of` call, unconditionally — and
@@ -693,8 +697,8 @@ impl<'a> Lowering<'a> {
         if !saw_return {
             return None;
         }
-        Some(OpKind::ConstInt(
-            self.size_align_const_from_tyexpr(want_align, &ty)?,
+        Some(OpKind::ConstUInt(
+            self.size_align_const_uint(want_align, &ty)?,
         ))
     }
 
@@ -718,6 +722,17 @@ impl<'a> Lowering<'a> {
         let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
         let body = self.llbc.fn_by_id(init_id)?.unstructured()?;
         const_eval_init_body(self.llbc, &body)
+    }
+
+    /// `size_of` / `align_of` return `usize`. Fold that width as
+    /// `ConstUInt` (`const_lit_to_op` of `ConstLit::UInt`; annotator
+    /// `SomeInteger(unsigned=True)`).
+    pub(in crate::front::mir) fn size_align_const_uint(
+        &self,
+        want_align: bool,
+        ty: &serde_json::Value,
+    ) -> Option<u64> {
+        u64::try_from(self.size_align_const_from_tyexpr(want_align, ty)?).ok()
     }
 
     /// The build-time byte size / alignment of a `size_of` / `align_of`

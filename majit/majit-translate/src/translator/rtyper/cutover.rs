@@ -5448,8 +5448,8 @@ fn declared_source_graph_func(
 /// [`FIXED_RESULT_ARGTYPE_EXTERNALS`].
 const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     // `mem::size_of::<T>() -> usize`.  A concrete-type call is folded to a
-    // `ConstInt` in the front end (`Lowering::lower_call` /
-    // `size_align_const_from_tyexpr`); the residual reaching the rtyper is the
+    // `ConstUInt` in the front end (`Lowering::lower_call` /
+    // `size_align_const_uint`); the residual reaching the rtyper is the
     // generic body (`gc_alloc_storage_box<T>`), whose `T` is an abstract type
     // parameter with no compile-time size.  Declare it opaque so the generic
     // body annotates — the monomorphized machine code the JIT actually traces

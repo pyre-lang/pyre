@@ -8430,9 +8430,9 @@ impl<'a> Lowering<'a> {
     /// the copy substitutes the `Clause`, so the const names that impl.
     /// The impl's `consts[index]` is the `NamedConst` global;
     /// `const_eval_init_body` (and the `size_of` lane beside it) folds
-    /// the initializer to the literal `history.getkind` banks as `int`.
-    /// `CallControl.getcalldescr` then sees the same kind as the `usize`
-    /// parameter. A `Clause` that still names no impl returns `None`:
+    /// a `usize` initializer to `ConstUInt` (`r_uint` /
+    /// `SomeInteger(unsigned=True)`), matching the `usize` parameter.
+    /// A `Clause` that still names no impl returns `None`:
     /// one shared template has no single value, and `decode_constant`
     /// keeps the opaque-string path. A zero-arg `__trait_const` call is
     /// not a registered graph, so `translate_op` would Skip the copy.

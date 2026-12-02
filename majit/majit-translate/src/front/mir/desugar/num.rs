@@ -1407,7 +1407,7 @@ impl<'a> Lowering<'a> {
     /// [`crate::front::from_size_align::build_layout_aggregate`] already
     /// emits for `from_size_align`.  `new` is `size_of::<T>()` plus
     /// `align_of::<T>()`; both constants fold through
-    /// [`Self::size_align_const_from_tyexpr`], the same helper the inline
+    /// [`Self::size_align_const_uint`], the same helper the inline
     /// `size_of`/`align_of` call fold uses.  Fail-closed: a missing type
     /// argument or unresolved layout leaves the residual call.
     pub(in crate::front::mir) fn try_lower_layout_new(
@@ -1451,18 +1451,18 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(false);
         };
-        let Some(size) = self.size_align_const_from_tyexpr(false, ty) else {
+        let Some(size) = self.size_align_const_uint(false, ty) else {
             return Ok(false);
         };
-        let Some(align) = self.size_align_const_from_tyexpr(true, ty) else {
+        let Some(align) = self.size_align_const_uint(true, ty) else {
             return Ok(false);
         };
         let bb_id = self.emit_bb(mir_bb);
-        let push_const = |graph: &mut FunctionGraph, value: i64| {
+        let push_const = |graph: &mut FunctionGraph, value: u64| {
             let res = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
             graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: Some(res.clone()),
-                kind: OpKind::ConstInt(value),
+                kind: OpKind::ConstUInt(value),
             });
             res
         };

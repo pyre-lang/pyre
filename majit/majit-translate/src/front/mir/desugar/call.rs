@@ -1408,14 +1408,14 @@ impl<'a> Lowering<'a> {
                             .get("types")
                             .and_then(serde_json::Value::as_array)
                             .and_then(|a| a.first())
-                        && let Some(size) = self.size_align_const_from_tyexpr(want_align, ty)
+                        && let Some(size) = self.size_align_const_uint(want_align, ty)
                     {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
-                            kind: OpKind::ConstInt(size),
+                            kind: OpKind::ConstUInt(size),
                         });
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                         let target_bb = self.block_id[target];
