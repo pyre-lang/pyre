@@ -17449,55 +17449,357 @@ pub(in crate::front::mir) fn fun_decl_to_string_is_string_str(
     to_string_instantiation_is_string_str(llbc, fd, &types, &const_generics)
 }
 
-/// `-> String` whose every write of the return place is
-/// `ToString::to_string` of an already-STR value (`&str` / rstr / `Cow<str>`).
+/// Lattice cell of a `String` return binding.
 ///
-/// `rstr.py AbstractStringRepr.ll_str` is identity: the body yields
-/// `Ptr(STR)` (`{hash, chars}`). The rust-heap `String` signature
-/// (`{cap, ptr, len}`) does not describe that layout, so a caller that
-/// paints the result `Ref("string::String")` residualizes
-/// `jit_ll_str_from_rust_string` over a value that is already `STR`.
-/// A rust-heap `String` `to_string` stays residual and yields a real
-/// `String`, so that input is not this identity.
+/// `annrpython.py` `RPythonAnnotator.binding` starts a return var at
+/// `s_ImpossibleValue` (`Uninit`); `setbinding` / `flowin` join sources
+/// until stable. `Uninit ∪ X = X`; any `NotStr` source wins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StrReturnClass {
+    Uninit,
+    Str,
+    NotStr,
+}
+
+fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass {
+    use StrReturnClass::*;
+    match (a, b) {
+        (Uninit, x) | (x, Uninit) => x,
+        (Str, Str) => Str,
+        _ => NotStr,
+    }
+}
+
+/// `-> String` whose return value is always already-STR
+/// (`rstr.py` `AbstractStringRepr.ll_str` identity).
+///
+/// The return binding is the union of every definition that reaches the
+/// return place, followed through copies/moves/temporaries and across
+/// blocks (`annrpython.py` `RPythonAnnotator.recursivecall` /
+/// `addpendingblock` / `flowin`). A rust-heap `String` source
+/// (`format!`, `String::new`/`from`, `push_str`, an opaque `String`
+/// call) makes the union `NotStr`. Recursion starts at `Uninit`
+/// (ImpossibleValue), never at `Str`: a cycle with no non-recursive STR
+/// source stays `Uninit` and is not identity; a recursive function whose
+/// every non-recursive source is STR joins to `Str` and reflows callers,
+/// the annotator's notify-on-returnblock fixpoint.
+#[cfg(test)]
 pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     llbc: &Llbc,
     fd: &FunDecl,
 ) -> bool {
+    string_return_is_ll_str(llbc, fd, None)
+}
+
+/// Looked-inside identity: the body would yield `Ptr(STR)`, and the
+/// callee is entered (`policy.py` `look_inside_graph` /
+/// `_reject_function`). A residual native still returns rust-heap
+/// `String` (`helper_return_to_i64` has no `String` arm); the caller
+/// sees that declared lltype and converts at the boundary
+/// (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Residual
+/// callees are `NotStr` sources so a wrapper that only forwards one
+/// does not stamp `return_is_str`.
+pub(in crate::front::mir) fn fun_decl_looked_inside_string_return_is_ll_str(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    dont_look_inside: &std::collections::HashSet<String>,
+) -> bool {
+    !fun_decl_is_residual(llbc, fd, dont_look_inside)
+        && string_return_is_ll_str(llbc, fd, Some(dont_look_inside))
+}
+
+fn string_return_is_ll_str(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    dont_look_inside: Option<&std::collections::HashSet<String>>,
+) -> bool {
     if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
         return false;
     }
-    let Some(body) = fd.unstructured_transient() else {
+    if !fd.has_unstructured_body() {
         return false;
-    };
-    let forward = forward_reachable_mask(llbc, &body);
-    let mut saw_to_string = false;
+    }
+    matches!(
+        string_return_class_of(llbc, fd.def_id, dont_look_inside),
+        StrReturnClass::Str
+    )
+}
+
+/// Return-var binding of `start_id`, computed as the annotator's
+/// union-until-stable over the String-returning call closure. The map is
+/// that query's `binding(getreturnvar())`, discarded when the query
+/// returns — not a persistent name side-table.
+fn string_return_class_of(
+    llbc: &Llbc,
+    start_id: u64,
+    dont_look_inside: Option<&std::collections::HashSet<String>>,
+) -> StrReturnClass {
+    let worklist = string_return_closure(llbc, start_id, dont_look_inside);
+    if worklist.is_empty() {
+        return StrReturnClass::Uninit;
+    }
+    let mut classes: std::collections::HashMap<u64, StrReturnClass> = worklist
+        .iter()
+        .copied()
+        .map(|id| (id, StrReturnClass::Uninit))
+        .collect();
+    loop {
+        let mut changed = false;
+        for &id in &worklist {
+            let Some(fd) = llbc.fn_by_id(id) else {
+                continue;
+            };
+            let next = string_return_class_in_body(llbc, fd, &classes, dont_look_inside);
+            if classes.get(&id).copied() != Some(next) {
+                classes.insert(id, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    classes
+        .get(&start_id)
+        .copied()
+        .unwrap_or(StrReturnClass::Uninit)
+}
+
+fn string_return_closure(
+    llbc: &Llbc,
+    start_id: u64,
+    dont_look_inside: Option<&std::collections::HashSet<String>>,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![start_id];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(fd) = llbc.fn_by_id(id) else {
+            continue;
+        };
+        if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
+            continue;
+        }
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        if dont_look_inside.is_some_and(|set| id != start_id && fun_decl_is_residual(llbc, fd, set))
+        {
+            continue;
+        }
+        out.push(id);
+        let Some(body) = fd.unstructured_transient() else {
+            continue;
+        };
+        for_each_regular_fun_call(llbc, &body, |callee| stack.push(callee));
+    }
+    out
+}
+
+fn for_each_regular_fun_call(llbc: &Llbc, body: &Unstructured, mut visit: impl FnMut(u64)) {
+    let forward = forward_reachable_mask(llbc, body);
     for (bb_idx, block) in body.body().iter().enumerate() {
         if !forward.get(bb_idx).copied().unwrap_or(false) || block.is_cleanup {
             continue;
         }
-        for stmt in &block.statements {
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        if let Some(id) = regular_call_fun_decl_id(&reg.kind) {
+            visit(id);
+        }
+    }
+}
+
+fn string_return_class_in_body(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    classes: &std::collections::HashMap<u64, StrReturnClass>,
+    dont_look_inside: Option<&std::collections::HashSet<String>>,
+) -> StrReturnClass {
+    let Some(body) = fd.unstructured_transient() else {
+        return StrReturnClass::Uninit;
+    };
+    let n_locals = body.locals.locals.len();
+    if n_locals == 0 {
+        return StrReturnClass::Uninit;
+    }
+    let n_blocks = body.body().len();
+    let forward = forward_reachable_mask(llbc, &body);
+    let mut entry = vec![vec![StrReturnClass::Uninit; n_locals]; n_blocks];
+    let arg_count = body.locals.arg_count as usize;
+    for index in 1..=arg_count {
+        let Some(local) = body.locals.locals.get(index) else {
+            continue;
+        };
+        entry[0][index] = if to_string_input_is_rstr_ll_str(llbc, &local.ty) {
+            StrReturnClass::Str
+        } else {
+            StrReturnClass::NotStr
+        };
+    }
+    let mut work = vec![0usize];
+    let mut queued = vec![false; n_blocks];
+    queued[0] = true;
+    let mut return_class = StrReturnClass::Uninit;
+    while let Some(bb) = work.pop() {
+        queued[bb] = false;
+        if !forward.get(bb).copied().unwrap_or(false) || body.body()[bb].is_cleanup {
+            continue;
+        }
+        let mut state = entry[bb].clone();
+        for stmt in &body.body()[bb].statements {
             let Ok(kind) = stmt.stmt_kind_ref() else {
                 continue;
             };
-            if let StmtKind::Assign(place, _) = kind
-                && matches!(place.kind, PlaceKind::Local(0))
-            {
-                return false;
+            match kind {
+                StmtKind::StorageLive(i) | StmtKind::StorageDead(i) => {
+                    let i = *i as usize;
+                    if i < state.len() {
+                        state[i] = StrReturnClass::Uninit;
+                    }
+                }
+                StmtKind::Assign(place, rvalue) => {
+                    let class = rvalue_str_class(llbc, rvalue, &mut state);
+                    assign_str_class(place, class, &mut state);
+                }
+                _ => {}
             }
         }
-        let Ok(term) = block.term_ref(llbc) else {
+        let Ok(term) = body.body()[bb].term_ref(llbc) else {
             continue;
         };
-        if let TermKind::Call { call, .. } = term
-            && matches!(call.dest.kind, PlaceKind::Local(0))
-        {
-            if !call_is_rstr_to_string(llbc, call) {
-                return false;
+        match term {
+            TermKind::Call { call, .. } => {
+                let class = call_str_class(llbc, call, classes, dont_look_inside);
+                assign_str_class(&call.dest, class, &mut state);
             }
-            saw_to_string = true;
+            TermKind::Return => {
+                return_class = str_return_class_join(return_class, state[0]);
+            }
+            _ => {}
+        }
+        for succ in successor_blocks(llbc, &body, bb, true) {
+            if succ >= n_blocks
+                || !forward.get(succ).copied().unwrap_or(false)
+                || body.body()[succ].is_cleanup
+            {
+                continue;
+            }
+            let mut changed = false;
+            for (slot, class) in entry[succ].iter_mut().zip(state.iter().copied()) {
+                let joined = str_return_class_join(*slot, class);
+                if joined != *slot {
+                    *slot = joined;
+                    changed = true;
+                }
+            }
+            if changed && !queued[succ] {
+                queued[succ] = true;
+                work.push(succ);
+            }
         }
     }
-    saw_to_string
+    return_class
+}
+
+fn rvalue_str_class(llbc: &Llbc, rvalue: &Rvalue, state: &mut [StrReturnClass]) -> StrReturnClass {
+    match rvalue {
+        Rvalue::Ref { place, kind, .. } if borrow_kind_is_exclusive(kind) => {
+            kill_str_class(place, state);
+            StrReturnClass::NotStr
+        }
+        Rvalue::RawPtr { place, kind, .. } if borrow_kind_is_exclusive(kind) => {
+            kill_str_class(place, state);
+            StrReturnClass::NotStr
+        }
+        Rvalue::Use(op, _) => operand_str_class(llbc, op, state),
+        _ => StrReturnClass::NotStr,
+    }
+}
+
+fn operand_str_class(llbc: &Llbc, op: &Operand, state: &[StrReturnClass]) -> StrReturnClass {
+    match op {
+        Operand::Copy(place) | Operand::Move(place) => place_str_class(llbc, place, state),
+        Operand::Const(_) => const_operand_tyref(op, llbc)
+            .map(|ty| ty_str_class(llbc, &ty))
+            .unwrap_or(StrReturnClass::NotStr),
+    }
+}
+
+fn place_str_class(llbc: &Llbc, place: &Place, state: &[StrReturnClass]) -> StrReturnClass {
+    match place.kind {
+        PlaceKind::Local(i) => state
+            .get(i as usize)
+            .copied()
+            .unwrap_or(StrReturnClass::Uninit),
+        PlaceKind::Projection(..) => ty_str_class(llbc, &place.ty),
+        PlaceKind::Global { .. } | PlaceKind::Unknown => StrReturnClass::NotStr,
+    }
+}
+
+fn ty_str_class(llbc: &Llbc, ty: &TyRef) -> StrReturnClass {
+    if to_string_input_is_rstr_ll_str(llbc, ty) {
+        StrReturnClass::Str
+    } else {
+        StrReturnClass::NotStr
+    }
+}
+
+fn kill_str_class(place: &Place, state: &mut [StrReturnClass]) {
+    if let Some(root) = place_root_local(place)
+        && root < state.len()
+    {
+        state[root] = StrReturnClass::NotStr;
+    }
+}
+
+fn assign_str_class(place: &Place, class: StrReturnClass, state: &mut [StrReturnClass]) {
+    match place.kind {
+        PlaceKind::Local(i) => {
+            let i = i as usize;
+            if i < state.len() {
+                state[i] = class;
+            }
+        }
+        PlaceKind::Projection(..) => kill_str_class(place, state),
+        PlaceKind::Global { .. } | PlaceKind::Unknown => {}
+    }
+}
+
+fn call_str_class(
+    llbc: &Llbc,
+    call: &CallPayload,
+    classes: &std::collections::HashMap<u64, StrReturnClass>,
+    dont_look_inside: Option<&std::collections::HashSet<String>>,
+) -> StrReturnClass {
+    // Opaque `ToString::to_string` of already-STR is a STR source even
+    // though the FunDecl has no body (`rstr.py` `AbstractStringRepr.ll_str`).
+    if call_is_rstr_to_string(llbc, call) {
+        return StrReturnClass::Str;
+    }
+    if to_string_input_is_rstr_ll_str(llbc, &call.dest.ty) {
+        return StrReturnClass::Str;
+    }
+    let CallFunc::Regular(reg) = &call.func else {
+        return StrReturnClass::NotStr;
+    };
+    let Some(id) = regular_call_fun_decl_id(&reg.kind) else {
+        return StrReturnClass::NotStr;
+    };
+    if let Some(set) = dont_look_inside
+        && let Some(callee) = llbc.fn_by_id(id)
+        && fun_decl_is_residual(llbc, callee, set)
+    {
+        return StrReturnClass::NotStr;
+    }
+    classes.get(&id).copied().unwrap_or(StrReturnClass::NotStr)
 }
 
 /// `ToString::to_string` of an already-STR word: the call-site lowering

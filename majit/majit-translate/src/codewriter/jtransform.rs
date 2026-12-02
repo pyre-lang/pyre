@@ -29303,6 +29303,11 @@ mod tests {
         (graph, s_var)
     }
 
+    /// Residual native of a `-> String` function returns rust-heap
+    /// `String`, even when the body would be `AbstractStringRepr.ll_str`
+    /// identity if looked inside (`policy.py` `look_inside_graph`).
+    /// `str()` converts at that boundary
+    /// (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
     #[test]
     fn transform_graph_lowers_rust_string_str_to_copy_residual() {
         let (graph, s_var) = rust_string_str_graph();

@@ -5602,9 +5602,14 @@ impl SemanticFunctionHeader {
             raw_alloc_flavor_structs,
         );
         // `GraphStamp::apply` overwrites `finish()`'s `return_is_str`.
-        // `AbstractStringRepr.ll_str` identity: a `-> String` body that
-        // is `to_string` of an already-STR value yields `Ptr(STR)`.
-        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+        // Looked-inside `AbstractStringRepr.ll_str` identity yields
+        // `Ptr(STR)`. A residual native still returns rust-heap `String`
+        // (`policy.py` `look_inside_graph`); the caller sees that
+        // declared lltype (`annrpython.py` `RPythonAnnotator.recursivecall`).
+        if !return_is_str
+            && !harvested_hint(elidable_residual)
+            && fun_decl_looked_inside_string_return_is_ll_str(llbc, fd, dont_look_inside)
+        {
             return_is_str = true;
             return_class_root = None;
         }
@@ -11045,9 +11050,13 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         );
         lo.graph.return_is_str =
             dont_look_inside_return_is_str(output, llbc, static_addrs.error_carrier);
-        // `-> String` whose body is `to_string` of an already-STR value
-        // yields `Ptr(STR)` (`rstr.py AbstractStringRepr.ll_str`).
-        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+        // Looked-inside `AbstractStringRepr.ll_str` identity yields
+        // `Ptr(STR)`. Residual natives keep rust-heap `String`
+        // (`policy.py` `look_inside_graph`); `GraphStamp::apply`
+        // overwrites this from the header, which uses the same rule.
+        if !lo.graph.return_is_str
+            && fun_decl_looked_inside_string_return_is_ll_str(llbc, fd, dont_look_inside)
+        {
             lo.graph.return_is_str = true;
             lo.graph.return_class_root = None;
         }

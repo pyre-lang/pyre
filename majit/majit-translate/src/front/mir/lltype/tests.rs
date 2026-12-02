@@ -25,15 +25,21 @@ use crate::front::mir::tests::assert_graph_operands_defined;
 use crate::front::mir::tests::interior_adt;
 use crate::front::mir::tests::interior_assign;
 use crate::front::mir::tests::interior_bb;
+use crate::front::mir::tests::interior_call_with_types;
 use crate::front::mir::tests::interior_caller;
+use crate::front::mir::tests::interior_copy;
+use crate::front::mir::tests::interior_fun;
 use crate::front::mir::tests::interior_local;
 use crate::front::mir::tests::interior_place;
 use crate::front::mir::tests::interior_raw_mut;
 use crate::front::mir::tests::interior_return;
 use crate::front::mir::tests::interior_shared;
+use crate::front::mir::tests::interior_span;
 use crate::front::mir::tests::interior_struct;
+use crate::front::mir::tests::interior_unwind;
 use crate::front::mir::tests::interior_use;
 use crate::front::mir::tests::interior_usize;
+use crate::front::mir::tests::llbc_with_types_traits_globals;
 use crate::front::mir::tests::opaque_type;
 use crate::front::mir::tests::{field_keys, size_parent};
 
@@ -29283,4 +29289,701 @@ fn interpreter_pyframe_identity_survives_frame_anchor_class_root() {
             .is_some(),
         "intern of pyframe::PyFrame must yield a ClassDef"
     );
+}
+
+/// `alloc::string::String` plus blanket `ToString::to_string` (opaque).
+fn string_to_string_scaffold() -> (
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+) {
+    let str_ty = serde_json::json!({"Adt": {"builtin": "Str"}});
+    let string_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let recv = serde_json::json!({"Ref": ["Erased", str_ty.clone(), "Shared"]});
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let to_string = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Impl": {"Trait": 0}},
+                {"Ident": ["to_string", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [{"Ref": ["Erased", type_var.clone(), "Shared"]}],
+            "output": string_ty.clone()
+        },
+        "generics": {"types": [{"index": 0}], "const_generics": [], "trait_clauses": []},
+        "body": "Opaque"
+    });
+    let string_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Ident": ["String", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "kind": {"Struct": []}
+    });
+    let trait_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Ident": ["ToString", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "methods": [{"skip_binder": {"name": "to_string"}}]
+    });
+    let trait_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": { "types": [type_var] }
+        },
+        "methods": []
+    });
+    (
+        str_ty,
+        string_ty,
+        recv,
+        to_string,
+        string_decl,
+        trait_decl,
+        trait_impl,
+    )
+}
+
+fn to_string_call(
+    dest: serde_json::Value,
+    recv: &serde_json::Value,
+    str_ty: &serde_json::Value,
+    target: u64,
+    unwind: u64,
+) -> serde_json::Value {
+    interior_call_with_types(
+        1,
+        vec![interior_copy(interior_place(1, recv))],
+        dest,
+        target,
+        unwind,
+        vec![str_ty.clone()],
+    )
+}
+
+fn string_identity_fun(
+    def_id: u64,
+    name: &str,
+    arg_count: u64,
+    inputs: Vec<serde_json::Value>,
+    output: serde_json::Value,
+    locals: Vec<serde_json::Value>,
+    body: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    interior_fun(def_id, name, arg_count, inputs, output, locals, body)
+}
+
+fn string_return_dataflow_llbc(funs: Vec<serde_json::Value>) -> Llbc {
+    string_return_dataflow_llbc_globals(funs, vec![])
+}
+
+fn string_return_dataflow_llbc_globals(
+    funs: Vec<serde_json::Value>,
+    globals: Vec<serde_json::Value>,
+) -> Llbc {
+    let (_str_ty, _string_ty, _recv, to_string, string_decl, trait_decl, trait_impl) =
+        string_to_string_scaffold();
+    // `fn_by_id` indexes `fun_decls` by def_id. Slot 0 is unused;
+    // `to_string` is 1; callers start at 2.
+    let unused = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "unused"], true),
+        "signature": {"is_unsafe": true, "inputs": [], "output": {"Tuple": []}},
+        "body": "Opaque"
+    });
+    let mut all = vec![unused, to_string];
+    all.extend(funs);
+    llbc_with_types_traits_globals(
+        "fixture",
+        vec![string_decl],
+        all,
+        globals,
+        vec![trait_decl],
+        vec![trait_impl],
+    )
+}
+
+fn format_opaque(def_id: u64, string_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": interior_meta(&["alloc", "fmt", "format"], false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": string_ty
+        },
+        "body": "Opaque"
+    })
+}
+
+fn look_inside_false_marker(leaf: &str) -> serde_json::Value {
+    let marker = format!("_jit_look_inside_{leaf}");
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", marker.as_str()], true),
+        "global_kind": "NamedConst",
+        "ty": {"Scalar": "Bool"},
+        "value": [{"Bool": false}, {"Scalar": "Bool"}]
+    })
+}
+
+fn fn_by_name<'a>(llbc: &'a Llbc, leaf: &str) -> &'a majit_charon_reader::ullbc::FunDecl {
+    llbc.iter_fun_decls()
+        .find(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(leaf))
+        .unwrap_or_else(|| panic!("expected FunDecl {leaf}"))
+}
+
+/// Direct `return s.to_string()` still qualifies.
+#[test]
+fn string_return_identity_direct_to_string_is_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let fun = string_identity_fun(
+        2,
+        "direct",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 1, 2),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc(vec![fun]);
+    let fd = fn_by_name(&llbc, "direct");
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "direct to_string of &str is AbstractStringRepr.ll_str"
+    );
+}
+
+/// (a) `let t = s.to_string(); t` — the syntactic Local(0) test rejected this.
+#[test]
+fn string_return_identity_temp_forward_is_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let fun = string_identity_fun(
+        2,
+        "via_temp",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+            interior_local(2, Some("t"), &string_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(2, &string_ty), &recv, &str_ty, 1, 3),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &string_ty),
+                    interior_use(interior_place(2, &string_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc(vec![fun]);
+    let fd = fn_by_name(&llbc, "via_temp");
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "to_string forwarded through a temporary is still ll_str identity"
+    );
+}
+
+/// (b) two returns in different blocks, both STR.
+#[test]
+fn string_return_identity_two_str_blocks_is_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let fun = string_identity_fun(
+        2,
+        "two_str",
+        2,
+        vec![recv.clone(), bool_ty.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+            interior_local(2, Some("flag"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_span(),
+                    "kind": {"Switch": {
+                        "discr": interior_copy(interior_place(2, &bool_ty)),
+                        "targets": {"If": [1, 2]}
+                    }}
+                }),
+            ),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 3, 4),
+            ),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 3, 4),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc(vec![fun]);
+    let fd = fn_by_name(&llbc, "two_str");
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "union of two STR returns is STR"
+    );
+}
+
+/// (c) one STR return and one `format!` return is not STR.
+#[test]
+fn string_return_identity_mixed_format_is_not_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let fun = string_identity_fun(
+        2,
+        "mixed",
+        2,
+        vec![recv.clone(), bool_ty.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+            interior_local(2, Some("flag"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_span(),
+                    "kind": {"Switch": {
+                        "discr": interior_copy(interior_place(2, &bool_ty)),
+                        "targets": {"If": [1, 2]}
+                    }}
+                }),
+            ),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 3, 4),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(3, vec![], interior_place(0, &string_ty), 3, 4, vec![]),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let format = format_opaque(3, &string_ty);
+    let llbc = string_return_dataflow_llbc(vec![fun, format]);
+    let fd = fn_by_name(&llbc, "mixed");
+    assert!(
+        !super::fun_decl_string_return_is_ll_str_identity(&llbc, fd),
+        "a format! arm is a rust-heap String source"
+    );
+}
+
+/// (d) wrapper of a temp-forwarding wrapper is STR.
+#[test]
+fn string_return_identity_wrapper_of_wrapper_is_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let inner = string_identity_fun(
+        2,
+        "via_temp",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+            interior_local(2, Some("t"), &string_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(2, &string_ty), &recv, &str_ty, 1, 3),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &string_ty),
+                    interior_use(interior_place(2, &string_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let wrap = string_identity_fun(
+        3,
+        "wrap",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    2,
+                    vec![interior_copy(interior_place(1, &recv))],
+                    interior_place(0, &string_ty),
+                    1,
+                    2,
+                    vec![],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let wrap2 = string_identity_fun(
+        4,
+        "wrap2",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    3,
+                    vec![interior_copy(interior_place(1, &recv))],
+                    interior_place(0, &string_ty),
+                    1,
+                    2,
+                    vec![],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc(vec![inner, wrap, wrap2]);
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fn_by_name(&llbc, "via_temp")),
+        "inner temp-forward is identity"
+    );
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fn_by_name(&llbc, "wrap")),
+        "wrapper of identity is identity"
+    );
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, fn_by_name(&llbc, "wrap2")),
+        "wrapper of wrapper is identity"
+    );
+}
+
+/// (e) identity body reached as a residual native is not Ptr(STR).
+#[test]
+fn string_return_identity_residual_native_is_not_looked_inside_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let direct = string_identity_fun(
+        2,
+        "direct",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 1, 2),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let wrap = string_identity_fun(
+        3,
+        "residual_wrap",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    2,
+                    vec![interior_copy(interior_place(1, &recv))],
+                    interior_place(0, &string_ty),
+                    1,
+                    2,
+                    vec![],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = string_return_dataflow_llbc_globals(
+        vec![direct, wrap],
+        vec![look_inside_false_marker("direct")],
+    );
+    let direct = fn_by_name(&llbc, "direct");
+    let wrap = fn_by_name(&llbc, "residual_wrap");
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, direct),
+        "body dataflow still sees ll_str identity"
+    );
+    let mut dont_look_inside = std::collections::HashSet::new();
+    dont_look_inside.insert(direct.item_meta.name_path_stripped().to_string());
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, direct, &dont_look_inside),
+        "residual native is rust-heap String, not Ptr(STR)"
+    );
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, wrap, &dont_look_inside),
+        "wrapper of a residual String call is not Ptr(STR)"
+    );
+
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower residual_wrap fixture");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let direct_graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "direct")
+        .unwrap_or_else(|| panic!("expected direct, functions={names:?}"))
+        .graph();
+    assert!(
+        !direct_graph.return_is_str,
+        "dont_look_inside identity stub keeps the rust-heap String ABI"
+    );
+    let wrap_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == "residual_wrap")
+        .unwrap_or_else(|| panic!("expected residual_wrap, functions={names:?}"));
+    assert!(
+        !wrap_fn.graph().return_is_str,
+        "looked-inside wrapper of a residual String call is not Ptr(STR)"
+    );
+    let call_tys: Vec<&ValueType> = wrap_fn
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } if segments.last().map(String::as_str) == Some("direct") => Some(result_ty),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !call_tys.is_empty(),
+        "residual_wrap must call direct; ops={:?}",
+        crate::front::mir::tests::graph_ops(wrap_fn.graph())
+    );
+    assert!(
+        call_tys.iter().all(|ty| !matches!(ty, ValueType::Str)),
+        "residual call sees the declared String lltype: {call_tys:?}"
+    );
+}
+
+/// HEAD's syntactic classifier: `ToString::to_string` must write
+/// `Local(0)` and any `Assign` to that local rejects.
+fn syntactic_string_return_is_ll_str_identity(
+    llbc: &Llbc,
+    fd: &majit_charon_reader::ullbc::FunDecl,
+) -> bool {
+    if !super::tyref_is_rust_heap_string(&fd.signature.output, llbc) {
+        return false;
+    }
+    let Some(body) = fd.unstructured_transient() else {
+        return false;
+    };
+    let forward = crate::front::mir::forward_reachable_mask(llbc, &body);
+    let mut saw_to_string = false;
+    for (bb_idx, block) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) || block.is_cleanup {
+            continue;
+        }
+        for stmt in &block.statements {
+            let Ok(kind) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            if let majit_charon_reader::ullbc::StmtKind::Assign(place, _) = kind
+                && matches!(place.kind, majit_charon_reader::ullbc::PlaceKind::Local(0))
+            {
+                return false;
+            }
+        }
+        let Ok(term) = block.term_ref(llbc) else {
+            continue;
+        };
+        if let majit_charon_reader::ullbc::TermKind::Call { call, .. } = term
+            && matches!(
+                call.dest.kind,
+                majit_charon_reader::ullbc::PlaceKind::Local(0)
+            )
+        {
+            if !super::call_is_rstr_to_string(llbc, call) {
+                return false;
+            }
+            saw_to_string = true;
+        }
+    }
+    saw_to_string
+}
+
+fn collect_string_return_identity(llbc: &Llbc, syntactic: bool) -> Vec<String> {
+    let mut names = Vec::new();
+    for fd in llbc.iter_fun_decls() {
+        let hit = if syntactic {
+            syntactic_string_return_is_ll_str_identity(llbc, fd)
+        } else {
+            super::fun_decl_string_return_is_ll_str_identity(llbc, fd)
+        };
+        if hit {
+            names.push(fd.item_meta.name_path_str().to_string());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Production `-> String` identity set. Dataflow is a superset of the
+/// old Local(0) spelling. `type_name_of` is `AbstractStringRepr.ll_str`.
+#[test]
+fn string_return_identity_production_is_superset_of_syntactic() {
+    let paths = [
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+        crate::runtime_names::artifacts::OBJECT_ULLBC,
+        crate::runtime_names::artifacts::MODULE_ULLBC,
+        crate::runtime_names::artifacts::JIT_ULLBC,
+        crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+    ];
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for path in paths {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+            continue;
+        };
+        before.extend(collect_string_return_identity(llbc, true));
+        after.extend(collect_string_return_identity(llbc, false));
+    }
+    before.sort();
+    before.dedup();
+    after.sort();
+    after.dedup();
+    let missing: Vec<&String> = before.iter().filter(|n| !after.contains(n)).collect();
+    assert!(
+        missing.is_empty(),
+        "dataflow dropped syntactic identity functions: {missing:?}"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|n| n.ends_with("::type_name_of") || n == "type_name_of"),
+        "type_name_of must stay ll_str identity; after={after:?}"
+    );
+    if let Ok(dir) = std::env::var("RB95_CENSUS") {
+        let added: Vec<&String> = after.iter().filter(|n| !before.contains(n)).collect();
+        let text = format!(
+            "before ({})\n{}\n\nafter ({})\n{}\n\nadded ({})\n{}\n",
+            before.len(),
+            before.join("\n"),
+            after.len(),
+            after.join("\n"),
+            added.len(),
+            added
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        std::fs::write(format!("{dir}/census.txt"), text).expect("write RB95_CENSUS census.txt");
+    }
 }
