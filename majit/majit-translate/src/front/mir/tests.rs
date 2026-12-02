@@ -27342,10 +27342,21 @@ pub(in crate::front::mir) fn llbc_with_types_impls(
     llbc_with_types_traits(crate_name, types, funs, vec![], trait_impls)
 }
 
-fn llbc_with_types_traits(
+pub(in crate::front::mir) fn llbc_with_types_traits(
     crate_name: &str,
     types: Vec<serde_json::Value>,
     funs: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
+    llbc_with_types_traits_globals(crate_name, types, funs, vec![], trait_decls, trait_impls)
+}
+
+pub(in crate::front::mir) fn llbc_with_types_traits_globals(
+    crate_name: &str,
+    types: Vec<serde_json::Value>,
+    funs: Vec<serde_json::Value>,
+    globals: Vec<serde_json::Value>,
     trait_decls: Vec<serde_json::Value>,
     trait_impls: Vec<serde_json::Value>,
 ) -> Llbc {
@@ -27356,7 +27367,7 @@ fn llbc_with_types_traits(
             "crate_name": crate_name,
             "type_decls": types,
             "fun_decls": funs,
-            "global_decls": [],
+            "global_decls": globals,
             "trait_decls": trait_decls,
             "trait_impls": trait_impls
         }
@@ -54463,7 +54474,7 @@ fn declared_gc_layout_gckind_follows_gctype_or_template() {
     );
 }
 
-fn interior_span() -> serde_json::Value {
+pub(in crate::front::mir) fn interior_span() -> serde_json::Value {
     serde_json::json!({
         "data": {
             "file_id": 0,
@@ -54831,7 +54842,7 @@ fn interior_stmt(kind: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"kind": kind, "span": interior_span()}).into()
 }
 
-fn interior_copy(place: serde_json::Value) -> serde_json::Value {
+pub(in crate::front::mir) fn interior_copy(place: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"Read": place})
 }
 
@@ -54868,7 +54879,7 @@ fn interior_call(
     interior_call_with_types(fun, args, dest, target, unwind, vec![])
 }
 
-fn interior_call_with_types(
+pub(in crate::front::mir) fn interior_call_with_types(
     fun: u64,
     args: Vec<serde_json::Value>,
     dest: serde_json::Value,
@@ -54919,7 +54930,7 @@ fn interior_trailing_return() -> serde_json::Value {
     interior_bb(vec![], interior_return())
 }
 
-fn interior_unwind() -> serde_json::Value {
+pub(in crate::front::mir) fn interior_unwind() -> serde_json::Value {
     serde_json::json!({"span": interior_span(), "kind": "UnwindResume"})
 }
 
@@ -54934,7 +54945,7 @@ pub(in crate::front::mir) fn interior_caller(
     interior_fun(0, name, arg_count, inputs, output, locals, body)
 }
 
-fn interior_fun(
+pub(in crate::front::mir) fn interior_fun(
     def_id: u64,
     name: &str,
     arg_count: u64,
