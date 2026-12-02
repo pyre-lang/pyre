@@ -10005,22 +10005,20 @@ fn compiled_procedure_token_on_driver(
 ) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
     use majit_metainterp::warmstate::JcFlags;
     let (driver, _) = driver_pair();
-    let meta = driver.meta_interp();
-    {
-        let warm = meta.warm_state_ref_for_driver(jd_no)?;
-        if warm.back_edge_jit_is_off() {
-            return None;
-        }
-        let cell = warm.cell_by_key(green_key)?;
-        if cell
-            .flags
-            .get()
-            .intersects(JcFlags::JC_TRACING | JcFlags::JC_TEMPORARY)
-        {
-            return None;
-        }
+    let warm = driver.meta_interp().warm_state_ref_for_driver(jd_no)?;
+    if warm.back_edge_jit_is_off() {
+        return None;
     }
-    meta.entry_procedure_token_on_driver(jd_no, green_key)
+    let cell = warm.cell_by_key(green_key)?;
+    if cell
+        .flags
+        .get()
+        .intersects(JcFlags::JC_TRACING | JcFlags::JC_TEMPORARY)
+    {
+        return None;
+    }
+    cell.get_procedure_token()
+        .filter(|token| token.has_compiled_code())
 }
 
 /// `execute_assembler` for a compiled `generatorentry` cell.
