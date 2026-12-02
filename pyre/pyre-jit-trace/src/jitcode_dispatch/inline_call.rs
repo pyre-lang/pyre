@@ -18538,7 +18538,9 @@ pub(crate) fn try_walker_inline_get_and_call_index<Sym: WalkSym>(
     if candidate.method != concrete_method {
         return Ok(None);
     }
-    let Some((result, _)) = try_walker_inline_index(ctx, op, code, dst, candidate)? else {
+    let Some((result, _)) =
+        try_walker_inline_index(ctx, op, code, dst, candidate, Some(*method_op))?
+    else {
         return Ok(None);
     };
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', result)?;
@@ -23860,9 +23862,6 @@ fn try_walker_descend_type_instancecheck<Sym: WalkSym>(
     if fbw_inline_diag_enabled()
         && let Some(decline) = descent_decline(jitcode.index(), &[(0, 2)])
     {
-        if matches!(decline, DescentDecline::Helper(_)) {
-            log_descent_unlowered_helper_blockers(jitcode.index());
-        }
         eprintln!(
             "[isinstance-inline-scan] pc={} ignored={} fnaddr={:#x} name={}",
             op.pc,
@@ -24443,7 +24442,6 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         )
     };
     ctx.fbw_mode.subwalk_floor = saved_subwalk_floor;
-    ctx.fbw_mode.transparent_helper_jitcode_index = saved_helper;
     // `abort/` in a helper body is an un-lowered `OpKind`, the same class
     // as a symbolic residual (`orthodox_helper_subwalk_result`). Convert
     // before the residualize arms so `AbortMarkerReached` takes the same
@@ -27040,6 +27038,25 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                         Ok(_) => false,
                     };
+                    // Sample rewindability before `cut_trace_with_snapshots`
+                    // undoes journaled stores. After the cut,
+                    // `fbw_journaled_effects_since` is 0 and a raw odometer
+                    // compare treats those stores as unrewindable, refusing
+                    // CALL replay (`do_residual_call`) and convert
+                    // (`try_latch_effectful_helper_child_abort` already
+                    // returned false for journaled-only effects).
+                    let child_unrewindable = match (
+                        &result,
+                        parent.effects_at_call,
+                        parent.heap_writing_at_call,
+                        parent.suspend_trace_position,
+                    ) {
+                        (Err(_), Some(effects), Some(heap), Some(pos)) => {
+                            fbw_unrewindable_since(effects, pos, heap)
+                        }
+                        (Err(_), Some(effects), _, _) => fbw_executed_effect_count() != effects,
+                        _ => false,
+                    };
                     let result = match result {
                         Err(error)
                             if (error.residual_executed_resume().is_some()
@@ -27078,12 +27095,11 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     };
                     // `_get_opimpl_method` has already advanced the nested
                     // frame past an executed residual. Replaying this CALL
-                    // (`parent.pc = caller_pc`) would apply that effect again.
-                    if result.is_err()
-                        && parent
-                            .effects_at_call
-                            .is_some_and(|at_call| fbw_executed_effect_count() != at_call)
-                    {
+                    // (`parent.pc = caller_pc`) would apply an unrewindable
+                    // effect again. Journaled stores the cut undoes
+                    // (`fbw_gc_store_journal_cut`) residualize once
+                    // (`pyjitpl.py` `history.cut` + `do_residual_call`).
+                    if result.is_err() && child_unrewindable {
                         if fbw_debug_abort_enabled() {
                             eprintln!(
                                 "[subwalk-driver] decline CALL replay: this step applied \
@@ -28036,7 +28052,9 @@ fn collect_unpublished_ancestor_helper_parents<Sym: WalkSym>(
             .get(i + 1)
             .map(|child| child.caller_pc)
             .unwrap_or(innermost_caller_pc);
-        if helper_activation_already_on_framestack(&session.borrow(), &frame.frame_state) {
+        let already_on_framestack =
+            helper_activation_already_on_framestack(&session.borrow(), &frame.frame_state);
+        if already_on_framestack {
             continue;
         }
         let Some(index) = frame
@@ -28124,9 +28142,9 @@ fn splice_ancestor_helper_slice<Sym: WalkSym>(
             .get(i + 1)
             .map(|child| child.caller_pc)
             .unwrap_or(innermost_caller_pc);
-        if helper_activation_already_on_framestack(&frame.session.borrow(), &frame.frame_state)
-            && !super::residual_call::latched_multi_was_built_portal_first()
-        {
+        let already_on_framestack =
+            helper_activation_already_on_framestack(&frame.session.borrow(), &frame.frame_state);
+        if already_on_framestack && !super::residual_call::latched_multi_was_built_portal_first() {
             debug_assert!(
                 !seen_unpublished,
                 "unpublished helper ancestor is not an innermost-ward suffix"
@@ -29024,6 +29042,7 @@ where
         step_trace_position: None,
         step_effect_count: 0,
         step_heap_writing: 0,
+        step_residual_counts: (0, 0, 0),
         step_unjournaled: false,
         cut_residual_preamble: false,
         residual_step: false,

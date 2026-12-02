@@ -7572,7 +7572,7 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p3_inst!(
+    cp3!(
         entries,
         interned_residual_inst_path(
             "pyre_object::rordereddict::ll_dict_lookup_trampoline",
@@ -8889,11 +8889,10 @@ mod tests {
         majit_stringbuilder_build_jit_abi, majit_stringbuilder_new_jit_abi,
         module_dict_getdictvalue_no_unwrapping_pure_word, object_dict_getitem_str_hashed_word,
         object_dict_getitem_str_word, occupied_published_addr, pin_gcrefs_jit_abi,
-        pyframe_get_w_globals_word, pyframe_load_global_value_word,
-        pyframe_load_name_value_word, pyre_class_pytype_addrs, pyre_class_pytype_by_struct_addrs,
-        pyre_class_typeidcell_addrs, replace_value_word_jit_abi, 
-        shadow_stack_get_word, shadow_stack_push_word, shadow_stack_try_pop_to_word,
-        slot_from_cached_word, switch_to_correct_strategy_word,
+        pyframe_get_w_globals_word, pyframe_load_global_value_word, pyframe_load_name_value_word,
+        pyre_class_pytype_addrs, pyre_class_pytype_by_struct_addrs, pyre_class_typeidcell_addrs,
+        replace_value_word_jit_abi, shadow_stack_get_word, shadow_stack_push_word,
+        shadow_stack_try_pop_to_word, slot_from_cached_word, switch_to_correct_strategy_word,
         unicode_dict_getitem_str_hashed_word, unicode_dict_getitem_str_word,
         w_dict_getitem_str_object_strategy_hashed_word, w_dict_lookup_bytes_strategy_word,
         w_dict_lookup_identity_strategy_word, w_dict_lookup_int_strategy_word,
