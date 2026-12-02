@@ -3942,6 +3942,10 @@ fn window_has_join_chars(graph: &crate::model::FunctionGraph) -> bool {
     })
 }
 
+fn window_has_leaf(graph: &crate::model::FunctionGraph, name: &str) -> bool {
+    window_call_leafs(graph).iter().any(|leaf| leaf == name)
+}
+
 pub(in crate::front::mir) fn window_unwind_and_return_blocks()
 -> (serde_json::Value, serde_json::Value) {
     (
@@ -4400,6 +4404,908 @@ fn window_f4_mut_slice_as_mut_ptr_write_is_not_a_copy() {
         "F4 writes through the mut pointer; graph={}",
         graph.dump()
     );
+}
+
+/// A call-returned `&mut [u8]` window indexed with `RangeFrom` then
+/// `as_mut_ptr` is `window_subslice` (`rffi.ptradd` / `direct_ptradd`).
+/// The CALL dest of `w_bytearray_data_mut` is the `{ptr, len}` pair a
+/// `Vec<u8>`-derived window is; `index_mut` is not a residual.
+#[test]
+fn call_returned_mut_u8_rangefrom_as_mut_ptr_is_ptradd() {
+    use crate::model::{CallTarget, OpKind};
+
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj_ref = serde_json::json!({"Ref": ["Erased", obj_adt, "Shared"]});
+    let mut_slice = window_mut_slice();
+    let mut_ptr = window_mut_u8_ptr();
+    let n = window_usize();
+    let rangefrom_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "bytearrayobject", "W_BytearrayObject"], true),
+        "kind": {"Struct": []}
+    });
+    let rangefrom = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "ops", "range", "RangeFrom"], true),
+        "kind": {"Struct": [{
+            "name": "start",
+            "ty": n,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let data_mut = window_opaque_fun(
+        1,
+        &["pyre_object", "bytearrayobject", "w_bytearray_data_mut"],
+        vec![obj_ref.clone()],
+        mut_slice.clone(),
+    );
+    let generic_mut_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Mut"]
+    });
+    let index_mut = window_opaque_fun(
+        2,
+        &["core", "slice", "index", "<Impl>", "index_mut"],
+        vec![generic_mut_slice, rangefrom_adt.clone()],
+        mut_slice.clone(),
+    );
+    let as_mut_ptr = window_opaque_fun(
+        3,
+        &["core", "slice", "<Impl>", "as_mut_ptr"],
+        vec![mut_slice.clone()],
+        mut_ptr.clone(),
+    );
+    let range_place = window_place(serde_json::json!({"Local": 4}), &rangefrom_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "call_returned_mut_u8_rangefrom_as_mut_ptr"], true),
+        "signature": {"is_unsafe": true, "inputs": [obj_ref, n], "output": mut_ptr},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &mut_ptr),
+                window_local(1, &obj_ref),
+                window_local(2, &n),
+                window_local(3, &mut_slice),
+                window_local(4, &rangefrom_adt),
+                window_local(5, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &obj_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            range_place,
+                            {"Aggregate": [
+                                {"Adt": [1, 0, null]},
+                                [{"Read": window_place(serde_json::json!({"Local": 2}), &n)}]
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                            {"Move": window_place(serde_json::json!({"Local": 4}), &rangefrom_adt)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 5}), &mut_slice), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 3},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 5}), &mut_slice)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &mut_ptr), "target": 4, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(
+        vec![obj, rangefrom],
+        vec![caller, data_mut, index_mut, as_mut_ptr],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "call_returned_mut_u8_rangefrom_as_mut_ptr")
+            .expect("lower w[start..].as_mut_ptr on a call-returned window");
+    let leafs = window_call_leafs(&graph);
+    let residual_index_mut = window_graph_ops(&graph).iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("index_mut")
+        )
+    });
+    assert!(
+        !residual_index_mut,
+        "index_mut of a call-returned mut window is pair_subslice; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !window_has_leaf(&graph, "as_mut_ptr"),
+        "as_mut_ptr is the pointer word; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        window_has_leaf(&graph, "direct_ptradd"),
+        "RangeFrom of a mut window is rffi.ptradd; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// A call-returned `&mut [u8]` window indexed with `Range` then
+/// `copy_from_slice` is `ll_slice_arraycopy_u8` (`rgc.ll_arraycopy` /
+/// `rlist.py` `ll_listsetslice`). `index_mut` is not a residual.
+#[test]
+fn call_returned_mut_u8_range_copy_from_slice_is_arraycopy() {
+    use crate::model::{CallTarget, OpKind};
+
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj_ref = serde_json::json!({"Ref": ["Erased", obj_adt, "Shared"]});
+    let mut_slice = window_mut_slice();
+    let shared = window_shared_slice();
+    let n = window_usize();
+    let unit = serde_json::json!({"Tuple": []});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [n.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let range_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": range_generics.clone()}
+    });
+    let obj = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "bytearrayobject", "W_BytearrayObject"], true),
+        "kind": {"Struct": []}
+    });
+    let range = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "ops", "range", "Range"], true),
+        "kind": {"Struct": [
+            {"name": "start", "ty": n, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}},
+            {"name": "end", "ty": n, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}}
+        ]}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let data_mut = window_opaque_fun(
+        1,
+        &["pyre_object", "bytearrayobject", "w_bytearray_data_mut"],
+        vec![obj_ref.clone()],
+        mut_slice.clone(),
+    );
+    let generic_mut_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Mut"]
+    });
+    let index_mut = window_opaque_fun(
+        2,
+        &["core", "slice", "index", "<Impl>", "index_mut"],
+        vec![generic_mut_slice, range_adt.clone()],
+        mut_slice.clone(),
+    );
+    let copy_from_slice = window_opaque_fun(
+        3,
+        &["core", "slice", "<Impl>", "copy_from_slice"],
+        vec![mut_slice.clone(), shared.clone()],
+        unit.clone(),
+    );
+    let range_place = window_place(serde_json::json!({"Local": 6}), &range_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "call_returned_mut_u8_range_copy_from_slice"], true),
+        "signature": {"is_unsafe": true, "inputs": [obj_ref, n, n, shared], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 4, "locals": [
+                window_local(0, &unit),
+                window_local(1, &obj_ref),
+                window_local(2, &n),
+                window_local(3, &n),
+                window_local(4, &shared),
+                window_local(5, &mut_slice),
+                window_local(6, &range_adt),
+                window_local(7, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &obj_ref)}]}, "dest": window_place(serde_json::json!({"Local": 5}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            range_place,
+                            {"Aggregate": [
+                                {"Adt": [
+                                    {"id": 1, "generics": range_generics.clone()},
+                                    0,
+                                    null
+                                ]},
+                                [
+                                    {"Read": window_place(serde_json::json!({"Local": 2}), &n)},
+                                    {"Read": window_place(serde_json::json!({"Local": 3}), &n)}
+                                ]
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 5}), &mut_slice)},
+                            {"Move": window_place(serde_json::json!({"Local": 6}), &range_adt)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 7}), &mut_slice), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 3},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 7}), &mut_slice)},
+                            {"Read": window_place(serde_json::json!({"Local": 4}), &shared)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 4, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(
+        vec![obj, range],
+        vec![caller, data_mut, index_mut, copy_from_slice],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "call_returned_mut_u8_range_copy_from_slice")
+            .expect("lower w[a..b].copy_from_slice on a call-returned window");
+    let leafs = window_call_leafs(&graph);
+    let residual_index_mut = window_graph_ops(&graph).iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("index_mut")
+        )
+    });
+    assert!(
+        !residual_index_mut,
+        "index_mut of a call-returned mut window is pair_subslice; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !window_has_leaf(&graph, "copy_from_slice"),
+        "copy_from_slice of a mut window is ll_slice_arraycopy_u8; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        window_has_leaf(&graph, "ll_slice_arraycopy_u8"),
+        "CHAR copy is ll_slice_arraycopy_u8; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// A call-returned `&mut [u8]` packed into a tuple stays one word.
+/// The pair is body-local (`rffi.ptradd` / `rgc.ll_arraycopy` /
+/// `rlist.py` `ll_listsetslice`); a tuple field is not a stored pair.
+#[test]
+fn call_returned_mut_u8_tuple_store_is_one_word() {
+    use crate::model::{CallTarget, OpKind};
+
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj_ref = serde_json::json!({"Ref": ["Erased", obj_adt, "Shared"]});
+    let mut_slice = window_mut_slice();
+    let n = window_usize();
+    let tuple_generics = serde_json::json!({
+        "regions": [],
+        "types": [mut_slice.clone(), n.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": "Tuple", "generics": tuple_generics}
+    });
+    let obj = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "bytearrayobject", "W_BytearrayObject"], true),
+        "kind": {"Struct": []}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let data_mut = window_opaque_fun(
+        1,
+        &["pyre_object", "bytearrayobject", "w_bytearray_data_mut"],
+        vec![obj_ref.clone()],
+        mut_slice.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "call_returned_mut_u8_tuple_store"], true),
+        "signature": {"is_unsafe": true, "inputs": [obj_ref, n], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &obj_ref),
+                window_local(2, &n),
+                window_local(3, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &obj_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &tuple_ty),
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                            ]]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Goto": {"target": 3}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![obj], vec![caller, data_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "call_returned_mut_u8_tuple_store")
+        .expect("lower tuple store of a call-returned mut window");
+    let writes: Vec<String> = window_graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes.iter().all(|name| name != "__pos_0.len"),
+        "mut-u8 tuple field is one word; writes={writes:?} graph={}",
+        graph.dump()
+    );
+    let header = window_graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("w_bytearray_data_mut") => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect("w_bytearray_data_mut call");
+    let pos0 = window_graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, value, .. } if field.name == "__pos_0" => {
+                value.as_variable().cloned()
+            }
+            _ => None,
+        })
+        .expect("__pos_0 FieldWrite");
+    assert!(
+        mut_u8_owner_aliases_header(&graph, &header, &pos0),
+        "__pos_0 is the owner header, not CCHARP; pos0={pos0:?} header={header:?} graph={}",
+        graph.dump()
+    );
+    let data_word_results: Vec<_> = window_graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| {
+                leaf == "direct_ptradd"
+                    || leaf == "ptradd"
+                    || leaf == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST
+            }) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        data_word_results.iter().all(|var| var != &pos0),
+        "__pos_0 is not a CCHARP / ptradd result; pos0={pos0:?} graph={}",
+        graph.dump()
+    );
+}
+
+fn mut_u8_owner_aliases_header(
+    graph: &crate::model::FunctionGraph,
+    header: &crate::flowspace::model::Variable,
+    candidate: &crate::flowspace::model::Variable,
+) -> bool {
+    use crate::model::OpKind;
+    let mut seen = std::collections::HashSet::<u64>::new();
+    fn walk(
+        graph: &crate::model::FunctionGraph,
+        header: &crate::flowspace::model::Variable,
+        candidate: &crate::flowspace::model::Variable,
+        seen: &mut std::collections::HashSet<u64>,
+    ) -> bool {
+        if !seen.insert(candidate.id()) {
+            return false;
+        }
+        if candidate == header {
+            return true;
+        }
+        for op in window_graph_ops(graph) {
+            if let OpKind::UnaryOp {
+                op: name, operand, ..
+            } = &op.kind
+                && name == "same_as"
+                && op.result.as_ref() == Some(candidate)
+                && walk(graph, header, operand, seen)
+            {
+                return true;
+            }
+        }
+        for block in &graph.blocks {
+            for (i, input) in block.inputargs.iter().enumerate() {
+                if input != candidate {
+                    continue;
+                }
+                for pred in &graph.blocks {
+                    for link in &pred.exits {
+                        if link.target != block.id {
+                            continue;
+                        }
+                        if let Some(src) = link.args.get(i).and_then(|arg| arg.as_variable())
+                            && walk(graph, header, src, seen)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    walk(graph, header, candidate, &mut seen)
+}
+
+/// A subsliced call-returned `&mut [u8]` stored into a tuple field is an
+/// interior view. A pair is never stored (`rlist.py` `ll_items` /
+/// `ll_length` stay helper-local).
+#[test]
+fn subsliced_mut_u8_tuple_store_is_unsupported() {
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj_ref = serde_json::json!({"Ref": ["Erased", obj_adt, "Shared"]});
+    let mut_slice = window_mut_slice();
+    let n = window_usize();
+    let tuple_generics = serde_json::json!({
+        "regions": [],
+        "types": [mut_slice.clone(), n.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {"id": 3, "builtin": "Tuple", "generics": tuple_generics}
+    });
+    let rangefrom_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "bytearrayobject", "W_BytearrayObject"], true),
+        "kind": {"Struct": []}
+    });
+    let rangefrom = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "ops", "range", "RangeFrom"], true),
+        "kind": {"Struct": [{
+            "name": "start",
+            "ty": n,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let data_mut = window_opaque_fun(
+        1,
+        &["pyre_object", "bytearrayobject", "w_bytearray_data_mut"],
+        vec![obj_ref.clone()],
+        mut_slice.clone(),
+    );
+    let generic_mut_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Mut"]
+    });
+    let index_mut = window_opaque_fun(
+        2,
+        &["core", "slice", "index", "<Impl>", "index_mut"],
+        vec![generic_mut_slice, rangefrom_adt.clone()],
+        mut_slice.clone(),
+    );
+    let range_place = window_place(serde_json::json!({"Local": 4}), &rangefrom_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "subsliced_mut_u8_tuple_store"], true),
+        "signature": {"is_unsafe": true, "inputs": [obj_ref, n], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &obj_ref),
+                window_local(2, &n),
+                window_local(3, &mut_slice),
+                window_local(4, &rangefrom_adt),
+                window_local(5, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &obj_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            range_place,
+                            {"Aggregate": [
+                                {"Adt": [1, 0, null]},
+                                [{"Read": window_place(serde_json::json!({"Local": 2}), &n)}]
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                            {"Move": window_place(serde_json::json!({"Local": 4}), &rangefrom_adt)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 5}), &mut_slice), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &tuple_ty),
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 5}), &mut_slice)},
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                            ]]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Goto": {"target": 4}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![obj, rangefrom], vec![caller, data_mut, index_mut]);
+    let err = crate::test_support::lower_function(&llbc, "subsliced_mut_u8_tuple_store")
+        .expect_err("subsliced mut-u8 tuple store");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("interior view reaches a one-word position"),
+                "expected interior-view wall, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// `from_raw_parts_mut(p, n)` bound into a body-local `&mut [u8]` and then
+/// returned is an interior view (`WritableBuffer::as_mut_slice`). A pair
+/// is never returned through the one-word ABI.
+#[test]
+fn from_raw_parts_mut_temp_return_is_not_list_convert() {
+    let mut_slice = window_mut_slice();
+    let ptr = window_mut_u8_ptr();
+    let n = window_usize();
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let from_raw = window_opaque_fun(
+        1,
+        &["core", "slice", "raw", "from_raw_parts_mut"],
+        vec![ptr.clone(), n.clone()],
+        mut_slice.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "from_raw_parts_mut_temp_return"], true),
+        "signature": {"is_unsafe": true, "inputs": [ptr, n], "output": mut_slice},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &mut_slice),
+                window_local(1, &ptr),
+                window_local(2, &n),
+                window_local(3, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &mut_slice),
+                            {"Use": [
+                                {"Move": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                                "No"
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Goto": {"target": 3}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_raw]);
+    let err = crate::test_support::lower_function(&llbc, "from_raw_parts_mut_temp_return")
+        .expect_err("from_raw_parts_mut dest returned as one word");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("interior view reaches a one-word position"),
+                "expected interior-view wall, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// `from_raw_parts_mut(p, n).copy_from_slice(src)` on a body-local window
+/// is `ll_slice_arraycopy_u8` (`rgc.ll_arraycopy` / `rlist.py`
+/// `ll_listsetslice`).
+#[test]
+fn from_raw_parts_mut_copy_from_slice_is_arraycopy() {
+    let mut_slice = window_mut_slice();
+    let shared = window_shared_slice();
+    let ptr = window_mut_u8_ptr();
+    let n = window_usize();
+    let unit = serde_json::json!({"Tuple": []});
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let from_raw = window_opaque_fun(
+        1,
+        &["core", "slice", "raw", "from_raw_parts_mut"],
+        vec![ptr.clone(), n.clone()],
+        mut_slice.clone(),
+    );
+    let copy_from_slice = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "copy_from_slice"],
+        vec![mut_slice.clone(), shared.clone()],
+        unit.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "from_raw_parts_mut_copy_from_slice"], true),
+        "signature": {"is_unsafe": true, "inputs": [ptr, n, shared], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 3, "locals": [
+                window_local(0, &unit),
+                window_local(1, &ptr),
+                window_local(2, &n),
+                window_local(3, &shared),
+                window_local(4, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 4}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 4}), &mut_slice)},
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &shared)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_raw, copy_from_slice]);
+    let graph = crate::test_support::lower_function(&llbc, "from_raw_parts_mut_copy_from_slice")
+        .expect("lower from_raw_parts_mut.copy_from_slice");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        !window_has_leaf(&graph, "from_raw_parts_mut"),
+        "from_raw_parts_mut inlines as (ptr, len); leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !window_has_leaf(&graph, "copy_from_slice"),
+        "copy_from_slice of a mut window is ll_slice_arraycopy_u8; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        window_has_leaf(&graph, "ll_slice_arraycopy_u8"),
+        "CHAR copy is ll_slice_arraycopy_u8; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs.iter().any(|leaf| {
+            leaf == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST
+        }),
+        "from_raw_parts_mut dest is not a list owner; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// Real-LLBC: `fill_buffer` indexes a call-returned `&mut [u8]` window.
+/// `#[ignore]`d (loads the interpreter ULLBC); run with `--ignored`.
+#[test]
+#[ignore]
+fn interp_bufferedio_fill_buffer_has_no_index_mut_residual() {
+    use crate::model::{CallTarget, OpKind};
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::module::_io::interp_bufferedio::<Impl>::fill_buffer",
+    )
+    .expect("lower interp_bufferedio::fill_buffer");
+    let residual = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("index_mut")
+        )
+    });
+    assert!(
+        !residual,
+        "fill_buffer must not residualize slice::index_mut; graph={}",
+        graph.dump()
+    );
+}
+
+/// Real-LLBC: `readinto` copies into a call-returned `&mut [u8]` window.
+/// `#[ignore]`d (loads the interpreter ULLBC); run with `--ignored`.
+#[test]
+#[ignore]
+fn interp_bytesio_readinto_has_no_index_mut_residual() {
+    use crate::model::{CallTarget, OpKind};
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::module::_io::interp_bytesio::<Impl>::readinto",
+    )
+    .expect("lower interp_bytesio::readinto");
+    let residual = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("index_mut")
+        )
+    });
+    assert!(
+        !residual,
+        "readinto must not residualize slice::index_mut; graph={}",
+        graph.dump()
+    );
+}
+
+/// Real-LLBC: `WritableBuffer::as_mut_slice` is `from_raw_parts_mut` of a
+/// raw address. Returning that interior view is Unsupported. `#[ignore]`d
+/// (loads the interpreter ULLBC); run with `--ignored`.
+#[test]
+#[ignore]
+fn builtins_as_mut_slice_is_not_list_window_convert() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let err = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::builtins::<Impl>::as_mut_slice",
+    )
+    .expect_err("as_mut_slice returns an interior view");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("interior view reaches a one-word position"),
+                "expected interior-view wall, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
 }
 
 /// F5: `from_raw_parts` of a non-STR address is a window, not STR.

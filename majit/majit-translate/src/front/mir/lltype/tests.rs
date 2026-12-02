@@ -10186,6 +10186,8 @@ fn window_classifier_predicates() {
     assert!(super::tyref_is_u8_window(&shared, &llbc));
     assert!(super::tyref_is_u8_window(&const_ptr, &llbc));
     assert!(!super::tyref_is_u8_window(&mut_slice, &llbc));
+    assert!(super::tyref_is_mut_u8_slice(&mut_slice, &llbc));
+    assert!(!super::tyref_is_mut_u8_slice(&shared, &llbc));
     let box_u8 = TyRef::Other(
         serde_json::json!({
             "Adt": {

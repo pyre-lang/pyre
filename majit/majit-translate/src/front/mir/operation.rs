@@ -5524,7 +5524,8 @@ impl<'a> Lowering<'a> {
             Rvalue::Len(place) => {
                 // A pair slice's length is its second word, a raw-buffer
                 // array's its type's length. A window's length is `FatLen`.
-                if tyref_is_u8_window(&place.ty, self.llbc)
+                if (tyref_is_u8_window(&place.ty, self.llbc)
+                    || tyref_is_mut_u8_slice(&place.ty, self.llbc))
                     && let Some((_, len)) = self.pair_place_parts(mir_bb, &place)?
                 {
                     return Ok((None, len));
@@ -5690,18 +5691,42 @@ impl<'a> Lowering<'a> {
                         let mut pair_lens: Vec<Option<Variable>> =
                             Vec::with_capacity(operands.len());
                         for (i, op) in operands.into_iter().enumerate() {
+                            let field_is_window =
+                                ctor.fields.get(i).is_some_and(|field| field.window);
+                            // A one-word `&mut [u8]` field is the list header
+                            // (`rlist.py` `ll_items` / `ll_length` stay
+                            // helper-local). Do not convert the operand to
+                            // `{CCHARP, len}` first: that would store the
+                            // data word in a list slot.
+                            if !field_is_window
+                                && let Some(local) = self.mut_u8_pair_operand_local(&op)
+                            {
+                                arg_vars.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                                pair_lens.push(None);
+                                continue;
+                            }
                             if let Some((ptr, len)) = self.pair_value_operand(mir_bb, &op)? {
                                 arg_vars.push(ptr);
                                 pair_lens.push(Some(len));
                                 continue;
                             }
                             if let Some((ptr, len)) = self.window_operand(mir_bb, &op)? {
+                                let operand_is_shared = operand_tyref(&op)
+                                    .is_some_and(|ty| tyref_is_u8_window(ty, self.llbc));
+                                if field_is_window || operand_is_shared {
+                                    arg_vars.push(ptr);
+                                    pair_lens.push(Some(len));
+                                    continue;
+                                }
+                                if let Some(local) = self.mut_u8_pair_operand_local(&op) {
+                                    arg_vars.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                                    pair_lens.push(None);
+                                    continue;
+                                }
                                 arg_vars.push(ptr);
-                                pair_lens.push(Some(len));
+                                pair_lens.push(None);
                                 continue;
                             }
-                            let field_is_window =
-                                ctor.fields.get(i).is_some_and(|field| field.window);
                             // A STR-view `&[u8]` stored into a window field
                             // (`FmtArg::Bytes.__pos_0`) or into a Result/enum
                             // payload whose operand is that slice (`Result<[u8],
@@ -10810,6 +10835,7 @@ impl<'a> Lowering<'a> {
             && atom == "PtrMetadata"
             && (self.pair_slice_kind(&inner.ty).is_some()
                 || tyref_is_u8_window(&inner.ty, self.llbc)
+                || tyref_is_mut_u8_slice(&inner.ty, self.llbc)
                 || tyref_is_fat_dyn(&inner.ty, self.llbc))
             && let Some((_, len)) = self.pair_place_parts(mir_bb, inner)?
         {
@@ -10941,7 +10967,15 @@ impl<'a> Lowering<'a> {
                 // the same shape. Word-sized pair slices still refuse a
                 // one-word read.
                 let local = i as usize;
-                if self.body.locals.locals.get(local).is_some_and(|loc| {
+                if self
+                    .body
+                    .locals
+                    .locals
+                    .get(local)
+                    .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+                {
+                    self.one_word_of_mut_u8_pair(mir_bb, local)
+                } else if self.body.locals.locals.get(local).is_some_and(|loc| {
                     tyref_is_u8_window(&loc.ty, self.llbc)
                         || tyref_is_fat_dyn(&loc.ty, self.llbc)
                         || self.result_pair_slice_kind(&loc.ty).is_some()

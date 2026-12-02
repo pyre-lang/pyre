@@ -595,6 +595,13 @@ const SLICE_HELPERS: [[&str; 3]; 13] = [
 /// column: `u8` is not a word-sized list item.
 pub const SLICE_REVERSE_U8: &str = "majit_rlib::lltypesystem::rvec::ll_slice_reverse_u8";
 
+/// `<[u8]>::copy_from_slice` on a host `&mut [u8]` pair. Not a
+/// [`VecItemKind`] column: `u8` is not a word-sized list item. The
+/// window data word is Int-kind `CCHARP` (`rffi.ptradd`); the copy is
+/// the byte-stride twin of [`SLICE_REVERSE_U8`] (`rgc.ll_arraycopy` /
+/// `rlist.py` `ll_listsetslice`).
+pub const SLICE_ARRAYCOPY_U8: &str = "majit_rlib::lltypesystem::rvec::ll_slice_arraycopy_u8";
+
 /// `ll_slice_buffer_free`: frees an array's raw item buffer at the end of
 /// the array's storage.
 pub const SLICE_BUFFER_FREE: &str = "majit_rlib::lltypesystem::rvec::ll_slice_buffer_free";

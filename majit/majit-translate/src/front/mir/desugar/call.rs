@@ -898,6 +898,13 @@ impl<'a> Lowering<'a> {
                 .get(index)
                 .copied()
                 .unwrap_or(false);
+            // A one-word `&mut [u8]` formal is the list header. Pair-consuming
+            // calls (`as_mut_ptr` / `copy_from_slice`) take `lower_pair_call`
+            // before this loop.
+            if !decl_wants_pair && let Some(local) = self.mut_u8_pair_operand_local(&op) {
+                args.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                continue;
+            }
             if let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, &op)? {
                 if host_dict && index != 0 {
                     return Err(LowerError::Unsupported(format!(
@@ -2000,7 +2007,14 @@ impl<'a> Lowering<'a> {
                         .as_ref()
                         .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
                 {
-                    if rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local) {
+                    // A reverse-only dest with no length slot stays the list
+                    // header (`rlist.py` `ll_reverse`). A length slot is the
+                    // `{ptr, len}` window (`rffi.ptradd` / `rgc.ll_arraycopy`
+                    // / `rlist.py` `ll_listsetslice`); aliasing it as One
+                    // JOINs the unbound shadow.
+                    if rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local)
+                        && self.len_shadow[dest_local].is_none()
+                    {
                         self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     } else {
                         let (ptr, len) = self.pair_of_vec(mir_bb, kind, args[0].clone());
@@ -10040,19 +10054,31 @@ impl<'a> Lowering<'a> {
             }
         }
         if self.len_shadow.get(dest_local).copied().flatten().is_some()
-            && tyref_is_u8_window(&call.dest.ty, self.llbc)
+            && (tyref_is_u8_window(&call.dest.ty, self.llbc)
+                || tyref_is_mut_u8_slice(&call.dest.ty, self.llbc))
             && let Some(var) = self
                 .local_var
                 .get(dest_local)
                 .and_then(|slot| slot.as_ref())
                 .and_then(|value| value.one().ok())
         {
-            self.convert_one_word_owner_to_window_dest(
-                mir_bb,
-                dest_local,
-                var,
-                first_arg_ty.as_ref(),
-            )?;
+            // `from_raw_parts{,_mut}` already takes `(ptr, len)`. Treating
+            // its dest as a list owner would emit
+            // `nonmoving_raw_ptr_for_resizable_list` of a CCHARP window
+            // (`rffi.ptradd` / `rgc.ll_arraycopy` / `rlist.py`
+            // `ll_listsetslice`). A pair is never returned.
+            let from_raw_parts = callee_name_path.as_deref().is_some_and(|path| {
+                path == "core::slice::raw::from_raw_parts"
+                    || path == "core::slice::raw::from_raw_parts_mut"
+            });
+            if !from_raw_parts {
+                let src_ty = if tyref_is_mut_u8_slice(&call.dest.ty, self.llbc) {
+                    Some(&call.dest.ty)
+                } else {
+                    first_arg_ty.as_ref()
+                };
+                self.convert_one_word_owner_to_window_dest(mir_bb, dest_local, var, src_ty)?;
+            }
         }
         self.copy_out_gc_mut_ref(mir_bb, &gc_mut_ref_copies)?;
         // Reload before `edge_args` so the successor sees the word the

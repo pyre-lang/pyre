@@ -11963,6 +11963,51 @@ pub(in crate::front::mir) fn tyref_is_shared_u8_slice(ty: &TyRef, llbc: &Llbc) -
     if kind == "Mut" {
         return false;
     }
+    tyref_slice_pointee_is_u8(pointee, llbc)
+}
+
+/// Exclusive `&mut [u8]` / `*mut [u8]`. Body locals of this type take a
+/// length slot ([`pair_len_shadows_of`]); parameters and the return local
+/// stay one-word lists ([`tyref_is_u8_list`]). This is not
+/// [`tyref_is_u8_window`]: a pair is never stored, passed, or returned.
+pub(in crate::front::mir) fn tyref_is_mut_u8_slice(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
+        return false;
+    };
+    let (pointee, kind) = match (node.get("Ref"), node.get("RawPtr")) {
+        (Some(reference), _) => {
+            let Some(arr) = reference.as_array() else {
+                return false;
+            };
+            let Some(pointee) = arr.get(1) else {
+                return false;
+            };
+            let Some(kind) = arr.get(2).and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            (pointee, kind)
+        }
+        (None, Some(raw)) => {
+            let Some(arr) = raw.as_array() else {
+                return false;
+            };
+            let Some(pointee) = arr.first() else {
+                return false;
+            };
+            let Some(kind) = arr.get(1).and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            (pointee, kind)
+        }
+        (None, None) => return false,
+    };
+    if kind != "Mut" {
+        return false;
+    }
+    tyref_slice_pointee_is_u8(pointee, llbc)
+}
+
+fn tyref_slice_pointee_is_u8(pointee: &serde_json::Value, llbc: &Llbc) -> bool {
     let Some(pointee) = strip_ty_indirections(pointee, llbc) else {
         return false;
     };

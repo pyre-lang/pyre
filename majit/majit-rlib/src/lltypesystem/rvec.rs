@@ -806,6 +806,27 @@ pub fn ll_slice_reverse_i(items: usize, length: usize) {
     }
 }
 
+/// `<[u8]>::copy_from_slice` on a host `&mut [u8]` pair. Word-sized
+/// [`ll_slice_arraycopy_i`] strides a machine word; this copies bytes.
+/// `rgc.ll_arraycopy` / `rlist.py` `ll_listsetslice` of CHAR items; the
+/// window data word is Int-kind `CCHARP` (`rffi.ptradd`).
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn ll_slice_arraycopy_u8(
+    source: usize,
+    dest: usize,
+    source_start: usize,
+    dest_start: usize,
+    length: usize,
+) {
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (source as *const u8).add(source_start),
+            (dest as *mut u8).add(dest_start),
+            length,
+        );
+    }
+}
+
 /// `<[u8]>::reverse` on a host `&mut [u8]` pair. Word-sized
 /// [`ll_slice_reverse_i`] strides a machine word; this walks bytes.
 /// Same swap loop as [`ll_slice_reverse_i`].
@@ -1979,6 +2000,10 @@ mod tests {
         assert_eq!(bytes, vec![5, 4, 3, 2, 1]);
         ll_slice_reverse_u8(bytes.as_mut_ptr() as usize, 1);
         assert_eq!(bytes, vec![5, 4, 3, 2, 1]);
+        let src = [9u8, 8, 7, 6];
+        let mut dst = [0u8, 0, 0, 0];
+        ll_slice_arraycopy_u8(src.as_ptr() as usize, dst.as_mut_ptr() as usize, 1, 0, 3);
+        assert_eq!(dst, [8, 7, 6, 0]);
 
         let floats = [1.5f64, 2.5, 3.5];
         assert_eq!(ll_slice_getitem_fast_f(floats.as_ptr() as usize, 2), 3.5);
@@ -2141,6 +2166,7 @@ mod tests {
             "ll_slice_reverse_r",
             "ll_slice_reverse_f",
             "ll_slice_reverse_u8",
+            "ll_slice_arraycopy_u8",
             "ll_slice_rotate_left_i",
             "ll_slice_rotate_right_r",
             "ll_slice_rotate_left_f",

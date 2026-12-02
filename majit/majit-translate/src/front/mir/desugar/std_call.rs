@@ -4150,16 +4150,20 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         }
         let window_place = tyref_is_u8_window(&place.ty, self.llbc)
+            || tyref_is_mut_u8_slice(&place.ty, self.llbc)
             || matches!(
                 &place.kind,
                 PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
-                    if atom == "Deref" && tyref_is_u8_window(&inner.ty, self.llbc)
+                    if atom == "Deref"
+                        && (tyref_is_u8_window(&inner.ty, self.llbc)
+                            || tyref_is_mut_u8_slice(&inner.ty, self.llbc))
             )
             || matches!(
                 &place.kind,
                 PlaceKind::Projection(inner, ProjectionElem::Tagged(v))
                     if (v.get("Field").is_some() || v.get("Downcast").is_some())
-                        && tyref_is_u8_window(&inner.ty, self.llbc)
+                        && (tyref_is_u8_window(&inner.ty, self.llbc)
+                            || tyref_is_mut_u8_slice(&inner.ty, self.llbc))
             );
         if window_place && let Some((ptr, len)) = self.pair_place_parts(mir_bb, place)? {
             return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
@@ -4171,13 +4175,44 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         }
         if let PlaceKind::Local(local) = place.kind {
+            // A `&mut [u8]` parameter has no length slot (F4): it stays the
+            // one-word list. Body locals of that type take a slot and are
+            // the `{ptr, len}` view (`rffi.ptradd` / `rgc.ll_arraycopy` /
+            // `rlist.py` `ll_listsetslice`).
+            if tyref_is_mut_u8_slice(&place.ty, self.llbc)
+                && self
+                    .len_shadow
+                    .get(local as usize)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                return Ok(None);
+            }
             let var = self.resolve_place(mir_bb, place.clone())?;
             if self.local_holds_str_view(local as usize) || self.var_is_str_repr(&var) {
                 let (ptr, len, owner) = self.emit_str_to_window(mir_bb, var);
                 self.bind_window_owner_shadow(local as usize, Some(owner));
                 return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
             }
-            return Ok(Some(self.owner_to_window(mir_bb, var, Some(&place.ty))?));
+            if self
+                .len_shadow
+                .get(local as usize)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                self.convert_one_word_owner_to_window_dest(
+                    mir_bb,
+                    local as usize,
+                    var,
+                    Some(&place.ty),
+                )?;
+                let (ptr, len) = self.pair_local_parts(mir_bb, local as usize)?;
+                return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
+            }
+            let (ptr, len) = self.owner_to_window(mir_bb, var, Some(&place.ty))?;
+            return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
         }
         Err(LowerError::Unsupported(format!(
             "bb{mir_bb}: window read through a projection"
@@ -4194,7 +4229,9 @@ impl<'a> Lowering<'a> {
     ) -> Result<Option<(Variable, Variable)>, LowerError> {
         match rvalue {
             Rvalue::Use(op, _) => {
-                if operand_tyref(op).is_some_and(|ty| tyref_is_u8_window(ty, self.llbc)) {
+                if operand_tyref(op).is_some_and(|ty| {
+                    tyref_is_u8_window(ty, self.llbc) || tyref_is_mut_u8_slice(ty, self.llbc)
+                }) {
                     return self.window_operand(mir_bb, op);
                 }
                 if let Some(parts) = self.window_operand(mir_bb, op)? {
