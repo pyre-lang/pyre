@@ -129,9 +129,11 @@ pub fn rust_vec_item_key_segment(item: &LowLevelType) -> Option<&'static str> {
 ///    `Unsigned` → Int, `Float` → Float, `GCREF` → Ref.
 /// 2. A GC pointer (`Ptr` with gckind Gc or Prebuilt) whose
 ///    `rffi::sizeof` equals `rffi::sizeof(GCREF)` → Ref.
-/// 3. Any other `is_number()` item whose `rffi::sizeof` equals
+/// 3. A raw (non-GC, non-Prebuilt) `Ptr` whose `rffi::sizeof` equals
+///    `rffi::sizeof(Signed)` → Int (`CCHARP`, a raw struct pointer).
+/// 4. Any other `is_number()` item whose `rffi::sizeof` equals
 ///    `rffi::sizeof(Signed)` → Int (word-size rule).
-/// 4. Everything else → None.
+/// 5. Everything else → None.
 ///
 /// wasm32 `Signed` is 8 bytes while the `_i` leaf bakes
 /// `size_of::<usize>()` = 4. That width question is issue #2791
@@ -150,6 +152,11 @@ pub fn rust_vec_item_kind_of_item(item: &LowLevelType) -> Option<VecItemKind> {
             && item_nbytes(item) == item_nbytes(&*GCREF)
         {
             return Some(VecItemKind::Ref);
+        }
+        if !matches!(ptr._gckind(), GcKind::Gc | GcKind::Prebuilt)
+            && item_nbytes(item) == item_nbytes(&LowLevelType::Signed)
+        {
+            return Some(VecItemKind::Int);
         }
     }
     if item.is_number() && item_nbytes(item) == item_nbytes(&LowLevelType::Signed) {
@@ -911,6 +918,16 @@ mod tests {
             rust_vec_item_kind_of_item(&objectptr),
             Some(VecItemKind::Ref)
         );
+        let ccharp = (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone();
+        assert_eq!(rust_vec_item_key_segment(&ccharp), None);
+        assert_eq!(rust_vec_item_kind_of_item(&ccharp), Some(VecItemKind::Int));
+        let raw_st = Struct::new("RawVecItemStruct", vec![("x".into(), LowLevelType::Signed)]);
+        let raw_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(raw_st),
+        }));
+        assert_eq!(rust_vec_item_key_segment(&raw_ptr), None);
+        assert_eq!(rust_vec_item_kind_of_item(&raw_ptr), Some(VecItemKind::Int));
+        assert_eq!(rust_vec_item_kind_of_item(&LowLevelType::Char), None);
     }
 
     /// [`RustVecRepr::new`] is the owner of the admission predicate:

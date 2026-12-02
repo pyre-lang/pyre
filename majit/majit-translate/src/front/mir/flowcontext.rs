@@ -311,8 +311,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     block_list_view_seen: Vec<LocalSet>,
     block_list_view_conflict: Vec<LocalSet>,
     block_entry_whole_owner: Vec<LocalSet>,
-    block_whole_owner_seen: Vec<LocalSet>,
-    block_whole_owner_conflict: Vec<LocalSet>,
     /// Maps each MIR local whose current binding was produced by a
     /// positional [`Rvalue::Aggregate`] (tuple / array / closure — any
     /// kind for which [`Lowering::resolve_aggregate_adt`] returns
@@ -502,11 +500,12 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// [`Lowering::block_entry_list_view_locals`].
     pub(in crate::front::mir) list_view_locals: Vec<usize>,
     /// Body-local `&mut [u8]` pair whose `{ptr, len}` is exactly the whole
-    /// list owner (`rlist.py` `ll_items` / `ll_length`). Set only by
-    /// [`Lowering::convert_one_word_owner_to_window_dest`]; cleared on any
-    /// non-owner rebind. A one-word sink of the pair reads this owner, never
-    /// the CCHARP data word. Restored per block from
-    /// [`Lowering::block_entry_whole_owner`].
+    /// list owner (`rlist.py` `ll_items` / `ll_length`). Per-block entry
+    /// facts come from a forward MUST dataflow
+    /// ([`Lowering::compute_block_entry_whole_owner`]); lowering only
+    /// reads those sets and applies the shared classifier in-block. A
+    /// one-word sink of the pair reads this owner, never the CCHARP data
+    /// word.
     pub(in crate::front::mir) whole_owner: Vec<bool>,
     /// Per-local: the list-view owner is a fixed-size list (`Box<[u8]>` /
     /// `[u8; N]`). Whole-body, from [`body_owner_view_locals`].
@@ -2394,7 +2393,7 @@ impl<'a> Lowering<'a> {
                 block_entry_local_var[row].set(local_idx, var);
             }
         }
-        let lowering = Self {
+        let mut lowering = Self {
             graph,
             llbc,
             struct_fields,
@@ -2472,8 +2471,6 @@ impl<'a> Lowering<'a> {
             block_list_view_seen: empty_block_local_sets(nrows),
             block_list_view_conflict: empty_block_local_sets(nrows),
             block_entry_whole_owner: empty_block_local_sets(nrows),
-            block_whole_owner_seen: empty_block_local_sets(nrows),
-            block_whole_owner_conflict: empty_block_local_sets(nrows),
             positional_aggregate_locals: std::collections::HashMap::new(),
             binop_result_locals: compute_binop_result_locals(llbc, body),
             builder_mode: false,
@@ -2574,6 +2571,7 @@ impl<'a> Lowering<'a> {
             gc_root_effects: None,
             gc_root_only_dropped: None,
         };
+        lowering.block_entry_whole_owner = lowering.compute_block_entry_whole_owner();
         Ok(lowering)
     }
 
@@ -3656,7 +3654,18 @@ impl<'a> Lowering<'a> {
             // Python-observable meaning.
             StmtKind::Assert(_) => Ok(()),
 
-            StmtKind::Assign(place, rvalue) => self.lower_assign(mir_bb, place, rvalue),
+            StmtKind::Assign(place, rvalue) => {
+                let dest = match place.kind {
+                    PlaceKind::Local(i) => Some(i as usize),
+                    _ => None,
+                };
+                let class = dest.and_then(|d| self.classify_whole_owner_assign(d, &rvalue));
+                self.lower_assign(mir_bb, place, rvalue)?;
+                if let (Some(dest), Some(class)) = (dest, class) {
+                    self.apply_whole_owner_class(dest, class);
+                }
+                Ok(())
+            }
 
             StmtKind::Unknown => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb} stmt#{s_idx}: unknown StmtKind"
@@ -4346,7 +4355,6 @@ impl<'a> Lowering<'a> {
                 if let Some(src) = src {
                     let owner = self.one_word_of_mut_u8_pair(mir_bb, src)?;
                     self.local_var[dest_local] = Some(LocalValue::One(owner));
-                    self.set_whole_owner(dest_local, false);
                     self.positional_aggregate_locals.remove(&dest_local);
                     return Ok(());
                 }
@@ -5657,6 +5665,7 @@ impl<'a> Lowering<'a> {
         from_bb: usize,
         target_bb: usize,
     ) -> Result<Vec<Variable>, LowerError> {
+        self.apply_terminator_whole_owner(from_bb);
         // A place `drop_unvalued_index_local` removed from `block_live_in`
         // is absent here. `ll_setitem_fast` has no loaded item to pass.
         let local_indices = self.target_input_locals(target_bb)?;
@@ -5723,7 +5732,6 @@ impl<'a> Lowering<'a> {
                 self.merge_positional_aggregate_state(target_bb, local_idx);
                 self.merge_string_byte_view_state(target_bb, local_idx, false);
                 self.merge_list_view_state(target_bb, local_idx, false);
-                self.merge_whole_owner_state(target_bb, local_idx, mut_u8_one);
                 args.push(ptr);
                 continue;
             }
@@ -5744,7 +5752,6 @@ impl<'a> Lowering<'a> {
                 self.merge_positional_aggregate_state(target_bb, local_idx);
                 self.merge_string_byte_view_state(target_bb, local_idx, false);
                 self.merge_list_view_state(target_bb, local_idx, false);
-                self.merge_whole_owner_state(target_bb, local_idx, false);
                 args.push(owner);
                 continue;
             }
@@ -5801,11 +5808,6 @@ impl<'a> Lowering<'a> {
                 self.local_holds_str_view(local_idx),
             );
             self.merge_list_view_state(target_bb, local_idx, self.local_holds_list_view(local_idx));
-            self.merge_whole_owner_state(
-                target_bb,
-                local_idx,
-                self.whole_owner.get(local_idx).copied().unwrap_or(false),
-            );
             let incoming =
                 local_interior_merge(self.local_var.get(local_idx).and_then(|slot| slot.as_ref()));
             let trow = self.block_id.row(target_bb);
@@ -6189,36 +6191,6 @@ impl<'a> Lowering<'a> {
         if current != incoming {
             self.block_list_view_conflict[row].insert(local_idx);
             self.block_entry_list_view_locals[row].remove(local_idx);
-        }
-    }
-
-    /// Whole-owner fact of a `&mut [u8]` pair. AND-merge: an edge where one
-    /// side is whole-owner and the other is not is not whole-owner, the same
-    /// way [`Self::owner_shadow`] drops an owner that is not on every path.
-    pub(in crate::front::mir) fn merge_whole_owner_state(
-        &mut self,
-        target_bb: usize,
-        local_idx: usize,
-        incoming: bool,
-    ) {
-        if !self.block_id.is_lowered(target_bb) {
-            return;
-        }
-        let row = self.block_id.row(target_bb);
-        if self.block_whole_owner_conflict[row].contains(local_idx) {
-            return;
-        }
-        if !self.block_whole_owner_seen[row].contains(local_idx) {
-            self.block_whole_owner_seen[row].insert(local_idx);
-            if incoming {
-                self.block_entry_whole_owner[row].insert(local_idx);
-            }
-            return;
-        }
-        let current = self.block_entry_whole_owner[row].contains(local_idx);
-        if current != incoming {
-            self.block_whole_owner_conflict[row].insert(local_idx);
-            self.block_entry_whole_owner[row].remove(local_idx);
         }
     }
 }

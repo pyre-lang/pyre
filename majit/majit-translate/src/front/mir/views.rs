@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Transfer of a whole-owner fact for one `&mut [u8]` slot local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::front::mir) enum WholeOwnerClass {
+    Set,
+    Clear,
+    Inherit(usize),
+}
+
+/// Slice methods that have a CHAR/u8 arm in [`Lowering::lower_pair_call`].
+/// [`Lowering::is_pair_call`] admits a mut-u8 receiver only for these.
+pub(in crate::front::mir) fn pair_method_has_mut_u8_handler(path: &str) -> bool {
+    matches!(
+        path,
+        "core::slice::<Impl>::len"
+            | "core::slice::<Impl>::is_empty"
+            | "core::slice::<Impl>::as_ptr"
+            | "core::slice::<Impl>::as_mut_ptr"
+            | "core::slice::<Impl>::reverse"
+            | "core::slice::<Impl>::copy_from_slice"
+            | "core::slice::index::<Impl>::index"
+            | "core::slice::index::<Impl>::index_mut"
+            | "core::ops::index::<Impl>::index"
+            | "core::ops::index::<Impl>::index_mut"
+    )
+}
+
 impl<'a> Lowering<'a> {
     /// Resolve an [`Operand`] to the Variable the IR should reference.
     /// The item kind of `ty` when it is a pair slice of an enabled kind.
@@ -167,10 +193,6 @@ impl<'a> Lowering<'a> {
         self.positional_aggregate_locals.remove(&local);
         self.string_byte_view_locals.retain(|&l| l != local);
         self.list_view_locals.retain(|&l| l != local);
-        // Any pair rebind is not a whole-owner fact. Convert of a one-word
-        // list header SETs afterwards; a copy of a whole-owner local
-        // inherits. `pair_subslice` / `from_raw_parts{,_mut}` stay clear.
-        self.set_whole_owner(local, false);
     }
 
     /// GC owner of a pair window whose data word is `ptr`, if this frame
@@ -404,15 +426,6 @@ impl<'a> Lowering<'a> {
         let (ptr, len) = self.owner_to_window(mir_bb, var, src_ty)?;
         let ptr = self.ensure_window_ccharp(mir_bb, ptr);
         self.bind_pair_local(mir_bb, dest, ptr, len, Some(owner));
-        if self
-            .body
-            .locals
-            .locals
-            .get(dest)
-            .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
-        {
-            self.set_whole_owner(dest, true);
-        }
         Ok(())
     }
 
@@ -421,6 +434,214 @@ impl<'a> Lowering<'a> {
         if local < self.whole_owner.len() {
             self.whole_owner[local] = whole;
         }
+    }
+
+    /// Body-local `&mut [u8]` with a length slot.
+    fn is_mut_u8_pair_slot(&self, local: usize) -> bool {
+        self.len_shadow.get(local).copied().flatten().is_some()
+            && self
+                .body
+                .locals
+                .locals
+                .get(local)
+                .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+    }
+
+    /// One-word `&mut [u8]` parameter (`1..=arg_count`).
+    fn is_one_word_mut_u8_param(&self, local: usize) -> bool {
+        local > 0
+            && local <= self.body.locals.arg_count as usize
+            && self.len_shadow.get(local).copied().flatten().is_none()
+            && self
+                .body
+                .locals
+                .locals
+                .get(local)
+                .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+    }
+
+    /// Move/copy of a `&mut [u8]` local, or a full reborrow `&mut *src` /
+    /// `&raw mut *src`.
+    fn mut_u8_full_rebind_source(&self, rvalue: &Rvalue) -> Option<usize> {
+        let src =
+            whole_local_copy_source(rvalue).or_else(|| atomic_pure_reborrow_source(rvalue))?;
+        self.body
+            .locals
+            .locals
+            .get(src)
+            .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+            .then_some(src)
+    }
+
+    /// Shared classifier: how an assignment affects dest's whole-owner bit.
+    pub(in crate::front::mir) fn classify_whole_owner_assign(
+        &self,
+        dest: usize,
+        rvalue: &Rvalue,
+    ) -> Option<WholeOwnerClass> {
+        if !self.is_mut_u8_pair_slot(dest) {
+            return None;
+        }
+        match self.mut_u8_full_rebind_source(rvalue) {
+            Some(src) if self.is_one_word_mut_u8_param(src) => Some(WholeOwnerClass::Set),
+            Some(src) => Some(WholeOwnerClass::Inherit(src)),
+            None => Some(WholeOwnerClass::Clear),
+        }
+    }
+
+    /// Shared classifier: how a Call dest affects dest's whole-owner bit.
+    pub(in crate::front::mir) fn classify_whole_owner_call(
+        &self,
+        call: &CallPayload,
+        dest: usize,
+    ) -> Option<WholeOwnerClass> {
+        if !self.is_mut_u8_pair_slot(dest) {
+            return None;
+        }
+        let from_raw_parts = matches!(&call.func, CallFunc::Regular(reg) if {
+            matches!(
+                regular_call_name_path(reg, self.llbc).as_deref(),
+                Some("core::slice::raw::from_raw_parts")
+                    | Some("core::slice::raw::from_raw_parts_mut")
+            )
+        });
+        if from_raw_parts || self.is_pair_call(call, dest) {
+            Some(WholeOwnerClass::Clear)
+        } else {
+            Some(WholeOwnerClass::Set)
+        }
+    }
+
+    pub(in crate::front::mir) fn apply_whole_owner_class(
+        &mut self,
+        dest: usize,
+        class: WholeOwnerClass,
+    ) {
+        match class {
+            WholeOwnerClass::Set => self.set_whole_owner(dest, true),
+            WholeOwnerClass::Clear => self.set_whole_owner(dest, false),
+            WholeOwnerClass::Inherit(src) => {
+                let whole = self.whole_owner.get(src).copied().unwrap_or(false);
+                self.set_whole_owner(dest, whole);
+            }
+        }
+    }
+
+    fn apply_whole_owner_class_to_set(set: &mut LocalSet, dest: usize, class: WholeOwnerClass) {
+        match class {
+            WholeOwnerClass::Set => set.insert(dest),
+            WholeOwnerClass::Clear => set.remove(dest),
+            WholeOwnerClass::Inherit(src) => {
+                if set.contains(src) {
+                    set.insert(dest);
+                } else {
+                    set.remove(dest);
+                }
+            }
+        }
+    }
+
+    /// Apply the Call-dest classifier of `from_bb`'s terminator, if any.
+    pub(in crate::front::mir) fn apply_terminator_whole_owner(&mut self, from_bb: usize) {
+        let class_and_dest = match self
+            .body
+            .body()
+            .get(from_bb)
+            .and_then(|bb| bb.term_ref(self.llbc).ok())
+        {
+            Some(TermKind::Call { call, .. }) => match call.dest.kind {
+                PlaceKind::Local(i) => {
+                    let dest = i as usize;
+                    self.classify_whole_owner_call(call, dest)
+                        .map(|class| (dest, class))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((dest, class)) = class_and_dest {
+            self.apply_whole_owner_class(dest, class);
+        }
+    }
+
+    fn transfer_whole_owner_block(&self, bb: usize, entry: &LocalSet) -> LocalSet {
+        let mut set = entry.clone();
+        let Some(block) = self.body.body().get(bb) else {
+            return set;
+        };
+        for st in &block.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(i) = place.kind else {
+                continue;
+            };
+            let dest = i as usize;
+            if let Some(class) = self.classify_whole_owner_assign(dest, rvalue) {
+                Self::apply_whole_owner_class_to_set(&mut set, dest, class);
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(self.llbc)
+            && let PlaceKind::Local(i) = call.dest.kind
+        {
+            let dest = i as usize;
+            if let Some(class) = self.classify_whole_owner_call(call, dest) {
+                Self::apply_whole_owner_class_to_set(&mut set, dest, class);
+            }
+        }
+        set
+    }
+
+    /// Forward MUST whole-owner facts at each lowered block entry.
+    ///
+    /// Meet is intersection over predecessors, including backedges.
+    /// Function entry is empty. Unreachable predecessors are ignored.
+    pub(in crate::front::mir) fn compute_block_entry_whole_owner(&self) -> Vec<LocalSet> {
+        let n_mir = self.body.body().len();
+        let nrows = self.block_id.nrows();
+        let mut universe = LocalSet::new();
+        for (i, loc) in self.body.locals.locals.iter().enumerate() {
+            if self.len_shadow.get(i).copied().flatten().is_some()
+                && tyref_is_mut_u8_slice(&loc.ty, self.llbc)
+            {
+                universe.insert(i);
+            }
+        }
+        let mut entry = vec![universe.clone(); n_mir];
+        if n_mir > 0 {
+            entry[0] = LocalSet::new();
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bb in 0..n_mir {
+                if !self.forward_reached.get(bb).copied().unwrap_or(false)
+                    || !self.block_id.is_lowered(bb)
+                {
+                    continue;
+                }
+                let out = self.transfer_whole_owner_block(bb, &entry[bb]);
+                for succ in block_successors(self.llbc, self.body, bb) {
+                    if !self.forward_reached.get(succ).copied().unwrap_or(false)
+                        || !self.block_id.is_lowered(succ)
+                    {
+                        continue;
+                    }
+                    let before = entry[succ].clone();
+                    entry[succ].intersect_with(&out);
+                    if entry[succ] != before {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let mut by_row = empty_block_local_sets(nrows);
+        for bb in 0..n_mir {
+            if self.block_id.is_lowered(bb) {
+                by_row[self.block_id.row(bb)] = std::mem::take(&mut entry[bb]);
+            }
+        }
+        by_row
     }
 
     /// MIR local of a `&mut [u8]` operand: a plain local, or `*p` of one.
@@ -2234,6 +2455,27 @@ impl<'a> Lowering<'a> {
             self.bind_slice_iter(dest, index, items);
             return Ok(());
         }
+        if matches!(
+            self.classify_whole_owner_assign(dest, &rvalue),
+            Some(WholeOwnerClass::Set)
+        ) && let Some(src) = self.mut_u8_full_rebind_source(&rvalue)
+            && self.is_one_word_mut_u8_param(src)
+        {
+            let header = match self.local_var.get(src).and_then(|slot| slot.as_ref()) {
+                Some(LocalValue::One(header)) => header.clone(),
+                _ => {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: &mut [u8] param {src} is not one word"
+                    )));
+                }
+            };
+            return self.convert_one_word_owner_to_window_dest(
+                mir_bb,
+                dest,
+                header,
+                Some(&self.body.locals.locals[src].ty),
+            );
+        }
         if self.rvalue_is_str_view_source(&rvalue) && tyref_is_u8_window(&dest_ty, self.llbc) {
             // Dest has a length shadow: it is a window. Convert on this
             // write (`rffi.get_nonmovingbuffer` / `ll_chars`), not at the
@@ -2348,25 +2590,7 @@ impl<'a> Lowering<'a> {
                 },
                 _ => None,
             });
-        let inherit_whole = self
-            .body
-            .locals
-            .locals
-            .get(dest)
-            .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
-            && match &rvalue {
-                Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => self
-                    .mut_u8_pair_operand_local(op)
-                    .is_some_and(|src| self.whole_owner.get(src).copied().unwrap_or(false)),
-                Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => self
-                    .mut_u8_place_local(place)
-                    .is_some_and(|src| self.whole_owner.get(src).copied().unwrap_or(false)),
-                _ => false,
-            };
         self.bind_pair_local(mir_bb, dest, ptr, len, owner);
-        if inherit_whole {
-            self.set_whole_owner(dest, true);
-        }
         Ok(())
     }
 
@@ -3037,6 +3261,9 @@ impl<'a> Lowering<'a> {
             let recv_ty = call.args.first().and_then(operand_tyref);
             let window_recv = recv_ty.is_some_and(|ty| tyref_is_u8_window(ty, self.llbc));
             let mut_u8_recv = recv_ty.is_some_and(|ty| tyref_is_mut_u8_slice(ty, self.llbc));
+            if mut_u8_recv {
+                return pair_method_has_mut_u8_handler(path.as_str());
+            }
             match path.as_str() {
                 "core::slice::<Impl>::len"
                 | "core::slice::<Impl>::is_empty"
@@ -3045,7 +3272,7 @@ impl<'a> Lowering<'a> {
                 "core::slice::index::<Impl>::index"
                 | "core::slice::index::<Impl>::index_mut"
                 | "core::ops::index::<Impl>::index"
-                | "core::ops::index::<Impl>::index_mut" => window_recv || mut_u8_recv,
+                | "core::ops::index::<Impl>::index_mut" => window_recv,
                 "core::slice::<Impl>::reverse"
                 | "core::slice::<Impl>::rotate_left"
                 | "core::slice::<Impl>::rotate_right"
@@ -3617,6 +3844,15 @@ impl<'a> Lowering<'a> {
                     "bb{mir_bb}: slice method {name} without a pair receiver"
                 )));
             };
+            let mut_u8_recv = arg_tys
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|ty| tyref_is_mut_u8_slice(ty, self.llbc));
+            if mut_u8_recv && !pair_method_has_mut_u8_handler(&name) {
+                return Err(LowerError::Schema(format!(
+                    "bb{mir_bb}: {name} has no mut-u8 pair handler"
+                )));
+            }
             let result = match name.as_str() {
                 "core::slice::<Impl>::len" => len,
                 "core::slice::<Impl>::is_empty" => {
@@ -3748,9 +3984,11 @@ impl<'a> Lowering<'a> {
                 | "core::ops::index::<Impl>::index_mut"
                     if args.len() == 2 =>
                 {
-                    // Scalar `s[i]` of a window is `&u8` at `data + i`.
-                    // The following Deref is the 1-byte `raw_load`.
-                    self.window_ptr_add(mir_bb, args[0].clone(), args[1].clone())
+                    // Scalar `s[i]` of a window is `&u8` at `data + i`
+                    // after `index < len` (`ll_getitem_nonneg`).
+                    let (ptr, index) =
+                        self.guard_item_index(mir_bb, len, args[0].clone(), args[1].clone())?;
+                    self.window_ptr_add(mir_bb, ptr, index)
                 }
                 "core::slice::<Impl>::contains" => {
                     let kind = self.pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"));

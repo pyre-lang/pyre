@@ -3477,7 +3477,7 @@ pub fn build_semantic_program_from_llbc_with_static_addrs(
 /// per block makes the table `blocks * locals`. A live-in handful is a
 /// handful of `u32`s.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct LocalSet {
+pub(in crate::front::mir) struct LocalSet {
     ids: Vec<u32>,
 }
 
@@ -3561,6 +3561,30 @@ impl LocalSet {
         self.ids = merged;
     }
 
+    fn intersect_with(&mut self, other: &Self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        if other.ids.is_empty() {
+            self.ids.clear();
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.ids.len().min(other.ids.len()));
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.ids.len() && j < other.ids.len() {
+            match self.ids[i].cmp(&other.ids[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    kept.push(self.ids[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        self.ids = kept;
+    }
+
     fn difference_with(&mut self, other: &Self) {
         if other.ids.is_empty() || self.ids.is_empty() {
             return;
@@ -3581,7 +3605,7 @@ impl LocalSet {
     }
 }
 
-fn empty_block_local_sets(n_blocks: usize) -> Vec<LocalSet> {
+pub(in crate::front::mir) fn empty_block_local_sets(n_blocks: usize) -> Vec<LocalSet> {
     vec![LocalSet::new(); n_blocks]
 }
 

@@ -5224,6 +5224,572 @@ fn from_raw_parts_mut_copy_from_slice_is_arraycopy() {
     );
 }
 
+/// Whole at loop entry, owner-word tuple store in the loop body, subslice
+/// assigned to the same local on the backedge: MUST analysis empties the
+/// header bit, so the store is the interior-view wall.
+#[test]
+fn whole_owner_loop_backedge_subslice_is_interior_view() {
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj_ref = serde_json::json!({"Ref": ["Erased", obj_adt, "Shared"]});
+    let mut_slice = window_mut_slice();
+    let n = window_usize();
+    let tuple_generics = serde_json::json!({
+        "regions": [],
+        "types": [mut_slice.clone(), n.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {"id": 3, "builtin": "Tuple", "generics": tuple_generics}
+    });
+    let rangefrom_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "bytearrayobject", "W_BytearrayObject"], true),
+        "kind": {"Struct": []}
+    });
+    let rangefrom = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "ops", "range", "RangeFrom"], true),
+        "kind": {"Struct": [{
+            "name": "start",
+            "ty": n,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let data_mut = window_opaque_fun(
+        1,
+        &["pyre_object", "bytearrayobject", "w_bytearray_data_mut"],
+        vec![obj_ref.clone()],
+        mut_slice.clone(),
+    );
+    let generic_mut_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Mut"]
+    });
+    let index_mut = window_opaque_fun(
+        2,
+        &["core", "slice", "index", "<Impl>", "index_mut"],
+        vec![generic_mut_slice, rangefrom_adt.clone()],
+        mut_slice.clone(),
+    );
+    let range_place = window_place(serde_json::json!({"Local": 4}), &rangefrom_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "whole_owner_loop_backedge_subslice"], true),
+        "signature": {"is_unsafe": true, "inputs": [obj_ref, n], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &obj_ref),
+                window_local(2, &n),
+                window_local(3, &mut_slice),
+                window_local(4, &rangefrom_adt)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &obj_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &tuple_ty),
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                            ]]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Goto": {"target": 3}}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            range_place,
+                            {"Aggregate": [
+                                {"Adt": [1, 0, null]},
+                                [{"Read": window_place(serde_json::json!({"Local": 2}), &n)}]
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                            {"Move": window_place(serde_json::json!({"Local": 4}), &rangefrom_adt)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![obj, rangefrom], vec![caller, data_mut, index_mut]);
+    let err = crate::test_support::lower_function(&llbc, "whole_owner_loop_backedge_subslice")
+        .expect_err("loop-body store of a local that is subsliced on the backedge");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("interior view reaches a one-word position"),
+                "expected interior-view wall, got {msg}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// `local = move param; call_taking_one_word(local)` converts the param
+/// as the owner and passes that one word.
+#[test]
+fn mut_u8_param_move_to_local_passes_param_word() {
+    use crate::model::{CallTarget, OpKind};
+
+    let mut_slice = window_mut_slice();
+    let unit = serde_json::json!({"Tuple": []});
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let sink = window_opaque_fun(
+        1,
+        &["fixture", "call_taking_one_word"],
+        vec![mut_slice.clone()],
+        unit.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "mut_u8_param_move_to_local"], true),
+        "signature": {"is_unsafe": true, "inputs": [mut_slice], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &unit),
+                window_local(1, &mut_slice),
+                window_local(2, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &mut_slice),
+                            {"Use": [
+                                {"Move": window_place(serde_json::json!({"Local": 1}), &mut_slice)},
+                                "No"
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 2}), &mut_slice)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, sink]);
+    let graph = crate::test_support::lower_function(&llbc, "mut_u8_param_move_to_local")
+        .expect("lower local = move param; call_taking_one_word(local)");
+    let param = graph
+        .blocks
+        .iter()
+        .find(|block| block.id == graph.startblock)
+        .and_then(|block| block.inputargs.first())
+        .cloned()
+        .expect("param inputarg");
+    let sink_arg = window_graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("call_taking_one_word") => {
+                args.first().and_then(|arg| arg.as_variable()).cloned()
+            }
+            _ => None,
+        })
+        .expect("call_taking_one_word argument");
+    assert!(
+        mut_u8_owner_aliases_header(&graph, &param, &sink_arg),
+        "sink receives the param word; param={param:?} sink={sink_arg:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `tmp = &mut *param; return tmp` converts the param as the owner and
+/// returns that one word.
+#[test]
+fn mut_u8_param_full_reborrow_return_passes_param_word() {
+    let mut_slice = window_mut_slice();
+    let bare = window_slice();
+    let deref = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 1}), &mut_slice),
+            "Deref"
+        ]}),
+        &bare,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "mut_u8_param_full_reborrow_return"], true),
+        "signature": {"is_unsafe": true, "inputs": [mut_slice], "output": mut_slice},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &mut_slice),
+                window_local(1, &mut_slice),
+                window_local(2, &mut_slice)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &mut_slice),
+                            {"Ref": {"place": deref, "kind": "Mut", "ptr_metadata": null}}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &mut_slice),
+                            {"Use": [
+                                {"Move": window_place(serde_json::json!({"Local": 2}), &mut_slice)},
+                                "No"
+                            ]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "mut_u8_param_full_reborrow_return")
+        .expect("lower tmp = &mut *param; return tmp");
+    let param = graph
+        .blocks
+        .iter()
+        .find(|block| block.id == graph.startblock)
+        .and_then(|block| block.inputargs.first())
+        .cloned()
+        .expect("param inputarg");
+    let ret = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.exits.iter().find_map(|link| {
+                (link.target == graph.returnblock)
+                    .then(|| link.args.first().and_then(|arg| arg.as_variable()).cloned())
+                    .flatten()
+            })
+        })
+        .expect("return word");
+    assert!(
+        mut_u8_owner_aliases_header(&graph, &param, &ret),
+        "return is the param word; param={param:?} ret={ret:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `rotate_left` / `contains` on a body-local mut-u8 window are not pair
+/// calls: they must not panic at the `pair_slice_kind` expect.
+#[test]
+fn mut_u8_rotate_left_and_contains_are_not_pair_calls() {
+    fn lower_method(
+        method: &[&str],
+        name: &str,
+    ) -> Result<crate::model::FunctionGraph, super::LowerError> {
+        let mut_slice = window_mut_slice();
+        let ptr = window_mut_u8_ptr();
+        let n = window_usize();
+        let unit = serde_json::json!({"Tuple": []});
+        let bool_ty = serde_json::json!({"Scalar": {"Bool": null}});
+        let (unwind, ret) = window_unwind_and_return_blocks();
+        let from_raw = window_opaque_fun(
+            1,
+            &["core", "slice", "raw", "from_raw_parts_mut"],
+            vec![ptr.clone(), n.clone()],
+            mut_slice.clone(),
+        );
+        let (method_inputs, method_output, method_args, dest_ty) = if method.last()
+            == Some(&"contains")
+        {
+            let item = serde_json::json!({"Ref": ["Erased", window_u8(), "Shared"]});
+            (
+                vec![mut_slice.clone(), item.clone()],
+                bool_ty.clone(),
+                vec![
+                    serde_json::json!({"Read": window_place(serde_json::json!({"Local": 4}), &mut_slice)}),
+                    serde_json::json!({"Read": window_place(serde_json::json!({"Local": 3}), &item)}),
+                ],
+                bool_ty.clone(),
+            )
+        } else {
+            (
+                vec![mut_slice.clone(), n.clone()],
+                unit.clone(),
+                vec![
+                    serde_json::json!({"Read": window_place(serde_json::json!({"Local": 4}), &mut_slice)}),
+                    serde_json::json!({"Read": window_place(serde_json::json!({"Local": 2}), &n)}),
+                ],
+                unit.clone(),
+            )
+        };
+        let method_fun = window_opaque_fun(2, method, method_inputs, method_output);
+        let extra_local = if method.last() == Some(&"contains") {
+            let item = serde_json::json!({"Ref": ["Erased", window_u8(), "Shared"]});
+            vec![window_local(3, &item), window_local(4, &mut_slice)]
+        } else {
+            vec![window_local(3, &unit), window_local(4, &mut_slice)]
+        };
+        let arg_count = if method.last() == Some(&"contains") {
+            3
+        } else {
+            2
+        };
+        let inputs = if method.last() == Some(&"contains") {
+            let item = serde_json::json!({"Ref": ["Erased", window_u8(), "Shared"]});
+            vec![ptr.clone(), n.clone(), item]
+        } else {
+            vec![ptr.clone(), n.clone()]
+        };
+        let locals = {
+            let mut v = vec![
+                window_local(0, &dest_ty),
+                window_local(1, &ptr),
+                window_local(2, &n),
+            ];
+            v.extend(extra_local);
+            v
+        };
+        let caller = serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["fixture", name], true),
+            "signature": {"is_unsafe": true, "inputs": inputs, "output": dest_ty},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": arg_count, "locals": locals},
+                "body": [
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": window_empty_generics()
+                            }},
+                            "args": [
+                                {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                            ]}, "dest": window_place(serde_json::json!({"Local": 4}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                    },
+                    unwind,
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": window_empty_generics()
+                            }},
+                            "args": method_args}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 3, "on_unwind": 1}}}
+                    },
+                    ret
+                ]
+            }}
+        });
+        let llbc = window_llbc(vec![], vec![caller, from_raw, method_fun]);
+        crate::test_support::lower_function(&llbc, name)
+    }
+
+    for (method, name) in [
+        (
+            &["core", "slice", "<Impl>", "rotate_left"][..],
+            "mut_u8_rotate_left_is_not_pair_call",
+        ),
+        (
+            &["core", "slice", "<Impl>", "contains"][..],
+            "mut_u8_contains_is_not_pair_call",
+        ),
+    ] {
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower_method(method, name)));
+        let result = caught.unwrap_or_else(|_| panic!("{name} panics at pair_slice_kind"));
+        match result {
+            Err(super::LowerError::Unsupported(msg)) => {
+                assert!(
+                    msg.contains("interior view reaches a one-word position")
+                        || msg.contains("has no mut-u8 pair handler"),
+                    "{name}: expected interior-view wall or schema skip, got {msg}"
+                );
+            }
+            Ok(graph) => {
+                let leafs = window_call_leafs(&graph);
+                assert!(
+                    leafs
+                        .iter()
+                        .any(|leaf| leaf == method.last().copied().unwrap_or("")),
+                    "{name}: ordinary residual path; leafs={leafs:?} graph={}",
+                    graph.dump()
+                );
+            }
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+}
+
+/// Scalar `w[i]` of a mut-u8 pair emits `index < len` then
+/// `ll_slice_bounds_panic` before the load.
+#[test]
+fn mut_u8_scalar_index_emits_bounds_check() {
+    use crate::model::{CallTarget, OpKind};
+
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let obj_ref = serde_json::json!({"Ref": ["Erased", obj_adt, "Shared"]});
+    let mut_slice = window_mut_slice();
+    let mut_u8 = serde_json::json!({"Ref": ["Erased", window_u8(), "Mut"]});
+    let n = window_usize();
+    let obj = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "bytearrayobject", "W_BytearrayObject"], true),
+        "kind": {"Struct": []}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let data_mut = window_opaque_fun(
+        1,
+        &["pyre_object", "bytearrayobject", "w_bytearray_data_mut"],
+        vec![obj_ref.clone()],
+        mut_slice.clone(),
+    );
+    let generic_mut_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Mut"]
+    });
+    let index_mut = window_opaque_fun(
+        2,
+        &["core", "slice", "index", "<Impl>", "index_mut"],
+        vec![generic_mut_slice, n.clone()],
+        mut_u8.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "mut_u8_scalar_index_bounds"], true),
+        "signature": {"is_unsafe": true, "inputs": [obj_ref, n], "output": mut_u8},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &mut_u8),
+                window_local(1, &obj_ref),
+                window_local(2, &n),
+                window_local(3, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &obj_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &mut_u8), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![obj], vec![caller, data_mut, index_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "mut_u8_scalar_index_bounds")
+        .expect("lower scalar w[i] on a mut-u8 pair");
+    let compare = graph.blocks.iter().find(|block| {
+        block
+            .operations
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op: name, .. } if name == "lt"))
+    });
+    assert!(
+        compare.is_some_and(|block| block.exits.len() == 2),
+        "scalar index forks on index < len; graph={}",
+        graph.dump()
+    );
+    let compare = compare.expect("lt compare block");
+    let succ: Vec<_> = compare.exits.iter().map(|link| link.target).collect();
+    let panic_succ = succ.iter().any(|target| {
+        graph.blocks.iter().any(|block| {
+            block.id == *target
+                && block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if segments.last().map(String::as_str) == Some("ll_slice_bounds_panic")
+                    )
+                })
+        })
+    });
+    let load_succ = succ.iter().any(|target| {
+        graph.blocks.iter().any(|block| {
+            block.id == *target
+                && block.operations.iter().any(|op| match &op.kind {
+                    OpKind::RawLoad { .. } => true,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } => matches!(
+                        segments.last().map(String::as_str),
+                        Some("direct_ptradd" | "ptradd")
+                    ),
+                    _ => false,
+                })
+        })
+    });
+    assert!(
+        panic_succ && load_succ,
+        "false arm panics, true arm offsets; graph={}",
+        graph.dump()
+    );
+}
+
 /// Real-LLBC: `fill_buffer` indexes a call-returned `&mut [u8]` window.
 /// `#[ignore]`d (loads the interpreter ULLBC); run with `--ignored`.
 #[test]
