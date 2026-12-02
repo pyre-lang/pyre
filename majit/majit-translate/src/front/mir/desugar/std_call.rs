@@ -6932,6 +6932,103 @@ impl<'a> Lowering<'a> {
         None
     }
 
+    /// Signed find result `res` becomes `Option`: `found = res != -1`,
+    /// then a diamond Some(`r_uint(res)` when the payload is Unsigned,
+    /// else `res`) / None. Tagged or niche Option dest
+    /// (`rarithmetic.py` `r_uint` / `rstr.py` `rtype_method_find`).
+    /// The `ne -1` compare stays on the Signed result.
+    pub(in crate::front::mir) fn close_find_result_option(
+        &mut self,
+        mir_bb: usize,
+        target: usize,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        res: Variable,
+        niche: bool,
+        tagged_owners: Option<(String, String, ValueType)>,
+    ) -> Result<(), LowerError> {
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        let bb_id = self.emit_bb(mir_bb);
+        let neg1 = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(neg1.clone()),
+            kind: OpKind::ConstInt(-1),
+        });
+        let found = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(found.clone()),
+            kind: OpKind::BinOp {
+                op: "ne".to_string(),
+                lhs: res.clone(),
+                rhs: neg1,
+                result_ty: ValueType::Bool,
+            },
+        });
+        let option_owner = tagged_owners.as_ref().map(|(o, _, _)| o.clone());
+        let some_owner = tagged_owners.as_ref().map(|(_, s, _)| s.clone());
+        let payload_ty = tagged_owners
+            .as_ref()
+            .map(|(_, _, t)| t.clone())
+            .unwrap_or(ValueType::Int);
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            found,
+            false,
+            false,
+            std::slice::from_ref(&res),
+            &[],
+            |this, some_bb, mapped| {
+                if niche {
+                    mapped[0].clone()
+                } else {
+                    let v = mapped[0].clone();
+                    // `rarithmetic.py` `r_uint(x)` / `rbuiltin.py` `gen_cast`
+                    // to Unsigned when the dest is usize. The `ne -1`
+                    // compare stays on the Signed find result.
+                    let payload = if payload_ty == ValueType::Unsigned {
+                        crate::front::mir::operation::push_r_uint(&mut this.graph, some_bb, v)
+                    } else {
+                        v
+                    };
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        some_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        1,
+                        Some((
+                            some_owner.as_ref().expect("tagged Some owner").as_str(),
+                            payload,
+                            payload_ty.clone(),
+                        )),
+                        some_vsid,
+                    )
+                }
+            },
+            |this, none_bb, _| {
+                if niche {
+                    let cast = this.option_niche_null_cast(dest_ty);
+                    this.graph.push_niche_null(none_bb, cast.as_ref())
+                } else {
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        none_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        0,
+                        None,
+                        none_vsid,
+                    )
+                }
+            },
+        )
+    }
+
     /// `iter().position(|&b| b == c)` of a STR-view slice iterator is
     /// `str.find(c)` (`rpython_str_find_char`) wrapped as `Option<usize>`.
     pub(in crate::front::mir) fn try_lower_str_view_iter_position(
@@ -6956,12 +7053,9 @@ impl<'a> Lowering<'a> {
         let Some(byte) = self.const_eq_u8_of_predicate(pred_ty) else {
             return Ok(false);
         };
-        let Some((option_owner, some_owner, payload_ty)) = self.resolve_option_dest_owners(dest_ty)
-        else {
+        let Some(owners) = self.resolve_option_dest_owners(dest_ty) else {
             return Ok(false);
         };
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
         let bb_id = self.emit_bb(mir_bb);
         // Needle is a 1-char STR. `emit_str_const` is the `__str_const`
         // define the adapter pre-folds to `Constant('text')`; a raw
@@ -6981,55 +7075,14 @@ impl<'a> Lowering<'a> {
             &[haystack, needle, start],
         )
         .map_err(LowerError::Unsupported)?;
-        let neg1 = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(neg1.clone()),
-            kind: OpKind::ConstInt(-1),
-        });
-        let found = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(found.clone()),
-            kind: OpKind::BinOp {
-                op: "ne".to_string(),
-                lhs: idx.clone(),
-                rhs: neg1,
-                result_ty: ValueType::Bool,
-            },
-        });
-        let option_owner_some = option_owner.clone();
-        self.close_call_diamond(
+        self.close_find_result_option(
             mir_bb,
             target,
             dest_local,
-            found,
+            dest_ty,
+            idx,
             false,
-            false,
-            std::slice::from_ref(&idx),
-            &[],
-            move |this, some_bb, mapped| {
-                crate::front::option_variant::emit_option_variant(
-                    &mut this.graph,
-                    some_bb,
-                    &option_owner_some,
-                    1,
-                    Some((some_owner.as_str(), mapped[0].clone(), payload_ty.clone())),
-                    some_vsid,
-                )
-            },
-            move |this, none_bb, _| {
-                crate::front::option_variant::emit_option_variant(
-                    &mut this.graph,
-                    none_bb,
-                    &option_owner,
-                    0,
-                    None,
-                    none_vsid,
-                )
-            },
+            Some(owners),
         )?;
         Ok(true)
     }
@@ -7692,8 +7745,6 @@ impl<'a> Lowering<'a> {
                 None => return Ok(false),
             }
         };
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
         // Char Pattern is a char needle. Do not stringify it
         // (`rstr.py` `rtype_method_find` `char_repr` arm).
         let needle = args[1].clone();
@@ -7709,82 +7760,14 @@ impl<'a> Lowering<'a> {
                 result_ty: ValueType::Int,
             },
         });
-        let neg1 = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(neg1.clone()),
-            kind: OpKind::ConstInt(-1),
-        });
-        let found = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(found.clone()),
-            kind: OpKind::BinOp {
-                op: "ne".to_string(),
-                lhs: idx.clone(),
-                rhs: neg1,
-                result_ty: ValueType::Bool,
-            },
-        });
-        let option_owner = tagged_owners.as_ref().map(|(o, _, _)| o.clone());
-        let some_owner = tagged_owners.as_ref().map(|(_, s, _)| s.clone());
-        let payload_ty = tagged_owners
-            .as_ref()
-            .map(|(_, _, t)| t.clone())
-            .unwrap_or(ValueType::Int);
-        self.close_call_diamond(
+        self.close_find_result_option(
             mir_bb,
             target,
             dest_local,
-            found,
-            false,
-            false,
-            std::slice::from_ref(&idx),
-            &[],
-            |this, some_bb, mapped| {
-                if niche {
-                    mapped[0].clone()
-                } else {
-                    let v = mapped[0].clone();
-                    // `rarithmetic.py` `r_uint(x)` / `rbuiltin.py` `gen_cast`
-                    // to Unsigned when the dest is usize. The `ne -1`
-                    // compare stays on the Signed find/rfind result.
-                    let payload = if payload_ty == ValueType::Unsigned {
-                        crate::front::mir::operation::push_r_uint(&mut this.graph, some_bb, v)
-                    } else {
-                        v
-                    };
-                    crate::front::option_variant::emit_option_variant(
-                        &mut this.graph,
-                        some_bb,
-                        option_owner.as_ref().expect("tagged Option owner"),
-                        1,
-                        Some((
-                            some_owner.as_ref().expect("tagged Some owner").as_str(),
-                            payload,
-                            payload_ty.clone(),
-                        )),
-                        some_vsid,
-                    )
-                }
-            },
-            |this, none_bb, _| {
-                if niche {
-                    let cast = this.option_niche_null_cast(dest_ty);
-                    this.graph.push_niche_null(none_bb, cast.as_ref())
-                } else {
-                    crate::front::option_variant::emit_option_variant(
-                        &mut this.graph,
-                        none_bb,
-                        option_owner.as_ref().expect("tagged Option owner"),
-                        0,
-                        None,
-                        none_vsid,
-                    )
-                }
-            },
+            dest_ty,
+            idx,
+            niche,
+            tagged_owners,
         )?;
         Ok(true)
     }

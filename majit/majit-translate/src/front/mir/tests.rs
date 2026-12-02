@@ -8674,6 +8674,32 @@ fn import_head_str_view_position_is_str_find() {
         "find needle must be __str_const; graph={}",
         graph.dump()
     );
+    assert_find_option_r_uint(&graph, "find");
+}
+
+/// Real-LLBC: `import_head` annotates past `Option<usize>::Some` of the
+/// lowered `iter().position` (no `int ∪ r_uint`). `#[ignore]`d (loads
+/// the interpreter ULLBC); run with `--ignored`.
+#[test]
+#[ignore]
+fn import_head_annotates_without_int_r_uint_union() {
+    let _lock = crate::translator::rtyper::cutover::specialize_test_lock();
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph =
+        crate::test_support::lower_function(llbc, "pyre_interpreter::importing::import_head")
+            .expect("lower import_head");
+    assert_find_option_r_uint(&graph, "find");
+    match crate::translator::rtyper::cutover::specialize_legacy_graph(&graph) {
+        Ok(_) => {}
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                !msg.contains("int ∪ r_uint") && !msg.contains("int \\u222a r_uint"),
+                "import_head must not UnionError int ∪ r_uint: {msg}"
+            );
+        }
+    }
 }
 
 /// B3: `bytes = utf8_payload_bytes(h); s = from_utf8_unchecked(bytes)`
@@ -45967,6 +45993,141 @@ fn str_contains_lowers_as_binop_contains() {
     );
 }
 
+/// Signed find result is compared with `-1`; the Some-arm `usize`
+/// payload is `r_uint` of the mapped index (`rarithmetic.py` `r_uint`).
+fn assert_find_option_r_uint(graph: &crate::model::FunctionGraph, method: &str) {
+    let has_neg1 = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .any(|op| matches!(&op.kind, crate::model::OpKind::ConstInt(-1)));
+    assert!(has_neg1, "not-found is RPython -1; graph={}", graph.dump());
+    let method_result = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .find_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } if name == method => op.result.clone(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("method {method} result; graph={}", graph.dump()));
+    let ne = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .find_map(|op| match &op.kind {
+            crate::model::OpKind::BinOp { op, lhs, .. } if op == "ne" => Some(lhs.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("ne compare; graph={}", graph.dump()));
+    assert_eq!(
+        ne,
+        method_result,
+        "compare uses the raw Signed find result; graph={}",
+        graph.dump()
+    );
+    let some_arm = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    crate::model::OpKind::FieldWrite { field, ty, .. }
+                        if field.name == "__pos_0"
+                            && *ty == crate::model::ValueType::Unsigned
+                )
+            })
+        })
+        .unwrap_or_else(|| panic!("Some-arm __pos_0; graph={}", graph.dump()));
+    let r_uint_idx = some_arm
+        .operations
+        .iter()
+        .position(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } => {
+                segments
+                    .iter()
+                    .map(String::as_str)
+                    .eq(["rpython", "rlib", "rarithmetic", "r_uint"])
+                    && *result_ty == crate::model::ValueType::Unsigned
+            }
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("Some-arm r_uint; graph={}", graph.dump()));
+    let pos0_idx = some_arm
+        .operations
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                crate::model::OpKind::FieldWrite { field, .. } if field.name == "__pos_0"
+            )
+        })
+        .expect("__pos_0 in Some arm");
+    assert!(
+        r_uint_idx < pos0_idx,
+        "r_uint before variant construction; graph={}",
+        graph.dump()
+    );
+    let r_uint_result = some_arm.operations[r_uint_idx]
+        .result
+        .as_ref()
+        .expect("r_uint result");
+    assert_ne!(
+        &ne,
+        r_uint_result,
+        "compare stays on Signed, not r_uint; graph={}",
+        graph.dump()
+    );
+    match &some_arm.operations[pos0_idx].kind {
+        crate::model::OpKind::FieldWrite { value, ty, .. } => {
+            assert_eq!(*ty, crate::model::ValueType::Unsigned);
+            assert_eq!(
+                value.as_variable(),
+                Some(r_uint_result),
+                "Some payload is the r_uint result; graph={}",
+                graph.dump()
+            );
+        }
+        other => panic!("expected __pos_0 FieldWrite, got {other:?}"),
+    }
+    let r_uint_arg = match &some_arm.operations[r_uint_idx].kind {
+        crate::model::OpKind::Call { args, .. } => args
+            .first()
+            .and_then(crate::model::LinkArg::as_variable)
+            .cloned(),
+        _ => None,
+    };
+    assert!(
+        r_uint_arg
+            .as_ref()
+            .is_some_and(|v| some_arm.inputargs.contains(v)),
+        "r_uint consumes the mapped Signed idx; graph={}",
+        graph.dump()
+    );
+    let has_disc = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::FieldWrite {
+                field,
+                ..
+            } if field.name == "__discriminant"
+        )
+    });
+    assert!(
+        has_disc,
+        "Option dest must mint Some/None; graph={}",
+        graph.dump()
+    );
+}
+
 /// `core::str::<Impl>::find` / `rfind` with a returned `Option<usize>`
 /// dest, so the method call and Some/None diamond survive
 /// `prune_dead_phis`. A `char` Pattern stays a char needle
@@ -46058,137 +46219,7 @@ fn str_findlike_lowers_as_method_and_option_dest() {
             "str::{method} must become Method {method}; paths={paths:#?} graph={}",
             graph.dump()
         );
-        let has_neg1 = graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .any(|op| matches!(&op.kind, crate::model::OpKind::ConstInt(-1)));
-        assert!(has_neg1, "not-found is RPython -1; graph={}", graph.dump());
-        let method_result = graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .find_map(|op| match &op.kind {
-                crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::Method { name, .. },
-                    ..
-                } if name == method => op.result.clone(),
-                _ => None,
-            })
-            .expect("method result");
-        let ne = graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .find_map(|op| match &op.kind {
-                crate::model::OpKind::BinOp { op, lhs, .. } if op == "ne" => Some(lhs.clone()),
-                _ => None,
-            })
-            .expect("ne compare");
-        assert_eq!(
-            ne,
-            method_result,
-            "compare uses the raw Signed find/rfind result; graph={}",
-            graph.dump()
-        );
-        let some_arm = graph
-            .blocks
-            .iter()
-            .find(|block| {
-                block.operations.iter().any(|op| {
-                    matches!(
-                        &op.kind,
-                        crate::model::OpKind::FieldWrite { field, ty, .. }
-                            if field.name == "__pos_0"
-                                && *ty == crate::model::ValueType::Unsigned
-                    )
-                })
-            })
-            .unwrap_or_else(|| panic!("Some-arm __pos_0; graph={}", graph.dump()));
-        let r_uint_idx = some_arm
-            .operations
-            .iter()
-            .position(|op| match &op.kind {
-                crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath { segments, .. },
-                    result_ty,
-                    ..
-                } => {
-                    segments.iter().map(String::as_str).eq([
-                        "rpython",
-                        "rlib",
-                        "rarithmetic",
-                        "r_uint",
-                    ]) && *result_ty == crate::model::ValueType::Unsigned
-                }
-                _ => false,
-            })
-            .unwrap_or_else(|| panic!("Some-arm r_uint; graph={}", graph.dump()));
-        let pos0_idx = some_arm
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    crate::model::OpKind::FieldWrite { field, .. } if field.name == "__pos_0"
-                )
-            })
-            .expect("__pos_0 in Some arm");
-        assert!(
-            r_uint_idx < pos0_idx,
-            "r_uint before variant construction; graph={}",
-            graph.dump()
-        );
-        let r_uint_result = some_arm.operations[r_uint_idx]
-            .result
-            .as_ref()
-            .expect("r_uint result");
-        assert_ne!(
-            &ne,
-            r_uint_result,
-            "compare stays on Signed, not r_uint; graph={}",
-            graph.dump()
-        );
-        match &some_arm.operations[pos0_idx].kind {
-            crate::model::OpKind::FieldWrite { value, ty, .. } => {
-                assert_eq!(*ty, crate::model::ValueType::Unsigned);
-                assert_eq!(
-                    value.as_variable(),
-                    Some(r_uint_result),
-                    "Some payload is the r_uint result; graph={}",
-                    graph.dump()
-                );
-            }
-            other => panic!("expected __pos_0 FieldWrite, got {other:?}"),
-        }
-        let r_uint_arg = match &some_arm.operations[r_uint_idx].kind {
-            crate::model::OpKind::Call { args, .. } => args
-                .first()
-                .and_then(crate::model::LinkArg::as_variable)
-                .cloned(),
-            _ => None,
-        };
-        assert!(
-            r_uint_arg
-                .as_ref()
-                .is_some_and(|v| some_arm.inputargs.contains(v)),
-            "r_uint consumes the mapped Signed idx; graph={}",
-            graph.dump()
-        );
-        let has_disc = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                crate::model::OpKind::FieldWrite {
-                    field,
-                    ..
-                } if field.name == "__discriminant"
-            )
-        });
-        assert!(
-            has_disc,
-            "Option dest must mint Some/None; graph={}",
-            graph.dump()
-        );
+        assert_find_option_r_uint(graph, method);
         let has_unichr = paths.iter().any(|segments| {
             segments.last().map(String::as_str)
                 == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)
@@ -46198,6 +46229,192 @@ fn str_findlike_lowers_as_method_and_option_dest() {
             "find/rfind char needle must not become unichr_as_utf8 (char_repr arm); paths={paths:#?} char_needle={char_needle}"
         );
     }
+}
+
+/// `s.as_bytes().iter().position(|&b| b == b'.')` with an `Option<usize>`
+/// dest is `str.find` (`rpython_str_find_char`); the Some payload is
+/// `r_uint` of the mapped index, and the `ne -1` compare stays Signed.
+#[test]
+fn str_view_iter_position_option_usize_payload_is_r_uint() {
+    use crate::model::{CallTarget, OpKind};
+
+    let utf8_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let utf8_ref = serde_json::json!({"Ref": ["Erased", utf8_adt, "Shared"]});
+    let shared = window_shared_slice();
+    let u8_ty = window_u8();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let dest_ty = option_adt_node(2, usize_ty());
+    let pred_ty = serde_json::json!({
+        "Adt": {"id": 3, "builtin": null, "generics": window_empty_generics()}
+    });
+    let iter_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty.clone()], "const_generics": [], "trait_refs": []
+    });
+    let iter_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": iter_generics}
+    });
+    let generic_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    });
+    let utf8 = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["pyre_object", "unicodeobject", "Utf8Str"], true),
+        "kind": {"Struct": [
+            {"name": "hash", "ty": {"Scalar": {"Integer": {"Signed": "Isize"}}}, "attr_info": null},
+            {"name": "length", "ty": window_usize(), "attr_info": null}
+        ]}
+    });
+    let iter_td = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "slice", "iter", "Iter"], false),
+        "kind": {"Struct": []}
+    });
+    let mut pred_td = serde_json::json!({
+        "def_id": 3,
+        "item_meta": window_meta(&["fixture", "pred_eq_dot"], true),
+        "kind": {"Struct": []}
+    });
+    pred_td["src"] = serde_json::json!({"Closure": {"info": {
+        "kind": "FnMut",
+        "closure_body": {"id": 4, "generics": window_empty_generics()},
+        "fn_mut_impl": null,
+        "fn_once_impl": null,
+        "fn_impl": null
+    }}});
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_bytes = window_opaque_fun(
+        1,
+        &["core", "str", "<Impl>", "as_bytes"],
+        vec![utf8_ref.clone()],
+        shared.clone(),
+    );
+    let slice_iter = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "iter"],
+        vec![generic_slice],
+        iter_ty.clone(),
+    );
+    let position = window_opaque_fun(
+        3,
+        &["core", "slice", "iter", "Iter", "position"],
+        vec![iter_ty.clone(), pred_ty.clone()],
+        dest_ty.clone(),
+    );
+    let pred_body = serde_json::json!({
+        "def_id": 4,
+        "item_meta": window_meta(&["fixture", "pred_eq_dot", "call"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [pred_ty.clone(), u8_ty.clone()],
+            "output": bool_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &bool_ty),
+                window_local(1, &pred_ty),
+                window_local(2, &u8_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &bool_ty),
+                        {"BinaryOp": [
+                            "Eq",
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &u8_ty)},
+                            {"Const": [
+                                {"Integer": {"Unsigned": ["U8", "46"]}},
+                                u8_ty.clone()
+                            ]}
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "str_view_iter_position_dot"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [utf8_ref.clone(), pred_ty.clone()],
+            "output": dest_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &utf8_ref),
+                window_local(2, &pred_ty),
+                window_local(3, &shared),
+                window_local(4, &iter_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &utf8_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 3}), &shared)}]}, "dest": window_place(serde_json::json!({"Local": 4}), &iter_ty), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 3},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 4}), &iter_ty)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &pred_ty)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 4, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(
+        vec![utf8, iter_td, option_enum(2), pred_td],
+        vec![caller, as_bytes, slice_iter, position, pred_body],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "str_view_iter_position_dot")
+        .expect("lower as_bytes().iter().position(|&b| b == b'.')");
+    let residual_position = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("position")
+                && segments.iter().any(|s| s == "Iter" || s == "iterator")
+        )
+    });
+    assert!(
+        !residual_position,
+        "iter().position must not remain residual; graph={}",
+        graph.dump()
+    );
+    assert_find_option_r_uint(&graph, "find");
 }
 
 /// `core::str::<Impl>::strip_prefix` with a returned dest, so the
