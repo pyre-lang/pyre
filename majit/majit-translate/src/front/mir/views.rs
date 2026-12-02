@@ -2007,8 +2007,16 @@ impl<'a> Lowering<'a> {
     ) -> Option<(majit_ir::rvec::VecItemKind, bool)> {
         let ty = &self.body.locals.locals.get(local)?.ty;
         let payload = crate::front::result_exc::tyref_option_payload(ty, self.llbc)?;
-        let (item, by_ref) = match ref_pointee_ty(&payload, self.llbc) {
-            Some(inner) => (inner, true),
+        // Only a `&T` payload is an item address (`Option<&T>` from `get` /
+        // `first`). A raw pointer payload is the stored item itself
+        // (`rlist.py ll_getitem_fast` reads the item, not its slot).
+        let reference_item = tyref_node(&payload, self.llbc)
+            .and_then(|node| strip_ty_indirections(node, self.llbc))
+            .and_then(|node| node.get("Ref"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|args| args.get(1));
+        let (item, by_ref) = match reference_item {
+            Some(inner) => (TyRef::Other(inner.clone().into()), true),
             None => (payload, false),
         };
         let spelling = tyref_to_ast_string(&item, self.llbc);

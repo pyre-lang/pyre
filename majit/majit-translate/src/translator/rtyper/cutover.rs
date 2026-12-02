@@ -7191,16 +7191,14 @@ pub(crate) fn run_two_phase_prepass_with_wrappers(
             )
         })
         .collect();
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_two_phase_prepass_inner(
-            call_registry,
-            &candidate_graphs,
-            function_graphs,
-            &builtin_wrapper_graphs,
-            &portals,
-            &entry_roots,
-        )
-    }));
+    run_two_phase_prepass_inner(
+        call_registry,
+        &candidate_graphs,
+        function_graphs,
+        &builtin_wrapper_graphs,
+        &portals,
+        &entry_roots,
+    );
     check_access_directly_sanity(call_registry, &candidate_graphs, function_graphs, &portals);
     call_registry.two_phase().prepass_done = true;
 }
@@ -8494,22 +8492,22 @@ fn run_phase_b_rtype_isolated(
     // and before rtyping. `seed_all_annotated_return_vars` still
     // precedes this rewrite so `normalize_calltable_row_annotation`
     // can `setbinding(graph.getreturnvar(), generalizedresult)` with
-    // `unionof(s_ImpossibleValue, X) == X`. Errors propagate: do not
-    // continue into rtyping (same skip as an `ensure_session` failure
-    // at the start of this function).
+    // `unionof(s_ImpossibleValue, X) == X`. A normalization failure
+    // propagates out of the prepass instead of skipping rtyping
+    // (`rtyper.py` `RPythonTyper.specialize`).
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::translator::rtyper::normalizecalls::perform_normalizations(&annotator)
     })) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             eprintln!("[PREPASS perform_normalizations] {err}");
-            return;
+            panic!("perform_normalizations failed: {err}");
         }
         Err(payload) => {
             let msg = crate::annotator::model::panic_payload_text(&*payload)
                 .unwrap_or_else(|| "<unrecognised panic payload>".to_string());
             eprintln!("[PREPASS perform_normalizations] panicked: {msg}");
-            return;
+            std::panic::resume_unwind(payload);
         }
     }
     mark_callers_of_incomplete_callees_rtype_skipped(&annotator, call_registry, &callsite_callees);

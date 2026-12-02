@@ -1884,6 +1884,38 @@ fn orig_gil_ready_word_transforms_to_quasiimmut_field_read() {
     );
 }
 
+/// `MapDictStrategy::nth_key` / `nth_value` copy `*const AbstractAttribute`
+/// items. `rlist.py` `ll_getitem_fast` reads the item, not its slot.
+#[test]
+fn mapdict_nth_key_and_value_lower_copied_pointer_items() {
+    let llbc = interpreter_llbc();
+    for leaf in ["nth_key", "nth_value"] {
+        let suffix = format!("::{leaf}");
+        let fds: Vec<_> = llbc
+            .iter_local_fns()
+            .filter(|fd| {
+                let path = fd.item_meta.name_path_str();
+                path.contains("mapdict") && path.ends_with(&suffix)
+            })
+            .collect();
+        assert!(
+            !fds.is_empty(),
+            "mapdict {leaf} present in the shipped LLBC"
+        );
+        for fd in fds {
+            let path = fd.item_meta.name_path_str();
+            let graph = with_shared_lowering(llbc, |ctx| {
+                lower_fun_decl_with_static_addrs(ctx, fd, HostStaticAddrs::default())
+                    .unwrap_or_else(|e| panic!("lower {path}: {e:?}"))
+            });
+            assert!(
+                calls_to(&graph, "ll_slice_getitem_fast_r") > 0,
+                "{path} must call ll_slice_getitem_fast_r"
+            );
+        }
+    }
+}
+
 /// `_orig_ll_list_int_resize_hint_really` is the look_inside body the
 /// LIST_EXTEND unroll walks. Its `int_ll_newlist` must become `new_array`
 /// the same way `ll_listslice_new_int_list` does; a residual call aborts
