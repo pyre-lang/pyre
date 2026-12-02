@@ -29,6 +29,7 @@ use crate::front::mir::tests::interior_call_with_types;
 use crate::front::mir::tests::interior_caller;
 use crate::front::mir::tests::interior_copy;
 use crate::front::mir::tests::interior_fun;
+use crate::front::mir::tests::interior_goto;
 use crate::front::mir::tests::interior_local;
 use crate::front::mir::tests::interior_place;
 use crate::front::mir::tests::interior_raw_mut;
@@ -31482,6 +31483,153 @@ fn look_inside_false_marker(leaf: &str) -> serde_json::Value {
     })
 }
 
+fn elidable_function_marker(leaf: &str) -> serde_json::Value {
+    let marker = format!("_elidable_function_{leaf}");
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", marker.as_str()], true),
+        "global_kind": "NamedConst"
+    })
+}
+
+fn unroll_safe_marker(leaf: &str) -> serde_json::Value {
+    let marker = format!("_jit_unroll_safe_{leaf}");
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", marker.as_str()], true),
+        "global_kind": "NamedConst"
+    })
+}
+
+fn harvested_func_hints(llbc: &Llbc) -> std::collections::HashMap<String, Vec<String>> {
+    crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
+}
+
+fn interior_storage_dead(local: u64) -> serde_json::Value {
+    serde_json::json!({"kind": {"StorageDead": local}, "span": interior_span()})
+}
+
+fn interior_switch_if_term(
+    discr: serde_json::Value,
+    then_bb: u64,
+    else_bb: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "span": interior_span(),
+        "kind": {"Switch": {
+            "discr": discr,
+            "targets": {"If": [then_bb, else_bb]}
+        }}
+    })
+}
+
+fn string_identity_wrap(
+    def_id: u64,
+    name: &str,
+    inner_id: u64,
+    recv: &serde_json::Value,
+    extra_inputs: Vec<serde_json::Value>,
+    extra_arg_copies: Vec<serde_json::Value>,
+    extra_locals: Vec<serde_json::Value>,
+    string_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let mut inputs = vec![recv.clone()];
+    inputs.extend(extra_inputs);
+    let arg_count = inputs.len() as u64;
+    let mut locals = vec![
+        interior_local(0, None, string_ty),
+        interior_local(1, Some("s"), recv),
+    ];
+    locals.extend(extra_locals);
+    let mut args = vec![interior_copy(interior_place(1, recv))];
+    args.extend(extra_arg_copies);
+    string_identity_fun(
+        def_id,
+        name,
+        arg_count,
+        inputs,
+        string_ty.clone(),
+        locals,
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    inner_id,
+                    args,
+                    interior_place(0, string_ty),
+                    1,
+                    2,
+                    vec![],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn looping_string_identity_fun(
+    def_id: u64,
+    name: &str,
+    recv: &serde_json::Value,
+    str_ty: &serde_json::Value,
+    string_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    string_identity_fun(
+        def_id,
+        name,
+        2,
+        vec![recv.clone(), bool_ty.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, string_ty),
+            interior_local(1, Some("s"), recv),
+            interior_local(2, Some("flag"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if_term(interior_copy(interior_place(2, &bool_ty)), 1, 2),
+            ),
+            interior_bb(vec![], interior_goto(0)),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, string_ty), recv, str_ty, 3, 4),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn lowered_call_result_tys<'a>(
+    program: &'a crate::front::semantic::SemanticProgram,
+    caller: &str,
+    callee: &str,
+) -> Vec<&'a ValueType> {
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let wrap_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == caller)
+        .unwrap_or_else(|| panic!("expected {caller}, functions={names:?}"));
+    wrap_fn
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } if segments.last().map(String::as_str) == Some(callee) => Some(result_ty),
+            _ => None,
+        })
+        .collect()
+}
+
 fn fn_by_name<'a>(llbc: &'a Llbc, leaf: &str) -> &'a majit_charon_reader::ullbc::FunDecl {
     llbc.iter_fun_decls()
         .find(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(leaf))
@@ -31810,14 +31958,13 @@ fn string_return_identity_residual_native_is_not_looked_inside_str() {
         super::fun_decl_string_return_is_ll_str_identity(&llbc, direct),
         "body dataflow still sees ll_str identity"
     );
-    let mut dont_look_inside = std::collections::HashSet::new();
-    dont_look_inside.insert(direct.item_meta.name_path_stripped().to_string());
+    let hints = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
     assert!(
-        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, direct, &dont_look_inside),
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, direct, &hints),
         "residual native is rust-heap String, not Ptr(STR)"
     );
     assert!(
-        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, wrap, &dont_look_inside),
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, wrap, &hints),
         "wrapper of a residual String call is not Ptr(STR)"
     );
 
@@ -31865,6 +32012,330 @@ fn string_return_identity_residual_native_is_not_looked_inside_str() {
     assert!(
         call_tys.iter().all(|ty| !matches!(ty, ValueType::Str)),
         "residual call sees the declared String lltype: {call_tys:?}"
+    );
+}
+
+/// `_elidable_function_` is opaque (`policy.py` `JitPolicy._reject_function`).
+/// Stamp, caller result type, and transitive `call_str_class` share
+/// [`super::fun_decl_is_looked_inside`].
+#[test]
+fn string_return_elidable_identity_is_not_looked_inside_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let direct = string_identity_fun(
+        2,
+        "direct",
+        1,
+        vec![recv.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 1, 2),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let wrap = string_identity_wrap(
+        3,
+        "elidable_wrap",
+        2,
+        &recv,
+        vec![],
+        vec![],
+        vec![],
+        &string_ty,
+    );
+    let llbc = string_return_dataflow_llbc_globals(
+        vec![direct, wrap],
+        vec![elidable_function_marker("direct")],
+    );
+    let direct = fn_by_name(&llbc, "direct");
+    let wrap = fn_by_name(&llbc, "elidable_wrap");
+    let hints = harvested_func_hints(&llbc);
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, direct),
+        "body dataflow still sees ll_str identity"
+    );
+    assert!(
+        !super::fun_decl_is_looked_inside(&llbc, direct, &hints),
+        "elidable identity is residual"
+    );
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, direct, &hints),
+        "elidable stamp is rust-heap String, not Ptr(STR)"
+    );
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, wrap, &hints),
+        "wrapper of an elidable String call is not Ptr(STR)"
+    );
+
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower elidable_wrap fixture");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let direct_graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "direct")
+        .unwrap_or_else(|| panic!("expected direct, functions={names:?}"))
+        .graph();
+    assert!(
+        !direct_graph.return_is_str,
+        "elidable identity stub keeps the rust-heap String ABI"
+    );
+    let wrap_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == "elidable_wrap")
+        .unwrap_or_else(|| panic!("expected elidable_wrap, functions={names:?}"));
+    assert!(
+        !wrap_fn.graph().return_is_str,
+        "looked-inside wrapper of an elidable String call is not Ptr(STR)"
+    );
+    let call_tys = lowered_call_result_tys(&program, "elidable_wrap", "direct");
+    assert!(
+        !call_tys.is_empty(),
+        "elidable_wrap must call direct; ops={:?}",
+        crate::front::mir::tests::graph_ops(wrap_fn.graph())
+    );
+    assert!(
+        call_tys.iter().all(|ty| !matches!(ty, ValueType::Str)),
+        "caller of an elidable identity sees the declared String lltype: {call_tys:?}"
+    );
+}
+
+/// A reachable back-edge without `_jit_unroll_safe_` is opaque
+/// (`policy.py` `JitPolicy.look_inside_graph` / `support.py` `find_backedges`).
+/// The harvested `unroll_safe` token (`rlib/jit.py` `unroll_safe` /
+/// `look_inside_iff`) admits the same body.
+#[test]
+fn string_return_loop_without_unroll_safe_is_not_looked_inside_str() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let looping = looping_string_identity_fun(2, "loop_plain", &recv, &str_ty, &string_ty);
+    let wrap = string_identity_wrap(
+        3,
+        "loop_wrap",
+        2,
+        &recv,
+        vec![bool_ty.clone()],
+        vec![interior_copy(interior_place(2, &bool_ty))],
+        vec![interior_local(2, Some("flag"), &bool_ty)],
+        &string_ty,
+    );
+    let llbc = string_return_dataflow_llbc(vec![looping, wrap]);
+    let looping = fn_by_name(&llbc, "loop_plain");
+    let wrap = fn_by_name(&llbc, "loop_wrap");
+    let hints = harvested_func_hints(&llbc);
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc, looping),
+        "looping identity body is still ll_str if entered"
+    );
+    assert!(
+        !super::fun_decl_is_looked_inside(&llbc, looping, &hints),
+        "loop without unroll_safe is residual"
+    );
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, looping, &hints),
+        "looping identity stamp is rust-heap String"
+    );
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(&llbc, wrap, &hints),
+        "wrapper of a looping residual is not Ptr(STR)"
+    );
+
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower loop_wrap fixture");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let looping_graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "loop_plain")
+        .unwrap_or_else(|| panic!("expected loop_plain, functions={names:?}"))
+        .graph();
+    assert!(
+        !looping_graph.return_is_str,
+        "loop without unroll_safe keeps the rust-heap String ABI"
+    );
+    let wrap_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name == "loop_wrap")
+        .unwrap_or_else(|| panic!("expected loop_wrap, functions={names:?}"));
+    assert!(!wrap_fn.graph().return_is_str);
+    let call_tys = lowered_call_result_tys(&program, "loop_wrap", "loop_plain");
+    assert!(
+        !call_tys.is_empty(),
+        "loop_wrap must call loop_plain; ops={:?}",
+        crate::front::mir::tests::graph_ops(wrap_fn.graph())
+    );
+    assert!(
+        call_tys.iter().all(|ty| !matches!(ty, ValueType::Str)),
+        "caller of a looping identity sees the declared String lltype: {call_tys:?}"
+    );
+
+    let looping_safe = looping_string_identity_fun(2, "loop_safe", &recv, &str_ty, &string_ty);
+    let wrap_safe = string_identity_wrap(
+        3,
+        "loop_safe_wrap",
+        2,
+        &recv,
+        vec![bool_ty.clone()],
+        vec![interior_copy(interior_place(2, &bool_ty))],
+        vec![interior_local(2, Some("flag"), &bool_ty)],
+        &string_ty,
+    );
+    let llbc_safe = string_return_dataflow_llbc_globals(
+        vec![looping_safe, wrap_safe],
+        vec![unroll_safe_marker("loop_safe")],
+    );
+    let looping_safe = fn_by_name(&llbc_safe, "loop_safe");
+    let wrap_safe = fn_by_name(&llbc_safe, "loop_safe_wrap");
+    let hints_safe = harvested_func_hints(&llbc_safe);
+    assert!(
+        super::fun_decl_is_looked_inside(&llbc_safe, looping_safe, &hints_safe),
+        "unroll_safe admits the looping identity"
+    );
+    assert!(
+        super::fun_decl_looked_inside_string_return_is_ll_str(
+            &llbc_safe,
+            looping_safe,
+            &hints_safe
+        ),
+        "unroll_safe looping identity stamps Ptr(STR)"
+    );
+    assert!(
+        super::fun_decl_looked_inside_string_return_is_ll_str(&llbc_safe, wrap_safe, &hints_safe),
+        "wrapper of an unroll_safe looping identity is Ptr(STR)"
+    );
+
+    let program_safe = crate::test_support::build_semantic_program_from_llbc(&llbc_safe)
+        .expect("lower loop_safe_wrap fixture");
+    let names_safe: Vec<&str> = program_safe
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let safe_graph = program_safe
+        .functions
+        .iter()
+        .find(|f| f.name == "loop_safe")
+        .unwrap_or_else(|| panic!("expected loop_safe, functions={names_safe:?}"))
+        .graph();
+    assert!(
+        safe_graph.return_is_str,
+        "unroll_safe looping identity stamps Ptr(STR) on the callee"
+    );
+    let wrap_safe_fn = program_safe
+        .functions
+        .iter()
+        .find(|f| f.name == "loop_safe_wrap")
+        .unwrap_or_else(|| panic!("expected loop_safe_wrap, functions={names_safe:?}"));
+    assert!(
+        wrap_safe_fn.graph().return_is_str,
+        "wrapper of unroll_safe looping identity stamps Ptr(STR)"
+    );
+    let safe_call_tys = lowered_call_result_tys(&program_safe, "loop_safe_wrap", "loop_safe");
+    assert!(
+        !safe_call_tys.is_empty(),
+        "loop_safe_wrap must call loop_safe; ops={:?}",
+        crate::front::mir::tests::graph_ops(wrap_safe_fn.graph())
+    );
+    assert!(
+        safe_call_tys.iter().all(|ty| matches!(ty, ValueType::Str)),
+        "caller of an unroll_safe looping identity sees Ptr(STR): {safe_call_tys:?}"
+    );
+}
+
+/// `annrpython.py` `RPythonAnnotator.addpendingblock` schedules a block on
+/// first reach even when every incoming cell is still `s_ImpossibleValue`.
+#[test]
+fn string_return_solver_first_visit_schedules_uninit_successors() {
+    let (str_ty, string_ty, recv, _, _, _, _) = string_to_string_scaffold();
+    let zero = string_identity_fun(
+        2,
+        "zero_arg",
+        0,
+        vec![],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+        ],
+        vec![
+            interior_bb(vec![], interior_goto(1)),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 2, 3),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc_zero = string_return_dataflow_llbc(vec![zero]);
+    let zero = fn_by_name(&llbc_zero, "zero_arg");
+    let hints_zero = harvested_func_hints(&llbc_zero);
+    assert!(
+        super::fun_decl_string_return_is_ll_str_identity(&llbc_zero, zero),
+        "zero-arg goto successor with to_string is ll_str identity"
+    );
+    assert!(
+        super::fun_decl_looked_inside_string_return_is_ll_str(&llbc_zero, zero, &hints_zero),
+        "zero-arg identity is entered and stamps Ptr(STR)"
+    );
+
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let conflict = string_identity_fun(
+        2,
+        "dead_conflict",
+        2,
+        vec![recv.clone(), bool_ty.clone()],
+        string_ty.clone(),
+        vec![
+            interior_local(0, None, &string_ty),
+            interior_local(1, Some("s"), &recv),
+            interior_local(2, Some("flag"), &bool_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if_term(interior_copy(interior_place(2, &bool_ty)), 1, 2),
+            ),
+            interior_bb(
+                vec![],
+                to_string_call(interior_place(0, &string_ty), &recv, &str_ty, 4, 5),
+            ),
+            interior_bb(
+                vec![interior_storage_dead(1), interior_storage_dead(2)],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(3, vec![], interior_place(0, &string_ty), 4, 5, vec![]),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let format = format_opaque(3, &string_ty);
+    let llbc_conflict = string_return_dataflow_llbc(vec![conflict, format]);
+    let conflict = fn_by_name(&llbc_conflict, "dead_conflict");
+    let hints_conflict = harvested_func_hints(&llbc_conflict);
+    assert!(
+        !super::fun_decl_string_return_is_ll_str_identity(&llbc_conflict, conflict),
+        "StorageDead-cleared path still reaches the rust-heap format! return"
+    );
+    assert!(
+        !super::fun_decl_looked_inside_string_return_is_ll_str(
+            &llbc_conflict,
+            conflict,
+            &hints_conflict
+        ),
+        "conflicting format! arm is NotStr"
     );
 }
 
@@ -31982,5 +32453,66 @@ fn string_return_identity_production_is_superset_of_syntactic() {
                 .join("\n"),
         );
         std::fs::write(format!("{dir}/census.txt"), text).expect("write RB95_CENSUS census.txt");
+    }
+    if let Ok(dir) = std::env::var("RB97_CENSUS") {
+        let mut looked = Vec::new();
+        let mut dropped = Vec::new();
+        for path in paths {
+            let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+                continue;
+            };
+            let hints = harvested_func_hints(llbc);
+            for fd in llbc.iter_fun_decls() {
+                let name = fd.item_meta.name_path_str().to_string();
+                let identity = super::fun_decl_string_return_is_ll_str_identity(llbc, fd);
+                let entered =
+                    super::fun_decl_looked_inside_string_return_is_ll_str(llbc, fd, &hints);
+                if entered {
+                    looked.push(name);
+                    continue;
+                }
+                if !identity {
+                    continue;
+                }
+                let mut tokens: &[String] = &[];
+                for key in crate::front::llbc_hints::fun_decl_hint_keys(llbc, fd) {
+                    if let Some(found) = hints.get(&key) {
+                        tokens = found.as_slice();
+                        break;
+                    }
+                }
+                let has_backedge = fd
+                    .unstructured_transient()
+                    .is_some_and(|body| crate::front::mir::unstructured_has_backedge(llbc, &body));
+                let reason = if !fd.has_unstructured_body() {
+                    "no unstructured body"
+                } else if tokens.iter().any(|h| h == "dont_look_inside")
+                    && !tokens.iter().any(|h| h == "jit_look_inside")
+                {
+                    "dont_look_inside"
+                } else if tokens.iter().any(|h| h == "elidable")
+                    && !tokens.iter().any(|h| h == "jit_look_inside")
+                {
+                    "elidable"
+                } else if has_backedge && !tokens.iter().any(|h| h == "unroll_safe") {
+                    "loop-without-unroll_safe"
+                } else {
+                    "opaque-callee-or-other"
+                };
+                dropped.push(format!("{name}\t{reason}"));
+            }
+        }
+        looked.sort();
+        looked.dedup();
+        dropped.sort();
+        dropped.dedup();
+        let text = format!(
+            "looked-inside STR ({})\n{}\n\ndropped identity not looked-inside ({})\n{}\n",
+            looked.len(),
+            looked.join("\n"),
+            dropped.len(),
+            dropped.join("\n"),
+        );
+        std::fs::write(format!("{dir}/census.txt"), text).expect("write RB97_CENSUS census.txt");
     }
 }

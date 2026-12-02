@@ -24923,6 +24923,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
     let root_state = super::RootStackState::new(llbc);
     let root_stack = super::RootStackAnalyzer::new(llbc, &root_state);
     let program_oopspec = std::collections::HashSet::new();
+    let func_hints = std::collections::HashMap::new();
     let lowering = super::Lowering::new_with_program_oopspec(
         llbc,
         "fixture".into(),
@@ -24942,6 +24943,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
         false,
         false,
         &program_oopspec,
+        &func_hints,
         None,
         Some(state.struct_fields()),
         crate::front::repr_binding::BindingKey::all_one(),
@@ -52536,7 +52538,7 @@ fn interior_unit_ty() -> serde_json::Value {
     })
 }
 
-fn interior_goto(target: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn interior_goto(target: u64) -> serde_json::Value {
     serde_json::json!({"span": interior_span(), "kind": {"Goto": {"target": target}}})
 }
 

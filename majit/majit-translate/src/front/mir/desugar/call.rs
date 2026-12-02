@@ -380,7 +380,7 @@ impl<'a> Lowering<'a> {
         // `policy.py` `look_inside_graph`).
         let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
             && callee_fd.is_some_and(|fd| {
-                fun_decl_looked_inside_string_return_is_ll_str(self.llbc, fd, self.dont_look_inside)
+                fun_decl_looked_inside_string_return_is_ll_str(self.llbc, fd, self.func_hints)
             });
         let result_ty = if is_unit_type(&call.dest.ty, self.llbc) {
             ValueType::Void
