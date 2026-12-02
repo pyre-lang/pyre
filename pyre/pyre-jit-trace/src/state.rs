@@ -10034,6 +10034,7 @@ fn reconstruct_helper_section_recipe(
         nargs: 0,
         len_tail: false,
         ctor_tail: false,
+        helper_section: true,
         rebuilt_frame: None,
         rebuilt_ec: None,
     })

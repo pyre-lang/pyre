@@ -3343,7 +3343,8 @@ impl<'a> Lowering<'a> {
                 if tyref_is_u8_window(&loc.ty, self.llbc) {
                     return true;
                 }
-                let pair_dest = self.pair_slice_kind(&loc.ty).is_some()
+                let pair_dest = (self.pair_slice_kind(&loc.ty).is_some()
+                    && !tyref_is_mut_u8_slice(&loc.ty, self.llbc))
                     || self.pair_iter_kind(&loc.ty).is_some()
                     || self.option_pair_slice_kind(&loc.ty).is_some()
                     || self.result_pair_slice_kind(&loc.ty).is_some();
@@ -3772,6 +3773,7 @@ impl<'a> Lowering<'a> {
                         &args[1],
                         arg_is_range_full,
                         true,
+                        crate::layout::target_word_size(),
                     )?
                 }
                 // Inherent `alloc::vec::<Impl>::deref` and the trait-impl
@@ -4762,14 +4764,21 @@ impl<'a> Lowering<'a> {
             .map(|sig| &sig.output)
             .unwrap_or(&fd.signature.output);
         let is_pair_or_window = |ty: &TyRef| {
-            self.pair_slice_kind(ty).is_some()
+            (self.pair_slice_kind(ty).is_some() && !tyref_is_mut_u8_slice(ty, self.llbc))
                 || tyref_is_u8_window(ty, self.llbc)
                 || self.result_pair_slice_kind(ty).is_some()
                 || tyref_fat_dyn_takes_pair_abi(ty, self.llbc)
         };
         (
             inputs.iter().map(is_pair_or_window).collect(),
-            is_pair_or_window(output),
+            is_pair_or_window(output)
+                || (tyref_is_mut_u8_slice(output, self.llbc)
+                    && fd.unstructured().is_some_and(|body| {
+                        chars_offset_from_raw_parts_dest_locals(&body, self.llbc)
+                            .first()
+                            .copied()
+                            .unwrap_or(false)
+                    })),
         )
     }
 

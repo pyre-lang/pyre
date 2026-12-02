@@ -1347,30 +1347,37 @@ fn capture_root_vable_stack_image<Sym: WalkSym>(
         };
     }
     let resume_py_pc = {
-        let session = ctx.session.borrow();
-        let parent = need!(
-            need!(session.first_inline(), "empty framestack")
-                .parents
-                .first(),
-            "innermost frame has no parent"
-        );
-        // `resume_pc` is `MIFrame.pc` (`setup_resume_at_op`, the pc half of
-        // `read_jitcode_pos_pc`). `call_jitcode_pc` stays the Rewind arm: a
-        // bridge root leaves it unset. A live inline still resolves
-        // `CallFallthrough` through that arm.
-        if parent.call_jitcode_pc.is_none()
-            && let Some(resume_pc) = parent.resume_pc
+        let (jitcode_index, resume_coord, resume_pc, call_jitcode_pc) = {
+            let session = ctx.session.borrow();
+            let parent = need!(
+                need!(session.first_inline(), "empty framestack")
+                    .parents
+                    .first(),
+                "innermost frame has no parent"
+            );
+            (
+                parent.jitcode_index,
+                parent.resume_coord,
+                parent.resume_pc,
+                parent.call_jitcode_pc,
+            )
+        };
+        // `call_pc` is the CALL's jitcode pc. `resume_pc` is `MIFrame.pc`
+        // (`setup_resume_at_op`, the pc half of `read_jitcode_pos_pc`).
+        // `call_jitcode_pc` stays the Rewind arm: a bridge root leaves it unset.
+        // A live inline still resolves `CallFallthrough` through that arm.
+        // Resolve after the session borrow ends: `pyjitcode_for_jitcode_index`
+        // materializes a payload.
+        if call_jitcode_pc.is_none()
+            && let Some(resume_pc) = resume_pc
         {
             need!(
-                resolve_resume_coord_py_pc(
-                    parent.jitcode_index,
-                    ParentResumeCoord::Backxlat(resume_pc),
-                ),
+                resolve_resume_coord_py_pc(jitcode_index, ParentResumeCoord::Backxlat(resume_pc),),
                 "parent resume py_pc unresolved"
             ) as usize
         } else {
             need!(
-                resolve_parent_resume_py_pc(parent),
+                resolve_resume_coord_py_pc(jitcode_index, resume_coord),
                 "parent resume py_pc unresolved"
             ) as usize
         }
@@ -3242,13 +3249,15 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
         &mut ctx.session.borrow_mut().framestack,
     );
     {
-        let session = ctx.session.borrow();
-        for (index, parent) in session
-            .framestack
-            .iter()
-            .flat_map(|inline| inline.parents.iter())
-            .enumerate()
-        {
+        let parents: Vec<InlineParentFrame> = {
+            let session = ctx.session.borrow();
+            session
+                .framestack
+                .iter()
+                .flat_map(|inline| inline.parents.iter().cloned())
+                .collect()
+        };
+        for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 latchdbg!("origin={origin} enclosing index={index}");
                 return None;
@@ -3446,13 +3455,15 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
     let mut framestack = majit_metainterp::MIFrameStack::empty();
     let mut banks = Vec::new();
     {
-        let session = ctx.session.borrow();
-        for (index, parent) in session
-            .framestack
-            .iter()
-            .flat_map(|inline| inline.parents.iter())
-            .enumerate()
-        {
+        let parents: Vec<InlineParentFrame> = {
+            let session = ctx.session.borrow();
+            session
+                .framestack
+                .iter()
+                .flat_map(|inline| inline.parents.iter().cloned())
+                .collect()
+        };
+        for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 latchdbg!("origin={origin} enclosing index={index}");
                 return false;
@@ -3803,33 +3814,28 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
         frames.push(portal.miframe);
         banks.push(portal.banks);
     } else {
-        for (index, parent) in session
+        let parents: Vec<InlineParentFrame> = session
             .framestack
             .iter()
-            .flat_map(|inline| inline.parents.iter())
-            .enumerate()
-        {
+            .flat_map(|inline| inline.parents.iter().cloned())
+            .collect();
+        drop(session);
+        for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 return None;
             };
             frames.push(handoff.miframe);
             banks.push(handoff.banks);
         }
-        drop(session);
     }
 
-    // The Python frame that entered this helper sits on that frame's
-    // `live`, not in `parents`. Portal is already pushed by
-    // `build_paused_portal_miframe`. Ancestor helpers are spliced after
-    // latch (`splice_active_driver_ancestors` / `blackhole.py`
-    // `convert_and_run_from_pyjitpl`).
-    //
-    // A leftover helper `InlineFrame` (`w_code == 0`, not the portal) can
-    // sit on `framestack.last()` after `helper_live` has popped. Skipping
-    // that last frame without looking below it dropped the Python live
-    // from the blackhole image. Read the innermost Python/portal, the same
-    // frame `bind_paused_caller_regs` / `mark_paused_caller_call` /
-    // `extend_transparent_helper_chain` write.
+    // `convert_and_run_from_pyjitpl` (`blackhole.py`) copies each
+    // `metainterp.framestack` entry once. The executing Python live sits
+    // on that frame, not in `parents`; leftover helper `InlineFrame`s
+    // (`w_code == 0`) can occupy `framestack.last()`, so read the
+    // innermost Python/portal. Skip this clone when that activation is
+    // already among the parents copied into `frames`
+    // (`helper_activation_already_on_framestack`).
     if ctx.fbw_mode.transparent_helper_jitcode_index.is_some() {
         let live = {
             let session = ctx.session.borrow();
@@ -3845,13 +3851,23 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
             }
         };
         if let Some(live) = live {
-            let index = frames.frames.len();
-            let Some(handoff) = build_parent_miframe_from_paused_live(ctx, &live, origin, index)
-            else {
-                return None;
+            let already_copied = {
+                let session = ctx.session.borrow();
+                super::inline_call::helper_activation_already_on_framestack(
+                    &session,
+                    live.frame_state(),
+                )
             };
-            frames.push(handoff.miframe);
-            banks.push(handoff.banks);
+            if !already_copied {
+                let index = frames.frames.len();
+                let Some(handoff) =
+                    build_parent_miframe_from_paused_live(ctx, &live, origin, index)
+                else {
+                    return None;
+                };
+                frames.push(handoff.miframe);
+                banks.push(handoff.banks);
+            }
         }
     }
 

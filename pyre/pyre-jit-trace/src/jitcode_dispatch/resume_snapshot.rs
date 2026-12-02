@@ -1611,7 +1611,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             // the guard aborted the portal (`get_list_of_active_boxes` still
             // reads the paused frame at its CALL).
             if unpublished_helper_resumes_at_call_entry(ctx) && !parent_frames.is_empty() {
-                return walker_capture_transparent_helper_snapshot(
+                return walker_encode_numbered_guard_frames(
                     ctx,
                     op_pc,
                     parent_frames,
@@ -4652,6 +4652,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         jitcode_index as u32,
         call_jit_pc,
         resume_marker_jit_pc as i32,
+        None,
     )
     .map_err(|_| unavail("Unavail::PausedHelper/BoxesErr"))?;
     Ok(InlineParentFrame {
@@ -5460,20 +5461,18 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     bool, /* any_blocker */
     bool, /* trailing_blocker */
 ) {
-    let session = ctx.session.borrow();
-    let helper_level_count = session
-        .framestack
-        .iter()
-        .rev()
-        .take_while(|frame| frame.is_helper_level())
-        .count();
+    let helper_entry_lens: Vec<Option<usize>> = {
+        let session = ctx.session.borrow();
+        session
+            .framestack
+            .iter()
+            .rev()
+            .take_while(|frame| frame.is_helper_level())
+            .map(|frame| frame.helper_entry_array_len)
+            .collect()
+    };
+    let helper_level_count = helper_entry_lens.len();
     let split = parent_frames.len().saturating_sub(helper_level_count);
-    let levels: Vec<&InlineFrame> = session
-        .framestack
-        .iter()
-        .rev()
-        .take_while(|frame| frame.is_helper_level())
-        .collect();
     let mut sections_have_markers = true;
     let mut ancestor_blocker = false;
     let mut trailing_blocker = false;
@@ -5530,10 +5529,13 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
             }
         }
     }
-    for (frame, level) in parent_frames[split..].iter().zip(levels.iter().rev()) {
+    for (frame, entry_array_len) in parent_frames[split..]
+        .iter()
+        .zip(helper_entry_lens.iter().rev())
+    {
         match frame.resume_marker_jit_pc {
             Some(_) => {
-                if !runs_from(frame, level.helper_entry_array_len) {
+                if !runs_from(frame, *entry_array_len) {
                     trailing_blocker = true;
                 }
             }
