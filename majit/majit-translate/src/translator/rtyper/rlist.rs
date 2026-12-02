@@ -2898,16 +2898,23 @@ pub(crate) fn mint_ll_arraycopy(
 /// (`jtransform.py` `_handle_list_call` asserts LIST is GcStruct or
 /// GcArray).
 ///
-/// The native residual leaf is chosen by [`rust_vec_item_kind_of_item`]
-/// (the [`rust_vec_item_key_segment`] RustVec item set, then
-/// [`vec_item_kind_of`]): `Int` → `_i`, `Ref` → `_r`, `Float` → `_f`.
-/// The compiled leaf already bakes the target's `size_of`
-/// (`ITEM_SIZE_{I,F,R}` in `rvec.rs`); this mint does not compute a
-/// byte count. The Ref leaf writes into raw Vec storage (`nolength`
-/// `Array`), not a GC array, so it needs no write barrier
-/// (`rgc.ll_arraycopy` `gc_writebarrier_before_copy` is the GC-array
-/// path). An item outside the RustVec set is a TyperError: this helper
-/// is RustVec-only.
+/// The native residual leaf is chosen by [`rust_vec_item_kind_of_item`],
+/// the same admission predicate [`super::rrustvec::RustVecRepr::new`] uses.
+/// `rrawarray.py` `ll_copy_list_to_raw_array` and `rgc.ll_arraycopy`
+/// are per-ITEM with `sizeof(ITEM)` folded in and have no gate of
+/// their own: what the list repr admits, the copy admits.
+/// `Int` → `_i`, `Ref` → `_r`, `Float` → `_f`. This mint is called
+/// with the item lltype, not the repr, so it re-derives the kind
+/// through that shared predicate. The compiled leaf already bakes
+/// the target's `size_of` (`ITEM_SIZE_{I,F,R}` in `rvec.rs`); this
+/// mint does not compute a byte count. wasm32 `Signed` is 8 bytes
+/// while the `_i` leaf bakes `size_of::<usize>()` = 4; that width
+/// question is issue #2791 and is unchanged from main. The Ref leaf
+/// writes into raw Vec storage (`nolength` `Array`), not a GC array,
+/// so it needs no write barrier (`rgc.ll_arraycopy`
+/// `gc_writebarrier_before_copy` is the GC-array path). An item
+/// outside the RustVec set is a TyperError: this helper is
+/// RustVec-only.
 pub(crate) fn mint_ll_copy_raw_array(
     rtyper: &RPythonTyper,
     item: LowLevelType,
@@ -17311,6 +17318,11 @@ mod tests {
                 text.contains(&item.short_name()),
                 "mint names the item type, got {text}"
             );
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            mint_ll_copy_raw_array(&rtyper, LowLevelType::SignedLongLong)
+                .expect("SignedLongLong is a RustVec item on 64-bit");
         }
         let _keep = ann;
     }

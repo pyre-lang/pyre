@@ -3178,6 +3178,34 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), VecItemKind::ALL.len());
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let item = LowLevelType::SignedLongLong;
+            assert_eq!(
+                rust_vec_item_kind_of_item(&item),
+                Some(VecItemKind::Int),
+                "SignedLongLong is a word on 64-bit"
+            );
+            let raw = residual_native_fnaddr_row(
+                &CallPath::from_segments([LL_COPY_RAW_ARRAY_TO_RAW_ARRAY]),
+                &copy_raw_array_args(&item),
+            )
+            .expect("SignedLongLong raw-copy row");
+            assert_eq!(
+                raw.last_segment().expect("leaf"),
+                "ll_copy_raw_array_to_raw_array_i"
+            );
+            let list = residual_native_fnaddr_row(
+                &CallPath::from_segments([LL_COPY_LIST_TO_RAW_ARRAY]),
+                &copy_list_to_raw_args(&item),
+            )
+            .expect("SignedLongLong list-to-raw row");
+            assert_eq!(
+                list.last_segment().expect("leaf"),
+                "ll_copy_list_to_raw_array_i"
+            );
+        }
     }
 
     /// wasm32 Signed is 8 (`signed_size_for("wasm32", 4)`); the `_i` leaf

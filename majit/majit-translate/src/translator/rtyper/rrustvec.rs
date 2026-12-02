@@ -23,7 +23,7 @@ use crate::flowspace::model::{ConstValue, Hlvalue};
 use crate::model::ConcreteType;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    Array, FuncType, GCREF, LowLevelType, Ptr, PtrTarget, Struct, functionptr,
+    Array, FuncType, GCREF, GcKind, LowLevelType, Ptr, PtrTarget, Struct, functionptr,
 };
 use crate::translator::rtyper::rlist::{
     FixedSizeListRepr, ListIteratorRepr, ListLayout, ll_vec_copy_from_fixed_list_helper,
@@ -117,24 +117,51 @@ pub fn rust_vec_item_key_segment(item: &LowLevelType) -> Option<&'static str> {
     }
 }
 
-/// Kind of a RustVec item lltype: the [`rust_vec_item_key_segment`] set,
-/// then [`vec_item_kind_of`].
+/// Kind of a RustVec item lltype — the admission predicate
+/// [`RustVecRepr::new`] uses.
 ///
-/// [`vec_item_kind_of`] is `getkind`-based and maps Char / Bool /
-/// UniChar / SingleFloat / narrow ints to `Int`; those are not RustVec
-/// items. The key-segment check runs first so this never calls
-/// `getkind` on an inline Struct, FixedSizeArray, or wide primitive.
+/// `rrawarray.py` `ll_copy_list_to_raw_array` and `rgc.ll_arraycopy`
+/// are per-ITEM with `sizeof(ITEM)` folded in and have no gate of
+/// their own: what the list repr admits, the copy admits.
 ///
-/// [`RustVecRepr`] stores `VecItemKind::Ref` as `OBJECTPTR`, not
-/// `GCREF`. `rust_vec_item_key_segment` names `GCREF` for the registry;
-/// a GC pointer that is not `GCREF` still uses the `_r` leaf.
-/// [`crate::model::try_getkind`] admits that Ref without panicking.
+/// 1. [`rust_vec_item_key_segment`] first, so `getkind` is never
+///    reached for an inline Struct or FixedSizeArray: `Signed` /
+///    `Unsigned` → Int, `Float` → Float, `GCREF` → Ref.
+/// 2. A GC pointer (`Ptr` with gckind Gc or Prebuilt) whose
+///    `rffi::sizeof` equals `rffi::sizeof(GCREF)` → Ref.
+/// 3. Any other `is_number()` item whose `rffi::sizeof` equals
+///    `rffi::sizeof(Signed)` → Int (word-size rule).
+/// 4. Everything else → None.
+///
+/// wasm32 `Signed` is 8 bytes while the `_i` leaf bakes
+/// `size_of::<usize>()` = 4. That width question is issue #2791
+/// and is unchanged from main.
 pub fn rust_vec_item_kind_of_item(item: &LowLevelType) -> Option<VecItemKind> {
-    if rust_vec_item_key_segment(item).is_some() {
-        return vec_item_kind_of(item);
+    if let Some(segment) = rust_vec_item_key_segment(item) {
+        return match segment {
+            "Signed" | "Unsigned" => Some(VecItemKind::Int),
+            "Float" => Some(VecItemKind::Float),
+            "GCREF" => Some(VecItemKind::Ref),
+            _ => None,
+        };
     }
-    match crate::model::try_getkind(item, true, true, true) {
-        Ok(crate::model::ConcreteType::GcRef) => Some(VecItemKind::Ref),
+    if let LowLevelType::Ptr(ptr) = item {
+        if matches!(ptr._gckind(), GcKind::Gc | GcKind::Prebuilt)
+            && item_nbytes(item) == item_nbytes(&*GCREF)
+        {
+            return Some(VecItemKind::Ref);
+        }
+    }
+    if item.is_number() && item_nbytes(item) == item_nbytes(&LowLevelType::Signed) {
+        return Some(VecItemKind::Int);
+    }
+    None
+}
+
+/// `rffi.sizeof(ITEM)` as a positive byte count, or `None`.
+fn item_nbytes(item: &LowLevelType) -> Option<i64> {
+    match crate::translator::rtyper::lltypesystem::rffi::sizeof(item) {
+        Ok(ConstValue::Int(n)) if n > 0 => Some(n),
         _ => None,
     }
 }
@@ -150,7 +177,7 @@ pub struct RustVecRepr {
 impl RustVecRepr {
     pub fn new(item_repr: Arc<dyn Repr>) -> Result<Self, TyperError> {
         let item = item_repr.lowleveltype().clone();
-        let kind = vec_item_kind_of(&item).ok_or_else(|| {
+        let kind = rust_vec_item_kind_of_item(&item).ok_or_else(|| {
             TyperError::message(format!(
                 "RustVecRepr: item lltype {} is not one word",
                 item.short_name()
@@ -790,10 +817,12 @@ mod tests {
         assert_eq!(rust_vec_item_kind(&LowLevelType::Signed), None);
     }
 
-    /// RustVec items are the [`rust_vec_item_key_segment`] set. Char /
-    /// Bool / a narrow int floor to Int under [`vec_item_kind_of`] and
-    /// an inline Struct panics `getkind`; the admission helper refuses
-    /// them without calling `getkind`.
+    /// RustVec items are the [`rust_vec_item_key_segment`] set, then a
+    /// GC pointer of `GCREF` width, then a word-sized `is_number()`
+    /// item. Char / Bool / UniChar / SingleFloat / a narrow int floor
+    /// to Int under [`vec_item_kind_of`] and an inline Struct panics
+    /// `getkind`; the admission helper refuses them without calling
+    /// `getkind`.
     #[test]
     fn rust_vec_item_kind_of_item_is_key_segment_then_kind() {
         for (item, kind) in [
@@ -805,6 +834,38 @@ mod tests {
             assert!(rust_vec_item_key_segment(&item).is_some());
             assert_eq!(rust_vec_item_kind_of_item(&item), Some(kind));
             assert_eq!(vec_item_kind_of(&item), Some(kind));
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let forced_i = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+                "r_int64_rust_vec_item",
+                true,
+                64,
+            );
+            let forced_u = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+                "r_uint64_rust_vec_item",
+                false,
+                64,
+            );
+            for item in [
+                LowLevelType::SignedLongLong,
+                LowLevelType::UnsignedLongLong,
+                forced_i,
+                forced_u,
+            ] {
+                assert_eq!(
+                    rust_vec_item_key_segment(&item),
+                    None,
+                    "{}",
+                    item.short_name()
+                );
+                assert_eq!(
+                    rust_vec_item_kind_of_item(&item),
+                    Some(VecItemKind::Int),
+                    "{}",
+                    item.short_name()
+                );
+            }
         }
         let narrow = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
             "r_int32_rust_vec_item",
@@ -850,6 +911,30 @@ mod tests {
             rust_vec_item_kind_of_item(&objectptr),
             Some(VecItemKind::Ref)
         );
+    }
+
+    /// [`RustVecRepr::new`] is the owner of the admission predicate:
+    /// Char is a TyperError that names the item; SignedLongLong is Int
+    /// on a 64-bit host.
+    #[test]
+    fn rust_vec_repr_new_rejects_char_and_accepts_signed_long_long() {
+        let char_repr: Arc<dyn Repr> = crate::translator::rtyper::rstr::char_repr();
+        let err = RustVecRepr::new(char_repr).expect_err("Char is not a RustVec item");
+        let text = err.to_string();
+        assert!(
+            text.contains("Char"),
+            "RustVecRepr::new names the item, got {text}"
+        );
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let item: Arc<dyn Repr> = Arc::new(crate::translator::rtyper::rint::IntegerRepr::new(
+                LowLevelType::SignedLongLong,
+                Some("llong_"),
+            ));
+            let r = RustVecRepr::new(item).expect("SignedLongLong is a word on 64-bit");
+            assert_eq!(r.item_kind(), VecItemKind::Int);
+        }
     }
 
     fn setup_rtyper() -> (
