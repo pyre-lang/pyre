@@ -46130,8 +46130,8 @@ fn assert_find_option_r_uint(graph: &crate::model::FunctionGraph, method: &str) 
 
 /// `core::str::<Impl>::find` / `rfind` with a returned `Option<usize>`
 /// dest, so the method call and Some/None diamond survive
-/// `prune_dead_phis`. A `char` Pattern stays a char needle
-/// (`rstr.py` `rtype_method_find` `char_repr` arm); `&str` stays a
+/// `prune_dead_phis`. A `char` Pattern is `unichr_as_utf8` then the
+/// string-needle method (`rutf8.py unichr_as_utf8`); `&str` stays a
 /// string needle. The residual FunctionPath is gone.
 #[test]
 fn str_findlike_lowers_as_method_and_option_dest() {
@@ -46224,9 +46224,9 @@ fn str_findlike_lowers_as_method_and_option_dest() {
             segments.last().map(String::as_str)
                 == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)
         });
-        assert!(
-            !has_unichr,
-            "find/rfind char needle must not become unichr_as_utf8 (char_repr arm); paths={paths:#?} char_needle={char_needle}"
+        assert_eq!(
+            has_unichr, char_needle,
+            "char needle must become unichr_as_utf8; &str must not: {paths:#?}"
         );
     }
 }

@@ -5377,12 +5377,14 @@ impl<'a> Lowering<'a> {
                 // method call (`getattr(s, 'find'/'rfind')` +
                 // `simple_call(needle)`), then `None` when the RPython
                 // result is `-1` (`rstr.py` `rtype_method_find`). A
-                // `char` Pattern stays a char needle; `&str` / `&String`
-                // stay the string. Any other Pattern keeps the residual.
+                // `char` Pattern is `unichr_as_utf8` then the
+                // String+String find pair; `&str` / `&String` stay the
+                // string. Any other Pattern keeps the residual.
                 if self.try_lower_str_findlike(
                     mir_bb,
                     &reg,
                     &args,
+                    arg_operands.get(1),
                     second_arg_ty.as_ref(),
                     second_const_arg_ty.as_ref(),
                     dest_local,

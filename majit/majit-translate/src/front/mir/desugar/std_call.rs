@@ -7707,16 +7707,18 @@ impl<'a> Lowering<'a> {
     /// and `Some(res)` otherwise (`rstr.py` `rtype_method_find`). The
     /// method result stays Signed; a usize Some payload is `r_uint`
     /// (`rarithmetic.py` `r_uint`, the same `gen_cast` to Unsigned the
-    /// front already does). A `char` Pattern stays a char needle
-    /// (`rtype_method_find` has a `char_repr` arm); `&str` / `&String`
-    /// stay a string needle. Any other Pattern keeps the residual
-    /// FunctionPath.
+    /// front already does). The needle is always a string needle. A
+    /// `char` Pattern becomes a one-code-point UTF-8 string
+    /// (`rutf8.py unichr_as_utf8`) as in `strip_prefix` / `contains`;
+    /// `&str` / `&String` stay a string needle. Any other Pattern
+    /// keeps the residual FunctionPath.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::front::mir) fn try_lower_str_findlike(
         &mut self,
         mir_bb: usize,
         reg: &RegularCall,
         args: &[Variable],
+        needle_operand: Option<&Operand>,
         second_arg_ty: Option<&TyRef>,
         second_const_arg_ty: Option<&TyRef>,
         dest_local: usize,
@@ -7729,7 +7731,7 @@ impl<'a> Lowering<'a> {
         let Some(method) = self.is_str_findlike_call(reg) else {
             return Ok(false);
         };
-        let Some(_kind) = self.str_contains_needle_kind(reg, second_arg_ty, second_const_arg_ty)
+        let Some(kind) = self.str_contains_needle_kind(reg, second_arg_ty, second_const_arg_ty)
         else {
             return Ok(false);
         };
@@ -7745,9 +7747,12 @@ impl<'a> Lowering<'a> {
                 None => return Ok(false),
             }
         };
-        // Char Pattern is a char needle. Do not stringify it
-        // (`rstr.py` `rtype_method_find` `char_repr` arm).
-        let needle = args[1].clone();
+        let needle = match kind {
+            StrContainsNeedleKind::Char => {
+                self.emit_codepoint_as_utf8(mir_bb, &args[1], needle_operand)?
+            }
+            StrContainsNeedleKind::Str => args[1].clone(),
+        };
         let bb_id = self.emit_bb(mir_bb);
         let idx = self
             .graph
