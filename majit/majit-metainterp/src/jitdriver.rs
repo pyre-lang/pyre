@@ -4221,9 +4221,9 @@ impl<S: JitState> JitDriver<S> {
         }
         let outcome = self.meta.compile_loop(jump_args);
         // `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
-        // is `compile_loop` (generic majit, `ctx.jitcell` still Some) or
-        // `JitDriver::close_bound_reached_attempt` (a NestedTraceGuard took
-        // the cell).
+        // runs when the consumed `TraceCtx` drops its `TracingCellMark`, or
+        // in `JitDriver::close_bound_reached_attempt` when a NestedTraceGuard
+        // took the cell.
         if crate::closedbg_enabled() {
             eprintln!(
                 "@@@CLOSE LOOP-COMPILE outcome={:?}",
@@ -5199,8 +5199,8 @@ impl<S: JitState> JitDriver<S> {
                                 // compile_loop already drained tracing+session.
                             }
                             crate::CompileOutcome::Cancelled => {
-                                // `warmstate.py bound_reached` `finally` is
-                                // `compile_loop` / NestedTraceGuard Drop.
+                                // `warmstate.py bound_reached` `finally` runs
+                                // when the `TraceCtx` is dropped.
                                 // Early cancel keeps tracing.
                             }
                             crate::CompileOutcome::Aborted => {
@@ -5438,8 +5438,8 @@ impl<S: JitState> JitDriver<S> {
                                 );
                             }
                             crate::CompileOutcome::Cancelled => {
-                                // `warmstate.py bound_reached` `finally` is
-                                // `compile_loop` / NestedTraceGuard Drop.
+                                // `warmstate.py bound_reached` `finally` runs
+                                // when the `TraceCtx` is dropped.
                                 // Early cancel keeps tracing.
                             }
                             crate::CompileOutcome::Aborted => {

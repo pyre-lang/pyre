@@ -10786,6 +10786,10 @@ fn drive_tuple_hash_trace(
                 if majit_metainterp::majit_log_enabled() {
                     eprintln!("[tuple.hash] blackhole outcome={outcome:?}");
                 }
+                // `warmstate.py bound_reached`'s `finally` clears `JC_TRACING`
+                // before `warmspot.py handle_jitexception` runs the
+                // continuation's `portal_ptr`.
+                drop(driver);
                 return Some(tuple_hash_result_from_blackhole(outcome));
             }
             meta.abort_trace(false);

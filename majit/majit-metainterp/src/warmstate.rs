@@ -53,6 +53,43 @@ pub enum BaseJitCellState {
     Invalidated,
 }
 
+/// `warmstate.py bound_reached` holds the `cell` it marked across
+/// `metainterp.compile_and_run_once(...)`; dropping the mark is its
+/// `finally: cell.flags &= ~JC_TRACING`.
+///
+/// `TraceCtx` carries it, so every way an attempt's History ends (abort,
+/// FINISH or loop compilation, decline) runs the `finally`. A caller with a
+/// lexical `finally` of its own takes the cell out with [`Self::into_cell`].
+pub struct TracingCellMark(Option<Rc<BaseJitCell>>);
+
+impl TracingCellMark {
+    pub(crate) fn new(cell: Rc<BaseJitCell>) -> Self {
+        Self(Some(cell))
+    }
+
+    /// The marked cell.
+    pub fn cell(&self) -> &Rc<BaseJitCell> {
+        self.0
+            .as_ref()
+            .expect("a TracingCellMark holds its cell until dropped")
+    }
+
+    /// Hand the cell to an enclosing `finally` without clearing the flag.
+    pub fn into_cell(mut self) -> Rc<BaseJitCell> {
+        self.0
+            .take()
+            .expect("a TracingCellMark holds its cell until dropped")
+    }
+}
+
+impl Drop for TracingCellMark {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0.take() {
+            cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+        }
+    }
+}
+
 /// Per-greenkey cell that tracks JIT state for a specific program location.
 ///
 /// Mirrors rpython/jit/metainterp/warmstate.py BaseBaseJitCell.

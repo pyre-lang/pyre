@@ -386,8 +386,8 @@ pub struct TraceCtx {
     pub(crate) metainterp_sd: std::sync::Arc<crate::MetaInterpStaticData>,
     pub(crate) green_key: u64,
     /// `warmstate.py bound_reached` `cell`: the JitCell this attempt marked
-    /// `JC_TRACING`; the `finally` clears the flag on it.
-    pub(crate) jitcell: Option<std::rc::Rc<crate::warmstate::BaseJitCell>>,
+    /// `JC_TRACING`. Dropping it with the context is the `finally`.
+    pub(crate) jitcell: Option<crate::warmstate::TracingCellMark>,
     root_green_key: u64,
     /// Portal `W_Code` retained as a walked owner-root (`JitCell` Ref
     /// greens). `live_green_key_raw` reloads the forwarded bits; a copied
