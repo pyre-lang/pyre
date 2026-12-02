@@ -10579,11 +10579,6 @@ fn drive_tuple_hash_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let start_cell_key = meta
-        .trace_ctx()
-        .map(|ctx| ctx.root_green_key())
-        .unwrap_or(green_key);
-
     use majit_metainterp::{JitState, TraceAction};
     // `pyjitpl.py MetaInterp.reached_loop_header`: a CloseLoop that only
     // appends a merge point (`cancelled, tracing more...`) RETURNS and
@@ -10722,13 +10717,7 @@ fn drive_tuple_hash_trace(
                     continue;
                 }
                 majit_metainterp::CompileOutcome::Cancelled => {
-                    // Post-take cancel already finished History
-                    // (`jitdriver.rs compile_and_record_loop`).
-                    let jd_no = meta
-                        .active_jitdriver_sd
-                        .unwrap_or(pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX);
-                    meta.warm_state_for_driver(jd_no)
-                        .finish_tracing(start_cell_key);
+                    // `warmstate.py bound_reached` `finally` is NestedTraceGuard Drop.
                     return produced;
                 }
                 majit_metainterp::CompileOutcome::Aborted => {
@@ -15612,13 +15601,9 @@ impl<'a> NestedTraceGuard<'a> {
     }
 
     fn arm_close_on_drop(&mut self) {
-        self.close_attempt = self.driver.starting_jitcell();
-    }
-
-    fn remark_entry_tracing(&self) {
-        if let Some(cell) = &self.close_attempt {
-            self.driver.mark_entry_tracing(cell);
-        }
+        // `warmstate.py bound_reached` `finally` owns this cell.
+        // Teardown then finds `ctx.jitcell` `None` and leaves the flag set.
+        self.close_attempt = self.driver.take_starting_jitcell();
     }
 
     /// Restore a parked outer attempt without closing this one.
@@ -15918,11 +15903,8 @@ fn compile_and_run_once(
             let cpu = driver.meta_interp().blackhole_cpu_ptr();
             let metainterp_sd = std::sync::Arc::clone(&driver.meta_interp().staticdata);
             // `warmstate.py bound_reached` keeps `JC_TRACING` set through
-            // `convert_and_run_from_pyjitpl`; `abort_tracing` cleared it in
-            // the Abort arm. Re-mark so a recursive portal sees the flag the
-            // way `bound_reached`'s try body does; the guard's
-            // `close_bound_reached_attempt` is the `finally`.
-            driver.remark_entry_tracing();
+            // `convert_and_run_from_pyjitpl`. NestedTraceGuard already moved
+            // the cell; Drop → `close_bound_reached_attempt` is the `finally`.
             let _ = pyre_jit_trace::trace::run_staged_walker_blackhole(
                 frame_root.frame() as *mut PyFrame,
                 pending,

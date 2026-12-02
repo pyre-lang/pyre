@@ -3218,27 +3218,6 @@ impl<S: JitState> JitDriver<S> {
             .get_loop_token_on_driver(self.index().unwrap_or(0), green_key)
     }
 
-    /// `warmstate.py bound_reached` finally `cell.flags &= ~JC_TRACING`
-    /// on that driver's WarmEnterState.
-    pub fn abort_entry_tracing(&mut self, green_key: u64) {
-        self.abort_entry_tracing_on_driver(self.index().unwrap_or(0), green_key);
-    }
-
-    /// `warmstate.py bound_reached` finally `cell.flags &= ~JC_TRACING` on
-    /// `jitdriver_sd.warmstate` for `jd_no`.
-    pub fn abort_entry_tracing_on_driver(&mut self, jd_no: usize, green_key: u64) {
-        self.meta
-            .warm_state_for_driver(jd_no)
-            .clear_tracing_flag(green_key);
-    }
-
-    /// `warmstate.py bound_reached` `cell.flags |= JC_TRACING`.
-    /// Re-marks the attempt's cell. Kept set through `convert_and_run_from_pyjitpl`;
-    /// [`Self::close_bound_reached_attempt`] is the `finally` that clears it.
-    pub fn mark_entry_tracing(&self, cell: &BaseJitCell) {
-        cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
-    }
-
     /// Attach a GC allocator to the active backend.
     pub fn set_gc_allocator(&mut self, gc: Box<dyn GcAllocator>) {
         self.meta.backend_mut().set_gc_allocator(gc);
@@ -4228,13 +4207,9 @@ impl<S: JitState> JitDriver<S> {
     /// hook. The loop's merge-point pc is the cell's greens
     /// (`warmstate.py` `BaseJitCell`), not a field written here.
     fn compile_and_record_loop(&mut self, jump_args: &[Operand]) -> crate::CompileOutcome {
-        let (loop_header_pc, loop_green_key, start_cell_key) = match self.meta.trace_ctx() {
-            Some(ctx) => (
-                Some(ctx.header_pc),
-                Some(ctx.green_key()),
-                Some(ctx.root_green_key()),
-            ),
-            None => (None, None, None),
+        let (loop_header_pc, loop_green_key) = match self.meta.trace_ctx() {
+            Some(ctx) => (Some(ctx.header_pc), Some(ctx.green_key())),
+            None => (None, None),
         };
         if crate::closedbg_enabled() {
             eprintln!(
@@ -4245,24 +4220,10 @@ impl<S: JitState> JitDriver<S> {
             );
         }
         let outcome = self.meta.compile_loop(jump_args);
-        // warmstate.py `bound_reached` holds the starting `cell` across
-        // `compile_and_run_once` and `finally: cell.flags &= ~JC_TRACING`.
-        // `root_green_key` is that cell's `BaseJitCell::cell_key`, resolved
-        // at trace start (`cell_key_for`). A cloned `GreenKey` is not a
-        // handle: its Ref slots are raw addresses, neither rooted nor
-        // forwarded, while `comparekey_matches` reads
-        // `RetainedGreens::current_value`. `finish_tracing` looks the cell
-        // up by the stored key (`cell_by_key_mut`) and does not re-hash
-        // greens. Ref `get_uhash` uses `hash_whatever` →
-        // `gc_id_or_identityhash` (minimark `id_or_identityhash` shadow /
-        // old-gen address), so the number itself is move-stable too.
-        // `set_green_key` may have retargeted the live key.
-        if matches!(outcome, crate::CompileOutcome::Cancelled) && !self.meta.is_tracing() {
-            let jd_no = self.meta.active_jitdriver_sd.unwrap_or(0);
-            if let Some(gk) = start_cell_key {
-                self.meta.warm_state_for_driver(jd_no).finish_tracing(gk);
-            }
-        }
+        // `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
+        // is `compile_loop` (generic majit, `ctx.jitcell` still Some) or
+        // `JitDriver::close_bound_reached_attempt` (a NestedTraceGuard took
+        // the cell).
         if crate::closedbg_enabled() {
             eprintln!(
                 "@@@CLOSE LOOP-COMPILE outcome={:?}",
@@ -5238,10 +5199,9 @@ impl<S: JitState> JitDriver<S> {
                                 // compile_loop already drained tracing+session.
                             }
                             crate::CompileOutcome::Cancelled => {
-                                // warmstate.py `bound_reached` `finally: cell.flags &= ~JC_TRACING`.
-                                // Early cancel keeps tracing. Post-take cancel
-                                // is finished in `compile_and_record_loop` and
-                                // stays Cancelled.
+                                // `warmstate.py bound_reached` `finally` is
+                                // `compile_loop` / NestedTraceGuard Drop.
+                                // Early cancel keeps tracing.
                             }
                             crate::CompileOutcome::Aborted => {
                                 self.meta.abort_trace(false);
@@ -5478,10 +5438,9 @@ impl<S: JitState> JitDriver<S> {
                                 );
                             }
                             crate::CompileOutcome::Cancelled => {
-                                // warmstate.py `bound_reached` `finally: cell.flags &= ~JC_TRACING`.
-                                // Early cancel keeps tracing. Post-take cancel
-                                // is finished in `compile_and_record_loop` and
-                                // stays Cancelled.
+                                // `warmstate.py bound_reached` `finally` is
+                                // `compile_loop` / NestedTraceGuard Drop.
+                                // Early cancel keeps tracing.
                             }
                             crate::CompileOutcome::Aborted => {
                                 self.meta.abort_trace(false);
@@ -8712,7 +8671,6 @@ impl<S: JitState> JitDriver<S> {
     fn fail_blackhole_resume(&mut self, green_key: u64, state: &mut S) -> ! {
         state.recover_after_compiled_run();
         self.invalidate_loop(green_key);
-        self.abort_entry_tracing(green_key);
         panic!(
             "compiled guard failure did not produce ContinueRunningNormally \
              from the blackhole (blackhole.py resume_in_blackhole / \
@@ -11762,6 +11720,12 @@ impl<S: JitState> JitDriver<S> {
     /// `warmstate.py bound_reached` `cell` of the active attempt.
     pub fn starting_jitcell(&self) -> Option<std::rc::Rc<BaseJitCell>> {
         self.meta.starting_jitcell()
+    }
+
+    /// Move the marked cell out of the live `TraceCtx`.
+    /// `warmstate.py bound_reached` `finally` then owns `cell.flags &= ~JC_TRACING`.
+    pub fn take_starting_jitcell(&mut self) -> Option<std::rc::Rc<BaseJitCell>> {
+        self.meta.take_starting_jitcell()
     }
 
     /// interp_jit.py releaseall → memmgr.py release_all_loops.
@@ -15231,6 +15195,22 @@ mod tests {
             .meta
             .warm_state_for_driver(0)
             .attach_procedure_to_interp(hash, std::sync::Arc::clone(&token));
+        {
+            let cell = driver
+                .meta
+                .warm_state_for_driver(0)
+                .lookup_chain(hash)
+                .expect("function-entry cell");
+            assert!(
+                cell.flags
+                    .get()
+                    .contains(crate::warmstate::JcFlags::JC_TRACING),
+                "attach_procedure_to_interp does not touch cell.flags"
+            );
+            // `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
+            cell.flags
+                .set(cell.flags.get() & !crate::warmstate::JcFlags::JC_TRACING);
+        }
         let (_cell_key, found) = driver
             .meta
             .warm_state_for_driver(0)
@@ -16263,13 +16243,14 @@ mod tests {
                 .warm_state_for_driver(idx1)
                 .mark_as_being_traced_for_key(__p, __l)
         });
-        driver.abort_entry_tracing(hash);
-
-        let extra = driver
-            .meta
-            .warm_state_ref_for_driver(idx1)
-            .expect("jd1 warmstate");
-        let extra_cell = extra.cell_by_key(hash).expect("jd1 cell");
+        let extra_cell = {
+            let extra = driver
+                .meta
+                .warm_state_ref_for_driver(idx1)
+                .expect("jd1 warmstate");
+            extra.cell_by_key(hash).expect("jd1 cell")
+        };
+        driver.close_bound_reached_attempt(&extra_cell);
         assert!(
             !extra_cell
                 .flags
@@ -16284,7 +16265,6 @@ mod tests {
                 .contains(crate::warmstate::JcFlags::JC_DONT_TRACE_HERE),
             "finally does not set JC_DONT_TRACE_HERE"
         );
-        drop(extra);
         let primary_cell = driver
             .meta
             .warm_state_for_driver(0)
@@ -17118,7 +17098,7 @@ mod tests {
         );
         assert!(
             !driver.cell_is_tracing(key.get_uhash()),
-            "WarmEnterState.finish_tracing must clear JC_TRACING"
+            "compile_loop / bound_reached finally clears JC_TRACING"
         );
         {
             let cell = driver
@@ -17245,7 +17225,7 @@ mod tests {
     /// Same post-take Cancelled cleanup as
     /// `close_loop_cancel_after_take_clears_tracing`, but the start cell's
     /// typed key carries a Ref green (`pypyjit` portal `[pc, profiled, code]`).
-    /// Cleanup must go through `finish_tracing(cell_key)`, not a cloned
+    /// Cleanup must clear the marked cell object, not a cloned
     /// `GreenKey` whose Ref slot is a raw address.
     #[test]
     fn close_loop_cancel_after_take_clears_tracing_with_ref_green() {
@@ -17304,7 +17284,7 @@ mod tests {
         );
         assert!(
             !driver.cell_is_tracing(key),
-            "WarmEnterState.finish_tracing must clear JC_TRACING on a Ref-green cell"
+            "compile_loop / bound_reached finally clears JC_TRACING on a Ref-green cell"
         );
         assert!(!driver.meta.take_keep_tracing_after_close());
         {

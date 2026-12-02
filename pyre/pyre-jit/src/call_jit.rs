@@ -6212,13 +6212,6 @@ fn compile_tuple_hash_bridge_close(
     // Collect live reds before `compile_loop` takes the tracer
     // (`compile_loop_body` `self.tracing.take()`).
     let live_args = live_tuple_hash_args(jump_args);
-    let start_cell_key = {
-        let (driver, _) = crate::eval::driver_pair();
-        driver
-            .meta_interp_mut()
-            .trace_ctx()
-            .map(|ctx| ctx.root_green_key())
-    };
     let outcome = {
         let (driver, _) = crate::eval::driver_pair();
         driver.meta_interp_mut().compile_loop(&boxes)
@@ -6253,17 +6246,7 @@ fn compile_tuple_hash_bridge_close(
                 }
                 None
             } else {
-                if let Some(gk) = start_cell_key {
-                    let (driver, _) = crate::eval::driver_pair();
-                    let jd_no = driver
-                        .meta_interp()
-                        .active_jitdriver_sd
-                        .unwrap_or(pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX);
-                    driver
-                        .meta_interp_mut()
-                        .warm_state_for_driver(jd_no)
-                        .finish_tracing(gk);
-                }
+                // Bridges never mark `JC_TRACING` (`handle_guard_failure`).
                 Some(BridgeResolution::ResumeBlackhole)
             }
         }
