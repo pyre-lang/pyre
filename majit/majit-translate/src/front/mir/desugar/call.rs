@@ -5373,6 +5373,24 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // `core::str::<Impl>::find` / `rfind` is the flowspace
+                // method call (`getattr(s, 'find'/'rfind')` +
+                // `simple_call(needle)`), then `None` when the RPython
+                // result is `-1` (`rstr.py` `rtype_method_find`). A
+                // `char` Pattern stays a char needle; `&str` / `&String`
+                // stay the string. Any other Pattern keeps the residual.
+                if self.try_lower_str_findlike(
+                    mir_bb,
+                    &reg,
+                    &args,
+                    second_arg_ty.as_ref(),
+                    second_const_arg_ty.as_ref(),
+                    dest_local,
+                    &call.dest.ty,
+                    target,
+                )? {
+                    return Ok(());
+                }
                 // `core::str::<Impl>::strip_prefix(s, pat)` is
                 // `Some(s[len(pat):])` when `s.startswith(pat)`, else
                 // `None` (`rstr.py` `ll_startswith` +

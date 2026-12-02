@@ -11752,6 +11752,18 @@ pub(crate) fn build_ll_find_helper_graph(
     build_ll_find_helper_graph_on(&rtyper, name, ptr_lltype)
 }
 
+/// Test-only sibling of [`build_ll_find_helper_graph`] for
+/// `LLHelpers.ll_rfind` (`rstr.py`).
+#[cfg(test)]
+pub(crate) fn build_ll_rfind_helper_graph(
+    name: &str,
+    ptr_lltype: LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    let rtyper = RPythonTyper::new(&ann);
+    build_ll_rfind_helper_graph_on(&rtyper, name, ptr_lltype)
+}
+
 /// [`build_ll_find_helper_graph`] against a live rtyper so callee graphs
 /// stay on `translator.graphs` for `funcobj.graph` lookup.
 pub(crate) fn build_ll_find_helper_graph_on(
@@ -11759,7 +11771,30 @@ pub(crate) fn build_ll_find_helper_graph_on(
     name: &str,
     ptr_lltype: LowLevelType,
 ) -> Result<PyGraph, TyperError> {
-    require_str_ptr(&ptr_lltype, "ll_find")?;
+    build_ll_findlike_helper_graph_on(rtyper, name, ptr_lltype, false)
+}
+
+/// [`build_ll_rfind_helper_graph`] against a live rtyper so callee graphs
+/// stay on `translator.graphs` for `funcobj.graph` lookup.
+pub(crate) fn build_ll_rfind_helper_graph_on(
+    rtyper: &RPythonTyper,
+    name: &str,
+    ptr_lltype: LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    build_ll_findlike_helper_graph_on(rtyper, name, ptr_lltype, true)
+}
+
+/// `LLHelpers.ll_find` / `ll_rfind` (`rstr.py`). `reverse` is
+/// `rtype_method_find(..., reverse=True)`: `m == 0` returns `end`,
+/// the length-1 arm is `ll_rfind_char`, and `ll_search` takes
+/// `SEARCH_RFIND`.
+fn build_ll_findlike_helper_graph_on(
+    rtyper: &RPythonTyper,
+    name: &str,
+    ptr_lltype: LowLevelType,
+    reverse: bool,
+) -> Result<PyGraph, TyperError> {
+    require_str_ptr(&ptr_lltype, if reverse { "ll_rfind" } else { "ll_find" })?;
     let chars_array_ptr_lltype = chars_array_ptr_lltype_from_strptr(&ptr_lltype)?;
 
     let bool_true = || constant_with_lltype(ConstValue::Bool(true), LowLevelType::Bool);
@@ -12029,9 +12064,16 @@ pub(crate) fn build_ll_find_helper_graph_on(
             Hlvalue::Variable(m_eq_0.clone()),
         ));
     block_m_le_1.borrow_mut().exitswitch = Some(Hlvalue::Variable(m_eq_0));
+    // `ll_find`: empty needle returns `start`. `ll_rfind`: empty needle
+    // returns `end` (`LLHelpers.ll_rfind`).
+    let empty_needle = if reverse {
+        Hlvalue::Variable(end_for_le1.clone())
+    } else {
+        Hlvalue::Variable(start_for_le1.clone())
+    };
     block_m_le_1.closeblock(vec![
         Link::new(
-            vec![Hlvalue::Variable(start_for_le1.clone())],
+            vec![empty_needle],
             Some(graph.returnblock.clone()),
             Some(bool_true()),
         )
@@ -12063,13 +12105,13 @@ pub(crate) fn build_ll_find_helper_graph_on(
             PtrTarget::Array(arr) => arr.OF.clone(),
             other => {
                 return Err(TyperError::message(format!(
-                    "ll_find chars Ptr.TO must be Array, got {other:?}"
+                    "{name} chars Ptr.TO must be Array, got {other:?}"
                 )));
             }
         },
         other => {
             return Err(TyperError::message(format!(
-                "ll_find chars must be Ptr(Array), got {other:?}"
+                "{name} chars must be Ptr(Array), got {other:?}"
             )));
         }
     };
@@ -12082,9 +12124,17 @@ pub(crate) fn build_ll_find_helper_graph_on(
             vec![Hlvalue::Variable(chars2_char), signed_const(0)],
             Hlvalue::Variable(ch.clone()),
         ));
+    let (char_helper_name, build_char_helper): (
+        &'static str,
+        fn(&str, LowLevelType) -> Result<PyGraph, TyperError>,
+    ) = if reverse {
+        ("ll_rfind_char", build_ll_rfind_char_helper_graph)
+    } else {
+        ("ll_find_char", build_ll_find_char_helper_graph)
+    };
     let find_char_ptr = cached_helper_funcptr(
         rtyper,
-        "ll_find_char",
+        char_helper_name,
         vec![
             ptr_lltype.clone(),
             elem_lltype,
@@ -12094,7 +12144,7 @@ pub(crate) fn build_ll_find_helper_graph_on(
         LowLevelType::Signed,
         {
             let ptr = ptr_lltype.clone();
-            move |_rtyper| build_ll_find_char_helper_graph("ll_find_char", ptr)
+            move |_rtyper| build_char_helper(char_helper_name, ptr)
         },
     )?;
     let res_char = variable_with_lltype("res", LowLevelType::Signed);
@@ -12119,8 +12169,12 @@ pub(crate) fn build_ll_find_helper_graph_on(
         graph.returnblock.clone(),
     );
 
-    // `rlib/rstring.py` `SEARCH_FIND`. Named constant: `majit_rlib::rstring::SEARCH_FIND`.
-    let search_find = signed_const(1);
+    // `rlib/rstring.py` `SEARCH_FIND` / `SEARCH_RFIND`.
+    let search_mode = signed_const(if reverse {
+        crate::rlib::rstring::SEARCH_RFIND
+    } else {
+        crate::rlib::rstring::SEARCH_FIND
+    });
     let search_ptr = cached_helper_funcptr(
         rtyper,
         "ll_search",
@@ -12149,7 +12203,7 @@ pub(crate) fn build_ll_find_helper_graph_on(
                 Hlvalue::Variable(s2_for_search),
                 Hlvalue::Variable(start_for_search),
                 Hlvalue::Variable(end_for_search.clone()),
-                search_find,
+                search_mode,
             ],
             Hlvalue::Variable(res_search.clone()),
         ));
@@ -18493,6 +18547,94 @@ mod tests {
         assert!(
             names.iter().any(|n| n == "ll_find_char"),
             "UNICODE ll_find calls ll_find_char: {names:?}"
+        );
+    }
+
+    /// `LLHelpers.ll_rfind` (`rstr.py`): same clamp as `ll_find`, then
+    /// `m == 0` return end, `m == 1` `ll_rfind_char` +
+    /// `jit.record_exact_value`, `m > 1` `ll_search(..., SEARCH_RFIND)`.
+    #[test]
+    fn build_ll_rfind_synthesizes_rfind_char_and_search_arms() {
+        let helper = build_ll_rfind_helper_graph("ll_rfind", STRPTR.clone())
+            .expect("build_ll_rfind_helper_graph for STR");
+        let inner = helper.graph.borrow();
+        assert_eq!(opnames(&inner.startblock), vec!["int_lt"]);
+
+        let block_n = pick_bool_exit(&inner.startblock, false);
+        let block_range = pick_bool_exit(&block_n, false);
+        let block_m = pick_bool_exit(&block_range, false);
+        let block_m_le_1 = pick_bool_exit(&block_m, true);
+        assert_eq!(opnames(&block_m_le_1), vec!["int_eq"]);
+        {
+            let le1_borrow = block_m_le_1.borrow();
+            let true_link = le1_borrow
+                .exits
+                .iter()
+                .find(|l| {
+                    matches!(
+                        l.borrow().exitcase,
+                        Some(Hlvalue::Constant(ref c)) if c.value == ConstValue::Bool(true)
+                    )
+                })
+                .expect("m == 0");
+            let end_arg = &le1_borrow.inputargs[3];
+            assert_eq!(
+                true_link.borrow().args.first().and_then(|a| a.as_ref()),
+                Some(end_arg),
+                "m == 0 returns end"
+            );
+        }
+
+        let block_find_char = pick_bool_exit(&block_m_le_1, false);
+        {
+            let borrowed = block_find_char.borrow();
+            let call = borrowed
+                .operations
+                .iter()
+                .find(|op| op.opname == "direct_call")
+                .expect("ll_rfind_char call");
+            let func = funcobj_from_funcptr_constant(&call.args[0]).expect("ll_rfind_char funcptr");
+            assert_eq!(func._name, "ll_rfind_char");
+            assert!(
+                func.graph.is_some(),
+                "HighLevelOp.gendirectcall funcptr carries graph"
+            );
+        }
+
+        let block_search = pick_bool_exit(&block_m, false);
+        {
+            let borrowed = block_search.borrow();
+            let call = borrowed
+                .operations
+                .iter()
+                .find(|op| op.opname == "direct_call")
+                .expect("ll_search call");
+            let func = funcobj_from_funcptr_constant(&call.args[0]).expect("ll_search funcptr");
+            assert_eq!(func._name, "ll_search");
+            assert!(
+                matches!(
+                    call.args.get(5),
+                    Some(Hlvalue::Constant(c)) if c.value == ConstValue::Int(crate::rlib::rstring::SEARCH_RFIND)
+                ),
+                "SEARCH_RFIND is 2: {:?}",
+                call.args.get(5)
+            );
+        }
+
+        drop(inner);
+        let uni = build_ll_rfind_helper_graph("ll_unicode_rfind", UNICODEPTR.clone())
+            .expect("UNICODE ll_rfind");
+        let names: Vec<String> = direct_call_funcobjs(&uni.graph.borrow())
+            .into_iter()
+            .map(|func| func._name)
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "ll_search"),
+            "UNICODE ll_rfind calls ll_search: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "ll_rfind_char"),
+            "UNICODE ll_rfind calls ll_rfind_char: {names:?}"
         );
     }
 

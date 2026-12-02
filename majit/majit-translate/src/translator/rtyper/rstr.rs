@@ -57,10 +57,11 @@ use crate::translator::rtyper::lltypesystem::rstr::{
     build_ll_join_chars_trampoline_helper_graph_for, build_ll_join_helper_graph,
     build_ll_join_strs_helper_graph_for, build_ll_join_strs_look_inside_iff_helper_graph_for,
     build_ll_join_strs_trampoline_helper_graph_for, build_ll_replace_chr_chr_helper_graph,
-    build_ll_rfind_char_helper_graph, build_ll_startswith_char_helper_graph,
-    build_ll_startswith_helper_graph, build_ll_str_is_true_helper_graph,
-    build_ll_str_string_helper_graph, build_ll_str2unicode_helper_graph,
-    build_ll_strcmp_helper_graph, build_ll_strconcat_helper_graph, build_ll_streq_helper_graph,
+    build_ll_rfind_char_helper_graph, build_ll_rfind_helper_graph_on,
+    build_ll_startswith_char_helper_graph, build_ll_startswith_helper_graph,
+    build_ll_str_is_true_helper_graph, build_ll_str_string_helper_graph,
+    build_ll_str2unicode_helper_graph, build_ll_strcmp_helper_graph,
+    build_ll_strconcat_helper_graph, build_ll_streq_helper_graph,
     build_ll_strfasthash_helper_graph, build_ll_strhash_helper_graph,
     build_ll_string_casefold_helper_graph, build_ll_string_isxxx_helper_graph,
     build_ll_stringslice_helper_graph, build_ll_stritem_checked_helper_graph,
@@ -377,19 +378,21 @@ impl Repr for StringRepr {
                 STRPTR.clone(),
                 LowLevelType::Char,
             ),
-            "find" => rtype_abstract_string_method_findlike_char(
+            "find" => rtype_abstract_string_method_find(
                 self,
                 hop,
+                false,
+                "ll_find",
                 "ll_find_char",
-                FindLikeCharKind::Find,
                 STRPTR.clone(),
                 LowLevelType::Char,
             ),
-            "rfind" => rtype_abstract_string_method_findlike_char(
+            "rfind" => rtype_abstract_string_method_find(
                 self,
                 hop,
+                true,
+                "ll_rfind",
                 "ll_rfind_char",
-                FindLikeCharKind::RFind,
                 STRPTR.clone(),
                 LowLevelType::Char,
             ),
@@ -715,19 +718,21 @@ impl Repr for UnicodeRepr {
                 UNICODEPTR.clone(),
                 LowLevelType::UniChar,
             ),
-            "find" => rtype_abstract_string_method_findlike_char(
+            "find" => rtype_abstract_string_method_find(
                 self,
                 hop,
+                false,
+                "ll_unicode_find",
                 "ll_unicode_find_char",
-                FindLikeCharKind::Find,
                 UNICODEPTR.clone(),
                 LowLevelType::UniChar,
             ),
-            "rfind" => rtype_abstract_string_method_findlike_char(
+            "rfind" => rtype_abstract_string_method_find(
                 self,
                 hop,
+                true,
+                "ll_unicode_rfind",
                 "ll_unicode_rfind_char",
-                FindLikeCharKind::RFind,
                 UNICODEPTR.clone(),
                 LowLevelType::UniChar,
             ),
@@ -3397,18 +3402,64 @@ enum FindLikeCharKind {
     Count,
 }
 
-/// Char-needle slice of RPython `rtype_method_find` /
-/// `rtype_method_count` (`rstr.py`, `:191-207`).
+/// RPython `AbstractStringRepr.rtype_method_find(self, hop, reverse=False)`
+/// (`rstr.py`). `rtype_method_rfind` is `reverse=True`.
 ///
-/// Full PyPy parity also accepts string-family substring needles and
-/// routes to `ll_find` / `ll_rfind` / `ll_count`. The current helper
-/// graph set only contains the single-char helpers; non-char needles
-/// therefore fail closed instead of pretending the substring branch was
-/// ported.
+/// Char needle (`hop.args_r[1]` is Char/UniChar) → `ll_find_char` /
+/// `ll_rfind_char`. Otherwise the needle converts to the haystack
+/// string repr and routes to `ll_find` / `ll_rfind`. Optional start/end
+/// must be proven non-negative; defaults are `0` and `ll_strlen(v_str)`.
+fn rtype_abstract_string_method_find(
+    self_repr: &dyn Repr,
+    hop: &HighLevelOp,
+    reverse: bool,
+    string_helper_name: &str,
+    char_helper_name: &str,
+    ptr_lltype: LowLevelType,
+    elem_lltype: LowLevelType,
+) -> RTypeResult {
+    let kind = if reverse {
+        FindLikeCharKind::RFind
+    } else {
+        FindLikeCharKind::Find
+    };
+    rtype_abstract_string_method_findlike(
+        self_repr,
+        hop,
+        Some(string_helper_name),
+        char_helper_name,
+        kind,
+        ptr_lltype,
+        elem_lltype,
+    )
+}
+
+/// Char-needle slice of RPython `rtype_method_count` (`rstr.py`).
+/// String-needle `ll_count` is not ported; non-char needles fail closed.
 fn rtype_abstract_string_method_findlike_char(
     self_repr: &dyn Repr,
     hop: &HighLevelOp,
     helper_name: &str,
+    kind: FindLikeCharKind,
+    ptr_lltype: LowLevelType,
+    elem_lltype: LowLevelType,
+) -> RTypeResult {
+    rtype_abstract_string_method_findlike(
+        self_repr,
+        hop,
+        None,
+        helper_name,
+        kind,
+        ptr_lltype,
+        elem_lltype,
+    )
+}
+
+fn rtype_abstract_string_method_findlike(
+    self_repr: &dyn Repr,
+    hop: &HighLevelOp,
+    string_helper_name: Option<&str>,
+    char_helper_name: &str,
     kind: FindLikeCharKind,
     ptr_lltype: LowLevelType,
     elem_lltype: LowLevelType,
@@ -3429,10 +3480,11 @@ fn rtype_abstract_string_method_findlike_char(
         .ok_or_else(|| {
             TyperError::message(format!("rtype_method_{method_name}: args_r[1] missing"))
         })?;
-    if !matches!(
+    let char_needle = matches!(
         r1_arc.repr_class_id(),
         ReprClassId::CharRepr | ReprClassId::UniCharRepr
-    ) {
+    );
+    if !char_needle && string_helper_name.is_none() {
         return Err(TyperError::message(format!(
             "rtype_method_{method_name}: substring helper is not ported yet"
         )));
@@ -3445,13 +3497,19 @@ fn rtype_abstract_string_method_findlike_char(
     }
 
     let v_str = hop.inputarg(ConvertedTo::Repr(self_repr), 0)?;
-    let v_ch = hop.inputarg(ConvertedTo::LowLevelType(&elem_lltype), 1)?;
+    let v_value = if char_needle {
+        hop.inputarg(ConvertedTo::LowLevelType(&elem_lltype), 1)?
+    } else {
+        hop.inputarg(ConvertedTo::Repr(self_repr), 1)?
+    };
     let v_start = if nb_args >= 3 {
+        hop_findlike_bound_must_be_nonneg(hop, 2, method_name, "start")?;
         hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 2)?
     } else {
         constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed)
     };
     let v_end = if nb_args >= 4 {
+        hop_findlike_bound_must_be_nonneg(hop, 3, method_name, "end")?;
         hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 3)?
     } else {
         let strlen_name = if ptr_lltype == STRPTR.clone() {
@@ -3474,30 +3532,76 @@ fn rtype_abstract_string_method_findlike_char(
     };
 
     hop.exception_cannot_occur()?;
-    let helper_name_owned = helper_name.to_string();
-    let ptr_for_builder = ptr_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-        helper_name_owned.clone(),
-        vec![
-            ptr_lltype.clone(),
-            elem_lltype,
+    if char_needle {
+        let helper_name_owned = char_helper_name.to_string();
+        let ptr_for_builder = ptr_lltype.clone();
+        let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+            helper_name_owned.clone(),
+            vec![
+                ptr_lltype.clone(),
+                elem_lltype,
+                LowLevelType::Signed,
+                LowLevelType::Signed,
+            ],
             LowLevelType::Signed,
+            move |_rtyper, _args, _result| match kind {
+                FindLikeCharKind::Find => {
+                    build_ll_find_char_helper_graph(&helper_name_owned, ptr_for_builder)
+                }
+                FindLikeCharKind::RFind => {
+                    build_ll_rfind_char_helper_graph(&helper_name_owned, ptr_for_builder)
+                }
+                FindLikeCharKind::Count => {
+                    build_ll_count_char_helper_graph(&helper_name_owned, ptr_for_builder)
+                }
+            },
+        )?;
+        hop.gendirectcall(&helper, vec![v_str, v_value, v_start, v_end])
+    } else {
+        let string_helper_name = string_helper_name.expect("string needle helper");
+        let reverse = matches!(kind, FindLikeCharKind::RFind);
+        let helper_name_owned = string_helper_name.to_string();
+        let ptr_for_builder = ptr_lltype.clone();
+        let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+            helper_name_owned.clone(),
+            vec![
+                ptr_lltype.clone(),
+                ptr_lltype.clone(),
+                LowLevelType::Signed,
+                LowLevelType::Signed,
+            ],
             LowLevelType::Signed,
-        ],
-        LowLevelType::Signed,
-        move |_rtyper, _args, _result| match kind {
-            FindLikeCharKind::Find => {
-                build_ll_find_char_helper_graph(&helper_name_owned, ptr_for_builder)
-            }
-            FindLikeCharKind::RFind => {
-                build_ll_rfind_char_helper_graph(&helper_name_owned, ptr_for_builder)
-            }
-            FindLikeCharKind::Count => {
-                build_ll_count_char_helper_graph(&helper_name_owned, ptr_for_builder)
-            }
-        },
-    )?;
-    hop.gendirectcall(&helper, vec![v_str, v_ch, v_start, v_end])
+            move |rtyper, _args, _result| {
+                if reverse {
+                    build_ll_rfind_helper_graph_on(rtyper, &helper_name_owned, ptr_for_builder)
+                } else {
+                    build_ll_find_helper_graph_on(rtyper, &helper_name_owned, ptr_for_builder)
+                }
+            },
+        )?;
+        hop.gendirectcall(&helper, vec![v_str, v_value, v_start, v_end])
+    }
+}
+
+fn hop_findlike_bound_must_be_nonneg(
+    hop: &HighLevelOp,
+    arg: usize,
+    method_name: &str,
+    bound: &str,
+) -> Result<(), TyperError> {
+    use crate::annotator::model::SomeValue;
+    let s = hop.args_s.borrow().get(arg).cloned().ok_or_else(|| {
+        TyperError::message(format!("str.{method_name}() {bound} annotation missing"))
+    })?;
+    match s {
+        SomeValue::Integer(i) if i.nonneg => Ok(()),
+        SomeValue::Integer(_) => Err(TyperError::message(format!(
+            "str.{method_name}() {bound} must be proven non-negative"
+        ))),
+        other => Err(TyperError::message(format!(
+            "str.{method_name}() {bound} must be SomeInteger, got {other:?}"
+        ))),
+    }
 }
 
 /// RPython `AbstractStringRepr.rtype_getslice` (`rstr.py`).
@@ -6312,7 +6416,9 @@ mod tests {
     }
 
     /// rstr.py:160-207 — char-needle `find` / `rfind` / `count`
-    /// dispatch to their single-char helpers with explicit start/end.
+    /// dispatch to their single-char helpers; string-needle `find` /
+    /// `rfind` dispatch to `ll_find` / `ll_rfind`. Start/end are
+    /// proven non-negative.
     #[test]
     fn string_repr_rtype_method_findlike_dispatches_to_char_helpers_for_char_arg1() {
         use crate::flowspace::model::Variable;
@@ -6325,10 +6431,17 @@ mod tests {
             .initialize_exceptiondata()
             .expect("initialize_exceptiondata in test setup");
 
-        for (method, expected_helper) in [
-            ("find", "ll_find_char"),
-            ("rfind", "ll_rfind_char"),
-            ("count", "ll_count_char"),
+        #[derive(Clone, Copy)]
+        enum Needle {
+            Char,
+            Str,
+        }
+        for (method, needle, expected_helper) in [
+            ("find", Needle::Char, "ll_find_char"),
+            ("rfind", Needle::Char, "ll_rfind_char"),
+            ("count", Needle::Char, "ll_count_char"),
+            ("find", Needle::Str, "ll_find"),
+            ("rfind", Needle::Str, "ll_rfind"),
         ] {
             let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
                 rtyper.clone(),
@@ -6336,8 +6449,11 @@ mod tests {
             )));
             let v_str = Variable::new();
             v_str.set_concretetype(Some(STRPTR.clone()));
-            let v_ch = Variable::new();
-            v_ch.set_concretetype(Some(LowLevelType::Char));
+            let v_needle = Variable::new();
+            match needle {
+                Needle::Char => v_needle.set_concretetype(Some(LowLevelType::Char)),
+                Needle::Str => v_needle.set_concretetype(Some(STRPTR.clone())),
+            }
             let v_start = Variable::new();
             v_start.set_concretetype(Some(LowLevelType::Signed));
             let v_end = Variable::new();
@@ -6350,7 +6466,7 @@ mod tests {
                     method.to_string(),
                     vec![
                         Hlvalue::Variable(v_str),
-                        Hlvalue::Variable(v_ch),
+                        Hlvalue::Variable(v_needle),
                         Hlvalue::Variable(v_start),
                         Hlvalue::Variable(v_end),
                     ],
@@ -6360,23 +6476,33 @@ mod tests {
                 llops.clone(),
             );
             hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            let s_needle = match needle {
+                Needle::Char => crate::annotator::model::SomeValue::Char(
+                    crate::annotator::model::SomeChar::new(false),
+                ),
+                Needle::Str => crate::annotator::model::SomeValue::String(
+                    crate::annotator::model::SomeString::new(false, false),
+                ),
+            };
             hop.args_s.borrow_mut().extend([
                 crate::annotator::model::SomeValue::String(
                     crate::annotator::model::SomeString::new(false, false),
                 ),
-                crate::annotator::model::SomeValue::Char(crate::annotator::model::SomeChar::new(
-                    false,
-                )),
+                s_needle,
                 crate::annotator::model::SomeValue::Integer(
-                    crate::annotator::model::SomeInteger::new(false, false),
+                    crate::annotator::model::SomeInteger::new(true, false),
                 ),
                 crate::annotator::model::SomeValue::Integer(
-                    crate::annotator::model::SomeInteger::new(false, false),
+                    crate::annotator::model::SomeInteger::new(true, false),
                 ),
             ]);
+            let r_needle: Arc<dyn Repr> = match needle {
+                Needle::Char => char_repr() as Arc<dyn Repr>,
+                Needle::Str => string_repr() as Arc<dyn Repr>,
+            };
             hop.args_r.borrow_mut().extend([
                 Some(string_repr() as Arc<dyn Repr>),
-                Some(char_repr() as Arc<dyn Repr>),
+                Some(r_needle),
                 Some(signed_repr() as Arc<dyn Repr>),
                 Some(signed_repr() as Arc<dyn Repr>),
             ]);
@@ -6392,14 +6518,12 @@ mod tests {
                 ops._called_exception_is_here_or_cannot_occur,
                 "{method}: must call hop.exception_cannot_occur()"
             );
-            let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-                panic!("expected Constant funcptr");
-            };
-            let dbg = format!("{:?}", c.value);
-            assert!(
-                dbg.contains(expected_helper),
-                "{method}: expected '{expected_helper}' in {dbg}"
-            );
+            let func =
+                crate::translator::rtyper::lltypesystem::rstr::funcobj_from_funcptr_constant(
+                    &ops.ops[0].args[0],
+                )
+                .unwrap_or_else(|| panic!("{method}: expected Constant funcptr"));
+            assert_eq!(func._name, expected_helper, "{method}: helper name");
         }
     }
 

@@ -7584,6 +7584,34 @@ impl<'a> Lowering<'a> {
         leaf == Some("contains") && path.split("::").any(|seg| seg == "str")
     }
 
+    /// `core::str::<Impl>::find` / `rfind` / `core::str::find` / `rfind`.
+    /// Distinct from iterator `find` and other owners with no `str` path
+    /// segment. Dedup-id caveat as [`Self::is_str_contains_call`].
+    pub(in crate::front::mir) fn is_str_findlike_call(
+        &self,
+        reg: &RegularCall,
+    ) -> Option<&'static str> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return None;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return None;
+        };
+        let path = fd.item_meta.name_path_str();
+        let leaf = path
+            .rsplit("::")
+            .next()
+            .map(crate::front::clause_spec::unspecialized_leaf);
+        if !path.split("::").any(|seg| seg == "str") {
+            return None;
+        }
+        match leaf {
+            Some("find") => Some("find"),
+            Some("rfind") => Some("rfind"),
+            _ => None,
+        }
+    }
+
     /// `str::contains`'s `Pattern` generic, monomorphised.  `char` (and
     /// a code-point Variable that rustc still types as `char`) becomes a
     /// UTF-8 string needle; `&str` / `&String` stay a string needle.
@@ -7618,6 +7646,135 @@ impl<'a> Lowering<'a> {
             return Some(StrContainsNeedleKind::Char);
         }
         None
+    }
+
+    /// `str::find` / `str::rfind` is the flowspace method call
+    /// (`getattr(s, 'find'/'rfind')` + `simple_call(needle)`), then the
+    /// `Option<usize>` dest is `None` when the RPython result is `-1`
+    /// and `Some(res)` otherwise (`rstr.py` `rtype_method_find`). A
+    /// `char` Pattern stays a char needle (`rtype_method_find` has a
+    /// `char_repr` arm); `&str` / `&String` stay a string needle. Any
+    /// other Pattern keeps the residual FunctionPath.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::front::mir) fn try_lower_str_findlike(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        args: &[Variable],
+        second_arg_ty: Option<&TyRef>,
+        second_const_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 {
+            return Ok(false);
+        }
+        let Some(method) = self.is_str_findlike_call(reg) else {
+            return Ok(false);
+        };
+        let Some(_kind) = self.str_contains_needle_kind(reg, second_arg_ty, second_const_arg_ty)
+        else {
+            return Ok(false);
+        };
+        if !crate::front::result_exc::tyref_is_option(dest_ty, self.llbc) {
+            return Ok(false);
+        }
+        let niche = self.tyref_is_niche_option_ptr(dest_ty);
+        let tagged_owners = if niche {
+            None
+        } else {
+            match self.resolve_option_dest_owners(dest_ty) {
+                Some(owners) => Some(owners),
+                None => return Ok(false),
+            }
+        };
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        // Char Pattern is a char needle. Do not stringify it
+        // (`rstr.py` `rtype_method_find` `char_repr` arm).
+        let needle = args[1].clone();
+        let bb_id = self.emit_bb(mir_bb);
+        let idx = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(idx.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::method(method, Some("str".into())),
+                args: crate::model::call_args(vec![args[0].clone(), needle]),
+                result_ty: ValueType::Int,
+            },
+        });
+        let neg1 = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(neg1.clone()),
+            kind: OpKind::ConstInt(-1),
+        });
+        let found = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(found.clone()),
+            kind: OpKind::BinOp {
+                op: "ne".to_string(),
+                lhs: idx.clone(),
+                rhs: neg1,
+                result_ty: ValueType::Bool,
+            },
+        });
+        let option_owner = tagged_owners.as_ref().map(|(o, _, _)| o.clone());
+        let some_owner = tagged_owners.as_ref().map(|(_, s, _)| s.clone());
+        let payload_ty = tagged_owners
+            .as_ref()
+            .map(|(_, _, t)| t.clone())
+            .unwrap_or(ValueType::Int);
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            found,
+            false,
+            false,
+            std::slice::from_ref(&idx),
+            &[],
+            |this, some_bb, mapped| {
+                if niche {
+                    mapped[0].clone()
+                } else {
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        some_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        1,
+                        Some((
+                            some_owner.as_ref().expect("tagged Some owner").as_str(),
+                            mapped[0].clone(),
+                            payload_ty.clone(),
+                        )),
+                        some_vsid,
+                    )
+                }
+            },
+            |this, none_bb, _| {
+                if niche {
+                    let cast = this.option_niche_null_cast(dest_ty);
+                    this.graph.push_niche_null(none_bb, cast.as_ref())
+                } else {
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        none_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        0,
+                        None,
+                        none_vsid,
+                    )
+                }
+            },
+        )?;
+        Ok(true)
     }
 
     /// `core::str::<Impl>::strip_prefix` / `core::str::strip_prefix`.

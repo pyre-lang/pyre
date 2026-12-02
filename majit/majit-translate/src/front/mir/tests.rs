@@ -5820,6 +5820,52 @@ fn interp_bufferedio_fill_buffer_has_no_index_mut_residual() {
     );
 }
 
+/// Real-LLBC: `clean_strerror` recovers the bare strerror via
+/// `full.rfind(" (os error ")`. `#[ignore]`d (loads the interpreter
+/// ULLBC); run with `--ignored`.
+#[test]
+#[ignore]
+fn interp_error_clean_strerror_has_no_str_rfind_residual() {
+    use crate::model::{CallTarget, OpKind};
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::error::<Impl>::clean_strerror",
+    )
+    .expect("lower error::clean_strerror");
+    let residual = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("rfind")
+                && segments.iter().any(|s| s == "str")
+        )
+    });
+    assert!(
+        !residual,
+        "clean_strerror must not residualize str::rfind; graph={}",
+        graph.dump()
+    );
+    let has_method = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } if name == "rfind"
+        )
+    });
+    assert!(
+        has_method,
+        "clean_strerror must become Method rfind; graph={}",
+        graph.dump()
+    );
+}
+
 /// Real-LLBC: `readinto` copies into a call-returned `&mut [u8]` window.
 /// `#[ignore]`d (loads the interpreter ULLBC); run with `--ignored`.
 #[test]
@@ -45890,6 +45936,139 @@ fn str_contains_lowers_as_binop_contains() {
         }),
         "&str needle must not go through unichr_as_utf8: {paths:#?}"
     );
+}
+
+/// `core::str::<Impl>::find` / `rfind` with a returned `Option<usize>`
+/// dest, so the method call and Some/None diamond survive
+/// `prune_dead_phis`. A `char` Pattern stays a char needle
+/// (`rstr.py` `rtype_method_find` `char_repr` arm); `&str` stays a
+/// string needle. The residual FunctionPath is gone.
+#[test]
+fn str_findlike_lowers_as_method_and_option_dest() {
+    let str_ty = str_ref_ty();
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let dest_ty = option_adt_node(0, usize_ty());
+    let type_decls = vec![option_enum(0)];
+
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_rfind_str",
+            &["core", "str", "<Impl>", "rfind"],
+            &[str_ty.clone(), str_ty.clone()],
+            dest_ty.clone(),
+            type_decls.clone(),
+        ),
+        "str_rfind_str",
+    )
+    .expect("lower str::rfind(&str)");
+    assert_findlike_method_and_option(&graph, "rfind", false);
+
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_find_char",
+            &["core", "str", "<Impl>", "find"],
+            &[str_ty.clone(), char_ty.clone()],
+            dest_ty.clone(),
+            type_decls.clone(),
+        ),
+        "str_find_char",
+    )
+    .expect("lower str::find(char)");
+    assert_findlike_method_and_option(&graph, "find", true);
+
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_find_str",
+            &["core", "str", "<Impl>", "find"],
+            &[str_ty.clone(), str_ty.clone()],
+            dest_ty.clone(),
+            type_decls.clone(),
+        ),
+        "str_find_str",
+    )
+    .expect("lower str::find(&str)");
+    assert_findlike_method_and_option(&graph, "find", false);
+
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_rfind_char",
+            &["core", "str", "<Impl>", "rfind"],
+            &[str_ty, char_ty],
+            dest_ty,
+            type_decls,
+        ),
+        "str_rfind_char",
+    )
+    .expect("lower str::rfind(char)");
+    assert_findlike_method_and_option(&graph, "rfind", true);
+
+    fn assert_findlike_method_and_option(
+        graph: &crate::model::FunctionGraph,
+        method: &str,
+        char_needle: bool,
+    ) {
+        let paths = oefmt_call_paths(graph);
+        assert!(
+            !paths.iter().any(|segments| {
+                segments.last().map(String::as_str) == Some(method)
+                    && segments.iter().any(|s| s == "str")
+            }),
+            "str::{method} must not remain residual: {paths:#?}"
+        );
+        let has_method = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                crate::model::OpKind::Call {
+                    target: crate::model::CallTarget::Method { name, .. },
+                    ..
+                } if name == method
+            )
+        });
+        assert!(
+            has_method,
+            "str::{method} must become Method {method}; paths={paths:#?} graph={}",
+            graph.dump()
+        );
+        let has_neg1 = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| matches!(&op.kind, crate::model::OpKind::ConstInt(-1)));
+        assert!(has_neg1, "not-found is RPython -1; graph={}", graph.dump());
+        let has_ne = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                crate::model::OpKind::BinOp { op, .. } if op == "ne"
+            )
+        });
+        assert!(
+            has_ne,
+            "Option dest branches on idx != -1; graph={}",
+            graph.dump()
+        );
+        let has_disc = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                crate::model::OpKind::FieldWrite {
+                    field,
+                    ..
+                } if field.name == "__discriminant"
+            )
+        });
+        assert!(
+            has_disc,
+            "Option dest must mint Some/None; graph={}",
+            graph.dump()
+        );
+        let has_unichr = paths.iter().any(|segments| {
+            segments.last().map(String::as_str)
+                == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)
+        });
+        assert!(
+            !has_unichr,
+            "find/rfind char needle must not become unichr_as_utf8 (char_repr arm); paths={paths:#?} char_needle={char_needle}"
+        );
+    }
 }
 
 /// `core::str::<Impl>::strip_prefix` with a returned dest, so the
