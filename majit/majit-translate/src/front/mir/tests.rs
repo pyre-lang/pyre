@@ -5821,8 +5821,8 @@ fn interp_bufferedio_fill_buffer_has_no_index_mut_residual() {
 }
 
 /// Real-LLBC: `clean_strerror` recovers the bare strerror via
-/// `full.rfind(" (os error ")`. `#[ignore]`d (loads the interpreter
-/// ULLBC); run with `--ignored`.
+/// `full.rfind(" (os error ")` then `full[..idx]`. `#[ignore]`d (loads
+/// the interpreter ULLBC); run with `--ignored`.
 #[test]
 #[ignore]
 fn interp_error_clean_strerror_has_no_str_rfind_residual() {
@@ -5862,6 +5862,35 @@ fn interp_error_clean_strerror_has_no_str_rfind_residual() {
     assert!(
         has_method,
         "clean_strerror must become Method rfind; graph={}",
+        graph.dump()
+    );
+    let residual_string_index = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("index")
+                && segments.iter().any(|s| s == "String")
+        )
+    });
+    assert!(
+        !residual_string_index,
+        "clean_strerror must not residualize String::index; graph={}",
+        graph.dump()
+    );
+    let has_rangeto = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().map(String::as_str) == Some("__getslice_rangeto")
+        )
+    });
+    assert!(
+        has_rangeto,
+        "clean_strerror RangeTo must become __getslice_rangeto; graph={}",
         graph.dump()
     );
 }
