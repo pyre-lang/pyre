@@ -28,8 +28,7 @@ use crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory::{itemoffsetof, sizeof};
 use crate::translator::rtyper::lltypesystem::lltype::{
-    Array, FuncType, GCREF, GcKind, LowLevelType, Ptr, PtrTarget, Struct, functionptr,
-    signed_long_long,
+    Array, FuncType, LowLevelType, Ptr, PtrTarget, Struct, functionptr, signed_long_long,
 };
 use crate::translator::rtyper::lltypesystem::rbuilder::close_ovfcheck_block;
 use crate::translator::rtyper::lltypesystem::rstr::{
@@ -2893,66 +2892,25 @@ pub(crate) fn mint_ll_arraycopy(
     )
 }
 
-/// Native residual leaf for a raw/list copy of `item`.
-///
-/// The leaves in `rvec.rs` bake a WORD item:
-/// `ITEM_SIZE_I = size_of::<usize>()`, `ITEM_SIZE_F = size_of::<f64>()`,
-/// `ITEM_SIZE_R = size_of::<*mut u8>()` (the GCREF word). `getkind`
-/// maps Char, Bool, UniChar, SingleFloat and narrow ints onto Signed,
-/// which would pick `_i` and memcpy words. Upstream sizes the copy with
-/// `sizeof(ITEM)` (`rrawarray.py` `ll_copy_list_to_raw_array`,
-/// `rgc.py` `ll_arraycopy` `llmemory.sizeof(TP.OF)`).
-///
-/// `_i` is Signed and Unsigned (word-sized ints). Other Number
-/// primitives (`SignedLongLong` on LP64, `SIZE_T` / `INTPTR_T`) share
-/// `_i` only when `rffi::sizeof` equals `sizeof(Signed)`. SSIZE_T on
-/// Windows is already `Signed`. `_f` is Float. `_r` is a GC pointer.
-pub(crate) fn copy_item_word_sized_leaf(item: &LowLevelType) -> Option<&'static str> {
-    match item {
-        LowLevelType::Signed | LowLevelType::Unsigned => Some("i"),
-        LowLevelType::Float => Some("f"),
-        LowLevelType::Ptr(ptr)
-            if matches!(ptr._gckind(), GcKind::Gc | GcKind::Prebuilt)
-                && item_nbytes(item) == item_nbytes(&*GCREF) =>
-        {
-            Some("r")
-        }
-        other if other.is_number() && item_nbytes(other) == item_nbytes(&LowLevelType::Signed) => {
-            Some("i")
-        }
-        _ => None,
-    }
-}
-
-fn item_nbytes(item: &LowLevelType) -> Option<i64> {
-    match crate::translator::rtyper::lltypesystem::rffi::sizeof(item) {
-        Ok(ConstValue::Int(n)) if n > 0 => Some(n),
-        _ => None,
-    }
-}
-
-fn no_word_sized_copy_leaf(helper: &str, item: &LowLevelType) -> TyperError {
-    TyperError::message(format!(
-        "{helper}: item lltype {} has no word-sized native leaf",
-        item.short_name()
-    ))
-}
-
 /// `ll_copy_raw_array_to_raw_array`: one `@jit.dont_look_inside`
 /// raw-to-raw `raw_memcopy` of `sizeof(ITEM) * length`. Used by
 /// `ListLayout::RustVec` `ll_copy` / getslice. Not `rgc.ll_arraycopy`
 /// (`jtransform.py` `_handle_list_call` asserts LIST is GcStruct or
 /// GcArray).
+///
+/// The native residual leaf is chosen by [`vec_item_kind_of`]
+/// (`RustVecRepr::item_kind`, the same mapping as `vec_helper_path`
+/// / the `_i` get/set leaves): `Int` → `_i`, `Ref` → `_r`, `Float` →
+/// `_f`. The compiled leaf already bakes the target's `size_of`
+/// (`ITEM_SIZE_{I,F,R}` in `rvec.rs`); this mint does not compute a
+/// byte count. The Ref leaf writes into raw Vec storage (`nolength`
+/// `Array`), not a GC array, so it needs no write barrier
+/// (`rgc.ll_arraycopy` `gc_writebarrier_before_copy` is the GC-array
+/// path).
 pub(crate) fn mint_ll_copy_raw_array(
     rtyper: &RPythonTyper,
     item: LowLevelType,
 ) -> Result<LowLevelFunction, TyperError> {
-    if copy_item_word_sized_leaf(&item).is_none() {
-        return Err(no_word_sized_copy_leaf(
-            "ll_copy_raw_array_to_raw_array",
-            &item,
-        ));
-    }
     let items_ptr = rust_vec_items_array_ptr_lltype(&item);
     rtyper.lowlevel_helper_function_with_builder(
         "ll_copy_raw_array_to_raw_array".to_string(),
@@ -7383,15 +7341,13 @@ pub(crate) fn build_ll_copy_list_to_raw_array_helper_graph(
 ///
 /// `Signed` and `Unsigned` stay distinct (`rust_vec_item_key_segment`).
 /// Both still memcpy a word; the native leaf they residualize to is
-/// shared. Memoised by [`RPythonTyper::lowlevel_helper_function_with_builder`].
+/// shared (`vec_item_kind_of` → `VecItemKind::Int` → `_i`). Memoised
+/// by [`RPythonTyper::lowlevel_helper_function_with_builder`].
 #[cfg(test)]
 pub(crate) fn ll_copy_list_to_raw_array_helper(
     rtyper: &RPythonTyper,
     item: &LowLevelType,
 ) -> Result<LowLevelFunction, TyperError> {
-    if copy_item_word_sized_leaf(item).is_none() {
-        return Err(no_word_sized_copy_leaf("ll_copy_list_to_raw_array", item));
-    }
     let segment = rust_vec_item_key_segment(item).ok_or_else(|| {
         TyperError::message(format!(
             "ll_copy_list_to_raw_array: item lltype {} has no key segment",
@@ -17288,33 +17244,40 @@ mod tests {
         let _keep = ann;
     }
 
-    /// Char / Bool / a narrow int have no word-sized native leaf.
-    /// `ll_copy_list_to_raw_array_helper` fails at rtype time.
+    /// Native copy leaf is `vec_item_kind_of` (`RustVecRepr::item_kind`):
+    /// Int → `_i`, Ref → `_r`, Float → `_f`. wasm32 Signed is 8 bytes
+    /// (`signed_size_for("wasm32", 4)`) while the `_i` leaf bakes
+    /// `size_of::<usize>()` = 4; selection does not consult
+    /// `sizeof(Signed)`.
     #[test]
-    fn ll_copy_list_to_raw_array_helper_refuses_non_word_item() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let narrow = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
-            "r_int32_list_to_raw",
-            true,
-            32,
+    fn copy_native_leaf_is_vec_item_kind_not_sizeof_signed() {
+        use crate::layout::signed_size_for;
+        use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+        use majit_ir::rvec::VecItemKind;
+
+        let wasm_word = 4usize;
+        let wasm_signed = signed_size_for("wasm32", wasm_word);
+        assert_eq!(wasm_signed, 8);
+        assert_ne!(
+            wasm_signed, wasm_word,
+            "wasm32 sizeof(Signed) is not the _i leaf's ITEM_SIZE_I"
         );
-        for item in [LowLevelType::Char, LowLevelType::Bool, narrow] {
-            let err = ll_copy_list_to_raw_array_helper(&rtyper, &item).expect_err("non-word item");
-            let text = err.to_string();
-            assert!(
-                text.contains(&item.short_name()),
-                "helper names the item type, got {text}"
-            );
-            assert!(
-                text.contains("no word-sized native leaf"),
-                "helper refuses a non-word item, got {text}"
-            );
+
+        let cases = [
+            (LowLevelType::Signed, VecItemKind::Int, 'i'),
+            (LowLevelType::Unsigned, VecItemKind::Int, 'i'),
+            (LowLevelType::Float, VecItemKind::Float, 'f'),
+            ((*GCREF).clone(), VecItemKind::Ref, 'r'),
+        ];
+        let mut seen = Vec::new();
+        for (item, kind, suffix) in cases {
+            assert_eq!(vec_item_kind_of(&item), Some(kind), "{}", item.short_name());
+            assert_eq!(kind.kind_char(), suffix);
+            if !seen.contains(&kind) {
+                seen.push(kind);
+            }
         }
-        let _keep = ann;
+        assert_eq!(seen.len(), VecItemKind::ALL.len());
     }
 
     /// A `GCREF` source copied into an `OBJECTPTR` header is its own
