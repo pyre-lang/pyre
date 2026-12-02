@@ -289,6 +289,11 @@ fn get_or_create_array_descr_with_full_id(
     // Packed `BhDescr::Array.type_id` is `cpu.arraydescrof`'s cache
     // key (`descr.py get_array_descr` `_cache_array[ARRAY]`). Dump
     // spelling is not that ARRAY and is not a second gccache slot.
+    // Consult `_cache_array` whenever the derived key is non-zero —
+    // dispatch may have interned under `array_type_id` with
+    // `packed_cache_key == 0`.
+    let cache_key =
+        majit_ir::descr::array_cache_key(packed_cache_key, key.array_type_id.as_deref(), type_id);
     if let Some(existing) = cache.get(&key) {
         debug_assert_eq!(
             load_is_acquire,
@@ -297,16 +302,16 @@ fn get_or_create_array_descr_with_full_id(
                 .is_some_and(|ad| ad.load_is_acquire()),
             "get_or_create_array_descr_with_full_id cache-hit: requested acquire must match the cached ARRAY"
         );
-        if packed_cache_key != 0 {
+        if cache_key != 0 {
             majit_ir::descr_registry::register_keyed_array(
-                majit_ir::descr::LLType::Array(packed_cache_key),
+                majit_ir::descr::LLType::Array(cache_key),
                 existing.clone(),
             );
         }
         return existing.clone();
     }
-    if packed_cache_key != 0 {
-        let gc_key = majit_ir::descr::LLType::Array(packed_cache_key);
+    if cache_key != 0 {
+        let gc_key = majit_ir::descr::LLType::Array(cache_key);
         if let Some(existing) = majit_ir::descr::gc_cache()
             .lock()
             ._cache_array
@@ -332,8 +337,8 @@ fn get_or_create_array_descr_with_full_id(
         }
     }
     let descr_id = alloc_array_descr_id();
-    // `array_type_id` Some → `LLType::Array(path_hash(atid))` cache
-    // slot (analyzer ↔ runtime convergence path).
+    // `array_type_id` Some → `LLType::Array(array_identity_hash(atid))`
+    // cache slot (analyzer ↔ runtime convergence path).
     // `array_type_id` None but `type_id != 0` → no codewriter
     // lltype-identity carrier but a stable GC-tid is available
     // (`make_array_descr_with_type` path).  Widening that tid to
@@ -348,8 +353,6 @@ fn get_or_create_array_descr_with_full_id(
     // Packed `BhDescr::Array.type_id` is the producer `cache_key`
     // (`cpu.arraydescrof` / `descr.py get_array_descr`). Dump spelling
     // is not a second `_cache_array` key.
-    let cache_key =
-        majit_ir::descr::array_cache_key(packed_cache_key, key.array_type_id.as_deref(), type_id);
     // `descr.py` ArrayDescr — a single flag-bearing descriptor.
     // The runtime mint produces the same `SimpleArrayDescr` the
     // analyzer / `make_descr_from_bh` path mints, stamping the
@@ -12906,6 +12909,45 @@ mod tests {
         );
     }
 
+    /// `descr.py get_call_descr` `RESULT_ERASED`: Address and Unsigned
+    /// share an IR `Type::Int` unsigned word and stay two descrs.
+    #[test]
+    fn make_call_descr_from_bh_keeps_address_and_unsigned_result_erased_apart() {
+        use majit_ir::EffectInfo;
+        use majit_jitcode::jitcode::{BhCallDescr, CallResultErasedKey};
+
+        let extra = EffectInfo::MOST_GENERAL;
+        let word = std::mem::size_of::<usize>();
+        let bh_u = BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'i',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Unsigned,
+            void_word_abi: false,
+            extra_info: extra.clone(),
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        };
+        let bh_a = BhCallDescr {
+            arg_classes: "i".to_string(),
+            result_type: 'i',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Address,
+            void_word_abi: false,
+            extra_info: extra,
+            translated_effect_info_id: None,
+            call_stub: std::sync::OnceLock::new(),
+        };
+        let u = make_call_descr_from_bh(&bh_u);
+        let a = make_call_descr_from_bh(&bh_a);
+        assert!(
+            !std::sync::Arc::ptr_eq(&u, &a),
+            "func_key keeps RESULT_ERASED so Address and Unsigned do not share a CallDescr"
+        );
+    }
+
     #[test]
     fn make_jit_w_long_calldescrs_intern() {
         let fits_a = make_jit_w_long_fits_int_calldescr();
@@ -13651,6 +13693,63 @@ mod tests {
                 .as_array_descr()
                 .expect("ArrayDescr")
                 .load_is_acquire()
+        );
+    }
+
+    /// Dispatch intern (`intern_bh_array_descr` / `intern_array_descr_with`)
+    /// then the runtime factory: `_cache_array` is consulted whenever
+    /// `array_cache_key(...) != 0`, including `packed_cache_key == 0`
+    /// with an `array_type_id`.
+    #[test]
+    fn dispatch_then_factory_share_array_descr_when_packed_key_is_zero() {
+        use majit_ir::descr::{ArrayFlag, SimpleArrayDescr, array_cache_key, gc_cache};
+        use majit_jitcode::jitcode::BhDescr;
+        use std::sync::Arc;
+
+        let item_size = 13;
+        let atid = majit_ir::descr::raw_carray_array_type_id(Type::Int, item_size, false);
+        let cache_key = array_cache_key(0, Some(atid.as_str()), 0);
+        assert_ne!(cache_key, 0);
+        let dispatched = {
+            let mut gc = gc_cache().lock();
+            gc.intern_array_descr_with(majit_ir::descr::LLType::Array(cache_key), false, || {
+                let mut ad = SimpleArrayDescr::with_flag(
+                    u32::MAX,
+                    0,
+                    item_size,
+                    0,
+                    Type::Int,
+                    ArrayFlag::Unsigned,
+                );
+                ad.set_is_gc_managed(false);
+                ad.set_cache_key(cache_key);
+                Arc::new(ad)
+            })
+        };
+        let factory = raw_carray_descr(Type::Int, item_size, false);
+        assert!(
+            Arc::ptr_eq(&dispatched, &factory),
+            "raw_carray_descr must reuse the dispatch-interned ARRAY"
+        );
+        let bridged = make_descr_from_bh(&BhDescr::Array {
+            base_size: 0,
+            itemsize: item_size,
+            len_offset: None,
+            type_id: 0,
+            gc_type_id: 0,
+            item_type: Type::Int,
+            is_array_of_pointers: false,
+            is_array_of_structs: false,
+            is_item_signed: false,
+            is_gc_managed: false,
+            ei_index: u32::MAX,
+            array_type_id: Some(atid),
+            interior_fields: Vec::new(),
+            load_is_acquire: false,
+        });
+        assert!(
+            Arc::ptr_eq(&dispatched, &bridged),
+            "make_descr_from_bh must reuse the dispatch-interned ARRAY"
         );
     }
 
@@ -20787,6 +20886,7 @@ pub fn make_call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> Desc
             bh.result_type,
             bh.result_signed,
             result_size,
+            bh.result_erased,
             &effect,
         );
         majit_ir::descr::gc_cache()

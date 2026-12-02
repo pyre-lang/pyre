@@ -916,6 +916,11 @@ fn make_call_descr_sized_with_cell(
         result_class,
         result_signed,
         result_size,
+        majit_ir::descr::CallResultErasedKey::from_ir_layout(
+            result_type,
+            result_signed,
+            result_size,
+        ),
         &effect_info,
     );
     let mut gc = majit_ir::descr::gc_cache().lock();

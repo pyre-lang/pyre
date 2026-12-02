@@ -1944,6 +1944,7 @@ impl CallDescriptor {
             self.result_type,
             self.result_signed,
             self.result_size,
+            self.result_erased,
             &effect,
         );
         majit_ir::descr::gc_cache()
@@ -2046,6 +2047,7 @@ mod call_descriptor_intern_tests {
                 descriptor.result_type,
                 descriptor.result_signed,
                 descriptor.result_size,
+                descriptor.result_erased,
                 cell,
             );
             let cached = majit_ir::descr::gc_cache()
@@ -2059,6 +2061,36 @@ mod call_descriptor_intern_tests {
                 "descr.py get_call_descr keeps the extrainfo object that is in the key"
             );
         }
+    }
+
+    /// `descr.py get_call_descr` `RESULT_ERASED`: Address and Unsigned
+    /// share an IR `Type::Int` unsigned word and stay two descrs.
+    #[test]
+    fn to_descr_ref_keeps_address_and_unsigned_result_erased_apart() {
+        let extra = EffectInfo::MOST_GENERAL;
+        let word = std::mem::size_of::<usize>();
+        let unsigned = CallDescriptor {
+            arg_classes: "i".to_string(),
+            result_type: 'i',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Unsigned,
+            extra_info: extra.clone(),
+        };
+        let address = CallDescriptor {
+            arg_classes: "i".to_string(),
+            result_type: 'i',
+            result_signed: false,
+            result_size: word,
+            result_erased: CallResultErasedKey::Address,
+            extra_info: extra,
+        };
+        let u = unsigned.to_descr_ref();
+        let a = address.to_descr_ref();
+        assert!(
+            !Arc::ptr_eq(&u, &a),
+            "func_key keeps RESULT_ERASED so Address and Unsigned do not share a CallDescr"
+        );
     }
 }
 

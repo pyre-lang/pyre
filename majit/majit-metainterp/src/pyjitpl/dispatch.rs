@@ -6827,31 +6827,37 @@ mod tests {
         assert!(Arc::ptr_eq(lendescr, &expected));
     }
 
-    #[cfg(not(debug_assertions))]
+    /// `descr.py get_array_descr` keys `_cache_array` on the enclosing
+    /// varsize STRUCT when the array is its inlined last field. Two
+    /// headers with the same `[*mut T; N]` items type are two ARRAY
+    /// identities, each with its own `base_size`.
     #[test]
-    fn intern_key_0_with_len_offset_keeps_a_lendescr() {
-        let descr = super::intern_bh_array_descr(
-            0,
-            0,
-            8,
-            8,
-            Some(0),
-            Type::Ref,
-            true,
-            false,
-            false,
-            false,
-            u32::MAX,
-            None,
-            false,
+    fn intern_bh_array_descr_keys_ptr_array_on_enclosing_struct() {
+        let intern = |atid: &str, base_size: usize| {
+            super::intern_bh_array_descr(
+                0,
+                0,
+                base_size,
+                8,
+                Some(0),
+                Type::Ref,
+                true,
+                false,
+                false,
+                false,
+                u32::MAX,
+                Some(atid),
+                false,
+            )
+        };
+        let a = intern("majit::item1_enclosing_header_a", 8);
+        let b = intern("majit::item1_enclosing_header_b", 24);
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "two enclosing STRUCTs with the same items type are two ArrayDescrs"
         );
-        let lendescr = descr
-            .as_any()
-            .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleArrayDescr>())
-            .expect("SimpleArrayDescr")
-            .lendescr
-            .as_ref();
-        assert!(lendescr.is_some());
+        assert_eq!(a.as_array_descr().expect("ArrayDescr").base_size(), 8);
+        assert_eq!(b.as_array_descr().expect("ArrayDescr").base_size(), 24);
     }
 
     #[test]

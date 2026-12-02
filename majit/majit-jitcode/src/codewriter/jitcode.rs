@@ -1826,41 +1826,7 @@ impl std::fmt::Display for SwitchDictDescr {
 /// `JitCode(AbstractDescr)`, `SwitchDictDescr`). pyre uses an enum to
 /// represent the same heterogeneous list, shared between the codewriter
 /// assembler and the metainterp blackhole.
-/// RPython `descr.py` `RESULT_ERASED` component of the call-descr cache
-/// key. The Rust port still collapses most low-level pointer shapes to
-/// `Type::Ref`, but the field is kept explicit so the descriptor table has the
-/// same structural slot as upstream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CallResultErasedKey {
-    Void,
-    Signed,
-    Unsigned,
-    SingleFloat,
-    Float,
-    SignedLongLong,
-    GcRef,
-    Address,
-}
-
-impl CallResultErasedKey {
-    pub fn from_ir_type(result_type: majit_ir::value::Type) -> Self {
-        Self::from_ir_layout(result_type, result_type == majit_ir::value::Type::Int, 8)
-    }
-
-    pub fn from_ir_layout(
-        result_type: majit_ir::value::Type,
-        result_signed: bool,
-        _result_size: usize,
-    ) -> Self {
-        match result_type {
-            majit_ir::value::Type::Void => Self::Void,
-            majit_ir::value::Type::Int if result_signed => Self::Signed,
-            majit_ir::value::Type::Int => Self::Unsigned,
-            majit_ir::value::Type::Ref => Self::GcRef,
-            majit_ir::value::Type::Float => Self::Float,
-        }
-    }
-}
+pub use majit_ir::descr::CallResultErasedKey;
 
 /// `descr.py CallDescr.create_call_stub` product: one monomorphic
 /// residual-call stub plus the bank mapping that places `args_i` /

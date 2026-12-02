@@ -420,23 +420,36 @@ pub fn register_virt_array_field<S, B: VirtArrayBacking>(
 /// `descr.py get_array_descr(gccache, ARRAY)` for a `VirtArray` backing.
 ///
 /// ARRAY identity is `type_name::<B>()` (`cpu.arraydescrof` keys on the
-/// ARRAY type). `nolength=true` matches `SimpleArrayDescr::new`
-/// (`lendescr` absent).
+/// ARRAY type). A GcArray is not `nolength`; `VirtArray<i64>` is Signed.
+/// The block is allocated off-collector (`alloc_block`), so the descr is
+/// not gc-managed (`ArrayPtrInfo::make_guards` must not emit
+/// `GUARD_GC_TYPE`).
 fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usize) -> DescrRef {
-    let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
-        std::any::type_name::<B>(),
-    ));
-    majit_ir::descr::gc_cache().lock().get_array_descr(
-        key,
-        B::ITEMS_OFFSET,
-        item_size,
-        majit_ir::descr::ArrayFlag::from_item_type(item_type, false),
-        item_type,
-        true,
-        0,
-        false,
-        '\x00',
-    )
+    let cache_key = majit_ir::descr::array_identity_hash(std::any::type_name::<B>());
+    let key = majit_ir::descr::LLType::Array(cache_key);
+    let (flag, concrete_type) = match item_type {
+        Type::Int => (majit_ir::descr::ArrayFlag::Signed, '\x00'),
+        Type::Float => (majit_ir::descr::ArrayFlag::Float, 'f'),
+        Type::Ref => (majit_ir::descr::ArrayFlag::Pointer, '\x00'),
+        Type::Void => (majit_ir::descr::ArrayFlag::Void, '\x00'),
+    };
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    let lendescr = gc.get_field_arraylen_descr(key.clone(), B::LENGTH_OFFSET);
+    gc.intern_array_descr_with(key, false, || {
+        let mut ad = majit_ir::descr::SimpleArrayDescr::with_flag(
+            u32::MAX,
+            B::ITEMS_OFFSET,
+            item_size,
+            majit_ir::descr::UNSET_GC_TYPE_ID,
+            item_type,
+            flag,
+        );
+        ad.lendescr = Some(lendescr);
+        ad.concrete_type = concrete_type;
+        ad.set_is_gc_managed(false);
+        ad.set_cache_key(cache_key);
+        std::sync::Arc::new(ad)
+    })
 }
 
 #[cfg(test)]
@@ -468,6 +481,38 @@ mod tests {
         // prefix reserves it, and zero because the block is allocated zeroed.
         let header = unsafe { *((field - BLOCK_HEADER) as *const u64) };
         assert_eq!(header, 0);
+    }
+
+    /// `incminimark.py init_gc_object` writes the tid only for a collector
+    /// allocation. `VirtArray::alloc_block` is `alloc_zeroed`, so the descr
+    /// is a raw CArray (`is_gc_managed=false`) and `GUARD_GC_TYPE` is not
+    /// emitted.
+    #[test]
+    fn virt_array_descr_is_not_gc_managed_like_a_raw_carray() {
+        #[repr(C)]
+        struct State {
+            regs: VirtArray<i64>,
+        }
+        let mut info = VirtualizableInfo::without_vable_token();
+        register_virt_array_field(
+            &mut info,
+            "regs",
+            Type::Int,
+            8,
+            std::mem::offset_of!(State, regs),
+            |s: &State| &s.regs,
+        );
+        let descr = info.array_descrs[0]
+            .as_array_descr()
+            .expect("an array descr");
+        assert!(
+            !descr.is_gc_managed(),
+            "off-GC VirtArray block: descr.py init_array_descr only stamps a gc ARRAY"
+        );
+        let array = VirtArray::filled(0i64, 1);
+        let field = unsafe { *(&array as *const VirtArray<i64> as *const usize) };
+        let header = unsafe { *((field - BLOCK_HEADER) as *const u64) };
+        assert_eq!(header, 0, "alloc_block leaves the GcHeader prefix zeroed");
     }
 
     #[test]
@@ -617,10 +662,10 @@ mod tests {
             key,
             VirtArray::<i64>::ITEMS_OFFSET,
             8,
-            majit_ir::descr::ArrayFlag::from_item_type(Type::Int, false),
+            majit_ir::descr::ArrayFlag::Signed,
             Type::Int,
-            true,
-            0,
+            false,
+            VirtArray::<i64>::LENGTH_OFFSET,
             false,
             '\x00',
         );
@@ -632,8 +677,12 @@ mod tests {
             .as_array_descr()
             .expect("an array descr");
         assert!(
-            descr.len_descr().is_none(),
-            "SimpleArrayDescr::new left lendescr absent; nolength=true preserves that"
+            descr.len_descr().is_some(),
+            "cpu.arraydescrof of a GcArray carries get_field_arraylen_descr"
+        );
+        assert!(
+            !descr.is_gc_managed(),
+            "VirtArray::alloc_block is off-collector; ArrayPtrInfo::make_guards must not GUARD_GC_TYPE"
         );
     }
 

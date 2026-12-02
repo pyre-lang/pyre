@@ -1746,7 +1746,7 @@ impl JitCodeBuilder {
         self.touch_reg(index_reg);
         self.touch_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int, true);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int);
         self.write_insn("getarrayitem_vable_i/ridd>i");
         self.push_reg_u8(vable_reg, "getarrayitem_vable_i base");
         self.push_reg_u8(index_reg, "getarrayitem_vable_i index");
@@ -1766,7 +1766,7 @@ impl JitCodeBuilder {
         self.touch_reg(index_reg);
         self.touch_ref_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("getarrayitem_vable_r/ridd>r");
         self.push_reg_u8(vable_reg, "getarrayitem_vable_r base");
         self.push_reg_u8(index_reg, "getarrayitem_vable_r index");
@@ -1790,7 +1790,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_ref_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("getarrayitem_vable_r/ridd>r");
         self.push_reg_u8(vable_reg, "getarrayitem_vable_r base");
         let idx_offset = self.code.len();
@@ -1817,7 +1817,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int, true);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int);
         self.write_insn("getarrayitem_vable_i/ridd>i");
         self.push_reg_u8(vable_reg, "getarrayitem_vable_i base");
         let idx_offset = self.code.len();
@@ -1840,7 +1840,7 @@ impl JitCodeBuilder {
         self.touch_reg(index_reg);
         self.touch_float_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float);
         self.write_insn("getarrayitem_vable_f/ridd>f");
         self.push_reg_u8(vable_reg, "getarrayitem_vable_f base");
         self.push_reg_u8(index_reg, "getarrayitem_vable_f index");
@@ -1863,7 +1863,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_float_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float);
         self.write_insn("getarrayitem_vable_f/ridd>f");
         self.push_reg_u8(vable_reg, "getarrayitem_vable_f base");
         let idx_offset = self.code.len();
@@ -1886,7 +1886,7 @@ impl JitCodeBuilder {
         self.touch_reg(index_reg);
         self.touch_reg(src);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int, true);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int);
         self.write_insn("setarrayitem_vable_i/riidd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_i base");
         self.push_reg_u8(index_reg, "setarrayitem_vable_i index");
@@ -1906,7 +1906,7 @@ impl JitCodeBuilder {
         self.touch_reg(index_reg);
         self.touch_ref_reg(src);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("setarrayitem_vable_r/rirdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_r base");
         self.push_reg_u8(index_reg, "setarrayitem_vable_r index");
@@ -1926,7 +1926,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(index_reg);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("setarrayitem_vable_r/rirdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_r base");
         self.push_reg_u8(index_reg, "setarrayitem_vable_r index");
@@ -1955,7 +1955,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_ref_reg(src);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("setarrayitem_vable_r/rirdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_r base");
         let idx_offset = self.code.len();
@@ -1981,7 +1981,7 @@ impl JitCodeBuilder {
         let const_idx_ref = self.add_const_r(src_value);
         self.touch_ref_reg(vable_reg);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("setarrayitem_vable_r/rirdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_r base");
         let idx_offset = self.code.len();
@@ -2011,7 +2011,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(index_reg);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int, true);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int);
         self.write_insn("setarrayitem_vable_i/riidd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_i base");
         self.push_reg_u8(index_reg, "setarrayitem_vable_i index");
@@ -2037,7 +2037,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(src);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int, true);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int);
         self.write_insn("setarrayitem_vable_i/riidd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_i base");
         let idx_offset = self.code.len();
@@ -2066,7 +2066,7 @@ impl JitCodeBuilder {
         let const_src_int = self.add_const_i(src_value);
         self.touch_ref_reg(vable_reg);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int, true);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Int);
         self.write_insn("setarrayitem_vable_i/riidd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_i base");
         let idx_offset = self.code.len();
@@ -2094,7 +2094,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(index_reg);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float);
         self.write_insn("setarrayitem_vable_f/rifdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_f base");
         self.push_reg_u8(index_reg, "setarrayitem_vable_f index");
@@ -2117,7 +2117,7 @@ impl JitCodeBuilder {
         self.touch_reg(index_reg);
         self.touch_float_reg(src);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float);
         self.write_insn("setarrayitem_vable_f/rifdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_f base");
         self.push_reg_u8(index_reg, "setarrayitem_vable_f index");
@@ -2140,7 +2140,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_float_reg(src);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float);
         self.write_insn("setarrayitem_vable_f/rifdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_f base");
         let idx_offset = self.code.len();
@@ -2169,7 +2169,7 @@ impl JitCodeBuilder {
         let const_src_float = self.add_const_f(src_value);
         self.touch_ref_reg(vable_reg);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Float);
         self.write_insn("setarrayitem_vable_f/rifdd");
         self.push_reg_u8(vable_reg, "setarrayitem_vable_f base");
         let idx_offset = self.code.len();
@@ -2188,7 +2188,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("arraylen_vable/rdd>i");
         self.push_reg_u8(vable_reg, "arraylen_vable base");
         self.push_u16(field_descr);
@@ -2209,7 +2209,7 @@ impl JitCodeBuilder {
         self.touch_ref_reg(vable_reg);
         self.touch_reg(dest);
         let field_descr = self.add_vable_array_field_descr(array_idx);
-        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref, false);
+        let array_descr = self.add_vable_array_descr(majit_ir::value::Type::Ref);
         self.write_insn("arraybase_vable/rdd>i");
         self.push_reg_u8(vable_reg, "arraybase_vable base");
         self.push_u16(field_descr);
@@ -2642,8 +2642,10 @@ impl JitCodeBuilder {
     /// declared, the read keeps the `len > index` bound the optimizer narrows
     /// on a constant index (`heap.py:676 getlenbound().make_gt_const(index)`).
     ///
-    /// `array_type_id` is the items field's Rust type (`cpu.arraydescrof`
-    /// keys on the ARRAY). Deduped structurally by `add_bh_descr`.
+    /// `array_type_id` is the enclosing varsize STRUCT (`descr.py`
+    /// `get_array_descr` keys `_cache_array` on `ARRAY_OR_STRUCT`; an
+    /// inlined last field uses that STRUCT). Deduped structurally by
+    /// `add_bh_descr`.
     pub fn add_ptr_array_descr(
         &mut self,
         base_size: usize,
@@ -6544,21 +6546,32 @@ impl JitCodeBuilder {
         })
     }
 
-    fn add_vable_array_descr(
-        &mut self,
-        item_type: majit_ir::value::Type,
-        is_item_signed: bool,
-    ) -> u16 {
+    fn add_vable_array_descr(&mut self, item_type: majit_ir::value::Type) -> u16 {
+        // `cpu.arraydescrof(getattr(VTYPE, name).TO)` — ARRAY identity is
+        // the backing type `intern_virt_array_descr` /
+        // `vable_interned_array_descr_tokens` hash. Int/float blocks are
+        // `VirtArray<T>` allocated off-GC (`virt_array.rs alloc_block`);
+        // Ref items are `object_array::FixedObjectArray` (`bookkeeper.rs`
+        // `items_root`). A GcArray is not `nolength`.
+        let (base_size, array_type_id, is_gc_managed) = match item_type {
+            majit_ir::value::Type::Ref => (
+                std::mem::size_of::<usize>(),
+                "object_array::FixedObjectArray",
+                true,
+            ),
+            majit_ir::value::Type::Float => (
+                crate::virt_array::VirtArray::<f64>::ITEMS_OFFSET,
+                ::std::any::type_name::<crate::virt_array::VirtArray<f64>>(),
+                false,
+            ),
+            majit_ir::value::Type::Int | majit_ir::value::Type::Void => (
+                crate::virt_array::VirtArray::<i64>::ITEMS_OFFSET,
+                ::std::any::type_name::<crate::virt_array::VirtArray<i64>>(),
+                false,
+            ),
+        };
         self.add_bh_descr(CanonicalBhDescr::Array {
-            // `Ptr(GcArray)` after `make_sure_not_resized`: length at 0,
-            // items at the payload offset. Ref items sit at the target
-            // word (`FixedObjectArray`). Int/float items sit at
-            // `VirtArray::<i64>::ITEMS_OFFSET` (element-aligned past the
-            // length word — 8 on every target, including wasm32).
-            base_size: match item_type {
-                majit_ir::value::Type::Ref => std::mem::size_of::<usize>(),
-                _ => crate::virt_array::VirtArray::<i64>::ITEMS_OFFSET,
-            },
+            base_size,
             // A `[ref; virt]` array's runtime twin reads its item size from
             // `pyre_object::ITEMS_BLOCK_TOKEN`
             // (`pyre-jit-trace virtualizable_gen.rs`), which is
@@ -6572,16 +6585,11 @@ impl JitCodeBuilder {
             item_type,
             is_array_of_pointers: matches!(item_type, majit_ir::value::Type::Ref),
             is_array_of_structs: false,
-            is_item_signed,
+            is_item_signed: matches!(item_type, majit_ir::value::Type::Int),
             ei_index: u32::MAX,
-            // vable array slots are per-vinfo with no source-level
-            // ARRAY type spelling; distinct slots are disambiguated by
-            // the parent `VableArray { index }` variant.
-            array_type_id: None,
+            array_type_id: Some(array_type_id.to_string()),
             interior_fields: Vec::new(),
-            // Virtualizable frame array slots keep the existing
-            // GUARD_GC_TYPE behavior.
-            is_gc_managed: true,
+            is_gc_managed,
             load_is_acquire: false,
         })
     }
@@ -9148,6 +9156,69 @@ mod tests {
                 assert_eq!(array_type_id.as_deref(), Some("test::PtrArrayItems"));
             }
             other => panic!("expected Array descr, got {other:?}"),
+        }
+    }
+
+    /// Every `add_*_array_descr` producer stamps an ARRAY identity
+    /// (`descr.py get_array_descr` `_cache_array[ARRAY_OR_STRUCT]`).
+    #[test]
+    fn add_array_descr_producers_stamp_a_nonzero_cache_key() {
+        fn cache_key_of(bh: &CanonicalBhDescr) -> u64 {
+            match bh {
+                CanonicalBhDescr::Array {
+                    type_id,
+                    gc_type_id,
+                    array_type_id,
+                    ..
+                } => majit_ir::descr::array_cache_key(
+                    *type_id,
+                    array_type_id.as_deref(),
+                    *gc_type_id,
+                ),
+                other => panic!("expected Array descr, got {other:?}"),
+            }
+        }
+        fn assert_producer_key(name: &str, idx: u16, builder: JitCodeBuilder) {
+            let key = cache_key_of(
+                builder.finish().exec.descrs[idx as usize]
+                    .as_bh_descr()
+                    .expect("Array descr"),
+            );
+            assert_ne!(key, 0, "{name} array_cache_key");
+        }
+
+        let mut ptr = JitCodeBuilder::new();
+        let ptr_idx = ptr.add_ptr_array_descr(8, Some(0), "test::ProducerPtrHeader");
+        assert_producer_key("add_ptr_array_descr", ptr_idx, ptr);
+
+        let mut raw = JitCodeBuilder::new();
+        let raw_idx = raw.add_raw_int_array_descr(8);
+        assert_producer_key("add_raw_int_array_descr", raw_idx, raw);
+
+        let mut raw_s = JitCodeBuilder::new();
+        let raw_s_idx = raw_s.add_raw_int_array_descr_signed(8, true);
+        assert_producer_key("add_raw_int_array_descr_signed", raw_s_idx, raw_s);
+
+        let mut raw_f = JitCodeBuilder::new();
+        let raw_f_idx = raw_f.add_raw_float_array_descr();
+        assert_producer_key("add_raw_float_array_descr", raw_f_idx, raw_f);
+
+        let mut gc = JitCodeBuilder::new();
+        let gc_idx = gc.add_gc_varsize_array_descr(8, 0, 8, false, true, 0xA11A, 11);
+        assert_producer_key("add_gc_varsize_array_descr", gc_idx, gc);
+
+        let mut gcf = JitCodeBuilder::new();
+        let gcf_idx = gcf.add_gc_varsize_float_array_descr(8, 0, 0xB22B, 12);
+        assert_producer_key("add_gc_varsize_float_array_descr", gcf_idx, gcf);
+
+        for (name, item) in [
+            ("add_vable_array_descr Int", majit_ir::value::Type::Int),
+            ("add_vable_array_descr Float", majit_ir::value::Type::Float),
+            ("add_vable_array_descr Ref", majit_ir::value::Type::Ref),
+        ] {
+            let mut vable = JitCodeBuilder::new();
+            let idx = vable.add_vable_array_descr(item);
+            assert_producer_key(name, idx, vable);
         }
     }
 
