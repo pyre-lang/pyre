@@ -1,9 +1,4 @@
 # pyre-check: max-pypy-ratio=11
-# pyre-check: jitstats-band=guard_failures=24
-# guard_failures follows the minor-collection schedule: 600 on darwin arm64 at
-# check.py's 4MB PYPY_GC_NURSERY pin (5/5 runs), 616 at PYPY_GC_NURSERY=4536K
-# and 619 at 4539K, with 4 loops / 2 bridges unchanged. CI macos-latest
-# cranelift reads 616 and ubuntu cranelift 619 at the same pin.
 # ubuntu dynasm 3.9x, cranelift 9.3x; floor 2.75x.
 # A frame that catches an exception a residual call raised contributes its own
 # traceback node, including once its `except` is reached from inside its own
@@ -55,6 +50,15 @@ def bad_convert(s):
         return names(e.__traceback__)
 
 
+# names() is entered with tracebacks of two frames, so its trace's
+# `guard_value` on the frame's code object fails on every call for the other
+# one until a bridge is attached. That failure counter is keyed on the failing
+# value, the code object's address. A code object still in the nursery moves at
+# the next minor collection and restarts the count under a new key, so
+# guard_failures followed the collection schedule: 600 at a 4096K nursery, 650
+# at 4600K, 746 at 4700K, 874 at 4800K. Allocating past the nursery here ages
+# every code object before the loop runs; the count is then 600 from 1M to 16M.
+list(map(list, [(None,) * 500] * 4000))
 d = {}
 seq = []
 key_shapes = set()
