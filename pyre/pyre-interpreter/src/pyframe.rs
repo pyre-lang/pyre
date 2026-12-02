@@ -2129,6 +2129,11 @@ impl FrameBox {
     /// GC hook is installed (bootstrap, unit tests).  Nothing is collected in
     /// that window, so a frame allocated here is never swept and never
     /// moves.
+    ///
+    /// `dont_look_inside` because this is the host allocation for that
+    /// pre-hook window, which has no traced counterpart
+    /// (`space.createframe` is the only frame birth the JIT sees).
+    #[majit_macros::dont_look_inside]
     fn new_boxed(frame: PyFrame) -> Self {
         let raw = Box::into_raw(Box::new(GcFramePrefix {
             gc_header: 0,
