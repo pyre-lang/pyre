@@ -373,7 +373,8 @@ fn acquire(
         },
         w_obj,
         reload(0),
-        pyre_object::gc_roots::shadow_stack_get(cpy_buffer_slot),
+        WindowOwner::CPyBuffer(pyre_object::gc_roots::shadow_stack_get(cpy_buffer_slot)
+            as *mut pyre_object::cpybuffer::CPyBufferCarrier),
     );
     fq_register_finalizer(pyre_object::gc_roots::shadow_stack_get(cpy_buffer_slot));
     let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
@@ -398,6 +399,14 @@ struct Geometry {
     suboffsets: Vec<i64>,
 }
 
+/// Owner of the byte window `carrier_for` builds.
+enum WindowOwner {
+    /// A Python exporter (`Buffer::External`).
+    External(PyObjectRef),
+    /// `pypy.module.cpyext.buffer.CPyBuffer`.
+    CPyBuffer(*mut pyre_object::cpybuffer::CPyBufferCarrier),
+}
+
 /// The view a filled `Py_buffer`'s geometry describes.
 ///
 /// A one-dimensional export stepping by `itemsize` over exactly its own
@@ -408,9 +417,8 @@ fn carrier_for(
     geometry: Geometry,
     w_obj: PyObjectRef,
     w_fmt: PyObjectRef,
-    w_cpy_buffer: PyObjectRef,
+    owner: WindowOwner,
 ) -> pyre_object::bufferview::BufferView {
-    use pyre_object::buffer::Buffer;
     use pyre_object::bufferview::BufferView;
     let Geometry {
         address,
@@ -428,12 +436,7 @@ fn carrier_for(
         && shape.first().copied().unwrap_or(0) * itemsize == length
     {
         return BufferView::Raw {
-            backing: Buffer::External {
-                w_obj: w_cpy_buffer,
-                address,
-                size: length.max(0) as usize,
-                readonly,
-            },
+            backing: window_backing(owner, address, length.max(0) as usize, readonly),
             w_obj,
             w_fmt,
             itemsize,
@@ -460,12 +463,12 @@ fn carrier_for(
         (_, None) => pyre_object::bufferview::addressable_window(&shape, &strides, itemsize),
     };
     BufferView::CBuffer {
-        backing: Buffer::External {
-            w_obj: w_cpy_buffer,
-            address: (address as isize + low as isize) as usize,
-            size: (high - low).max(0) as usize,
+        backing: window_backing(
+            owner,
+            (address as isize + low as isize) as usize,
+            (high - low).max(0) as usize,
             readonly,
-        },
+        ),
         w_obj,
         w_fmt,
         itemsize,
@@ -475,6 +478,28 @@ fn carrier_for(
         shape,
         strides,
         suboffsets,
+    }
+}
+
+fn window_backing(
+    owner: WindowOwner,
+    address: usize,
+    size: usize,
+    readonly: bool,
+) -> pyre_object::buffer::Buffer {
+    match owner {
+        WindowOwner::CPyBuffer(carrier) => pyre_object::buffer::Buffer::CPyBuffer {
+            carrier,
+            address,
+            size,
+            readonly,
+        },
+        WindowOwner::External(w_obj) => pyre_object::buffer::Buffer::External {
+            w_obj,
+            address,
+            size,
+            readonly,
+        },
     }
 }
 
@@ -1627,7 +1652,7 @@ fn unowned_view_nd(geometry: Geometry, format: &str) -> PyObjectRef {
         geometry,
         w_obj,
         pyre_object::gc_roots::shadow_stack_get(fmt_slot),
-        w_obj,
+        WindowOwner::External(w_obj),
     );
     unsafe {
         pyre_object::memoryview::w_memoryview_set_view(
