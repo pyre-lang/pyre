@@ -2025,13 +2025,12 @@ impl FrameBox {
         ];
         if unscanned_debugdata {
             let debug = unsafe { &*frame.debugdata };
-            published[FRAME_BOX_DEBUG_INPUT..].copy_from_slice(&[
-                debug.w_globals,
-                debug.w_locals,
-                debug.w_extra_locals,
-                debug.w_f_trace,
-                debug.hidden_operationerr,
-            ]);
+            // Scalar stores: `[T; N]` RangeFrom `index_mut` has no lltype spelling.
+            published[FRAME_BOX_DEBUG_INPUT] = debug.w_globals;
+            published[FRAME_BOX_DEBUG_INPUT + 1] = debug.w_locals;
+            published[FRAME_BOX_DEBUG_INPUT + 2] = debug.w_extra_locals;
+            published[FRAME_BOX_DEBUG_INPUT + 3] = debug.w_f_trace;
+            published[FRAME_BOX_DEBUG_INPUT + 4] = debug.hidden_operationerr;
         }
         let published: &[pyre_object::PyObjectRef] = if unscanned_debugdata {
             &published
