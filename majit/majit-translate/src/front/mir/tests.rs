@@ -33085,6 +33085,157 @@ fn u32_try_from_i64_declines_on_32bit_pointer() {
     );
 }
 
+/// `usize::try_from(i16)` through `ptr_try_from_impls` is the signed-nonneg
+/// gate: `int_lt(x, 0)` (`rarithmetic.py` `r_uint`).
+#[test]
+fn usize_try_from_i16_sign_checks_with_int_lt() {
+    let i16_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I16"}}});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let llbc = int_try_from_call_fixture_at_pointer_size(
+        "usize_from_i16",
+        &[
+            "core",
+            "convert",
+            "num",
+            "ptr_try_from_impls",
+            "<Impl>",
+            "try_from",
+        ],
+        i16_ty,
+        usize_ty,
+        8,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "usize_from_i16")
+        .expect("lower usize::try_from(i16)");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "usize::try_from(i16) must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "lt")),
+        "narrower signed-to-usize conversion is int_lt; ops={ops:?}"
+    );
+}
+
+/// On a four-byte target `isize::try_from(i64)` is the same
+/// `i32::MIN..=i32::MAX` check.
+#[test]
+fn isize_try_from_i64_bounds_check_on_32bit_pointer() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let llbc = int_try_from_call_fixture_at_pointer_size(
+        "isize_from_i64",
+        &[
+            "core",
+            "convert",
+            "num",
+            "ptr_try_from_impls",
+            "<Impl>",
+            "try_from",
+        ],
+        i64_ty,
+        isize_ty,
+        4,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "isize_from_i64")
+        .expect("lower isize::try_from(i64) on 32-bit");
+    let residuals = try_from_residual_paths(&graph);
+    assert!(
+        residuals.is_empty(),
+        "32-bit isize::try_from(i64) must not remain an opaque core call: {residuals:?}"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::from(i32::MIN))),
+        "isize lower bound is ConstInt(i32::MIN); ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::from(i32::MAX))),
+        "isize upper bound is ConstInt(i32::MAX); ops={ops:?}"
+    );
+}
+
+/// `unicode_error_index_w` stores a Unicode error bound as `Py_ssize_t`
+/// (`isize::try_from(i64)`). The opaque core `TryFrom` shell must not
+/// survive as a residual that poisons every caller through the annotator's
+/// lazy-failure cache.
+#[test]
+#[ignore]
+fn unicode_error_index_w_lowers_i64_to_isize_try_from() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::builtins::unicode_error_index_w",
+    )
+    .expect("lower builtins::unicode_error_index_w");
+    let residuals: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments
+                .iter()
+                .any(|segment| segment == "ptr_try_from_impls") =>
+            {
+                Some(segments.join("::"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residuals.is_empty(),
+        "i64-to-isize conversion must not leave an opaque core call: {residuals:?}"
+    );
+}
+
+/// `mark_lines` indexes the line table with `usize::try_from(ar_start / 2)`
+/// (`ar_start: i32`). The opaque core `TryFrom` shell must decompose to
+/// the signed-nonneg gate rather than residualize.
+#[test]
+#[ignore]
+fn mark_lines_lowers_i32_to_usize_try_from() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "pyre_interpreter::pyframe::mark_lines")
+        .expect("lower pyframe::mark_lines");
+    let residuals: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments
+                .iter()
+                .any(|segment| segment == "ptr_try_from_impls") =>
+            {
+                Some(segments.join("::"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residuals.is_empty(),
+        "i32-to-usize conversion must not leave an opaque core call: {residuals:?}"
+    );
+}
+
 /// `complex_val` returns the RPython spelling of an optional pair.  The
 /// arithmetic helpers call `unwrap` only after their numeric dispatch has
 /// established the value is present. The extracted core body is a regular

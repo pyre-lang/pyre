@@ -1486,28 +1486,6 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
-    /// Lower Rust's checked integer-to-`usize` shell to the same primitive
-    /// comparisons and cast operations RPython emits for integer reprs.
-    ///
-    /// The infallible `usize::try_from(<u8|u16|u32>)`
-    /// (`core::convert::num::ptr_try_from_impls::<Impl>::try_from`,
-    /// Opaque in the LLBC like every core fn) to its decomposed
-    /// always-`Ok` shape: `__discriminant = 0` (`Result`'s `Ok` tag)
-    /// and `__pos_0 = arg` (the widening is an identity on the i64
-    /// carrier).  Upstream `rarithmetic.py widen` performs
-    /// the same smaller-than-word unsigned → Signed widening as a
-    /// no-op; pyre spells it `usize::try_from(x).expect(..)`
-    /// (`pyopcode.rs` `u32_as_usize` / `raise_kind_as_usize`), whose
-    /// `Err` arm is statically dead for the `U8`/`U16`/`U32` sources
-    /// filtered on below — narrower than `usize` on every target pyre
-    /// builds for, wasm32 included.  A same-width signed source (`isize`, or
-    /// `i64` in a 64-bit LLBC corpus) is fallible only for negative values.
-    /// Preserve Rust's observable `Result` branch as a runtime tag and cast
-    /// its success payload with RPython's `cast_int_to_uint` spelling
-    /// (`rint.py __extend__`).  The cast is total and may run eagerly on the Err
-    /// arm because that payload is dead there.  Fixed-width `i64` is admitted
-    /// only when Charon's target metadata proves an eight-byte pointer; wider
-    /// signed sources on a narrower target remain fail-closed.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -1803,9 +1781,10 @@ impl<'a> Lowering<'a> {
     /// `__discriminant = 0` and `__pos_0 = arg`. Upstream
     /// `rarithmetic.py widen` is the same no-op on the word carrier.
     ///
-    /// Same-width signed↔unsigned pairs, and `usize::try_from(i32)`
-    /// (negative fails; every non-negative `i32` fits), keep Rust's
-    /// observable `Result` as a runtime tag via
+    /// Same-width signed↔unsigned pairs, and `usize::try_from(<i8|i16|i32>)`
+    /// (narrower signed sources, sign-extended in the Signed carrier;
+    /// `value < 0` is the complete overflow predicate, `rarithmetic.py`
+    /// `r_uint`), keep Rust's observable `Result` as a runtime tag via
     /// [`Self::emit_sign_bit_try_from_result`].
     #[expect(
         clippy::too_many_arguments,
@@ -1873,7 +1852,8 @@ impl<'a> Lowering<'a> {
             infallible_same_word || (src_is_small_uint && dst_unsigned == Some("Usize"));
         let sign_bit = match (src_signed, dst_unsigned, src_unsigned, dst_signed) {
             (Some(src), Some(dst), _, _) => {
-                self.try_from_same_width_sign_pair(src, dst) || (src == "I32" && dst == "Usize")
+                self.try_from_same_width_sign_pair(src, dst)
+                    || (matches!(src, "I8" | "I16" | "I32") && dst == "Usize")
             }
             (_, _, Some(src), Some(dst)) => self.try_from_same_width_sign_pair(dst, src),
             _ => false,
@@ -2003,9 +1983,10 @@ impl<'a> Lowering<'a> {
     /// (`w_range_iter` one-past bound) uses `longlongmask`
     /// (`rbuiltin.py` `rarith_longlongmask`) so the Ok payload is the
     /// 64-bit signed word. `u32::try_from(i64)` is the unsigned sibling:
-    /// `0 <= value <= u32::MAX`, then `r_uint` (`rarithmetic.py`). Other
-    /// source/destination pairs stay residual until their own bounds and
-    /// signedness rules are ported.
+    /// `0 <= value <= u32::MAX`, then `r_uint` (`rarithmetic.py`). On a
+    /// four-byte target `isize::try_from(i64)` is the same
+    /// `i32::MIN..=i32::MAX` check. Other source/destination pairs stay
+    /// residual until their own bounds and signedness rules are ported.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -2021,7 +2002,7 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if crate::front::mir::num_impl_method_leaf(segments) != Some("try_from") {
+        if !Self::int_try_from_callee_path(segments) {
             return Ok(false);
         }
         let [arg] = args else {
@@ -2063,7 +2044,10 @@ impl<'a> Lowering<'a> {
         let i64_to_u32 = matches!(src_atom, "I64" | "Isize")
             && dst_unsigned == Some("U32")
             && self.try_from_pointer_word_is_64();
-        if !i128_to_i64 && !i64_to_i32 && !i64_to_u32 {
+        let i64_to_isize_narrow = src_atom == "I64"
+            && dst_signed == Some("Isize")
+            && self.llbc.target_pointer_size() == Some(4);
+        if !i128_to_i64 && !i64_to_i32 && !i64_to_u32 && !i64_to_isize_narrow {
             return Ok(false);
         }
         let result_ty = if self.tyref_adt_def_id(dest_ty).is_some() {
