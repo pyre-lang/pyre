@@ -221,6 +221,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `rlib/cache.py Cache.getorbuild`). Computed once with
     /// `dont_look_inside` from the same harvest.
     pub(in crate::front::mir) specialize_memo: &'a std::collections::HashSet<String>,
+    /// Harvested `_jit_*_` / `_elidable_function_` tokens
+    /// (`llbc_hints::fun_decl_hint_keys`). `fun_decl_is_looked_inside`
+    /// reads this bag so the caller-side STR type matches the callee stamp.
+    pub(in crate::front::mir) func_hints: &'a std::collections::HashMap<String, Vec<String>>,
+
     /// Membership of FunDecl paths that carry an `oopspec:` marker:
     /// this artefact's marker consts, and the program-wide harvested set.
     /// Residual `&Scalar` spills skip those callees: `jtransform.py`
@@ -1550,6 +1555,13 @@ fn empty_program_oopspec() -> &'static std::collections::HashSet<String> {
     super::empty_hint_set()
 }
 
+#[cfg(test)]
+fn empty_func_hints() -> &'static std::collections::HashMap<String, Vec<String>> {
+    static EMPTY: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(std::collections::HashMap::new)
+}
+
 fn atomic_shadow_is_parent_slot(shadows: &[AtomicShadow], slot: usize) -> bool {
     shadows.iter().any(|shadow| shadow.parent == Some(slot))
 }
@@ -1727,6 +1739,7 @@ impl<'a> Lowering<'a> {
             self_dont_look_inside,
             keep_zst_self,
             empty_program_oopspec(),
+            empty_func_hints(),
             None,
             None,
         )
@@ -1751,6 +1764,7 @@ impl<'a> Lowering<'a> {
         self_dont_look_inside: bool,
         keep_zst_self: bool,
         program_oopspec: &'a std::collections::HashSet<String>,
+        func_hints: &'a std::collections::HashMap<String, Vec<String>>,
         value_type_by_id: Option<&'a std::cell::RefCell<Vec<Option<ValueType>>>>,
         struct_fields: Option<&'a crate::front::semantic::StructFieldRegistry>,
     ) -> Result<Self, LowerError> {
@@ -2487,6 +2501,7 @@ impl<'a> Lowering<'a> {
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
             dont_look_inside,
             specialize_memo,
+            func_hints,
             oopspec_fns,
             tombstoned_leaves,
             gc_struct_ids,

@@ -17491,6 +17491,46 @@ pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     string_return_is_ll_str(llbc, fd, None)
 }
 
+/// Harvested `_jit_*_` / `_elidable_function_` tokens for one FunDecl
+/// (`llbc_hints::fun_decl_hint_keys`).
+fn fun_decl_hint_tokens<'a>(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    func_hints: &'a std::collections::HashMap<String, Vec<String>>,
+) -> &'a [String] {
+    for key in crate::front::llbc_hints::fun_decl_hint_keys(llbc, fd) {
+        if let Some(hints) = func_hints.get(&key) {
+            return hints.as_slice();
+        }
+    }
+    &[]
+}
+
+/// Whether the JIT enters this FunDecl: the one `policy.py`
+/// `JitPolicy.look_inside_graph` / `_reject_function` predicate the
+/// callee stamp, caller-side result type, and transitive
+/// `call_str_class` share. Elidable, `dont_look_inside`, and a reachable
+/// back-edge without `unroll_safe` / `look_inside_iff` are opaque here;
+/// unsupported variable types and `look_inside_function` still need a
+/// `FunctionGraph`.
+pub(in crate::front::mir) fn fun_decl_is_looked_inside(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    func_hints: &std::collections::HashMap<String, Vec<String>>,
+) -> bool {
+    let hints = fun_decl_hint_tokens(llbc, fd, func_hints);
+    let has_backedge = fd
+        .unstructured_transient()
+        .is_some_and(|body| unstructured_has_backedge(llbc, &body));
+    crate::codewriter::policy::looked_inside_from_mir_facts(
+        fd.has_unstructured_body(),
+        crate::codewriter::policy::jit_look_inside_from_hint_tokens(hints),
+        hints.iter().any(|h| h == "elidable"),
+        has_backedge,
+        hints.iter().any(|h| h == "unroll_safe"),
+    )
+}
+
 /// Looked-inside identity: the body would yield `Ptr(STR)`, and the
 /// callee is entered (`policy.py` `look_inside_graph` /
 /// `_reject_function`). A residual native still returns rust-heap
@@ -17502,16 +17542,16 @@ pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
 pub(in crate::front::mir) fn fun_decl_looked_inside_string_return_is_ll_str(
     llbc: &Llbc,
     fd: &FunDecl,
-    dont_look_inside: &std::collections::HashSet<String>,
+    func_hints: &std::collections::HashMap<String, Vec<String>>,
 ) -> bool {
-    !fun_decl_is_residual(llbc, fd, dont_look_inside)
-        && string_return_is_ll_str(llbc, fd, Some(dont_look_inside))
+    fun_decl_is_looked_inside(llbc, fd, func_hints)
+        && string_return_is_ll_str(llbc, fd, Some(func_hints))
 }
 
 fn string_return_is_ll_str(
     llbc: &Llbc,
     fd: &FunDecl,
-    dont_look_inside: Option<&std::collections::HashSet<String>>,
+    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> bool {
     if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
         return false;
@@ -17520,7 +17560,7 @@ fn string_return_is_ll_str(
         return false;
     }
     matches!(
-        string_return_class_of(llbc, fd.def_id, dont_look_inside),
+        string_return_class_of(llbc, fd.def_id, func_hints),
         StrReturnClass::Str
     )
 }
@@ -17532,9 +17572,9 @@ fn string_return_is_ll_str(
 fn string_return_class_of(
     llbc: &Llbc,
     start_id: u64,
-    dont_look_inside: Option<&std::collections::HashSet<String>>,
+    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> StrReturnClass {
-    let worklist = string_return_closure(llbc, start_id, dont_look_inside);
+    let worklist = string_return_closure(llbc, start_id, func_hints);
     if worklist.is_empty() {
         return StrReturnClass::Uninit;
     }
@@ -17549,7 +17589,7 @@ fn string_return_class_of(
             let Some(fd) = llbc.fn_by_id(id) else {
                 continue;
             };
-            let next = string_return_class_in_body(llbc, fd, &classes, dont_look_inside);
+            let next = string_return_class_in_body(llbc, fd, &classes, func_hints);
             if classes.get(&id).copied() != Some(next) {
                 classes.insert(id, next);
                 changed = true;
@@ -17568,7 +17608,7 @@ fn string_return_class_of(
 fn string_return_closure(
     llbc: &Llbc,
     start_id: u64,
-    dont_look_inside: Option<&std::collections::HashSet<String>>,
+    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> Vec<u64> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -17586,7 +17626,8 @@ fn string_return_closure(
         if !fd.has_unstructured_body() {
             continue;
         }
-        if dont_look_inside.is_some_and(|set| id != start_id && fun_decl_is_residual(llbc, fd, set))
+        if func_hints
+            .is_some_and(|hints| id != start_id && !fun_decl_is_looked_inside(llbc, fd, hints))
         {
             continue;
         }
@@ -17621,7 +17662,7 @@ fn string_return_class_in_body(
     llbc: &Llbc,
     fd: &FunDecl,
     classes: &std::collections::HashMap<u64, StrReturnClass>,
-    dont_look_inside: Option<&std::collections::HashSet<String>>,
+    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> StrReturnClass {
     let Some(body) = fd.unstructured_transient() else {
         return StrReturnClass::Uninit;
@@ -17647,6 +17688,12 @@ fn string_return_class_in_body(
     let mut work = vec![0usize];
     let mut queued = vec![false; n_blocks];
     queued[0] = true;
+    // `annrpython.py` `RPythonAnnotator.addpendingblock` schedules a
+    // block on first reach (`block not in self.annotated`) even when
+    // the incoming cells are still `s_ImpossibleValue`. Lattice change
+    // is a later reflow, not the first visit.
+    let mut visited = vec![false; n_blocks];
+    visited[0] = true;
     let mut return_class = StrReturnClass::Uninit;
     while let Some(bb) = work.pop() {
         queued[bb] = false;
@@ -17677,7 +17724,7 @@ fn string_return_class_in_body(
         };
         match term {
             TermKind::Call { call, .. } => {
-                let class = call_str_class(llbc, call, classes, dont_look_inside);
+                let class = call_str_class(llbc, call, classes, func_hints);
                 assign_str_class(&call.dest, class, &mut state);
             }
             TermKind::Return => {
@@ -17700,7 +17747,11 @@ fn string_return_class_in_body(
                     changed = true;
                 }
             }
-            if changed && !queued[succ] {
+            let first = !visited[succ];
+            if first {
+                visited[succ] = true;
+            }
+            if (first || changed) && !queued[succ] {
                 queued[succ] = true;
                 work.push(succ);
             }
@@ -17777,7 +17828,7 @@ fn call_str_class(
     llbc: &Llbc,
     call: &CallPayload,
     classes: &std::collections::HashMap<u64, StrReturnClass>,
-    dont_look_inside: Option<&std::collections::HashSet<String>>,
+    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> StrReturnClass {
     // Opaque `ToString::to_string` of already-STR is a STR source even
     // though the FunDecl has no body (`rstr.py` `AbstractStringRepr.ll_str`).
@@ -17793,9 +17844,9 @@ fn call_str_class(
     let Some(id) = regular_call_fun_decl_id(&reg.kind) else {
         return StrReturnClass::NotStr;
     };
-    if let Some(set) = dont_look_inside
+    if let Some(hints) = func_hints
         && let Some(callee) = llbc.fn_by_id(id)
-        && fun_decl_is_residual(llbc, callee, set)
+        && !fun_decl_is_looked_inside(llbc, callee, hints)
     {
         return StrReturnClass::NotStr;
     }
