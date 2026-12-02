@@ -51,9 +51,11 @@ type InteriorColumn = Vec<(u32, SlotRepr)>;
 /// How a call-returned `&T` / `&mut T` of a primitive is represented.
 /// Decided at the Call dest (`dest_scalar_address_kind`, the dest-local
 /// primitive case of `call_result_through_ptr_word`); copies and
-/// `q = &*p` inherit it (`InteriorPtrRepr.convert_from_to` returns `v`).
-/// A lowerable shared `&T` is not a ScalarAddress: the dest is `One`
-/// (the field word itself).
+/// `q = &mut *p` inherit it (`InteriorPtrRepr.convert_from_to` returns
+/// `v`). `q = &*p` of a ScalarAddress is the pointee
+/// (`InteriorPtrRepr.rtype_getattr`): a lowerable shared `&T` argument
+/// is the value word. A lowerable shared `&T` Call dest is not a
+/// ScalarAddress: the dest is `One` (the field word itself).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::front::mir) enum ScalarAddressKind {
     /// Host/opaque callee (`&T` or `&mut T`): raw address (`cast_ptr_to_adr`).

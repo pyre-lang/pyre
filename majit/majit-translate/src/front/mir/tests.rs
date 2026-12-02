@@ -60191,9 +60191,10 @@ fn deref_load_through_returned_tuple_field_emits_load_through_ptr() {
 }
 
 /// `p = helper(..); q = &*p; t = q; return *t` of a call-returned
-/// `&mut i64`. The dest binding is the exposed interior; reborrow and
-/// copy inherit it (`InteriorPtrRepr.convert_from_to`). `*t` is one
-/// `LoadThroughPtr` whose pointer is the call result Variable.
+/// `&mut i64`. The dest binding is the exposed interior. A shared
+/// `q = &*p` is the pointee (`InteriorPtrRepr.rtype_getattr`), not an
+/// inherited address: one load of the Call result Variable, and `*t`
+/// is that word.
 #[test]
 fn call_result_reborrow_copy_deref_load_emits_load_through_ptr() {
     let i64_ty = interior_i64();
@@ -60304,53 +60305,39 @@ fn call_result_reborrow_copy_deref_load_emits_load_through_ptr() {
     });
     let call_res =
         call_res.unwrap_or_else(|| panic!("get_slot_mut call missing; ops={caller_ops:?}"));
-    let loads: Vec<_> = caller_ops
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::LoadThroughPtr {
-                ptr,
-                raw: Some(raw),
-            } => Some((ptr.clone(), raw.clone())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        loads.len(),
-        1,
-        "caller must emit one load-through; ops={caller_ops:?}"
-    );
-    assert_eq!(loads[0].1.item_ty, ValueType::Int);
-    assert_eq!(loads[0].1.itemsize, 8);
-    assert!(loads[0].1.is_item_signed);
-    let ptr = &loads[0].0;
-    let ptr_is_call_word = ptr == &call_res
-        || caller_graph
-            .blocks
-            .iter()
-            .any(|block| block.inputargs.iter().any(|v| v == ptr));
-    assert!(
-        ptr_is_call_word,
-        "LoadThroughPtr ptr must be the call result Variable; ptr={ptr:?} call={call_res:?} ops={caller_ops:?}"
-    );
-    assert!(
-        caller_ops.iter().all(|op| {
-            let is_load = matches!(
-                op.kind,
-                OpKind::RawLoad { .. }
-                    | OpKind::LoadThroughPtr { .. }
-                    | OpKind::FieldRead { .. }
-                    | OpKind::ArrayRead { .. }
-                    | OpKind::InteriorFieldRead { .. }
-            );
-            !is_load || op.result.as_ref() != Some(ptr)
-        }),
-        "LoadThroughPtr ptr must not be a loaded value; ops={caller_ops:?}"
-    );
+    let loaded = load_through_ptr_of_call_word(&caller_graph, &caller_ops, &call_res)
+        .unwrap_or_else(|| {
+            panic!(
+                "shared reborrow of get_slot_mut must LoadThroughPtr the Call word; ops={caller_ops:?}"
+            )
+        });
     assert!(
         caller_ops
             .iter()
             .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
-        "reborrow-copy of a call-result interior must not emit RawLoad; ops={caller_ops:?}"
+        "Interior pointee load is LoadThroughPtr, not RawLoad; ops={caller_ops:?}"
+    );
+    let load_count = caller_ops
+        .iter()
+        .filter(|op| matches!(op.kind, OpKind::LoadThroughPtr { raw: Some(_), .. }))
+        .count();
+    assert_eq!(
+        load_count, 1,
+        "caller must emit one LoadThroughPtr; ops={caller_ops:?}"
+    );
+    let returned = graph_return_var(&caller_graph);
+    let loaded_is_return = returned == loaded
+        || caller_graph.blocks.iter().any(|block| {
+            block.inputargs.iter().any(|v| v == &returned)
+                && block.exits.iter().any(|link| {
+                    link.args
+                        .iter()
+                        .any(|arg| arg.as_variable() == Some(&loaded))
+                })
+        });
+    assert!(
+        loaded_is_return,
+        "return *t must be the loaded pointee; returned={returned:?} loaded={loaded:?} ops={caller_ops:?}"
     );
 }
 
@@ -60660,6 +60647,22 @@ fn var_is_call_word(
     })
 }
 
+/// Pointee of a lowerable Call-returned scalar address: `LoadThroughPtr`
+/// (`InteriorPtrRepr.rtype_getattr`). An opaque callee's `RawLoad` is a
+/// separate expectation (`rewrite_op_raw_load`).
+fn load_through_ptr_of_call_word(
+    graph: &FunctionGraph,
+    ops: &[&SpaceOperation],
+    call: &Variable,
+) -> Option<Variable> {
+    ops.iter().find_map(|op| match &op.kind {
+        OpKind::LoadThroughPtr { ptr, raw: Some(_) } if var_is_call_word(graph, ops, ptr, call) => {
+            op.result.clone()
+        }
+        _ => None,
+    })
+}
+
 fn assert_no_pointee_load(ops: &[&SpaceOperation], label: &str) {
     assert!(
         ops.iter().all(|op| !matches!(
@@ -60816,6 +60819,113 @@ fn call_result_interior_look_inside_arg_is_the_pointer_word() {
     assert!(
         var_is_call_word(&graph, &ops, arg0, &call_res),
         "take_slot must receive the Call result Variable; arg0={arg0:?} call={call_res:?} ops={ops:?}"
+    );
+}
+
+/// `p = get_slot_mut(..); q = &*p; read(q)` of a lowerable `&mut i64`
+/// into look-inside `f(x: &i64) -> i64 { *x }`. A shared reborrow of a
+/// ScalarAddress is the pointee (`InteriorPtrRepr.rtype_getattr`); the
+/// argument is that loaded word, not the Call result. A lowerable
+/// shared `&i64` parameter is the value word, so passing the interior
+/// pointer would return the pointer.
+#[test]
+fn call_result_interior_shared_reborrow_look_inside_arg_is_the_loaded_word() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt);
+    let v_ref = interior_mut_ref(i64_ty.clone());
+    let shared_i64 = interior_shared(i64_ty.clone());
+    let (helper, add) = mut_i64_field_slot_helper();
+    let p_place = interior_place(3, &v_ref);
+    let q_place = interior_place(4, &shared_i64);
+    let read = interior_fun(
+        3,
+        "read",
+        1,
+        vec![shared_i64.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("x"), &shared_i64),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &i64_ty),
+                interior_use(interior_deref(1, &shared_i64, &i64_ty)),
+            )],
+            interior_return(),
+        )],
+    );
+    let caller = interior_fun(
+        2,
+        "call_read",
+        2,
+        vec![ptr.clone(), usize_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("p"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &v_ref),
+            interior_local(4, Some("q"), &shared_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    p_place,
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![assign_shared_deref_reborrow(
+                    q_place.clone(),
+                    interior_deref(3, &v_ref, &i64_ty),
+                )],
+                interior_call(
+                    3,
+                    vec![interior_copy(q_place)],
+                    interior_place(0, &i64_ty),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![interior_point()],
+        vec![helper, add, caller, read],
+    );
+    let graph = lower_interior(&llbc, "call_read");
+    let ops = graph_ops(&graph);
+    let call_res = call_named_result(&ops, "get_slot_mut");
+    let arg0 = call_named_arg0(&ops, "read");
+    let loaded = load_through_ptr_of_call_word(&graph, &ops, &call_res).unwrap_or_else(|| {
+        panic!("shared reborrow of get_slot_mut must LoadThroughPtr the Call word; ops={ops:?}")
+    });
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
+        "Interior pointee load is LoadThroughPtr, not RawLoad; ops={ops:?}"
+    );
+    assert_eq!(
+        arg0, &loaded,
+        "read must receive the loaded pointee; arg0={arg0:?} loaded={loaded:?} ops={ops:?}"
+    );
+    assert!(
+        !var_is_call_word(&graph, &ops, arg0, &call_res),
+        "read must not receive the Call result Variable; arg0={arg0:?} call={call_res:?} ops={ops:?}"
     );
 }
 

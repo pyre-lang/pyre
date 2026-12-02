@@ -4943,8 +4943,21 @@ impl<'a> Lowering<'a> {
                 // / raw primitive pointer copies the address; a later
                 // `*q` is `rewrite_op_raw_load`. A recorded slot alias
                 // (`atomic_ref_place`) is not an address.
-                if let Some(inner) = self.current_raw_address_reborrow_inner(&place) {
+                if borrow_kind_is_exclusive(&kind)
+                    && let Some(inner) = self.current_raw_address_reborrow_inner(&place)
+                {
                     let v = self.scalar_address_word_of_place(mir_bb, &inner)?;
+                    return Ok((None, v));
+                }
+                // `&*p` of a ScalarAddress is the pointee
+                // (`InteriorPtrRepr.rtype_getattr`). Kind is the one on
+                // `p`: Interior is `LoadThroughPtr`, Raw is
+                // `rewrite_op_raw_load`.
+                if !borrow_kind_is_exclusive(&kind)
+                    && let Some(inner) = self.current_raw_address_reborrow_inner(&place)
+                    && let PlaceKind::Local(local) = inner.kind
+                    && let Some(v) = self.scalar_address_value_at_use(mir_bb, local as usize)?
+                {
                     return Ok((None, v));
                 }
                 // `&mut *p` of a bool / GCREF cell pointer is that address:
