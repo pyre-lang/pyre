@@ -47,7 +47,7 @@ pub(super) fn type_node_is_frame_box(node: &serde_json::Value, llbc: &Llbc) -> b
     super::adt_node_def_id(node).is_some_and(|id| type_id_is_frame_box(id, llbc))
 }
 
-pub(super) fn tyref_is_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
+fn tyref_is_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(mut node) = super::tyref_node(ty, llbc) else {
         return false;
     };
@@ -74,6 +74,27 @@ pub(super) fn tyref_is_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
         node = inner;
     }
     false
+}
+
+/// The erased lowering of a Rust TyRef.
+///
+/// FrameBox is the PyFrame GCREF word (`createframe` / `llmemory.GCREF`).
+/// Other types are unchanged (`None`). The lifted path (Aggregate Operand,
+/// field identity, drop) and the residual stub (`dont_look_inside_return_token`
+/// / `dont_look_inside_return_class_root`) both consult this before they
+/// classify the type, so a future erased type cannot diverge between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErasedTyRef {
+    /// PyFrame GCREF word (`llmemory.GCREF`).
+    GcrefWord,
+}
+
+pub(crate) fn erased_tyref_lowering(ty: &TyRef, llbc: &Llbc) -> Option<ErasedTyRef> {
+    if tyref_is_frame_box(ty, llbc) {
+        Some(ErasedTyRef::GcrefWord)
+    } else {
+        None
+    }
 }
 
 /// `ptr` and `owner_root` both store the PyFrame GCREF after the guard
@@ -104,8 +125,26 @@ pub(super) fn gcref_operand_index(ty: &TyRef, llbc: &Llbc) -> Option<usize> {
 }
 
 #[cfg(test)]
+pub(crate) fn frame_box_tyref_fixture() -> (Llbc, TyRef) {
+    named_struct_ty(&["pyre_interpreter", "pyframe", "FrameBox"])
+}
+
+#[cfg(test)]
+fn named_struct_ty(path: &[&str]) -> (Llbc, TyRef) {
+    let llbc = super::tests::llbc_with_types(
+        "fixture",
+        vec![super::tests::type_decl_struct(0, path, Vec::new())],
+        Vec::new(),
+    );
+    (llbc, super::tests::adt_ty(0))
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{field_is_frame_gcref, is_frame_box_path, owner_is_frame_box};
+    use super::{
+        ErasedTyRef, erased_tyref_lowering, field_is_frame_gcref, is_frame_box_path,
+        named_struct_ty, owner_is_frame_box,
+    };
 
     #[test]
     fn frame_box_path_needs_the_pyframe_parent() {
@@ -121,5 +160,25 @@ mod tests {
         assert!(field_is_frame_gcref("ptr"));
         assert!(field_is_frame_gcref("owner_root"));
         assert!(!field_is_frame_gcref("pycode"));
+    }
+
+    #[test]
+    fn erased_tyref_lowering_erases_frame_box() {
+        let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "FrameBox"]);
+        assert_eq!(
+            erased_tyref_lowering(&ty, &llbc),
+            Some(ErasedTyRef::GcrefWord)
+        );
+        let (llbc, ty) = named_struct_ty(&["pyframe", "FrameBox"]);
+        assert_eq!(
+            erased_tyref_lowering(&ty, &llbc),
+            Some(ErasedTyRef::GcrefWord)
+        );
+        let (llbc, ty) = named_struct_ty(&["other", "FrameBox"]);
+        assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
+        let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "FrameLocalsRoot"]);
+        assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
+        let (llbc, ty) = named_struct_ty(&["pyre_jit", "eval", "FrameRoot"]);
+        assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
     }
 }

@@ -10379,7 +10379,7 @@ mod rbigint_gc_root;
 mod gc_root_registration;
 
 #[path = "frame_box.rs"]
-pub(in crate::front::mir) mod frame_box;
+pub(crate) mod frame_box;
 
 mod address;
 mod consteval;
@@ -10437,6 +10437,8 @@ pub(crate) use self::desugar::rewire::{
     AggregateCtor, AggregateShape, emit_aggregate_value, is_core_clone_impls_clone_path,
     is_core_default_path,
 };
+#[cfg(test)]
+pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
 pub(crate) use self::gcroot::{
     OWNER_ROOT_DECLARED_PATH, ROOT_SCOPE_CLOSE, RootStackAnalyzer,
     harvest_root_stack_touching_paths_with, harvest_scope_owning_identities_with,

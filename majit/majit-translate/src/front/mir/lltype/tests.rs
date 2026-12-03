@@ -8736,6 +8736,26 @@ fn dont_look_inside_return_token_stamps_precise_integer_width() {
     assert_eq!(token(int("I64")).as_deref(), Some("i64"));
 }
 
+/// FrameBox is the PyFrame GCREF word. The stub projectors consult
+/// `erased_tyref_lowering` before classifying, so FUNC.RESULT is `gcref`
+/// and there is no ClassDef — matching a lifted Aggregate Operand.
+#[test]
+fn dont_look_inside_frame_box_stamps_gcref_and_no_class_root() {
+    let (llbc, ty) = crate::front::mir::frame_box::frame_box_tyref_fixture();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let spec = crate::ErrorCarrierSpec::default();
+    assert_eq!(
+        dont_look_inside_return_token(&ty, &llbc, spec, &gc, &raw, None).as_deref(),
+        Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
+    );
+    let tomb = no_tombstoned_leaves();
+    assert_eq!(
+        super::dont_look_inside_return_class_root(&ty, &llbc, spec, tomb, &gc, &raw, None),
+        None
+    );
+}
+
 fn named_copy_field(name: &str, ty: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"name": name, "ty": ty, "attr_info": null})
 }

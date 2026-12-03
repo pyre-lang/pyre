@@ -5765,7 +5765,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     }
     // `llmemory.py` `GCREF`. `history.py` `getkind` of `Ptr(GcOpaqueType)`
     // is `'ref'` even when an earlier raw-address arm would see a word.
-    if tyref_is_gcref_spelling(kind_src, llbc) {
+    // Erased TyRefs (FrameBox → that same GCREF word) share
+    // `erased_tyref_lowering` with the lifted path, before the ADT
+    // `ref` token would intern a ClassDef.
+    if tyref_is_gcref_spelling(kind_src, llbc)
+        || frame_box::erased_tyref_lowering(kind_src, llbc).is_some()
+    {
         return Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE.to_string());
     }
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
@@ -5905,7 +5910,9 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
 ) -> Option<String> {
     let payload = crate::front::result_exc::result_exc_projected_ok(output, llbc, spec);
     let ty = payload.as_ref().unwrap_or(output);
-    if tyref_is_gcref_spelling(ty, llbc) {
+    // Erased TyRefs (FrameBox → GCREF word) have no ClassDef, matching
+    // `tyref_is_gcref_spelling`. Same decision as the token projector.
+    if tyref_is_gcref_spelling(ty, llbc) || frame_box::erased_tyref_lowering(ty, llbc).is_some() {
         return None;
     }
     // Layout-present std cell: intern the cell class

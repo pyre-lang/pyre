@@ -10580,7 +10580,7 @@ impl<'a> Lowering<'a> {
             || frame_anchor::tyref_is_option_of_anchor(&place.ty, self.llbc)
             || rbigint_gc_root::tyref_is_root(&place.ty, self.llbc)
             || rbigint_gc_root::tyref_is_option_of_root(&place.ty, self.llbc)
-            || frame_box::tyref_is_frame_box(&place.ty, self.llbc)
+            || frame_box::erased_tyref_lowering(&place.ty, self.llbc).is_some()
             || tyref_is_error_carrier(&place.ty, self.llbc)
         {
             return BorrowAddress::None;
@@ -11236,7 +11236,7 @@ impl<'a> Lowering<'a> {
                     // `ptr` and `owner_root` are the PyFrame GCREF
                     // (`createframe`'s `W_Root`). Applying FrameBox field
                     // offsets to that object would read `locals_cells_stack_w`.
-                    if frame_box::tyref_is_frame_box(&inner.ty, self.llbc)
+                    if frame_box::erased_tyref_lowering(&inner.ty, self.llbc).is_some()
                         && frame_box::field_is_frame_gcref(&field_name)
                     {
                         let wrapper_ty = clone_tyref(&inner.ty);
@@ -12897,7 +12897,7 @@ impl<'a> Lowering<'a> {
         }
         // `createframe` returns the GC `PyFrame`. The handle around that
         // GCREF is the same word (`frame_box.rs`).
-        if frame_box::tyref_is_frame_box(dest_ty, self.llbc) && n_operands > 0 {
+        if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some() && n_operands > 0 {
             let index = frame_box::gcref_operand_index(dest_ty, self.llbc)
                 .filter(|&index| index < n_operands)
                 .unwrap_or(n_operands - 1);

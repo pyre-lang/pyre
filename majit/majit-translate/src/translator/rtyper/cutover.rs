@@ -24219,6 +24219,46 @@ mod tests {
     }
 
     #[test]
+    fn residual_stub_declared_framebox_is_gcref_ptr() {
+        use crate::annotator::model::SomeValue;
+        use crate::front::mir::{ErasedTyRef, erased_tyref_lowering};
+
+        let (llbc, ty) = crate::front::mir::frame_box::frame_box_tyref_fixture();
+        assert_eq!(
+            erased_tyref_lowering(&ty, &llbc),
+            Some(ErasedTyRef::GcrefWord),
+            "the shared TyRef erasure maps FrameBox to the GCREF word"
+        );
+
+        // `dont_look_inside_return_token` / `dont_look_inside_return_class_root`
+        // consult that function and stamp `gcref` / no ClassDef. The stub
+        // graph carries those stamps (`extfunc.py` `register_external`).
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let mut graph = LegacyGraph::new("pyre_interpreter::pyframe::FrameBox::new_boxed");
+        graph.return_type = Some(GCREF_RETURN_TYPE.into());
+        graph.return_class_root = None;
+        graph.push_hint("dont_look_inside");
+        let key = FunctionPathKey::from_segments([
+            "pyre_interpreter",
+            "pyframe",
+            "FrameBox",
+            "new_boxed",
+        ]);
+        let (_, s_result) = residual_registration_from_graph(&registry, &key, &graph)
+            .expect("a hinted FrameBox stub must declare a result");
+        let expected = crate::annotator::bookkeeper::gcref_ptr_annotation();
+        assert_eq!(
+            s_result, expected,
+            "stub s_result is the lifted FrameBox annotation (Ptr(GCREF)), got {s_result:?}"
+        );
+        assert!(
+            matches!(s_result, SomeValue::Ptr(_)),
+            "Ptr(GCREF), got {s_result:?}"
+        );
+    }
+
+    #[test]
     fn container_residuals_declare_a_list_result() {
         use crate::annotator::model::SomeValue;
         use crate::front::StructFieldRegistry;
