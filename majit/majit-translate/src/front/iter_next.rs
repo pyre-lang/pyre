@@ -184,6 +184,39 @@ pub(crate) fn is_iter_op_segments(segments: &[String]) -> bool {
     }
 }
 
+/// Residual `alloc::vec::Vec` `into_iter` FunctionPath.
+///
+/// Production RegularCall of `alloc::vec::<Impl>::into_iter` is rewritten
+/// to `["core","slice","iter"]` by `is_concrete_iter_constructor` (FunDecl
+/// identity) before `call_target_segments`, and [`is_iter_op_segments`]
+/// then treats it as a list iterator (`ListIteratorRepr`). A residual
+/// FunctionPath that skipped that rewrite — unit-test graphs, or a
+/// constructor the identity gate did not see — uses Charon's name_path
+/// spelling: head `alloc::vec` (or crate-stripped `vec`), middle the
+/// `"<Impl>"` token of Vec's `IntoIterator` impl, leaf `into_iter`.
+pub(crate) fn is_vec_into_iter_segments(segments: &[String]) -> bool {
+    match segments {
+        [a, b, impl_seg, leaf]
+            if a == "alloc" && b == "vec" && impl_seg == "<Impl>" && leaf == "into_iter" =>
+        {
+            true
+        }
+        [a, impl_seg, leaf] if a == "vec" && impl_seg == "<Impl>" && leaf == "into_iter" => true,
+        _ => false,
+    }
+}
+
+/// `receiver_root` of a residual `into_iter` Method is the Vec type root
+/// (`alloc::vec::Vec` / crate-stripped `vec::Vec`), with or without a
+/// generic suffix (`strip_generic_args`). A path that merely contains a
+/// `vec` segment (`other::vec::Cursor`) is not that root.
+fn is_alloc_vec_receiver_root(path: &str) -> bool {
+    matches!(
+        majit_ir::descr::strip_generic_args(path).as_ref(),
+        "alloc::vec::Vec" | "vec::Vec"
+    )
+}
+
 /// `true` iff `var` originates — directly or through loop-carried block
 /// inputargs — from an `iter` op (a list iterator).  A backward walk: a
 /// var produced by an `iter` op is a list iterator; a var that is a block
@@ -203,7 +236,32 @@ fn iter_probe(op: &SpaceOperation) -> Option<Variable> {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             ..
-        } if is_iter_op_segments(segments) => args.first().cloned().map(LinkArg::into_variable),
+        } => {
+            if is_iter_op_segments(segments) || is_vec_into_iter_segments(segments) {
+                args.first().cloned().map(LinkArg::into_variable)
+            } else {
+                None
+            }
+        }
+        OpKind::Call {
+            target:
+                CallTarget::Method {
+                    name,
+                    receiver_root,
+                    ..
+                },
+            args,
+            ..
+        } if name == "into_iter" => {
+            if receiver_root
+                .as_deref()
+                .is_some_and(is_alloc_vec_receiver_root)
+            {
+                args.first().cloned().map(LinkArg::into_variable)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

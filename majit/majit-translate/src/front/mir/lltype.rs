@@ -8836,6 +8836,9 @@ pub(in crate::front::mir) fn tyref_ref_param_class_root(
     generics: Option<&FunGenerics>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
+    if let Some(root) = tyref_fn_def_input_class_root(ty, llbc) {
+        return Some(root);
+    }
     let spelling = tyref_to_ast_string(ty, llbc);
     if majit_ir::descr::is_list_container_spelling(&spelling) {
         return Some(spelling);
@@ -12966,6 +12969,31 @@ pub(in crate::front::mir) fn tyref_option_payload_is_fn_ptr(ty: &TyRef, llbc: &L
     majit_ir::descr::is_option_of_fn_ptr_spelling(&tyref_to_ast_string(ty, llbc))
 }
 
+/// `class_root` of a function-item (`FnDef`) parameter.
+///
+/// A function item is a zero-sized constant (`bookkeeper.py`
+/// `immutablevalue` of a function, `description.py` `FunctionDesc`).
+/// `tyref_to_value_type` paints it `Ref(None)`, and a classdef-less
+/// `SomeInstance` cannot union a function PBC. Carry `"fn"` so
+/// `derive_subject_inputcells` seeds `Impossible` and callers'
+/// `pycall` unions the family (`description.py` `FunctionDesc.pycall`),
+/// the same seed a bare `fn` pointer uses. A closure ADT is not this:
+/// it keeps its env class (`tyref_keeps_callable_identity`).
+pub(in crate::front::mir) fn tyref_fn_def_input_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<String> {
+    let node = tyref_node(ty, llbc)?;
+    if type_node_fn_def_fun_id(node, llbc).is_some()
+        || strip_ty_wrappers(node, llbc)
+            .is_some_and(|peeled| type_node_fn_def_fun_id(peeled, llbc).is_some())
+    {
+        Some("fn".to_string())
+    } else {
+        None
+    }
+}
+
 /// `class_root` of an `Int`-banked function-pointer parameter. `history.getkind`
 /// of `Ptr(FuncType)` is `int`; `derive_subject_inputcells` reads this
 /// spelling to seed `SomePtr` (`fn_ptr_somevalue_for_spelling`) instead of
@@ -13054,71 +13082,20 @@ pub(in crate::front::mir) fn type_node_fn_def_fun_id<'l>(
         .as_u64()
 }
 
-/// Direct-call `FunctionPath` segments of a `FnDef` type, or `None` when
-/// `ty` is not a named function item.
-pub(in crate::front::mir) fn tyref_fn_def_call_segments(
-    ty: &TyRef,
-    llbc: &Llbc,
-) -> Option<Vec<String>> {
-    let fun_id = type_node_fn_def_fun_id(tyref_node(ty, llbc)?, llbc)?;
-    let fd = llbc.fn_by_id(fun_id)?;
-    let segments = fundecl_fn_item_segments(llbc, fd);
-    (!segments.is_empty()).then_some(segments)
-}
-
-/// Callable named by a combinator's second argument when that argument is a
-/// function item: a `FnDef` constant, or a Copy/Move of a `FnDef`-typed
-/// local.  `None` for a closure ADT (handled via `call_once`) and for any
-/// unproven shape.
-pub(in crate::front::mir) fn operand_fn_item_segments(
-    llbc: &Llbc,
-    op: Option<&Operand>,
-) -> Option<Vec<String>> {
-    match op? {
-        Operand::Const(value) => match decode_constant(llbc, value) {
-            Ok(DecodedConst::FnPath { segments, .. }) if !segments.is_empty() => Some(segments),
-            _ => None,
-        },
-        Operand::Copy(p) | Operand::Move(p) => tyref_fn_def_call_segments(&p.ty, llbc),
-    }
-}
-
-/// The `FunDecl` a combinator's function-item argument names — the operand
-/// shapes [`operand_fn_item_segments`] accepts.
-pub(in crate::front::mir) fn operand_fn_item_decl<'l>(
-    llbc: &'l Llbc,
-    op: Option<&Operand>,
-) -> Option<&'l FunDecl> {
-    let fun_id = match op? {
-        Operand::Const(value) => {
-            let kind = llbc.const_expr_kind(value)?;
-            let fn_def = kind.get("FnDef")?;
-            fn_def
-                .get("skip_binder")
-                .unwrap_or(fn_def)
-                .get("kind")?
-                .get("Fun")?
-                .as_u64()?
-        }
-        Operand::Copy(p) | Operand::Move(p) => {
-            type_node_fn_def_fun_id(tyref_node(&p.ty, llbc)?, llbc)?
-        }
-    };
-    llbc.fn_by_id(fun_id)
-}
-
 /// The function item a combinator's argument names, spelled as the
 /// [`RegularCall`] a direct call to it would carry — Fun id and the
-/// instantiation `generics` on the `FnDef`.  Same operand shapes as
-/// [`operand_fn_item_decl`]: a `FnDef` constant, or a Copy/Move of a
-/// `FnDef`-typed local.  `None` when that node cannot be read as a
+/// instantiation `generics` on the `FnDef`.  A `FnDef` constant, a Const
+/// whose type is a function item (zero-sized dummy kind), or a Copy/Move
+/// of a `FnDef`-typed local.  `None` when that node cannot be read as a
 /// `RegularCall`.
 pub(in crate::front::mir) fn operand_fn_item_call(
     llbc: &Llbc,
     op: Option<&Operand>,
 ) -> Option<RegularCall> {
     match op? {
-        Operand::Const(value) => fn_def_of_const(llbc, value),
+        Operand::Const(value) => fn_def_of_const(llbc, value).or_else(|| {
+            regular_call_from_fn_def(type_node_fn_def(llbc.const_expr_ty(value)?, llbc)?)
+        }),
         Operand::Copy(p) | Operand::Move(p) => {
             regular_call_from_fn_def(type_node_fn_def(tyref_node(&p.ty, llbc)?, llbc)?)
         }
@@ -17599,7 +17576,7 @@ pub(in crate::front::mir) fn type_arg_splits_per_instantiation(arg: &str) -> boo
     // Unsubstituted parameters are not an instantiation.
     // `RangeInclusive::new` keeps `types: [TypeVar]` on the Aggregate
     // head; splitting on that interned one class for every spec.
-    if arg.starts_with("TypeVar") || arg.starts_with("??") {
+    if crate::front::typestr::type_arg_is_unsubstituted_typevar(arg) || arg.starts_with("??") {
         return false;
     }
     true
@@ -17621,7 +17598,7 @@ pub(in crate::front::mir) fn type_arg_is_concrete(arg: &str) -> bool {
     if arg == "??scalar" {
         return true;
     }
-    !arg.contains("TypeVar") && !arg.contains("??")
+    !crate::front::typestr::type_arg_contains_unsubstituted_typevar(arg) && !arg.contains("??")
 }
 
 /// Whole-arg unresolved associated-type projection (`??TraitType`).
@@ -17629,7 +17606,7 @@ pub(in crate::front::mir) fn type_arg_is_concrete(arg: &str) -> bool {
 /// constructor and is not this case. An unsubstituted `TypeVar`
 /// (`??TypeVar#0`) is not an instantiation.
 pub(in crate::front::mir) fn type_arg_is_whole_unresolved_projection(arg: &str) -> bool {
-    arg.starts_with("??") && !arg.starts_with("??TypeVar")
+    arg.starts_with("??") && !crate::front::typestr::type_arg_is_unsubstituted_typevar(arg)
 }
 
 /// True when `arg` may appear in an interned `<…>` suffix.

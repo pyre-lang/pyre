@@ -46,6 +46,43 @@ pub fn first_top_level_generic_arg(args: &str) -> Option<&str> {
     if args.is_empty() { None } else { Some(args) }
 }
 
+/// Whole-argument unsubstituted type-variable marker.
+///
+/// `charon_type_value_to_ast_string_with` (TypeVar arm) spells a bound
+/// parameter as `??TypeVar#{index}` and a bound-index-less node as
+/// `??TypeVar`. A TypeVar JSON key used as the argument itself is
+/// `TypeVar` or `TypeVar#{index}` (`RangeInclusive::new` Aggregate
+/// `types`). The match is the whole argument: a concrete ADT whose name
+/// begins with `TypeVar` (`TypeVarPayload`) is not this marker
+/// (`bookkeeper.py` `Bookkeeper.getdesc` keys by the class object).
+pub fn type_arg_is_unsubstituted_typevar(arg: &str) -> bool {
+    let rest = arg.strip_prefix("??").unwrap_or(arg);
+    if rest == "TypeVar" {
+        return true;
+    }
+    rest.strip_prefix("TypeVar#")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True when `arg` or a nested type argument is
+/// [`type_arg_is_unsubstituted_typevar`]. Delimiters are the type-string
+/// constructors (`<>`, `()`, `[]`, pointers); `#` stays inside
+/// `TypeVar#0`.
+pub fn type_arg_contains_unsubstituted_typevar(arg: &str) -> bool {
+    const DELIMITERS: &[u8] = b"<>,()[]; &*";
+    let bytes = arg.as_bytes();
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || DELIMITERS.contains(&bytes[i]) {
+            if start < i && type_arg_is_unsubstituted_typevar(&arg[start..i]) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
+}
+
 /// Peel one `*const ` / `*mut ` / `&mut ` / `&` prefix.
 pub fn peel_pointer_prefix(ty: &str) -> Option<&str> {
     let t = ty.trim();
@@ -227,9 +264,30 @@ pub fn gckind_from_array_type_id(array_type_id: Option<&str>) -> crate::model::A
 mod tests {
     use super::{
         canonical_array_type_id, depth0_sep, fat_box_scalar_array_id, gckind_from_array_type_id,
-        nolength_from_array_type_id, peel_pointer_prefix,
+        nolength_from_array_type_id, peel_pointer_prefix, type_arg_contains_unsubstituted_typevar,
+        type_arg_is_unsubstituted_typevar,
     };
     use crate::model::ArrayGcKind;
+
+    #[test]
+    fn type_arg_is_unsubstituted_typevar_is_a_whole_argument_marker() {
+        assert!(type_arg_is_unsubstituted_typevar("??TypeVar"));
+        assert!(type_arg_is_unsubstituted_typevar("??TypeVar#0"));
+        assert!(type_arg_is_unsubstituted_typevar("TypeVar"));
+        assert!(type_arg_is_unsubstituted_typevar("TypeVar#0"));
+        assert!(!type_arg_is_unsubstituted_typevar("TypeVarPayload"));
+        assert!(!type_arg_is_unsubstituted_typevar("??TypeVarPayload"));
+        assert!(!type_arg_is_unsubstituted_typevar("Holder<TypeVarPayload>"));
+        assert!(!type_arg_contains_unsubstituted_typevar(
+            "Option<TypeVarPayload>"
+        ));
+        assert!(type_arg_contains_unsubstituted_typevar(
+            "Option<??TypeVar#0>"
+        ));
+        assert!(type_arg_contains_unsubstituted_typevar(
+            "Result<TypeVar, E>"
+        ));
+    }
 
     #[test]
     fn peel_pointer_prefix_strips_one_raw_or_ref_prefix() {

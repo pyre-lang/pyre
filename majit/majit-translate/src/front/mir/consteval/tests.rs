@@ -967,6 +967,15 @@ fn discover_foldable_const_lits_harvests_named_const_literal() {
 }
 
 #[test]
+fn encode_decode_foldable_str_const_round_trip() {
+    let text = "ihello::world\nrest";
+    let op = super::str_const_op(text);
+    let encoded = super::encode_foldable_op(&op).expect("string const encodes");
+    assert_eq!(encoded, format!("t{text}"));
+    assert_eq!(super::decode_foldable_op(&encoded), Some(op));
+}
+
+#[test]
 fn discover_foldable_const_lits_folds_bitflag_from_element_bits() {
     let path = ["rustpython_compiler_core", "bytecode", "CO_FAST_CELL"];
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
@@ -1633,6 +1642,72 @@ fn linked_foldable_const_lit_folds_foreign_global_to_literal() {
     assert_eq!(folded_uints(&graph), vec![185]);
     assert_eq!(
         nullary_calls_ending(&graph, "W_INT_USER_GC_TYPE_ID"),
+        0,
+        "the linked read must not remain a nullary call: {graph:?}"
+    );
+}
+
+#[test]
+fn linked_foldable_const_lit_folds_foreign_str_const() {
+    let path = ["fixture", "NAME"];
+    let text = "hello::world";
+    let defining = const_artifact(
+        "fixture",
+        serde_json::json!([null, str_init_fun(1, &path, str_literal_init_body(text))]),
+        serde_json::json!([
+            null,
+            named_str_const_global(
+                1,
+                &path,
+                "pub const NAME: &str = \"hello::world\";",
+                true,
+                1
+            )
+        ]),
+    );
+    assert_eq!(
+        super::discover_foldable_const_lits(&defining),
+        vec![("fixture::NAME".into(), super::str_const_op(text))]
+    );
+
+    let mut opaque_init = str_init_fun(1, &path, serde_json::json!("Opaque"));
+    opaque_init["item_meta"]["is_local"] = serde_json::json!(false);
+    let dependent = const_artifact(
+        "pyre_interpreter",
+        serde_json::json!([
+            str_reader_fun(&["pyre_interpreter", "read_name"], 1),
+            opaque_init
+        ]),
+        serde_json::json!([
+            null,
+            named_str_const_global(
+                1,
+                &path,
+                "pub const NAME: &str = \"hello::world\";",
+                false,
+                1
+            )
+        ]),
+    );
+    let llbcs = [defining, dependent];
+    super::register_foldable_const_lits(Vec::new());
+    let unlinked =
+        crate::test_support::lower_function(&llbcs[1], "read_name").expect("unlinked lowers");
+    assert!(
+        graph_str_consts(&unlinked).is_empty(),
+        "a Foreign &str without a harvest must not fold: {unlinked:?}"
+    );
+    assert_eq!(
+        nullary_calls_ending(&unlinked, "NAME"),
+        1,
+        "the unlinked read stays a nullary call on the const path"
+    );
+
+    super::link_transparent_scalar_types(&llbcs);
+    let graph = crate::test_support::lower_function(&llbcs[1], "read_name").expect("linked lowers");
+    assert_eq!(graph_str_consts(&graph), vec![text.to_string()]);
+    assert_eq!(
+        nullary_calls_ending(&graph, "NAME"),
         0,
         "the linked read must not remain a nullary call: {graph:?}"
     );
@@ -3980,4 +4055,283 @@ fn const_struct_fold_requires_field_reads_only() {
         !accepts(&reads, 0),
         "return place is a whole-value consumer"
     );
+}
+
+fn graph_str_consts(graph: &crate::model::FunctionGraph) -> Vec<String> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().map(String::as_str) == Some("__str_const") => {
+                segments.get(1).cloned()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn str_ref_ty() -> serde_json::Value {
+    serde_json::json!({"Ref": ["Erased", {"Adt": {"builtin": "Str", "generics": empty_generics()}}, "Shared"]})
+}
+
+fn str_literal_init_body(text: &str) -> serde_json::Value {
+    let ty = str_ref_ty();
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span_json(), "ty": ty}
+        ]},
+        "body": [{
+            "statements": [{
+                "span": span_json(),
+                "kind": {"Assign": [
+                    {"kind": {"Local": 0}, "ty": ty},
+                    {"Use": [{"Const": [{"Str": text}, ty]}, "No"]}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }})
+}
+
+fn str_init_fun(def_id: u64, path: &[&str], body: serde_json::Value) -> serde_json::Value {
+    let ty = str_ref_ty();
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ty},
+        "src": {"GlobalInitializer": {"id": def_id}},
+        "body": body
+    })
+}
+
+fn named_str_const_global(
+    def_id: u64,
+    path: &[&str],
+    source_text: &str,
+    is_local: bool,
+    init: u64,
+) -> serde_json::Value {
+    let ty = str_ref_ty();
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, source_text, is_local),
+        "global_kind": "NamedConst",
+        "ty": ty,
+        "value": {"Value": [0, [{"Call": [{"kind": {"Fun": init}, "generics": empty_generics()}, []]}, ty]]}
+    })
+}
+
+fn str_reader_fun(path: &[&str], global_id: u64) -> serde_json::Value {
+    let ty = str_ref_ty();
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": global_id}},
+                            "ty": ty
+                        }}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn bool_scalar_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Bool": []}})
+}
+
+fn anon_str_global(def_id: u64, leaf: &str, text: &str) -> serde_json::Value {
+    let ty = str_ref_ty();
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(&["fixture", leaf], "", true),
+        "global_kind": "AnonConst",
+        "ty": ty,
+        "value": {"Value": [1, [{"Str": text}, ty]]}
+    })
+}
+
+fn cfg_if_str_const_llbc(windows: bool) -> majit_charon_reader::Llbc {
+    let str_ty = str_ref_ty();
+    let bool_ty = bool_scalar_ty();
+    let empty = empty_generics();
+    let place =
+        |i: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": ty});
+    let global_place = |id: u64| {
+        serde_json::json!({
+            "kind": {"Global": {"generics": empty, "id": id}},
+            "ty": str_ty
+        })
+    };
+    let init = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "FS"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": str_ty},
+        "src": {"GlobalInitializer": {"id": 1}},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": str_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": bool_ty}
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            place(1, &bool_ty),
+                            {"Use": [{"Const": [{"Bool": windows}, bool_ty]}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Switch": {
+                        "discr": {"Read": place(1, &bool_ty)},
+                        "targets": {"If": [1, 2]}
+                    }}}
+                },
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            place(0, &str_ty),
+                            {"Ref": {"place": global_place(2), "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                },
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            place(0, &str_ty),
+                            {"Ref": {"place": global_place(3), "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "read_fs"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": str_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": str_ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": str_ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": 1}},
+                            "ty": str_ty
+                        }}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let named = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(
+            &["fixture", "FS"],
+            "pub(crate) const FS: &str = if cfg!(windows) { \"surrogatepass\" } else { \"surrogateescape\" };",
+            true
+        ),
+        "global_kind": "NamedConst",
+        "ty": str_ty,
+        "value": {"Value": [0, [{"Call": [{"kind": {"Fun": 1}, "generics": empty_generics()}, []]}, str_ty]]}
+    });
+    llbc_with_types_funs_globals(
+        "fixture",
+        vec![],
+        vec![reader, init],
+        vec![
+            serde_json::Value::Null,
+            named,
+            anon_str_global(2, "promoted_pass", "surrogatepass"),
+            anon_str_global(3, "promoted_escape", "surrogateescape"),
+        ],
+    )
+}
+
+/// A `const NAME: &str = if cfg!(..) { a } else { b }` initializer is
+/// a Switch on a bool plus `&Global` of an AnonConst string. The value
+/// is in the LLBC init body (`const_eval_init_body`).
+#[test]
+fn named_const_cfg_if_str_folds_false_branch() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = cfg_if_str_const_llbc(false);
+    let init = llbc
+        .fn_by_id(1)
+        .and_then(|fd| fd.unstructured())
+        .expect("init body");
+    let op = super::const_eval_init_body(&llbc, &init).expect("cfg-if &str folds");
+    match op {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => assert_eq!(
+            segments,
+            vec!["__str_const".to_string(), "surrogateescape".to_string()]
+        ),
+        other => panic!("expected __str_const, got {other:?}"),
+    }
+    let graph = super::lower_function(&llbc, "read_fs").expect("cfg-if &str lowers");
+    assert_eq!(
+        graph_str_consts(&graph),
+        vec!["surrogateescape".to_string()]
+    );
+    assert_eq!(
+        nullary_calls_ending(&graph, "FS"),
+        0,
+        "cfg-if &str must not residualize: {graph:?}"
+    );
+}
+
+#[test]
+fn named_const_cfg_if_str_folds_true_branch() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = cfg_if_str_const_llbc(true);
+    let graph = super::lower_function(&llbc, "read_fs").expect("cfg-if &str lowers");
+    assert_eq!(graph_str_consts(&graph), vec!["surrogatepass".to_string()]);
+    assert_eq!(nullary_calls_ending(&graph, "FS"), 0);
+}
+
+#[test]
+fn decode_const_lit_str() {
+    let llbc = empty_llbc();
+    let str_expr = serde_json::json!([{"Str": "utf-8"}, str_ref_ty()]);
+    assert!(matches!(
+        super::decode_const_lit(&llbc, &str_expr),
+        Some(ConstLit::Str(s)) if s == "utf-8"
+    ));
 }

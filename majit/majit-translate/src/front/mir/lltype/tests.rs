@@ -5402,6 +5402,10 @@ fn type_arg_splits_per_instantiation_defers_singlefloat_unit_and_empty() {
             "{p} is not a concrete instantiation"
         );
     }
+    assert!(
+        type_arg_splits_per_instantiation("TypeVarPayload"),
+        "a concrete ADT whose name begins with TypeVar still splits"
+    );
     use super::type_arg_is_concrete;
     assert!(type_arg_is_concrete("()"));
     assert!(type_arg_is_concrete("f32"));
@@ -5423,6 +5427,14 @@ fn type_arg_splits_per_instantiation_defers_singlefloat_unit_and_empty() {
     );
     assert!(!type_arg_is_concrete("Option<??scalar>"));
     assert!(!type_arg_is_concrete("??TraitType"));
+    assert!(type_arg_is_concrete("TypeVarPayload"));
+    assert!(type_arg_is_concrete("Option<TypeVarPayload>"));
+    assert!(!type_arg_is_concrete("Option<??TypeVar#0>"));
+    use super::type_arg_is_whole_unresolved_projection;
+    assert!(type_arg_is_whole_unresolved_projection("??TraitType"));
+    assert!(type_arg_is_whole_unresolved_projection("??TypeVarPayload"));
+    assert!(!type_arg_is_whole_unresolved_projection("??TypeVar#0"));
+    assert!(!type_arg_is_whole_unresolved_projection("??TypeVar"));
 }
 
 #[test]
@@ -19739,6 +19751,43 @@ fn niched_unwrap_or_else_keeps_self_input() {
     );
 }
 
+/// A function-item (`FnDef`) parameter keeps an Input and carries
+/// `class_root` `"fn"` so `derive_subject_inputcells` seeds `Impossible`
+/// (`bookkeeper.py` `immutablevalue` of a function, `description.py`
+/// `FunctionDesc.pycall`). A classdef-less `Ref(None)` cannot union a
+/// function PBC.
+#[test]
+fn fn_def_param_input_class_root_is_fn() {
+    let llbc = fixture_llbc_with_gctype(
+        vec![
+            option_enum(0),
+            type_decl_struct(1, &["pyre_object", "pyobject", "PyObject"], vec![]),
+        ],
+        &[1],
+        vec![],
+    );
+    let opt_ty = option_adt_ty(raw_mut_adt(1));
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 1},
+            "generics": empty_generics()
+        }
+    });
+    let inputs = stamp_option_method_inputs(&llbc, &opt_ty, Some(&fn_ty));
+    let f_input = inputs.iter().find(|(n, _, _)| n == "f").expect("f Input");
+    assert!(
+        !matches!(f_input.1, ValueType::Void),
+        "function-item param stays an Input, got {:?}",
+        f_input.1
+    );
+    assert_eq!(
+        f_input.2.as_deref(),
+        Some("fn"),
+        "FnDef param class_root is fn so derive_subject_inputcells seeds Impossible, got {:?}",
+        f_input.2
+    );
+}
+
 fn local_payload_enum(def_id: u64) -> serde_json::Value {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
@@ -21555,6 +21604,74 @@ fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)) {
     )
     .unwrap();
     f(&lowering);
+}
+
+/// Map-adapter capture reads F from the `Map` type's `FnDef` argument.
+/// A generic item must not harvest the unspecialized FunDecl path
+/// (`FunctionDesc.specialize` / `cachedgraph`); without a spec queue
+/// that is a decline. A non-generic item still harvests.
+#[test]
+fn tyref_fn_item_segments_declines_generic_without_spec() {
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let i64_ty = interior_i64();
+    let add = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "add"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [type_var.clone()],
+            "output": type_var.clone()
+        },
+        "generics": {"types": [{"index": 0}], "const_generics": [], "trait_clauses": []},
+        "body": "Opaque"
+    });
+    let pin = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["fixture", "pin"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [i64_ty.clone()],
+            "output": i64_ty.clone()
+        },
+        "generics": {"types": [], "const_generics": [], "trait_clauses": []},
+        "body": "Opaque"
+    });
+    let llbc = llbc_with_types("fixture", vec![], vec![add, pin]);
+    with_fixture_lowering(&llbc, |lo| {
+        let generic_ty: TyRef = serde_json::from_value(serde_json::json!({
+            "FnDef": {
+                "kind": {"Fun": 0},
+                "generics": {
+                    "regions": [],
+                    "types": [i64_ty.clone()],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            lo.tyref_fn_item_segments(&generic_ty),
+            None,
+            "a generic FnDef type must not harvest the unspecialized path"
+        );
+        let pin_ty: TyRef = serde_json::from_value(serde_json::json!({
+            "FnDef": {
+                "kind": {"Fun": 1},
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }))
+        .unwrap();
+        let segs = lo
+            .tyref_fn_item_segments(&pin_ty)
+            .expect("non-generic FnDef harvests");
+        assert_eq!(segs.last().map(String::as_str), Some("pin"));
+    });
 }
 
 /// `deref_cast_root` reinterprets only a one-word handle (`Box<T>`,

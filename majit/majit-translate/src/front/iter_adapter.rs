@@ -30,9 +30,15 @@
 //!
 //! `Map::collect` is the same class of foreign adapter, but the predicate
 //! lives on the **construction site**, not inside the polymorphic shim:
-//! the caller holds a concrete closure ADT, so this pass rewrites
-//! `map(it, f).collect()` into the loop it denotes and calls that
-//! closure's inherent `call_mut` on a reborrow of the env.
+//! the caller holds a concrete closure ADT or a function item, so this
+//! pass rewrites `map(it, f).collect()` into the loop it denotes.
+//! A closure's inherent `call_mut` runs on a reborrow of the env; a
+//! function item is a direct `Call(FunctionPath)` per element
+//! (`FunctionReprBase.call`).  The inner iterator is a list `iter`, a
+//! `Vec` `into_iter` (the same list sequence
+//! `is_concrete_iter_constructor` already aliases onto `iter`), or an
+//! exclusive Range.  `flowcontext.py` builds that loop over `iter` /
+//! `next`; `rlist.py` `ll_append` pushes each mapped element.
 //!
 //! `Iterator::any` is the same construction-site combinator with an
 //! early-exit CFG: `any(it, f)` is the loop `for x in it { if f(x) { return
@@ -571,13 +577,22 @@ pub(crate) fn enumerate_list_inner(
 /// A recognized `Map::collect` construction site.  Types are resolved
 /// while the receiver `Map<I, F>` and destination `Vec<U>` are still
 /// MIR `TyRef`s; the post-pass only needs the closure's inherent
-/// `call_once` owner and the inner-item / collected-element kinds.
+/// `call_once` owner, or the function-item path when `F` is a `FnDef`,
+/// and the inner-item / collected-element kinds.
 #[derive(Clone)]
 pub(crate) struct MapCollectSite {
     /// The `collect` call result (the `Vec`) — locates block A.
     pub result_var: Variable,
     /// The closure env ADT `name_path` — the `call_once` inherent-method owner.
     pub call_once_owner: String,
+    /// Function-item callee (`FnDef`): the loop body calls this path
+    /// directly (`FunctionReprBase.call`). Empty `call_once_owner` plus
+    /// `None` here is a decline.
+    pub fn_item_segments: Option<Vec<String>>,
+    /// The function item is an ADT constructor (`classdesc.py`
+    /// `ClassDesc.pycall` / `rclass.py` `InstanceRepr.new_instance`):
+    /// the loop body builds this aggregate instead of calling it.
+    pub fn_item_ctor: Option<crate::front::mir::AggregateShape>,
     /// `I::Item` projected to a [`ValueType`] — the `next` element and the
     /// `(x,)` args-tuple payload the synthesized `call_once` writes.
     pub payload_ty: ValueType,
@@ -596,6 +611,11 @@ pub(crate) struct MapCollectSite {
     /// Item kind when `Vec<U>` is a one-word header. `None` keeps the GC
     /// list `vec::Vec::{new,push}`.
     pub rust_vec_kind: Option<majit_ir::rvec::VecItemKind>,
+    /// AST spelling of the `Vec<U>` item (`usize`, `u32`, …). The header
+    /// lltype follows this spelling (`rint.py` `unsigned_repr` is only
+    /// the machine-word unsigned). `call_result_ty` is Unsigned for every
+    /// unsigned width.
+    pub rust_vec_item_spelling: Option<String>,
 }
 
 /// A recognized `Iterator::any(it, f)` construction site. Types are
@@ -818,6 +838,31 @@ fn vec_helper_target(op: majit_ir::rvec::VecOp, kind: majit_ir::rvec::VecItemKin
     CallTarget::function_path(majit_ir::rvec::vec_helper_path(op, kind).split("::"))
 }
 
+/// Stamp `rust_vec_lltype` on the synthesized collect accumulator.
+///
+/// `newrustvec_item_lltype` reads this header (`lltype.py` `malloc`).
+/// The item spelling is the Vec's real item: `usize` / `u64` are
+/// `r_uint` (`rint.py` `unsigned_repr`); a narrower unsigned stays
+/// signed in the header, matching every other `Vec<T>` of that item.
+fn stamp_collect_rust_vec(var: &Variable, site: &MapCollectSite) {
+    let Some(kind) = site.rust_vec_kind else {
+        return;
+    };
+    if var.concretetype().is_some() {
+        return;
+    }
+    if let Some(header) = site.result_var.concretetype()
+        && crate::translator::rtyper::rrustvec::rust_vec_item_kind(&header).is_some()
+    {
+        var.set_concretetype(Some(header));
+        return;
+    }
+    var.set_concretetype(Some(crate::front::mir::rust_vec_header_lltype(
+        kind,
+        site.rust_vec_item_spelling.as_deref(),
+    )));
+}
+
 fn vec_new_call(result: Variable, kind: Option<majit_ir::rvec::VecItemKind>) -> SpaceOperation {
     let (target, result_ty) = match kind {
         Some(kind) => (
@@ -944,7 +989,10 @@ pub(crate) fn rewire_map_collect_sites(
 ) -> Vec<(Variable, ValueType)> {
     let mut next_results = Vec::new();
     for site in sites {
-        if site.call_once_owner.is_empty() {
+        if site.call_once_owner.is_empty()
+            && site.fn_item_segments.is_none()
+            && site.fn_item_ctor.is_none()
+        {
             continue;
         }
         match rewire_one_map_collect_site(graph, site) {
@@ -1126,6 +1174,7 @@ fn rewire_one_map_collect_site(
     graph.blocks[emit_block]
         .operations
         .push(vec_new_call(out.clone(), site.rust_vec_kind));
+    stamp_collect_rust_vec(&out, site);
 
     let mut header_sources = vec![inner.clone(), env.clone(), out.clone()];
     for v in &carried_at_emit {
@@ -1216,19 +1265,34 @@ fn rewire_one_map_collect_site(
             pure: true,
         },
     });
-    let call_result = emit_call_mut(
-        graph,
-        body_bb,
-        env_b.clone(),
-        Some((
-            payload,
-            site.payload_ty.clone(),
-            site.payload_class_root.clone(),
-        )),
-        &site.call_once_owner,
-        site.call_result_ty.clone(),
-        &site.args_tuple_suffix,
-    );
+    let mapped_arg = Some((
+        payload,
+        site.payload_ty.clone(),
+        site.payload_class_root.clone(),
+    ));
+    let call_result = if site.fn_item_ctor.is_some() || site.fn_item_segments.is_some() {
+        crate::front::result_exc::emit_callable(
+            graph,
+            body_bb,
+            None,
+            "",
+            site.fn_item_segments.as_deref(),
+            site.fn_item_ctor.as_ref(),
+            mapped_arg,
+            site.call_result_ty.clone(),
+            &site.args_tuple_suffix,
+        )?
+    } else {
+        emit_call_mut(
+            graph,
+            body_bb,
+            env_b.clone(),
+            mapped_arg,
+            &site.call_once_owner,
+            site.call_result_ty.clone(),
+            &site.args_tuple_suffix,
+        )
+    };
     let push_result = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(vec_push_call(
         push_result,
@@ -1543,7 +1607,8 @@ mod tests {
     use super::*;
     use crate::flowspace::model::{ConstValue, Variable};
     use crate::front::iter_next::{
-        is_iter_op_segments, originates_from_iter_op, rewire_next_call_sites,
+        is_iter_op_segments, is_vec_into_iter_segments, originates_from_iter_op,
+        rewire_next_call_sites,
     };
     use crate::model::{ExitCase, ExitSwitch, Link};
 
@@ -2261,12 +2326,15 @@ mod tests {
         MapCollectSite {
             result_var,
             call_once_owner: "test::closure".into(),
+            fn_item_segments: None,
+            fn_item_ctor: None,
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
             call_result_ty: ValueType::Ref(None),
             inner_item_ty: ValueType::Int,
             rust_vec_kind: None,
+            rust_vec_item_spelling: None,
         }
     }
 
@@ -2348,6 +2416,85 @@ mod tests {
         assert!(!is_map_adapter_path(
             "core::iter::adapters::filter_map::FilterMap"
         ));
+        assert!(is_vec_into_iter_segments(&[
+            "vec".into(),
+            "<Impl>".into(),
+            "into_iter".into(),
+        ]));
+        assert!(is_vec_into_iter_segments(&[
+            "alloc".into(),
+            "vec".into(),
+            "<Impl>".into(),
+            "into_iter".into(),
+        ]));
+        assert!(!is_vec_into_iter_segments(&[
+            "hashbrown".into(),
+            "HashMap".into(),
+            "into_iter".into(),
+        ]));
+        assert!(
+            !is_vec_into_iter_segments(&[
+                "other".into(),
+                "vec".into(),
+                "Cursor".into(),
+                "into_iter".into(),
+            ]),
+            "a path that only contains a vec segment is not alloc::vec::Vec"
+        );
+    }
+
+    fn originates_from_into_iter_target(target: CallTarget) -> bool {
+        let mut g = FunctionGraph::new("probe_into_iter");
+        let n = g.startblock;
+        let container = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target,
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        originates_from_iter_op(&g, &it)
+    }
+
+    #[test]
+    fn vec_into_iter_probe_rejects_other_vec_cursor() {
+        assert!(originates_from_into_iter_target(vec_into_iter_target()));
+        assert!(originates_from_into_iter_target(CallTarget::function_path(
+            ["alloc", "vec", "<Impl>", "into_iter",]
+        )));
+        assert!(
+            !originates_from_into_iter_target(CallTarget::function_path([
+                "other",
+                "vec",
+                "Cursor",
+                "into_iter",
+            ])),
+            "other::vec::Cursor::into_iter is not a list iterator"
+        );
+        assert!(originates_from_into_iter_target(CallTarget::method(
+            "into_iter",
+            Some("vec::Vec".into()),
+        )));
+        assert!(originates_from_into_iter_target(CallTarget::method(
+            "into_iter",
+            Some("alloc::vec::Vec".into()),
+        )));
+        assert!(originates_from_into_iter_target(CallTarget::method(
+            "into_iter",
+            Some("vec::Vec<i64>".into()),
+        )));
+        assert!(
+            !originates_from_into_iter_target(CallTarget::method(
+                "into_iter",
+                Some("other::vec::Cursor".into()),
+            )),
+            "Method into_iter on other::vec::Cursor is not a list iterator"
+        );
     }
 
     /// The `map` constructor is in the predecessor of the collect block.
@@ -2612,6 +2759,378 @@ mod tests {
             count_calls(&g, is_map_collect_target),
             1,
             "Map::collect residual survives a missing closure ADT"
+        );
+    }
+
+    fn vec_into_iter_target() -> CallTarget {
+        CallTarget::function_path(["vec", "<Impl>", "into_iter"])
+    }
+
+    fn fn_item_target() -> CallTarget {
+        CallTarget::function_path(["test", "pin_slot"])
+    }
+
+    /// `xs.into_iter().map(named_fn).collect()` — Vec `IntoIter` inner,
+    /// function-item callee. The loop calls the fn item per item
+    /// (`FunctionReprBase.call`) and `ll_append`s into the result Vec.
+    #[test]
+    fn rewrite_lowers_vec_into_iter_fn_item_map_collect() {
+        let mut g = FunctionGraph::new("test_vec_into_iter_fn_item_map_collect");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["some", "container", "make"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: vec_into_iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(7), true).unwrap();
+        let mapped = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"]),
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(Some("Map".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (a, a_args) = g.create_block_with_arg_vars(1);
+        let mapped_a = a_args[0].clone();
+        let collected = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: map_collect_target(),
+                    args: crate::model::call_args(vec![mapped_a]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(n, a, vec![mapped.clone()]);
+        g.set_goto(a, b, vec![collected.clone()]);
+
+        let mut site = collect_site(collected);
+        site.call_once_owner.clear();
+        site.fn_item_segments = Some(vec!["test".into(), "pin_slot".into()]);
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(
+            nexts.len(),
+            1,
+            "Vec IntoIter + fn-item map.collect must fold"
+        );
+        assert_eq!(
+            count_calls(&g, is_map_collect_target),
+            0,
+            "Map::collect residual must be gone"
+        );
+        assert_eq!(
+            count_calls(&g, is_map_ctor_target),
+            0,
+            "IntoIter::map residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut")
+            ),
+            0,
+            "a function item is not called through call_mut"
+        );
+        assert_eq!(
+            count_calls(&g, |t| *t == fn_item_target()),
+            1,
+            "the Some arm calls the function item directly"
+        );
+        let fn_item_args = g
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call { target, args, .. } if *target == fn_item_target() => {
+                    Some(args.len())
+                }
+                _ => None,
+            })
+            .expect("fn-item call");
+        assert_eq!(fn_item_args, 1, "the fn item is called with the item");
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments == &["vec".to_string(), "Vec".to_string(), "push".to_string()]
+            )),
+            1,
+            "one Vec::push on the Some arm"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "next")
+            ),
+            1,
+            "synthesized next on the Vec IntoIter"
+        );
+        let next_arg = g
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    args,
+                    ..
+                } if name == "next" => args.first().cloned(),
+                _ => None,
+            })
+            .expect("synthesized next");
+        assert!(
+            originates_from_iter_op(&g, &next_arg.into_variable()),
+            "Vec into_iter is a list-iterator origin"
+        );
+        let folded = rewire_next_call_sites(&mut g, &nexts);
+        assert_eq!(folded, 1, "the synthesized next diamond must fold");
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. } if segments == &["__iter_next".to_string()]
+            )),
+            1,
+            "native next op on the Vec IntoIter"
+        );
+    }
+
+    /// `.map(Wrapper).collect()` — a tuple-struct constructor function
+    /// item has no graph (`AdtConstructor`). The loop body builds the
+    /// aggregate (`constructor_fn_item_shape` / `ClassDesc.pycall`)
+    /// instead of a direct `Call(FunctionPath)`.
+    #[test]
+    fn rewrite_lowers_vec_into_iter_constructor_fn_item_map_collect() {
+        let mut g = FunctionGraph::new("test_vec_into_iter_ctor_fn_item_map_collect");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["some", "container", "make"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: vec_into_iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(7), true).unwrap();
+        let mapped = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"]),
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(Some("Map".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (a, a_args) = g.create_block_with_arg_vars(1);
+        let mapped_a = a_args[0].clone();
+        let collected = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: map_collect_target(),
+                    args: crate::model::call_args(vec![mapped_a]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(n, a, vec![mapped.clone()]);
+        g.set_goto(a, b, vec![collected.clone()]);
+
+        let mut site = collect_site(collected);
+        site.call_once_owner.clear();
+        site.fn_item_segments = Some(vec!["test".into(), "Wrapper".into()]);
+        site.fn_item_ctor = Some(crate::front::mir::AggregateShape::Operand {
+            index: 0,
+            transparent: true,
+        });
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(
+            nexts.len(),
+            1,
+            "Vec IntoIter + constructor fn-item map.collect must fold"
+        );
+        assert_eq!(
+            count_calls(&g, is_map_collect_target),
+            0,
+            "Map::collect residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut")
+            ),
+            0,
+            "a constructor function item is not called through call_mut"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.last().map(String::as_str) == Some("Wrapper")
+            )),
+            0,
+            "an AdtConstructor has no graph to call"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments == &["vec".to_string(), "Vec".to_string(), "push".to_string()]
+            )),
+            1,
+            "one Vec::push on the Some arm"
+        );
+    }
+
+    /// A `Vec<usize>` map-collect keeps `r_uint` through the mapped call
+    /// and the accumulator. `newrustvec_item_lltype` reads the stamped
+    /// header (`lltype.py` `malloc`); `usize` is `Unsigned` (`rint.py`
+    /// `unsigned_repr`) so `ll_getitem` (`rlist.py`) yields `r_uint`.
+    #[test]
+    fn rewrite_keeps_unsigned_item_on_usize_map_collect() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
+        use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+
+        let (mut g, collected) = build_map_collect_two_blocks();
+        let mut site = collect_site(collected);
+        site.call_once_owner.clear();
+        site.fn_item_segments = Some(vec!["test".into(), "pin_slot".into()]);
+        site.call_result_ty = ValueType::Unsigned;
+        site.rust_vec_kind = Some(VecItemKind::Int);
+        site.rust_vec_item_spelling = Some("usize".into());
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(nexts.len(), 1, "usize map.collect must fold");
+        assert_eq!(
+            call_result_tys(&g, |t| *t == fn_item_target()),
+            vec![ValueType::Unsigned],
+            "the fn-item result stays Unsigned"
+        );
+        let new_path = vec_helper_path(VecOp::NewEmpty, VecItemKind::Int)
+            .split("::")
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let header = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &new_path => op.result.clone(),
+                _ => None,
+            })
+            .expect("ll_vec_newemptylist_i accumulator");
+        let header_ty = header.concretetype().expect("the header is stamped");
+        assert_eq!(
+            rust_vec_item_lltype(&header_ty).expect("RustVec item lltype"),
+            &LowLevelType::Unsigned,
+            "Vec<usize> items stay Array(Unsigned)"
+        );
+
+        let (mut g, collected) = build_map_collect_two_blocks();
+        let mut site = collect_site(collected);
+        site.call_result_ty = ValueType::Unsigned;
+        site.rust_vec_kind = Some(VecItemKind::Int);
+        site.rust_vec_item_spelling = Some("usize".into());
+        let nexts = rewire_map_collect_sites(&mut g, &[site]);
+        assert_eq!(nexts.len(), 1, "closure usize map.collect must fold");
+        let header = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &new_path => op.result.clone(),
+                _ => None,
+            })
+            .expect("ll_vec_newemptylist_i accumulator");
+        let header_ty = header.concretetype().expect("the header is stamped");
+        assert_eq!(
+            rust_vec_item_lltype(&header_ty).expect("RustVec item lltype"),
+            &LowLevelType::Unsigned,
+            "closure-path Vec<usize> items stay Array(Unsigned)"
+        );
+    }
+
+    /// `call_result_ty` is Unsigned for every unsigned width; the header
+    /// follows the Vec's real item (`rint.py` `unsigned_repr` is only the
+    /// machine-word unsigned).
+    #[test]
+    fn stamp_collect_rust_vec_uses_item_spelling_not_unsigned_guess() {
+        use majit_ir::rvec::VecItemKind;
+        let kind = VecItemKind::Int;
+        let var = Variable::new();
+        let mut site = collect_site(var.clone());
+        site.call_result_ty = ValueType::Unsigned;
+        site.rust_vec_kind = Some(kind);
+        site.rust_vec_item_spelling = Some("u32".into());
+        stamp_collect_rust_vec(&var, &site);
+        assert_eq!(
+            var.concretetype(),
+            Some(crate::front::mir::rust_vec_header_lltype(kind, Some("u32"))),
+            "Vec<u32> header follows the u32 item, not the Unsigned guess"
+        );
+
+        let var = Variable::new();
+        let mut site = collect_site(var.clone());
+        site.call_result_ty = ValueType::Unsigned;
+        site.rust_vec_kind = Some(kind);
+        site.rust_vec_item_spelling = Some("usize".into());
+        stamp_collect_rust_vec(&var, &site);
+        assert_eq!(
+            var.concretetype(),
+            Some(crate::front::mir::rust_vec_header_lltype(
+                kind,
+                Some("usize")
+            )),
+            "Vec<usize> header stays the machine-word unsigned"
         );
     }
 

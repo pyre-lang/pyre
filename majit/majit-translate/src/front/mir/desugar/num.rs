@@ -1664,6 +1664,149 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
+    /// `core::convert::num::ptr_try_from_impls::<Impl>::try_from` or
+    /// `core::convert::num::<Impl>::try_from`. The FunDecl is Opaque;
+    /// the source and destination integer atoms on the callee signature
+    /// (falling back to the call-site operand when that signature is a
+    /// TypeVar) pick the arm.
+    fn int_try_from_callee_path(segments: &[String]) -> bool {
+        if crate::front::mir::num_impl_method_leaf(segments) == Some("try_from") {
+            return true;
+        }
+        let [first, .., module, impl_seg, leaf] = segments else {
+            return false;
+        };
+        first.as_str() == "core"
+            && module.as_str() == "ptr_try_from_impls"
+            && impl_seg.as_str() == "<Impl>"
+            && leaf.as_str() == "try_from"
+    }
+
+    /// `I64`/`U64` share the pointer word when Charon's target metadata
+    /// proves an eight-byte pointer — the same gate the existing
+    /// signed-word `usize::try_from` arm uses. `Isize`/`Usize` always
+    /// are that word.
+    fn try_from_pointer_word_is_64(&self) -> bool {
+        self.llbc.target_pointer_size() == Some(8)
+    }
+
+    fn try_from_same_word_signed(&self, src: &str, dst: &str) -> bool {
+        match (src, dst) {
+            ("Isize", "Isize") | ("I64", "I64") => true,
+            ("I64", "Isize") | ("Isize", "I64") => self.try_from_pointer_word_is_64(),
+            _ => false,
+        }
+    }
+
+    fn try_from_same_word_unsigned(&self, src: &str, dst: &str) -> bool {
+        match (src, dst) {
+            ("Usize", "Usize") | ("U64", "U64") => true,
+            ("U64", "Usize") | ("Usize", "U64") => self.try_from_pointer_word_is_64(),
+            _ => false,
+        }
+    }
+
+    fn try_from_same_width_sign_pair(&self, signed: &str, unsigned: &str) -> bool {
+        match (signed, unsigned) {
+            // `Isize`/`Usize` are the machine word at any pointer width.
+            // `I64`/`U64` are that word only when the pointer is eight
+            // bytes (`rarithmetic.py` `intmask` / `r_uint` mask to
+            // `LONG_BIT`); otherwise they are `r_longlong` / `r_ulonglong`.
+            ("Isize", "Usize") => true,
+            ("I64", "U64") | ("I64", "Usize") | ("Isize", "U64") => {
+                self.try_from_pointer_word_is_64()
+            }
+            _ => false,
+        }
+    }
+
+    /// Same-width signed↔unsigned `try_from`: one signed `int_lt(x, 0)`
+    /// on the word, then `intmask` / `r_uint` (`rarithmetic.py`
+    /// `intmask`, `r_uint`). RPython has no TryFrom object; the closest
+    /// shape is that range test followed by the signedness narrowing.
+    /// Result `Ok=0` / `Err=1` is that comparison, the same tagged-pair
+    /// arms [`Self::try_lower_i64_to_i32_try_from`] materializes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+    )]
+    fn emit_sign_bit_try_from_result(
+        &mut self,
+        mir_bb: usize,
+        arg: Variable,
+        src_unsigned: bool,
+        dest_unsigned: bool,
+        owner: &str,
+        td: &TypeDecl,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let bb_id = self.emit_bb(mir_bb);
+        let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
+            let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(result.clone()),
+                kind,
+            });
+            result
+        };
+        let cmp_word = if src_unsigned {
+            push_op(
+                &mut self.graph,
+                rarithmetic_mask("intmask", arg.clone(), ValueType::Int),
+            )
+        } else {
+            arg.clone()
+        };
+        let zero = push_op(&mut self.graph, OpKind::ConstInt(0));
+        let disc = push_op(
+            &mut self.graph,
+            OpKind::BinOp {
+                op: "lt".to_string(),
+                lhs: cmp_word.clone(),
+                rhs: zero,
+                result_ty: ValueType::Int,
+            },
+        );
+        let (payload, payload_ty) = if dest_unsigned {
+            (
+                push_op(
+                    &mut self.graph,
+                    rarithmetic_mask("r_uint", arg, ValueType::Unsigned),
+                ),
+                ValueType::Unsigned,
+            )
+        } else {
+            (cmp_word, ValueType::Int)
+        };
+        let payload_owner =
+            Self::tagged_pair_payload_owner(td, owner, 0).unwrap_or_else(|| owner.to_string());
+        self.emit_tagged_pair_aggregate_typed(
+            mir_bb,
+            owner,
+            &payload_owner,
+            disc,
+            payload,
+            payload_ty,
+            dest_local,
+            target,
+        )?;
+        Ok(true)
+    }
+
+    /// Lower an integer `try_from` core shell whose source and
+    /// destination atoms the callee signature names.
+    ///
+    /// Infallible same-word pairs (`isize::try_from(i64)`,
+    /// `usize::try_from(u64)`, and the reverse, plus the small-uint
+    /// widen `usize::try_from(<u8|u16|u32>)`) become always-`Ok`:
+    /// `__discriminant = 0` and `__pos_0 = arg`. Upstream
+    /// `rarithmetic.py widen` is the same no-op on the word carrier.
+    ///
+    /// Same-width signed↔unsigned pairs, and `usize::try_from(i32)`
+    /// (negative fails; every non-negative `i32` fits), keep Rust's
+    /// observable `Result` as a runtime tag via
+    /// [`Self::emit_sign_bit_try_from_result`].
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -1679,49 +1822,66 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        let [first, .., module, impl_seg, leaf] = segments else {
-            return Ok(false);
-        };
-        if first.as_str() != "core"
-            || !matches!(module.as_str(), "num" | "ptr_try_from_impls")
-            || impl_seg.as_str() != "<Impl>"
-            || leaf.as_str() != "try_from"
-        {
+        if !Self::int_try_from_callee_path(segments) {
             return Ok(false);
         }
         let [arg] = args else {
             return Ok(false);
         };
-        let CallKind::Fun(FunId::Regular { id }) = kind else {
+        let sig_src = match kind {
+            CallKind::Fun(FunId::Regular { id }) => self
+                .llbc
+                .fn_by_id(*id)
+                .and_then(|fd| fd.signature.inputs.first()),
+            _ => None,
+        };
+        let src_signed = sig_src
+            .and_then(|ty| self.tyref_literal_int_atom(ty))
+            .or_else(|| first_arg_ty.and_then(|ty| self.tyref_literal_int_atom(ty)));
+        let src_unsigned = sig_src
+            .and_then(|ty| self.tyref_literal_uint_atom(ty))
+            .or_else(|| first_arg_ty.and_then(|ty| self.tyref_literal_uint_atom(ty)));
+        let result_ty = if self.tyref_adt_def_id(dest_ty).is_some() {
+            dest_ty
+        } else {
+            self.body
+                .locals
+                .locals
+                .get(dest_local)
+                .map(|decl| &decl.ty)
+                .unwrap_or(dest_ty)
+        };
+        let success_ty = self.tyref_adt_type_arg(result_ty, 0).or_else(|| {
+            self.body
+                .locals
+                .locals
+                .get(dest_local)
+                .and_then(|decl| self.tyref_adt_type_arg(&decl.ty, 0))
+        });
+        let Some(success_ty) = success_ty else {
             return Ok(false);
         };
-        let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return Ok(false);
-        };
-        let declared_src = fd.signature.inputs.first();
-        let src_uint_atom = declared_src
-            .and_then(|src| self.tyref_literal_uint_atom(src))
-            .or_else(|| first_arg_ty.and_then(|src| self.tyref_literal_uint_atom(src)));
-        let src_int_atom = declared_src
-            .and_then(|src| self.tyref_literal_int_atom(src))
-            .or_else(|| first_arg_ty.and_then(|src| self.tyref_literal_int_atom(src)));
-        let Some(success_ty) = self.tyref_adt_type_arg(dest_ty, 0) else {
-            return Ok(false);
-        };
-        let dst_uint_atom = self.tyref_literal_uint_atom(&success_ty);
-        let dst_int_atom = self.tyref_literal_int_atom(&success_ty);
-        let usize_to_isize = src_uint_atom == Some("Usize") && dst_int_atom == Some("Isize");
-        let src_is_small_uint = matches!(src_uint_atom, Some("U8" | "U16" | "U32"));
-        let src_is_signed_word = match src_int_atom {
-            Some("Isize") => true,
-            Some("I64") => self.llbc.target_pointer_size() == Some(8),
+        let dst_signed = self.tyref_literal_int_atom(&success_ty);
+        let dst_unsigned = self.tyref_literal_uint_atom(&success_ty);
+        let src_is_small_uint = matches!(src_unsigned, Some("U8" | "U16" | "U32"));
+        let infallible_same_word = match (src_signed, dst_signed, src_unsigned, dst_unsigned) {
+            (Some(src), Some(dst), _, _) => self.try_from_same_word_signed(src, dst),
+            (_, _, Some(src), Some(dst)) => self.try_from_same_word_unsigned(src, dst),
             _ => false,
         };
-        let to_usize = dst_uint_atom == Some("Usize") && (src_is_small_uint || src_is_signed_word);
-        if !usize_to_isize && !to_usize {
+        let infallible =
+            infallible_same_word || (src_is_small_uint && dst_unsigned == Some("Usize"));
+        let sign_bit = match (src_signed, dst_unsigned, src_unsigned, dst_signed) {
+            (Some(src), Some(dst), _, _) => {
+                self.try_from_same_width_sign_pair(src, dst) || (src == "I32" && dst == "Usize")
+            }
+            (_, _, Some(src), Some(dst)) => self.try_from_same_width_sign_pair(dst, src),
+            _ => false,
+        };
+        if !infallible && !sign_bit {
             return Ok(false);
         }
-        let Some(def_id) = self.tyref_adt_def_id(dest_ty) else {
+        let Some(def_id) = self.tyref_adt_def_id(result_ty) else {
             return Ok(false);
         };
         let Some(td) = self.llbc.type_by_id(def_id) else {
@@ -1735,10 +1895,10 @@ impl<'a> Lowering<'a> {
         let owner = format!(
             "{}{}",
             td.item_meta.name_path_str(),
-            tyref_enum_instantiation_suffix(dest_ty, self.llbc, self.tombstoned_leaves)
+            tyref_enum_instantiation_suffix(result_ty, self.llbc, self.tombstoned_leaves)
         );
         let arg = arg.clone();
-        if usize_to_isize {
+        if src_unsigned == Some("Usize") && dst_signed == Some("Isize") {
             let max = match self.llbc.target_pointer_size() {
                 Some(4) => i32::MAX as u64,
                 Some(8) => i64::MAX as u64,
@@ -1781,58 +1941,17 @@ impl<'a> Lowering<'a> {
             )?;
             return Ok(true);
         }
-        if src_is_signed_word {
-            let bb_id = self.emit_bb(mir_bb);
-            let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
-                let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: Some(result.clone()),
-                    kind,
-                });
-                result
-            };
-            let zero = push_op(&mut self.graph, OpKind::ConstInt(0));
-            // Result convention: Ok=0, Err=1.  For equal-width signed →
-            // unsigned conversion the sign test is the complete overflow
-            // predicate.
-            let disc = push_op(
-                &mut self.graph,
-                OpKind::BinOp {
-                    op: "lt".to_string(),
-                    lhs: arg.clone(),
-                    rhs: zero,
-                    result_ty: ValueType::Int,
-                },
-            );
-            let payload = push_op(
-                &mut self.graph,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: ["rpython", "rlib", "rarithmetic", "r_uint"]
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                    },
-                    args: crate::model::call_args(vec![arg]),
-                    result_ty: ValueType::Unsigned,
-                },
-            );
-            let payload_owner =
-                Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
-            self.emit_tagged_pair_aggregate_typed(
+        if sign_bit {
+            return self.emit_sign_bit_try_from_result(
                 mir_bb,
+                arg,
+                src_unsigned.is_some(),
+                dst_unsigned.is_some(),
                 &owner,
-                &payload_owner,
-                disc,
-                payload,
-                ValueType::Unsigned,
+                td,
                 dest_local,
                 target,
-            )?;
-            return Ok(true);
+            );
         }
         // Dest is a declared Result. Materialize the tagged-pair
         // instance so field reads (`__discriminant` / variant payload)
@@ -1849,12 +1968,21 @@ impl<'a> Lowering<'a> {
         });
         let payload_owner =
             Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
-        self.emit_tagged_pair_aggregate(
+        // `rint.py` `unsigned_repr`: an unsigned dest atom stays
+        // `Unsigned`. `IntegerRepr.convert_from_to` keeps that signedness
+        // on the Ok payload (`emit_tagged_pair_aggregate` hardcodes Int).
+        let payload_ty = if dst_unsigned.is_some() {
+            ValueType::Unsigned
+        } else {
+            ValueType::Int
+        };
+        self.emit_tagged_pair_aggregate_typed(
             mir_bb,
             &owner,
             &payload_owner,
             disc,
             arg,
+            payload_ty,
             dest_local,
             target,
         )?;
@@ -1874,8 +2002,10 @@ impl<'a> Lowering<'a> {
     /// read only on the proven-in-range Ok arm. `i64::try_from(i128)`
     /// (`w_range_iter` one-past bound) uses `longlongmask`
     /// (`rbuiltin.py` `rarith_longlongmask`) so the Ok payload is the
-    /// 64-bit signed word. Other source/destination pairs stay residual
-    /// until their own bounds and signedness rules are ported.
+    /// 64-bit signed word. `u32::try_from(i64)` is the unsigned sibling:
+    /// `0 <= value <= u32::MAX`, then `r_uint` (`rarithmetic.py`). Other
+    /// source/destination pairs stay residual until their own bounds and
+    /// signedness rules are ported.
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -1923,12 +2053,17 @@ impl<'a> Lowering<'a> {
         let Some(success_ty) = success_ty else {
             return Ok(false);
         };
-        let Some(dst_atom) = self.tyref_literal_int_atom(&success_ty) else {
-            return Ok(false);
-        };
-        let i128_to_i64 = src_atom == "I128" && dst_atom == "I64";
-        let i64_to_i32 = matches!(src_atom, "I64" | "Isize") && dst_atom == "I32";
-        if !i128_to_i64 && !i64_to_i32 {
+        let dst_signed = self.tyref_literal_int_atom(&success_ty);
+        let dst_unsigned = self.tyref_literal_uint_atom(&success_ty);
+        let i128_to_i64 = src_atom == "I128" && dst_signed == Some("I64");
+        let i64_to_i32 = matches!(src_atom, "I64" | "Isize") && dst_signed == Some("I32");
+        // `u32::MAX` is not a positive `Signed` word on a 32-bit target
+        // (`IntegerRepr.convert_from_to`). Take this arm only when the
+        // pointer word is 64-bit; otherwise decline.
+        let i64_to_u32 = matches!(src_atom, "I64" | "Isize")
+            && dst_unsigned == Some("U32")
+            && self.try_from_pointer_word_is_64();
+        if !i128_to_i64 && !i64_to_i32 && !i64_to_u32 {
             return Ok(false);
         }
         let result_ty = if self.tyref_adt_def_id(dest_ty).is_some() {
@@ -1964,14 +2099,14 @@ impl<'a> Lowering<'a> {
         // Bounds live in the signed word bank (`history.py` `getkind`
         // refuses `SignedLongLongLong`). `i64::MIN`/`MAX` are that bank;
         // a `ConstInt128` bound would not project.
-        let min = push_op(
-            &mut self.graph,
-            OpKind::ConstInt(if i128_to_i64 {
-                i64::MIN
-            } else {
-                i32::MIN as i64
-            }),
-        );
+        let (min_v, max_v) = if i128_to_i64 {
+            (i64::MIN, i64::MAX)
+        } else if i64_to_u32 {
+            (0, i64::from(u32::MAX))
+        } else {
+            (i64::from(i32::MIN), i64::from(i32::MAX))
+        };
+        let min = push_op(&mut self.graph, OpKind::ConstInt(min_v));
         let below = push_op(
             &mut self.graph,
             OpKind::BinOp {
@@ -1981,14 +2116,7 @@ impl<'a> Lowering<'a> {
                 result_ty: ValueType::Int,
             },
         );
-        let max = push_op(
-            &mut self.graph,
-            OpKind::ConstInt(if i128_to_i64 {
-                i64::MAX
-            } else {
-                i32::MAX as i64
-            }),
-        );
+        let max = push_op(&mut self.graph, OpKind::ConstInt(max_v));
         let above = push_op(
             &mut self.graph,
             OpKind::BinOp {
@@ -2014,22 +2142,35 @@ impl<'a> Lowering<'a> {
         );
         // `i64::try_from(i128)` is in range on the Ok arm, so
         // `longlongmask` is the 64-bit signed word (`rbuiltin.py`).
-        let payload = if i128_to_i64 {
-            push_op(
-                &mut self.graph,
-                rarithmetic_mask("longlongmask", arg.clone(), ValueType::Int),
+        // `u32::try_from(i64)` retypes with `r_uint` (`rarithmetic.py`).
+        let (payload, payload_ty) = if i128_to_i64 {
+            (
+                push_op(
+                    &mut self.graph,
+                    rarithmetic_mask("longlongmask", arg.clone(), ValueType::Int),
+                ),
+                ValueType::Int,
+            )
+        } else if i64_to_u32 {
+            (
+                push_op(
+                    &mut self.graph,
+                    rarithmetic_mask("r_uint", arg.clone(), ValueType::Unsigned),
+                ),
+                ValueType::Unsigned,
             )
         } else {
-            arg.clone()
+            (arg.clone(), ValueType::Int)
         };
         let payload_owner =
             Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
-        self.emit_tagged_pair_aggregate(
+        self.emit_tagged_pair_aggregate_typed(
             mir_bb,
             &owner,
             &payload_owner,
             disc,
             payload,
+            payload_ty,
             dest_local,
             target,
         )?;
