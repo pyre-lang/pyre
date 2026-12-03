@@ -5118,6 +5118,23 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// CCHARP operand for `llmemory.raw_memcopy` of a window.
+    /// Already-`CCHARP` aliases (`lltype.py` `ann_cast_int_to_ptr` of a
+    /// CCHARP is CCHARP→Integer). An Integer / unstamped word is a fresh
+    /// `cast_int_to_ptr(CCHARP, int)` so a carried Integer local is not
+    /// this operand.
+    pub(in crate::front::mir) fn ccharp_memcopy_operand(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+    ) -> Variable {
+        if self.var_already_ccharp(&ptr) {
+            return ptr;
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        emit_cast_int_to_ccharp(&mut self.graph, bb_id, ptr)
+    }
+
     /// Length word of a window data `var`, if this frame already holds it.
     pub(in crate::front::mir) fn window_len_companion(&self, var: &Variable) -> Option<Variable> {
         for (local, slot) in self.local_var.iter().enumerate() {
@@ -5335,6 +5352,32 @@ impl<'a> Lowering<'a> {
             },
         });
         dest
+    }
+
+    /// Window → append onto an existing unsigned list (`rlist.py`
+    /// `ll_extend_with_str` / `_ll_resize_ge` then `ll_setitem_fast`
+    /// of `size` raw chars from `cp`).
+    pub(in crate::front::mir) fn emit_ll_extend_with_charp(
+        &mut self,
+        mir_bb: usize,
+        lst: Variable,
+        ptr: Variable,
+        len: Variable,
+    ) {
+        let ptr = {
+            let coerced = self.ensure_window_ccharp(mir_bb, ptr);
+            stamp_as_ccharp(&coerced);
+            coerced
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::ExtendWithCharp {
+                lst,
+                cp: ptr,
+                count: len,
+            },
+        });
     }
 
     /// One-byte `raw_load` at `data + index` (`CCHARP`).
@@ -5752,6 +5795,23 @@ impl<'a> Lowering<'a> {
         Ok((ptr, len))
     }
 
+    /// True when `range` is a `Range` / `RangeFrom` / `RangeTo` this
+    /// body constructed (`slice_index.py` records the bounds at the
+    /// constructor, then `ll_stringslice` consumes them).
+    pub(in crate::front::mir) fn window_index_is_body_range(&self, range: &Variable) -> bool {
+        self.slice_index_range_sites
+            .iter()
+            .any(|site| site.range_result == *range)
+            || self
+                .slice_index_rangefrom_sites
+                .iter()
+                .any(|site| site.range_result == *range)
+            || self
+                .slice_index_rangeto_sites
+                .iter()
+                .any(|site| site.range_result == *range)
+    }
+
     /// Proven window-view identity. `jtransform.handle_regular_call` keeps
     /// the target graph; only these callees may drop the call. Deref is
     /// [`Self::is_container_identity_deref`], borrow is
@@ -5838,6 +5898,7 @@ impl<'a> Lowering<'a> {
             "core::slice::index::<Impl>::index"
                 | "core::slice::index::<Impl>::index_mut"
                 | "core::slice::<Impl>::get"
+                | "core::slice::[v0]::get"
                 | "alloc::vec::<Impl>::index"
                 | "alloc::vec::<Impl>::index_mut"
                 | "core::array::<Impl>::index"
@@ -5849,14 +5910,20 @@ impl<'a> Lowering<'a> {
                 .map(|(_, len)| len.clone())
                 .or_else(|| self.window_len_companion(&args[0]))
         {
-            return self.window_subslice(
-                mir_bb,
-                args[0].clone(),
-                len,
-                &args[1],
-                arg_is_range_full,
-                true,
-            );
+            // `get` with a usize is `Option<&T>` (`ll_getitem_fast`).
+            // Only a Range built in this body is `ll_stringslice`
+            // (`rstr.py` `ll_stringslice` / `rffi.ptradd`).
+            let get = matches!(name, "core::slice::<Impl>::get" | "core::slice::[v0]::get");
+            if !get || arg_is_range_full || self.window_index_is_body_range(&args[1]) {
+                return self.window_subslice(
+                    mir_bb,
+                    args[0].clone(),
+                    len,
+                    &args[1],
+                    arg_is_range_full,
+                    true,
+                );
+            }
         }
         if let Some((0, len)) = pair_lens.first().cloned()
             && self.is_window_view_identity(reg)
@@ -5903,13 +5970,7 @@ impl<'a> Lowering<'a> {
         }
         if args.len() == 2
             && first_ty.is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
-            && matches!(
-                name,
-                "alloc::vec::<Impl>::index"
-                    | "alloc::vec::<Impl>::index_mut"
-                    | "core::slice::index::<Impl>::index"
-                    | "core::slice::index::<Impl>::index_mut"
-            )
+            && is_std_index_impl_name(name)
         {
             let (ptr, len) = self.emit_list_to_window(mir_bb, args[0].clone(), first_ty)?;
             return self.window_subslice(mir_bb, ptr, len, &args[1], arg_is_range_full, true);
@@ -8077,9 +8138,9 @@ impl<'a> Lowering<'a> {
         ) else {
             return false;
         };
-        emitted.as_slice() == ["slice", "iter", "Iter", "position"]
-            || (emitted.last().map(String::as_str) == Some("position")
-                && emitted.iter().any(|s| s == "Iter" || s == "iterator"))
+        crate::front::iter_adapter::is_iterator_find_or_position_target(&CallTarget::function_path(
+            emitted,
+        )) == Some(crate::front::iter_adapter::IteratorFindKind::Position)
     }
 
     /// Haystack STR of a `["core","slice","iter"]` iterator that was

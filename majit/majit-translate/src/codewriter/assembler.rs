@@ -4260,6 +4260,7 @@ impl AssemblerEncode for Assembler {
                 OpKind::NewTuple { .. } => "NewTuple",
                 OpKind::NewList { .. } => "NewList",
                 OpKind::GetSlice { .. } => "GetSlice",
+                OpKind::ExtendWithCharp { .. } => "ExtendWithCharp",
                 OpKind::New { .. } => "New",
                 OpKind::RawMalloc { .. } => "RawMalloc",
                 OpKind::RawFree { .. } => "RawFree",
@@ -8190,6 +8191,9 @@ fn op_kind_to_opname(kind: &crate::model::OpKind) -> String {
         // out of graphs that drop to the legacy walker.  The opname exists
         // only for exhaustiveness / diagnostics.
         OpKind::GetSlice { .. } => "getslice".into(),
+        // `extend_with_charp` is rtyped to a `direct_call` of the minted
+        // helper; it must not reach the assembler as a jitcode op.
+        OpKind::ExtendWithCharp { .. } => "extend_with_charp".into(),
         // The opname-dispatch spine lowers the rtyper helper graphs to
         // register-shaped blackhole insns, carrying the resolved opname
         // (`strlen`/`strgetitem`/`strsetitem`/`newstr`/…) verbatim.  The

@@ -4184,6 +4184,9 @@ pub(crate) fn op_operand_vars(kind: &OpKind) -> Vec<Variable> {
         | OpKind::NewTuple { args }
         | OpKind::NewList { args }
         | OpKind::GetSlice { args } => args.clone(),
+        OpKind::ExtendWithCharp { lst, cp, count } => {
+            vec![lst.clone(), cp.clone(), count.clone()]
+        }
         OpKind::LoweredBlackholeOp { args, .. } => crate::model::call_arg_vars(args),
         // `new_array_clear(v_length, arraydescr)` — only the length is an
         // SSA operand; the arraydescr is a descriptor, not a value.
@@ -17221,6 +17224,7 @@ fn concrete_type_of_producer(kind: &OpKind) -> Option<crate::model::ConcreteType
         | OpKind::NewListClear { .. }
         | OpKind::NewTuple { .. }
         | OpKind::NewList { .. } => crate::model::ConcreteType::GcRef,
+        OpKind::ExtendWithCharp { .. } => crate::model::ConcreteType::Void,
         OpKind::CallElidable { result_kind, .. }
         | OpKind::CallResidual { result_kind, .. }
         | OpKind::CallMayForce { result_kind, .. }

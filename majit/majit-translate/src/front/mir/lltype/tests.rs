@@ -3235,8 +3235,8 @@ fn opaque_refcell_residual_class_root_is_layout_present_cell_class() {
     let harvested = super::collect_foreign_opaque_method_externals(&opaque_llbc, Some(&fields));
     let row = harvested
         .iter()
-        .find(|(segments, _, _)| segments.last().map(String::as_str) == Some("new"));
-    let Some((_, _, result_ty)) = row else {
+        .find(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("new"));
+    let Some((_, _, result_ty, _)) = row else {
         panic!("RefCell::new must be harvested, got {harvested:?}");
     };
     assert_eq!(
@@ -10961,6 +10961,7 @@ fn window_classifier_predicates() {
     assert!(!super::tyref_is_u8_window(&mut_slice, &llbc));
     assert!(super::tyref_is_mut_u8_slice(&mut_slice, &llbc));
     assert!(!super::tyref_is_mut_u8_slice(&shared, &llbc));
+    assert!(!super::tyref_is_mut_u8_slice(&const_ptr, &llbc));
     let box_u8 = TyRef::Other(
         serde_json::json!({
             "Adt": {
@@ -11065,6 +11066,7 @@ fn window_local_len_shadow(block_u8: bool, str_view: bool, list_view: bool) -> O
         &[list_view],
         &[],
         &[block_u8],
+        &[],
         crate::ErrorCarrierSpec::default(),
     )[0]
 }
@@ -11092,6 +11094,79 @@ fn window_block_u8_local_has_no_length_shadow() {
         None,
         "list_view window stays the list"
     );
+}
+
+fn mut_u8_local_len_shadow(arg_count: u64, window: bool) -> Option<usize> {
+    let mut_slice = window_mut_slice();
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": arg_count,
+        "locals": [window_local(0, &usize_ty()), window_local(1, &mut_slice)]
+    }))
+    .expect("mut u8 Locals");
+    let llbc = window_llbc(vec![], vec![]);
+    super::pair_len_shadows_of(
+        &locals,
+        &llbc,
+        &[false, false],
+        &[false, false],
+        &[false, false],
+        &[],
+        &[false, false],
+        &[false, window],
+        crate::ErrorCarrierSpec::default(),
+    )[1]
+}
+
+/// Body-local `&mut [u8]` used as `index` / `copy_from_slice` dest is
+/// the `{ptr, len}` view `rlist.py` `ll_listsetslice` copies into. A
+/// parameter of that type, and a body local that is not that dest,
+/// keep the one-word helper ABI (`tyref_is_u8_window` stays Shared).
+#[test]
+fn mut_u8_body_local_has_length_shadow_parameter_does_not() {
+    assert!(
+        mut_u8_local_len_shadow(0, true).is_some(),
+        "body-local `&mut [u8]` listsetslice dest (index 1, arg_count 0) keeps a length shadow"
+    );
+    assert_eq!(
+        mut_u8_local_len_shadow(0, false),
+        None,
+        "body-local `&mut [u8]` that is not a listsetslice dest stays one word"
+    );
+    assert_eq!(
+        mut_u8_local_len_shadow(1, true),
+        None,
+        "parameter `&mut [u8]` (index 1, arg_count 1) stays one word"
+    );
+}
+
+#[test]
+fn mut_u8_window_recv_name_is_exact_slice_len_and_get() {
+    assert!(super::is_mut_u8_window_recv_name(
+        "core::slice::<Impl>::len"
+    ));
+    assert!(super::is_mut_u8_window_recv_name(
+        "core::slice::<Impl>::get"
+    ));
+    assert!(super::is_mut_u8_window_recv_name(
+        "core::slice::<Impl>::get_mut"
+    ));
+    assert!(super::is_mut_u8_window_recv_name(
+        "core::slice::<Impl>::as_mut_ptr"
+    ));
+    assert!(super::is_mut_u8_window_recv_name("core::slice::[v0]::len"));
+    assert!(super::is_mut_u8_window_recv_name(
+        "core::slice::[v0]::as_mut_ptr"
+    ));
+    assert!(super::is_mut_u8_window_recv_name("core::slice::[v0]::get"));
+    assert!(!super::is_mut_u8_window_recv_name(
+        "core::slice::<Impl>::reverse"
+    ));
+    assert!(!super::is_mut_u8_window_recv_name(
+        "core::slice::[v0]::reverse"
+    ));
+    assert!(!super::is_mut_u8_window_recv_name(
+        "core::slice::<Impl>::len_utf8"
+    ));
 }
 
 #[test]
@@ -14858,6 +14933,66 @@ fn num_impl_method_leaf_skips_inherent_identity() {
         ])),
         Some("checked_add")
     );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&["core", "num", "usize", "checked_add"])),
+        Some("checked_add")
+    );
+    assert_eq!(
+        crate::front::checked_arith::checked_arith_callee_leaf(&CallTarget::function_path([
+            "core",
+            "num",
+            "usize",
+            "checked_add",
+        ])),
+        Some("checked_add")
+    );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&["core", "num", "i64", "from_le_bytes"])),
+        Some("from_le_bytes")
+    );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&[
+            "core",
+            "num",
+            "<Impl>",
+            "from_le_bytes"
+        ])),
+        Some("from_le_bytes")
+    );
+}
+
+#[test]
+fn core_array_equality_segments_accept_crate_stripped_and_impl_identity() {
+    let owned = |segs: &[&str]| segs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        crate::front::mir::is_core_array_equality_segments(&owned(&[
+            "core", "array", "equality", "<Impl>", "ne"
+        ])),
+        Some("ne")
+    );
+    assert_eq!(
+        crate::front::mir::is_core_array_equality_segments(&owned(&[
+            "array", "equality", "<Impl>", "eq"
+        ])),
+        Some("eq")
+    );
+    assert_eq!(
+        crate::front::mir::is_core_array_equality_segments(&owned(&[
+            "core",
+            "array",
+            "equality",
+            "<Impl>",
+            "<impl core::cmp::PartialEq<[u8; 8]>>",
+            "ne"
+        ])),
+        Some("ne")
+    );
+    assert_eq!(
+        crate::front::mir::is_core_array_equality_segments(&owned(&[
+            "core", "cmp", "<Impl>", "ne"
+        ])),
+        None
+    );
 }
 
 /// Foreign payload-enum associated fn whose FunDecl is Opaque (the
@@ -14985,14 +15120,14 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     // classdef-less `SomeInstance`.
     let llbc = gc_alloc_outcome_from_hook_fixture();
     let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
-    let row = harvested.iter().find(|(segments, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _)| {
         segments == &["GcAllocOutcome".to_string(), "from_hook".to_string()]
     });
     assert!(
         row.is_some(),
         "from_hook must be harvested under [GcAllocOutcome, from_hook]: {harvested:?}"
     );
-    let (_, _, result_ty) = row.unwrap();
+    let (_, _, result_ty, _) = row.unwrap();
     assert_eq!(
         result_ty,
         &crate::model::ValueType::Ref(Some("GcAllocOutcome".into()))
@@ -15000,7 +15135,7 @@ fn foreign_payload_enum_associated_fn_is_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _)| segments.last().map(String::as_str)
+            .any(|(segments, _, _, _)| segments.last().map(String::as_str)
                 == Some("allocated_or_abort")),
         "RawPtr self-method on a payload enum is declined by result type: {harvested:?}"
     );
@@ -15089,7 +15224,7 @@ fn string_new_opaque_fixture() -> Llbc {
 fn foreign_opaque_string_new_keeps_str_family_root() {
     let llbc = string_new_opaque_fixture();
     let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
-    let row = harvested.iter().find(|(segments, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("new")
             && segments.iter().any(|s| s == "String" || s == "string")
     });
@@ -15097,7 +15232,7 @@ fn foreign_opaque_string_new_keeps_str_family_root() {
         row.is_some(),
         "String::new must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty) = row.unwrap();
+    let (_, _, result_ty, _) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("String::new residual must keep a named Ref, got {result_ty:?}");
     };
@@ -15192,14 +15327,14 @@ fn opaque_associated_constructor_fixture() -> Llbc {
 fn foreign_opaque_associated_constructor_is_harvested() {
     let llbc = opaque_associated_constructor_fixture();
     let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
-    let row = harvested.iter().find(|(segments, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("new") && segments.iter().any(|s| s == "Mutex")
     });
     assert!(
         row.is_some(),
         "one-arg opaque associated constructor must be harvested: {harvested:?}"
     );
-    let (segments, signature, result_ty) = row.unwrap();
+    let (segments, signature, result_ty, _) = row.unwrap();
     assert_eq!(
         signature.argnames.len(),
         1,
@@ -15341,7 +15476,7 @@ fn hashmap_get_mut_option_mut_i64_fixture() -> Llbc {
 fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
     let llbc = hashmap_get_option_ref_fixture();
     let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
-    let row = harvested.iter().find(|(segments, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("get")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
     });
@@ -15349,7 +15484,7 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
         row.is_some(),
         "HashMap::get must be harvested: {harvested:?}"
     );
-    let (_, _, result_ty) = row.unwrap();
+    let (_, _, result_ty, _) = row.unwrap();
     let crate::model::ValueType::Ref(Some(root)) = result_ty else {
         panic!("HashMap::get residual must keep a named Ref, got {result_ty:?}");
     };
@@ -15363,11 +15498,11 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
 fn foreign_opaque_hashmap_get_mut_scalar_does_not_keep_niche_option_spelling() {
     let llbc = hashmap_get_mut_option_mut_i64_fixture();
     let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
-    let row = harvested.iter().find(|(segments, _, _)| {
+    let row = harvested.iter().find(|(segments, _, _, _)| {
         segments.last().map(String::as_str) == Some("get_mut")
             && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
     });
-    if let Some((_, _, result_ty)) = row {
+    if let Some((_, _, result_ty, _)) = row {
         match result_ty {
             crate::model::ValueType::Ref(Some(root)) => {
                 assert!(
@@ -15393,7 +15528,7 @@ fn range_contains_is_not_harvested_as_function_path() {
     assert!(
         !harvested
             .iter()
-            .any(|(segments, _, _)| segments.last().map(String::as_str) == Some("contains")),
+            .any(|(segments, _, _, _)| segments.last().map(String::as_str) == Some("contains")),
         "Range::contains must not be harvested: {harvested:?}"
     );
 }

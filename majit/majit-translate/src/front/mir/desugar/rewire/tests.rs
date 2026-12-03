@@ -1643,6 +1643,51 @@ fn core_option_result_method_paths() {
         "mycrate::option::<Impl>::filter",
         "filter"
     ));
+    assert!(
+        super::is_core_option_method("option::<Impl>::ok_or", "ok_or"),
+        "crate-stripped harvest `option::<Impl>::ok_or`"
+    );
+    assert!(
+        super::is_core_option_method(
+            "core::option::<Impl>::<impl core::option::Option<v0>>::ok_or",
+            "ok_or"
+        ),
+        "impl-identity segment between owner and leaf"
+    );
+    assert!(super::is_core_option_method(
+        "option::Option::<impl core::option::Option<v0>>::ok_or",
+        "ok_or"
+    ));
+    assert!(
+        super::is_core_option_method("core::option::Option::<Impl>::ok_or", "ok_or"),
+        "name_path `core::option::Option::<Impl>::ok_or`"
+    );
+    assert!(super::is_core_option_method(
+        "option::Option::<Impl>::ok_or",
+        "ok_or"
+    ));
+}
+
+#[test]
+fn disc_combinator_requires_core_option_result_callee() {
+    use super::DiscCombinator;
+    assert_eq!(
+        DiscCombinator::from_method("is_ok", 1, Some("core::result::<Impl>::is_ok")),
+        Some(DiscCombinator::ResultIsOk)
+    );
+    assert_eq!(
+        DiscCombinator::from_method("is_ok", 1, Some("core::result::Result::<Impl>::is_ok")),
+        Some(DiscCombinator::ResultIsOk)
+    );
+    assert_eq!(
+        DiscCombinator::from_method("is_ok", 1, None),
+        None,
+        "a user fn is_ok(r) is not Result::is_ok"
+    );
+    assert_eq!(
+        DiscCombinator::from_method("is_ok", 1, Some("mycrate::is_ok")),
+        None
+    );
 }
 
 #[test]

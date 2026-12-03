@@ -442,14 +442,54 @@ pub(crate) fn path_without_impl_identity(segments: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Inherent integer primitive Self (`FUN_DECL_IDENT`
+/// `core::num::usize::checked_add`). `"<Impl>"` is the template
+/// `name_path` token; identity uses the primitive instead.
+fn is_core_num_primitive_self(seg: &str) -> bool {
+    matches!(
+        seg,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
+
 /// Leaf of a `core::num::<Impl>::{leaf}` call, including the
 /// crate-stripped `num::<Impl>::{leaf}` spelling `spec_segments`
-/// emits. Identity segments are skipped, so a colliding primitive
-/// method keeps the leaf its matcher reads.
+/// emits and the FunDecl-identity primitive Self
+/// `core::num::usize::{leaf}`. Identity segments are skipped, so a
+/// colliding primitive method keeps the leaf its matcher reads.
 pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
     match path_without_impl_identity(segments).as_slice() {
         ["core", .., "num", "<Impl>", leaf] => Some(*leaf),
         ["num", "<Impl>", leaf] => Some(*leaf),
+        ["core", "num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
+        ["num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
+        _ => None,
+    }
+}
+
+/// `core::array::equality::<Impl>::{eq,ne}` (and the crate-stripped
+/// twin). `[u8; N]` / `&[u8]` `!=` is `AbstractStringRepr.rtype_ne` /
+/// `ll_streq`, not a residual PartialEq callee.
+pub(crate) fn is_core_array_equality_segments(segments: &[String]) -> Option<&str> {
+    match path_without_impl_identity(segments).as_slice() {
+        [
+            "core" | "std",
+            "array",
+            "equality",
+            "<Impl>",
+            leaf @ ("eq" | "ne"),
+        ] => Some(*leaf),
+        ["array", "equality", "<Impl>", leaf @ ("eq" | "ne")] => Some(*leaf),
         _ => None,
     }
 }
@@ -619,6 +659,13 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
 ) -> Result<crate::front::semantic::SemanticProgram, LowerError> {
     let llbc_refs: Vec<&Llbc> = llbcs.iter().map(std::borrow::Borrow::borrow).collect();
     let llbcs: &[&Llbc] = &llbc_refs;
+    // Same seed as `build_semantic_program_via_active_frontend`
+    // (`local_crates.rs`). Fixtures that skip that driver still lower
+    // `<localcrate>::m::f` as one DefPath with `m::f`
+    // (`bookkeeper.py Bookkeeper.getdesc`).
+    crate::local_crates::register_local_crate_roots(
+        llbcs.iter().map(|llbc| llbc.crate_name().to_string()),
+    );
     if link_scalars {
         link_transparent_scalar_types(llbcs);
     }
@@ -4613,6 +4660,7 @@ impl<'l> CrateLowering<'l> {
             &[],
             &[],
             &block_u8,
+            &[],
             self.static_addrs.error_carrier,
         );
         // Local 0 is the return place after substitution, as
@@ -5951,6 +5999,13 @@ impl SemanticFunctionHeader {
             owner_root: self.self_ty_root.clone(),
             source_identity: self.source_identity.clone(),
             funcobj_identity: self.funcobj_identity.clone(),
+            func_identity_path: if self.call_segments.is_empty() {
+                None
+            } else {
+                Some(std::rc::Rc::new(crate::parse::CallPath::from_segments(
+                    self.call_segments.iter().cloned(),
+                )))
+            },
             fun_decl_id: self.fun_decl_id,
             module: self.module.clone(),
             hints: self.hints.clone(),
@@ -6042,6 +6097,7 @@ pub(crate) struct GraphStamp {
     owner_root: Option<String>,
     source_identity: String,
     funcobj_identity: String,
+    func_identity_path: Option<std::rc::Rc<crate::parse::CallPath>>,
     fun_decl_id: u64,
     module: Option<String>,
     hints: Vec<String>,
@@ -6071,6 +6127,7 @@ impl GraphStamp {
             owner_root: graph.owner_root.clone(),
             source_identity: graph.source_identity.clone().unwrap_or_default(),
             funcobj_identity: graph.funcobj_identity.clone().unwrap_or_default(),
+            func_identity_path: graph.func_identity_path.clone(),
             fun_decl_id: graph.fun_decl_id.unwrap_or(0),
             module: graph.func.module.clone(),
             hints: graph.hints.clone(),
@@ -6099,6 +6156,9 @@ impl GraphStamp {
             .with_source_identity(self.source_identity.clone())
             .with_funcobj_identity(self.funcobj_identity.clone())
             .with_fun_decl_id(self.fun_decl_id);
+        if let Some(path) = self.func_identity_path.clone() {
+            graph.func_identity_path = Some(path);
+        }
         graph.func.module = self.module.clone();
         if !self.hints.is_empty() {
             crate::front::llbc_hints::merge_hints_into_graph(&mut graph, &self.hints);
@@ -11094,7 +11154,8 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     )?;
     let graph = graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id);
+        .with_fun_decl_id(fd.def_id)
+        .with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
     let Some(cache) = binding_graphs else {
         return Ok(graph);
     };
@@ -11726,6 +11787,14 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         } else {
             Vec::new()
         };
+        let iterator_position_synthesized = if !lo.iterator_position_sites.is_empty() {
+            crate::front::iter_adapter::rewire_iterator_position_sites(
+                &mut lo.graph,
+                &lo.iterator_position_sites,
+            )
+        } else {
+            Vec::new()
+        };
         let residual_slice_iter_next =
             crate::front::iter_next::graph_has_residual_slice_iter_next(&lo.graph);
         if !lo.result_exc_call_results.is_empty()
@@ -11765,6 +11834,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         lo.next_call_results.extend(map_collect_synthesized);
         lo.next_call_results.extend(iterator_any_synthesized);
         lo.next_call_results.extend(iterator_find_synthesized);
+        lo.next_call_results.extend(iterator_position_synthesized);
         let mut tail_forwarded_returns = 0usize;
         if !lo.slice_index_rangefrom_sites.is_empty() {
             crate::front::slice_index::rewire_slice_index_rangefrom_sites(
@@ -12038,6 +12108,12 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 &next_vars,
             );
         }
+        // `Iterator::skip(it, n)` is `W_ISlice.__init__` (store iterable +
+        // count). `_ignore_items` / `next_w` consume on the first next,
+        // before the `next`-diamond so `originates_from_iter_op` follows
+        // the dest `same_as(it)` to the constructor (`rlist.py`
+        // `ll_listnext`). A dest that is never next'd is store-only.
+        crate::front::iter_adapter::rewrite_iterator_skip_calls(&mut lo.graph);
         let next_rewritten = if lo.next_call_results.is_empty() && !residual_slice_iter_next {
             0
         } else {

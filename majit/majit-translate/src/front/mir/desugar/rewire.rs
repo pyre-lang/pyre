@@ -114,10 +114,7 @@ pub(in crate::front::mir) fn is_alloc_vec_new_segments(segments: &[String]) -> b
 }
 
 pub(in crate::front::mir) fn is_core_option_method(path: &str, leaf: &str) -> bool {
-    matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
-        ["core" | "std", "option", "<Impl>" | "Option", method] if *method == leaf
-    )
+    is_core_option_or_result_method(path, "option", "Option", leaf)
 }
 
 /// Leaf of a Method or a Regular FunctionPath. Combinator matching keys on
@@ -152,10 +149,39 @@ pub(in crate::front::mir) fn call_is_option_ok_or_else(
 }
 
 pub(in crate::front::mir) fn is_core_result_method(path: &str, leaf: &str) -> bool {
-    matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
-        ["core" | "std", "result", "<Impl>" | "Result", method] if *method == leaf
-    )
+    is_core_option_or_result_method(path, "result", "Result", leaf)
+}
+
+/// `core::option::<Impl>::ok_or` / crate-stripped `option::<Impl>::ok_or`
+/// / `core::option::Option::<Impl>::ok_or` (`name_path` keeps the ADT
+/// and the `"<Impl>"` token) / the Charon impl-identity extra segment
+/// `spec_segments` may stamp between owner and leaf. `DiscCombinator`
+/// is the if/else RPython writes for these methods (`rbuiltin.py` has
+/// no Option combinator callee). `path_without_impl_identity` drops
+/// `"<impl …>"` so the four- and three-segment owners still match.
+fn is_core_option_or_result_method(path: &str, module: &str, adt: &str, leaf: &str) -> bool {
+    let segs = path_segments_respecting_angles(template_leaf_path(path).as_ref());
+    match crate::front::mir::path_without_impl_identity(&segs).as_slice() {
+        ["core" | "std", m, owner, method]
+            if *m == module && (*owner == "<Impl>" || *owner == adt) && *method == leaf =>
+        {
+            true
+        }
+        ["core" | "std", m, adt_seg, "<Impl>", method]
+            if *m == module && *adt_seg == adt && *method == leaf =>
+        {
+            true
+        }
+        [m, owner, method]
+            if *m == module && (*owner == "<Impl>" || *owner == adt) && *method == leaf =>
+        {
+            true
+        }
+        [m, adt_seg, "<Impl>", method] if *m == module && *adt_seg == adt && *method == leaf => {
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Option/Result methods whose body is a discriminant switch, optionally
@@ -183,15 +209,15 @@ pub(in crate::front::mir) enum DiscCombinator {
 }
 
 impl DiscCombinator {
+    /// Combinator identity is the callee (`FlowContext.call_function`
+    /// calls the actual `w_function`): `core::option` / `core::result`
+    /// impl path, including the five-segment `<Impl>` identity spelling.
     pub(in crate::front::mir) fn from_method(
         name: &str,
         nargs: usize,
         callee_path: Option<&str>,
-        recv_ty: Option<&TyRef>,
-        llbc: &Llbc,
     ) -> Option<Self> {
-        let path = callee_path?;
-        let _ = (recv_ty, llbc);
+        let path = callee_path.unwrap_or("");
         match (name, nargs) {
             ("filter", 2) if is_core_option_method(path, "filter") => Some(Self::OptionFilter),
             ("ok_or", 2) if is_core_option_method(path, "ok_or") => Some(Self::OptionOkOr),

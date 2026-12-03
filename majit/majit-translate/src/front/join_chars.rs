@@ -30,7 +30,7 @@
 
 use crate::codewriter::call::CallControl;
 use crate::flowspace::model::Variable;
-use crate::model::{CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
+use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType};
 use crate::parse::CallPath;
 use crate::runtime_names::shims::{
     CHR, STRINGBUILDER_APPEND, STRINGBUILDER_BUILD, STRINGBUILDER_NEW,
@@ -56,8 +56,10 @@ pub(crate) const LL_CHARPSIZE2STR: &str = "ll_charpsize2str";
 
 /// CCHARP + length → list of unsigned (`Vec<u8>`).
 ///
-/// Upstream is `rlist.py` `ll_newlist(LIST, size)` then
-/// `ll_setitem_fast(l, i, cp[i])`. The interned
+/// High-level helper like `rffi.py` `charpsize2str`:
+/// `lst = [0] * size` then `lst[i] = cp[i]`. `rlist.py` `rtype_mul`
+/// lowers `[0] * size` to `ll_alloc_and_set`; indexed store is
+/// high-level `setitem`. The interned
 /// `majit_rlib::rffi::buffer::charpsize2str` graph returns
 /// `Result<Vec<u8>, MemoryError>` and must not be the Call target of a
 /// dest-list site.
@@ -539,10 +541,10 @@ pub(crate) fn build_ll_charpsize2str_graph() -> FunctionGraph {
     graph
 }
 
-/// `rlist.py` `ll_newlist` + `ll_setitem_fast` of `size` raw chars from
-/// `cp` (`rffi.py` `charpsize2str` load). The list construction is the
-/// `vec::Vec::new` / `vec::Vec::push` shape [`build_ll_str2uintlist_graph`]
-/// already uses; the per-index load is the `RawLoad` of
+/// `rffi.py` `charpsize2str` as a high-level helper: `lst = [0] * size`
+/// (`alloc::vec::from_elem` → `newlist` + `mul` → `rlist.py`
+/// `rtype_mul` / `ll_alloc_and_set`) then `lst[i] = cp[i]` (`ArrayWrite`
+/// → `setitem`). The per-index load is the `RawLoad` of
 /// [`build_ll_charpsize2str_graph`].
 pub(crate) fn build_ll_charpsize2uintlist_graph() -> FunctionGraph {
     let mut graph = FunctionGraph::new(LL_CHARPSIZE2UINTLIST);
@@ -579,12 +581,17 @@ pub(crate) fn build_ll_charpsize2uintlist_graph() -> FunctionGraph {
         n.clone(),
     );
 
+    let zero = graph.alloc_value_var();
+    graph.block_mut(start).operations.push(SpaceOperation {
+        result: Some(zero.clone()),
+        kind: OpKind::ConstInt(0),
+    });
     let lst = graph.alloc_value_var();
     graph.block_mut(start).operations.push(SpaceOperation {
         result: Some(lst.clone()),
         kind: OpKind::Call {
-            target: CallTarget::function_path(["vec", "Vec", "new"]),
-            args: crate::model::call_args(vec![]),
+            target: CallTarget::function_path(["alloc", "vec", "from_elem"]),
+            args: crate::model::call_args(vec![zero, n.clone()]),
             result_ty: ValueType::Ref(None),
         },
     });
@@ -643,13 +650,17 @@ pub(crate) fn build_ll_charpsize2uintlist_graph() -> FunctionGraph {
             is_item_signed: false,
         },
     });
-    let void = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(SpaceOperation {
-        result: Some(void),
-        kind: OpKind::Call {
-            target: CallTarget::function_path(["vec", "Vec", "push"]),
-            args: crate::model::call_args(vec![lst_body.clone(), byte]),
-            result_ty: ValueType::Void,
+        result: None,
+        kind: OpKind::ArrayWrite {
+            base: lst_body.clone(),
+            index: i_body.clone(),
+            value: LinkArg::Value(byte),
+            item_ty: ValueType::Unsigned,
+            array_type_id: Some("[u8]".to_string()),
+            array: Some(crate::codewriter::call::gcarray_char()),
+            nolength: crate::front::typestr::nolength_from_array_type_id(Some("[u8]")),
+            gckind: crate::front::typestr::gckind_from_array_type_id(Some("[u8]")),
         },
     });
     let one = graph.alloc_value_var();
@@ -691,6 +702,18 @@ mod tests {
     use super::*;
     use crate::codewriter::call::CallControl;
     use crate::model::CallTarget;
+
+    fn has_method(g: &FunctionGraph, name: &str) -> bool {
+        g.blocks.iter().any(|block| {
+            block.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call { target: CallTarget::Method { name: method, .. }, .. }
+                        if method == name
+                )
+            })
+        })
+    }
 
     fn has_path(g: &FunctionGraph, leaf: &str) -> bool {
         g.blocks.iter().any(|block| {
@@ -863,25 +886,42 @@ mod tests {
                         OpKind::Call {
                             target: CallTarget::FunctionPath { segments, .. },
                             ..
-                        } if is_vec_ctor_path(segments)
+                        } if is_from_elem_path(segments)
                     )
                 })
             }),
-            "fresh list is vec::Vec::new (`rlist.py` ll_newlist)"
+            "exact-size list is alloc::vec::from_elem (`rlist.py` rtype_mul / ll_alloc_and_set)"
         );
         assert!(
             g.blocks.iter().any(|block| {
+                block
+                    .operations
+                    .iter()
+                    .any(|op| matches!(&op.kind, OpKind::ArrayWrite { .. }))
+            }),
+            "store is ArrayWrite (`setitem`)"
+        );
+        assert!(
+            !g.blocks.iter().any(|block| {
                 block.operations.iter().any(|op| {
                     matches!(
                         &op.kind,
                         OpKind::Call {
                             target: CallTarget::FunctionPath { segments, .. },
                             ..
-                        } if is_vec_push_path(segments)
+                        } if is_vec_ctor_path(segments)
                     )
                 })
             }),
-            "store is vec::Vec::push (`rlist.py` ll_setitem_fast)"
+            "charpsize2uintlist must not allocate via Vec::new"
+        );
+        assert!(
+            !has_method(&g, "_ll_resize_ge"),
+            "high-level helper does not call SomeList._ll_resize_ge"
+        );
+        assert!(
+            !has_method(&g, "ll_setitem_fast"),
+            "high-level helper does not call SomeList.ll_setitem_fast"
         );
         assert!(has_loop_back_edge(&g), "the copy loops over bytes");
         assert!(!has_path(&g, "charpsize2str"));
@@ -968,6 +1008,10 @@ mod tests {
 
     fn is_vec_ctor_path(segments: &[String]) -> bool {
         segments == ["vec", "Vec", "new"]
+    }
+
+    fn is_from_elem_path(segments: &[String]) -> bool {
+        segments == ["alloc", "vec", "from_elem"]
     }
 
     fn is_vec_push_path(segments: &[String]) -> bool {

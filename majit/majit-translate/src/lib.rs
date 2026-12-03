@@ -4515,9 +4515,10 @@ fn analyze_pipeline_from_module_paths(
     // Minted in the rich model because the Wtf8-from-bytes Ok window
     // rewrite runs on the front spine before prepass.
     front::join_chars::register_ll_charpsize2str_helper(&mut call_control);
-    // Dest-list sibling: window → unsigned list (`rlist.py` `ll_newlist`
-    // plus `ll_setitem_fast`). Minted because `<[u8]>::to_vec` of a
-    // window rewrites on the front spine before prepass.
+    // Dest-list sibling: window → unsigned list (`rffi.py`
+    // `charpsize2str` as `[0] * size` then indexed `setitem`). Minted
+    // because `<[u8]>::to_vec` of a window rewrites on the front spine
+    // before prepass.
     front::join_chars::register_ll_charpsize2uintlist_helper(&mut call_control);
     // `unicodeobject.py` `_index_to_byte` without index storage:
     // `Wtf8CodePoints::nth` walks with `rutf8.py` `next_codepoint_pos`

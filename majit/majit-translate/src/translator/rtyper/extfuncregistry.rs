@@ -293,6 +293,7 @@ mod tests {
             decline_reason: "unsupported MIR: atomic load ordering Acquire requires \
                  address-preserving ordered lowering"
                 .into(),
+            identity: None,
         };
         let drop_other = DeclinedFunDecl {
             segments: vec![
@@ -304,6 +305,7 @@ mod tests {
             result_lltype: LowLevelType::Void,
             has_translatable_body: false,
             decline_reason: "declaration-has-no-unstructured-body".into(),
+            identity: None,
         };
         let collected = collect_atomic_load_llexternals([&keep, &drop_other]);
         assert_eq!(collected.len(), 1);

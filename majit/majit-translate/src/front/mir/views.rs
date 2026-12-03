@@ -10,21 +10,50 @@ pub(in crate::front::mir) enum WholeOwnerClass {
     Inherit(usize),
 }
 
+/// Inherent `[T]` method FunDecl `name_path`. Template
+/// `core::slice::<Impl>::{leaf}`; FUN_DECL_IDENT `core::slice::[v0]::{leaf}`.
+pub(in crate::front::mir) fn core_slice_inherent_leaf(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("core::slice::")?;
+    let (owner, leaf) = rest.rsplit_once("::")?;
+    matches!(owner, "<Impl>" | "[v0]").then_some(leaf)
+}
+
 /// Slice methods that have a CHAR/u8 arm in [`Lowering::lower_pair_call`].
 /// [`Lowering::is_pair_call`] admits a mut-u8 receiver only for these.
 pub(in crate::front::mir) fn pair_method_has_mut_u8_handler(path: &str) -> bool {
+    if core_slice_inherent_leaf(path).is_some_and(|leaf| {
+        matches!(
+            leaf,
+            "len" | "is_empty" | "as_ptr" | "as_mut_ptr" | "reverse" | "copy_from_slice"
+        )
+    }) {
+        return true;
+    }
     matches!(
         path,
-        "core::slice::<Impl>::len"
-            | "core::slice::<Impl>::is_empty"
-            | "core::slice::<Impl>::as_ptr"
-            | "core::slice::<Impl>::as_mut_ptr"
-            | "core::slice::<Impl>::reverse"
-            | "core::slice::<Impl>::copy_from_slice"
-            | "core::slice::index::<Impl>::index"
+        "core::slice::index::<Impl>::index"
             | "core::slice::index::<Impl>::index_mut"
             | "core::ops::index::<Impl>::index"
             | "core::ops::index::<Impl>::index_mut"
+    )
+}
+
+/// Standard `Index` / `IndexMut` impls recognized by FunDecl
+/// `name_path` (`flowcontext.py` `FlowContext.call_function` calls the
+/// function object). FUN_DECL_IDENT
+/// `alloc::vec::<Impl>::<impl core::ops::index::Index<alloc::vec::Vec<v0,v2>,v1>>::index`
+/// renders as `alloc::vec::<Impl>::index`.
+pub(in crate::front::mir) fn is_std_index_impl_name(path: &str) -> bool {
+    matches!(
+        path,
+        "core::slice::index::<Impl>::index"
+            | "core::slice::index::<Impl>::index_mut"
+            | "core::ops::index::<Impl>::index"
+            | "core::ops::index::<Impl>::index_mut"
+            | "alloc::vec::<Impl>::index"
+            | "alloc::vec::<Impl>::index_mut"
+            | "core::array::<Impl>::index"
+            | "core::array::<Impl>::index_mut"
     )
 }
 
@@ -1366,7 +1395,21 @@ impl<'a> Lowering<'a> {
         if let Some(parts) = self.pair_value_operand(mir_bb, op)? {
             return Ok(Some(parts));
         }
-        self.window_operand(mir_bb, op)
+        if let Some(parts) = self.window_operand(mir_bb, op)? {
+            return Ok(Some(parts));
+        }
+        // Body-local `&mut [u8]` with a length shadow is the same two-word
+        // view as a window (`rlist.py` `ll_listsetslice`).
+        let place = match op {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            Operand::Const(_) => return Ok(None),
+        };
+        if tyref_is_mut_u8_slice(&place.ty, self.llbc)
+            && let Some((ptr, len)) = self.pair_place_parts(mir_bb, place)?
+        {
+            return Ok(Some((self.ccharp_memcopy_operand(mir_bb, ptr), len)));
+        }
+        Ok(None)
     }
 
     /// `(ptr, len)` of an aggregate operand or assigned value that holds a
@@ -1793,6 +1836,28 @@ impl<'a> Lowering<'a> {
         let link_args = self.edge_args(mir_bb, target)?;
         self.graph.set_goto(bb_id, target_bb, link_args);
         Ok(true)
+    }
+
+    /// `llmemory.cast_ptr_to_adr` (`llmemory.py`). The front emits this
+    /// conversion before `raw_memcopy` so `ann_raw_memcopy` sees
+    /// `SomeAddress` (`llmemory.py`). DualGate maps Address to Signed,
+    /// same as Unsigned, so the Call result is an Unsigned word with
+    /// Address concretetype.
+    pub(in crate::front::mir) fn emit_cast_ptr_to_adr(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+    ) -> Variable {
+        let adr = self.emit_path_call(
+            mir_bb,
+            "rpython::rtyper::lltypesystem::llmemory::cast_ptr_to_adr",
+            vec![ptr],
+            ValueType::Unsigned,
+        );
+        adr.set_concretetype(Some(
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address,
+        ));
+        adr
     }
 
     /// Emit a call of the helper at `path` and return its result.
@@ -3430,12 +3495,11 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
     ) -> bool {
         let dest_is_window_slot = self.len_shadow.get(dest_local).copied().flatten().is_some()
-            && self
-                .body
-                .locals
-                .locals
-                .get(dest_local)
-                .is_some_and(|loc| tyref_is_u8_window(&loc.ty, self.llbc));
+            && self.body.locals.locals.get(dest_local).is_some_and(|loc| {
+                tyref_is_u8_window(&loc.ty, self.llbc)
+                    || (tyref_is_mut_u8_slice(&loc.ty, self.llbc)
+                        && mut_u8_pair_dest_call(call, self.llbc))
+            });
         // A W1 STR view stays one `Ptr(STR)` word. Index / `len` / `eq`
         // take the HEAD STR-view lowering (`string_byte_view_locals`).
         // A mixed STR/list dest has a length shadow and converts here.
@@ -3463,6 +3527,16 @@ impl<'a> Lowering<'a> {
             && self.body.locals.locals.get(dest_local).is_some_and(|loc| {
                 if tyref_is_u8_window(&loc.ty, self.llbc) {
                     return true;
+                }
+                // Body-local `&mut [u8]` is a pair dest only when the
+                // producer populates `{ptr, len}`: `index` / `index_mut`
+                // (`rlist.py` `ll_listsetslice`), `from_raw_parts_mut`
+                // (`slice::from_raw_parts_mut`), or `slice::from_mut`
+                // (`lower_window_dest_call` `(p, 1)`). Other constructors
+                // stay residual so a usize / `*u8` data word is not stamped
+                // CCHARP in one predecessor (`Ptr(Array) ∪ Integer`).
+                if tyref_is_mut_u8_slice(&loc.ty, self.llbc) {
+                    return mut_u8_pair_dest_call(call, self.llbc);
                 }
                 let pair_dest = self.pair_slice_kind(&loc.ty).is_some()
                     || self.pair_iter_kind(&loc.ty).is_some()
@@ -3525,11 +3599,12 @@ impl<'a> Lowering<'a> {
         // which splits the header with [`Self::pair_of_vec`].
         // `<[T]>::reverse` of the header stays `ll_vec_reverse` in the
         // regular call arm (`rlist.py` `ll_reverse`).
-        operand_local(call.args.first()).is_some_and(|local| {
+        operand_deref_or_local(call.args.first()).is_some_and(|local| {
             self.len_shadow[local].is_some()
                 || (self.local_is_object_vec_header(local)
-                    && regular_call_name_path(reg, self.llbc).as_deref()
-                        != Some("core::slice::<Impl>::reverse"))
+                    && regular_call_name_path(reg, self.llbc)
+                        .as_deref()
+                        .is_none_or(|p| core_slice_inherent_leaf(p) != Some("reverse")))
         }) && call.args.first().and_then(operand_tyref).is_some_and(|ty| {
             self.pair_slice_kind(ty).is_some()
                 || tyref_is_u8_window(ty, self.llbc)
@@ -3543,24 +3618,38 @@ impl<'a> Lowering<'a> {
             }
             match path.as_str() {
                 "core::slice::<Impl>::len"
+                | "core::slice::[v0]::len"
                 | "core::slice::<Impl>::is_empty"
-                | "core::slice::<Impl>::as_ptr"
-                | "core::slice::<Impl>::as_mut_ptr" => true,
+                | "core::slice::[v0]::is_empty" => true,
+                // `as_ptr` of a window is CCHARP (`rffi.py`). `&mut [u8]`
+                // stays residual so a usize / `*u8` data word is not
+                // stamped in place (`stamp_pair_window_as_ptr_ccharp`).
+                "core::slice::<Impl>::as_ptr"
+                | "core::slice::[v0]::as_ptr"
+                | "core::slice::<Impl>::as_mut_ptr"
+                | "core::slice::[v0]::as_mut_ptr" => !mut_u8_recv,
                 "core::slice::index::<Impl>::index"
                 | "core::slice::index::<Impl>::index_mut"
                 | "core::ops::index::<Impl>::index"
-                | "core::ops::index::<Impl>::index_mut" => window_recv,
+                | "core::ops::index::<Impl>::index_mut" => window_recv || mut_u8_recv,
+                // `copy_from_slice` of a body-local `&mut [u8]` is
+                // `ll_slice_arraycopy_u8` (`rlist.py` `ll_listsetslice`).
+                // Word-item reverse/rotate stay `ll_slice_*` and do not
+                // admit `&mut [u8]` (u8 is not a pair item).
+                "core::slice::<Impl>::copy_from_slice" | "core::slice::[v0]::copy_from_slice" => {
+                    !window_recv
+                }
                 "core::slice::<Impl>::reverse"
                 | "core::slice::<Impl>::rotate_left"
                 | "core::slice::<Impl>::rotate_right"
-                | "core::slice::<Impl>::copy_from_slice"
                 | "core::slice::<Impl>::contains"
                 | "core::slice::<Impl>::first"
                 | "core::slice::<Impl>::last"
-                | "alloc::slice::<Impl>::to_vec" => !window_recv,
+                | "alloc::slice::<Impl>::to_vec" => !window_recv && !mut_u8_recv,
                 // Only the scalar `SliceIndex` instantiation yields one item.
-                "core::slice::<Impl>::get" => {
+                "core::slice::<Impl>::get" | "core::slice::[v0]::get" => {
                     !window_recv
+                        && !mut_u8_recv
                         && call
                             .args
                             .get(1)
@@ -3624,10 +3713,7 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .map(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).0)
             .unwrap_or_default();
-        let length_only = matches!(
-            name.as_str(),
-            "core::slice::<Impl>::len" | "core::slice::<Impl>::is_empty"
-        );
+        let length_only = matches!(core_slice_inherent_leaf(&name), Some("len" | "is_empty"));
         for op in &call.args {
             let index = args.len();
             if length_only && let Some(len) = self.const_slice_len_word(mir_bb, op) {
@@ -3635,6 +3721,12 @@ impl<'a> Lowering<'a> {
                 args.push(len);
                 continue;
             }
+            // `copy_from_slice` is an opaque std helper: its unsubstituted
+            // `&[T]` does not set `input_flags`. The dest pair (index /
+            // from_raw_parts_mut) is already marked; the source must be
+            // populated too (`rlist.py` `ll_listsetslice`).
+            let wants_window = input_flags.get(index).copied().unwrap_or(false)
+                || (core_slice_inherent_leaf(&name) == Some("copy_from_slice") && index == 1);
             if let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, op)? {
                 if host_dict && index != 0 {
                     return Err(LowerError::Unsupported(format!(
@@ -3653,7 +3745,7 @@ impl<'a> Lowering<'a> {
                 pair_lens.push((index, len));
                 args.push(ptr);
             } else if !host_dict
-                && input_flags.get(index).copied().unwrap_or(false)
+                && wants_window
                 && self.operand_is_string_byte_view(op)
                 && !self.is_wtf8_from_bytes_identity(reg, &dest_ty)
                 && !tyref_is_u8_window(&dest_ty, self.llbc)
@@ -3663,10 +3755,7 @@ impl<'a> Lowering<'a> {
                 let (ptr, len) = self.owner_to_window(mir_bb, var, operand_tyref(op))?;
                 pair_lens.push((index, len));
                 args.push(self.ensure_window_ccharp(mir_bb, ptr));
-            } else if !host_dict
-                && input_flags.get(index).copied().unwrap_or(false)
-                && self.operand_is_list_view(op)
-            {
+            } else if !host_dict && wants_window && self.operand_is_list_view(op) {
                 let var = self.resolve_operand(mir_bb, op.clone())?;
                 let (ptr, len) = self.emit_list_view_to_window(mir_bb, var)?;
                 pair_lens.push((index, len));
@@ -3845,7 +3934,11 @@ impl<'a> Lowering<'a> {
                     &dest_ty,
                     arg_is_range_full,
                 )?;
-                let ptr = self.ensure_window_ccharp(mir_bb, ptr);
+                let ptr = if tyref_is_mut_u8_slice(&dest_ty, self.llbc) {
+                    self.ccharp_memcopy_operand(mir_bb, ptr)
+                } else {
+                    self.ensure_window_ccharp(mir_bb, ptr)
+                };
                 let owner = self
                     .owner_for_window_source(&ptr)
                     .or_else(|| args.first().and_then(|v| self.owner_for_window_source(v)));
@@ -3927,7 +4020,7 @@ impl<'a> Lowering<'a> {
                         true,
                     )?
                 }
-                ("core::slice::<Impl>::get", _)
+                ("core::slice::<Impl>::get" | "core::slice::[v0]::get", _)
                     if args.len() == 2 && matches!(pair_lens.as_slice(), [(0, _)]) =>
                 {
                     let recv_kind = self
@@ -4177,8 +4270,8 @@ impl<'a> Lowering<'a> {
                 )));
             }
             let result = match name.as_str() {
-                "core::slice::<Impl>::len" => len,
-                "core::slice::<Impl>::is_empty" => {
+                "core::slice::<Impl>::len" | "core::slice::[v0]::len" => len,
+                "core::slice::<Impl>::is_empty" | "core::slice::[v0]::is_empty" => {
                     let bb_id = self.emit_bb(mir_bb);
                     let zero = self
                         .graph
@@ -4238,7 +4331,7 @@ impl<'a> Lowering<'a> {
                         ValueType::Void,
                     )
                 }
-                "core::slice::<Impl>::copy_from_slice" => {
+                "core::slice::<Impl>::copy_from_slice" | "core::slice::[v0]::copy_from_slice" => {
                     let recv_ty = arg_tys[0].as_ref().expect("pair receiver");
                     let Some(src_ptr) = args.get(1).cloned() else {
                         return Err(LowerError::Schema(format!(
@@ -4296,7 +4389,10 @@ impl<'a> Lowering<'a> {
                         ValueType::Void,
                     )
                 }
-                "core::slice::<Impl>::as_ptr" | "core::slice::<Impl>::as_mut_ptr" => {
+                "core::slice::<Impl>::as_ptr"
+                | "core::slice::[v0]::as_ptr"
+                | "core::slice::<Impl>::as_mut_ptr"
+                | "core::slice::[v0]::as_mut_ptr" => {
                     let data = args[0].clone();
                     self.stamp_pair_window_as_ptr_ccharp(&dest_ty, &data);
                     data
@@ -4357,13 +4453,18 @@ impl<'a> Lowering<'a> {
                     result
                 }
                 "core::slice::<Impl>::first"
+                | "core::slice::[v0]::first"
                 | "core::slice::<Impl>::last"
-                | "core::slice::<Impl>::get" => {
+                | "core::slice::[v0]::last"
+                | "core::slice::<Impl>::get"
+                | "core::slice::[v0]::get" => {
                     let kind = self.pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"));
                     let kind = kind.expect("pair receiver");
                     let index = match name.as_str() {
-                        "core::slice::<Impl>::first" => self.emit_const_uint(mir_bb, 0),
-                        "core::slice::<Impl>::last" => {
+                        "core::slice::<Impl>::first" | "core::slice::[v0]::first" => {
+                            self.emit_const_uint(mir_bb, 0)
+                        }
+                        "core::slice::<Impl>::last" | "core::slice::[v0]::last" => {
                             // `len - 1` wraps to the largest index for an
                             // empty slice, which is out of bounds.
                             let one = self.emit_const_uint(mir_bb, 1);
@@ -6429,8 +6530,11 @@ pub(in crate::front::mir) fn item_addr_locals(
             });
             let mark = match name.as_str() {
                 "core::slice::<Impl>::first"
+                | "core::slice::[v0]::first"
                 | "core::slice::<Impl>::last"
-                | "core::slice::<Impl>::get" => pair_recv,
+                | "core::slice::[v0]::last"
+                | "core::slice::<Impl>::get"
+                | "core::slice::[v0]::get" => pair_recv,
                 "core::option::<Impl>::copied" | "core::option::<Impl>::cloned" => {
                     recv.is_some_and(|local| addr.get(local).copied().unwrap_or(false))
                 }
@@ -6466,6 +6570,7 @@ pub(in crate::front::mir) fn pair_len_shadows(
     // those formals splices the key and harvests `equivalent` (`PartialEq::eq`).
     mark_dict_method_str_view_keys(graph_name, body, llbc, &mut str_views);
     let dyn_fat_pairs = dyn_fat_pair_locals(body, llbc);
+    let mut_u8_window = mut_u8_listsetslice_locals(body, llbc);
     let block_u8 = bytes_block_chars_view_locals(body, llbc);
     // A const `[u8; N]` byte-string literal and its Ref / Unsize aliases
     // are one `Ptr(STR)` word (`rstr.py` `AbstractStringRepr.rtype_getitem`
@@ -6508,6 +6613,7 @@ pub(in crate::front::mir) fn pair_len_shadows(
         &list_views,
         &dyn_fat_pairs,
         &block_u8,
+        &mut_u8_window,
         spec,
     );
     (len_shadow, str_views, list_views, list_view_fixed, block_u8)
@@ -8162,6 +8268,188 @@ pub(in crate::front::mir) fn dyn_unsize_src_trait_names(
     (src_name, trait_name)
 }
 
+/// `index` / `index_mut` whose dest is a body-local `&mut [u8]` subslice
+/// (`rlist.py` `ll_listsetslice`).
+fn mut_u8_index_dest_call(call: &CallPayload, llbc: &Llbc) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let Some(path) = regular_call_name_path(reg, llbc) else {
+        return false;
+    };
+    is_std_index_impl_name(path.as_str())
+}
+
+/// `slice::from_raw_parts_mut(p, n)` whose dest is a body-local `&mut [u8]`.
+/// `lower_pair_call` already emits `(ptr, len)` without stamping CCHARP.
+fn mut_u8_from_raw_parts_mut_dest_call(call: &CallPayload, llbc: &Llbc) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let Some(path) = regular_call_name_path(reg, llbc) else {
+        return false;
+    };
+    matches!(
+        path.as_str(),
+        "core::slice::raw::from_raw_parts_mut" | "std::slice::from_raw_parts_mut"
+    )
+}
+
+/// `slice::from_mut(&mut byte)` whose dest is a body-local `&mut [u8]`.
+/// `lower_window_dest_call` fills `(ptr, 1)` for FunDecl `from_mut`.
+fn mut_u8_from_mut_dest_call(call: &CallPayload, llbc: &Llbc) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let Some(path) = regular_call_name_path(reg, llbc) else {
+        return false;
+    };
+    is_slice_from_ref_name(&path) && path.rsplit("::").next() == Some("from_mut")
+}
+
+/// Producer that populates the `{ptr, len}` pair for a marked `&mut [u8]` dest.
+fn mut_u8_pair_dest_call(call: &CallPayload, llbc: &Llbc) -> bool {
+    mut_u8_index_dest_call(call, llbc)
+        || mut_u8_from_raw_parts_mut_dest_call(call, llbc)
+        || mut_u8_from_mut_dest_call(call, llbc)
+}
+
+/// FunDecl `name_path` of a `&mut [u8]` receiver whose length is the
+/// window's second word (`rlist.py` `ll_length` / `ll_listsetslice`).
+/// Template `core::slice::<Impl>::len`; FUN_DECL_IDENT
+/// `core::slice::[v0]::len`. `w_bytearray_data_mut` dests that never
+/// hit these stay one-word lists so
+/// `rgc.nonmoving_raw_ptr_for_resizable_list` keeps the header.
+pub(in crate::front::mir) fn is_mut_u8_window_recv_name(path: &str) -> bool {
+    core_slice_inherent_leaf(path).is_some_and(|leaf| {
+        matches!(
+            leaf,
+            "len" | "is_empty" | "as_ptr" | "as_mut_ptr" | "get" | "get_mut" | "copy_from_slice"
+        )
+    })
+}
+
+/// Body-local `&mut [u8]` used as the dest of `index` / `index_mut` /
+/// `copy_from_slice` (`rlist.py` `ll_listsetslice`), or of a producer
+/// [`mut_u8_pair_dest_call`] fills as `{ptr, len}`, or as the receiver of
+/// [`is_mut_u8_window_recv_name`] (`WritableBuffer::acquire` `data.len()`).
+/// Other `&mut [u8]` locals (`Vec::reverse`, `w_bytearray_data_mut` return)
+/// stay one word so residual `slice::reverse` keeps the HEAD ABI.
+fn mut_u8_listsetslice_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
+    let n = body.locals.locals.len();
+    let mut mark = vec![false; n];
+    let is_mut_u8 = |index: usize| {
+        body.locals
+            .locals
+            .get(index)
+            .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, llbc))
+    };
+    for bb in body.body() {
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        let Some(path) = regular_call_name_path(reg, llbc) else {
+            continue;
+        };
+        let pair_producer = mut_u8_pair_dest_call(call, llbc);
+        let window_recv = is_mut_u8_window_recv_name(path.as_str());
+        if !pair_producer && !window_recv {
+            continue;
+        }
+        if let Some(recv) = operand_deref_or_local(call.args.first())
+            && recv < n
+            && is_mut_u8(recv)
+            && (pair_producer || window_recv)
+        {
+            mark[recv] = true;
+        }
+        if pair_producer && let PlaceKind::Local(dest) = call.dest.kind {
+            let dest = dest as usize;
+            if dest < n && is_mut_u8(dest) {
+                mark[dest] = true;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in body.body() {
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if dest >= n || !is_mut_u8(dest) {
+                    continue;
+                }
+                let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue else {
+                    continue;
+                };
+                let from = match &src.kind {
+                    PlaceKind::Local(local) => Some(*local as usize),
+                    PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                        match inner.kind {
+                            PlaceKind::Local(local) => Some(local as usize),
+                            _ => None,
+                        }
+                    }
+                    PlaceKind::Projection(_, _) => {
+                        // `data = tuple.0` of `fileio_writebuf`'s
+                        // `(&mut [u8], …)` (`rlist.py` `ll_listsetslice`
+                        // dest is the extracted window, not the tuple).
+                        if !mark[dest] {
+                            mark[dest] = true;
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Some(from) = from else {
+                    continue;
+                };
+                if from >= n || !is_mut_u8(from) {
+                    continue;
+                }
+                if mark[from] != mark[dest] {
+                    mark[from] = true;
+                    mark[dest] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    mark
+}
+
+/// MIR local behind a plain local or a `*local` reborrow (`PlaceKind::Local`
+/// / `Projection(Local, Deref)`). Field projections stay out: the tuple
+/// is not the `&mut [u8]` window.
+fn operand_deref_or_local(op: Option<&Operand>) -> Option<usize> {
+    match op? {
+        Operand::Copy(p) | Operand::Move(p) => {
+            let mut place = p;
+            for _ in 0..8 {
+                match &place.kind {
+                    PlaceKind::Local(i) => return Some(*i as usize),
+                    PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                        place = inner;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+        Operand::Const(_) => None,
+    }
+}
+
 /// Body locals that hold the two-word `{data, vtable}` of a fat dyn
 /// value (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
 /// Formals, the return local, and Call dests of a registered fat-dyn
@@ -8458,6 +8746,7 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
     list_view_locals: &[bool],
     dyn_fat_pair_locals: &[bool],
     block_u8: &[bool],
+    mut_u8_window: &[bool],
     spec: crate::ErrorCarrierSpec<'_>,
 ) -> Vec<Option<usize>> {
     let n_locals = locals.locals.len();
@@ -8487,14 +8776,17 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
                 next += 1;
                 return Some(next - 1);
             }
-            // A body-local `&mut [u8]` / `*mut [u8]` is the same `{ptr, len}`
-            // view a `Vec<u8>`-derived window is (`rffi.ptradd` /
-            // `rgc.ll_arraycopy` / `rlist.py` `ll_listsetslice`). Parameters
-            // and the return local stay one-word lists: a pair is never
-            // stored, passed, or returned. A reverse-only `deref_mut` dest
-            // is marked `list_view` and stays the list (`rlist.py`
-            // `ll_reverse`).
-            if tyref_is_mut_u8_slice(&local.ty, llbc) && index > arg_count {
+            // Body-local `&mut [u8]` used as `index` / `index_mut` /
+            // `copy_from_slice` dest, or as a `len` / `as_ptr` / `get`
+            // receiver, is the `{ptr, len}` view `rlist.py`
+            // `ll_listsetslice` copies into. Parameters and other body
+            // locals (`w_bytearray_data_mut` return) keep the one-word ABI.
+            // A reverse-only `deref_mut` dest is marked `list_view` and
+            // stays the list (`rlist.py` `ll_reverse`).
+            if index > arg_count
+                && tyref_is_mut_u8_slice(&local.ty, llbc)
+                && mut_u8_window.get(index).copied().unwrap_or(false)
+            {
                 if str_view_locals.get(index).copied().unwrap_or(false)
                     || list_view_locals.get(index).copied().unwrap_or(false)
                     || block_u8.get(index).copied().unwrap_or(false)
@@ -9182,6 +9474,20 @@ pub(in crate::front::mir) fn rust_vec_std_leaf(segments: &[String]) -> Option<&s
         _ => false,
     };
     matches.then(|| segments[idx[n - 1]].as_str())
+}
+
+/// Std `Vec::extend_from_slice` FunDecl identity (`alloc::vec::Vec` impl).
+///
+/// `FlowContext.call_function` keeps that `w_function`. A user function
+/// whose leaf is `extend_from_slice` is a different object.
+pub(in crate::front::mir) fn is_std_vec_extend_from_slice(segments: &[String]) -> bool {
+    rust_vec_std_leaf(segments) == Some("extend_from_slice")
+}
+
+/// [`is_std_vec_extend_from_slice`] on a FunDecl `name_path` spelling.
+pub(in crate::front::mir) fn is_std_vec_extend_from_slice_name(path: &str) -> bool {
+    let segs: Vec<String> = path.split("::").map(str::to_string).collect();
+    is_std_vec_extend_from_slice(&segs)
 }
 
 /// Whether `desugar/call.rs` lowers this std `Vec` call to an rlist op

@@ -1094,6 +1094,32 @@ impl FuncobjKey {
     pub(crate) fn as_slice(&self) -> &[String] {
         &self.segments.segments[self.skip..]
     }
+
+    /// Crate of this recorded FunDecl spelling (`bookkeeper.py
+    /// Bookkeeper.getdesc`). `skip == 1` is the crate-prefixed identity
+    /// `record_funcobj_key` stored; `skip == 0` carries a crate only
+    /// when the registered path itself is crate-prefixed. The alias
+    /// root `crate` is not a crate identity.
+    pub(crate) fn crate_root(&self) -> Option<&str> {
+        let segs = &self.segments.segments;
+        if self.skip == 1 {
+            let root = segs.first().map(String::as_str)?;
+            return (root != "crate").then_some(root);
+        }
+        if segs.len() >= 2 {
+            let root = segs[0].as_str();
+            if root != "crate" && crate::local_crates::is_crate_alias_root(root) {
+                return Some(root);
+            }
+        }
+        None
+    }
+
+    /// Item path after the crate root of [`Self::crate_root`].
+    pub(crate) fn item_after_crate(&self) -> Option<&[String]> {
+        self.crate_root()?;
+        Some(&self.segments.segments[1..])
+    }
 }
 
 /// RPython `class FunctionDesc(Desc)` (description.py).

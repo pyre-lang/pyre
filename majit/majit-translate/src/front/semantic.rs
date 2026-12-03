@@ -1914,9 +1914,8 @@ pub struct SemanticProgram {
     /// onto a host-name / harvest entry already registered for *this*
     /// FunDecl (`Bookkeeper.getdesc`).
     pub fun_decl_identity_aliases: Vec<crate::translator::rtyper::cutover::FunDeclIdentityAlias>,
-    /// `(path-segments, Signature, result ValueType)` for every method on
-    /// a foreign **opaque** ADT owner (`malachite_bigint::bigint::BigInt`,
-    /// …) whose result is faithfully modelable, harvested from the LLBC by
+    /// Harvested foreign-opaque residual (`ForeignOpaqueMethodExternal`:
+    /// display spelling, signature, result shell, FunDecl identity) from
     /// `front::mir::collect_foreign_opaque_method_externals`.  Feeds
     /// `CallControl.foreign_opaque_method_externals` →
     /// `cutover::register_foreign_opaque_method_externals` so the
@@ -1924,11 +1923,8 @@ pub struct SemanticProgram {
     /// back to for an opaque owner) resolves instead of panicking
     /// `SomeInstance.getattr` on the classdef-less receiver — the
     /// `register_external` / `@jit.dont_look_inside` analog.
-    pub foreign_opaque_method_externals: Vec<(
-        Vec<String>,
-        crate::flowspace::argument::Signature,
-        crate::model::ValueType,
-    )>,
+    pub foreign_opaque_method_externals:
+        Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal>,
     /// Functions whose body the MIR loop declined for an ordered atomic
     /// load. The lowering records the declaration; callers do not walk
     /// the body again. `populate_call_registry_from_call_graphs` reads it.

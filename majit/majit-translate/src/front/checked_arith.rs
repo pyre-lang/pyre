@@ -105,6 +105,42 @@ pub(crate) fn checked_arith_callee_leaf(target: &CallTarget) -> Option<&str> {
     let leaf = match segs.as_slice() {
         ["core", .., "num", "<Impl>", leaf] => *leaf,
         ["num", "<Impl>", leaf] => *leaf,
+        ["core", "num", prim, leaf]
+            if matches!(
+                *prim,
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+            ) =>
+        {
+            *leaf
+        }
+        ["num", prim, leaf]
+            if matches!(
+                *prim,
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+            ) =>
+        {
+            *leaf
+        }
         _ => return None,
     };
     checked_arith_ovf_opname(leaf).is_some().then_some(leaf)

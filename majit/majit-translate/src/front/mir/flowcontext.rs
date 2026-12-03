@@ -672,6 +672,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Option-result loop rewrite (`IteratorFindSite`).
     pub(in crate::front::mir) iterator_find_sites:
         Vec<crate::front::iter_adapter::IteratorFindSite>,
+    /// `Iterator::position` construction sites recorded for the counted
+    /// early-exit loop rewrite `front::iter_adapter` synthesizes beside
+    /// `Iterator::any` (see [`crate::front::iter_adapter::IteratorPositionSite`]).
+    pub(in crate::front::mir) iterator_position_sites:
+        Vec<crate::front::iter_adapter::IteratorPositionSite>,
     /// `i64::checked_{add,sub,mul}()` call results (`Option<i64>`-typed)
     /// recorded for the checked-arith rewiring pass
     /// (`front::checked_arith`) that runs after the body lowering
@@ -874,7 +879,17 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     let mut local_var: Vec<Option<Variable>> = vec![None; n_locals];
 
     let arg_count = locals.arg_count as usize;
-    let len_shadow = pair_len_shadows_of(locals, llbc, &[], &[], &[], &[], block_u8, error_carrier);
+    let len_shadow = pair_len_shadows_of(
+        locals,
+        llbc,
+        &[],
+        &[],
+        &[],
+        &[],
+        block_u8,
+        &[],
+        error_carrier,
+    );
     let n_slots = n_locals + len_shadow.iter().flatten().count();
     let ret_len_slot_local = ret_len_slot_index(locals, llbc, &len_shadow, &[], n_slots);
     // Arguments become startblock inputargs in source order
@@ -2663,6 +2678,7 @@ impl<'a> Lowering<'a> {
             map_collect_sites: Vec::new(),
             iterator_any_sites: Vec::new(),
             iterator_find_sites: Vec::new(),
+            iterator_position_sites: Vec::new(),
             checked_arith_call_results: Vec::new(),
             checked_arith_ok_or_else_sites: Vec::new(),
             checked_arith_uint_sites: Vec::new(),
@@ -6476,6 +6492,19 @@ impl<'a> Lowering<'a> {
             vec![owner],
             ValueType::Void,
         )
+    }
+
+    /// Keep each STR/list owner that this call converted to a raw window
+    /// pointer (`rffi.py` `get_raw_address_of_string`; callers
+    /// `keepalive_until_here` across the use of that pointer).
+    pub(in crate::front::mir) fn emit_converted_window_owner_keepalives(
+        &mut self,
+        mir_bb: usize,
+        owners: impl IntoIterator<Item = Variable>,
+    ) {
+        for owner in owners {
+            self.emit_keepalive(mir_bb, owner);
+        }
     }
 
     /// Clear every atomic shadow slot of `dest`.
