@@ -3653,6 +3653,9 @@ pub(crate) struct CrateLoweringState {
     /// GC-schema path uses (leaf and crate-stripped path).
     immutable_fields: ImmutableFieldsTable,
     dont_look_inside: std::collections::HashSet<String>,
+    /// Harvested `specialize:memo` FunDecl keys (`llbc_hints`). Computed
+    /// once with `dont_look_inside` from the same harvest / unioned bag.
+    specialize_memo: std::collections::HashSet<String>,
     /// Harvested `oopspec:jit.*` paths from `func_hints` (the
     /// whole-program union when the provider filled that map). Residual
     /// `&Scalar` spills skip those callees: jtransform rewrites them to
@@ -4021,6 +4024,7 @@ impl CrateLoweringState {
         } else {
             func_hints
         };
+        let specialize_memo = specialize_memo_from_hints(&func_hints);
         let oopspec_fns = func_hints
             .iter()
             .filter(|(_, hints)| {
@@ -4051,6 +4055,7 @@ impl CrateLoweringState {
             exception_class_hints,
             immutable_fields,
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             elidable_residual,
             not_rpython,
@@ -4476,6 +4481,7 @@ impl<'l> CrateLowering<'l> {
             raw_alloc_flavor_structs,
             value_type_by_id,
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             spec,
             ..
@@ -4517,6 +4523,7 @@ impl<'l> CrateLowering<'l> {
             struct_fields,
             self.state.struct_layouts.clone(),
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             tombstoned_leaves,
             gc_struct_ids,
@@ -4805,6 +4812,7 @@ impl<'l> CrateLowering<'l> {
             raw_alloc_flavor_structs,
             value_type_by_id,
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             spec: spec_queue,
             skipped,
@@ -4836,6 +4844,7 @@ impl<'l> CrateLowering<'l> {
             struct_fields,
             self.state.struct_layouts.clone(),
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             tombstoned_leaves,
             gc_struct_ids,
@@ -10031,6 +10040,9 @@ pub struct LowerContext<'a> {
     /// this context stays `Sync` for `OnceLock`.
     foreign_callables: Vec<(String, String)>,
     dont_look_inside: std::collections::HashSet<String>,
+    /// Harvested `specialize:memo` FunDecl keys (`llbc_hints`). Computed
+    /// once with `dont_look_inside` from the same harvest.
+    specialize_memo: std::collections::HashSet<String>,
     /// Harvested `_jit_*_` / `llop:` tokens for this artefact, keyed by
     /// `llbc_hints::fun_decl_hint_keys`. Boxing fusion reads the declared
     /// llop off this bag (`harvested_callee_llop`).
@@ -10099,12 +10111,14 @@ impl<'a> LowerContext<'a> {
         let func_hints =
             crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
         let dont_look_inside = dont_look_inside_from_hints(&func_hints);
+        let specialize_memo = specialize_memo_from_hints(&func_hints);
         Self {
             llbc,
             struct_field_attrs,
             foreign_callables: struct_fields.foreign_callables,
             struct_fields: struct_fields.fields.into(),
             dont_look_inside,
+            specialize_memo,
             func_hints,
             tombstoned_leaves,
             gc_struct_ids,
@@ -10129,6 +10143,7 @@ impl<'a> LowerContext<'a> {
                 }
             }
         }
+        self.specialize_memo = specialize_memo_from_hints(&self.func_hints);
         self
     }
 
@@ -10218,6 +10233,7 @@ fn lower_fun_decl_with_static_addrs_and_root_stack(
             &struct_fields,
             Default::default(),
             &context.dont_look_inside,
+            &context.specialize_memo,
             &context.tombstoned_leaves,
             &context.gc_struct_ids,
             &context.immutable_fields,
@@ -10248,6 +10264,25 @@ fn dont_look_inside_from_hints(
         .filter(|(_, hs)| hs.iter().any(|h| h == "dont_look_inside"))
         .map(|(path, _)| path.clone())
         .collect()
+}
+
+fn specialize_memo_from_hints(
+    hints: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<String> {
+    hints
+        .iter()
+        .filter(|(_, hs)| hs.iter().any(|h| h == "specialize:memo"))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Empty `dont_look_inside` / `specialize:memo` key set for a `Lowering`
+/// that has no harvested hints.
+#[cfg(test)]
+pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
+    static EMPTY: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(std::collections::HashSet::new)
 }
 
 /// Whether the markers in `hints` keep a callee's body out of the JitCode
@@ -10303,6 +10338,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     struct_fields: &crate::front::semantic::StructFieldRegistry,
     struct_layouts: crate::codewriter::call::StructLayoutTable,
     dont_look_inside: &std::collections::HashSet<String>,
+    specialize_memo: &std::collections::HashSet<String>,
     tombstoned_leaves: &std::collections::HashSet<String>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     immutable_fields: &ImmutableFieldsTable,
@@ -10332,6 +10368,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         struct_fields,
         struct_layouts,
         dont_look_inside,
+        specialize_memo,
         &std::collections::HashSet::new(),
         tombstoned_leaves,
         gc_struct_ids,
@@ -10668,6 +10705,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     struct_fields: &crate::front::semantic::StructFieldRegistry,
     struct_layouts: crate::codewriter::call::StructLayoutTable,
     dont_look_inside: &std::collections::HashSet<String>,
+    specialize_memo: &std::collections::HashSet<String>,
     program_oopspec: &std::collections::HashSet<String>,
     tombstoned_leaves: &std::collections::HashSet<String>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
@@ -11604,6 +11642,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 fd.generics.as_ref(),
                 trait_impl_id_for_fundecl(fd),
                 dont_look_inside,
+                specialize_memo,
                 tombstoned_leaves,
                 gc_struct_ids,
                 immutable_fields,
@@ -11673,6 +11712,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         fd.generics.as_ref(),
         trait_impl_id_for_fundecl(fd),
         dont_look_inside,
+        specialize_memo,
         tombstoned_leaves,
         gc_struct_ids,
         immutable_fields,
@@ -11728,6 +11768,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 fd.generics.as_ref(),
                 trait_impl_id_for_fundecl(fd),
                 dont_look_inside,
+                specialize_memo,
                 tombstoned_leaves,
                 gc_struct_ids,
                 immutable_fields,

@@ -8695,6 +8695,30 @@ pub(in crate::front::mir) fn tyref_is_oncelock(ty: &TyRef, llbc: &Llbc) -> bool 
         .is_some_and(|p| path_ends_with_segments(&p, "sync::once_lock::OnceLock"))
 }
 
+/// A STRUCT ADT whose sole non-zero-sized field is a `OnceLock<T>`
+/// (`bookkeeper.py Bookkeeper.immutablevalue` of that payload). Shape
+/// only: unit / `PhantomData` / other ZST fields do not count, and a
+/// two-field owner is not this.
+pub(in crate::front::mir) fn tyref_is_oncelock_newtype(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(td) = tyref_type_decl(ty, llbc) else {
+        return false;
+    };
+    let Some(fields) = type_decl_struct_fields(td, llbc) else {
+        return false;
+    };
+    let mut payload = None;
+    for field in fields {
+        if field_is_zst(&field.ty, llbc) {
+            continue;
+        }
+        if payload.is_some() {
+            return false;
+        }
+        payload = Some(&field.ty);
+    }
+    payload.is_some_and(|payload| tyref_is_oncelock(payload, llbc))
+}
+
 /// Harvested `_alloc_flavor_ = "raw"` ADT (`rclass.py getgcflavor` /
 /// `classdesc.py ClassDesc.get_param`). A static of that STRUCT is a
 /// raw host instance (`bookkeeper.immutablevalue`), not a GC object.

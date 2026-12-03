@@ -2890,6 +2890,9 @@ impl<'a> Lowering<'a> {
     /// STRUCT. Those rows register the initialized object, not the
     /// `OnceLock` container, so the only receivers that qualify are
     /// statics the host already initialized (`cache.py Cache.getorbuild`).
+    /// std's `get_or_init` cannot carry `specialize:memo`
+    /// (`objectmodel.py specialize.memo`), so it keeps this by-name
+    /// rule; a memo-hinted accessor is [`Self::is_specialize_memo_refs_accessor`].
     pub(in crate::front::mir) fn is_prebuilt_once_lock_get_or_init(
         &self,
         reg: &RegularCall,
@@ -2903,6 +2906,27 @@ impl<'a> Lowering<'a> {
             name.contains("::once_lock::") && name.rsplit("::").next() == Some("get_or_init")
         });
         is_get_or_init && self.is_refs_payload_receiver(recv)
+    }
+
+    /// A `specialize:memo` callee (`objectmodel.py specialize.memo`,
+    /// `rlib/cache.py Cache.getorbuild`) whose receiver is a refs-row
+    /// OnceLock / newtype `ConstRefAddr`. Dest is that payload under the
+    /// accessor's declared return annotation (`bookkeeper.py
+    /// Bookkeeper.immutablevalue`); the other arguments are the memo
+    /// key the row already evaluated.
+    pub(in crate::front::mir) fn is_specialize_memo_refs_accessor(
+        &self,
+        reg: &RegularCall,
+        recv: &Variable,
+    ) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return false;
+        };
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(self.llbc, fd, &self.specialize_memo)
+            && self.is_refs_payload_receiver(recv)
     }
 
     /// Receiver of a refs-keyed prebuilt: the `ConstRefAddr` itself, or

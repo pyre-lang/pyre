@@ -12423,6 +12423,9 @@ impl<'a> Lowering<'a> {
                 // `OnceLock<T>` static (`oncelock_fn_static!`,
                 // `define_prebuilt_dict_strategy_ref`) is a prebuilt
                 // constant (`bookkeeper.py Bookkeeper.immutablevalue`).
+                // A one-field newtype over `OnceLock` is the same
+                // payload (`tyref_is_oncelock_newtype`); the refs row
+                // is the initialized object, not the wrapper.
                 // The refs row is the initialized payload, not the
                 // container (`cache.py Cache.getorbuild` specialize:memo,
                 // `baseobjspace.py fromcache`).
@@ -12462,7 +12465,8 @@ impl<'a> Lowering<'a> {
                 // fn payload is `tyref_is_fnptrcell` /
                 // `tyref_is_oncelock_fn`.
                 if (tyref_is_fnptrcell(&place_ty, self.llbc)
-                    || tyref_is_oncelock(&place_ty, self.llbc))
+                    || tyref_is_oncelock(&place_ty, self.llbc)
+                    || tyref_is_oncelock_newtype(&place_ty, self.llbc))
                     && let Some(op @ OpKind::ConstRefAddr(_)) = self.static_addr_op(&segments)
                 {
                     let bb_id = self.emit_bb(mir_bb);

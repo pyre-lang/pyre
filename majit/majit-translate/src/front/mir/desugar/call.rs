@@ -4359,11 +4359,62 @@ impl<'a> Lowering<'a> {
                 // row carries the built object is `Bookkeeper.immutablevalue`
                 // of that object: the host initialized it before the row was
                 // captured, so the call is the constant and `f` never runs.
+                // std's `get_or_init` cannot carry `specialize:memo`
+                // (`objectmodel.py specialize.memo`, `rlib/cache.py
+                // Cache.getorbuild`), so it keeps this by-name rule.
                 if args.len() == 2
                     && !self.multi_assigned_locals.contains(&dest_local)
                     && self.is_prebuilt_once_lock_get_or_init(&reg, &args[0])
                 {
                     self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                    self.prebuilt_once_value_locals.push(dest_local);
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // A `specialize:memo` accessor of a refs-row OnceLock /
+                // newtype static is that payload (`objectmodel.py
+                // specialize.memo`, `rlib/cache.py Cache.getorbuild`).
+                // The other arguments are the memo key the row already
+                // evaluated.
+                //
+                // The folded dest is `bookkeeper.py Bookkeeper.immutablevalue`
+                // of the result: a class-backed declared output (`*mut T`)
+                // is `__cast_instance_intrinsic[<root>]` of the payload,
+                // the same shape `resolve_place` uses for a refs-row
+                // STRUCT. An integer / raw-address output stays the
+                // bare alias.
+                if !args.is_empty()
+                    && !self.multi_assigned_locals.contains(&dest_local)
+                    && self.is_specialize_memo_refs_accessor(&reg, &args[0])
+                {
+                    let payload = args[0].clone();
+                    let output_root = match &reg.kind {
+                        CallKind::Fun(FunId::Regular { id }) => {
+                            self.llbc.fn_by_id(*id).and_then(|fd| {
+                                tyref_class_root_with(
+                                    &fd.signature.output,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                )
+                            })
+                        }
+                        _ => None,
+                    };
+                    let folded = if let Some(root) = output_root {
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(res.clone()),
+                            kind: crate::model::cast_instance_call(root, payload),
+                        });
+                        res
+                    } else {
+                        payload
+                    };
+                    self.alias_dest_to_arg0_inherit(dest_local, folded, &arg_locals);
                     self.prebuilt_once_value_locals.push(dest_local);
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;

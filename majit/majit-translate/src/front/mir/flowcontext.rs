@@ -164,6 +164,12 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// hint for a callee in this set so it routes as a `FunctionPath` the
     /// registry resolves to the same residual fnaddr.
     pub(in crate::front::mir) dont_look_inside: &'a std::collections::HashSet<String>,
+    /// Harvested `specialize:memo` FunDecl keys (`llbc_hints`). A
+    /// refs-row OnceLock / newtype accessor carrying this hint aliases
+    /// dest to the payload (`objectmodel.py specialize.memo`,
+    /// `rlib/cache.py Cache.getorbuild`). Computed once with
+    /// `dont_look_inside` from the same harvest.
+    pub(in crate::front::mir) specialize_memo: &'a std::collections::HashSet<String>,
     /// Membership of FunDecl paths that carry an `oopspec:` marker:
     /// this artefact's marker consts, and the program-wide harvested set.
     /// Residual `&Scalar` spills skip those callees: `jtransform.py`
@@ -1473,9 +1479,7 @@ fn atomic_shadow_slot_count(shadows: &[AtomicShadow]) -> usize {
 
 #[cfg(test)]
 fn empty_program_oopspec() -> &'static std::collections::HashSet<String> {
-    static EMPTY: std::sync::OnceLock<std::collections::HashSet<String>> =
-        std::sync::OnceLock::new();
-    EMPTY.get_or_init(std::collections::HashSet::new)
+    super::empty_hint_set()
 }
 
 fn atomic_shadow_is_parent_slot(shadows: &[AtomicShadow], slot: usize) -> bool {
@@ -1626,6 +1630,7 @@ impl<'a> Lowering<'a> {
         jitdriver_receiver_roots: &'a [String],
         generics: Option<&FunGenerics>,
         dont_look_inside: &'a std::collections::HashSet<String>,
+        specialize_memo: &'a std::collections::HashSet<String>,
         tombstoned_leaves: &'a std::collections::HashSet<String>,
         gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
         immutable_fields: &'a ImmutableFieldsTable,
@@ -1644,6 +1649,7 @@ impl<'a> Lowering<'a> {
             generics,
             None,
             dont_look_inside,
+            specialize_memo,
             tombstoned_leaves,
             gc_struct_ids,
             immutable_fields,
@@ -1667,6 +1673,7 @@ impl<'a> Lowering<'a> {
         generics: Option<&FunGenerics>,
         trait_impl_id: Option<u64>,
         dont_look_inside: &'a std::collections::HashSet<String>,
+        specialize_memo: &'a std::collections::HashSet<String>,
         tombstoned_leaves: &'a std::collections::HashSet<String>,
         gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
         immutable_fields: &'a ImmutableFieldsTable,
@@ -2400,6 +2407,7 @@ impl<'a> Lowering<'a> {
             struct_layouts: Default::default(),
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             tombstoned_leaves,
             gc_struct_ids,

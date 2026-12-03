@@ -8229,6 +8229,13 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "builtins::HASH_SECRET",
             crate::builtins::hash_secret() as *const [u8; 16] as i64,
         ),
+        // `rlib/cache.py Cache.getorbuild` / `objectmodel.py specialize.memo`:
+        // a build-once value evaluated at translation time. The row is the
+        // same cell the interpreter reads (`PrebuiltText::get`).
+        (
+            "builtins::DEFAULT_ENCODING",
+            crate::builtins::DEFAULT_ENCODING.get(crate::builtins::DEFAULT_ENCODING_TEXT) as i64,
+        ),
         // `rbigint.py` `class LimitHolder` / `HOLDER = LimitHolder()`.
         // Module global is a prebuilt constant (`flowcontext.py`
         // `find_global`, `bookkeeper.py` `immutablevalue`). Without this
@@ -10218,6 +10225,15 @@ mod tests {
             checked,
             harvest.len(),
             "every descriptor must yield exactly one TypeIdCell row"
+        );
+    }
+
+    #[test]
+    fn jit_static_ref_addrs_covers_default_encoding() {
+        let bindings: HashMap<&'static str, i64> = jit_static_ref_addrs().into_iter().collect();
+        assert_eq!(
+            bindings["builtins::DEFAULT_ENCODING"],
+            crate::builtins::DEFAULT_ENCODING.get(crate::builtins::DEFAULT_ENCODING_TEXT) as i64
         );
     }
 

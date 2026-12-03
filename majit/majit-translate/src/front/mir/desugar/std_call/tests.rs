@@ -28,6 +28,7 @@ fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&Lowering<'_>)) {
         &[],
         None,
         &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
         &tombstoned,
         &gc_struct_ids_llbc,
         no_immutable_fields(),

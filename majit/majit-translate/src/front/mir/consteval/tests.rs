@@ -3429,6 +3429,344 @@ fn oncelock_usize_get_or_init_folds_to_prebuilt() {
     );
 }
 
+fn oncelock_usize_adt() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 0, "generics": {
+        "regions": [],
+        "types": [usize_scalar()],
+        "const_generics": [],
+        "trait_refs": []
+    }}})
+}
+
+fn holder_adt() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 1, "generics": empty_generics()}})
+}
+
+fn twofield_adt() -> serde_json::Value {
+    serde_json::json!({"Adt": {"id": 2, "generics": empty_generics()}})
+}
+
+fn oncelock_newtype_types() -> Vec<serde_json::Value> {
+    vec![
+        oncelock_fn_type_decl(
+            serde_json::json!({"Struct": [
+                {"name": "once", "ty": {"Tuple": []}, "attr_info": null},
+                {"name": "value", "ty": usize_scalar(), "attr_info": null}
+            ]}),
+            Some(oncelock_fn_value_layout()),
+        ),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "Holder"], "", true),
+            "kind": {"Struct": [
+                {"name": "0", "ty": oncelock_usize_adt(), "attr_info": null}
+            ]}
+        }),
+        serde_json::json!({
+            "def_id": 2,
+            "item_meta": item_meta_json(&["fixture", "TwoField"], "", true),
+            "kind": {"Struct": [
+                {"name": "lock", "ty": oncelock_usize_adt(), "attr_info": null},
+                {"name": "extra", "ty": usize_scalar(), "attr_info": null}
+            ]}
+        }),
+    ]
+}
+
+fn usize_ref_ty() -> serde_json::Value {
+    serde_json::json!({"Ref": ["Erased", usize_scalar(), "Shared"]})
+}
+
+fn memo_twofield_ptr_ty() -> serde_json::Value {
+    serde_json::json!({"RawPtr": [twofield_adt(), "Mut"]})
+}
+
+fn oncelock_newtype_memo_accessor_llbc() -> majit_charon_reader::Llbc {
+    oncelock_newtype_memo_accessor_llbc_for(usize_ref_ty(), oncelock_newtype_types())
+}
+
+fn oncelock_newtype_memo_accessor_ptr_struct_llbc() -> majit_charon_reader::Llbc {
+    oncelock_newtype_memo_accessor_llbc_for(memo_twofield_ptr_ty(), oncelock_newtype_types())
+}
+
+fn oncelock_newtype_memo_accessor_llbc_for(
+    output: serde_json::Value,
+    types: Vec<serde_json::Value>,
+) -> majit_charon_reader::Llbc {
+    let cell_ty = holder_adt();
+    let cell_ref = serde_json::json!({"Ref": ["Erased", cell_ty, "Shared"]});
+    let empty = empty_generics();
+    let funs = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["fixture", "read_cell"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [usize_scalar()], "output": output},
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 1, "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": output},
+                    {"index": 1, "name": "key", "span": span_json(), "ty": usize_scalar()},
+                    {"index": 2, "name": "cell", "span": span_json(), "ty": cell_ty}
+                ]},
+                "body": [
+                    {"statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 2}, "ty": cell_ty},
+                            {"Use": [{"Read": {
+                                "kind": {"Global": {"generics": empty.clone(), "id": 1}},
+                                "ty": cell_ty
+                            }}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": empty}},
+                            "args": [
+                                {"Read": {"kind": {"Local": 2}, "ty": cell_ref}},
+                                {"Read": {"kind": {"Local": 1}, "ty": usize_scalar()}}
+                            ]}, "dest": {"kind": {"Local": 0}, "ty": output},
+                        "target": 1,
+                        "on_unwind": 2
+                    }}}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "Return"}},
+                    {"statements": [], "kind": "Regular", "terminator": {"span": span_json(), "kind": "UnwindResume"}}
+                ]
+            }}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "get"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [cell_ref, usize_scalar()], "output": output},
+            "body": "Opaque"
+        }),
+    ];
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
+            "global_kind": "Static",
+            "ty": cell_ty
+        }),
+        serde_json::json!({
+            "def_id": 2,
+            "item_meta": item_meta_json(&["fixture", "_annspecialcase_memo_get"], "", true),
+            "global_kind": "NamedConst",
+            "ty": {"Tuple": []}
+        }),
+    ];
+    llbc_with_types_funs_globals("fixture", types, funs, globals)
+}
+
+fn oncelock_twofield_global_llbc() -> majit_charon_reader::Llbc {
+    let cell_ty = twofield_adt();
+    let funs = vec![serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "read_cell"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": cell_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": cell_ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": cell_ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": 1}},
+                            "ty": cell_ty
+                        }}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })];
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture", "CELL"], "", true),
+            "global_kind": "Static",
+            "ty": cell_ty
+        }),
+    ];
+    llbc_with_types_funs_globals("fixture", oncelock_newtype_types(), funs, globals)
+}
+
+/// A refs-keyed one-field newtype over `OnceLock<usize>` read through a
+/// `specialize:memo` accessor is the registered payload
+/// (`objectmodel.py specialize.memo`, `rlib/cache.py Cache.getorbuild`).
+#[test]
+fn oncelock_newtype_memo_accessor_folds_to_prebuilt() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_newtype_memo_accessor_llbc();
+    let hints = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+    assert!(
+        hints
+            .get("get")
+            .is_some_and(|hs| hs.iter().any(|h| h == "specialize:memo")),
+        "memo marker must harvest onto get: {hints:?}"
+    );
+    let locals = llbc
+        .local_fn("read_cell")
+        .and_then(|fd| fd.unstructured_locals())
+        .expect("read_cell locals");
+    assert!(
+        super::super::lltype::tyref_is_oncelock_newtype(&locals.locals[2].ty, &llbc),
+        "Holder is a one-field OnceLock newtype"
+    );
+    assert!(
+        !super::super::lltype::tyref_is_oncelock(&locals.locals[2].ty, &llbc),
+        "Holder itself is not OnceLock"
+    );
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("newtype memo accessor lowers");
+    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get")),
+        "memo accessor must fold to the refs row: {graph:?}"
+    );
+    assert!(
+        call_paths_in(&graph).iter().all(|segments| {
+            segments.last().map(String::as_str) != Some("__cast_instance_intrinsic")
+        }),
+        "newtype payload must stay a bare ConstRefAddr: {graph:?}"
+    );
+    assert_eq!(
+        nullary_calls_ending(&graph, "CELL"),
+        0,
+        "newtype Global must not residualize as FunctionPath: {graph:?}"
+    );
+}
+
+/// A memo accessor declared to return `*mut STRUCT` is
+/// `Bookkeeper.immutablevalue` of that class: dest is
+/// `__cast_instance_intrinsic[<root>]` of the refs-row `ConstRefAddr`.
+#[test]
+fn oncelock_newtype_memo_accessor_ptr_struct_folds_to_cast_instance() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_newtype_memo_accessor_ptr_struct_llbc();
+    let hints = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+    assert!(
+        hints
+            .get("get")
+            .is_some_and(|hs| hs.iter().any(|h| h == "specialize:memo")),
+        "memo marker must harvest onto get: {hints:?}"
+    );
+    let get = llbc.local_fn("get").expect("get FunDecl");
+    assert_eq!(
+        super::super::lltype::tyref_class_root_with(
+            &get.signature.output,
+            &llbc,
+            super::super::lltype::no_tombstoned_leaves(),
+        )
+        .as_deref(),
+        Some("TwoField"),
+        "declared output *mut TwoField has class root TwoField"
+    );
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("newtype memo *mut STRUCT accessor lowers");
+    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
+    assert!(
+        call_paths_in(&graph)
+            .iter()
+            .all(|segments| !segments.iter().any(|s| s == "get")),
+        "memo accessor must fold to the refs row: {graph:?}"
+    );
+    assert_eq!(
+        cast_instance_roots(&graph),
+        vec!["TwoField".to_string()],
+        "declared *mut TwoField dest is __cast_instance_intrinsic[TwoField]: {graph:?}"
+    );
+    let addr = const_ref_addr_dest(&graph);
+    let (cast_dest, operand) = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| {
+            if crate::model::cast_instance_root(&op.kind) != Some("TwoField") {
+                return None;
+            }
+            let OpKind::Call { args, .. } = &op.kind else {
+                return None;
+            };
+            Some((
+                op.result.clone().expect("cast dest"),
+                args.first()?.as_variable()?.clone(),
+            ))
+        })
+        .expect("TwoField wrap of ConstRefAddr");
+    assert_eq!(
+        operand, addr,
+        "cast operand is the refs-row ConstRefAddr: {graph:?}"
+    );
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .filter(|link| link.target == graph.returnblock)
+        .flat_map(|link| &link.args)
+        .filter_map(|arg| arg.as_variable())
+        .any(|v| *v == cast_dest);
+    assert!(
+        returned,
+        "function dest is the TwoField wrap of ConstRefAddr: {graph:?}"
+    );
+    assert_eq!(
+        nullary_calls_ending(&graph, "CELL"),
+        0,
+        "newtype Global must not residualize as FunctionPath: {graph:?}"
+    );
+}
+
+/// The same newtype without a refs row declines: no ConstRefAddr.
+#[test]
+fn oncelock_newtype_without_refs_declines() {
+    super::register_foldable_const_lits(Vec::new());
+    let graph = super::lower_function_with_static_addrs(
+        &oncelock_newtype_memo_accessor_llbc(),
+        "read_cell",
+        crate::HostStaticAddrs::default(),
+    )
+    .expect("newtype without refs still lowers");
+    assert!(
+        const_ref_addrs(&graph).is_empty(),
+        "no refs row means no ConstRefAddr: {graph:?}"
+    );
+}
+
+/// A two-field struct holding a OnceLock is not the newtype lane: a
+/// refs row wraps the instance, it does not emit a bare payload.
+#[test]
+fn twofield_oncelock_struct_is_not_the_newtype() {
+    super::register_foldable_const_lits(Vec::new());
+    let llbc = oncelock_twofield_global_llbc();
+    let locals = llbc
+        .local_fn("read_cell")
+        .and_then(|fd| fd.unstructured_locals())
+        .expect("read_cell locals");
+    assert!(
+        !super::super::lltype::tyref_is_oncelock_newtype(&locals.locals[0].ty, &llbc),
+        "two non-ZST fields are not a OnceLock newtype"
+    );
+    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
+        .expect("two-field Global lowers");
+    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
+    assert_eq!(
+        cast_instance_roots(&graph),
+        vec!["TwoField".to_string()],
+        "two-field owner keeps its instance wrap: {graph:?}"
+    );
+}
+
 fn payload_struct_ty() -> serde_json::Value {
     serde_json::json!({"Adt": {"id": 1, "generics": empty_generics()}})
 }
