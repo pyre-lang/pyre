@@ -7872,8 +7872,13 @@ fn type_create_new_type(
                 }
             }
         }
-        // CPython 3.14 rejects lone surrogates in the initial type doc while
-        // retaining the historical freedom to assign arbitrary objects later.
+        // [3.15-spec] PyPy `_create_new_type` keeps a str `__doc__` from the
+        // namespace as is, so `class C: __doc__ = '\ud800'` succeeds there.
+        // `type_new_set_doc` (Objects/typeobject.c, v3.15.0) encodes a str
+        // `__doc__` with `PyUnicode_AsUTF8`, and a run at v3.15.0 raises
+        // UnicodeEncodeError for that class statement. The exception is
+        // observable, so a lone surrogate is rejected here. Assigning any
+        // object to `__doc__` later stays allowed.
         let class_ns = pyre_object::gc_roots::shadow_stack_get(class_ns_root);
         if let Some(doc) = unsafe { pyre_object::w_dict_getitem_str(class_ns, "__doc__") }
             && unsafe { pyre_object::is_str(doc) }
@@ -7937,28 +7942,13 @@ fn type_create_new_type(
         // not laid out as type objects.
         crate::typedef::check_user_subclass(crate::typedef::w_type(), w_metaclass())?;
 
-        // This is type.__new__'s own construction path. A different winning
-        // metaclass above received the original bases without a C3 pre-check.
-        unsafe {
-            crate::baseobjspace::validate_c3_mro(
-                pyre_object::gc_roots::shadow_stack_get(effective_bases_slot),
-                false,
-            )?
-        };
-
         let _dict_root = pyre_object::gc_roots::push_roots();
         let dict_root = pyre_object::gc_roots::shadow_stack_len();
-        let class_ns = pyre_object::gc_roots::shadow_stack_get(class_ns_root);
-        // Clone the assembled namespace preserving its cached key hashes,
-        // mirroring the final `PyDict_Copy` for the type's `__dict__`.  A
-        // per-key reinsert would hash every non-string key again, running a
-        // side-effecting `__hash__` an extra time (and dropping any error it
-        // raised, since the store cannot propagate one).
-        let dict_obj = unsafe { pyre_object::w_dict_copy(class_ns) };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && dict_obj.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let dict_obj = pyre_object::gc_roots::pin_root(dict_obj);
+        // `_create_new_type` hands its one `dict_w` to the new type, and
+        // `type_new_init` keeps the one `PyDict_Copy` it edited: the scratch
+        // namespace built above becomes the type's dict without another copy.
+        let dict_obj =
+            pyre_object::gc_roots::pin_root(pyre_object::gc_roots::shadow_stack_get(class_ns_root));
         let w_type = pyre_object::w_type_new(
             &name,
             pyre_object::gc_roots::shadow_stack_get(effective_bases_slot),
@@ -8004,6 +7994,27 @@ fn type_create_new_type(
             let classcell = pyre_object::gc_roots::shadow_stack_get(classcell_root);
             unsafe { pyre_object::w_cell_set(classcell, w_type()) };
         }
+
+        // `_create_new_type` stores the class cell before
+        // `W_TypeObject.__init__`, whose MRO computation rejects a duplicate
+        // base, so the cell is bound when that TypeError is raised.
+        // [3.15-spec] PyPy's `W_TypeObject.__init__` also iterates `__slots__`
+        // (`create_all_slots`) and validates `__qualname__` after the cell is
+        // stored, so an iterator there sees a bound cell and a failed class
+        // statement leaves it bound. `type_new_impl` (Objects/typeobject.c,
+        // v3.15.0) reads `__slots__` in `type_new_slots` and converts
+        // `__qualname__` in `type_new_set_ht_name` before
+        // `type_new_set_classcell`, and checks duplicate bases in
+        // `PyType_Ready` after it. A run at v3.15.0 shows a `__slots__`
+        // iterator seeing an empty cell and the duplicate-base TypeError
+        // leaving it bound. The check therefore runs here, after
+        // `create_all_slots` and the cell binding.
+        unsafe {
+            crate::baseobjspace::validate_c3_mro(
+                pyre_object::gc_roots::shadow_stack_get(effective_bases_slot),
+                false,
+            )?
+        };
 
         // typeobject.py compute_mro — a custom metaclass `mro`
         // runs after the class cell is bound and before ready().

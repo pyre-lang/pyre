@@ -6945,21 +6945,17 @@ fn real_build_class_from(
     // resolved base (or `type` for an empty base list), then run
     // `_calculate_metaclass` across *every* base.  In particular a non-type
     // base without `__mro_entries__` still contributes `space.type(base)`:
-    // `(object, None)` therefore raises the metaclass conflict instead of
-    // slipping through the default-type fast path.
-    //
-    // `None` remains pyre's internal spelling for the exact builtin `type`
-    // winner, so `build_class_inner` can retain its raw default construction
-    // path without changing the app-level algorithm.
+    // `(object, None)` therefore raises the metaclass conflict. The winner is
+    // called even when it is the builtin `type`.
     let w_type_type = crate::typedef::w_type();
     let metaclass = meta_slot
         .map(|slot| roots.get(slot))
         .filter(|w_meta| !w_meta.is_null());
     let w_metaclass = match metaclass {
         Some(w_meta) if unsafe { pyre_object::is_type(w_meta) } => {
-            Some(calculate_metaclass(w_meta, roots.get(bases_slot))?)
+            calculate_metaclass(w_meta, roots.get(bases_slot))?
         }
-        Some(w_meta) => Some(w_meta),
+        Some(w_meta) => w_meta,
         None => {
             let bases_tuple = roots.get(bases_slot);
             let initial = unsafe {
@@ -6968,12 +6964,7 @@ fn real_build_class_from(
                     .map(|w_type| w_type.as_ptr())
                     .unwrap_or(w_type_type)
             };
-            let winner = calculate_metaclass(initial, bases_tuple)?;
-            if std::ptr::eq(winner, w_type_type) {
-                None
-            } else {
-                Some(winner)
-            }
+            calculate_metaclass(initial, bases_tuple)?
         }
     };
 
@@ -6997,7 +6988,7 @@ fn build_class_inner(
     body_fn: PyObjectRef,
     w_name: PyObjectRef,
     bases: PyObjectRef,
-    w_metaclass: Option<PyObjectRef>,
+    w_metaclass: PyObjectRef,
     extra_kwargs: Option<PyObjectRef>,
     w_orig_bases: Option<PyObjectRef>,
 ) -> PyResult {
@@ -7020,28 +7011,26 @@ fn build_class_inner(
         w_orig_bases.unwrap_or(pyre_object::PY_NULL),
         body_fn,
         w_name,
-        w_metaclass.unwrap_or(pyre_object::PY_NULL),
+        w_metaclass,
         extra_kwargs.unwrap_or(pyre_object::PY_NULL),
     ]);
     let bases_slot = base;
     let orig_bases_slot = w_orig_bases.map(|_| base + 1);
     let body_fn_slot = base + 2;
     let w_name_slot = base + 3;
-    let has_metaclass = w_metaclass.is_some();
-    let metaclass_slot = has_metaclass.then_some(base + 4);
     let kwds_slot = extra_kwargs.map(|_| base + 5);
     let current_kwds = || kwds_slot.map(|slot| roots.get(slot));
     let bases = || roots.get(bases_slot);
-    let w_metaclass_live = || metaclass_slot.map(|slot| roots.get(slot));
+    let w_metaclass_live = || roots.get(base + 4);
 
     // Call metaclass.__prepare__(name, bases, **kwds) if it exists.
     // PyPy: build_class → metaclass.__prepare__(name, bases, **kwds)
     // Returns the namespace dict to use for the class body.
-    let w_namespace = if let Some(w_metaclass) = w_metaclass_live() {
+    let w_namespace = {
         // compiling.py:184 — look up __prepare__ on the metaclass whether
         // or not it is a type; AttributeError falls back to a fresh
         // namespace.
-        match crate::baseobjspace::getattr_str(w_metaclass, "__prepare__") {
+        match crate::baseobjspace::getattr_str(w_metaclass_live(), "__prepare__") {
             Ok(prepare) => {
                 // compiling.py:194-199 — call __prepare__ with the
                 // class-definition keywords ('metaclass' already popped by
@@ -7096,12 +7085,9 @@ fn build_class_inner(
                 // compiling.py:197-204 — a found __prepare__ must return a
                 // mapping; None or any sequence is rejected.
                 if !ns_obj.is_null() && !crate::baseobjspace::ismapping_w(ns_obj) {
-                    let meta_name = if let Some(w_metaclass) = w_metaclass_live() {
-                        if unsafe { pyre_object::is_type(w_metaclass) } {
-                            unsafe { pyre_object::w_type_get_name(w_metaclass).to_string() }
-                        } else {
-                            "<metaclass>".to_string()
-                        }
+                    let w_metaclass = w_metaclass_live();
+                    let meta_name = if unsafe { pyre_object::is_type(w_metaclass) } {
+                        unsafe { pyre_object::w_type_get_name(w_metaclass).to_string() }
                     } else {
                         "<metaclass>".to_string()
                     };
@@ -7122,15 +7108,12 @@ fn build_class_inner(
             Err(e) if e.kind == crate::PyErrorKind::AttributeError => None,
             Err(e) => return Err(e),
         }
-    } else {
-        None
     };
 
     // compiling.py `build_class`: one `w_namespace` — the `__prepare__`
     // result, or `newdict(module=True)` when the lookup raised
     // AttributeError.  `type_descr_prepare` answers `w_module_dict_new()`
-    // for the same fallback; an absent `w_metaclass` is pyre's spelling of
-    // the builtin `type` winner, which never looked the method up.
+    // for the same fallback.
     let w_namespace_root = roots.pin_roots(&[match w_namespace {
         Some(ns) => ns,
         None => pyre_object::w_module_dict_new(),
@@ -7202,70 +7185,26 @@ fn build_class_inner(
         )?;
     }
 
-    // Create W_TypeObject from the class namespace
-    // PyPy: type.__new__(type, name, bases, dict_w) + compute_mro + ready()
-    // PyPy: typeobject.py — if not bases_w: bases_w = [space.w_object]
-    let w_effective_bases = if bases().is_null()
-        || !unsafe { pyre_object::is_tuple(bases()) }
-        || unsafe { pyre_object::w_tuple_len(bases()) } == 0
-    {
-        let w_object = crate::typedef::w_object();
-        if !w_object.is_null() {
-            pyre_object::w_tuple_new(vec![w_object])
-        } else {
-            bases()
-        }
-    } else {
-        bases()
-    };
-    // The C3 validations read `__bases__` off classic bases and
-    // `create_all_slots` unpacks `__slots__`; both execute Python, so the
-    // tuple cannot stay in an untraced local across them.
-    let bases_root = pyre_object::gc_roots::shadow_stack_len();
-    let w_effective_bases = pyre_object::gc_roots::pin_root(w_effective_bases);
-    // A custom metaclass owns its bases until (and unless) it invokes
-    // type.__new__; do not perform type's C3 validation before dispatch.
-    // The default path runs that check after `_store_type_in_classcell`
-    // (`typeobject.py _create_new_type`).
-    // Create class via metaclass or default type()
-    // PyPy: typeobject.py — metaclass(name, bases, dict_w) or type.__new__
-    // Keep the default path's fresh managed namespace rooted until slot
-    // creation, __set_name__, and classcell binding have all completed.
-    let _dict_root = if !has_metaclass {
-        Some(pyre_object::gc_roots::push_roots())
-    } else {
-        None
-    };
-    let w_type = if has_metaclass {
+    let w_type = {
         // compiling.py `build_class`: `space.call_args(w_meta, args)` with
         // `args_w=[w_name, w_bases, w_namespace]` — the same object the
         // body wrote. Reload the namespace from its slot.
         let w_namespace = pyre_object::gc_roots::shadow_stack_get(w_namespace_root);
         clear_call_error();
-        let result = if let Some(kw) = current_kwds() {
-            // Only use kwargs path if there are actual extra kwargs
-            let has_extra = unsafe { pyre_object::is_dict(kw) && pyre_object::w_dict_len(kw) > 0 };
-            if has_extra {
-                call_metaclass_with_kwargs(
-                    w_metaclass_live().unwrap_or(pyre_object::PY_NULL),
-                    pyre_object::gc_roots::shadow_stack_get(w_name_slot),
-                    bases(),
-                    w_namespace,
-                    kw,
-                )
-            } else {
-                crate::call_function(
-                    w_metaclass_live().unwrap_or(pyre_object::PY_NULL),
-                    &[
-                        pyre_object::gc_roots::shadow_stack_get(w_name_slot),
-                        bases(),
-                        w_namespace,
-                    ],
-                )
-            }
+        let has_extra = current_kwds().is_some_and(|kw| unsafe {
+            pyre_object::is_dict(kw) && pyre_object::w_dict_len(kw) > 0
+        });
+        let result = if has_extra {
+            call_metaclass_with_kwargs(
+                w_metaclass_live(),
+                pyre_object::gc_roots::shadow_stack_get(w_name_slot),
+                bases(),
+                w_namespace,
+                current_kwds().unwrap_or(pyre_object::PY_NULL),
+            )
         } else {
             crate::call_function(
-                w_metaclass_live().unwrap_or(pyre_object::PY_NULL),
+                w_metaclass_live(),
                 &[
                     pyre_object::gc_roots::shadow_stack_get(w_name_slot),
                     bases(),
@@ -7296,250 +7235,6 @@ fn build_class_inner(
         // ready(), and metaclass identity; a custom metaclass that bypasses
         // type.__new__ must not be repaired or overwritten here.
         result
-    } else {
-        // typeobject.py `_create_new_type`: `dict_w = {}` copied from
-        // `w_dict` first. `_store_type_in_classcell` then reads, validates,
-        // and `del`s `__classcell__` from that copy — the body namespace is
-        // left intact. `__classdictcell__` is consumed here because this
-        // shortcut never reaches `type.__new__`.
-        //
-        // `PyDict_Copy(ctx->orig_dict)` — the class dict is the namespace as
-        // the body left it, keys of every type included.  The clone carries
-        // each key's cached hash across, where a per-key re-store would call
-        // `__hash__` again — running a side-effecting one an extra time, and
-        // dropping the entry outright once that `__hash__` starts raising,
-        // because the store surface cannot report an error.
-        // `typeobject.py descr__new__`: `name = space.text_w(w_name)`; a lone
-        // surrogate is `UnicodeEncodeError` ("surrogates not allowed"). Owned,
-        // because the allocations below can move the name's payload.
-        // `_create_new_type`: `'\x00' in name` raises ValueError.
-        // [3.15-spec] For a name holding both a NUL and a lone surrogate,
-        // PyPy tests the NUL first (ValueError). `type_new_set_name`
-        // (Objects/typeobject.c, v3.15.0) encodes with
-        // `PyUnicode_AsUTF8AndSize` before its `strlen` NUL test, and a run at
-        // v3.15.0 raises UnicodeEncodeError for `"a\0\ud800"`. The exception
-        // type is observable, so the surrogate check runs first, as in
-        // `type.__new__` (`builtins.rs`). U+0000 is a single 0x00 byte in
-        // WTF-8.
-        crate::builtins::check_surrogate(pyre_object::gc_roots::shadow_stack_get(w_name_slot))?;
-        if unsafe {
-            pyre_object::w_str_get_wtf8(pyre_object::gc_roots::shadow_stack_get(w_name_slot))
-        }
-        .as_bytes()
-        .contains(&0)
-        {
-            return Err(crate::PyError::value_error(
-                "type name must not contain null characters",
-            ));
-        }
-        let name =
-            crate::baseobjspace::str_utf8_w(pyre_object::gc_roots::shadow_stack_get(w_name_slot))?
-                .to_owned();
-        let class_ns = pyre_object::gc_roots::shadow_stack_get(w_namespace_root);
-        let dict_root = pyre_object::gc_roots::shadow_stack_len();
-        let dict_obj = unsafe { pyre_object::w_dict_copy(class_ns) };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && dict_obj.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let _ = pyre_object::gc_roots::pin_root(dict_obj);
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        let classcell = unsafe { pyre_object::w_dict_getitem_str(class_dict, "__classcell__") };
-        let classcell_is_cell =
-            classcell.is_some_and(|value| unsafe { pyre_object::is_cell(value) });
-        if let Some(value) = classcell
-            && !classcell_is_cell
-        {
-            return Err(crate::builtins::cell_slot_type_error(
-                "__classcell__",
-                value,
-            ));
-        }
-        let classcell_root = classcell.filter(|_| classcell_is_cell).map(|cell| {
-            let _ = pyre_object::gc_roots::pin_root(cell);
-            pyre_object::gc_roots::shadow_stack_len() - 1
-        });
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        let classdictcell =
-            unsafe { pyre_object::w_dict_getitem_str(class_dict, "__classdictcell__") };
-        if let Some(value) = classdictcell
-            && unsafe { !pyre_object::is_cell(value) }
-        {
-            return Err(crate::builtins::cell_slot_type_error(
-                "__classdictcell__",
-                value,
-            ));
-        }
-        let classdictcell_root = classdictcell
-            .filter(|value| unsafe { pyre_object::is_cell(*value) })
-            .map(|cell| {
-                let _ = pyre_object::gc_roots::pin_root(cell);
-                pyre_object::gc_roots::shadow_stack_len() - 1
-            });
-        // `_store_type_in_classcell` deletes the key from `dict_w` after
-        // validating it. Drop both compiler cells from the copy.
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        unsafe { pyre_object::w_dict_delitem_str_no_proxy(class_dict, "__classcell__") };
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        unsafe { pyre_object::w_dict_delitem_str_no_proxy(class_dict, "__classdictcell__") };
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        crate::builtins::type_new_set_hash_if_eq(class_dict);
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        crate::builtins::type_new_wrap_special_methods(class_dict)?;
-        // `_PyDict_HasOnlyStringKeys(type->tp_dict)` decides the
-        // `RuntimeWarning` reported below; reading the keys answers it
-        // without hashing any of them.
-        let class_dict = pyre_object::gc_roots::shadow_stack_get(dict_root);
-        let has_non_string_key = unsafe { pyre_object::w_dict_items(class_dict) }
-            .iter()
-            .any(|&(key, _)| !unsafe { pyre_object::is_str(key) });
-        // Slot creation, C3 validation and `__set_name__` below all allocate
-        // and can execute Python; the nascent type has no other referrer
-        // until its mro is installed, so keep it rooted and reread it after
-        // every such step.
-        let w_root = pyre_object::gc_roots::shadow_stack_len();
-        let w = pyre_object::w_type_new(
-            &name,
-            pyre_object::gc_roots::shadow_stack_get(bases_root),
-            pyre_object::gc_roots::shadow_stack_get(dict_root) as pyre_object::gc_hook::GCREF,
-        );
-        // `W_TypeObject.__init__` does not expose a null type.
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && w.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let _ = pyre_object::gc_roots::pin_root(w);
-        // typeobject.py `_store_type_in_classcell` after `allocate_instance`,
-        // before `W_TypeObject.__init__` / `ready` / `_set_names`.
-        if let Some(classcell_root) = classcell_root {
-            let classcell = pyre_object::gc_roots::shadow_stack_get(classcell_root);
-            unsafe {
-                pyre_object::w_cell_set(classcell, pyre_object::gc_roots::shadow_stack_get(w_root))
-            };
-        }
-        // `_create_new_type` binds the cell (`_store_type_in_classcell`)
-        // after `allocate_instance` and before `W_TypeObject.__init__` (MRO
-        // / C3). Duplicate bases therefore see a bound cell. A non-cell
-        // `__classcell__` still loses: that TypeError is raised earlier,
-        // when `classcell_root` is read.
-        unsafe {
-            crate::baseobjspace::validate_c3_mro(
-                pyre_object::gc_roots::shadow_stack_get(bases_root),
-                false,
-            )?
-        };
-        // `w_type_new` is `malloc_fixedsize` (`incminimark.py`); a nursery-full
-        // minor moves the namespace dict. `typeobject.py W_TypeObject.__init__`
-        // consumes `__qualname__` off that dict. RPython's gctransform reloads
-        // the livevar (`framework.py` `push_roots` around malloc); reload both
-        // the type and the dict from their slots rather than the pre-alloc words.
-        crate::builtins::type_new_take_qualname(
-            pyre_object::gc_roots::shadow_stack_get(w_root),
-            pyre_object::gc_roots::shadow_stack_get(dict_root),
-        )?;
-        // typeobject.py create_all_slots parity. Interning `__qualname__`
-        // above is another malloc; reload the nursery type.
-        unsafe {
-            create_all_slots(
-                pyre_object::gc_roots::shadow_stack_get(w_root),
-                pyre_object::gc_roots::shadow_stack_get(bases_root),
-            )?
-        };
-        // `type_ready_fill_dict` defaults the doc entry once the slot and
-        // instance descriptors own their names.
-        crate::builtins::type_dict_set_doc(pyre_object::gc_roots::shadow_stack_get(w_root));
-        // baseobjspace.py:76 — set w_class to 'type' (default metaclass)
-        let w = pyre_object::gc_roots::shadow_stack_get(w_root);
-        unsafe {
-            (*w).w_class = crate::typedef::w_type();
-        }
-        // `setfield_gc` of `w_class` on an old-gen type: remember the
-        // holder so a young class survives the next minor
-        // (`incminimark.py write_barrier`).
-        pyre_object::gc_hook::try_gc_write_barrier(w as pyre_object::gc_hook::GCREF);
-        // typeobject.py `compute_mro(w_self)`, reached only once
-        // `check_and_find_best_base` inside `create_all_slots` above accepted
-        // the tuple.  `compute_default_mro` cannot raise, so `get_mro`'s
-        // classic branch runs through the fallible validation here.
-        unsafe {
-            crate::baseobjspace::validate_c3_mro(
-                pyre_object::gc_roots::shadow_stack_get(bases_root),
-                true,
-            )?
-        };
-        let mro = unsafe {
-            crate::baseobjspace::compute_default_mro(pyre_object::gc_roots::shadow_stack_get(
-                w_root,
-            ))
-        };
-        // `w_type_set_mro` mallocs the young MRO block (`alloc_mro_block_gc_young`).
-        // typeobject.py `ready` is a later livevar use of that same `w_self`;
-        // `gct_fv_gc_malloc` reloads it, so every use after the malloc rereads
-        // the slot rather than the pre-collection word.
-        if !unsafe {
-            pyre_object::w_type_set_mro(pyre_object::gc_roots::shadow_stack_get(w_root), mro)
-        } {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        if !unsafe {
-            pyre_object::typeobject::w_type_ready(pyre_object::gc_roots::shadow_stack_get(w_root))
-        } {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        // CPython type_new_set_classdict binds __classdict__ before
-        // type_new_set_names.  A descriptor's __set_name__ may mutate the
-        // completed type dict and immediately materialize lazy annotations;
-        // the annotation thunk must observe that final dict, not the
-        // provisional class-body namespace.
-        if let Some(classdictcell_root) = classdictcell_root {
-            let classdictcell = pyre_object::gc_roots::shadow_stack_get(classdictcell_root);
-            let w = pyre_object::gc_roots::shadow_stack_get(w_root);
-            let type_dict = unsafe { pyre_object::w_type_get_dict_ptr(w) as PyObjectRef };
-            if !type_dict.is_null() {
-                unsafe { pyre_object::w_cell_set(classdictcell, type_dict) };
-            }
-        }
-        // `type_new_impl` reports a namespace the class body filled with a
-        // key that is not a string once the type is ready, and before
-        // `type_new_set_names` runs.
-        if has_non_string_key {
-            crate::warn::warn_category(
-                &format!("non-string key in the __dict__ of class {name}"),
-                "RuntimeWarning",
-                1,
-            )?;
-        }
-        // __set_name__ protocol — type_new_set_names
-        // Only needed here because w_type_new is a raw Rust call that
-        // bypasses the type() builtin (builtins.rs) which already calls
-        // __set_name__. The metaclass path above goes through type.__new__()
-        // which handles __set_name__ in builtins.rs, so we must NOT call it
-        // again there to avoid double invocation.
-        if unsafe { pyre_object::is_type(pyre_object::gc_roots::shadow_stack_get(w_root)) } {
-            let dict_obj = pyre_object::gc_roots::shadow_stack_get(dict_root);
-            let entries = unsafe { pyre_object::w_dict_items(dict_obj) };
-            // Every `__set_name__` runs Python, so the snapshot cannot stay in
-            // an untraced Vec across the loop.  `PyDict_Next` walks every
-            // entry, so a descriptor stored under a non-string key gets its
-            // `__set_name__` call too. Publish every name/value before the
-            // first forwarding query: a per-item `pin_root` is a safepoint
-            // that can move the still-unpinned tail.
-            let _entry_roots = pyre_object::gc_roots::push_roots();
-            let mut flat = Vec::with_capacity(entries.len() * 2);
-            for (w_name, value) in entries {
-                if !value.is_null() {
-                    flat.push(w_name);
-                    flat.push(value);
-                }
-            }
-            let entries_root = pyre_object::gc_roots::pin_roots(&flat);
-            let pinned = flat.len() / 2;
-            for i in 0..pinned {
-                let w_name = pyre_object::gc_roots::shadow_stack_get(entries_root + i * 2);
-                let value = pyre_object::gc_roots::shadow_stack_get(entries_root + i * 2 + 1);
-                let w = pyre_object::gc_roots::shadow_stack_get(w_root);
-                unsafe { crate::baseobjspace::set_name(w, w_name, value) }?;
-            }
-        }
-        pyre_object::gc_roots::shadow_stack_get(w_root)
     };
     // Class-cell checks and `__init_subclass__` run Python after this
     // binding. Keep the class object in a slot and read it back.
@@ -7547,38 +7242,9 @@ fn build_class_inner(
     let _ = pyre_object::gc_roots::pin_root(w_type);
     let w_type = || pyre_object::gc_roots::shadow_stack_get(type_slot);
 
-    // type_new_init_subclass (typeobject.c) — fire `__init_subclass__` on
-    // the bases with the keywords that reached `type.__new__`.  Only the
-    // default-metaclass path builds the class here via `w_type_new`,
-    // bypassing `type.__new__`; for it the class-definition keywords are
-    // exactly the keywords `type.__new__` would have seen.  The metaclass
-    // path routes through `type.__new__` (builtins.rs `type_descr_new`),
-    // which fires `__init_subclass__` with the subset of keywords the
-    // metaclass actually forwarded — so it must NOT be re-fired here.
-    // compiling.py `build_class` checks the cell only after
-    // `space.call_args(w_meta, args)` returned, i.e. after `_set_names`
-    // and `_init_subclass`.
-    if !has_metaclass {
-        let init_subclass_kwargs: Vec<(PyObjectRef, PyObjectRef)> = match current_kwds() {
-            Some(kw) if unsafe { pyre_object::is_dict(kw) } => unsafe {
-                pyre_object::w_dict_items(kw)
-                    .into_iter()
-                    .filter(|(k, _)| pyre_object::is_str(*k))
-                    .collect()
-            },
-            _ => Vec::new(),
-        };
-        call_init_subclass_on_bases(
-            w_type(),
-            pyre_object::gc_roots::shadow_stack_get(bases_root),
-            &init_subclass_kwargs,
-        )?;
-    }
-
     // compiling.py `build_class` after `space.call_args(w_meta, args)`:
     // `if isinstance(w_cell, Cell) and isinstance(w_class, W_TypeObject)`.
-    // `w_cell` is the body's return value. The default path is `w_meta = type`,
-    // so the check runs there too. `_set_names` and `_init_subclass` both
+    // `w_cell` is the body's return value. `_set_names` and `_init_subclass` both
     // ran before the check.
     let w_cell = pyre_object::gc_roots::shadow_stack_get(w_cell_slot);
     if !w_cell.is_null()
