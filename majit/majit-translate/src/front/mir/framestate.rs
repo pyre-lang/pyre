@@ -35,8 +35,9 @@ impl PartialEq for FieldInteriorDictKey {
 /// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
 /// (`lowleveltype = parentptrtype`); `place` is the Field path
 /// getattr/setattr use (`rtype_getattr` / `rtype_setattr`).
-/// Shared by `Rc` on the binding and the Repr column
-/// (`rtyper.getrepr` / `bindingrepr`: one Repr object per key).
+/// `Rc` is shared among copies, overlays, and merges of one binding.
+/// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
+/// equality is by `dict_key`.
 #[derive(Clone)]
 pub(in crate::front::mir) struct FieldInteriorRepr {
     pub(in crate::front::mir) dict_key: FieldInteriorDictKey,
@@ -47,13 +48,31 @@ pub(in crate::front::mir) struct FieldInteriorRepr {
 /// (`InteriorPtrRepr` / a raw scalar address / a seen non-interior).
 type InteriorColumn = Vec<(u32, SlotRepr)>;
 
+/// How a call-returned `&T` / `&mut T` of a primitive is represented.
+/// Decided at the Call dest (`dest_scalar_address_kind`, the dest-local
+/// primitive case of `call_result_through_ptr_word`); copies and
+/// `q = &mut *p` inherit it (`InteriorPtrRepr.convert_from_to` returns
+/// `v`). `q = &*p` of a ScalarAddress is the pointee
+/// (`InteriorPtrRepr.rtype_getattr`): a lowerable shared `&T` argument
+/// is the value word. A lowerable shared `&T` Call dest is not a
+/// ScalarAddress: the dest is `One` (the field word itself).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::front::mir) enum ScalarAddressKind {
+    /// Host/opaque callee (`&T` or `&mut T`): raw address (`cast_ptr_to_adr`).
+    Raw,
+    /// Exclusive `&mut T` of a callee the flow space lowers: exposed
+    /// interior (`InteriorPtrRepr` / `_interior_ptr_type_with_index`).
+    Interior,
+}
+
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,
-/// or a `cast_ptr_to_adr` address riding the same binding).
+/// or a `cast_ptr_to_adr` / exposed-interior address riding the same
+/// binding).
 #[derive(Clone)]
 pub(in crate::front::mir) enum SlotRepr {
     NonInterior,
     Interior(Rc<FieldInteriorRepr>),
-    ScalarAddress,
+    ScalarAddress(ScalarAddressKind),
 }
 
 /// Join of two field-interior representations (`FrameState.union` of
@@ -68,15 +87,15 @@ pub(in crate::front::mir) enum InteriorMerge {
     NonInterior,
     /// A predecessor contributed this field-only interior.
     Interior(Rc<FieldInteriorRepr>),
-    /// A predecessor contributed a raw scalar address
-    /// (`cast_ptr_to_adr`).
-    ScalarAddress,
+    /// A predecessor contributed a raw or exposed-interior scalar
+    /// address (`cast_ptr_to_adr` / `InteriorPtrRepr`).
+    ScalarAddress(ScalarAddressKind),
 }
 
 /// `pairtype(InteriorPtrRepr, InteriorPtrRepr).convert_from_to`: equal
 /// Reprs keep the interior; interior vs non-interior or unequal Reprs
-/// fail. Address vs non-address is the same refusal. First edge
-/// (`Unseen`) takes the incoming annotation.
+/// fail. Address vs non-address, and raw vs exposed-interior, are the
+/// same refusal. First edge (`Unseen`) takes the incoming annotation.
 pub(in crate::front::mir) fn merge_field_interior(
     acc: InteriorMerge,
     incoming: InteriorMerge,
@@ -87,8 +106,8 @@ pub(in crate::front::mir) fn merge_field_interior(
         (InteriorMerge::Interior(a), InteriorMerge::Interior(b)) if a.dict_key == b.dict_key => {
             Ok(InteriorMerge::Interior(a))
         }
-        (InteriorMerge::ScalarAddress, InteriorMerge::ScalarAddress) => {
-            Ok(InteriorMerge::ScalarAddress)
+        (InteriorMerge::ScalarAddress(a), InteriorMerge::ScalarAddress(b)) if a == b => {
+            Ok(InteriorMerge::ScalarAddress(a))
         }
         _ => Err(()),
     }
@@ -97,7 +116,7 @@ pub(in crate::front::mir) fn merge_field_interior(
 pub(in crate::front::mir) fn local_interior_merge(slot: Option<&LocalValue>) -> InteriorMerge {
     match slot {
         Some(LocalValue::FieldInterior(_, repr)) => InteriorMerge::Interior(repr.clone()),
-        Some(LocalValue::ScalarAddress(_)) => InteriorMerge::ScalarAddress,
+        Some(LocalValue::ScalarAddress(_, kind)) => InteriorMerge::ScalarAddress(*kind),
         Some(_) => InteriorMerge::NonInterior,
         None => InteriorMerge::Unseen,
     }
@@ -116,8 +135,8 @@ pub(in crate::front::mir) fn overlay_interiors(
             SlotRepr::Interior(repr) => {
                 row[idx] = Some(LocalValue::FieldInterior(word, repr.clone()));
             }
-            SlotRepr::ScalarAddress => {
-                row[idx] = Some(LocalValue::ScalarAddress(word));
+            SlotRepr::ScalarAddress(kind) => {
+                row[idx] = Some(LocalValue::ScalarAddress(word, *kind));
             }
             SlotRepr::NonInterior => {}
         }
@@ -139,7 +158,9 @@ fn snapshot_interiors(
                 Some(LocalValue::FieldInterior(_, repr)) => {
                     Some((i as u32, SlotRepr::Interior(repr.clone())))
                 }
-                Some(LocalValue::ScalarAddress(_)) => Some((i as u32, SlotRepr::ScalarAddress)),
+                Some(LocalValue::ScalarAddress(_, kind)) => {
+                    Some((i as u32, SlotRepr::ScalarAddress(*kind)))
+                }
                 _ => None,
             }
         })
@@ -167,7 +188,7 @@ fn slot_merge_from(
     match interiors.binary_search_by_key(&(slot as u32), |(i, _)| *i) {
         Ok(at) => match &interiors[at].1 {
             SlotRepr::Interior(repr) => InteriorMerge::Interior(repr.clone()),
-            SlotRepr::ScalarAddress => InteriorMerge::ScalarAddress,
+            SlotRepr::ScalarAddress(kind) => InteriorMerge::ScalarAddress(*kind),
             SlotRepr::NonInterior => InteriorMerge::NonInterior,
         },
         Err(_) => absence,
@@ -205,8 +226,8 @@ impl PackedLocalRow {
                 LocalValue::FieldInterior(_, repr) => {
                     interiors.push((i as u32, SlotRepr::Interior(repr.clone())));
                 }
-                LocalValue::ScalarAddress(_) => {
-                    interiors.push((i as u32, SlotRepr::ScalarAddress));
+                LocalValue::ScalarAddress(_, kind) => {
+                    interiors.push((i as u32, SlotRepr::ScalarAddress(*kind)));
                 }
                 _ => interiors.push((i as u32, SlotRepr::NonInterior)),
             }
@@ -263,8 +284,12 @@ impl PackedLocalRow {
             InteriorMerge::Interior(repr) => {
                 interiors_insert(&mut self.interiors, slot as u32, SlotRepr::Interior(repr));
             }
-            InteriorMerge::ScalarAddress => {
-                interiors_insert(&mut self.interiors, slot as u32, SlotRepr::ScalarAddress);
+            InteriorMerge::ScalarAddress(kind) => {
+                interiors_insert(
+                    &mut self.interiors,
+                    slot as u32,
+                    SlotRepr::ScalarAddress(kind),
+                );
             }
         }
         Ok(())
@@ -275,17 +300,24 @@ impl PackedLocalRow {
 /// local itself. A slice iterator adds the index cursor beside the pair.
 /// A field-only interior is the parent GC pointer plus its Repr
 /// (`InteriorPtrRepr`; `STORE_FAST` of [`LocalValue::One`] replaces it).
-/// A raw scalar address is the address word (`cast_ptr_to_adr`);
-/// `STORE_FAST` of [`LocalValue::One`] replaces it the same way.
+/// A raw or exposed-interior scalar address is the address word
+/// (`cast_ptr_to_adr` / `InteriorPtrRepr`); `STORE_FAST` of
+/// [`LocalValue::One`] replaces it the same way.
 #[derive(Clone)]
 pub(in crate::front::mir) enum LocalValue {
     One(crate::flowspace::model::Variable),
     /// Parent GC pointer with field-only `InteriorPtrRepr` offsets.
-    /// The Repr is the shared object (`rtyper.getrepr` / `bindingrepr`).
+    /// `Rc` is shared among copies, overlays, and merges of one binding.
+    /// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
+    /// equality is by `dict_key`.
     FieldInterior(crate::flowspace::model::Variable, Rc<FieldInteriorRepr>),
-    /// Address of a primitive (`cast_ptr_to_adr`). The word is the
-    /// address; a value use loads the pointee.
-    ScalarAddress(crate::flowspace::model::Variable),
+    /// Address of a primitive. The word is the address. Kind is the one
+    /// stamped on the Call dest. An explicit `*p` loads the pointee
+    /// (`InteriorPtrRepr.rtype_getattr`: `LoadThroughPtr` /
+    /// `rewrite_op_raw_load`). A raw address still loads at a whole-local
+    /// escape; an exposed interior passes the pointer word
+    /// (`RETURN_VALUE` of the existing flow value).
+    ScalarAddress(crate::flowspace::model::Variable, ScalarAddressKind),
     Pair(
         crate::flowspace::model::Variable,
         crate::flowspace::model::Variable,
@@ -309,7 +341,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
-            | LocalValue::ScalarAddress(var)
+            | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => Ok(var.clone()),
             // The cursor, never the item pointer.
             LocalValue::SliceIter { index, .. } => Ok(index.clone()),
@@ -335,7 +367,7 @@ impl LocalValue {
             LocalValue::SliceIter { index, items, .. } => Ok((index.clone(), items.clone())),
             LocalValue::One(_)
             | LocalValue::FieldInterior(_, _)
-            | LocalValue::ScalarAddress(_)
+            | LocalValue::ScalarAddress(_, _)
             | LocalValue::ItemAddr(_) => Err(LowerError::Unsupported(
                 "one-word local read as a pair slice".to_string(),
             )),
@@ -349,7 +381,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
-            | LocalValue::ScalarAddress(var)
+            | LocalValue::ScalarAddress(var, _)
             | LocalValue::Pair(var, _, _)
             | LocalValue::ItemAddr(var) => var.clone(),
             LocalValue::SliceIter { index, .. } => index.clone(),
@@ -361,7 +393,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
-            | LocalValue::ScalarAddress(var)
+            | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => {
                 vec![var.clone()]
             }
@@ -389,7 +421,7 @@ impl LocalValue {
         match self {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
-            | LocalValue::ScalarAddress(var)
+            | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => map_word(var),
             LocalValue::Pair(ptr, len, owner) => {
                 map_word(ptr);
@@ -413,7 +445,14 @@ impl LocalValue {
     }
 
     pub(in crate::front::mir) fn is_scalar_address(&self) -> bool {
-        matches!(self, LocalValue::ScalarAddress(_))
+        matches!(self, LocalValue::ScalarAddress(_, _))
+    }
+
+    pub(in crate::front::mir) fn scalar_address_kind(&self) -> Option<ScalarAddressKind> {
+        match self {
+            LocalValue::ScalarAddress(_, kind) => Some(*kind),
+            _ => None,
+        }
     }
 }
 
@@ -542,8 +581,8 @@ impl PackedFrameState {
                 Ok(InteriorMerge::Interior(repr)) => {
                     out.push((slot as u32, SlotRepr::Interior(repr)))
                 }
-                Ok(InteriorMerge::ScalarAddress) => {
-                    out.push((slot as u32, SlotRepr::ScalarAddress))
+                Ok(InteriorMerge::ScalarAddress(kind)) => {
+                    out.push((slot as u32, SlotRepr::ScalarAddress(kind)))
                 }
                 Err(()) => return Err(slot),
             }
@@ -569,8 +608,8 @@ impl PackedFrameState {
                 Ok(InteriorMerge::Interior(repr)) => {
                     out.push((slot as u32, SlotRepr::Interior(repr)))
                 }
-                Ok(InteriorMerge::ScalarAddress) => {
-                    out.push((slot as u32, SlotRepr::ScalarAddress))
+                Ok(InteriorMerge::ScalarAddress(kind)) => {
+                    out.push((slot as u32, SlotRepr::ScalarAddress(kind)))
                 }
                 Err(()) => return Err(slot),
             }

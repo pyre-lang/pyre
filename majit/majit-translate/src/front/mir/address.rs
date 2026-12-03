@@ -155,6 +155,78 @@ pub(in crate::front::mir) fn emit_raw_cell_load(
     loaded
 }
 
+/// Load the pointee of a scalar-address binding. Exposed interior is
+/// `LoadThroughPtr` (`InteriorPtrRepr` / `_interior_ptr_type_with_index`);
+/// a raw address is `rewrite_op_raw_load`.
+pub(in crate::front::mir) fn emit_scalar_address_load(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    ptr: Variable,
+    item_ty: ValueType,
+    itemsize: usize,
+    is_item_signed: bool,
+    kind: ScalarAddressKind,
+) -> Variable {
+    match kind {
+        ScalarAddressKind::Interior => {
+            let loaded_ct = if matches!(item_ty, ValueType::Int | ValueType::Unsigned) {
+                crate::model::ConcreteType::Signed
+            } else {
+                crate::model::ConcreteType::Unknown
+            };
+            let loaded = graph.alloc_value_var_with_type(loaded_ct);
+            graph.block_mut(bb).operations.push(SpaceOperation {
+                result: Some(loaded.clone()),
+                kind: OpKind::LoadThroughPtr {
+                    ptr,
+                    raw: Some(RawWordDescr {
+                        item_ty,
+                        itemsize,
+                        is_item_signed,
+                    }),
+                },
+            });
+            loaded
+        }
+        ScalarAddressKind::Raw => {
+            emit_raw_cell_load(graph, bb, ptr, item_ty, itemsize, is_item_signed)
+        }
+    }
+}
+
+/// Store through a scalar-address binding. Exposed interior is
+/// `StoreThroughPtr`; a raw address is `rewrite_op_raw_store`.
+pub(in crate::front::mir) fn emit_scalar_address_store(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    ptr: Variable,
+    value: Variable,
+    item_ty: ValueType,
+    itemsize: usize,
+    is_item_signed: bool,
+    kind: ScalarAddressKind,
+) {
+    match kind {
+        ScalarAddressKind::Interior => {
+            graph.block_mut(bb).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::StoreThroughPtr {
+                    ptr,
+                    value,
+                    raw: Some(RawWordDescr {
+                        item_ty,
+                        itemsize,
+                        is_item_signed,
+                    }),
+                },
+            });
+        }
+        ScalarAddressKind::Raw => {
+            emit_raw_cell_store(graph, bb, ptr, value, item_ty, itemsize, is_item_signed);
+        }
+    }
+}
+
 fn push_cast_int_to_ptr(graph: &mut FunctionGraph, bb: BlockId, arg: Variable) -> Variable {
     // Restored GC handle. `Unknown` makes `get_value_kind_var` report
     // `'r'` too, but align then treats the cell as a soft leftover and
