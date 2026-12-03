@@ -9,7 +9,9 @@ use majit_translate::flowspace::bytecode::ConstantData;
 use majit_translate::front::llbc_hints::{
     harvest_alloc_flavor_raw_from_llbcs, harvest_hints_from_llbcs,
 };
-use majit_translate::front::mir::{LowerContext, LowerError, lower_fun_decl_with_static_addrs};
+use majit_translate::front::mir::{
+    LowerContext, LowerError, harvest_root_stack_touching_paths, lower_fun_decl_with_static_addrs,
+};
 use majit_translate::front::semantic::SemanticProgram;
 use majit_translate::model::FunctionGraph;
 use rustpython_compiler::{Mode, compile as rp_compile};
@@ -373,5 +375,24 @@ pub fn jit_llbc() -> &'static Llbc {
 pub fn rbigint_llbcs() -> &'static [&'static Llbc] {
     static SLOT: OnceLock<Vec<&'static Llbc>> = OnceLock::new();
     SLOT.get_or_init(|| vec![load_llbc(RLIB_LLBC), load_llbc(OBJECT_LLBC)])
+        .as_slice()
+}
+
+/// The artefact's cached [`LowerContext`], creating it if needed.
+pub fn shared_context(llbc: &'static Llbc) -> &'static LowerContext<'static> {
+    ensure_link_baseline(llbc);
+    cached_lower_context(llbc)
+}
+
+/// `harvest_root_stack_touching_paths` of pyre-object, once per process.
+///
+/// pyre-object declares the root-stack API, so `analyze_external_call`
+/// answers every foreign callee without reading published root-stack
+/// effects and the harvest is the same whatever a test published. The
+/// interpreter and module harvests read the effects published on their
+/// artefact, so they are not cached here.
+pub fn object_root_stack_touching_paths() -> &'static [String] {
+    static SLOT: OnceLock<Vec<String>> = OnceLock::new();
+    SLOT.get_or_init(|| harvest_root_stack_touching_paths(object_llbc()))
         .as_slice()
 }

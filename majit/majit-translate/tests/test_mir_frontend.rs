@@ -1293,19 +1293,21 @@ fn boxing_cluster_fuses_once_the_class_address_resolves() {
 
     // Without a resolvable class address the cluster is left alone.
     let mut graph = lower_function(llbc, "w_new_int").expect("lowering");
-    assert_eq!(
-        majit_translate::model::fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &|_, _| InlineFieldShape::NotInline,
-            &std::collections::HashMap::new(),
-        ),
-        0,
-        "an unresolvable class-static address declines the fuse, silently",
-    );
+    {
+        let mut declined = graph.clone();
+        assert_eq!(
+            majit_translate::model::fuse_boxing_alloc_with(
+                &mut declined,
+                &attrs,
+                &|_, _| InlineFieldShape::NotInline,
+                &std::collections::HashMap::new(),
+            ),
+            0,
+            "an unresolvable class-static address declines the fuse, silently",
+        );
+    }
 
     // Stand in for the driver-supplied static address.
-    let mut graph = lower_function(llbc, "w_new_int").expect("lowering");
     let mut substituted = 0usize;
     for b in &mut graph.blocks {
         for op in &mut b.operations {

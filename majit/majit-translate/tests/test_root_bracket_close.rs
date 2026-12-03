@@ -34,7 +34,8 @@ mod common;
 
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, interpreter_llbc, load_llbc, module_llbc,
-    object_llbc, with_llbc_link_state, with_shared_lowering, with_shared_lowering_many,
+    object_llbc, object_root_stack_touching_paths, shared_context, with_llbc_link_read,
+    with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
@@ -105,14 +106,17 @@ fn cached_linked_context(llbc: &'static Llbc) -> &'static LowerContext<'static> 
 /// bodies. Note them on a local context; the cached value is `&'static`
 /// and not `Clone`.
 fn with_linked_lowering<R>(llbc: &'static Llbc, f: impl FnOnce(&LowerContext<'_>) -> R) -> R {
-    with_shared_lowering(llbc, |shared| {
-        let extras = extras_for(llbc);
-        if extras.is_empty() {
-            f(shared)
-        } else {
-            f(cached_linked_context(llbc))
-        }
-    })
+    let extras = extras_for(llbc);
+    if extras.is_empty() {
+        with_shared_lowering(llbc, f)
+    } else {
+        // Empty snapshot list: `LowerContext::new` publishes stack effects
+        // that must survive this helper, matching `ensure_link_baseline`.
+        with_llbc_link_write(std::iter::empty::<&Llbc>(), || {
+            let _ = cached_linked_context(llbc);
+        });
+        with_llbc_link_read(std::iter::once(llbc), || f(cached_linked_context(llbc)))
+    }
 }
 
 fn lower_named(llbc: &'static Llbc, leaf: &str) -> FunctionGraph {
@@ -517,20 +521,16 @@ fn ty_is_root_scope(llbc: &Llbc, ty: &TyRef) -> bool {
 /// for this to prove anything.
 #[test]
 fn nearly_every_dropped_bracket_closes() {
-    let llbcs: Vec<&'static Llbc> = vec![object_llbc(), interpreter_llbc()];
-    with_shared_lowering_many(&llbcs, |ctxs| {
-        // Derive metadata once per program and share each context across workers.
-        let extras_noted: Vec<Option<LowerContext<'_>>> = llbcs
-            .iter()
-            .map(|llbc| {
-                let extras = extras_for(llbc);
-                if extras.is_empty() {
-                    None
-                } else {
-                    Some(context_with_extras(llbc, &extras))
-                }
-            })
-            .collect();
+    let object = object_llbc();
+    let interpreter = interpreter_llbc();
+    let object_ctx = shared_context(object);
+    with_llbc_link_write(std::iter::empty::<&Llbc>(), || {
+        let _ = cached_linked_context(interpreter);
+    });
+    with_llbc_link_read([object, interpreter], || {
+        let interpreter_ctx = cached_linked_context(interpreter);
+        let llbcs: [&'static Llbc; 2] = [object, interpreter];
+        let ctxs: [&LowerContext<'static>; 2] = [object_ctx, interpreter_ctx];
         let mut work: Vec<(
             &'static Llbc,
             &LowerContext<'_>,
@@ -538,7 +538,7 @@ fn nearly_every_dropped_bracket_closes() {
             usize,
         )> = Vec::new();
         for (i, llbc) in llbcs.iter().enumerate() {
-            let context = extras_noted[i].as_ref().unwrap_or(ctxs[i]);
+            let context = ctxs[i];
             let root_stack_state = RootStackState::new(llbc);
             for fd in llbc.iter_local_fns() {
                 let Some(body) = fd.unstructured() else {
@@ -1330,7 +1330,7 @@ fn a_captured_len_getter_lowers_once_root_stack_effects_are_published() {
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
         let mut crates = vec![object.crate_name().to_string()];
-        let mut touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let mut touching = object_root_stack_touching_paths().to_vec();
         crates.push(interpreter.crate_name().to_string());
         touching
             .extend(majit_translate::front::mir::harvest_root_stack_touching_paths(interpreter));
@@ -2141,7 +2141,7 @@ fn zip_two_tuple_next_erases_the_nested_root_brackets() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "zip_two_tuple_next");
@@ -2175,53 +2175,55 @@ fn frame_box_new_erases_the_explicit_drop_root_bracket() {
         eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
         return;
     }
-    let object = Llbc::load(OBJECT_LLBC).expect("load pyre-object");
-    let interpreter = Llbc::load(INTERPRETER_LLBC).expect("load pyre-interpreter");
-    let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(&object);
-    interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-    let context = LowerContext::new(&interpreter);
-    let fd = interpreter
-        .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .source_text
-                .as_deref()
-                .is_some_and(|text| text.starts_with("fn new_placed(mut frame: PyFrame"))
-        })
-        .expect("FrameBox::new_placed");
-    let graph = lower_fun_decl(&context, fd)
-        .unwrap_or_else(|e| panic!("lower FrameBox::new_placed: {e:?}"));
-    let leftover: Vec<String> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => {
-                let leaf = segments.last().map(String::as_str).unwrap_or("");
-                let forbidden = matches!(
-                    leaf,
-                    "push_roots"
-                        | "pin_root"
-                        | "publish"
-                        | "normalize"
-                        | "get"
-                        | "root_scope_close"
-                ) || segments
-                    .iter()
-                    .map(String::as_str)
-                    .eq(["core", "mem", "drop"]);
-                forbidden.then_some(segments.join("::"))
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(
-        leftover.is_empty(),
-        "FrameBox::new_placed still calls root-bracket leaves after explicit-drop erasure: {leftover:?}"
-    );
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    with_llbc_link_state(interpreter, || {
+        let touching = object_root_stack_touching_paths().to_vec();
+        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
+        let context = LowerContext::new(interpreter);
+        let fd = interpreter
+            .iter_local_fns()
+            .find(|fd| {
+                fd.item_meta
+                    .source_text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("fn new_placed(mut frame: PyFrame"))
+            })
+            .expect("FrameBox::new_placed");
+        let graph = lower_fun_decl(&context, fd)
+            .unwrap_or_else(|e| panic!("lower FrameBox::new_placed: {e:?}"));
+        let leftover: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => {
+                    let leaf = segments.last().map(String::as_str).unwrap_or("");
+                    let forbidden = matches!(
+                        leaf,
+                        "push_roots"
+                            | "pin_root"
+                            | "publish"
+                            | "normalize"
+                            | "get"
+                            | "root_scope_close"
+                    ) || segments
+                        .iter()
+                        .map(String::as_str)
+                        .eq(["core", "mem", "drop"]);
+                    forbidden.then_some(segments.join("::"))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "FrameBox::new_placed still calls root-bracket leaves after explicit-drop erasure: {leftover:?}"
+        );
+    });
 }
 
 /// `slice_unpack` pins with free `pin_root` onto a `shadow_stack_len` base.
@@ -2232,7 +2234,7 @@ fn slice_unpack_erases_the_len_named_free_pin_bracket() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = context_with_extras(interpreter, &[object]);
         let graph = lower_fun(interpreter, &context, "slice_unpack");
@@ -2263,7 +2265,7 @@ fn long_rshift_erases_the_closure_capture_bracket() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "long_rshift");
@@ -2291,7 +2293,7 @@ fn dict_descr_keys_erases_the_incoming_slice_bracket() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "__majit_wrap_dict_descr_keys");
@@ -2594,7 +2596,7 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "w_code_frame_stores_global");
@@ -2620,7 +2622,7 @@ fn isinstance_bracket_is_scalar_replaced() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = context_with_extras(interpreter, &[object]);
         let graph = lower_fun(interpreter, &context, "baseobjspace::isinstance");
@@ -2654,16 +2656,18 @@ fn check_not_duplicate_kwargs_keeps_copy_into_existing_now() {
         eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
         return;
     }
-    let object = Llbc::load(OBJECT_LLBC).expect("load pyre-object");
-    let interpreter = Llbc::load(INTERPRETER_LLBC).expect("load pyre-interpreter");
-    let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(&object);
-    interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-    let erase = majit_translate::front::mir::shadow_stack_erase_named(
-        &interpreter,
-        "::_orig_check_not_duplicate_kwargs",
-    );
-    assert!(
-        erase.starts_with("copy-range-dest-not-published-slice"),
-        "existing_now is a distinct buffer, erase={erase}"
-    );
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    with_llbc_link_state(interpreter, || {
+        let touching = object_root_stack_touching_paths().to_vec();
+        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
+        let erase = majit_translate::front::mir::shadow_stack_erase_named(
+            interpreter,
+            "::_orig_check_not_duplicate_kwargs",
+        );
+        assert!(
+            erase.starts_with("copy-range-dest-not-published-slice"),
+            "existing_now is a distinct buffer, erase={erase}"
+        );
+    });
 }

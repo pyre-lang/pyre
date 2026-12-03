@@ -10,9 +10,10 @@
 
 mod common;
 
-use common::{INTERPRETER_LLBC, OBJECT_LLBC, load_llbc};
 use common::{
-    build_semantic_program_from_llbcs_with_static_addrs_and_module_paths, lower_function,
+    INTERPRETER_LLBC, OBJECT_LLBC,
+    build_semantic_program_from_llbcs_with_static_addrs_and_module_paths, jit_llbc, load_llbc,
+    lower_function,
 };
 use majit_charon_reader::Llbc;
 use majit_translate::{
@@ -291,12 +292,8 @@ fn scalar_pointer_params_match_int_callers() {
 
 #[test]
 fn eval_loop_jit_lowers() {
-    let llbc = Llbc::load(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-jit.ullbc"
-    ))
-    .expect("pyre-jit.ullbc is already extracted");
-    lower_function(&llbc, "eval_loop_jit").unwrap_or_else(|err| {
+    let llbc = jit_llbc();
+    lower_function(llbc, "eval_loop_jit").unwrap_or_else(|err| {
         panic!("eval_loop_jit must lower: {err}");
     });
 }
