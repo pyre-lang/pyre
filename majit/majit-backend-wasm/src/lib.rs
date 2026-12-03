@@ -1422,6 +1422,7 @@ fn register_active_hooks(supports_guard_gc_type: bool) {
     majit_gc::set_active_alloc_nursery_collecting_typed_roots(Some(
         wasm_alloc_nursery_collecting_typed_roots,
     ));
+    majit_gc::set_active_collector_id(Some(wasm_active_collector_id));
     majit_gc::set_active_alloc_oldgen_typed(Some(wasm_alloc_oldgen_typed));
     majit_gc::set_active_alloc_young_nonmoving_typed(Some(wasm_alloc_young_nonmoving_typed));
     majit_gc::set_active_alloc_young_nonmoving_typed_no_collect(Some(
@@ -2543,8 +2544,10 @@ pub fn gc_rewriter() -> majit_gc::rewrite::GcRewriterImpl {
 }
 
 /// Same GC rewrite `compile_loop` / `compile_bridge` run before `build_wasm_module`.
+/// The `Vec<OpRc>` keeps every producer the cloned `Op` inners' args name
+/// (`Operand` holds no count; dynasm/cranelift keep the rewritten `OpRc`s).
 #[doc(hidden)]
-pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Option<Arc<majit_gc::GcTable>>) {
+pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
     let mut rewriter = gc_rewriter();
     rewriter.call_assembler_callee_locs = Some(Box::new(|ltd| {
         ltd.token_handle_any()
@@ -2560,7 +2563,7 @@ pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Option<Arc<majit_gc::GcTabl
 pub fn rewrite_ops_for_gc_with(
     rewriter: &majit_gc::rewrite::GcRewriterImpl,
     ops: Vec<Op>,
-) -> (Vec<Op>, Option<Arc<majit_gc::GcTable>>) {
+) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
     use majit_gc::GcRewriter;
     // rewrite.py `gen_malloc_str` parity: inject str_descr/unicode_descr for
     // NEWSTR/NEWUNICODE. The STRLEN/STRGETITEM/STRHASH arms read the length
@@ -2572,9 +2575,10 @@ pub fn rewrite_ops_for_gc_with(
     // `RewriteState::const_int` emits fresh `ConstInt`s inline.
     // ZeroArray scales are `st.const_int`.
     let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed);
-    let ops: Vec<Op> = rewritten.iter().map(|rc| (**rc).clone()).collect();
+    let (ops, mut keep) = codegen::ops_with_arg_keepalive(rewritten);
+    keep.extend(boxed);
     let table = (!gcrefs.is_empty()).then(|| majit_gc::GcTable::from_gcrefs(&gcrefs));
-    (ops, table)
+    (ops, keep, table)
 }
 
 /// `GcTable::compile_key` list, slot order. Empty when this compile has no table.
@@ -2889,6 +2893,13 @@ fn wasm_remember_const_pool(pool: &std::sync::Arc<majit_ir::SharedConstPool>) {
 
 fn wasm_active_gc_write_barrier_managed(obj: GcRef) {
     with_wasm_active_gc_mut(|gc| gc.write_barrier_managed(obj));
+}
+
+/// MiniMark id of this thread's box, or of the `gc_sync` singleton.
+/// Same lookup as the collecting alloc trampolines; 0 when neither is
+/// installed.
+fn wasm_active_collector_id() -> u32 {
+    with_wasm_active_gc(|gc| gc.collector_id()).unwrap_or(0)
 }
 
 /// Host-side `is_managed_heap_object` trampoline.
@@ -3781,7 +3792,10 @@ impl WasmBackend {
 
     /// Run `rewrite.py` then intern the gcref table. Replaces
     /// [`Self::intern_ref_constants`] on the production compile path.
-    fn rewrite_ops_for_gc(&mut self, ops: Vec<Op>) -> (Vec<Op>, Option<Arc<majit_gc::GcTable>>) {
+    fn rewrite_ops_for_gc(
+        &mut self,
+        ops: Vec<Op>,
+    ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
         crate::rewrite_ops_for_gc(ops)
     }
     /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
@@ -5496,7 +5510,7 @@ impl majit_backend::Backend for WasmBackend {
             diag_bump(25);
             return decline_compile_loop(BackendError::Unsupported(reason));
         }
-        let (ops_owned, gc_table) = self.rewrite_ops_for_gc(ops_owned);
+        let (ops_owned, rewrite_keep, gc_table) = self.rewrite_ops_for_gc(ops_owned);
         let gc_table_base = gc_table.as_ref().map_or(0, |t| t.base_addr() as u32);
         let ops: &[Op] = &ops_owned;
         // Freeze this token's generated frame layout before CA resolution.  A
@@ -5595,7 +5609,7 @@ impl majit_backend::Backend for WasmBackend {
             // Keep these rewritten operations exactly as rewrite_ops_for_gc
             // produced them; their LoadFromGcTable immediates share this base.
             ops: ops_owned.clone(),
-            arg_producers: codegen::arg_producers(&ops_owned),
+            arg_producers: rewrite_keep,
             arg_inputargs: codegen::arg_inputargs(&ops_owned),
             inlined_bridges: Vec::new(),
             vtable_offset: self.vtable_offset,
@@ -6010,7 +6024,7 @@ impl majit_backend::Backend for WasmBackend {
             return Err(BackendError::CompilationFailed(reason));
         }
         // A bridge gets its own table, like `compile_loop`'s.
-        let (ops_owned, gc_table) = self.rewrite_ops_for_gc(ops_owned);
+        let (ops_owned, rewrite_keep, gc_table) = self.rewrite_ops_for_gc(ops_owned);
         let gc_table_base = gc_table.as_ref().map_or(0, |t| t.base_addr() as u32);
         let ops: &[Op] = &ops_owned;
         diag_bump(0); // compile_bridge entered
@@ -6588,7 +6602,7 @@ impl majit_backend::Backend for WasmBackend {
                             trace_id: self.trace_counter,
                             inputargs: inputargs.iter().cloned().collect(),
                             ops: ops_owned.clone(),
-                            arg_producers: codegen::arg_producers(&ops_owned),
+                            arg_producers: rewrite_keep.clone(),
                             arg_inputargs: codegen::arg_inputargs(&ops_owned),
                             gc_table_base,
                             gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
@@ -6695,7 +6709,7 @@ impl majit_backend::Backend for WasmBackend {
                 trace_id,
                 inputargs: inputargs.iter().cloned().collect(),
                 ops: ops_owned.clone(),
-                arg_producers: codegen::arg_producers(&ops_owned),
+                arg_producers: rewrite_keep.clone(),
                 arg_inputargs: codegen::arg_inputargs(&ops_owned),
                 gc_table_base,
                 gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
@@ -6717,7 +6731,7 @@ impl majit_backend::Backend for WasmBackend {
         let mut module_inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.iter().cloned().collect(),
             ops: ops_owned.clone(),
-            arg_producers: codegen::arg_producers(&ops_owned),
+            arg_producers: rewrite_keep,
             arg_inputargs: codegen::arg_inputargs(&ops_owned),
             inlined_bridges: Vec::new(),
             vtable_offset: self.vtable_offset,
@@ -8889,10 +8903,14 @@ mod tests {
         (inputargs, ops)
     }
 
-    fn test_module_inputs(inputargs: Vec<InputArgRc>, ops: Vec<Op>) -> codegen::ModuleBuildInputs {
+    fn test_module_inputs(
+        inputargs: Vec<InputArgRc>,
+        ops: Vec<Op>,
+        arg_producers: Vec<OpRc>,
+    ) -> codegen::ModuleBuildInputs {
         codegen::ModuleBuildInputs {
             inputargs,
-            arg_producers: codegen::arg_producers(&ops),
+            arg_producers,
             arg_inputargs: codegen::arg_inputargs(&ops),
             ops,
             inlined_bridges: Vec::new(),
@@ -8940,7 +8958,7 @@ mod tests {
         backend: &mut WasmBackend,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
-    ) -> (Vec<Op>, Option<Arc<majit_gc::GcTable>>) {
+    ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
         let mut ops_owned = normalize_ops_for_codegen(inputargs, ops);
         codegen::materialize_unbound_label_args(inputargs, &mut ops_owned);
         backend.rewrite_ops_for_gc(ops_owned)
@@ -8957,7 +8975,7 @@ mod tests {
         let mut backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
         let (inputargs, ops) = u1_new_setfield_ops(type_id);
-        let (prepared, _) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
+        let (prepared, _keep, _) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
         assert!(
             prepared
                 .iter()
@@ -8998,7 +9016,7 @@ mod tests {
         same.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[rb(majit_ir::OpRef::ref_op(1))]);
         finish.setfailargs(vec![rb(majit_ir::OpRef::const_ptr(root))].into());
-        let (prepared, table) =
+        let (prepared, _keep, table) =
             prepare_ops_for_compile(&mut backend, &[], &[OpRc::new(same), OpRc::new(finish)]);
         let table = table.expect("operand ConstPtr must intern into a gc table");
         assert_eq!(table.slot(0), root);
@@ -9065,7 +9083,7 @@ mod tests {
         arr.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
         let inputargs = vec![InputArg::from_type_rc(majit_ir::Type::Int, 0)];
-        let (prepared, _) = prepare_ops_for_compile(
+        let (prepared, keep, _) = prepare_ops_for_compile(
             &mut backend,
             &inputargs,
             &[OpRc::new(arr), OpRc::new(finish)],
@@ -9077,7 +9095,7 @@ mod tests {
             "runtime-length NewArray without a nursery must take the CallR slow path: {:?}",
             prepared.iter().map(|op| op.opcode).collect::<Vec<_>>()
         );
-        let inputs = test_module_inputs(inputargs, prepared);
+        let inputs = test_module_inputs(inputargs, prepared, keep);
         let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("slow-path module");
         let names = wasm_import_names(&bytes);
         assert!(
@@ -9115,7 +9133,7 @@ mod tests {
         new_op.setdescr(Arc::new(size));
         new_op.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
-        let (prepared, _) =
+        let (prepared, _keep, _) =
             prepare_ops_for_compile(&mut backend, &[], &[OpRc::new(new_op), OpRc::new(finish)]);
         let word = std::mem::size_of::<usize>() as i64;
         let sized = prepared.iter().any(|op| {

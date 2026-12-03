@@ -734,6 +734,12 @@ struct InputArgInner {
     value: InputArg,
 }
 
+/// `strong` of a released slot in debug builds; any later handle use asserts.
+#[cfg(debug_assertions)]
+const RELEASED_STRONG: usize = usize::MAX;
+#[cfg(debug_assertions)]
+const RELEASE_QUARANTINE: usize = 1024;
+
 const INPUTARG_INNER_CHUNK: usize = 1024;
 
 struct InputArgInnerHeap {
@@ -752,6 +758,13 @@ static INPUTARG_INNER_HEAP: parking_lot::Mutex<InputArgInnerHeap> =
 
 fn alloc_inputarg_inner() -> std::ptr::NonNull<InputArgInner> {
     let mut heap = INPUTARG_INNER_HEAP.lock();
+    // Debug builds reuse a released slot only after `RELEASE_QUARANTINE` later
+    // releases, so a use of a released handle still sees `RELEASED_STRONG`.
+    #[cfg(debug_assertions)]
+    if heap.free.len() > RELEASE_QUARANTINE {
+        return heap.free.remove(0);
+    }
+    #[cfg(not(debug_assertions))]
     if let Some(p) = heap.free.pop() {
         return p;
     }
@@ -817,9 +830,31 @@ impl InputArgRc {
     pub unsafe fn from_raw(value: *const InputArg) -> Self {
         let offset = std::mem::offset_of!(InputArgInner, value);
         let inner = (value as usize).wrapping_sub(offset) as *mut InputArgInner;
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            unsafe { (*inner).strong.get() != RELEASED_STRONG },
+            "use of a released InputArg"
+        );
         InputArgRc {
             ptr: unsafe { std::ptr::NonNull::new_unchecked(inner) },
         }
+    }
+
+    /// Debug builds: assert that `ptr` (an `InputArg` inside a live
+    /// `InputArgInner`) has not been released. No-op in release builds.
+    #[inline(always)]
+    pub(crate) fn debug_assert_live(ptr: *const InputArg) {
+        #[cfg(debug_assertions)]
+        {
+            let offset = std::mem::offset_of!(InputArgInner, value);
+            let inner = (ptr as usize).wrapping_sub(offset) as *mut InputArgInner;
+            debug_assert!(
+                unsafe { (*inner).strong.get() != RELEASED_STRONG },
+                "use of a released InputArg"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = ptr;
     }
 
     #[inline]
@@ -835,6 +870,11 @@ impl Clone for InputArgRc {
     #[inline]
     fn clone(&self) -> Self {
         let inner = unsafe { self.ptr.as_ref() };
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released InputArg"
+        );
         inner.strong.set(inner.strong.get() + 1);
         InputArgRc { ptr: self.ptr }
     }
@@ -844,6 +884,11 @@ impl Drop for InputArgRc {
     #[inline]
     fn drop(&mut self) {
         let inner = unsafe { self.ptr.as_ref() };
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released InputArg"
+        );
         let n = inner.strong.get() - 1;
         if n == 0 {
             release_inputarg_inner(self.ptr);
@@ -858,6 +903,10 @@ impl Drop for InputArgRc {
 #[cold]
 #[inline(never)]
 fn release_inputarg_inner(ptr: std::ptr::NonNull<InputArgInner>) {
+    #[cfg(debug_assertions)]
+    unsafe {
+        (*ptr.as_ptr()).strong.set(RELEASED_STRONG);
+    }
     unsafe {
         std::ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
     }
@@ -2513,5 +2562,17 @@ mod tests {
         let x = 7u32;
         let p: *const u32 = &x;
         assert_eq!(p.into_call_word() as usize, p as usize);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn released_inputarg_handle_use_asserts() {
+        let rc = InputArg::new_int_rc(0);
+        let raw = InputArgRc::as_ptr(&rc);
+        drop(rc);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            InputArgRc::increment_strong_count(raw)
+        }));
+        assert!(r.is_err());
     }
 }

@@ -1685,8 +1685,8 @@ impl OptIntBoundsState {
             // there, so it satisfies the sub-word test below and would ask
             // for an integer bound on a `Ref` box.
             OpCode::GetfieldRawI | OpCode::GetfieldGcI | OpCode::GetinteriorfieldGcI => {
-                let __descr_arc_d = op.getdescr();
-                if let Some(d) = __descr_arc_d.as_ref() {
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(d) = unsafe { op.descr_ref() } {
                     let (field_size, signed) = d.field_size_and_sign();
                     // descr.py `FieldDescr.is_integer_bounded`: only a field
                     // narrower than `symbolic.WORD` carries a size bound.
@@ -1704,8 +1704,8 @@ impl OptIntBoundsState {
 
             // ── Array item accesses ──
             OpCode::GetarrayitemRawI | OpCode::GetarrayitemGcI => {
-                let __descr_arc_d = op.getdescr();
-                if let Some(d) = __descr_arc_d.as_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(d) = unsafe { op.descr_ref() }
                     && let Some(ad) = d.as_array_descr()
                 {
                     let item_size = ad.item_size();
@@ -1746,8 +1746,8 @@ impl OptIntBoundsState {
             // "match upstream" would silently delete `mod_bound` /
             // `py_div_bound` on every demoted call — the opposite of parity.
             OpCode::CallPureI | OpCode::CallI => {
-                let __descr_arc_d = op.getdescr();
-                if let Some(d) = __descr_arc_d.as_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(d) = unsafe { op.descr_ref() }
                     && let Some(cd) = d.as_call_descr()
                 {
                     let ei = cd.get_extra_info();
@@ -2463,7 +2463,7 @@ mod tests {
         let lt = OpRc::new(make_op(OpCode::IntLt, &[i0, i1], 2));
         let lt_box = Operand::from_bound_op(&lt);
 
-        let (result, ctx) = run_pass_with_bounds(&[lt], &initial_bounds);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&lt), &initial_bounds);
         // Should be removed (replaced by constant 1)
         assert!(
             result.is_empty(),
@@ -2485,7 +2485,7 @@ mod tests {
         let lt = OpRc::new(make_op(OpCode::IntLt, &[i0, i1], 2));
         let lt_box = Operand::from_bound_op(&lt);
 
-        let (result, ctx) = run_pass_with_bounds(&[lt], &initial_bounds);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&lt), &initial_bounds);
         assert!(
             result.is_empty(),
             "INT_LT should be removed when known false"
@@ -2500,7 +2500,7 @@ mod tests {
         let eq = OpRc::new(make_op(OpCode::IntEq, &[i0.clone(), i0], 1));
         let eq_box = Operand::from_bound_op(&eq);
 
-        let (result, ctx) = run_pass_with_bounds(&[eq], &[]);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&eq), &[]);
         assert!(
             result.is_empty(),
             "INT_EQ(x, x) should be removed (always 1)"
@@ -2515,7 +2515,7 @@ mod tests {
         let ne = OpRc::new(make_op(OpCode::IntNe, &[i0.clone(), i0], 1));
         let ne_box = Operand::from_bound_op(&ne);
 
-        let (result, ctx) = run_pass_with_bounds(&[ne], &[]);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&ne), &[]);
         assert!(
             result.is_empty(),
             "INT_NE(x, x) should be removed (always 0)"
@@ -2629,7 +2629,7 @@ mod tests {
         ];
         let and = OpRc::new(make_op(OpCode::IntAnd, &[i0, i1], 2));
         let and_box = Operand::from_bound_op(&and);
-        let (result, ctx) = run_pass_with_bounds(&[and], &initial_bounds);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&and), &initial_bounds);
         assert!(
             result.iter().all(|op| op.opcode != OpCode::IntAnd),
             "INT_AND of constants should be folded out, got {:?}",
@@ -2731,7 +2731,7 @@ mod tests {
         ];
         let or = OpRc::new(make_op(OpCode::IntOr, &[i0, i1], 2));
         let or_box = Operand::from_bound_op(&or);
-        let (result, ctx) = run_pass_with_bounds(&[or], &initial_bounds);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&or), &initial_bounds);
         assert!(
             result.iter().all(|op| op.opcode != OpCode::IntOr),
             "INT_OR of constants should be folded out, got {:?}",
@@ -2863,7 +2863,7 @@ mod tests {
         let sub = OpRc::new(make_op(OpCode::IntSubOvf, &[i0.clone(), i0], 1));
         let sub_box = Operand::from_bound_op(&sub);
 
-        let (result, ctx) = run_pass_with_bounds(&[sub], &initial_bounds);
+        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&sub), &initial_bounds);
         assert!(result.is_empty(), "INT_SUB_OVF(x, x) should be removed");
         let b = ctx.getintbound_handle(&sub_box).borrow().clone();
         assert!(b.is_constant() && b.get_constant_int() == 0);
@@ -3032,7 +3032,8 @@ mod tests {
         let lt = OpRc::new(make_op(OpCode::IntLt, &[add_box, i3], 4));
         let lt_box = Operand::from_bound_op(&lt);
 
-        let (result, _ctx) = run_pass_with_bounds(&[add, lt], &initial_bounds);
+        let ops = [add, lt];
+        let (result, _ctx) = run_pass_with_bounds(&ops, &initial_bounds);
         // INT_ADD should remain, INT_LT should be eliminated as constant true
         assert_eq!(result.len(), 1, "only INT_ADD should remain");
         assert_eq!(result[0].opcode, OpCode::IntAdd);

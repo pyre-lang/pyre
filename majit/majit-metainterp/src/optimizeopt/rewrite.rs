@@ -650,7 +650,9 @@ impl OptRewrite {
                             Some(Some(new_descr)),
                         );
                         // rewrite.py:343: self.optimizer.replace_guard(op, info)
-                        ctx.replace_new_operation(old_idx, OpRc::new(replacement));
+                        let replacement = OpRc::new_in(&ctx.arena, replacement);
+                        ctx.arena.adopt_op(&replacement);
+                        ctx.replace_new_operation(old_idx, replacement);
                         // rewrite.py:345-346: info.reset_last_guard_pos()
                         if let Some(b) = obj_box.as_ref() {
                             ctx.with_ptr_info_mut(b, |info_mut| info_mut.reset_last_guard_pos());
@@ -778,7 +780,9 @@ impl OptRewrite {
                     Some(&[old_guard.arg(0), op.arg(1)]),
                     Some(Some(new_descr)),
                 );
-                ctx.replace_new_operation(old_idx, OpRc::new(combined));
+                let combined = OpRc::new_in(&ctx.arena, combined);
+                ctx.arena.adopt_op(&combined);
+                ctx.replace_new_operation(old_idx, combined);
                 // rewrite.py postprocess_GUARD_CLASS parity
                 // (invoked inline here because the replacement path
                 // rewrites `new_operations[old_idx]` directly instead
@@ -925,7 +929,8 @@ impl OptRewrite {
             let arg_mask = Operand::const_(Const::Int(val - 1));
             let and_op = Op::new(OpCode::IntAnd, &[arg1, arg_mask.clone()]);
             and_op.pos().set(op.pos().get());
-            let and_op = OpRc::new(and_op);
+            let and_op = OpRc::new_in(&ctx.arena, and_op);
+            ctx.arena.adopt_op(&and_op);
             // replace_op_with: forward the CALL box to the rewrite (op.set_forwarded(newop)).
             OptContext::link_replaced_producer(op_rc, &and_op);
             send_extra_operation_from(opt, &and_op, ctx);
@@ -938,7 +943,7 @@ impl OptRewrite {
         let b_res = send_extra_operations(
             opt,
             ctx,
-            intdiv::modulo_operations(&arg1, val, known_nonneg),
+            intdiv::modulo_operations(&arg1, val, known_nonneg, &ctx.arena),
         );
         let b_old = Operand::from_bound_op(op_rc);
         ctx.make_equal_to(&b_old, &b_res);
@@ -986,7 +991,8 @@ impl OptRewrite {
                     let arg_shift = shiftvar.clone();
                     let rshift_op = Op::new(OpCode::IntRshift, &[arg1, arg_shift.clone()]);
                     rshift_op.pos().set(op.pos().get());
-                    let rshift_op = OpRc::new(rshift_op);
+                    let rshift_op = OpRc::new_in(&ctx.arena, rshift_op);
+                    ctx.arena.adopt_op(&rshift_op);
                     OptContext::link_replaced_producer(op_rc, &rshift_op);
                     send_extra_operation_from(opt, &rshift_op, ctx);
                     ctx.last_op_removed = true;
@@ -1000,7 +1006,8 @@ impl OptRewrite {
         if val == -1 && b1.known_gt_const(i64::MIN) {
             let neg_op = Op::new(OpCode::IntNeg, &[arg1]);
             neg_op.pos().set(op.pos().get());
-            let neg_op = OpRc::new(neg_op);
+            let neg_op = OpRc::new_in(&ctx.arena, neg_op);
+            ctx.arena.adopt_op(&neg_op);
             OptContext::link_replaced_producer(op_rc, &neg_op);
             send_extra_operation_from(opt, &neg_op, ctx);
             ctx.last_op_removed = true;
@@ -1024,7 +1031,8 @@ impl OptRewrite {
             let arg_shift = Operand::const_(Const::Int(shift));
             let rshift_op = Op::new(OpCode::IntRshift, &[arg1, arg_shift.clone()]);
             rshift_op.pos().set(op.pos().get());
-            let rshift_op = OpRc::new(rshift_op);
+            let rshift_op = OpRc::new_in(&ctx.arena, rshift_op);
+            ctx.arena.adopt_op(&rshift_op);
             OptContext::link_replaced_producer(op_rc, &rshift_op);
             send_extra_operation_from(opt, &rshift_op, ctx);
             ctx.last_op_removed = true;
@@ -1036,7 +1044,7 @@ impl OptRewrite {
         let b_res = send_extra_operations(
             opt,
             ctx,
-            intdiv::division_operations(&arg1, val, known_nonneg),
+            intdiv::division_operations(&arg1, val, known_nonneg, &ctx.arena),
         );
         let b_old = Operand::from_bound_op(op_rc);
         ctx.make_equal_to(&b_old, &b_res);
@@ -1226,7 +1234,8 @@ impl OptRewrite {
                 let arg_idx = Operand::const_(Const::Int(index + source_start));
                 let getop = Op::new(opcode, &[source_b.clone(), arg_idx.clone()]);
                 getop.setdescr(arraydescr.clone());
-                let getop = OpRc::new(getop);
+                let getop = OpRc::new_in(&ctx.arena, getop);
+                ctx.arena.adopt_op(&getop);
                 send_extra_operation_from(opt, &getop, ctx);
                 Some(Operand::from_bound_op(&getop))
             };
@@ -1250,7 +1259,8 @@ impl OptRewrite {
                     &[dest_b.clone(), arg_idx.clone(), arg_val.clone()],
                 );
                 setop.setdescr(arraydescr.clone());
-                let setop = OpRc::new(setop);
+                let setop = OpRc::new_in(&ctx.arena, setop);
+                ctx.arena.adopt_op(&setop);
                 send_extra_operation_from(opt, &setop, ctx);
             }
         }
@@ -3394,7 +3404,7 @@ mod tests {
     #[test]
     fn test_cond_call_constant_true_to_direct_call() {
         // CondCallN(condition=1, func, arg1) -> CallN(func, arg1)
-        let (result, _, _) = run_one(
+        let (result, _, _ops) = run_one(
             vec![
                 same_i(),
                 same_i(),
@@ -3440,7 +3450,7 @@ mod tests {
     #[test]
     fn test_cond_call_value_null_to_direct_call() {
         // CondCallValueI(value=0, func, arg1) -> CallPureI(func, arg1)
-        let (result, _, _) = run_one(
+        let (result, _, _ops) = run_one(
             vec![
                 same_i(),
                 same_i(),

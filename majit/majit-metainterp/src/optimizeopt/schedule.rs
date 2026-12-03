@@ -4,7 +4,7 @@
 //! guard analysis, and vector scheduling state.
 
 use majit_ir::operand::Operand;
-use majit_ir::{Op, OpCode, OpRc, OpRef, Type};
+use majit_ir::{CompileArena, Op, OpCode, OpRc, OpRef, Type};
 
 use crate::jitexc::{NotAProfitableLoop, NotAVectorizeableLoop};
 use crate::optimizeopt::vector::CostModel;
@@ -17,6 +17,7 @@ fn bound_boxref_in(
     r: OpRef,
     buffers: &[&[OpRc]],
     renamer: &mut super::renamer::Renamer,
+    arena: &CompileArena,
 ) -> Operand {
     if r.is_constant() || r.is_none() {
         return Operand::from_opref(r);
@@ -31,7 +32,7 @@ fn bound_boxref_in(
     // No producer in the supplied buffers (e.g. a loop inputarg): bind to a
     // renamer-rooted producer box carrying the same `pos`, never a
     // position-only `Operand::Box`.
-    renamer.bound_box(r)
+    renamer.bound_box(r, arena)
 }
 
 /// schedule.py+: A pack is a set of n isomorphic operations that can
@@ -457,7 +458,7 @@ impl VecScheduleState {
     /// (an inputarg, or a scalar not yet emitted as a vector op) is bound
     /// to a renamer-rooted producer box carrying the same `pos`
     /// (`Renamer::bound_box`), so no position-only `Operand::Box` is minted.
-    pub fn bound_arg_boxref(&mut self, r: OpRef) -> Operand {
+    pub fn bound_arg_boxref(&mut self, r: OpRef, arena: &CompileArena) -> Operand {
         if r.is_constant() || r.is_none() {
             return Operand::from_opref(r);
         }
@@ -469,7 +470,7 @@ impl VecScheduleState {
         {
             return Operand::from_bound_op(rc);
         }
-        self.renamer.bound_box(r)
+        self.renamer.bound_box(r, arena)
     }
 
     /// Re-bind an op's args to their producer boxes after the renamer has
@@ -537,8 +538,12 @@ impl VecScheduleState {
         bytesize: i32,
         signed: bool,
         count: usize,
+        arena: &CompileArena,
     ) -> Op {
-        let ba: Vec<Operand> = args.iter().map(|a| self.bound_arg_boxref(*a)).collect();
+        let ba: Vec<Operand> = args
+            .iter()
+            .map(|a| self.bound_arg_boxref(*a, arena))
+            .collect();
         let op = Op::new(opcode, &ba);
         op.pos().set(self.alloc_op_pos(opcode.result_type()));
         let mut vinfo = majit_ir::VectorizationInfo::new();
@@ -578,9 +583,12 @@ impl VecScheduleState {
     /// Wraps the finished op into the canonical producer `OpRc` as it enters
     /// `oplist`, so a later `create_vec_op` whose args reference this op's
     /// position binds directly to this `Rc` (`Operand::from_bound_op`) rather
-    /// than minting a position-only `Operand::Box`.
-    pub fn append_to_oplist(&mut self, op: Op) {
-        self.oplist.push(OpRc::new(op));
+    /// than minting a position-only `Operand::Box`. The producer is adopted
+    /// into the compile arena, which owns it for the compile.
+    pub fn append_to_oplist(&mut self, op: Op, arena: &CompileArena) {
+        let rc = OpRc::new_in(arena, op);
+        arena.adopt_op(&rc);
+        self.oplist.push(rc);
     }
 
     /// schedule.py: remember_args_in_vector — after creating a new
@@ -621,6 +629,7 @@ impl VecScheduleState {
         &mut self,
         loop_: &mut crate::optimizeopt::vector::VectorLoop,
         seen: &mut indexmap::IndexSet<OpRef>,
+        arena: &CompileArena,
     ) {
         // schedule.py → base SchedulerState.post_schedule (schedule.py),
         // inlined here. schedule.py resolve_delayed is omitted: majit has
@@ -629,7 +638,7 @@ impl VecScheduleState {
         self.renamer.rename(&mut loop_.jump); // schedule.py
 
         // schedule.py
-        crate::optimizeopt::vector::ensure_args_unpacked(self, &mut loop_.jump, seen);
+        crate::optimizeopt::vector::ensure_args_unpacked(self, &mut loop_.jump, seen, arena);
         // Rebind the renamed / unpacked jump args to their producers (still in
         // the scheduler's `oplist` / `invariant_oplist` before the moves below).
         self.rebind_op_args(&loop_.jump);
@@ -665,6 +674,7 @@ impl VecScheduleState {
                     *r,
                     &[&loop_.prefix, &loop_.operations],
                     &mut self.renamer,
+                    arena,
                 ));
             }
             // schedule.py: opnum = loop.label.getopnum();
@@ -689,6 +699,7 @@ impl VecScheduleState {
                     *r,
                     &[&loop_.prefix, &loop_.operations],
                     &mut self.renamer,
+                    arena,
                 ));
             }
             let args_ops2: Vec<Operand> = args.to_vec();
@@ -815,6 +826,7 @@ pub fn unpack_from_vector(
     vec_ref: OpRef,
     index: usize,
     count: usize,
+    arena: &CompileArena,
 ) -> OpRef {
     assert!(count > 0);
     let index_const = OpRef::const_int(index as i64);
@@ -834,11 +846,12 @@ pub fn unpack_from_vector(
         bytesize,
         signed,
         count,
+        arena,
     );
     let result = unpack_op.pos().get();
     // schedule.py: costmodel.record_vector_unpack
     state.costmodel.record_vector_unpack(is_float, index, count);
-    state.append_to_oplist(unpack_op);
+    state.append_to_oplist(unpack_op, arena);
     result
 }
 
@@ -849,6 +862,7 @@ pub fn prepare_fail_arguments(
     pack: &Pack,
     ops: &[OpRc],
     vecop: &mut Op,
+    arena: &CompileArena,
 ) {
     let first_op = &ops[pack.members[0]];
     if !first_op.opcode.is_guard() {
@@ -863,8 +877,8 @@ pub fn prepare_fail_arguments(
             let (_pos, newarg) = state.getvector_of_box(arg).unwrap_or((0, arg));
             if newarg != arg {
                 // schedule.py: vector box → unpack at position 0
-                let unpacked = unpack_from_vector(state, newarg, 0, 1);
-                *slot = state.bound_arg_boxref(unpacked);
+                let unpacked = unpack_from_vector(state, newarg, 0, 1, arena);
+                *slot = state.bound_arg_boxref(unpacked, arena);
             }
             // else newarg == arg: keep the original bound Operand
             // (schedule.py newarg = arg; args[i] = newarg).
@@ -883,6 +897,7 @@ pub fn prepare_arguments(
     pack: &Pack,
     args: &mut [OpRef],
     ops: &[OpRc],
+    arena: &CompileArena,
 ) {
     for i in 0..args.len() {
         let arg = args[i];
@@ -891,14 +906,14 @@ pub fn prepare_arguments(
             // schedule.py: case 1a — reuse existing vector
             args[i] = vecop;
             // schedule.py: case 1c — scattered values
-            assemble_scattered_values(state, pack, args, i, ops);
+            assemble_scattered_values(state, pack, args, i, ops, arena);
             // schedule.py: case 1d — wrong position in vector
-            position_values(state, pack, args, i, pos, ops);
+            position_values(state, pack, args, i, pos, ops, arena);
             // schedule.py: case 1b — size mismatch (crop)
-            crop_vector(state, pack, args, i, ops);
+            crop_vector(state, pack, args, i, ops, arena);
         } else {
             // schedule.py: case 2 — not in a vector, expand
-            expand(state, pack, args, arg, i, ops);
+            expand(state, pack, args, arg, i, ops, arena);
         }
     }
 }
@@ -911,6 +926,7 @@ pub fn assemble_scattered_values(
     args: &mut [OpRef],
     index: usize,
     ops: &[OpRc],
+    arena: &CompileArena,
 ) {
     // schedule.py: collect each member's arg at this index
     let mut args_at_index: Vec<OpRef> = pack
@@ -940,7 +956,7 @@ pub fn assemble_scattered_values(
 
     // schedule.py: if scattered across >1 vector, gather
     if vectors.len() > 1 {
-        args[index] = gather(state, &vectors, pack.members.len(), ops);
+        args[index] = gather(state, &vectors, pack.members.len(), ops, arena);
         // schedule.py: remember_args_in_vector
         state.remember_args_in_vector(pack, index, args[index], ops);
     }
@@ -954,6 +970,7 @@ pub fn gather(
     vectors: &[(usize, OpRef)],
     count: usize,
     ops: &[OpRc],
+    arena: &CompileArena,
 ) -> OpRef {
     let (_, mut arg) = vectors[0];
     let mut i = 1;
@@ -965,7 +982,16 @@ pub fn gather(
         // schedule.py: guard: combined count must fit in target
         if arg_count + newarg_count <= count {
             // schedule.py: pack newarg into arg at arg's current count
-            arg = pack_into_vector(state, arg, arg_count, newarg, newarg_pos, newarg_count, ops);
+            arg = pack_into_vector(
+                state,
+                arg,
+                arg_count,
+                newarg,
+                newarg_pos,
+                newarg_count,
+                ops,
+                arena,
+            );
         }
         i += 1;
     }
@@ -1005,6 +1031,7 @@ pub fn pack_into_vector(
     sidx: usize,
     scount: usize,
     ops: &[OpRc],
+    arena: &CompileArena,
 ) -> OpRef {
     // schedule.py: assert sidx == 0
     debug_assert!(sidx == 0, "pack_into_vector: sidx must be 0, got {}", sidx);
@@ -1027,9 +1054,10 @@ pub fn pack_into_vector(
         bytesize,
         signed,
         newcount,
+        arena,
     );
     let result = vecop.pos().get();
-    state.append_to_oplist(vecop);
+    state.append_to_oplist(vecop, arena);
     // schedule.py: record cost
     state.costmodel.record_vector_pack(is_float, 0, scount);
     result
@@ -1044,6 +1072,7 @@ pub fn position_values(
     index: usize,
     position: usize,
     ops: &[OpRc],
+    arena: &CompileArena,
 ) {
     // schedule.py: position != 0 → unpack to reposition
     if position != 0 {
@@ -1051,7 +1080,7 @@ pub fn position_values(
         // schedule.py: count = restrict.max_input_count(vecinfo.count)
         // Without oprestrict, default to 1 (extract single element)
         let count = 1;
-        args[index] = unpack_from_vector(state, arg, position, count);
+        args[index] = unpack_from_vector(state, arg, position, count, arena);
         // schedule.py: remember_args_in_vector
         state.remember_args_in_vector(pack, index, args[index], ops);
     }
@@ -1065,6 +1094,7 @@ pub fn crop_vector(
     args: &mut [OpRef],
     index: usize,
     ops: &[OpRc],
+    arena: &CompileArena,
 ) {
     let arg = args[index];
     let first_op = &ops[pack.members[0]];
@@ -1085,9 +1115,10 @@ pub fn crop_vector(
                 op_bytesize,
                 true, // signed
                 vec_count,
+                arena,
             );
             let result = signext_op.pos().get();
-            state.append_to_oplist(signext_op);
+            state.append_to_oplist(signext_op, arena);
             // schedule.py: record cost
             state
                 .costmodel
@@ -1117,6 +1148,7 @@ pub fn expand(
     arg: OpRef,
     index: usize,
     ops: &[OpRc],
+    arena: &CompileArena,
 ) {
     // schedule.py: choose target list (invariant vs inline)
     let is_invariant = arg.is_constant() || state.inputargs.contains_key(&arg);
@@ -1161,13 +1193,21 @@ pub fn expand(
         } else {
             OpCode::VecExpandI
         };
-        let vecop = state.create_vec_op(expand_opcode, &[arg], datatype, bytesize, signed, numops);
+        let vecop = state.create_vec_op(
+            expand_opcode,
+            &[arg],
+            datatype,
+            bytesize,
+            signed,
+            numops,
+            arena,
+        );
         let vecop_pos = vecop.pos().get();
         if is_invariant {
             state.invariant_oplist.push(OpRc::new(vecop));
             state.invariant_vector_vars.insert(vecop_pos);
         } else {
-            state.append_to_oplist(vecop);
+            state.append_to_oplist(vecop, arena);
         }
         state.record_expansion(&[arg], vecop_pos);
         args[index] = vecop_pos;
@@ -1205,13 +1245,20 @@ pub fn expand(
 
     // schedule.py: create_vec(datatype, bytesize, signed, count)
     let vec_create_opcode = if is_float { OpCode::VecF } else { OpCode::VecI };
-    let vec_create =
-        state.create_vec_op(vec_create_opcode, &[], datatype, bytesize, signed, numops);
+    let vec_create = state.create_vec_op(
+        vec_create_opcode,
+        &[],
+        datatype,
+        bytesize,
+        signed,
+        numops,
+        arena,
+    );
     let mut current_vec = vec_create.pos().get();
     if is_invariant {
         state.invariant_oplist.push(OpRc::new(vec_create));
     } else {
-        state.append_to_oplist(vec_create);
+        state.append_to_oplist(vec_create, arena);
     }
 
     // schedule.py: pack each member's arg into the vector
@@ -1231,13 +1278,14 @@ pub fn expand(
             bytesize,
             signed,
             i + 2, // schedule.py: vecinfo.count+1 (grows by 1 each iteration)
+            arena,
         );
         current_vec = pack_op.pos().get();
         state.costmodel.record_vector_pack(is_float, 0, 1);
         if is_invariant {
             state.invariant_oplist.push(OpRc::new(pack_op));
         } else {
-            state.append_to_oplist(pack_op);
+            state.append_to_oplist(pack_op, arena);
         }
     }
 
@@ -1249,7 +1297,12 @@ pub fn expand(
 }
 
 /// schedule.py: Turn a pack of scalar ops into a single vector op.
-pub fn turn_into_vector(state: &mut VecScheduleState, pack: &Pack, ops: &[OpRc]) {
+pub fn turn_into_vector(
+    state: &mut VecScheduleState,
+    pack: &Pack,
+    ops: &[OpRc],
+    arena: &CompileArena,
+) {
     if pack.members.is_empty() {
         return;
     }
@@ -1269,7 +1322,7 @@ pub fn turn_into_vector(state: &mut VecScheduleState, pack: &Pack, ops: &[OpRc])
 
     // schedule.py: build args list + prepare_arguments
     let mut args: Vec<OpRef> = first_op.getarglist().iter().map(|a| a.to_opref()).collect();
-    prepare_arguments(state, pack, &mut args, ops);
+    prepare_arguments(state, pack, &mut args, ops, arena);
 
     // schedule.py: VecOperation(left.vector, args, left, pack.numops())
     // resoperation.py: copy datatype/bytesize/signed from baseop's vecinfo
@@ -1290,8 +1343,15 @@ pub fn turn_into_vector(state: &mut VecScheduleState, pack: &Pack, ops: &[OpRc])
         datatype = tt;
         bytesize = bs as i8;
     }
-    let mut vecop =
-        state.create_vec_op(vec_opcode, &args, datatype, bytesize as i32, signed, count);
+    let mut vecop = state.create_vec_op(
+        vec_opcode,
+        &args,
+        datatype,
+        bytesize as i32,
+        signed,
+        count,
+        arena,
+    );
     if let Some(d) = first_op.getdescr() {
         vecop.setdescr(d);
     }
@@ -1308,16 +1368,16 @@ pub fn turn_into_vector(state: &mut VecScheduleState, pack: &Pack, ops: &[OpRc])
             state.setvector_of_box(scalar_pos, i, vecop_pos);
             // schedule.py: only rename for accumulating packs
             if pack.is_accumulating && !op.opcode.is_guard() {
-                state.renamer.start_renaming(scalar_pos, vecop_pos);
+                state.renamer.start_renaming(scalar_pos, vecop_pos, arena);
             }
         }
     }
 
     // schedule.py: handle guard failargs
     if first_op.opcode.is_guard() {
-        prepare_fail_arguments(state, pack, ops, &mut vecop);
+        prepare_fail_arguments(state, pack, ops, &mut vecop, arena);
     }
 
-    state.append_to_oplist(vecop);
+    state.append_to_oplist(vecop, arena);
     assert!(count >= 1); // schedule.py
 }

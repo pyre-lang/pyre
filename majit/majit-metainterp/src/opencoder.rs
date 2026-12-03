@@ -4,8 +4,9 @@
 #[cfg(test)]
 use majit_ir::OPCODE_COUNT;
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, InputArg, OpCode, OpRc, OpRef, Type, Value};
 use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[path = "trace_bufs.rs"]
@@ -66,8 +67,9 @@ pub fn numbering_gc_type_id() -> u32 {
 
 /// `lltype.malloc(NUMBERING, len)` via the collecting nursery entry.
 /// Stores the length word; encoded bytes are written after this returns
-/// (`Writer.create_numbering`).
-fn alloc_numbering_bytes(len: usize) -> usize {
+/// (`Writer.create_numbering`). The owner is the MiniMark that served
+/// the nursery allocation (`active_collector_id`).
+fn alloc_numbering_bytes(len: usize) -> (usize, u32) {
     let payload = TRACE_OPS_CHARS + len;
     let mut live = majit_ir::GcRef(0);
     let mut needs_write_barrier = false;
@@ -85,9 +87,13 @@ fn alloc_numbering_bytes(len: usize) -> usize {
     unsafe {
         *(fresh.0 as *mut usize) = len;
     }
+    let owner = majit_gc::active_collector_id();
     let _ = needs_write_barrier;
+    // `live` drops here; `register_gc_slot` runs in `from_gc_addr` after
+    // this hook returns. Holding the root across that register would
+    // move slot construction into this function.
     let _ = live;
-    fresh.0
+    (fresh.0, owner)
 }
 
 fn trace_ops_gc_type_id() -> u32 {
@@ -509,6 +515,8 @@ pub struct TraceIterator<'a, T = majit_ir::OpRc> {
     /// the same trace produce disjoint OpRef ranges by passing different
     /// `start_fresh` values.
     pub _fresh: u32,
+    /// Keepalive for `opencoder.py TraceIterator` `cls()` boxes.
+    arena: Rc<CompileArena>,
 }
 
 impl<T> BaseTrace for TraceIterator<'_, T> where T: std::borrow::Borrow<majit_ir::Op> {}
@@ -527,6 +535,7 @@ where
     /// ranges. RPython does not need this because each iteration's
     /// `cls()` allocation produces distinct Python objects.
     pub fn new(
+        arena: Rc<CompileArena>,
         trace: &'a [T],
         start: usize,
         end: usize,
@@ -540,6 +549,7 @@ where
             .map(|(position, &tp)| OpRef::input_arg_typed(position as u32, tp))
             .collect();
         Self::new_with_input_layout(
+            arena,
             trace,
             start,
             end,
@@ -559,6 +569,7 @@ where
     /// the original coordinate space while `History.set_inputargs` filters
     /// dead boxes.  This entry point preserves those sparse positions.
     pub fn new_with_inputargs(
+        arena: Rc<CompileArena>,
         trace: &'a [T],
         start: usize,
         end: usize,
@@ -571,6 +582,7 @@ where
         let inputarg_positions: Vec<OpRef> =
             inputargs.iter().map(|arg| arg.as_ref().opref()).collect();
         Self::new_with_input_layout(
+            arena,
             trace,
             start,
             end,
@@ -582,6 +594,7 @@ where
     }
 
     fn new_with_input_layout(
+        arena: Rc<CompileArena>,
         trace: &'a [T],
         start: usize,
         end: usize,
@@ -634,6 +647,7 @@ where
                     });
                     let r = InputArg::from_type_rc(tp, _fresh);
                     _fresh += 1;
+                    arena.adopt_inputarg(&r);
                     r
                 })
                 .collect();
@@ -654,6 +668,7 @@ where
                 .map(|&tp| {
                     let r = InputArg::from_type_rc(tp, _fresh);
                     _fresh += 1;
+                    arena.adopt_inputarg(&r);
                     r
                 })
                 .collect();
@@ -676,6 +691,7 @@ where
             start_index: start as u32,
             end,
             _fresh,
+            arena,
         }
     }
 
@@ -894,7 +910,11 @@ where
         } else {
             res.pos().set(src.pos().get());
         }
-        let res = OpRc::new(res);
+        let res = OpRc::new_in(&self.arena, res);
+        if !is_void_result {
+            // opencoder.py caches (and so keeps) only value ops.
+            self.arena.adopt_op(&res);
+        }
         // opencoder.py `self._cache[self._index] = res` — cache
         // the fresh op OBJECT itself so later references resolve to the
         // same identity.
@@ -967,9 +987,10 @@ impl<'a> CutTrace<'a> {
     /// `trace._pos`, with `_cache` / `inputargs` seeded from the cut's
     /// inputarg templates.
     #[cfg(test)]
-    pub(crate) fn get_iter(&self) -> ByteTraceIter<'_> {
+    pub(crate) fn get_iter(&self, arena: Rc<CompileArena>) -> ByteTraceIter<'_> {
         let trace = &*self.trace;
         ByteTraceIter::new_for_cut(
+            arena,
             trace,
             self.start,
             trace._pos,
@@ -1010,6 +1031,8 @@ pub(crate) struct ByteTraceIter<'a> {
     /// Majit-specific fresh OpRef counter (same role as
     /// `TraceIterator::_fresh` on the legacy walker).
     pub _fresh: u32,
+    /// Keepalive for `opencoder.py TraceIterator` `cls()` boxes.
+    arena: Rc<CompileArena>,
 }
 
 impl<'a> ByteTraceIter<'a> {
@@ -1025,12 +1048,13 @@ impl<'a> ByteTraceIter<'a> {
     /// needs no external/legacy ConstantPool. It still reads the
     /// opencoder-local `_refs` / `_bigints` / `_floats` pools.
     pub(crate) fn new(
+        arena: Rc<CompileArena>,
         trace: &'a TraceRecordBuffer,
         start: usize,
         end: usize,
         start_fresh: u32,
     ) -> Self {
-        Self::new_with_inputargs(trace, start, end, &trace.inputargs, start_fresh)
+        Self::new_with_inputargs(arena, trace, start, end, &trace.inputargs, start_fresh)
     }
 
     /// `TraceIterator.__init__` with an explicit inputarg list.
@@ -1040,6 +1064,7 @@ impl<'a> ByteTraceIter<'a> {
     /// `trace.inputargs` (the reserved prefix) types a later live Int as
     /// the dead Ref when those lists are zipped by compact index.
     pub(crate) fn new_with_inputargs<A: AsRef<InputArg>>(
+        arena: Rc<CompileArena>,
         trace: &'a TraceRecordBuffer,
         start: usize,
         end: usize,
@@ -1062,6 +1087,7 @@ impl<'a> ByteTraceIter<'a> {
                 if let Some(value) = ia.get_value() {
                     r.set_value(value);
                 }
+                arena.adopt_inputarg(&r);
                 r
             })
             .collect();
@@ -1084,6 +1110,7 @@ impl<'a> ByteTraceIter<'a> {
             _index: start as u32,
             start_index: start as u32,
             _fresh,
+            arena,
         }
     }
 
@@ -1098,6 +1125,7 @@ impl<'a> ByteTraceIter<'a> {
     /// `Box.type` invariant the cut sub-trace operates under.
     #[cfg(test)]
     pub(crate) fn new_for_cut(
+        arena: Rc<CompileArena>,
         trace: &'a TraceRecordBuffer,
         start: usize,
         end: usize,
@@ -1130,6 +1158,7 @@ impl<'a> ByteTraceIter<'a> {
             });
             let fresh_ia = InputArg::from_type_rc(tp, _fresh);
             _fresh += 1;
+            arena.adopt_inputarg(&fresh_ia);
             let slot = template.raw() as usize;
             if slot >= _cache.len() {
                 _cache.resize(slot + 1, None);
@@ -1149,6 +1178,7 @@ impl<'a> ByteTraceIter<'a> {
             _index: index,
             start_index: index,
             _fresh,
+            arena,
         }
     }
 
@@ -1352,9 +1382,11 @@ impl<'a> Iterator for ByteTraceIter<'a> {
         // opencoder.py `self._cache[self._index] = res` — the
         // fresh op IS the cached box object, so a later TAGBOX arg binds
         // to this exact `Rc` (`from_bound_op` → `Operand::Op`).
-        let op: majit_ir::OpRc = OpRc::new(op);
+        let op: majit_ir::OpRc = OpRc::new_in(&self.arena, op);
         // opencoder.py combine_uint — cache non-void result at `_index`, bump.
         if ty != Type::Void {
+            // opencoder.py caches (and so keeps) only value ops.
+            self.arena.adopt_op(&op);
             let slot = self._index as usize;
             if slot >= self._cache.len() {
                 self._cache.resize(slot + 1, None);
@@ -1372,8 +1404,10 @@ impl<'a> Iterator for ByteTraceIter<'a> {
 
 /// opencoder.py `Trace.get_iter()` — byte-stream form.
 impl Trace {
-    pub(crate) fn get_byte_iter(&self) -> ByteTraceIter<'_> {
+    #[cfg(test)]
+    pub(crate) fn get_byte_iter(&self, arena: Rc<CompileArena>) -> ByteTraceIter<'_> {
         ByteTraceIter::new(
+            arena,
             self,
             self._start as usize,
             self._pos,
@@ -2071,33 +2105,6 @@ impl Trace {
         (self._count - self.max_num_inputargs) as usize
     }
 
-    // ── read API via ByteTraceIter ─────────────────────────────────────
-    // RPython has no direct equivalent of these methods: opencoder.py
-    // exposes only `get_iter()` and callers iterate. Pyre adds thin
-    // walk-to-collect helpers so consumers migrating off
-    // `recorder::Trace.ops()` / `get_op_by_pos` / `last_op` can keep the
-    // same call shapes; each helper is a single ByteTraceIter walk.
-
-    /// Materialize every recorded op in order. O(n) byte walk.
-    /// `opencoder.py TraceIterator.next` returns the same ResOperation
-    /// installed in `_cache`: cloning the payload here would split a
-    /// returned producer from the object its consumers' arguments reference.
-    pub fn ops(&self) -> Vec<OpRc> {
-        self.get_byte_iter().collect()
-    }
-
-    /// Return the first materialized op whose `.pos == pos`. O(n) byte
-    /// walk; `None` if no op claims that position.
-    pub fn get_op_by_pos(&self, pos: OpRef) -> Option<OpRc> {
-        self.get_byte_iter().find(|op| op.pos().get() == pos)
-    }
-
-    /// Return the last recorded op, or `None` if the trace is empty.
-    /// O(n) byte walk — opencoder's byte layout has no back-pointer.
-    pub fn last_op(&self) -> Option<OpRc> {
-        self.get_byte_iter().last()
-    }
-
     /// opencoder.py `_double_ops` — a new array twice as long. The
     /// previous array dies once the root is replaced.
     fn _double_ops(&mut self) {
@@ -2123,7 +2130,8 @@ impl Trace {
 
     /// `TraceIterator._nextbyte` over `[0, _pos)`.
     pub fn bytes_read_by_iterator(&self) -> Vec<u8> {
-        let mut it = ByteTraceIter::new(self, 0, self._pos, 0);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(arena, self, 0, self._pos, 0);
         let mut out = Vec::with_capacity(self._pos);
         while !it.done() {
             out.push(it._nextbyte());
@@ -3675,7 +3683,8 @@ impl Trace {
         let mut saw_float = false;
         // The leading `_ops` bytes are the raw fill, not opcodes. The
         // iterator starts where `record_op1` began (`TraceIterator`).
-        let mut it = ByteTraceIter::new(self, ops_at, self._pos, 0);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(Rc::clone(&arena), self, ops_at, self._pos, 0);
         while let Some(op) = it.next() {
             match op.opcode {
                 OpCode::SameAsR => {
@@ -3829,7 +3838,8 @@ mod tests {
         trace._refs.set(1, 0x2000usize);
         trace.refresh_from_gc();
         assert!(trace._refs_dict.is_empty());
-        let op = trace.get_byte_iter().next().unwrap();
+        let arena = CompileArena::new();
+        let op = trace.get_byte_iter(Rc::clone(&arena)).next().unwrap();
         assert_eq!(
             op.arg(0).to_opref().as_const_ptr(),
             Some(majit_ir::GcRef(0x2000))
@@ -3981,7 +3991,16 @@ mod tests {
         // Phase 1 / legacy layout: start_fresh = 0 → inputargs allocated
         // as InputArgInt(0..2), op results follow as BoxInt(2..).
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, 0);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            0,
+        );
         assert_eq!(inputarg_oprefs(&iter), vec![iarg(0), iarg(1)]);
         assert_eq!(cache_opref(&iter, 0), Some(iarg(0)));
         assert_eq!(cache_opref(&iter, 1), Some(iarg(1)));
@@ -4006,13 +4025,60 @@ mod tests {
     }
 
     #[test]
+    fn compile_arena_holds_iterator_minted_ops() {
+        // `opencoder.py TraceIterator` `cls()` boxes stay reachable through
+        // the compile arena after the walk drops.
+        let ops = vec![
+            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)]),
+            majit_ir::Op::new(majit_ir::OpCode::Jump, &[box_arg_operand(iop(2))]),
+        ];
+        let inputarg_types = vec![majit_ir::Type::Int; 2];
+        let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            0,
+        );
+        let mut yielded = Vec::new();
+        while let Some(op) = iter.next() {
+            yielded.push(op);
+        }
+        let value_ops: Vec<_> = yielded
+            .iter()
+            .filter(|op| op.opcode.result_type() != Type::Void)
+            .cloned()
+            .collect();
+        assert_eq!(arena.op_count(), value_ops.len());
+        for op in &value_ops {
+            assert!(arena.holds_op(op));
+        }
+        for ia in &iter.inputargs {
+            assert!(arena.holds_inputarg(ia));
+        }
+        let kept = OpRc::clone(&yielded[0]);
+        drop(iter);
+        drop(yielded);
+        assert!(arena.holds_op(&kept));
+        assert!(
+            OpRc::strong_count(&kept) >= 2,
+            "CompileArena keepalive holds the minted op"
+        );
+    }
+
+    #[test]
     fn trace_iterator_keeps_an_already_decoded_const_operand() {
         let constant = majit_ir::operand::Operand::const_from_value(majit_ir::Value::Int(7));
         let ops = vec![majit_ir::Op::new(
             majit_ir::OpCode::IntAdd,
             &[constant.clone(), constant.clone()],
         )];
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &[], 0);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(Rc::clone(&arena), &ops, 0, ops.len(), None, &[], 0);
 
         let decoded = iter.next().expect("one encoded operation");
 
@@ -4036,7 +4102,16 @@ mod tests {
             majit_ir::InputArg::new_int(2),
         ];
 
-        let mut iter = TraceIterator::new_with_inputargs(&ops, 0, ops.len(), None, &inputargs, 10);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new_with_inputargs(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputargs,
+            10,
+        );
         assert_eq!(cache_opref(&iter, 0), Some(iarg(10)));
         assert_eq!(cache_opref(&iter, 1), None);
         assert_eq!(cache_opref(&iter, 2), Some(iarg(11)));
@@ -4066,7 +4141,16 @@ mod tests {
         // Phase 1: start_fresh = 0 reproduces the legacy positional layout
         // (inputargs at [0, num_inputargs), op results at [num_inputargs, …)).
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut p1 = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, 0);
+        let arena = CompileArena::new();
+        let mut p1 = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            0,
+        );
         let mut p1_ops = Vec::new();
         while let Some(op) = p1.next() {
             p1_ops.push(op);
@@ -4079,7 +4163,15 @@ mod tests {
         assert_eq!(p1._index, 4);
 
         // Phase 2: start_fresh = phase1 high water → disjoint namespace.
-        let mut p2 = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, p1_high_water);
+        let mut p2 = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            p1_high_water,
+        );
         let mut p2_ops = Vec::new();
         while let Some(op) = p2.next() {
             p2_ops.push(op);
@@ -4116,7 +4208,16 @@ mod tests {
         let ops = vec![op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), const_ref])];
         let inputarg_types = vec![majit_ir::Type::Int; 1];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, 0);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            0,
+        );
         let r = iter.next().unwrap();
         assert_eq!(r.pos().get(), iop(1));
         assert_eq!(r.arg(0).to_opref(), iarg(0));
@@ -4142,7 +4243,16 @@ mod tests {
         // surfaces as an out-of-bounds panic or stale cache slot.
         let inputarg_types = vec![majit_ir::Type::Int; 1];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, 100);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            100,
+        );
         let r1 = iter.next().unwrap();
         // After writing raw pos 1, _index should be 2 (next slot).
         assert_eq!(iter._index, 2);
@@ -4174,7 +4284,16 @@ mod tests {
         ];
         let inputarg_types = vec![majit_ir::Type::Int; 1];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, 10);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            10,
+        );
         let r1 = iter.next().unwrap();
         assert_eq!(r1.pos().get(), iop(11));
         assert_eq!(r1.arg(0).to_opref(), iarg(10));
@@ -4194,7 +4313,16 @@ mod tests {
         add.set_value(majit_ir::value::Value::Int(7));
         let ops = vec![add];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &[majit_ir::Type::Int], 10);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &[majit_ir::Type::Int],
+            10,
+        );
         let r = iter.next().unwrap();
         assert_eq!(r.get_value(), Some(majit_ir::value::Value::Int(7)));
     }
@@ -4215,7 +4343,16 @@ mod tests {
             majit_ir::Type::Int,
         ];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        let mut iter = TraceIterator::new(&ops, 0, ops.len(), None, &inputarg_types, 100);
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            100,
+        );
 
         assert_eq!(
             inputarg_oprefs(&iter),
@@ -4417,7 +4554,8 @@ mod tests {
         let mut buf = TraceRecordBuffer::new(2, empty_sd());
         buf.record_input_arg(Type::Int);
         buf.record_input_arg(Type::Int);
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         assert!(it.done());
         assert!(it.next().is_none());
         assert_eq!(it.inputargs.len(), 2);
@@ -4441,7 +4579,8 @@ mod tests {
         let pos = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ResOp(1), None);
         assert_eq!(pos, 2); // pre-bump `_index`, seeded to max_num_inputargs
 
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         let fresh_i0 = it.inputargs[0].opref();
         let fresh_i1 = it.inputargs[1].opref();
         let op = it.next().expect("one op");
@@ -4464,8 +4603,15 @@ mod tests {
         let _ = buf.record_input_arg(Type::Int);
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ResOp(2), None);
         let live = vec![InputArg::new_int(0), InputArg::new_int(2)];
-        let mut it =
-            ByteTraceIter::new_with_inputargs(&buf, buf._start as usize, buf._pos, &live, 1000);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new_with_inputargs(
+            Rc::clone(&arena),
+            &buf,
+            buf._start as usize,
+            buf._pos,
+            &live,
+            1000,
+        );
         assert_eq!(it.inputargs[0].opref(), iarg(1000));
         assert_eq!(it.inputargs[1].opref(), iarg(1001));
         assert_eq!(it.inputargs[0].tp.get(), Type::Int);
@@ -4487,7 +4633,8 @@ mod tests {
         let r2 = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ResOp(1), None);
         let _r3 = buf.record_op2(OpCode::IntMul, Box::ResOp(r2), Box::ResOp(0), None);
 
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         let fresh_i0 = it.inputargs[0].opref();
         let fresh_i1 = it.inputargs[1].opref();
         let add = it.next().expect("IntAdd");
@@ -4516,7 +4663,8 @@ mod tests {
         let mut buf = TraceRecordBuffer::new(1, empty_sd());
         buf.record_input_arg(Type::Ref);
         let _ = buf.record_op1(OpCode::SameAsR, Box::ConstPtr(0xdead_beef), None);
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         let op = it.next().expect("SameAsR");
         assert_eq!(op.opcode, OpCode::SameAsR);
         assert_eq!(
@@ -4533,7 +4681,14 @@ mod tests {
         let _ = buf.record_input_arg(Type::Int);
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ConstInt(42), None);
 
-        let mut it = ByteTraceIter::new(&buf, buf._start as usize, buf._pos, buf.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &buf,
+            buf._start as usize,
+            buf._pos,
+            buf.max_num_inputargs,
+        );
         let op = it.next().expect("one op");
         assert_eq!(op.opcode, OpCode::IntAdd);
         let const_arg = op.arg(1).to_opref();
@@ -4558,7 +4713,14 @@ mod tests {
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ConstInt(7), None);
         let _ = buf.record_op2(OpCode::IntAdd, Box::ConstInt(7), Box::ResOp(0), None);
 
-        let mut it = ByteTraceIter::new(&buf, buf._start as usize, buf._pos, buf.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &buf,
+            buf._start as usize,
+            buf._pos,
+            buf.max_num_inputargs,
+        );
         let first = it.next().unwrap();
         let second = it.next().unwrap();
         drop(it);
@@ -4589,7 +4751,8 @@ mod tests {
         // Patch the placeholder to a concrete snapshot index.
         buf.patch_last_guard_descr_slot(7);
 
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         let op = it.next().expect("one op");
         assert_eq!(op.opcode, OpCode::GuardTrue);
         assert!(!op.has_descr()); // guards do NOT carry a resolved descr
@@ -4621,7 +4784,8 @@ mod tests {
         // `_encode_descr` → local `_descrs` append path.
         let _ = buf.record_op1(OpCode::GetfieldGcI, Box::ResOp(0), Some(&descr));
 
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         let op = it.next().expect("one op");
         assert_eq!(op.opcode, OpCode::GetfieldGcI);
         let resolved = op.getdescr().expect("descr must resolve");
@@ -4639,7 +4803,8 @@ mod tests {
         let _ = buf.record_input_arg(Type::Int);
         let _ = buf.record_op1(OpCode::GetfieldGcI, Box::ResOp(0), None);
 
-        let mut it = buf.get_byte_iter();
+        let arena = CompileArena::new();
+        let mut it = buf.get_byte_iter(Rc::clone(&arena));
         let op = it.next().expect("one op");
         assert_eq!(op.opcode, OpCode::GetfieldGcI);
         assert!(!op.has_descr());
@@ -4664,8 +4829,14 @@ mod tests {
         // header SnapshotIterator::new expects.
         let snap_idx = buf.create_empty_top_snapshot(&[], &[]);
 
-        let mut main_iter =
-            ByteTraceIter::new(&buf, buf._start as usize, buf._pos, buf.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut main_iter = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &buf,
+            buf._start as usize,
+            buf._pos,
+            buf.max_num_inputargs,
+        );
 
         let snap_it = SnapshotIterator::new(
             &buf._snapshot_data,
@@ -4706,8 +4877,14 @@ mod tests {
         // valid record header (parses vable/vref indices from it).
         let snap_idx = buf.create_empty_top_snapshot(&[], &[]);
 
-        let mut main_iter =
-            ByteTraceIter::new(&buf, buf._start as usize, buf._pos, buf.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut main_iter = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &buf,
+            buf._start as usize,
+            buf._pos,
+            buf.max_num_inputargs,
+        );
         let expected_0 = main_iter.inputargs[0].opref();
         let expected_1 = main_iter.inputargs[1].opref();
 
@@ -4749,7 +4926,14 @@ mod tests {
         let _ = buf.record_input_arg(Type::Int);
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ConstInt(-7), None);
 
-        let mut it = ByteTraceIter::new(&buf, buf._start as usize, buf._pos, buf.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &buf,
+            buf._start as usize,
+            buf._pos,
+            buf.max_num_inputargs,
+        );
         let op = it.next().expect("one op");
         let const_arg = op.arg(1).to_opref();
         drop(it);
@@ -5220,7 +5404,8 @@ mod tests {
         buf.record_input_arg(Type::Int);
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ResOp(1), None);
         let _ = buf.record_op2(OpCode::IntMul, Box::ResOp(2), Box::ResOp(0), None);
-        let ops = buf.ops();
+        let arena = CompileArena::new();
+        let ops: Vec<_> = buf.get_byte_iter(Rc::clone(&arena)).collect();
         assert_eq!(ops.len(), 2);
         assert_eq!(ops[0].opcode, OpCode::IntAdd);
         assert_eq!(ops[1].opcode, OpCode::IntMul);
@@ -5232,7 +5417,8 @@ mod tests {
         trace.record_input_arg(Type::Int);
         let position = trace.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ConstInt(1), None);
         trace.record_op2(OpCode::IntMul, Box::ResOp(position), Box::ConstInt(2), None);
-        let ops = trace.ops();
+        let arena = CompileArena::new();
+        let ops: Vec<_> = trace.get_byte_iter(Rc::clone(&arena)).collect();
         let producer = ops[1].arg(0).bound_op().unwrap();
         let first: &majit_ir::Op = std::borrow::Borrow::borrow(&ops[0]);
         assert!(std::ptr::eq(first, producer.as_ref()));
@@ -5249,12 +5435,20 @@ mod tests {
         buf.record_input_arg(Type::Int);
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ResOp(1), None);
         let _ = buf.record_op2(OpCode::IntMul, Box::ResOp(2), Box::ResOp(0), None);
-        let first = buf.get_op_by_pos(iop(4)).expect("first op present");
+        let arena = CompileArena::new();
+        let ops: Vec<_> = buf.get_byte_iter(Rc::clone(&arena)).collect();
+        let first = ops
+            .iter()
+            .find(|op| op.pos().get() == iop(4))
+            .expect("first op present");
         assert_eq!(first.opcode, OpCode::IntAdd);
         assert_eq!(first.pos().get(), iop(4));
-        let second = buf.get_op_by_pos(iop(5)).expect("second op present");
+        let second = ops
+            .iter()
+            .find(|op| op.pos().get() == iop(5))
+            .expect("second op present");
         assert_eq!(second.opcode, OpCode::IntMul);
-        assert!(buf.get_op_by_pos(iop(99)).is_none());
+        assert!(ops.iter().all(|op| op.pos().get() != iop(99)));
     }
 
     /// `last_op` returns the final recorded op.  On an empty
@@ -5264,12 +5458,19 @@ mod tests {
         let mut buf = TraceRecordBuffer::new(2, empty_sd());
         buf.record_input_arg(Type::Int);
         buf.record_input_arg(Type::Int);
-        assert!(buf.last_op().is_none());
+        let arena = CompileArena::new();
+        assert!(buf.get_byte_iter(Rc::clone(&arena)).last().is_none());
         let _ = buf.record_op2(OpCode::IntAdd, Box::ResOp(0), Box::ResOp(1), None);
-        let last = buf.last_op().expect("one op recorded");
+        let last = buf
+            .get_byte_iter(Rc::clone(&arena))
+            .last()
+            .expect("one op recorded");
         assert_eq!(last.opcode, OpCode::IntAdd);
         let _ = buf.record_op1(OpCode::GuardTrue, Box::ResOp(0), None);
-        let last = buf.last_op().expect("two ops recorded");
+        let last = buf
+            .get_byte_iter(Rc::clone(&arena))
+            .last()
+            .expect("two ops recorded");
         assert_eq!(last.opcode, OpCode::GuardTrue);
     }
 
@@ -5418,7 +5619,14 @@ mod tests {
         );
         t.record_op(OpCode::CallN, &[Box::ResOp(i0.raw())], Some(&descr));
 
-        let mut it = ByteTraceIter::new(&t, t._start as usize, t._pos, t.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &t,
+            t._start as usize,
+            t._pos,
+            t.max_num_inputargs,
+        );
         let op = it.next().expect("recorded CallN");
         let decoded = op.getdescr().expect("CallN kept its descr");
         assert!(
@@ -5440,7 +5648,14 @@ mod tests {
         let descr = descr_with_index(-1);
         t.record_op(OpCode::CallN, &[Box::ResOp(i0.raw())], Some(&descr));
 
-        let mut it = ByteTraceIter::new(&t, t._start as usize, t._pos, t.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &t,
+            t._start as usize,
+            t._pos,
+            t.max_num_inputargs,
+        );
         let op = it.next().expect("recorded CallN");
         let decoded = op.getdescr().expect("CallN kept its descr");
         assert!(
@@ -5650,7 +5865,14 @@ mod tests {
         let _ = t.record_op2(OpCode::IntAdd, Box::ResOp(add_pos), Box::ConstInt(1), None);
 
         // `self.unpack(t)` equivalent — ConstInt(1) decodes inline.
-        let mut it = ByteTraceIter::new(&t, t._start as usize, t._pos, t.max_num_inputargs);
+        let arena = CompileArena::new();
+        let mut it = ByteTraceIter::new(
+            Rc::clone(&arena),
+            &t,
+            t._start as usize,
+            t._pos,
+            t.max_num_inputargs,
+        );
         let fresh_i0 = it.inputargs[0].opref();
         let fresh_i1 = it.inputargs[1].opref();
         let l0 = it.next().expect("first IntAdd");
@@ -5721,7 +5943,8 @@ mod tests {
             );
             // Round-trip: `it._next()` reads the tagged i64, `_untag`
             // returns an inline-Const OpRef that resolves to `Value::Int(num)`.
-            let mut it = ByteTraceIter::new(&t, 0, t._pos, t.max_num_inputargs);
+            let arena = CompileArena::new();
+            let mut it = ByteTraceIter::new(Rc::clone(&arena), &t, 0, t._pos, t.max_num_inputargs);
             let tagged = it._next();
             let opref = it._untag(tagged).to_opref();
             drop(it);
@@ -5792,7 +6015,8 @@ mod tests {
         // verbatim.
         let cut = t.cut_trace_from(cut_point, vec![OpRef::int_op(add1), i1]);
         // (i0, i1), l, iter = self.unpack(t2)
-        let it = cut.get_iter();
+        let arena = CompileArena::new();
+        let it = cut.get_iter(Rc::clone(&arena));
         let fresh_add1 = it.inputargs[0].opref();
         let fresh_i1 = it.inputargs[1].opref();
         let mut ops = Vec::new();
@@ -5829,15 +6053,24 @@ mod tests {
         trace.record_op2(OpCode::IntMul, Box::ResOp(first), Box::ConstInt(2), None);
         {
             let mut cut = trace.cut_trace_from(start, vec![input]);
-            assert_eq!(cut.get_iter().count(), 2);
+            let arena = CompileArena::new();
+            assert_eq!(cut.get_iter(Rc::clone(&arena)).count(), 2);
             // `opencoder.py CutTrace.cut_at` delegates to the same parent
             // that the next get_iter reads, after the old reader has ended.
             cut.cut_at(end);
-            assert_eq!(cut.get_iter().count(), 1);
+            assert_eq!(cut.get_iter(Rc::clone(&arena)).count(), 1);
         }
         assert_eq!(trace.cut_point(), end);
         trace.record_op2(OpCode::IntSub, Box::ResOp(first), Box::ConstInt(3), None);
-        assert_eq!(trace.ops().last().unwrap().opcode, OpCode::IntSub);
+        let arena = CompileArena::new();
+        assert_eq!(
+            trace
+                .get_byte_iter(Rc::clone(&arena))
+                .last()
+                .unwrap()
+                .opcode,
+            OpCode::IntSub
+        );
     }
 
     /// test_opencoder.py `TestOpencoder.test_virtualizable_virtualref` —

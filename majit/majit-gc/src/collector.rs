@@ -4227,15 +4227,25 @@ impl MiniMarkGC {
         // `incminimark.py` `collect_oldrefs_to_nursery`: a young
         // `resumecode.py` `NUMBERING` stored into `compile.py`
         // `ResumeGuardDescr.rd_numb` is forwarded here. The list is the
-        // remembered set. Clearing it is this minor's end for these cells.
+        // remembered set. Clearing an owned cell is this minor's end for it.
         // Always this minor, even when a pinned object announced a Major
         // extra-root walk. Before the nursery reset and before
         // `free_young_rawmalloced_objects`.
         {
             let _numb_label = crate::shadow_stack::extra_area_scope("young_numberings");
-            majit_ir::resumecode::collect_young_numberings(&mut |gcref| {
-                self.drag_out_root(gcref);
-            });
+            // `collect_oldrefs_to_nursery` is per collector. The young
+            // numbering list is process-global (`NumberingRef` is a host
+            // cell); drain only slots this MiniMark owns and requeue the
+            // rest, matching `drag_out_owned_young_const_ptrs`.
+            let owned =
+                majit_ir::resumecode::take_owned_young_numberings(self.id as u32, &mut |gcref| {
+                    self.owns_const_ptr_referent(gcref)
+                });
+            for n in &owned {
+                n.visit_gc(&mut |gcref| {
+                    self.drag_out_root(gcref);
+                });
+            }
         }
         // `history.py` `ConstPtr` intern-to-holder window. A minor before
         // extra-area `trace_index` still forwards the table slot. The
@@ -6970,7 +6980,7 @@ impl MiniMarkGC {
         });
         // Live `NUMBERING` cells. `seed_major_roots` marks the same set;
         // a root omitted here is a white root at the marking check.
-        majit_ir::resumecode::trace_live_numberings(&mut |gcref| {
+        majit_ir::resumecode::trace_live_numberings(self.id as u32, &mut |gcref| {
             result.push((*gcref, "numbering"));
         });
         for idx in majit_ir::const_ptr_table::young_indexes() {
@@ -7085,7 +7095,7 @@ impl MiniMarkGC {
         });
         // `ResumeGuardDescr.rd_numb` may still be off the holder graph.
         // Mark the live `NUMBERING` list without clearing the young list.
-        majit_ir::resumecode::trace_live_numberings(&mut |gcref| {
+        majit_ir::resumecode::trace_live_numberings(self.id as u32, &mut |gcref| {
             seed(self, *gcref, "numbering", true);
         });
         // Intern during this major still sits in the young list. Do not
@@ -7769,7 +7779,7 @@ impl MiniMarkGC {
             // against intern tests. Compiles out in production.
             #[cfg(test)]
             let _const_ptr_table = CONST_PTR_TABLE_TEST_LOCK.lock();
-            majit_ir::resumecode::trace_live_numberings(&mut |gcref| {
+            majit_ir::resumecode::trace_live_numberings(self.id as u32, &mut |gcref| {
                 self.seed_major_extra_root(*gcref, "rescan_numbering");
             });
             self.seed_owned_young_const_ptrs("rescan_young_const_ptrs");
@@ -11611,6 +11621,10 @@ impl GcAllocator for MiniMarkGC {
         }
         let hdr = unsafe { header_of(obj.0) };
         unsafe { (*hdr).set_flag(GcFlags::GCFLAG_IGNORE_FINALIZER) };
+    }
+
+    fn collector_id(&self) -> u32 {
+        self.id as u32
     }
 
     fn id_or_identityhash(&mut self, obj_addr: usize) -> usize {

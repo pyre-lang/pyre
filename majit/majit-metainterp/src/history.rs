@@ -6,9 +6,12 @@
 ///
 /// Reference: rpython/jit/metainterp/history.py TreeLoop
 use majit_backend::JitCellToken;
-use majit_ir::{DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{
+    CompileArena, DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -436,6 +439,24 @@ pub(crate) mod test_support {
         operand
     }
 
+    /// `OpRc` / `InputArgRc` currently held by `PRODUCER_ROOTS`.
+    /// The debug compile-arena audit accepts these as compile-lifetime owners.
+    #[cfg(debug_assertions)]
+    pub(crate) fn rooted_producers() -> (Vec<OpRc>, Vec<InputArgRc>) {
+        PRODUCER_ROOTS.with(|p| {
+            let mut ops = Vec::new();
+            let mut inputargs = Vec::new();
+            for rooted in p.borrow().iter() {
+                if let Some(op) = rooted.downcast_ref::<OpRc>() {
+                    ops.push(OpRc::clone(op));
+                } else if let Some(ia) = rooted.downcast_ref::<InputArgRc>() {
+                    inputargs.push(InputArgRc::clone(ia));
+                }
+            }
+            (ops, inputargs)
+        })
+    }
+
     pub(crate) fn rooted_inputarg_operands(types: &[Type]) -> Vec<Operand> {
         types
             .iter()
@@ -639,6 +660,9 @@ pub struct TreeLoop {
     /// offset), which is `Snapshot.resume_position`. Capture order is
     /// increasing offset, so `Snapshot::by_resume_position` binary-searches.
     pub snapshots: Vec<crate::recorder::Snapshot>,
+    /// Keepalive for `opencoder.py Trace.get_iter` boxes. Recorder
+    /// handoffs pass the recorder's arena; fixture constructors mint one.
+    pub arena: Rc<CompileArena>,
 }
 
 impl TreeLoop {
@@ -676,11 +700,11 @@ impl TreeLoop {
     /// consumer reaches the same `Op` object (history.py:528 PyPy
     /// `TreeLoop.operations` semantic).
     pub fn new(inputargs: Vec<InputArg>, ops: Vec<Op>) -> Self {
-        TreeLoop {
-            inputargs: inputargs.into_iter().map(InputArgRc::new).collect(),
-            ops: ops.into_iter().map(OpRc::new).collect(),
-            snapshots: Vec::new(),
-        }
+        Self::from_oprc(
+            inputargs.into_iter().map(InputArgRc::new).collect(),
+            ops.into_iter().map(OpRc::new).collect(),
+            Vec::new(),
+        )
     }
 
     /// Create a new trace with snapshots.
@@ -689,28 +713,46 @@ impl TreeLoop {
         ops: Vec<Op>,
         snapshots: Vec<crate::recorder::Snapshot>,
     ) -> Self {
-        TreeLoop {
-            inputargs: inputargs.into_iter().map(InputArgRc::new).collect(),
-            ops: ops.into_iter().map(OpRc::new).collect(),
+        Self::from_oprc(
+            inputargs.into_iter().map(InputArgRc::new).collect(),
+            ops.into_iter().map(OpRc::new).collect(),
             snapshots,
-        }
+        )
     }
 
-    /// Construct from `Vec<OpRc>` directly, preserving shared identity for
-    /// callers that already track Op via `Rc`. This is the canonical
-    /// constructor used internally once consumers traffic in `OpRc`; the
-    /// `new` / `with_snapshots` overloads above wrap a `Vec<Op>` into
-    /// `Vec<OpRc>` for legacy test sites still building ops by value.
-    pub fn from_oprc(
+    /// Construct from `Vec<OpRc>` with a caller-owned compile arena.
+    pub fn from_oprc_in(
         inputargs: Vec<majit_ir::InputArgRc>,
         ops: Vec<OpRc>,
         snapshots: Vec<crate::recorder::Snapshot>,
+        arena: Rc<CompileArena>,
     ) -> Self {
         TreeLoop {
             inputargs,
             ops,
             snapshots,
+            arena,
         }
+    }
+
+    /// Fixture constructor: mint an arena and adopt every inputarg plus
+    /// the producer graph named by each op's args and fail args.
+    pub fn from_oprc(
+        inputargs: Vec<majit_ir::InputArgRc>,
+        ops: Vec<OpRc>,
+        snapshots: Vec<crate::recorder::Snapshot>,
+    ) -> Self {
+        let arena = CompileArena::new();
+        for ia in &inputargs {
+            arena.adopt_inputarg(ia);
+        }
+        for op in &ops {
+            arena.adopt_closure(op.args_slice());
+            if let Some(fail_args) = op.guard_fail_args() {
+                arena.adopt_closure(fail_args);
+            }
+        }
+        Self::from_oprc_in(inputargs, ops, snapshots, arena)
     }
 
     /// Number of operations in the trace.
@@ -787,6 +829,7 @@ impl TreeLoop {
     /// `TraceIterator::new` directly with a higher `start_index`.
     pub fn get_iter(&self) -> crate::opencoder::TraceIterator<'_> {
         crate::opencoder::TraceIterator::new_with_inputargs(
+            Rc::clone(&self.arena),
             &self.ops,
             0,
             self.ops.len(),
@@ -1117,7 +1160,17 @@ impl TreeLoop {
                 }
             })
             .collect();
-        TreeLoop::from_oprc(new_inputargs, new_ops, remapped_snapshots)
+        let arena = CompileArena::new();
+        for ia in &new_inputargs {
+            arena.adopt_inputarg(ia);
+        }
+        for op in &new_ops {
+            arena.adopt_closure(op.args_slice());
+            if let Some(fail_args) = op.guard_fail_args() {
+                arena.adopt_closure(fail_args);
+            }
+        }
+        TreeLoop::from_oprc_in(new_inputargs, new_ops, remapped_snapshots, arena)
     }
 }
 
@@ -3317,13 +3370,14 @@ impl TraceCtx {
     /// come from the TraceCtx-owned side table (moved them off
     /// `recorder::Trace`); the recorder contributes only inputargs + ops.
     pub fn into_tree_loop(mut self) -> crate::history::TreeLoop {
-        // `ops` is already `Vec<OpRc>`; `from_oprc` preserves the recorder's
+        // `ops` is already `Vec<OpRc>`; `from_oprc_in` preserves the recorder's
         // shared `Rc<Op>` identity. Snapshots remint TAGBOX to `_index`
         // (`FrontendOp.get_position`) before they leave the front-end.
         self.ensure_snapshots_materialized();
         let snapshots = self.recorder.snapshots_for_optimizer(&self.snapshots);
+        let arena = Rc::clone(&self.recorder.arena);
         let (inputargs, ops) = self.recorder.into_parts();
-        crate::history::TreeLoop::from_oprc(inputargs, ops, snapshots)
+        crate::history::TreeLoop::from_oprc_in(inputargs, ops, snapshots, arena)
     }
 
     /// Non-consuming [`Self::into_tree_loop`]. The live recorder stays so
@@ -3333,7 +3387,12 @@ impl TraceCtx {
         self.ensure_snapshots_materialized();
         let snapshots = self.recorder.snapshots_for_optimizer(&self.snapshots);
         let (inputargs, ops) = self.recorder.clone_materialized_parts();
-        crate::history::TreeLoop::from_oprc(inputargs, ops, snapshots)
+        crate::history::TreeLoop::from_oprc_in(
+            inputargs,
+            ops,
+            snapshots,
+            Rc::clone(&self.recorder.arena),
+        )
     }
 
     /// Snapshot slice accessor — Pyre-level parity with
@@ -5738,17 +5797,21 @@ mod history_record_tests {
         recorder.close_loop(jump_args);
         let trace = recorder.get_trace();
         let call_op = &trace.ops[0];
-        let arg_types = call_op
-            .with_call_descr(|cd| cd.arg_types().to_vec())
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let arg_types = unsafe { call_op.with_call_descr(|cd| cd.arg_types().to_vec()) }
             .expect("call op should carry CallDescr");
         (arg_types, call_op.opcode)
     }
 
-    fn take_single_call_op(ctx: TraceCtx, jump_args: &[OpRef]) -> majit_ir::Op {
+    fn take_single_call_op(
+        ctx: TraceCtx,
+        jump_args: &[OpRef],
+    ) -> (majit_ir::OpRc, crate::history::TreeLoop) {
         let mut recorder = ctx.recorder;
         recorder.close_loop(jump_args);
         let mut trace = recorder.get_trace();
-        (*trace.ops.remove(0)).clone()
+        let op = trace.ops.remove(0);
+        (op, trace)
     }
 
     /// `MIFrame.implement_guard_value`'s `isinstance(box, Const)` arm, for all
@@ -5843,7 +5906,7 @@ mod history_record_tests {
         let mut token = JitCellToken::new(777);
         token.virtualizable_arg_index = std::cell::Cell::new(Some(1));
         let _ = ctx.call_assembler_ref_typed(&token, &args, &[Type::Ref, Type::Float, Type::Int]);
-        let op = take_single_call_op(ctx, &args);
+        let (op, _trace) = take_single_call_op(ctx, &args);
         assert_eq!(op.opcode, OpCode::CallAssemblerR);
         assert_eq!(
             op.args_slice()
@@ -5880,7 +5943,7 @@ mod history_record_tests {
 
         let _ = ctx.call_assembler_red_only_ref(999, &[frame], &[Type::Ref]);
 
-        let op = take_single_call_op(ctx, &[frame]);
+        let (op, _trace) = take_single_call_op(ctx, &[frame]);
         assert_eq!(op.opcode, OpCode::CallAssemblerR);
         assert_eq!(
             op.args_slice()

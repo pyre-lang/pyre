@@ -406,15 +406,18 @@ fn exit_types_for_guard_or_finish<A: AsRef<InputArg>>(
     } else {
         op.guard_fail_args().map(|fa| fa.len())
     };
-    if op.with_fail_descr(|fd| {
-        let types = fd.fail_arg_types();
-        if want.is_none_or(|n| types.len() == n) {
-            out.extend_from_slice(types);
-            true
-        } else {
-            false
-        }
-    }) == Some(true)
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    if unsafe {
+        op.with_fail_descr(|fd| {
+            let types = fd.fail_arg_types();
+            if want.is_none_or(|n| types.len() == n) {
+                out.extend_from_slice(types);
+                true
+            } else {
+                false
+            }
+        })
+    } == Some(true)
     {
         return out;
     }

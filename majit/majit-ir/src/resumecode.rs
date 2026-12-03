@@ -482,20 +482,21 @@ impl<'a> Reader<'a> {
 /// Absent in GC-less unit tests, which use the host block below.
 static NUMBERING_ALLOC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `fn(usize) -> usize` payload address of a fresh `NUMBERING` whose
-/// `code` length is the argument. The hook stores the length word;
-/// encoded bytes are written after it returns (`Writer.create_numbering`).
-pub fn set_numbering_alloc(hook: Option<fn(usize) -> usize>) {
+/// `fn(usize) -> (usize, u32)` payload address and allocating MiniMark
+/// id of a fresh `NUMBERING` whose `code` length is the argument. The
+/// hook stores the length word; encoded bytes are written after it
+/// returns (`Writer.create_numbering`). Owner 0 is host / GC-less.
+pub fn set_numbering_alloc(hook: Option<fn(usize) -> (usize, u32)>) {
     let bits = hook.map(|f| f as usize).unwrap_or(0);
     NUMBERING_ALLOC.store(bits, std::sync::atomic::Ordering::Release);
 }
 
-fn call_numbering_alloc(len: usize) -> Option<usize> {
+fn call_numbering_alloc(len: usize) -> Option<(usize, u32)> {
     let bits = NUMBERING_ALLOC.load(std::sync::atomic::Ordering::Acquire);
     if bits == 0 {
         return None;
     }
-    let hook: fn(usize) -> usize = unsafe { std::mem::transmute(bits) };
+    let hook: fn(usize) -> (usize, u32) = unsafe { std::mem::transmute(bits) };
     Some(hook(len))
 }
 
@@ -509,6 +510,12 @@ struct NumSlot {
     /// is exclusive, and cross-thread readers must not race an `UnsafeCell`.
     addr: AtomicUsize,
     host: bool,
+    /// MiniMark id of the collector that allocated the payload.
+    /// 0 is host / GC-less. A parallel `install_gc_box` collector must
+    /// not drain a cell it did not allocate, even when the payload
+    /// address falls in its nursery range (`incminimark.py`
+    /// `collect_oldrefs_to_nursery`).
+    owner: u32,
     /// `NumberingRef` clones plus an in-flight list walk.
     users: AtomicUsize,
     /// Index in [`LIVE_NUMBERINGS`], or `usize::MAX` when absent.
@@ -528,8 +535,9 @@ unsafe impl Send for SlotList {}
 
 /// Young `NUMBERING` slots. `incminimark.py` `collect_oldrefs_to_nursery`
 /// drains `old_objects_pointing_to_young` once per minor; this list is that
-/// remembered set for `compile.py` `ResumeGuardDescr.rd_numb`. A minor
-/// forwards each cell and clears the list. The payload is then old.
+/// remembered set for `compile.py` `ResumeGuardDescr.rd_numb`. A minor of
+/// the owning MiniMark forwards its cells and drops them from the list.
+/// A parallel box requeues cells it does not own.
 static YOUNG_NUMBERINGS: parking_lot::Mutex<SlotList> =
     parking_lot::Mutex::new(SlotList { slots: Vec::new() });
 
@@ -588,10 +596,11 @@ fn slice_from_parts<'a>((ptr, len): (*const u8, usize)) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
-fn fresh_slot(addr: usize, host: bool) -> *mut NumSlot {
+fn fresh_slot(addr: usize, host: bool, owner: u32) -> *mut NumSlot {
     Box::into_raw(Box::new(NumSlot {
         addr: AtomicUsize::new(addr),
         host,
+        owner,
         users: AtomicUsize::new(1),
         live_index: AtomicUsize::new(usize::MAX),
         young_index: AtomicUsize::new(usize::MAX),
@@ -612,11 +621,11 @@ fn register_gc_slot(slot: *mut NumSlot) {
 }
 
 impl NumberingRef {
-    fn from_gc_addr(addr: usize) -> Self {
+    fn from_gc_addr(addr: usize, owner: u32) -> Self {
         // `Box::new` follows the allocating hook. It is the system
         // allocator, not a collection point. The address store and the
         // two list pushes then run with no safepoint between them.
-        let slot = fresh_slot(0, false);
+        let slot = fresh_slot(0, false, owner);
         unsafe { (*slot).addr.store(addr, Ordering::Relaxed) };
         register_gc_slot(slot);
         Self {
@@ -625,8 +634,8 @@ impl NumberingRef {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        if let Some(addr) = call_numbering_alloc(bytes.len()) {
-            let n = Self::from_gc_addr(addr);
+        if let Some((addr, owner)) = call_numbering_alloc(bytes.len()) {
+            let n = Self::from_gc_addr(addr, owner);
             n.as_mut_slice().copy_from_slice(bytes);
             return n;
         }
@@ -637,8 +646,8 @@ impl NumberingRef {
     /// varints into that payload (`Writer.create_numbering`).
     pub fn from_encoded_writer(w: &Writer) -> Self {
         let len = w.encoded_len();
-        if let Some(addr) = call_numbering_alloc(len) {
-            let n = Self::from_gc_addr(addr);
+        if let Some((addr, owner)) = call_numbering_alloc(len) {
+            let n = Self::from_gc_addr(addr, owner);
             w.encode_into(n.as_mut_slice());
             return n;
         }
@@ -666,7 +675,7 @@ impl NumberingRef {
         unsafe {
             let body = block.add(numb_len_word());
             *(body as *mut usize) = len;
-            let slot = fresh_slot(body as usize, true);
+            let slot = fresh_slot(body as usize, true, 0);
             Self {
                 slot: std::ptr::NonNull::new(slot).expect("numb slot"),
             }
@@ -703,7 +712,7 @@ impl NumberingRef {
     ///
     /// The walked cell is this slot. A minor between `create_numbering`
     /// and the descr joining the holder graph rewrites it from
-    /// [`collect_young_numberings`].
+    /// [`take_owned_young_numberings`].
     pub fn visit_gc(&self, visitor: &mut dyn FnMut(&mut crate::GcRef)) {
         forward_slot(self.slot, visitor);
     }
@@ -713,7 +722,7 @@ impl NumberingRef {
     }
 
     /// `true` while this cell is on `YOUNG_NUMBERINGS`.
-    /// After `collect_young_numberings` (`collect_oldrefs_to_nursery`)
+    /// After `take_owned_young_numberings` (`collect_oldrefs_to_nursery`)
     /// the payload is old and the old generation does not move it.
     #[inline]
     pub fn is_young(&self) -> bool {
@@ -731,39 +740,63 @@ fn forward_slot(slot: std::ptr::NonNull<NumSlot>, visitor: &mut dyn FnMut(&mut c
     unsafe { slot.as_ref().addr.store(gc.0, Ordering::Relaxed) };
 }
 
-/// Minor remembered-set drain. Forwards each young cell and clears the list.
-/// The payload is old afterwards and the old generation does not move it.
-pub fn collect_young_numberings(visitor: &mut dyn FnMut(&mut crate::GcRef)) {
-    let taken = {
-        let mut young = YOUNG_NUMBERINGS.lock();
-        if young.slots.is_empty() {
-            return;
+/// `const_ptr_table::take_owned_young` for `NUMBERING`. Remove slots
+/// this `owner` MiniMark `belongs` accepts from [`YOUNG_NUMBERINGS`]
+/// and return a holder for each; requeue the rest with `young_index`
+/// restored. Holds the young lock across the partition so a concurrent
+/// MiniMark cannot take a foreign cell (`collect_oldrefs_to_nursery`
+/// is per collector).
+///
+/// `belongs` must not allocate, trace, or collect: it runs under the lock.
+/// Dropping the returned refs releases the in-flight user bump; it does
+/// not put the cell back on the young list.
+pub fn take_owned_young_numberings(
+    owner: u32,
+    belongs: &mut dyn FnMut(crate::GcRef) -> bool,
+) -> Vec<NumberingRef> {
+    let mut young = YOUNG_NUMBERINGS.lock();
+    if young.slots.is_empty() {
+        return Vec::new();
+    }
+    let taken = std::mem::take(&mut young.slots);
+    let mut mine = Vec::new();
+    for slot in taken {
+        let addr = unsafe { slot.as_ref().addr.load(Ordering::Relaxed) };
+        let host = unsafe { slot.as_ref().host };
+        let slot_owner = unsafe { slot.as_ref().owner };
+        if host || addr == 0 || slot_owner != owner || !belongs(crate::GcRef(addr)) {
+            let idx = young.slots.len();
+            unsafe { slot.as_ref().young_index.store(idx, Ordering::Relaxed) };
+            young.slots.push(slot);
+            continue;
         }
-        let taken = std::mem::take(&mut young.slots);
-        for &slot in &taken {
-            unsafe {
-                slot.as_ref().users.fetch_add(1, Ordering::Relaxed);
-                slot.as_ref()
-                    .young_index
-                    .store(usize::MAX, Ordering::Relaxed);
-            }
+        unsafe {
+            slot.as_ref().users.fetch_add(1, Ordering::Relaxed);
+            slot.as_ref()
+                .young_index
+                .store(usize::MAX, Ordering::Relaxed);
         }
-        taken
-    };
-    visit_bumped(&taken, visitor);
+        mine.push(NumberingRef { slot });
+    }
+    mine
 }
 
-/// Major root for every live `NUMBERING`, including one whose descr is
-/// not yet reachable from a holder. Does not clear [`YOUNG_NUMBERINGS`].
-pub fn trace_live_numberings(visitor: &mut dyn FnMut(&mut crate::GcRef)) {
+/// Major root for every live `NUMBERING` this `owner` MiniMark allocated,
+/// including one whose descr is not yet reachable from a holder. Does not
+/// clear [`YOUNG_NUMBERINGS`]. Skips a slot whose owner differs.
+pub fn trace_live_numberings(owner: u32, visitor: &mut dyn FnMut(&mut crate::GcRef)) {
     let taken = {
         let live = LIVE_NUMBERINGS.lock();
         if live.slots.is_empty() {
             return;
         }
-        let taken = live.slots.clone();
-        for &slot in &taken {
+        let mut taken = Vec::new();
+        for &slot in &live.slots {
+            if unsafe { slot.as_ref().owner } != owner {
+                continue;
+            }
             unsafe { slot.as_ref().users.fetch_add(1, Ordering::Relaxed) };
+            taken.push(slot);
         }
         taken
     };

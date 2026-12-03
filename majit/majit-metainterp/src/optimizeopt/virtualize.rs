@@ -337,8 +337,12 @@ impl OptVirtualize {
         source_op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) {
-        let opinfo =
-            crate::optimizeopt::info::RawBufferPtrInfo::new(func, size, source_op.getdescr());
+        let opinfo = crate::optimizeopt::info::RawBufferPtrInfo::new(
+            func,
+            size,
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            unsafe { source_op.descr_ref() }.map(|d| (*d).clone()),
+        );
         let b = Operand::from_bound_op(source_op_rc);
         ctx.set_ptr_info(&b, PtrInfo::VirtualRawBuffer(opinfo));
     }
@@ -374,7 +378,8 @@ impl OptVirtualize {
         op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
-        let descr = op.getdescr().expect("NEW_WITH_VTABLE needs descr");
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let descr = unsafe { op.descr_ref() }.expect("NEW_WITH_VTABLE needs descr");
         // virtualize.py `known_class = ConstInt(op.getdescr().get_vtable())`
         // — no null filter; ConstInt(0) flows downstream as the
         // known_class. info.py ConstPtrInfo.get_known_class
@@ -383,7 +388,7 @@ impl OptVirtualize {
         // null as 'no known class' at read time".
         let known_class = descr.as_size_descr().map(|sd| sd.vtable() as i64);
         let vinfo = VirtualInfo {
-            descr,
+            descr: (*descr).clone(),
             known_class,
             ob_type_descr: None,
             fields: majit_ir::ptr_info::VirtualFieldList::new(),
@@ -401,8 +406,9 @@ impl OptVirtualize {
         op_rc: &majit_ir::OpRc,
         ctx: &mut OptContext,
     ) -> OptimizationResult {
-        let descr = op.getdescr().expect("NEW needs descr");
-        let vinfo = VirtualStructInfo::new(descr);
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let descr = unsafe { op.descr_ref() }.expect("NEW needs descr");
+        let vinfo = VirtualStructInfo::new((*descr).clone());
         let b = Operand::from_bound_op(op_rc);
         ctx.set_ptr_info(&b, PtrInfo::VirtualStruct(vinfo));
         OptimizationResult::Remove
@@ -421,7 +427,8 @@ impl OptVirtualize {
             // virtualize.py `if not info.reasonable_array_index(size):`
             // — defined at info.py with upper bound 150000.
             if crate::optimizeopt::info::reasonable_array_index(size) {
-                let descr = op.getdescr().expect("NEW_ARRAY needs descr");
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let descr = unsafe { op.descr_ref() }.expect("NEW_ARRAY needs descr");
                 // virtualize.py:30-32: arraydescr.is_array_of_structs()
                 let is_struct = descr
                     .as_array_descr()
@@ -441,7 +448,7 @@ impl OptVirtualize {
                         .map(|_| (0..lgt as u32).map(|j| (j, Operand::None)).collect())
                         .collect();
                     let vinfo = ArrayStructInfo {
-                        descr,
+                        descr: (*descr).clone(),
                         fielddescrs,
                         element_fields,
                         last_guard_pos: -1,
@@ -474,7 +481,7 @@ impl OptVirtualize {
                         vec![Operand::None; size as usize]
                     };
                     let vinfo = VirtualArrayInfo {
-                        descr,
+                        descr: (*descr).clone(),
                         clear,
                         items,
                         last_guard_pos: -1,
@@ -491,12 +498,13 @@ impl OptVirtualize {
         // pure-cache key so the reverse ARRAYLEN→size fold doesn't
         // collide across distinct array types.
         let array_box = Operand::from_bound_op(op_rc);
-        if let Some(descr) = op.getdescr() {
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        if let Some(descr) = unsafe { op.descr_ref() } {
             ctx.register_pure_from_args1_with_descr(
                 OpCode::ArraylenGc,
                 &array_box,
                 op.arg_ref(0),
-                descr,
+                (*descr).clone(),
             );
         } else {
             ctx.register_pure_from_args1(OpCode::ArraylenGc, &array_box, op.arg_ref(0));
@@ -522,9 +530,9 @@ impl OptVirtualize {
 
     fn optimize_setfield_gc(&self, op: &Op, ctx: &mut OptContext) -> OptimizationResult {
         let struct_box = ctx.resolve_operand_operand_opt(op.arg_ref(0));
-        let setfield_descr_arc = op
-            .getdescr()
-            .expect("optimize_setfield_gc: field op without FieldDescr");
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let setfield_descr_arc =
+            unsafe { op.descr_ref() }.expect("optimize_setfield_gc: field op without FieldDescr");
         let field_descr = setfield_descr_arc
             .as_field_descr()
             .expect("optimize_setfield_gc: field op without FieldDescr");
@@ -641,7 +649,7 @@ impl OptVirtualize {
                             // first and then preserves the real header write.
                             let covered = w_class_value_is_covered_by_alloc(
                                 &vinfo.descr,
-                                &setfield_descr_arc,
+                                &*setfield_descr_arc,
                                 value_as_constant.map(|value| Value::Ref(majit_ir::GcRef(value))),
                             );
                             return Some(if covered {
@@ -707,9 +715,9 @@ impl OptVirtualize {
         ctx: &mut OptContext,
     ) -> OptimizationResult {
         let struct_box = ctx.resolve_operand_operand_opt(op.arg_ref(0));
-        let field_descr_arc = op
-            .getdescr()
-            .expect("optimize_getfield_gc: field op without FieldDescr");
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let field_descr_arc =
+            unsafe { op.descr_ref() }.expect("optimize_getfield_gc: field op without FieldDescr");
         let field_descr = field_descr_arc
             .as_field_descr()
             .expect("optimize_getfield_gc: descr is not a FieldDescr");
@@ -934,9 +942,10 @@ impl OptVirtualize {
             // The vtable answers for the header word at offset 0.  `is_typeptr`
             // matches on the field's NAME, which `CPyObject.ob_type` also
             // carries at offset 24, so the offset decides which read this is.
-            let is_typeptr = op
-                .with_field_descr(|fd| fd.is_typeptr() && fd.offset() == 0)
-                .unwrap_or(false);
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let is_typeptr =
+                unsafe { op.with_field_descr(|fd| fd.is_typeptr() && fd.offset() == 0) }
+                    .unwrap_or(false);
             if field_val.is_none()
                 && matches!(op.opcode, majit_ir::OpCode::GetfieldGcI)
                 && is_typeptr
@@ -1131,8 +1140,8 @@ impl OptVirtualize {
         // field list by `fielddescr.get_index()`.  Strip the surrounding
         // `InteriorFieldDescr` first (`descr.py InteriorFieldDescr.
         // __init__` stores the inner `fielddescr`).
-        let field_idx = op
-            .getdescr()
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let field_idx = unsafe { op.descr_ref() }
             .and_then(|d| {
                 d.as_interior_field_descr()
                     .map(|ifd| parent_list_slot(ifd.field_descr()))
@@ -1181,8 +1190,8 @@ impl OptVirtualize {
         // `info.py setinteriorfield_virtual` indexes the per-element
         // field list by `fielddescr.get_index()`.  Same shape as the GET
         // counterpart — strip the outer `InteriorFieldDescr` first.
-        let field_idx = op
-            .getdescr()
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let field_idx = unsafe { op.descr_ref() }
             .and_then(|d| {
                 d.as_interior_field_descr()
                     .map(|ifd| parent_list_slot(ifd.field_descr()))
@@ -1303,14 +1312,15 @@ impl OptVirtualize {
                 let Some(lookup_offset) = base_offset.checked_add(offset) else {
                     return OptimizationResult::PassOn;
                 };
-                let Some(descr) = op.getdescr() else {
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let Some(descr) = (unsafe { op.descr_ref() }) else {
                     return OptimizationResult::PassOn;
                 };
                 let Some(ad) = descr.as_array_descr() else {
                     return OptimizationResult::PassOn;
                 };
                 // rawbuffer.py: read_value(offset, length, descr)
-                if let Ok(val_ref) = vinfo.read_value(lookup_offset, ad.item_size(), &descr) {
+                if let Ok(val_ref) = vinfo.read_value(lookup_offset, ad.item_size(), &*descr) {
                     let b_old = Operand::from_bound_op(op_rc);
                     let b_val = ctx.resolve_operand_operand(&val_ref);
                     ctx.make_equal_to(&b_old, &b_val);
@@ -1339,7 +1349,8 @@ impl OptVirtualize {
             let Some(store_offset) = base_offset.checked_add(offset) else {
                 return OptimizationResult::PassOn;
             };
-            let Some(descr) = op.getdescr() else {
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let Some(descr) = (unsafe { op.descr_ref() }) else {
                 return OptimizationResult::PassOn;
             };
             let Some(ad) = descr.as_array_descr() else {
@@ -1352,7 +1363,7 @@ impl OptVirtualize {
                 if let PtrInfo::VirtualRawBuffer(vinfo) = info {
                     Some(
                         vinfo
-                            .write_value(store_offset, item_size, descr.clone(), value_ref)
+                            .write_value(store_offset, item_size, (*descr).clone(), value_ref)
                             .is_ok(),
                     )
                 } else {
@@ -1405,7 +1416,8 @@ impl OptVirtualize {
         if let Some(index) = ctx
             .resolve_operand_operand_opt(op.arg_ref(1))
             .and_then(|b_| ctx.get_constant_int_box(&b_))
-            && let Some(descr) = op.getdescr()
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            && let Some(descr) = unsafe { op.descr_ref() }
             && let Some(ad) = descr.as_array_descr()
         {
             // resume.py:1544 / `materialize_virtual_from_rd` in
@@ -1466,7 +1478,7 @@ impl OptVirtualize {
                     // the upstream `except InvalidRawOperation:
                     // pass` arm — fall through to
                     // make_nonnull + emit.
-                    if let Ok(val_ref) = vinfo.read_value(lookup_offset, itemsize_u, &descr) {
+                    if let Ok(val_ref) = vinfo.read_value(lookup_offset, itemsize_u, &*descr) {
                         let b_old = Operand::from_bound_op(op_rc);
                         let b_val = ctx.resolve_operand_operand(&val_ref);
                         ctx.make_equal_to(&b_old, &b_val);
@@ -1508,7 +1520,8 @@ impl OptVirtualize {
         if let Some(index) = ctx
             .resolve_operand_operand_opt(op.arg_ref(1))
             .and_then(|b_| ctx.get_constant_int_box(&b_))
-            && let Some(descr) = op.getdescr()
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            && let Some(descr) = unsafe { op.descr_ref() }
             && let Some(ad) = descr.as_array_descr()
         {
             // resume.py:1544 / `materialize_virtual_from_rd` in
@@ -1559,7 +1572,7 @@ impl OptVirtualize {
                     if let PtrInfo::VirtualRawBuffer(vinfo) = info {
                         Some(
                             vinfo
-                                .write_value(store_offset, itemsize_u, descr.clone(), value_ref)
+                                .write_value(store_offset, itemsize_u, (*descr).clone(), value_ref)
                                 .is_ok(),
                         )
                     } else {
@@ -1605,7 +1618,8 @@ impl OptVirtualize {
         let vref_descr: DescrRef = self.vrefinfo.borrow().descr.clone();
 
         // virtualize.py: token = ResOperation(rop.FORCE_TOKEN, [])
-        let token_op = majit_ir::OpRc::new(Op::new(OpCode::ForceToken, &[]));
+        let token_op = majit_ir::OpRc::new_in(&ctx.arena, Op::new(OpCode::ForceToken, &[]));
+        ctx.arena.adopt_op(&token_op);
         if let Some(o) = opt.as_deref_mut() {
             if let Err(crate::optimize::InvalidLoop(reason)) =
                 o.send_extra_operation_after(ctx.current_pass_idx, &token_op, ctx)
@@ -1638,11 +1652,11 @@ impl OptVirtualize {
         // virtualize.py: newop = ResOperation(rop.NEW_WITH_VTABLE, [],
         // descr=vref_descr). It takes the VIRTUAL_REF's position, which
         // resolves to it through `op.set_forwarded(newop)`.
-        let newop = majit_ir::OpRc::new(Op::with_descr(
-            OpCode::NewWithVtable,
-            &[],
-            vref_descr.clone(),
-        ));
+        let newop = majit_ir::OpRc::new_in(
+            &ctx.arena,
+            Op::with_descr(OpCode::NewWithVtable, &[], vref_descr.clone()),
+        );
+        ctx.arena.adopt_op(&newop);
         newop.pos().set(op_rc.pos().get());
         let vinfo = VirtualInfo {
             descr: vref_descr,
@@ -1720,7 +1734,8 @@ impl OptVirtualize {
             let arg_obj = obj_box.clone();
             let set_forced = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_obj.clone()]);
             set_forced.setdescr(descr_forced);
-            let set_forced = OpRc::new(set_forced);
+            let set_forced = OpRc::new_in(&ctx.arena, set_forced);
+            ctx.arena.adopt_op(&set_forced);
             send_extra_operation_from(opt, &set_forced, ctx);
         }
 
@@ -1730,7 +1745,8 @@ impl OptVirtualize {
         let arg_null = Operand::const_(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL));
         let set_token = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_null.clone()]);
         set_token.setdescr(descr_virtual_token);
-        let set_token = OpRc::new(set_token);
+        let set_token = OpRc::new_in(&ctx.arena, set_token);
+        ctx.arena.adopt_op(&set_token);
         send_extra_operation_from(opt, &set_token, ctx);
 
         OptimizationResult::Remove
@@ -1978,8 +1994,8 @@ impl OptVirtualize {
             | OpCode::CallMayForceR
             | OpCode::CallMayForceF
             | OpCode::CallMayForceN => {
-                let __descr_arc_descr = op.getdescr();
-                if let Some(descr) = __descr_arc_descr.as_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(descr) = unsafe { op.descr_ref() }
                     && let Some(cd) = descr.as_call_descr()
                 {
                     let ei = cd.get_extra_info();
@@ -2031,8 +2047,8 @@ impl OptVirtualize {
             // virtualize.py: optimize_COND_CALL — if the call is
             // OS_JIT_FORCE_VIRTUALIZABLE and the target is virtual, remove.
             OpCode::CondCallN => {
-                let __descr_arc_descr = op.getdescr();
-                if let Some(descr) = __descr_arc_descr.as_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(descr) = unsafe { op.descr_ref() }
                     && let Some(cd) = descr.as_call_descr()
                 {
                     let ei = cd.get_extra_info();
@@ -2072,8 +2088,8 @@ impl OptVirtualize {
             // base Optimization.emit and only get virtual-arg forcing in the
             // standard force_box path.
             OpCode::CallN | OpCode::CallR | OpCode::CallI => {
-                let __descr_arc_descr = op.getdescr();
-                if let Some(descr) = __descr_arc_descr.as_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(descr) = unsafe { op.descr_ref() }
                     && let Some(cd) = descr.as_call_descr()
                 {
                     let ei = cd.get_extra_info();
@@ -4435,7 +4451,7 @@ mod tests {
         for &idx in int_slots {
             types[idx as usize] = Type::Int;
         }
-        let ops_rc = Optimizer::rebind_wrapped_trace_ops(ops);
+        let ops_rc = Optimizer::rebind_wrapped_trace_ops(ops, &opt.arena);
         let snapshots = seed_virtualize_guard_snapshots_rc(&ops_rc);
         opt.trace_inputargs = trace_inputargs_from_ops(&ops_rc, &types);
         opt.snapshot_boxes = snapshots;
@@ -4489,10 +4505,9 @@ mod tests {
 
         // One object per position: a producer's result box is what later
         // args / fail_args at that position carry (`TraceIterator._cache`).
-        let wrapped = Optimizer::rebind_wrapped_trace_ops(&owned);
+        let mut ctx = OptContext::new(owned.len());
+        let wrapped = Optimizer::rebind_wrapped_trace_ops(&owned, &ctx.arena);
         let snapshots = seed_virtualize_guard_snapshots_rc(&wrapped);
-
-        let mut ctx = OptContext::new(wrapped.len());
         ctx.snapshot_boxes = snapshots;
 
         let pass = OptVirtualize::new();

@@ -34,8 +34,8 @@ use majit_ir::InputArg;
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::operand::Operand;
 use majit_ir::{
-    AccumInfo, CallDescr, DescrRef, EffectInfo, FailDescr, GcRef, HandleFailClass, InputArgRc,
-    OopSpecIndex, Op, OpCode, OpRc, OpRef, OpTypeIndex, Type, Value,
+    AccumInfo, CallDescr, CompileArena, DescrRef, EffectInfo, FailDescr, GcRef, HandleFailClass,
+    InputArgRc, OopSpecIndex, Op, OpCode, OpRc, OpRef, OpTypeIndex, Type, Value,
 };
 
 /// `have_debug_prints` — true only inside a debug section the `MAJIT_LOG`
@@ -363,6 +363,7 @@ fn register_active_hooks(supports_guard_gc_type: bool) {
     majit_gc::set_active_alloc_nursery_collecting_typed_roots(Some(
         alloc_nursery_collecting_typed_roots_via_active_runtime,
     ));
+    majit_gc::set_active_collector_id(Some(collector_id_via_active_runtime));
     majit_gc::set_active_alloc_oldgen_typed(Some(alloc_oldgen_typed_via_active_runtime));
     majit_gc::set_active_alloc_young_nonmoving_typed(Some(
         alloc_young_nonmoving_typed_via_active_runtime,
@@ -1901,6 +1902,19 @@ fn id_or_identityhash_via_active_runtime(addr: usize) -> usize {
         return majit_gc::gc_sync::gc_op(|gc| gc.id_or_identityhash(addr));
     }
     addr
+}
+
+/// MiniMark id of this thread's box, or of the `gc_sync` singleton.
+/// Same lookup as the collecting alloc trampolines; 0 when neither is
+/// installed. Read-only so it can run while a box borrow is held.
+fn collector_id_via_active_runtime() -> u32 {
+    if let Some(id) = gc_box::with_reentrant_ref(|gc| gc.collector_id()) {
+        return id;
+    }
+    if majit_gc::gc_sync::is_initialized() {
+        return majit_gc::gc_sync::gc_query_reentrant(|g| g.collector_id());
+    }
+    0
 }
 
 fn gc_owns_object_via_active_runtime(addr: usize) -> bool {
@@ -9591,7 +9605,11 @@ fn renumber_bridge_ops(
 /// int/ref/float matching the argument. Those arguments were defined by ops
 /// the merge does not copy (or were the loop's inputargs), so they cannot
 /// keep their old raws. Each producer is minted once and shared.
-fn member_input_map(entry_args: &[Operand], next_raw: &mut u32) -> Vec<(Operand, Operand)> {
+fn member_input_map(
+    entry_args: &[Operand],
+    next_raw: &mut u32,
+    arena: &CompileArena,
+) -> Vec<(Operand, Operand)> {
     entry_args
         .iter()
         .map(|old| {
@@ -9601,7 +9619,7 @@ fn member_input_map(entry_args: &[Operand], next_raw: &mut u32) -> Vec<(Operand,
                 .expect("member entry argument is a typed value");
             let new_ref = OpRef::op_typed(*next_raw, tp);
             *next_raw = next_raw.saturating_add(1);
-            (old.clone(), Operand::bound_from_opref(new_ref))
+            (old.clone(), Operand::bound_from_opref_in(new_ref, arena))
         })
         .collect()
 }
@@ -10106,6 +10124,7 @@ fn append_bridge_tree(
 fn prepare_merged_recompile(
     token: &JitCellToken,
     source_fail_descr: &dyn FailDescr,
+    arena: &CompileArena,
 ) -> Option<(Vec<InputArgRc>, Vec<OpRc>, MergePlan)> {
     if token.is_invalidated() {
         return None;
@@ -10197,7 +10216,7 @@ fn prepare_merged_recompile(
         &mut spliced,
     )?;
     for member in &members {
-        let input_map = member_input_map(&member.entry_args, &mut next_raw);
+        let input_map = member_input_map(&member.entry_args, &mut next_raw, arena);
         let (renumbered, next) = renumber_ops(&member.ops, &input_map, next_raw);
         next_raw = next;
         let member_base = combined.len();
@@ -20942,7 +20961,10 @@ fn collect_guards(
             // set by the tracer and represent the caller's view of the return
             // type, which may differ from the op's inferred type (e.g. New
             // produces Ref but the value is treated as Int by the caller).
-            let types = if let Some(dt) = op.with_fail_descr(|fd| fd.fail_arg_types().to_vec()) {
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let types = if let Some(dt) =
+                unsafe { op.with_fail_descr(|fd| fd.fail_arg_types().to_vec()) }
+            {
                 if dt.len() == refs.len() {
                     dt
                 } else {
@@ -21595,7 +21617,9 @@ impl CraneliftBackend {
         token: &JitCellToken,
         source_fail_descr: &dyn FailDescr,
     ) {
-        let Some((inputargs, ops, plan)) = prepare_merged_recompile(token, source_fail_descr)
+        let arena = CompileArena::new();
+        let Some((inputargs, ops, plan)) =
+            prepare_merged_recompile(token, source_fail_descr, &arena)
         else {
             return;
         };
@@ -21605,6 +21629,9 @@ impl CraneliftBackend {
         else {
             return;
         };
+        // Keep `member_input_map` producers alive through `do_compile`.
+        // The merged `CompiledLoop` does not store those ops (`merge_source: None`).
+        let _keep_arena = arena;
         // `x86/assembler.py gcreftracers.append(tracer)` +
         // `gcreftracer.py llop.gc_writebarrier(tr)`, as `compile_loop` and
         // `compile_bridge` do: the new table may hold young references, so

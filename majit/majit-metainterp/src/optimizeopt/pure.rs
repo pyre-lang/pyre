@@ -781,7 +781,8 @@ impl OptPureState {
     }
 
     fn call_pure_can_raise(op: &Op) -> bool {
-        op.with_call_descr(|cd| cd.get_extra_info().check_can_raise(true))
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe { op.with_call_descr(|cd| cd.get_extra_info().check_can_raise(true)) }
             .unwrap_or(true)
     }
 
@@ -2538,16 +2539,19 @@ mod tests {
     fn pure_history_does_not_merge_distinct_unregistered_producers() {
         let mut ctx = OptContext::with_num_inputs(16, 0);
         let mut pass = OptPure::new();
-        let make_arg = || {
+        let mut keep = Vec::new();
+        let make_arg = |keep: &mut Vec<OpRc>| {
             let op = OpRc::new(Op::new(
                 OpCode::SameAsI,
                 &[Operand::const_from_value(Value::Int(7))],
             ));
             op.pos().set(OpRef::int_op(2));
-            Operand::from_bound_op(&op)
+            let operand = Operand::from_bound_op(&op);
+            keep.push(op);
+            operand
         };
-        let first = make_arg();
-        let different = make_arg();
+        let first = make_arg(&mut keep);
+        let different = make_arg(&mut keep);
         let op = OpRc::new(Op::new(OpCode::IntNeg, &[first]));
         op.pos().set(OpRef::int_op(4));
         pass.pure(&op, &op);
@@ -2592,6 +2596,12 @@ mod tests {
     #[test]
     fn commutative_lookup_resolves_each_stored_argument_once() {
         let mut recent = RecentPureOps::new(4);
+        let keep_result = OpRc::new(Op::new(
+            OpCode::SameAsI,
+            &[Operand::const_from_value(Value::Int(3))],
+        ));
+        keep_result.pos().set(OpRef::int_op(3));
+        let operand = Operand::from_bound_op(&keep_result);
         recent.insert(
             PureOpKey {
                 opcode: OpCode::IntAdd,
@@ -2601,14 +2611,7 @@ mod tests {
                 ],
                 descr_identity: None,
             },
-            {
-                let result = OpRc::new(Op::new(
-                    OpCode::SameAsI,
-                    &[Operand::const_from_value(Value::Int(3))],
-                ));
-                result.pos().set(OpRef::int_op(3));
-                Operand::from_bound_op(&result)
-            },
+            operand,
         );
         let resolved = std::cell::Cell::new(0);
         let result = recent.lookup2(
@@ -2627,6 +2630,7 @@ mod tests {
             Some((OpCode::IntAdd, OpRef::int_op(3)))
         );
         assert_eq!(resolved.get(), 2);
+        let _keep_result = keep_result;
     }
 
     #[test]

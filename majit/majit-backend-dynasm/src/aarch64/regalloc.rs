@@ -1999,7 +1999,8 @@ impl<'a> RegAlloc<'a> {
         // aarch64/opassembler.py:796-812 — choose the natural STR width
         // from the array item size.  A constant start permits aligned
         // runs of eight-byte STRs even for byte/halfword/word arrays.
-        let item_size = op.with_array_descr(|ad| ad.item_size() as i64).unwrap_or(8);
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let item_size = unsafe { op.with_array_descr(|ad| ad.item_size() as i64) }.unwrap_or(8);
         let item_size = if item_size & 1 != 0 {
             1
         } else if item_size & 2 != 0 {

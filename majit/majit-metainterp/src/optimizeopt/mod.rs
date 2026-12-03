@@ -45,7 +45,8 @@ use crate::optimizeopt::intutils::{IntBound, IntBoundMakeGuards};
 use crate::resume::SnapshotBox;
 use info::{EnsuredPtrInfo, PtrInfo};
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
+use std::rc::Rc;
 
 /// ConstPtr indexes created while an optimizer pass runs.
 ///
@@ -258,18 +259,21 @@ pub(crate) fn walk_live_op(op: &Op, visitor: &mut dyn FnMut(&mut GcRef)) {
     // guards still own the shared pool (resume.py ResumeDataVirtualAdder.finish).
     // Follow that owner here, including ResumeGuardCopiedDescr.prev, rather
     // than relying on the weak in-flight memo or the not-yet-published loop.
-    op.with_fail_descr(|fd| {
-        fd.visit_rd_numb(visitor);
-        if let Some(pool) = fd.rd_consts_pool() {
-            // SAFETY: this is the stop-the-world compile root walk. Update
-            // the shared holder so every guard reading the pool sees moves.
-            for constant in unsafe { pool.as_mut_vec_for_gc() } {
-                if let majit_ir::Const::Ref(gcref) = constant {
-                    visitor(gcref);
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    unsafe {
+        op.with_fail_descr(|fd| {
+            fd.visit_rd_numb(visitor);
+            if let Some(pool) = fd.rd_consts_pool() {
+                // Stop-the-world compile root walk: update the shared holder
+                // so every guard reading the pool sees moves.
+                for constant in pool.as_mut_vec_for_gc() {
+                    if let majit_ir::Const::Ref(gcref) = constant {
+                        visitor(gcref);
+                    }
                 }
             }
-        }
-    });
+        })
+    };
     // A folded const can sit on `_forwarded` before emit copies it into an arg.
     // `ForwardedSlot::borrow` copies the packed word; `walk_const_ptr_refs`
     // still traces the `SmallWide` index.
@@ -1621,6 +1625,10 @@ pub struct OptContext {
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
     pub jitdriver_sd: usize,
+    /// Per-compile keepalive (`opencoder.py TraceIterator` `cls()` boxes;
+    /// `compile.py compile_retrace` / `history.py TargetToken.short_preamble`
+    /// hold clones).
+    pub arena: Rc<CompileArena>,
     /// The output operation list being built.
     pub new_operations: Vec<majit_ir::OpRc>,
     /// Once the output buffer is drained, PtrInfo guard positions stamped
@@ -2675,6 +2683,7 @@ impl OptContext {
         OptContext {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            arena: CompileArena::new(),
             new_operations: Vec::with_capacity(estimated_ops),
             new_operations_drained: false,
             emitted_operations: indexmap::IndexSet::with_capacity_and_hasher(
@@ -2783,12 +2792,14 @@ impl OptContext {
         // `Forwarded::InputArg(_)` (`optimizer.py op.set_forwarded(newop)`).
         // Production traces own these via `TreeLoop.inputargs`; this
         // test-and-fallback helper has no upstream `TreeLoop`.
+        let arena = Rc::clone(&ctx.arena);
         ctx.inputargs = inputarg_types
             .iter()
             .enumerate()
             .map(|(i, &tp)| {
                 let inputarg =
                     majit_ir::InputArgRc::new(majit_ir::InputArg::from_type(tp, i as u32));
+                arena.adopt_inputarg(&inputarg);
                 Operand::from_bound_inputarg(&inputarg)
             })
             .collect();
@@ -2841,7 +2852,8 @@ impl OptContext {
             majit_ir::Type::Ref => OpCode::SameAsR,
             majit_ir::Type::Void => OpCode::Jump,
         };
-        let synthetic = OpRc::new(Op::new(opcode, &[]));
+        let synthetic = OpRc::new_in(&self.arena, Op::new(opcode, &[]));
+        self.arena.adopt_op(&synthetic);
         synthetic.pos().set(opref);
         self.live_synthetics_push(synthetic.clone());
         synthetic
@@ -2973,6 +2985,7 @@ impl OptContext {
         OptContext {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            arena: CompileArena::new(),
             new_operations: Vec::with_capacity(estimated_ops),
             new_operations_drained: false,
             emitted_operations: indexmap::IndexSet::with_capacity_and_hasher(
@@ -3086,7 +3099,9 @@ impl OptContext {
         optimizer: &mut Option<&mut optimizer::Optimizer>,
         op: Op,
     ) -> OpRef {
-        self.emit_for_force_rc_with(optimizer, majit_ir::OpRc::new(op))
+        let op_rc = majit_ir::OpRc::new_in(&self.arena, op);
+        self.arena.adopt_op(&op_rc);
+        self.emit_for_force_rc_with(optimizer, op_rc)
     }
 
     /// `vstring.py` `optstring.emit_extra(op)` — walks the passes after
@@ -3206,7 +3221,9 @@ impl OptContext {
             majit_ir::OpCode::Strlen
         };
         let arg1 = op.get_box_replacement(false);
-        let lengthop = majit_ir::OpRc::new(majit_ir::Op::new(strlen_opcode, &[arg1]));
+        let lengthop =
+            majit_ir::OpRc::new_in(&self.arena, majit_ir::Op::new(strlen_opcode, &[arg1]));
+        self.arena.adopt_op(&lengthop);
         let result = Operand::from_bound_op(&lengthop);
         // vstring.py StrPtrInfo.getstrlen: `lengthop.set_forwarded(self.getlenbound(mode))`
         // then `self.lgtop = lengthop` before `string_optimizer.emit_extra(lengthop)`.
@@ -3573,7 +3590,8 @@ impl OptContext {
         // a new `ResOperation`; pass-through of an existing box is
         // `emit_rc`. `adopt_live_synthetic` / `link_replaced_producer`
         // forward the old box (`optimizer.py replace_op_with`).
-        let op_rc = OpRc::new(op);
+        let op_rc = OpRc::new_in(&self.arena, op);
+        self.arena.adopt_op(&op_rc);
         // Catch up any `reserve_virtual_box` stand-in minted for this
         // position ahead of emit. `resoperation.py AbstractResOpOrInputArg
         // _forwarded` lives on the operation object; `adopt_live_synthetic`
@@ -3641,12 +3659,14 @@ impl OptContext {
                 // res operand; the produce loop looks the same box up via
                 // `produced_short_op(&self.res)`.
                 let res = Operand::from_bound_op(&entry.op);
+                let preamble_op = OpRc::new_in(&self.arena, (*entry.op).clone());
+                self.arena.adopt_op(&preamble_op);
                 (
                     res.clone(),
                     crate::optimizeopt::shortpreamble::ProducedShortOp {
                         kind: entry.kind.clone(),
                         res,
-                        preamble_op: OpRc::new((*entry.op).clone()),
+                        preamble_op,
                         source_op: entry.source_op.clone().unwrap_or_else(|| entry.op.clone()),
                         invented_name: entry.invented_name,
                         same_as_source: entry.same_as_source.clone(),
@@ -3861,7 +3881,8 @@ impl OptContext {
                     if let Some(d) = produced_op.preamble_op.getdescr() {
                         op.setdescr(d);
                     }
-                    let preamble_op = OpRc::new(op);
+                    let preamble_op = OpRc::new_in(&self.arena, op);
+                    self.arena.adopt_op(&preamble_op);
                     let res = Operand::from_bound_op(&preamble_op);
                     let new_pop = ProducedShortOp {
                         kind: PreambleOpKind::Pure,
@@ -3907,7 +3928,8 @@ impl OptContext {
                             let op = Op::new(opcode, &[obj_b]);
                             op.pos().set(produced_op.preamble_op.pos().get());
                             op.setdescr(descr);
-                            let preamble_op = OpRc::new(op);
+                            let preamble_op = OpRc::new_in(&self.arena, op);
+                            self.arena.adopt_op(&preamble_op);
                             let res = Operand::from_bound_op(&preamble_op);
                             ProducedShortOp {
                                 kind: PreambleOpKind::Heap,
@@ -3936,7 +3958,8 @@ impl OptContext {
                             let op = Op::new(opcode, &[obj_b, index_b]);
                             op.pos().set(produced_op.preamble_op.pos().get());
                             op.setdescr(descr);
-                            let preamble_op = OpRc::new(op);
+                            let preamble_op = OpRc::new_in(&self.arena, op);
+                            self.arena.adopt_op(&preamble_op);
                             let res = Operand::from_bound_op(&preamble_op);
                             ProducedShortOp {
                                 kind: PreambleOpKind::Heap,
@@ -3983,7 +4006,8 @@ impl OptContext {
                         Some(&resolved_arg_boxes),
                         None,
                     );
-                    let preamble_op = OpRc::new(op);
+                    let preamble_op = OpRc::new_in(&self.arena, op);
+                    self.arena.adopt_op(&preamble_op);
                     let res = Operand::from_bound_op(&preamble_op);
                     let new_pop = ProducedShortOp {
                         kind: PreambleOpKind::LoopInvariant,
@@ -4234,6 +4258,7 @@ impl OptContext {
         // info.py FloatConstInfo.make_guards / ConstPtrInfo path —
         // single-value info classes emit a GUARD_VALUE that pins `op` to
         // the recorded constant.
+        let arena = Rc::clone(&self.arena);
         let emit_const_guard = |arg: &Operand, value: &Value, guards: &mut Vec<majit_ir::OpRc>| {
             // history.py Const{Int,Float,Ptr}.value inline — GUARD_VALUE
             // second operand is the inline-Const directly.
@@ -4242,10 +4267,9 @@ impl OptContext {
                 "emit_const_guard: ConstVoid not allowed"
             );
             let c = Operand::const_from_value(*value);
-            guards.push(majit_ir::OpRc::new(Op::new(
-                OpCode::GuardValue,
-                &[arg.clone(), c],
-            )));
+            let rc = majit_ir::OpRc::new_in(&arena, Op::new(OpCode::GuardValue, &[arg.clone(), c]));
+            arena.adopt_op(&rc);
+            guards.push(rc);
         };
         for entry in &arg_entries {
             match &entry.info {
@@ -4751,7 +4775,9 @@ impl OptContext {
             // inline on the OpRef; producer-side `make_constant` writes
             // inline-Const variants into `op.args` directly, so no
             // `loop_constants` snapshot is needed at this boundary.
-            builder.build_short_preamble_struct()
+            let mut sp = builder.build_short_preamble_struct();
+            sp.arena = Rc::clone(&self.arena);
+            sp
         })
     }
 
@@ -4774,7 +4800,9 @@ impl OptContext {
                 // along every production path and the builder's
                 // `known_constants` set picks up Const operands intrinsically
                 // via `OpRef::is_constant()`.
-                builder.build_short_preamble_struct()
+                let mut sp = builder.build_short_preamble_struct();
+                sp.arena = Rc::clone(&self.arena);
+                sp
             })
     }
 
@@ -4785,10 +4813,14 @@ impl OptContext {
                 builder
                     .extra_same_as()
                     .iter()
-                    .map(|op| ImportedShortAlias {
-                        result: Operand::from_bound_op(&OpRc::new(op.clone())),
-                        same_as_source: op.arg(0),
-                        same_as_opcode: op.opcode,
+                    .map(|op| {
+                        let rc = OpRc::new_in(&self.arena, op.clone());
+                        self.arena.adopt_op(&rc);
+                        ImportedShortAlias {
+                            result: Operand::from_bound_op(&rc),
+                            same_as_source: op.arg(0),
+                            same_as_opcode: op.opcode,
+                        }
                     })
                     .collect()
             })
@@ -6296,12 +6328,19 @@ impl OptContext {
         // `Optimizer::emit_guard_operation` once; the OptContext path is
         // limited to the standalone test entry.  Either way only fresh
         // descrs reach this function.
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let (is_resume_guard, descr_kind, descr_copied) = unsafe {
+            (
+                op.descr_ref().is_none_or(|d| d.is_resume_guard()),
+                op.descr_ref().map(|d| d.index()),
+                op.descr_ref().is_some_and(|d| d.is_resume_guard_copied()),
+            )
+        };
         assert!(
-            op.getdescr().is_none_or(|d| d.is_resume_guard()),
+            is_resume_guard,
             "optimizer.py `store_final_boxes_in_guard` expects \
              ResumeGuardDescr, got non-resume descr (kind={:?}, copied={})",
-            op.getdescr().map(|d| d.index()),
-            op.getdescr().is_some_and(|d| d.is_resume_guard_copied())
+            descr_kind, descr_copied
         );
 
         // resume.py `assert not storage.rd_numb` — finish() runs at
@@ -6675,7 +6714,8 @@ impl OptContext {
         // (`is_resume_at_position()`, `loop_version()`) survive
         // `store_final_boxes_in_guard` (compile.py:1035-1043, mirrored
         // in `pyjitpl.rs`'s `compile_bridge` `is_resume_at_position()`).
-        match op.getdescr() {
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        match unsafe { op.descr_ref() } {
             Some(existing) => {
                 if let Some(fd) = existing.as_fail_descr() {
                     fd.set_fail_arg_types(new_types);
@@ -6725,8 +6765,10 @@ impl OptContext {
         } else {
             Some(pending_setfields)
         };
-        let __descr_arc = op.getdescr();
-        if let Some(fd) = __descr_arc.as_ref().and_then(|d| d.as_fail_descr()) {
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        if let Some(d) = unsafe { op.descr_ref() }
+            && let Some(fd) = d.as_fail_descr()
+        {
             // pyjitpl.py `initialize_state_from_guard_failure` receives
             // `inputargs_and_holes` and returns only its non-None boxes.
             // Keep that distinction on the ResumeGuardDescr before handing
@@ -8403,9 +8445,9 @@ impl OptContext {
             a0.const_value().is_some().then(|| a0.clone())
         });
         if let Some(arg0) = const_arg0 {
-            let parent_descr = op
-                .with_field_descr(|fd| fd.get_parent_descr().cloned())
-                .flatten();
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let parent_descr =
+                unsafe { op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
             if let Some(info) = self.get_const_info_mut_box(&arg0, parent_descr.clone()) {
                 if let Some(parent) = parent_descr {
                     info.init_fields(parent, field_idx as usize);
@@ -8425,15 +8467,16 @@ impl OptContext {
         // that owns a listed class word records it from
         // `virtualize.rs optimize_setfield_gc`, which reads the slot off the
         // layout; nothing is lost by declining here.
-        let is_header_word = op
-            .with_field_descr(|fd| fd.is_typeptr() || fd.is_w_class())
-            .unwrap_or(false);
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let is_header_word =
+            unsafe { op.with_field_descr(|fd| fd.is_typeptr() || fd.is_w_class()) }
+                .unwrap_or(false);
         // info.py AbstractStructPtrInfo.setfield: mutate `_fields`
         // in the PtrInfo object stored in the operand's `_forwarded` slot.
         // PyPy has the same single-object behavior via `box._forwarded`.
-        let parent_descr = op
-            .with_field_descr(|fd| fd.get_parent_descr().cloned())
-            .flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let parent_descr =
+            unsafe { op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
         self.with_ensured_ptr_info_arg0(op, |mut handle| {
             if let Some(mut pi) = handle.as_mut() {
                 if is_header_word && pi.is_virtual() {
@@ -9805,10 +9848,10 @@ mod boxref_forwarding_tests {
     // operand-path helpers `is_virtual` / `is_nonnull` read the same
     // `_forwarded` slot that PyPy's getptrinfo() inspects.
 
-    fn ctx_with_one_ref_box() -> (OptContext, Operand) {
+    fn ctx_with_one_ref_box() -> (OptContext, Operand, InputArgRc) {
         let ctx = OptContext::with_num_inputs_and_start_pos(0, 1, 0, 1);
-        let (b, _ia) = bound_inputarg_operand(Type::Ref, 0);
-        (ctx, b)
+        let (b, ia) = bound_inputarg_operand(Type::Ref, 0);
+        (ctx, b, ia)
     }
 
     #[derive(Debug)]
@@ -9817,7 +9860,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtual_matches_legacy_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         let info = PtrInfo::Virtual(crate::optimizeopt::info::VirtualInfo {
             descr: std::sync::Arc::new(DummySizeDescr),
             known_class: None,
@@ -9833,20 +9876,20 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtual_returns_false_for_nonnull_only() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(!ctx.is_virtual(&b));
     }
 
     #[test]
     fn h3_2c_is_virtual_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.is_virtual(&b));
     }
 
     #[test]
     fn h3_2c_is_nonnull_matches_set_info() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(ctx.peek_ptr_info(&b).is_some_and(|i| i.is_nonnull()));
         assert!(ctx.is_nonnull(&b));
@@ -9854,7 +9897,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_nonnull_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.is_nonnull(&b));
     }
 
@@ -9866,7 +9909,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_last_guard_pos_matches_legacy_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 5 });
         assert_eq!(ctx.last_guard_pos(&b), Some(5));
         assert_eq!(
@@ -9877,7 +9920,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn drained_operations_invalidate_recorded_guard_positions() {
-        let (mut ctx, b) = ctx_with_one_ref_box();
+        let (mut ctx, b, _ia) = ctx_with_one_ref_box();
         let guard = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&b)));
         ctx.push_new_operation(guard);
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
@@ -9893,13 +9936,13 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_last_guard_pos_returns_none_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(ctx.last_guard_pos(&b).is_none());
     }
 
     #[test]
     fn h3_2c_last_guard_pos_returns_none_when_no_recorded_guard() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         // info.py last_guard_pos == -1 → get_last_guard_pos returns None.
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(ctx.last_guard_pos(&b).is_none());
@@ -9907,7 +9950,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtualizable_via_box_matches_legacy_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(
             &b,
             PtrInfo::Virtualizable(crate::optimizeopt::info::VirtualizableFieldState {
@@ -9927,20 +9970,20 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtualizable_returns_false_for_nonnull_only() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(!ctx.is_virtualizable(&b));
     }
 
     #[test]
     fn h3_2c_is_virtualizable_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.is_virtualizable(&b));
     }
 
     #[test]
     fn h3_2c_has_ptr_info_matches_set_info() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(ctx.has_ptr_info(&b));
         assert!(ctx.peek_ptr_info(&b).is_some());
@@ -9948,13 +9991,13 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_has_ptr_info_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.has_ptr_info(&b));
     }
 
     #[test]
     fn h3_2c_peek_ptr_info_returns_set_info() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 5 });
         let via_box = ctx.peek_ptr_info(&b).expect("box clone");
         assert!(matches!(via_box, PtrInfo::NonNull { last_guard_pos: 5 }));
@@ -9962,7 +10005,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_peek_ptr_info_returns_none_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(ctx.peek_ptr_info(&b).is_none());
     }
 
@@ -9973,7 +10016,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_with_ptr_info_mut_mirrors_after_mutation_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
         // Pre-condition: operand snapshot matches legacy at pos 0.
         assert_eq!(ctx.last_guard_pos(&b), Some(0));
@@ -9995,7 +10038,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_with_ptr_info_mut_returns_none_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         // No PtrInfo installed at OpRef(0).
         let invoked = std::cell::Cell::new(false);
         let result = ctx.with_ptr_info_mut(&b, |_info| {
@@ -10011,7 +10054,7 @@ mod boxref_forwarding_tests {
     /// mutations — Python `is`-equivalent semantics for non-ConstPtrInfo.
     #[test]
     fn ptr_info_handle_live_identity_propagates_mutation() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
         let h1 = ctx
             .getptrinfo_handle(&b)
@@ -10042,7 +10085,7 @@ mod boxref_forwarding_tests {
     fn with_ptrinfo_constant_live_none() {
         use majit_ir::GcRef;
 
-        let (ctx, live) = ctx_with_one_ref_box();
+        let (ctx, live, _ia) = ctx_with_one_ref_box();
         let constant = Operand::const_from_value(Value::Ref(GcRef(0x1000)));
         ctx.with_ptrinfo(&constant, |info| {
             assert!(matches!(info, Some(PtrInfo::Constant(g)) if g.0 == 0x1000));
@@ -10065,7 +10108,7 @@ mod boxref_forwarding_tests {
     /// A nested exclusive borrow of the same live cell panics (`RefCell`).
     #[test]
     fn with_ptrinfo_rejects_nested_mutable_borrow() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.with_ptrinfo(&b, |_info| {
@@ -10082,7 +10125,7 @@ mod boxref_forwarding_tests {
     /// `_forwarded` write is allowed.
     #[test]
     fn with_ptrinfo_allows_forwarded_change_after_callback() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 1 });
         ctx.with_ptrinfo(&b, |_| ());
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 9 });

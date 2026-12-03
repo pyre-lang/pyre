@@ -126,7 +126,8 @@ pub const MALLOC_NURSERY_CLOBBER: [RegLoc; 2] = [ECX, EDX];
 pub const MALLOC_NURSERY_RESULT: RegLoc = ECX;
 
 fn is_threadlocalref_get_call(op: &Op) -> bool {
-    op.with_call_descr(|cd| cd.get_extra_info().oopspecindex)
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    (unsafe { op.with_call_descr(|cd| cd.get_extra_info().oopspecindex) })
         == Some(majit_ir::OopSpecIndex::ThreadlocalrefGet)
 }
 
@@ -335,8 +336,8 @@ impl<'a> RegAlloc<'a> {
         i: usize,
         asm: &mut dyn RegAllocAssembler,
     ) {
-        let baseofs = op
-            .with_array_descr(|ad| ad.base_size() as i64)
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let baseofs = unsafe { op.with_array_descr(|ad| ad.base_size() as i64) }
             .expect("ZERO_ARRAY needs an ArrayDescr");
         let mut length_box = args[2].clone();
 
@@ -1387,9 +1388,10 @@ impl<'a> RegAlloc<'a> {
         asm: &mut dyn RegAllocAssembler,
     ) {
         let offset = self.const_value(&args[1]);
-        let (size, sign) = op
-            .with_call_descr(|cd| (cd.result_size(), cd.is_result_signed()))
-            .expect("OS_THREADLOCALREF_GET carries a CallDescr");
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let (size, sign) =
+            unsafe { op.with_call_descr(|cd| (cd.result_size(), cd.is_result_signed())) }
+                .expect("OS_THREADLOCALREF_GET carries a CallDescr");
         let resloc = Loc::Reg(self.force_allocate_reg(dst, Type::Int, &[], None, false));
         self.perform(
             i,

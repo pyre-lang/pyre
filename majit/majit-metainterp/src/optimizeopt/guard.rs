@@ -10,7 +10,7 @@
 //! ISNULL) lives in `OptRewrite` (`rewrite.rs`) and `OptIntBounds`
 //! (`intbounds.rs`), folding via box-attached `getptrinfo`/`getintbound` +
 //! `make_constant` — `rewrite.py` `optimize_GUARD_*`.
-use majit_ir::{Op, OpCode, OpRef};
+use majit_ir::{CompileArena, Op, OpCode, OpRef};
 
 use crate::optimizeopt::OptContext;
 use crate::optimizeopt::dependency::IndexVar;
@@ -160,6 +160,7 @@ impl Guard {
         renamer: &mut indexmap::IndexMap<OpRef, OpRef>,
         next_const_pos: &mut u32,
         const_values: &mut indexmap::IndexMap<OpRef, i64>,
+        arena: &CompileArena,
     ) -> OpRef {
         if var.is_identity() {
             return var.var;
@@ -170,12 +171,15 @@ impl Guard {
         // it redundant for new consumers.
         let ncp = next_const_pos;
         let cv = const_values;
-        let ops = var.get_operations(|value| {
-            let cref = OpRef::const_int(value);
-            *ncp += 1;
-            cv.insert(cref, value);
-            cref
-        });
+        let ops = var.get_operations(
+            |value| {
+                let cref = OpRef::const_int(value);
+                *ncp += 1;
+                cv.insert(cref, value);
+                cref
+            },
+            arena,
+        );
         let mut last = var.var;
         for op in ops {
             last = op.pos().get();
@@ -201,6 +205,7 @@ impl Guard {
         renamer: &mut indexmap::IndexMap<OpRef, OpRef>,
         next_const_pos: &mut u32,
         const_values: &mut indexmap::IndexMap<OpRef, i64>,
+        arena: &CompileArena,
     ) -> Option<Op> {
         if self.op.opcode != other.op.opcode {
             return None;
@@ -221,6 +226,7 @@ impl Guard {
             renamer,
             next_const_pos,
             const_values,
+            arena,
         );
         let other_rhs = Self::emit_varops(
             &other.rhs,
@@ -229,6 +235,7 @@ impl Guard {
             renamer,
             next_const_pos,
             const_values,
+            arena,
         );
         // #175: GuardStrengthenOpt carries `Op` VALUES, not `OpRc` —
         // `operations_as_ops` (vector.rs) deep-clones each producer and
@@ -243,8 +250,8 @@ impl Guard {
         let compare = Op::new(
             opnum,
             &[
-                majit_ir::operand::Operand::bound_from_opref(box_rhs),
-                majit_ir::operand::Operand::bound_from_opref(other_rhs),
+                majit_ir::operand::Operand::bound_from_opref_in(box_rhs, arena),
+                majit_ir::operand::Operand::bound_from_opref_in(other_rhs, arena),
             ],
         );
         new_ops.push(compare.clone());
@@ -263,8 +270,9 @@ impl Guard {
         let fresh_descr = crate::compile::make_compile_loop_version_descr_from(&self.op);
         let guard_op = Op::new(
             self.op.opcode,
-            &[majit_ir::operand::Operand::bound_from_opref(
+            &[majit_ir::operand::Operand::bound_from_opref_in(
                 compare.pos().get(),
+                arena,
             )],
         );
         guard_op.setdescr(fresh_descr);
@@ -278,7 +286,7 @@ impl Guard {
         guard_op.setfailargs(
             label_args
                 .iter()
-                .map(|a| majit_ir::operand::Operand::bound_from_opref(*a))
+                .map(|a| majit_ir::operand::Operand::bound_from_opref_in(*a, arena))
                 .collect(),
         );
         // copy_all_attributes_from parity: compile.py copies
@@ -364,6 +372,7 @@ impl Guard {
         renamer: &mut indexmap::IndexMap<OpRef, OpRef>,
         next_const_pos: &mut u32,
         const_values: &mut indexmap::IndexMap<OpRef, i64>,
+        arena: &CompileArena,
     ) {
         // guard.py: lhs/rhs via emit_varops
         let lhs = Self::emit_varops(
@@ -373,6 +382,7 @@ impl Guard {
             renamer,
             next_const_pos,
             const_values,
+            arena,
         );
         let rhs = Self::emit_varops(
             &self.rhs,
@@ -381,21 +391,23 @@ impl Guard {
             renamer,
             next_const_pos,
             const_values,
+            arena,
         );
         // guard.py:138-140: cmp_op = ResOperation(opnum, [lhs, rhs])
         let cmp_op = Op::new(
             self.cmp_op.opcode,
             &[
-                majit_ir::operand::Operand::bound_from_opref(lhs),
-                majit_ir::operand::Operand::bound_from_opref(rhs),
+                majit_ir::operand::Operand::bound_from_opref_in(lhs, arena),
+                majit_ir::operand::Operand::bound_from_opref_in(rhs, arena),
             ],
         );
         new_ops.push(cmp_op.clone());
         // guard.py:142-144: guard = ResOperation(opnum, [cmp_op], descr)
         let guard = Op::new(
             self.op.opcode,
-            &[majit_ir::operand::Operand::bound_from_opref(
+            &[majit_ir::operand::Operand::bound_from_opref_in(
                 cmp_op.pos().get(),
+                arena,
             )],
         );
         if let Some(d) = self.op.getdescr() {
@@ -535,7 +547,7 @@ impl GuardStrengthenOpt {
     }
 
     /// guard.py: eliminate_guards(loop)
-    pub fn eliminate_guards(&mut self, ops: &[Op]) -> Vec<Op> {
+    pub fn eliminate_guards(&mut self, ops: &[Op], arena: &CompileArena) -> Vec<Op> {
         // guard.py:222: self.renamer = Renamer()
         self.renamer = indexmap::IndexMap::new();
         self._newoperations = Vec::with_capacity(ops.len());
@@ -560,6 +572,7 @@ impl GuardStrengthenOpt {
                                 &mut self.renamer,
                                 &mut self.next_const_pos,
                                 &mut self.const_values,
+                                arena,
                             );
                             continue;
                         }
@@ -567,7 +580,7 @@ impl GuardStrengthenOpt {
                 } else {
                     // guard.py: self.emit_operation(op)
                     let mut renamed = op.clone();
-                    self.rename_op(&mut renamed);
+                    self.rename_op(&mut renamed, arena);
                     self._newoperations.push(renamed);
                     continue;
                 }
@@ -579,18 +592,22 @@ impl GuardStrengthenOpt {
             {
                 let ncp = &mut self.next_const_pos;
                 let cv = &mut self.const_values;
-                let result = index_var.emit_operations(&mut self._newoperations, |value| {
-                    let cref = OpRef::const_int(value);
-                    *ncp += 1;
-                    cv.insert(cref, value);
-                    cref
-                });
+                let result = index_var.emit_operations(
+                    &mut self._newoperations,
+                    |value| {
+                        let cref = OpRef::const_int(value);
+                        *ncp += 1;
+                        cv.insert(cref, value);
+                        cref
+                    },
+                    arena,
+                );
                 self.renamer.insert(op.pos().get(), result);
                 continue;
             }
             // guard.py: self.emit_operation(op)
             let mut renamed = op.clone();
-            self.rename_op(&mut renamed);
+            self.rename_op(&mut renamed, arena);
             self._newoperations.push(renamed);
         }
         self.guards = guards;
@@ -613,9 +630,10 @@ impl GuardStrengthenOpt {
         info: &mut super::version::LoopVersionInfo,
         label_args: &[OpRef],
         user_code: bool,
+        arena: &CompileArena,
     ) -> (Vec<Op>, indexmap::IndexMap<OpRef, i64>) {
         self.collect_guard_information(ops);
-        let mut result = self.eliminate_guards(ops);
+        let mut result = self.eliminate_guards(ops, arena);
 
         // guard.py:257-266: track loop-version guards.
         assert!(
@@ -642,7 +660,7 @@ impl GuardStrengthenOpt {
 
         // guard.py:268-269
         if user_code {
-            let prefix = self.eliminate_array_bound_checks(&mut result, label_args, info);
+            let prefix = self.eliminate_array_bound_checks(&mut result, label_args, info, arena);
             if !prefix.is_empty() {
                 let mut combined = prefix;
                 combined.append(&mut result);
@@ -654,21 +672,24 @@ impl GuardStrengthenOpt {
     }
 
     /// renamer.py: rename(op) — apply renamer map to op args.
-    fn rename_op(&self, op: &mut Op) {
+    fn rename_op(&self, op: &mut Op, arena: &CompileArena) {
         for i in 0..op.num_args() {
             let arg = op.arg(i).to_opref();
             if let Some(&replacement) = self.renamer.get(&arg) {
                 // `renamer.py` carries box objects; the replacement is a
                 // producer position, so bind a synthetic producer carrying
                 // the same `pos` rather than minting a position-only operand.
-                op.setarg(i, majit_ir::operand::Operand::bound_from_opref(replacement));
+                op.setarg(
+                    i,
+                    majit_ir::operand::Operand::bound_from_opref_in(replacement, arena),
+                );
             }
         }
     }
 
     /// guard.py: emit_operation(op)
-    pub fn emit_operation(&mut self, mut op: Op) {
-        self.rename_op(&mut op);
+    pub fn emit_operation(&mut self, mut op: Op, arena: &CompileArena) {
+        self.rename_op(&mut op, arena);
         self._newoperations.push(op);
     }
 
@@ -699,6 +720,7 @@ impl GuardStrengthenOpt {
         ops: &mut Vec<Op>,
         label_args: &[OpRef],
         version_info: &mut super::version::LoopVersionInfo,
+        arena: &CompileArena,
     ) -> Vec<Op> {
         // guard.py:280
         version_info.mark();
@@ -724,6 +746,7 @@ impl GuardStrengthenOpt {
                     &mut self.renamer,
                     &mut self.next_const_pos,
                     &mut self.const_values,
+                    arena,
                 );
                 if let Some(tg) = transitive_guard {
                     // guard.py:293-294: version = info.snapshot(loop)

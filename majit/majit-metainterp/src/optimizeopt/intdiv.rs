@@ -5,7 +5,7 @@
 /// Replaces signed integer division by a constant with a sequence of
 /// UINT_MUL_HIGH + shift operations, avoiding the expensive `idiv` instruction.
 use majit_ir::operand::Operand;
-use majit_ir::{Const, Op, OpCode, OpRc};
+use majit_ir::{CompileArena, Const, Op, OpCode, OpRc};
 
 /// Compute magic numbers for division by constant `m`.
 ///
@@ -78,38 +78,63 @@ fn const_int(value: i64) -> Operand {
 ///   mul = UINT_MUL_HIGH(n, k)
 ///   result = UINT_RSHIFT(mul, i)
 /// ```
-pub fn division_operations(n_box: &Operand, m: i64, known_nonneg: bool) -> Vec<OpRc> {
+pub fn division_operations(
+    n_box: &Operand,
+    m: i64,
+    known_nonneg: bool,
+    arena: &CompileArena,
+) -> Vec<OpRc> {
     let (kk, ii) = magic_numbers(m);
 
     let sign = (!known_nonneg).then(|| {
-        let t_box = OpRc::new(Op::new(
-            OpCode::IntRshift,
-            &[n_box.clone(), const_int(i64::from(i64::BITS - 1))],
-        ));
-        let nt_box = OpRc::new(Op::new(
-            OpCode::IntXor,
-            &[n_box.clone(), Operand::from_bound_op(&t_box)],
-        ));
+        let t_box = OpRc::new_in(
+            arena,
+            Op::new(
+                OpCode::IntRshift,
+                &[n_box.clone(), const_int(i64::from(i64::BITS - 1))],
+            ),
+        );
+        arena.adopt_op(&t_box);
+        let nt_box = OpRc::new_in(
+            arena,
+            Op::new(
+                OpCode::IntXor,
+                &[n_box.clone(), Operand::from_bound_op(&t_box)],
+            ),
+        );
+        arena.adopt_op(&nt_box);
         (t_box, nt_box)
     });
     let nt = match &sign {
         Some((_, nt_box)) => Operand::from_bound_op(nt_box),
         None => n_box.clone(),
     };
-    let mul_box = OpRc::new(Op::new(OpCode::UintMulHigh, &[nt, const_int(kk as i64)]));
-    let sh_box = OpRc::new(Op::new(
-        OpCode::UintRshift,
-        &[Operand::from_bound_op(&mul_box), const_int(i64::from(ii))],
-    ));
+    let mul_box = OpRc::new_in(
+        arena,
+        Op::new(OpCode::UintMulHigh, &[nt, const_int(kk as i64)]),
+    );
+    arena.adopt_op(&mul_box);
+    let sh_box = OpRc::new_in(
+        arena,
+        Op::new(
+            OpCode::UintRshift,
+            &[Operand::from_bound_op(&mul_box), const_int(i64::from(ii))],
+        ),
+    );
+    arena.adopt_op(&sh_box);
     match sign {
         Some((t_box, nt_box)) => {
-            let final_box = OpRc::new(Op::new(
-                OpCode::IntXor,
-                &[
-                    Operand::from_bound_op(&sh_box),
-                    Operand::from_bound_op(&t_box),
-                ],
-            ));
+            let final_box = OpRc::new_in(
+                arena,
+                Op::new(
+                    OpCode::IntXor,
+                    &[
+                        Operand::from_bound_op(&sh_box),
+                        Operand::from_bound_op(&t_box),
+                    ],
+                ),
+            );
+            arena.adopt_op(&final_box);
             vec![t_box, nt_box, mul_box, sh_box, final_box]
         }
         None => vec![mul_box, sh_box],
@@ -118,14 +143,24 @@ pub fn division_operations(n_box: &Operand, m: i64, known_nonneg: bool) -> Vec<O
 
 /// intdiv.py `modulo_operations`: the operations computing
 /// `n - (n // m) * m`, not yet sent, the result last.
-pub fn modulo_operations(n_box: &Operand, m: i64, known_nonneg: bool) -> Vec<OpRc> {
-    let mut operations = division_operations(n_box, m, known_nonneg);
+pub fn modulo_operations(
+    n_box: &Operand,
+    m: i64,
+    known_nonneg: bool,
+    arena: &CompileArena,
+) -> Vec<OpRc> {
+    let mut operations = division_operations(n_box, m, known_nonneg, arena);
     let quotient = Operand::from_bound_op(operations.last().expect("a division emits operations"));
-    let mul_box = OpRc::new(Op::new(OpCode::IntMul, &[quotient, const_int(m)]));
-    let diff_box = OpRc::new(Op::new(
-        OpCode::IntSub,
-        &[n_box.clone(), Operand::from_bound_op(&mul_box)],
-    ));
+    let mul_box = OpRc::new_in(arena, Op::new(OpCode::IntMul, &[quotient, const_int(m)]));
+    arena.adopt_op(&mul_box);
+    let diff_box = OpRc::new_in(
+        arena,
+        Op::new(
+            OpCode::IntSub,
+            &[n_box.clone(), Operand::from_bound_op(&mul_box)],
+        ),
+    );
+    arena.adopt_op(&diff_box);
     operations.push(mul_box);
     operations.push(diff_box);
     operations
@@ -134,9 +169,10 @@ pub fn modulo_operations(n_box: &Operand, m: i64, known_nonneg: bool) -> Vec<OpR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use majit_ir::OpRef;
 
     fn input() -> Operand {
-        Operand::from_bound_op(&OpRc::new(Op::new(OpCode::SameAsI, &[])))
+        Operand::bound_from_opref(OpRef::int_op(0))
     }
 
     fn opcodes(operations: &[OpRc]) -> Vec<OpCode> {
@@ -228,7 +264,7 @@ mod tests {
     #[test]
     fn test_division_ops_emits_correct_sequence() {
         let n = input();
-        let operations = division_operations(&n, 7, false);
+        let operations = division_operations(&n, 7, false, &CompileArena::new());
         assert_eq!(
             opcodes(&operations),
             [
@@ -249,7 +285,7 @@ mod tests {
     #[test]
     fn test_division_ops_known_nonneg() {
         let n = input();
-        let operations = division_operations(&n, 7, true);
+        let operations = division_operations(&n, 7, true, &CompileArena::new());
         assert_eq!(
             opcodes(&operations),
             [OpCode::UintMulHigh, OpCode::UintRshift]
@@ -262,7 +298,7 @@ mod tests {
     #[test]
     fn test_modulo_ops_emits_correct_sequence() {
         let n = input();
-        let operations = modulo_operations(&n, 7, false);
+        let operations = modulo_operations(&n, 7, false, &CompileArena::new());
         assert_eq!(operations.len(), 7);
         assert_eq!(operations[5].opcode, OpCode::IntMul);
         assert_eq!(operations[6].opcode, OpCode::IntSub);
@@ -277,7 +313,7 @@ mod tests {
     #[test]
     fn test_modulo_ops_known_nonneg() {
         let n = input();
-        let operations = modulo_operations(&n, 7, true);
+        let operations = modulo_operations(&n, 7, true, &CompileArena::new());
         assert_eq!(
             opcodes(&operations),
             [

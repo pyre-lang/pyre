@@ -28,7 +28,7 @@ use crate::jump::RegallocMoves;
 use crate::regloc::*;
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::operand::Operand;
-use majit_ir::{InputArgRc, Op, OpCode, OpRc, OpRef, TempVar, Type};
+use majit_ir::{InputArgRc, Op, OpCode, OpRc, OpRef, TempVar, TempVarRc, Type};
 #[cfg(test)]
 use smallvec::SmallVec;
 
@@ -1170,13 +1170,17 @@ pub struct RegAlloc<'a> {
     /// `aarch64/regalloc.py`); pyre's flat-OpRef encoding needs a
     /// counter to feed the unique raw payload reservation.
     pub(crate) temp_var_counter: u32,
+    /// `regalloc.py TempVar()` objects; the GC keeps them upstream,
+    /// this list keeps them for the regalloc's lifetime.
+    pub(crate) temp_vars: Vec<TempVarRc>,
     /// `locs_for_fail`'s list, kept across guards so a guard does not
     /// allocate a fresh `Vec`.
     pub(crate) faillocs: Vec<Option<Loc>>,
 }
 
 pub(crate) fn is_math_sqrt_call(op: &Op) -> bool {
-    op.with_call_descr(|cd| cd.get_extra_info().oopspecindex)
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    (unsafe { op.with_call_descr(|cd| cd.get_extra_info().oopspecindex) })
         == Some(majit_ir::OopSpecIndex::MathSqrt)
 }
 
@@ -1200,6 +1204,7 @@ impl<'a> RegAlloc<'a> {
             final_jump_args: None,
             final_jump_op_position: -1,
             temp_var_counter: 0,
+            temp_vars: Vec::new(),
             faillocs: Vec::new(),
         }
     }
@@ -1214,7 +1219,10 @@ impl<'a> RegAlloc<'a> {
         let OpRef::TempVar(id) = OpRef::fresh_temp_var(counter) else {
             unreachable!("fresh_temp_var always returns OpRef::TempVar");
         };
-        Operand::temp_var(TempVar::new_rc(id))
+        let tv = TempVar::new_rc(id);
+        let operand = Operand::temp_var(&tv);
+        self.temp_vars.push(tv);
+        operand
     }
 
     /// rpython/jit/metainterp/history.py is_constant `box.type` parity.

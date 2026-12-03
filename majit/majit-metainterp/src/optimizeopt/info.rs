@@ -525,10 +525,15 @@ pub trait PtrInfoExt {
     /// optimizer; extras append at `Optimizer.emit`.
     fn force_box(&mut self, op: &Operand, ctx: &mut crate::optimizeopt::OptContext) -> Operand;
 
-    /// info.py: `_is_immutable_and_filled_with_constants`
-    /// — used by `force_box` to decide whether a virtual can be
-    /// constant-folded.
-    fn is_immutable_and_filled_with_constants(&self, ctx: &crate::optimizeopt::OptContext) -> bool;
+    /// info.py `_is_immutable_and_filled_with_constants(optimizer, memo=None)`.
+    /// `this` is the box whose `PtrInfo` is `self` — the memo is keyed on it
+    /// because `peek_ptr_info` hands out a copy of the info.
+    fn is_immutable_and_filled_with_constants(
+        &self,
+        ctx: &crate::optimizeopt::OptContext,
+        this: &Operand,
+        memo: Option<&mut Vec<Operand>>,
+    ) -> bool;
 }
 
 impl PtrInfoExt for PtrInfo {
@@ -625,10 +630,12 @@ impl PtrInfoExt for PtrInfo {
             // info.py: PtrInfo base — no-op
             PtrInfo::NonNull { .. } => {
                 // info.py: NonNullPtrInfo.make_guards
-                short.push(OpRc::new(Op::new(
-                    OpCode::GuardNonnull,
-                    std::slice::from_ref(&op_b),
-                )));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
+                ctx.arena.adopt_op(&rc);
+                short.push(rc);
             }
             PtrInfo::Instance(info) => {
                 // info.py InstancePtrInfo.make_guards line-by-line.
@@ -669,23 +676,34 @@ impl PtrInfoExt for PtrInfo {
                     // `cls_of_box()`.
                     let class_ref = alloc_const(Value::Int(cls));
                     if !ctx.remove_gctypeptr {
-                        short.push(OpRc::new(Op::new(
-                            OpCode::GuardNonnull,
-                            std::slice::from_ref(&op_b),
-                        )));
-                        short.push(OpRc::new(Op::new(
-                            OpCode::GuardIsObject,
-                            std::slice::from_ref(&op_b),
-                        )));
-                        short.push(OpRc::new(Op::new(
-                            OpCode::GuardClass,
-                            &[op_b.clone(), class_ref.clone()],
-                        )));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                        );
+                        ctx.arena.adopt_op(&rc);
+                        short.push(rc);
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardIsObject, std::slice::from_ref(&op_b)),
+                        );
+                        ctx.arena.adopt_op(&rc);
+                        short.push(rc);
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardClass, &[op_b.clone(), class_ref.clone()]),
+                        );
+                        ctx.arena.adopt_op(&rc);
+                        short.push(rc);
                     } else {
-                        short.push(OpRc::new(Op::new(
-                            OpCode::GuardNonnullClass,
-                            &[op_b.clone(), class_ref.clone()],
-                        )));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(
+                                OpCode::GuardNonnullClass,
+                                &[op_b.clone(), class_ref.clone()],
+                            ),
+                        );
+                        ctx.arena.adopt_op(&rc);
+                        short.push(rc);
                     }
                 } else if let Some(descr) = &info.descr {
                     // info.py reads `self.descr.get_vtable()`
@@ -710,27 +728,35 @@ impl PtrInfoExt for PtrInfo {
                         )
                         .vtable() as i64;
                     let vtable_const = alloc_const(Value::Int(vtable));
-                    short.push(OpRc::new(Op::new(
-                        OpCode::GuardNonnull,
-                        std::slice::from_ref(&op_b),
-                    )));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                    );
+                    ctx.arena.adopt_op(&rc);
+                    short.push(rc);
                     if !ctx.remove_gctypeptr {
-                        short.push(OpRc::new(Op::new(
-                            OpCode::GuardIsObject,
-                            std::slice::from_ref(&op_b),
-                        )));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardIsObject, std::slice::from_ref(&op_b)),
+                        );
+                        ctx.arena.adopt_op(&rc);
+                        short.push(rc);
                     }
-                    short.push(OpRc::new(Op::new(
-                        OpCode::GuardSubclass,
-                        &[op_b.clone(), vtable_const.clone()],
-                    )));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardSubclass, &[op_b.clone(), vtable_const.clone()]),
+                    );
+                    ctx.arena.adopt_op(&rc);
+                    short.push(rc);
                 } else {
                     // info.py:353 fall-through with neither class nor
                     // descr — base NonNullPtrInfo.make_guards.
-                    short.push(OpRc::new(Op::new(
-                        OpCode::GuardNonnull,
-                        std::slice::from_ref(&op_b),
-                    )));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                    );
+                    ctx.arena.adopt_op(&rc);
+                    short.push(rc);
                 }
             }
             PtrInfo::Struct(info) => {
@@ -775,26 +801,32 @@ impl PtrInfoExt for PtrInfo {
                 } else {
                     None
                 };
-                short.push(OpRc::new(Op::new(
-                    OpCode::GuardNonnull,
-                    std::slice::from_ref(&op_b),
-                )));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
+                ctx.arena.adopt_op(&rc);
+                short.push(rc);
                 if let Some(type_id) = type_id {
                     let type_id = type_id as i64;
                     let type_id_const = alloc_const(Value::Int(type_id));
-                    short.push(OpRc::new(Op::new(
-                        OpCode::GuardGcType,
-                        &[op_b.clone(), type_id_const.clone()],
-                    )));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardGcType, &[op_b.clone(), type_id_const.clone()]),
+                    );
+                    ctx.arena.adopt_op(&rc);
+                    short.push(rc);
                 }
             }
             PtrInfo::Constant(gcref) => {
                 // info.py: ConstPtrInfo.make_guards
                 let c = alloc_const(Value::Ref(*gcref));
-                short.push(OpRc::new(Op::new(
-                    OpCode::GuardValue,
-                    &[op_b.clone(), c.clone()],
-                )));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardValue, &[op_b.clone(), c.clone()]),
+                );
+                ctx.arena.adopt_op(&rc);
+                short.push(rc);
             }
             PtrInfo::Array(info) => {
                 // info.py: ArrayPtrInfo.make_guards.
@@ -837,17 +869,21 @@ impl PtrInfoExt for PtrInfo {
                 } else {
                     None
                 };
-                short.push(OpRc::new(Op::new(
-                    OpCode::GuardNonnull,
-                    std::slice::from_ref(&op_b),
-                )));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
+                ctx.arena.adopt_op(&rc);
+                short.push(rc);
                 if let Some(type_id) = type_id {
                     let type_id = type_id as i64;
                     let type_id_const = alloc_const(Value::Int(type_id));
-                    short.push(OpRc::new(Op::new(
-                        OpCode::GuardGcType,
-                        &[op_b.clone(), type_id_const.clone()],
-                    )));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardGcType, &[op_b.clone(), type_id_const.clone()]),
+                    );
+                    ctx.arena.adopt_op(&rc);
+                    short.push(rc);
                 }
                 // Emit ARRAYLEN_GC + bound guards: pyre's ArrayPtrInfo.lenbound
                 // is a plain `IntBound`, not an `Option`, so the parity check
@@ -871,11 +907,15 @@ impl PtrInfoExt for PtrInfo {
                 // in memory there is no length any guard could establish.
                 let has_length = ad.len_descr().is_some();
                 if has_length && !info.lenbound.is_unbounded() {
-                    let lenop = OpRc::new(Op::with_descr(
-                        OpCode::ArraylenGc,
-                        std::slice::from_ref(&op_b),
-                        info.descr.clone(),
-                    ));
+                    let lenop = OpRc::new_in(
+                        &ctx.arena,
+                        Op::with_descr(
+                            OpCode::ArraylenGc,
+                            std::slice::from_ref(&op_b),
+                            info.descr.clone(),
+                        ),
+                    );
+                    ctx.arena.adopt_op(&lenop);
                     // ArrayPtrInfo.make_guards `lenop = ResOperation(
                     // ARRAYLEN_GC, [op])` followed by
                     // `lenbound.make_guards(lenop, ...)`: the `lenop` object
@@ -905,20 +945,25 @@ impl PtrInfoExt for PtrInfo {
                 let zero = alloc_const(Value::Int(0));
                 // `op = ResOperation(INT_EQ, [op, CONST_0])` is then the
                 // GUARD_FALSE arg itself.
-                let eq_op = OpRc::new(Op::new(OpCode::IntEq, &[op_b.clone(), zero]));
+                let eq_op = OpRc::new_in(&ctx.arena, Op::new(OpCode::IntEq, &[op_b.clone(), zero]));
+                ctx.arena.adopt_op(&eq_op);
                 eq_op.pos().set(ctx.alloc_op_position_typed(Type::Int));
                 short.push(eq_op.clone());
-                short.push(OpRc::new(Op::new(
-                    OpCode::GuardFalse,
-                    &[Operand::from_bound_op(&eq_op)],
-                )));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardFalse, &[Operand::from_bound_op(&eq_op)]),
+                );
+                ctx.arena.adopt_op(&rc);
+                short.push(rc);
             }
             PtrInfo::Str(sinfo) => {
                 // vstring.py: StrPtrInfo.make_guards
-                short.push(OpRc::new(Op::new(
-                    OpCode::GuardNonnull,
-                    std::slice::from_ref(&op_b),
-                )));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
+                ctx.arena.adopt_op(&rc);
+                short.push(rc);
                 if let Some(ref bound) = sinfo.lenbound
                     && bound.lower >= 1
                 {
@@ -931,7 +976,9 @@ impl PtrInfoExt for PtrInfo {
                     // [op])` is the box of `bound.make_guards(lenop, ...)`,
                     // which chains INT_GE/INT_LE/INT_AND →
                     // GUARD_TRUE/GUARD_VALUE pairs against it.
-                    let lenop = OpRc::new(Op::new(lenop_code, std::slice::from_ref(&op_b)));
+                    let lenop =
+                        OpRc::new_in(&ctx.arena, Op::new(lenop_code, std::slice::from_ref(&op_b)));
+                    ctx.arena.adopt_op(&lenop);
                     lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
                     short.push(lenop.clone());
                     bound.make_guards(&Operand::from_bound_op(&lenop), short, ctx);
@@ -1071,20 +1118,13 @@ impl PtrInfoExt for PtrInfo {
         force_box_emit(self, op, ctx, None)
     }
 
-    /// info.py: _is_immutable_and_filled_with_constants
-    ///
-    /// ```text
-    /// if not self.descr.is_immutable():
-    ///     return False
-    /// for op in self._fields:
-    ///     if op is None:
-    ///         return False     # uninitialized field
-    ///     ...
-    /// ```
-    ///
-    /// Check if this virtual is immutable and all fields are constants.
-    /// Used by force_box to determine if the virtual can be constant-folded.
-    fn is_immutable_and_filled_with_constants(&self, ctx: &crate::optimizeopt::OptContext) -> bool {
+    /// info.py `_is_immutable_and_filled_with_constants(optimizer, memo=None)`.
+    fn is_immutable_and_filled_with_constants(
+        &self,
+        ctx: &crate::optimizeopt::OptContext,
+        this: &Operand,
+        memo: Option<&mut Vec<Operand>>,
+    ) -> bool {
         let (fields, descr) = match self {
             PtrInfo::Virtual(v) => (&v.fields, &v.descr),
             PtrInfo::VirtualStruct(v) => (&v.fields, &v.descr),
@@ -1105,6 +1145,14 @@ impl PtrInfoExt for PtrInfo {
         if fields.len() != size_descr.all_fielddescrs().len() {
             return false;
         }
+        // info.py: `if memo is not None and self in memo: return True` — recursive case: assume yes.
+        if let Some(m) = memo.as_deref()
+            && m.iter().any(|b| b.same_box(this))
+        {
+            return true;
+        }
+        let mut memo = memo;
+        let mut own_memo: Vec<Operand> = Vec::new();
         for (_, val) in fields {
             let resolved_box = ctx.resolve_operand_operand_opt(val);
             if resolved_box
@@ -1112,24 +1160,21 @@ impl PtrInfoExt for PtrInfo {
                 .and_then(|cb| cb.const_value())
                 .is_none()
             {
-                // Check if it's a virtual that is also immutable+constant.
-                // info.py:282-303 threads a `memo` keyed on the receiver info
-                // (`if self in memo: return True`) to break recursion on a
-                // cyclic immutable virtual (A.field -> B, B.field -> A). pyre
-                // omits the memo: a JIT-created virtual cannot close such a
-                // cycle, since immutable fields are written by SETFIELD in
-                // construction order and the second box does not exist when the
-                // first is sealed. Convergence path if a prebuilt cyclic
-                // immutable virtual ever reaches here: thread a
-                // `memo: &mut Vec<Operand>` keyed on the receiver box (operand
-                // Rc-identity) mirroring info.py:282-284.
-                if let Some(info) = resolved_box.as_ref().and_then(|b| ctx.peek_ptr_info(b))
+                // info.py: recursive check on a virtual field.
+                if let Some(b) = resolved_box.as_ref()
+                    && let Some(info) = ctx.peek_ptr_info(b)
                     && info.is_virtual()
-                    && info.is_immutable_and_filled_with_constants(ctx)
                 {
-                    continue;
+                    if memo.is_none() {
+                        own_memo.push(this.clone());
+                        memo = Some(&mut own_memo);
+                    }
+                    if !info.is_immutable_and_filled_with_constants(ctx, b, memo.as_deref_mut()) {
+                        return false;
+                    }
+                } else {
+                    return false;
                 }
-                return false;
             }
         }
         true
@@ -1313,7 +1358,9 @@ fn force_box_emit(
         optimizer: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
         op: Op,
     ) -> majit_ir::OpRc {
-        emit_op_rc(ctx, optimizer, majit_ir::OpRc::new(op))
+        let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
+        ctx.arena.adopt_op(&rc);
+        emit_op_rc(ctx, optimizer, rc)
     }
     // info.py `AbstractVirtualPtrInfo.force_box`:
     //   op.set_forwarded(None)
@@ -1369,89 +1416,58 @@ fn force_box_emit(
     // sites don't need to re-borrow `self` while `vinfo` is borrowed.
     let cached_fielddescrs = self_.all_fielddescrs_from_descr();
 
-    // RPython info.py:140-145: immutable virtual filled with constants
-    // → constant fold to a compile-time constant pointer.
-    if self_.is_immutable_and_filled_with_constants(ctx) {
-        // info.py _force_elements_immutable: `subbox =
-        // optimizer.force_box(fld)` materializes EACH field — including a
-        // nested immutable virtual — into a Const before the parent's slots
-        // are written. `is_immutable_and_filled_with_constants` guarantees a
-        // non-Const field is itself an immutable virtual filled with
-        // constants, so `force_child` recurses through this same fold and
-        // const-folds it (no SETFIELD ops emitted). Run before borrowing
-        // `constant_fold_alloc` (force_child needs `&mut ctx`); a field that
-        // already resolves to a Const is left untouched.
-        // Should a nested field fail to const-fold (its own fold fell back to
-        // materialization), the parent's constant slot would be left
-        // uninitialized, so fold the parent only when every field is constant.
-        let mut can_fold_parent = true;
-        if ctx.constant_fold_alloc.is_some() {
-            let field_boxes: Vec<Operand> = match self_ {
-                PtrInfo::Virtual(v) => v.fields.iter().map(|(_, r)| r.clone()).collect(),
-                PtrInfo::VirtualStruct(v) => v.fields.iter().map(|(_, r)| r.clone()).collect(),
+    // info.py AbstractVirtualPtrInfo.force_box: an immutable virtual
+    // filled with constants constant-folds to a compile-time pointer.
+    // Order matches upstream: allocate the parent, forward the op to
+    // that constant and clear virtual, then force children and write.
+    if self_.is_immutable_and_filled_with_constants(ctx, op, None) {
+        let obj_size = match self_ {
+            PtrInfo::Virtual(v) => v.descr.as_size_descr().map(|sd| sd.size()).unwrap_or(0),
+            PtrInfo::VirtualStruct(v) => v.descr.as_size_descr().map(|sd| sd.size()).unwrap_or(0),
+            _ => 0,
+        };
+        if ctx.constant_fold_alloc.is_some() && obj_size > 0 {
+            let fields: Vec<(u32, Operand)> = match self_ {
+                PtrInfo::Virtual(v) => v.fields.iter().cloned().collect(),
+                PtrInfo::VirtualStruct(v) => v.fields.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            for fb in field_boxes {
-                if ctx
-                    .resolve_operand_operand_opt(&fb)
-                    .and_then(|b| b.const_value())
-                    .is_none()
-                {
-                    force_child(&fb, ctx, &mut optimizer);
-                    if ctx
-                        .resolve_operand_operand_opt(&fb)
-                        .and_then(|b| b.const_value())
-                        .is_none()
-                    {
-                        can_fold_parent = false;
+            let field_descrs = cached_fielddescrs.clone();
+            let ptr = ctx
+                .constant_fold_alloc
+                .as_ref()
+                .expect("constant_fold_alloc is_some")(obj_size);
+            if !ptr.is_null() {
+                let const_ref = GcRef(ptr.0);
+                // info.py AbstractVirtualPtrInfo.force_box:
+                // `op.set_forwarded(constptr)`; `self._is_virtual = False`.
+                ctx.make_constant_arg(op, Value::Ref(const_ref));
+                ctx.set_ptr_info(op, PtrInfo::Constant(const_ref));
+                // info.py AbstractStructPtrInfo._force_elements_immutable
+                for (field_idx, val_ref) in fields {
+                    let subbox = force_child(&val_ref, ctx, &mut optimizer);
+                    let value = subbox
+                        .const_value()
+                        .expect("child replacement is a constant");
+                    let fd = lookup_field_descr(&field_descrs, field_idx)
+                        .expect("immutable field has a field descriptor");
+                    let field_d = fd
+                        .as_field_descr()
+                        .expect("immutable field descriptor is a FieldDescr");
+                    let offset = field_d.offset();
+                    match value {
+                        Value::Int(v) => unsafe {
+                            let dest = (ptr.0 as *mut u8).add(offset) as *mut i64;
+                            *dest = v;
+                        },
+                        Value::Ref(r) => unsafe {
+                            let dest = (ptr.0 as *mut u8).add(offset) as *mut usize;
+                            *dest = r.0;
+                        },
+                        _ => {}
                     }
                 }
-            }
-        }
-        if let Some(alloc_fn) = ctx.constant_fold_alloc.as_ref().filter(|_| can_fold_parent) {
-            let field_descrs = &cached_fielddescrs;
-            let (descr, fields) = match self_ {
-                PtrInfo::Virtual(v) => (&v.descr, &v.fields),
-                PtrInfo::VirtualStruct(v) => (&v.descr, &v.fields),
-                _ => unreachable!(),
-            };
-            let obj_size = descr.as_size_descr().map(|sd| sd.size()).unwrap_or(0);
-            if obj_size > 0 {
-                let ptr = alloc_fn(obj_size);
-                if !ptr.is_null() {
-                    // info.py: _force_elements_immutable
-                    // Write constant field values directly to the allocated memory.
-                    for (field_idx, val_ref) in fields.iter() {
-                        let field_idx = *field_idx;
-                        if let Some(value) = ctx
-                            .resolve_operand_operand_opt(val_ref)
-                            .and_then(|cb| cb.const_value())
-                            && let Some(fd) = lookup_field_descr(field_descrs, field_idx)
-                            && let Some(field_d) = fd.as_field_descr()
-                        {
-                            let offset = field_d.offset();
-                            match value {
-                                Value::Int(v) => unsafe {
-                                    let dest = (ptr.0 as *mut u8).add(offset) as *mut i64;
-                                    *dest = v;
-                                },
-                                Value::Ref(r) => unsafe {
-                                    let dest = (ptr.0 as *mut u8).add(offset) as *mut usize;
-                                    *dest = r.0;
-                                },
-                                _ => {}
-                            }
-                        }
-                    }
-                    // info.py:142: op.set_forwarded(constptr) — write
-                    // unconditional. `set_ptr_info` on `op` walks the
-                    // chain to the just-installed Const target (where it
-                    // is a no-op per Const-box invariant).
-                    let const_ref = GcRef(ptr.0);
-                    ctx.make_constant_arg(op, Value::Ref(const_ref));
-                    ctx.set_ptr_info(op, PtrInfo::Constant(const_ref));
-                    return op.get_box_replacement(false);
-                }
+                return op.get_box_replacement(false);
             }
         }
         // No allocator or size unknown: fall through to normal force.
@@ -2177,6 +2193,116 @@ mod tests {
     }
 
     #[test]
+    fn immutable_virtual_cycle_is_filled_with_constants() {
+        let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Ref,
+            name: "f",
+        });
+        let mut size = SimpleSizeDescr::new(0, 8, 1);
+        size.is_immutable = true;
+        let descr: DescrRef = Arc::new(size.with_all_fielddescrs(vec![field]));
+
+        let mut info_a = PtrInfo::virtual_struct(descr.clone());
+        let mut info_b = PtrInfo::virtual_struct(descr);
+        let box_a = field_op(Type::Ref, 10);
+        let box_b = field_op(Type::Ref, 11);
+        info_a.setfield(0, box_b);
+        info_b.setfield(0, box_a);
+
+        let ctx = OptContext::new(8);
+        ctx.set_ptr_info(&box_a, info_a.clone());
+        ctx.set_ptr_info(&box_b, info_b);
+
+        assert!(info_a.is_immutable_and_filled_with_constants(&ctx, &box_a, None));
+    }
+
+    fn install_constant_fold_alloc(
+        ctx: &mut OptContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<Box<[u8]>>>> {
+        let allocs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let allocs_fn = std::rc::Rc::clone(&allocs);
+        ctx.constant_fold_alloc = Some(Box::new(move |size| {
+            let mut buf = vec![0u8; size.max(1)].into_boxed_slice();
+            let ptr = buf.as_mut_ptr() as usize;
+            allocs_fn.borrow_mut().push(buf);
+            GcRef(ptr)
+        }));
+        allocs
+    }
+
+    #[test]
+    fn immutable_virtual_cycle_force_box_terminates() {
+        let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Ref,
+            name: "f",
+        });
+        let mut size = SimpleSizeDescr::new(0, 8, 1);
+        size.is_immutable = true;
+        let descr: DescrRef = Arc::new(size.with_all_fielddescrs(vec![field]));
+
+        let mut info_a = PtrInfo::virtual_struct(descr.clone());
+        let mut info_b = PtrInfo::virtual_struct(descr);
+        let box_a = field_op(Type::Ref, 10);
+        let box_b = field_op(Type::Ref, 11);
+        info_a.setfield(0, box_b.clone());
+        info_b.setfield(0, box_a.clone());
+
+        let mut ctx = OptContext::new(8);
+        ctx.set_ptr_info(&box_a, info_a.clone());
+        ctx.set_ptr_info(&box_b, info_b);
+        let _allocs = install_constant_fold_alloc(&mut ctx);
+
+        let forced_a = info_a.force_box(&box_a, &mut ctx);
+        assert!(
+            forced_a.const_value().is_some(),
+            "forced cycle parent resolves to a constant"
+        );
+        assert!(
+            box_a.get_box_replacement(false).const_value().is_some(),
+            "box_a is a constant after force_box"
+        );
+        assert!(
+            box_b.get_box_replacement(false).const_value().is_some(),
+            "box_b is a constant after force_box"
+        );
+    }
+
+    #[test]
+    fn immutable_virtual_self_loop_force_box_terminates() {
+        let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Ref,
+            name: "f",
+        });
+        let mut size = SimpleSizeDescr::new(0, 8, 1);
+        size.is_immutable = true;
+        let descr: DescrRef = Arc::new(size.with_all_fielddescrs(vec![field]));
+
+        let mut info = PtrInfo::virtual_struct(descr);
+        let box_a = field_op(Type::Ref, 10);
+        info.setfield(0, box_a.clone());
+
+        let mut ctx = OptContext::new(8);
+        ctx.set_ptr_info(&box_a, info.clone());
+        let _allocs = install_constant_fold_alloc(&mut ctx);
+
+        let forced = info.force_box(&box_a, &mut ctx);
+        assert!(
+            forced.const_value().is_some(),
+            "forced self-loop resolves to a constant"
+        );
+        assert!(
+            box_a.get_box_replacement(false).const_value().is_some(),
+            "self-loop box is a constant after force_box"
+        );
+    }
+
+    #[test]
     fn make_guards_resolves_zero_stamped_layout_tids() {
         let key = 0xFFFF_FF00_0000_0042;
         let struct_tid = 71;
@@ -2424,7 +2550,7 @@ mod tests {
         }
     }
 
-    fn one_field_virtual_struct(ctx: &mut OptContext) -> Operand {
+    fn one_field_virtual_struct(ctx: &mut OptContext) -> (Operand, OpRc) {
         let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
             offset: 16,
             field_size: 8,
@@ -2441,7 +2567,7 @@ mod tests {
         let new_rc = OpRc::new(Op::with_descr(OpCode::New, &[], descr));
         let virtual_box = Operand::from_bound_op(&new_rc);
         ctx.set_ptr_info(&virtual_box, info);
-        virtual_box
+        (virtual_box, new_rc)
     }
 
     /// `AbstractVirtualPtrInfo.force_box`: the returned box is `getlastop`
@@ -2456,7 +2582,7 @@ mod tests {
         ctx.current_pass_idx = 0;
         ctx.in_final_emission = false;
         ctx.force_direct = false;
-        let virtual_box = one_field_virtual_struct(&mut ctx);
+        let (virtual_box, _new_rc) = one_field_virtual_struct(&mut ctx);
 
         let forced = opt.force_box(&virtual_box, &mut ctx);
 
@@ -2515,7 +2641,7 @@ mod tests {
         ctx.current_pass_idx = 0;
         ctx.in_final_emission = false;
         ctx.force_direct = false;
-        let virtual_box = one_field_virtual_struct(&mut ctx);
+        let (virtual_box, _new_rc) = one_field_virtual_struct(&mut ctx);
 
         let mut info = ctx.take_ptr_info(&virtual_box).unwrap();
         let forced = super::force_box_impl(&mut info, &virtual_box, &mut ctx, &mut opt);
@@ -2568,7 +2694,7 @@ mod tests {
         ctx.current_pass_idx = 0;
         ctx.in_final_emission = false;
         ctx.force_direct = false;
-        let virtual_box = one_field_virtual_struct(&mut ctx);
+        let (virtual_box, _new_rc) = one_field_virtual_struct(&mut ctx);
 
         let forced = opt.force_box(&virtual_box, &mut ctx);
 

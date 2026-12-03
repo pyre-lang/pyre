@@ -2260,7 +2260,7 @@ pub fn stack_almost_full() -> bool {
 /// that don't install the interpreter's stack-check layer).
 #[inline]
 pub fn criticalcode_start() {
-    if let Some(f) = crate::pyjitpl::host_hooks().criticalcode_start {
+    if let Some(f) = crate::pyjitpl::criticalcode_start_hook() {
         f();
     }
 }
@@ -2268,7 +2268,7 @@ pub fn criticalcode_start() {
 /// rpython/translator/c/src/stack.h:43 `LL_stack_criticalcode_stop`.
 #[inline]
 pub fn criticalcode_stop() {
-    if let Some(f) = crate::pyjitpl::host_hooks().criticalcode_stop {
+    if let Some(f) = crate::pyjitpl::criticalcode_stop_hook() {
         f();
     }
 }

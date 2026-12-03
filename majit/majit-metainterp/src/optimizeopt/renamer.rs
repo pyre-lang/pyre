@@ -3,8 +3,7 @@
 //! Mirrors RPython's `optimizeopt/renamer.py`.
 //! Used during loop unrolling to rename OpRefs from one iteration to the next.
 
-use majit_ir::resoperation::{Op, OpCode, OpRc};
-use majit_ir::{InputArg, InputArgRc, OpRef, Type};
+use majit_ir::{CompileArena, Op, OpRef};
 
 use indexmap::IndexMap;
 use majit_ir::operand::Operand;
@@ -80,33 +79,14 @@ impl Renamer {
     /// production analogue of the test fixtures' `rooted_resop_operand` /
     /// `rooted_inputarg_operand`: a real producer `Rc` is unavailable because the
     /// vectorizer's buffers hold `Op` values, not `OpRc`.
-    pub fn bound_box(&mut self, r: OpRef) -> Operand {
-        if r.is_none() || r.is_constant() {
-            return Operand::from_opref(r);
+    pub fn bound_box(&mut self, r: OpRef, arena: &CompileArena) -> Operand {
+        let b = Operand::bound_from_opref_in(r, arena);
+        if let Some(ia) = b.bound_inputarg() {
+            self.producer_roots.push(Box::new(ia));
+        } else if let Some(op) = b.bound_op() {
+            self.producer_roots.push(Box::new(op));
         }
-        let ty = r.ty().unwrap_or(Type::Void);
-        let pos = r.raw();
-        match r {
-            OpRef::InputArgInt(_) | OpRef::InputArgFloat(_) | OpRef::InputArgRef(_) => {
-                let ia = InputArgRc::new(InputArg::from_type(ty, pos));
-                let b = Operand::from_bound_inputarg(&ia);
-                self.producer_roots.push(Box::new(ia));
-                b
-            }
-            _ => {
-                let opcode = match ty {
-                    Type::Int => OpCode::SameAsI,
-                    Type::Float => OpCode::SameAsF,
-                    Type::Ref => OpCode::SameAsR,
-                    Type::Void => OpCode::Jump,
-                };
-                let op: OpRc = OpRc::new(Op::new(opcode, &[]));
-                op.pos().set(OpRef::op_typed(pos, ty));
-                let b = Operand::from_bound_op(&op);
-                self.producer_roots.push(Box::new(op));
-                b
-            }
-        }
+        b
     }
 
     /// renamer.py: start_renaming — register a mapping from `var` to
@@ -116,12 +96,12 @@ impl Renamer {
     /// [`Renamer::bound_box`]) so `rename` re-installs a BOUND operand. The
     /// `tovar.is_constant()` skip is kept (renamer.py): a constant in the
     /// rename target is never installed (constants are not allowed in failargs).
-    pub fn start_renaming(&mut self, var: OpRef, tovar: OpRef) {
+    pub fn start_renaming(&mut self, var: OpRef, tovar: OpRef, arena: &CompileArena) {
         // renamer.py: don't rename constants.
         if tovar.is_constant() {
             return;
         }
-        let bound = self.bound_box(tovar);
+        let bound = self.bound_box(tovar, arena);
         self.rename_map.insert(var, bound);
     }
 

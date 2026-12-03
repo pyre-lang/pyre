@@ -33,8 +33,9 @@
 /// into a `ShortPreamble` that is stored alongside the compiled loop.
 use indexmap::{IndexMap, IndexSet};
 use majit_ir::operand::Operand;
-use majit_ir::{GcRef, Op, OpCode, OpRc, OpRef};
+use majit_ir::{CompileArena, GcRef, Op, OpCode, OpRc, OpRef};
 use rustc_hash::FxBuildHasher;
+use std::rc::Rc;
 
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 type FxIndexSet<K> = IndexSet<K, FxBuildHasher>;
@@ -96,6 +97,8 @@ pub struct ShortPreamble {
     /// Used by inline_short_preamble to propagate PtrInfo to jump_args
     /// so guards added by use_box are eliminated as redundant.
     pub inputarg_infos: Vec<Option<crate::optimizeopt::info::PtrInfo>>,
+    /// Keepalive for `history.py TargetToken.short_preamble` boxes.
+    pub arena: Rc<CompileArena>,
 }
 
 impl ShortPreamble {
@@ -109,6 +112,7 @@ impl ShortPreamble {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         }
     }
 
@@ -120,6 +124,41 @@ impl ShortPreamble {
     /// Number of operations in the short preamble.
     pub fn len(&self) -> usize {
         self.ops.len()
+    }
+
+    /// Adopt the boxes this short preamble names into a dedicated arena.
+    ///
+    /// `unroll.py` `finalize_short_preamble` / `shortpreamble.py`
+    /// `ShortPreambleBuilder.build_short_preamble` keep only this graph on
+    /// the token; the short JUMP has no target descr. Entries own their
+    /// `Op` values. One level only: each non-constant arg / fail-arg of
+    /// those ops, the bound op / inputarg of `inputargs`,
+    /// `used_boxes`, and `jump_args`, and every box stored in
+    /// `inputarg_infos` (`PtrInfo::for_each_box`, including nested infos
+    /// those boxes carry). The arena holds the producers they name.
+    pub(crate) fn adopt_reachable(&mut self) {
+        self.arena = CompileArena::new();
+        for entry in &self.ops {
+            for arg in entry.op.args_slice() {
+                self.arena.adopt_operand(arg);
+            }
+            if let Some(fail_args) = entry.op.guard_fail_args() {
+                for arg in fail_args {
+                    self.arena.adopt_operand(arg);
+                }
+            }
+        }
+        for operand in self
+            .inputargs
+            .iter()
+            .chain(&self.used_boxes)
+            .chain(&self.jump_args)
+        {
+            self.arena.adopt_operand(operand);
+        }
+        for info in self.inputarg_infos.iter().flatten() {
+            self.arena.adopt_ptr_info(info);
+        }
     }
 
     pub fn walk_const_ptr_refs_mut(&mut self, visitor: &mut dyn FnMut(&mut GcRef)) {
@@ -279,6 +318,7 @@ impl CollectedShortPreambleBuilder {
             exported_state,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         }
     }
 }
@@ -432,12 +472,14 @@ impl PreambleOp {
             let fresh = ctx.alloc_op_position_typed(preamble_op.result_type());
             preamble_op.pos().set(fresh);
         }
+        let preamble_op = OpRc::new_in(&ctx.arena, preamble_op);
+        ctx.arena.adopt_op(&preamble_op);
         Some(ProducedShortOp {
             kind: self.kind.clone(),
             // shortpreamble.py/85/170 `ProducedShortOp(self, ...)` —
             // short_op.res is the original result box.
             res: self.res.clone(),
-            preamble_op: OpRc::new(preamble_op),
+            preamble_op,
             source_op: self.source_op.clone().unwrap_or_else(|| self.op.clone()),
             invented_name: self.invented_name,
             same_as_source: self.same_as_source.clone(),
@@ -728,6 +770,7 @@ impl ShortBoxes {
         // `short_inputarg_refs[i]` so the box stays bound.
         let pos = ctx.alloc_op_position_typed(arg_type).raw();
         let renamed_ia = majit_ir::InputArg::from_type_rc(arg_type, pos);
+        ctx.arena.adopt_inputarg(&renamed_ia);
         let renamed = Operand::from_bound_inputarg(&renamed_ia);
         // shortpreamble.py `self.potential_ops[box] = ShortInputArg(...)`
         // is a plain dict assignment, so for a box duplicated across the
@@ -757,6 +800,8 @@ impl ShortBoxes {
         // rename is applied at import, where `produce_arg` maps the entry to
         // its `short_inputargs` slot through `label_arg_idx`.
         same_as.pos().set(arg.to_opref());
+        let same_as = OpRc::new_in(&ctx.arena, same_as);
+        ctx.arena.adopt_op(&same_as);
         // shortpreamble.py `self.potential_ops[box] = ShortInputArg(...)`
         // — keyed by the label-arg Box itself.
         self.potential_ops.insert(
@@ -764,7 +809,7 @@ impl ShortBoxes {
             std::rc::Rc::new(PotentialShortOp::Preamble(PreambleOp {
                 source_op: None,
                 res: arg,
-                op: OpRc::new(same_as),
+                op: same_as,
                 kind: PreambleOpKind::InputArg,
                 label_arg_idx: Some(live_slot),
                 invented_name: false,
@@ -960,9 +1005,11 @@ impl ShortBoxes {
             // shortpreamble.py ProducedShortOp(short_op, preamble_op):
             // `short_op.res` is the Const; `copy_and_change` mints a
             // distinct preamble result box.
+            let preamble_op = OpRc::new_in(&ctx.arena, new_op);
+            ctx.arena.adopt_op(&preamble_op);
             short_boxes.push(ProducedShortOp {
                 res: short_op.res.clone(),
-                preamble_op: OpRc::new(new_op),
+                preamble_op,
                 source_op: short_op.source_op.unwrap_or_else(|| short_op.op.clone()),
                 kind: PreambleOpKind::Heap,
                 invented_name: false,
@@ -1240,6 +1287,7 @@ impl CollectedExtendedShortPreambleBuilder {
             exported_state,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         }
     }
 }
@@ -1610,9 +1658,9 @@ impl ProducedShortOp {
             preamble_op: replay_rc,
             same_as_source: self.same_as_source.clone(),
         };
-        let parent_descr = getfield_op
-            .with_field_descr(|fd| fd.get_parent_descr().cloned())
-            .flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let parent_descr =
+            unsafe { getfield_op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
         if let Some(info) = ctx.get_const_info_mut_box(&source_obj, parent_descr) {
             info.set_preamble_field(descr_idx, pop.clone());
         }
@@ -2045,6 +2093,10 @@ fn build_short_preamble_struct_from_ops(
     // table — `arg` IS the `Const` box, so `_map_args(mapping, args)`
     // (`unroll.py:364`) passes it through unchanged.
     let constants: majit_ir::ConstMap<majit_ir::Const> = majit_ir::ConstMap::default();
+    let arena = CompileArena::new();
+    for op in ops {
+        arena.adopt_op(op);
+    }
     ShortPreamble {
         ops: entries,
         inputargs: short_inputargs.to_vec(),
@@ -2053,6 +2105,7 @@ fn build_short_preamble_struct_from_ops(
         exported_state: None,
         constants,
         inputarg_infos: Vec::new(),
+        arena,
     }
 }
 
@@ -3169,6 +3222,7 @@ pub(crate) fn extract_short_preamble(peeled_ops: &[Op]) -> ShortPreamble {
         exported_state: None,
         constants: majit_ir::ConstMap::default(),
         inputarg_infos: Vec::new(),
+        arena: CompileArena::new(),
     }
 }
 
@@ -3972,7 +4026,8 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(21));
-        let heap_res = Operand::from_bound_op(&OpRc::new(heap.clone()));
+        let heap_rc = OpRc::new(heap.clone());
+        let heap_res = Operand::from_bound_op(&heap_rc);
         sb.add_heap_op(heap_res, heap);
         let produced = sb.produced_ops(&mut __ctx);
         // 3 ShortInputArgs (one per label arg) + the pure and heap ops.
@@ -4707,6 +4762,7 @@ mod tests {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         };
         let mut ctx = crate::optimizeopt::OptContext::new(128);
 
@@ -4772,14 +4828,16 @@ mod tests {
             EffectInfo::new(ExtraEffect::ElidableCannotRaise, OopSpecIndex::None),
         ));
         call.pos().set(OpRef::ref_op(72));
-        let call_res = Operand::from_bound_op(&OpRc::new(call.clone()));
+        let call_rc = OpRc::new(call.clone());
+        let call_res = Operand::from_bound_op(&call_rc);
         let getfield = Op::with_descr(
             OpCode::GetfieldGcR,
             &[call_res.clone()],
             majit_ir::make_field_descr(0, 8, Type::Ref, majit_ir::ArrayFlag::Pointer),
         );
         getfield.pos().set(OpRef::ref_op(77));
-        let getfield_res = Operand::from_bound_op(&OpRc::new(getfield.clone()));
+        let getfield_rc = OpRc::new(getfield.clone());
+        let getfield_res = Operand::from_bound_op(&getfield_rc);
 
         let mut sb = ShortBoxes::with_label_args(&[i0.clone()]);
         sb.add_short_input_arg(&mut ctx, i0.clone());
@@ -4858,6 +4916,7 @@ mod tests {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         };
         let label_args = vec![i0.clone(), call_prod.res.clone()];
         assert!(
@@ -4956,5 +5015,44 @@ mod tests {
         assert_eq!(label_box.const_value(), Some(Value::Ref(new_label)));
         assert_eq!(used_box.const_value(), Some(Value::Ref(new_used)));
         assert_eq!(jump_box.const_value(), Some(Value::Ref(new_jump)));
+    }
+
+    #[test]
+    fn short_preamble_arena_owns_inputarg_info_boxes() {
+        use majit_ir::op_info::OpInfo;
+        use majit_ir::ptr_info::PtrInfo;
+
+        let descr = majit_ir::descr::make_size_descr(16);
+
+        let field = Operand::bound_from_opref(OpRef::int_op(100));
+        let field_rc = field.bound_op().expect("bound op");
+        let mut info = PtrInfo::virtual_obj(descr.clone(), None);
+        info.setfield(0, field);
+
+        let nested = Operand::bound_from_opref(OpRef::int_op(101));
+        let nested_rc = nested.bound_op().expect("bound op");
+        let mut nested_info = PtrInfo::virtual_obj(descr.clone(), None);
+        nested_info.setfield(0, nested);
+        let mid = Operand::bound_from_opref(OpRef::int_op(102));
+        let mid_rc = mid.bound_op().expect("bound op");
+        mid.set_forwarded_info(OpInfo::ptr(nested_info));
+        let mut outer = PtrInfo::virtual_obj(descr.clone(), None);
+        outer.setfield(0, mid);
+
+        let owner = Operand::bound_from_opref(OpRef::int_op(103));
+        let owner_rc = owner.bound_op().expect("bound op");
+        let mut cyclic = PtrInfo::virtual_obj(descr, None);
+        cyclic.setfield(0, owner.clone());
+        owner.set_forwarded_info(OpInfo::ptr(cyclic.clone()));
+
+        let mut sp = ShortPreamble::empty();
+        sp.inputarg_infos.push(Some(info));
+        sp.inputarg_infos.push(Some(outer));
+        sp.inputarg_infos.push(Some(cyclic));
+        sp.adopt_reachable();
+        assert!(sp.arena.holds_op(&field_rc));
+        assert!(sp.arena.holds_op(&mid_rc));
+        assert!(sp.arena.holds_op(&nested_rc));
+        assert!(sp.arena.holds_op(&owner_rc));
     }
 }

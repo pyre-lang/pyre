@@ -5,10 +5,11 @@
 //! `resoperation.rs` for the `RdVirtualInfo` enum declarations) does
 //! not need to lower the closure-bearing accessor surface.
 //!
-//! `Op.descr` is now `RefCell<Option<DescrRef>>` so the optimizer can
-//! stamp a `ResumeGuardDescr` onto a shared `Op` (reached through
-//! `Rc<Op>`) the same way RPython's `op.setdescr(d)` writes on a shared
-//! Python object. `setdescr` / `cleardescr` therefore take `&self`.
+//! `Op.descr` is a [`DescrSlot`](crate::resoperation::DescrSlot) word with
+//! interior mutability so the optimizer can stamp a `ResumeGuardDescr` onto
+//! a shared `Op` (reached through `Rc<Op>`) the same way RPython's
+//! `op.setdescr(d)` writes on a shared Python object. `setdescr` /
+//! `cleardescr` therefore take `&self`.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,12 +21,25 @@ use crate::descr::{
 use crate::resoperation::{GuardPendingFieldEntry, Op, RdVirtualInfo};
 
 impl Op {
-    /// `resoperation.py AbstractResOpOrInputArg.getdescr` + `:462
-    /// ResOpWithDescr.getdescr` parity. Returns an owned `Arc` clone of
-    /// the `DescrRef` so callers can chain `.as_ref()`, `.expect()`, or
-    /// pattern-match without holding a `RefCell` borrow across the call.
+    /// `resoperation.py AbstractResOpOrInputArg.getdescr` +
+    /// `ResOpWithDescr.getdescr` parity. Returns an owned reference to the
+    /// stored descr.
     pub fn getdescr(&self) -> Option<DescrRef> {
-        self.descr.borrow()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek().map(|d| (*d).clone()) }
+    }
+
+    /// `ResOpWithDescr.getdescr`: the stored descr itself, without an owned
+    /// count. Use [`getdescr`](Self::getdescr) when the descr must outlive
+    /// this op or the op's descr is rewritten while it is held.
+    ///
+    /// # Safety
+    /// While the returned view lives, this op's descriptor must not be
+    /// replaced or cleared (`setdescr`, `cleardescr`), directly or through
+    /// code the caller runs while holding the view.
+    pub unsafe fn descr_ref(&self) -> Option<crate::resoperation::DescrBorrow<'_>> {
+        // SAFETY: this function's caller upholds the same contract.
+        unsafe { self.descr.peek() }
     }
 
     /// `resoperation.py ResOpWithDescr.setdescr` parity — overwrites
@@ -77,57 +91,120 @@ impl Op {
     /// Holds the descr `Ref` for the duration of `f`; the inner trait
     /// object lives behind `Arc`, so callers can safely keep an owned
     /// clone if they need to outlive the borrow.
-    pub fn project_descr<R>(&self, f: impl FnOnce(&dyn Descr) -> R) -> Option<R> {
-        self.descr.borrow().as_ref().map(|d| f(&**d))
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn project_descr<R>(&self, f: impl FnOnce(&dyn Descr) -> R) -> Option<R> {
+        // SAFETY: this function's caller upholds the same contract for the duration of `f`.
+        unsafe { self.descr.peek().map(|d| f(&**d)) }
     }
 
     /// `as_field_descr` shortcut.
-    pub fn with_field_descr<R>(&self, f: impl FnOnce(&dyn FieldDescr) -> R) -> Option<R> {
-        self.project_descr(|d| d.as_field_descr().map(f)).flatten()
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_field_descr<R>(&self, f: impl FnOnce(&dyn FieldDescr) -> R) -> Option<R> {
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe { self.project_descr(|d| d.as_field_descr().map(f)).flatten() }
     }
 
     /// `as_array_descr` shortcut.
-    pub fn with_array_descr<R>(&self, f: impl FnOnce(&dyn ArrayDescr) -> R) -> Option<R> {
-        self.project_descr(|d| d.as_array_descr().map(f)).flatten()
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_array_descr<R>(&self, f: impl FnOnce(&dyn ArrayDescr) -> R) -> Option<R> {
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe { self.project_descr(|d| d.as_array_descr().map(f)).flatten() }
     }
 
     /// `as_call_descr` shortcut.
-    pub fn with_call_descr<R>(&self, f: impl FnOnce(&dyn CallDescr) -> R) -> Option<R> {
-        self.project_descr(|d| d.as_call_descr().map(f)).flatten()
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_call_descr<R>(&self, f: impl FnOnce(&dyn CallDescr) -> R) -> Option<R> {
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe { self.project_descr(|d| d.as_call_descr().map(f)).flatten() }
     }
 
     /// `as_loop_target_descr` shortcut.
-    pub fn with_loop_target_descr<R>(
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_loop_target_descr<R>(
         &self,
         f: impl FnOnce(&dyn LoopTargetDescr) -> R,
     ) -> Option<R> {
-        self.project_descr(|d| d.as_loop_target_descr().map(f))
-            .flatten()
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe {
+            self.project_descr(|d| d.as_loop_target_descr().map(f))
+                .flatten()
+        }
     }
 
     /// `as_size_descr` shortcut.
-    pub fn with_size_descr<R>(&self, f: impl FnOnce(&dyn SizeDescr) -> R) -> Option<R> {
-        self.project_descr(|d| d.as_size_descr().map(f)).flatten()
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_size_descr<R>(&self, f: impl FnOnce(&dyn SizeDescr) -> R) -> Option<R> {
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe { self.project_descr(|d| d.as_size_descr().map(f)).flatten() }
     }
 
     /// `as_fail_descr` shortcut.
-    pub fn with_fail_descr<R>(&self, f: impl FnOnce(&dyn FailDescr) -> R) -> Option<R> {
-        self.project_descr(|d| d.as_fail_descr().map(f)).flatten()
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_fail_descr<R>(&self, f: impl FnOnce(&dyn FailDescr) -> R) -> Option<R> {
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe { self.project_descr(|d| d.as_fail_descr().map(f)).flatten() }
     }
 
     /// `as_loop_token_descr` shortcut.
-    pub fn with_loop_token_descr<R>(&self, f: impl FnOnce(&dyn LoopTokenDescr) -> R) -> Option<R> {
-        self.project_descr(|d| d.as_loop_token_descr().map(f))
-            .flatten()
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_loop_token_descr<R>(
+        &self,
+        f: impl FnOnce(&dyn LoopTokenDescr) -> R,
+    ) -> Option<R> {
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe {
+            self.project_descr(|d| d.as_loop_token_descr().map(f))
+                .flatten()
+        }
     }
 
     /// `as_interior_field_descr` shortcut.
-    pub fn with_interior_field_descr<R>(
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn with_interior_field_descr<R>(
         &self,
         f: impl FnOnce(&dyn InteriorFieldDescr) -> R,
     ) -> Option<R> {
-        self.project_descr(|d| d.as_interior_field_descr().map(f))
-            .flatten()
+        // SAFETY: this wrapper forwards the same contract as `project_descr`.
+        unsafe {
+            self.project_descr(|d| d.as_interior_field_descr().map(f))
+                .flatten()
+        }
     }
 
     /// `compile.py ResumeGuardCopiedDescr.get_resumestorage(): return prev`
@@ -135,34 +212,26 @@ impl Op {
     /// chases `prev` automatically.  Returns `NumberingRef` so the slice
     /// stays valid once the borrow on `op.descr` drops.
     pub fn resolved_rd_numb(&self) -> Option<crate::NumberingRef> {
-        self.descr.borrow().as_ref()?.as_fail_descr()?.rd_numb_arc()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek()?.as_fail_descr()?.rd_numb_arc() }
     }
 
     /// Same as `resolved_rd_numb` but for the `rd_consts` const pool.
     pub fn resolved_rd_consts(&self) -> Option<Arc<crate::SharedConstPool>> {
-        self.descr
-            .borrow()
-            .as_ref()?
-            .as_fail_descr()?
-            .rd_consts_arc()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek()?.as_fail_descr()?.rd_consts_arc() }
     }
 
     /// Same as `resolved_rd_numb` but for the `rd_virtuals` table.
     pub fn resolved_rd_virtuals(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
-        self.descr
-            .borrow()
-            .as_ref()?
-            .as_fail_descr()?
-            .rd_virtuals_arc()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek()?.as_fail_descr()?.rd_virtuals_arc() }
     }
 
     /// Same as `resolved_rd_numb` but for the `rd_pendingfields` table.
     pub fn resolved_rd_pendingfields(&self) -> Option<Arc<[GuardPendingFieldEntry]>> {
-        self.descr
-            .borrow()
-            .as_ref()?
-            .as_fail_descr()?
-            .rd_pendingfields_arc()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek()?.as_fail_descr()?.rd_pendingfields_arc() }
     }
 
     /// Owned snapshot of `GuardResOp.getfailargs` (`self._fail_args[:]`).

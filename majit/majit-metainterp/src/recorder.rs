@@ -13,8 +13,11 @@
 /// `pyjitpl.py+ self.history.record2(...)`.
 use crate::opencoder::{Box as OcBox, TraceRecordBuffer};
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{
+    CompileArena, DescrRef, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 /// Compact stand-in for `history.py FrontendOp` while the live recorder
 /// writes `TraceRecordBuffer` bytes. The 240-byte `Op` is materialized
@@ -63,10 +66,10 @@ struct ValueSlot {
 
 impl ValueSlot {
     /// The one operand for this box, stamped with its concrete value.
-    fn frontend_operand(&self, box_id: u32) -> Operand {
+    fn frontend_operand(&self, box_id: u32, arena: &CompileArena) -> Operand {
         self.frontend
             .get_or_init(|| {
-                let operand = Operand::bound_from_opref(OpRef::op_typed(box_id, self.ty));
+                let operand = Operand::bound_from_opref_in(OpRef::op_typed(box_id, self.ty), arena);
                 if let (Some(op), Some(v)) = (operand.bound_op(), self.concrete.get()) {
                     op.set_value(v);
                 }
@@ -371,6 +374,9 @@ pub struct Trace {
     /// prefix. Append-only: index = box id - prefix. `OpRef.raw()` for a
     /// front-end value op *is* that box id.
     value_slots: Box<Vec<ValueSlot>>,
+    /// Per-compile keepalive for the boxes this trace mints; `get_iter_for_optimizer` hands the same arena to the
+    /// optimizer. `opencoder.py` boxes are GC objects; this arena is their owner here.
+    pub(crate) arena: Rc<CompileArena>,
     /// FrontendOp heapc records for inputargs at positions `0.._start`
     /// (`warmstate.py` `wrap` builds `RefFrontendOp(position, value)`).
     inputarg_heapc: Vec<majit_trace::heapcache::HeapcRecord>,
@@ -630,6 +636,7 @@ impl Trace {
             trb: None,
             slots: Vec::new(),
             value_slots: Box::new(Vec::new()),
+            arena: CompileArena::new(),
             inputarg_heapc: Vec::new(),
             young_ref_slots: RefCell::new(Vec::new()),
             young_inputarg_positions: RefCell::new(Vec::new()),
@@ -1506,6 +1513,12 @@ impl Trace {
         let ty = r
             .ty()
             .unwrap_or_else(|| panic!("operand_for_optimizer: {r:?} has no type"));
+        // `history.py` `InputArg*.get_position`: a live jumparg can still be
+        // the original input box. Bind that `InputArgRc` rather than minting
+        // a same-position `Op` into the arena.
+        if let Some(ia) = self.inputarg_at(pos) {
+            return Operand::from_bound_inputarg(ia);
+        }
         if let Some(prod) = self
             .ops
             .iter()
@@ -1513,7 +1526,7 @@ impl Trace {
         {
             return Operand::from_bound_op(prod);
         }
-        Operand::bound_from_opref(OpRef::op_typed(pos, ty))
+        Operand::bound_from_opref_in(OpRef::op_typed(pos, ty), &self.arena)
     }
 
     /// Rewrite every TAGBOX in a decoded snapshot to the optimizer
@@ -1589,27 +1602,48 @@ impl Trace {
         let Some(trb) = self.trb.as_ref() else {
             return self.ops.clone();
         };
-        let mut ops = Vec::with_capacity(self.slots.len());
-        ops.extend(crate::opencoder::ByteTraceIter::new(
+        // Mint into `self.arena` and keep the iterator alive while args
+        // are rebound onto the recorder's `InputArgRc`. `ByteTraceIter::new`
+        // used a throwaway arena; after Operand became a non-owning word,
+        // dropping the iterator released the reminted InputArgs that the
+        // collected ops still named.
+        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs(
+            Rc::clone(&self.arena),
             trb,
             trb._start as usize,
             trb._pos,
+            &trb.inputargs,
             0,
-        ));
+        );
+        let mut ops = Vec::with_capacity(self.slots.len());
+        for op in iter.by_ref() {
+            ops.push(op);
+        }
+        let rebind = |arg: Operand| -> Operand {
+            if arg.is_inputarg()
+                && let Some(idx) = arg.position()
+            {
+                // `ByteTraceIter` remints the live list densely from
+                // `start_fresh=0`, so the reminted index is the live
+                // list index. Rebind onto the recorder's `InputArgRc`.
+                if let Some(ours) = self.inputargs.get(idx as usize) {
+                    return Operand::from_bound_inputarg(ours);
+                }
+            }
+            arg
+        };
         for op in &ops {
             for i in 0..op.num_args() {
                 let arg = op.arg(i);
-                if arg.is_inputarg()
-                    && let Some(idx) = arg.position()
-                {
-                    // `ByteTraceIter` remints the live list densely from
-                    // `start_fresh=0`, so the reminted index is the live
-                    // list index. Rebind onto the recorder's `InputArgRc`.
-                    if let Some(ours) = self.inputargs.get(idx as usize) {
-                        op.setarg(i, Operand::from_bound_inputarg(ours));
-                    }
+                if arg.is_inputarg() {
+                    op.setarg(i, rebind(arg));
                 }
             }
+            op.map_failargs_in_place(|slot| {
+                if slot.is_inputarg() {
+                    *slot = rebind(*slot);
+                }
+            });
         }
         // `ByteTraceIter` remints live inputargs densely from
         // `start_fresh=0`, so value-op `_fresh` would collide with a
@@ -1649,7 +1683,12 @@ impl Trace {
         &self,
         live_inputargs: &[A],
         start_fresh: u32,
-    ) -> Option<(Vec<OpRc>, Vec<InputArgRc>, Vec<Option<Operand>>)> {
+    ) -> Option<(
+        Vec<OpRc>,
+        Vec<InputArgRc>,
+        Vec<Option<Operand>>,
+        Rc<CompileArena>,
+    )> {
         let trb = self.trb.as_ref()?;
         // ByteTraceIter still seeds from `InputArg` (opencoder Trace.inputargs).
         // Types and values come off the same InputArgRc boxes. `start_fresh`
@@ -1665,7 +1704,9 @@ impl Trace {
                 plain
             })
             .collect();
+        let arena = Rc::clone(&self.arena);
         let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs(
+            Rc::clone(&arena),
             trb,
             trb._start as usize,
             trb._pos,
@@ -1709,7 +1750,7 @@ impl Trace {
             }
         }
 
-        Some((ops, iter.inputargs, iter._cache))
+        Some((ops, iter.inputargs, iter._cache, arena))
     }
 
     /// Register an input argument of the given type.
@@ -1791,7 +1832,7 @@ impl Trace {
     /// asserts `get_position()` rather than mint); the S0/#121 probe
     /// measured 0 hits across the corpus. `#[cfg(test)]` fixtures that build
     /// position-only synthetic operands bind a synthetic producer via
-    /// `bound_from_opref` (`to_opref`-identical) rather than panicking.
+    /// `bound_from_opref_in` (`to_opref`-identical) rather than panicking.
     /// An InputArg operand always binds to the SAME `Rc` in
     /// `self.inputargs`, and a ResOp operand of the `Vec<Op>` recorder to the
     /// SAME producer in `self.ops`. A ResOp operand of the byte recorder is
@@ -1824,7 +1865,7 @@ impl Trace {
                 self.max_num_inputargs
             );
             #[cfg(test)]
-            return Operand::bound_from_opref(r);
+            return Operand::bound_from_opref_in(r, &self.arena);
         }
         // ResOp operand: value-producing `OpRef.raw()` is the box id.
         // The FrontendOp lives at `value_slots[box_id - _start]`. A
@@ -1840,7 +1881,7 @@ impl Trace {
             // `materialize_into_ops` replaces, and its producers carry
             // `_index`; `operand_for_optimizer` hands those out.
             if self.byte_mode() {
-                return vs.frontend_operand(r.raw());
+                return vs.frontend_operand(r.raw(), &self.arena);
             }
             let position = vs.position;
             if let Some(op) = self.ops.iter().find(|op| {
@@ -1858,7 +1899,7 @@ impl Trace {
             self.ops.len()
         );
         #[cfg(test)]
-        Operand::bound_from_opref(r)
+        Operand::bound_from_opref_in(r, &self.arena)
     }
 
     /// Record a regular (non-guard) operation.
@@ -2259,10 +2300,9 @@ impl Trace {
     /// Snapshots are NOT included — callers that need them should use
     /// `TraceCtx::into_tree_loop` instead.
     pub fn get_trace(self) -> crate::history::TreeLoop {
-        // `self.ops` is already `Vec<OpRc>`; `from_oprc` preserves that
-        // shared identity.
+        let arena = Rc::clone(&self.arena);
         let (inputargs, ops) = self.into_parts();
-        crate::history::TreeLoop::from_oprc(inputargs, ops, Vec::new())
+        crate::history::TreeLoop::from_oprc_in(inputargs, ops, Vec::new(), arena)
     }
 
     /// `TreeLoop` view of the recorded trace that leaves the recorder whole.
@@ -2275,10 +2315,11 @@ impl Trace {
     /// grown since the last fill so JUMP from `close_loop` is included.
     pub fn to_tree_loop(&mut self) -> crate::history::TreeLoop {
         self.materialize_into_ops();
-        crate::history::TreeLoop::from_oprc(
+        crate::history::TreeLoop::from_oprc_in(
             self.live_inputargs_cloned(),
             self.ops.clone(),
             Vec::new(),
+            Rc::clone(&self.arena),
         )
     }
 
@@ -3511,7 +3552,7 @@ mod tests {
         rec.set_last_op_resume_position(4);
         rec.close_loop(&[add]);
         let live = rec.live_inputargs_cloned();
-        let (ops, reminted, cache) = rec
+        let (ops, reminted, cache, _arena) = rec
             .get_iter_for_optimizer(&live, 1000)
             .expect("byte buffer");
         assert_eq!(

@@ -457,7 +457,10 @@ mod tests {
     use crate::value::Const;
 
     fn bind(op: Op) -> crate::operand::Operand {
-        crate::operand::Operand::from_bound_op(&crate::resoperation::OpRc::new(op))
+        let rc = crate::resoperation::OpRc::new(op);
+        let operand = crate::operand::Operand::from_bound_op(&rc);
+        std::mem::forget(rc);
+        operand
     }
 
     /// Both memory-error tests read the process-global bit and assert on its

@@ -7,7 +7,7 @@
 //! from `majit-metainterp` live as extension traits in
 //! `metainterp::optimizeopt::info`.
 
-use crate::field_entry::{FieldEntry, PreambleOp};
+use crate::field_entry::{FieldEntry, FieldEntryKind, PreambleOp};
 use crate::intbound::IntBound;
 use crate::operand::Operand;
 use crate::rawbuffer::{InvalidRawOperation, RawBuffer};
@@ -553,6 +553,26 @@ fn str_child_count(s: &StrPtrInfo) -> usize {
     }
 }
 
+fn visit_field_entry_boxes(entry: &FieldEntry, f: &mut dyn FnMut(&Operand)) {
+    match entry.kind() {
+        FieldEntryKind::Value(op) => f(&op),
+        FieldEntryKind::Preamble(pop) => {
+            f(&pop.op);
+            if let Some(src) = &pop.same_as_source {
+                f(src);
+            }
+            for arg in pop.preamble_op.args_slice() {
+                f(arg);
+            }
+            if let Some(fail_args) = pop.preamble_op.getfailargs() {
+                for arg in &fail_args {
+                    f(arg);
+                }
+            }
+        }
+    }
+}
+
 impl PtrInfo {
     /// Visit every inline `ConstPtr.value` slot reachable from this PtrInfo.
     ///
@@ -964,6 +984,95 @@ impl PtrInfo {
             // generic-walker consumers see them.
             PtrInfo::Str(s) => str_child_oprefs(s),
             _ => Vec::new(),
+        }
+    }
+
+    /// Every box this info stores: the children `visitor_walk_recursive`
+    /// enumerates plus the non-child boxes (`StrPtrInfo.lgtop`, the boxes a
+    /// `FieldEntry::Preamble` names). Keepalive walks use it to own them.
+    pub fn for_each_box(&self, f: &mut dyn FnMut(&Operand)) {
+        match self {
+            PtrInfo::NonNull { .. } | PtrInfo::Constant(_) => {}
+            PtrInfo::Instance(info) => {
+                for (_, entry) in &info.fields {
+                    visit_field_entry_boxes(entry, f);
+                }
+            }
+            PtrInfo::Struct(info) => {
+                for (_, entry) in &info.fields {
+                    visit_field_entry_boxes(entry, f);
+                }
+            }
+            PtrInfo::Array(info) => {
+                for entry in &info.items {
+                    visit_field_entry_boxes(entry, f);
+                }
+            }
+            PtrInfo::Virtual(info) => {
+                for (_, operand) in &info.fields {
+                    f(operand);
+                }
+            }
+            PtrInfo::VirtualArray(info) => {
+                for operand in &info.items {
+                    f(operand);
+                }
+            }
+            PtrInfo::VirtualStruct(info) => {
+                for (_, operand) in &info.fields {
+                    f(operand);
+                }
+            }
+            PtrInfo::VirtualArrayStruct(info) => {
+                for fields in &info.element_fields {
+                    for (_, operand) in fields {
+                        f(operand);
+                    }
+                }
+            }
+            PtrInfo::VirtualRawBuffer(info) => {
+                for operand in info.buffer.values() {
+                    f(operand);
+                }
+            }
+            PtrInfo::VirtualRawSlice(info) => f(&info.parent),
+            PtrInfo::Virtualizable(info) => {
+                for (_, operand) in &info.fields {
+                    f(operand);
+                }
+                for (_, items) in &info.arrays {
+                    for operand in items {
+                        f(operand);
+                    }
+                }
+                for (_, entry) in &info.heap_fields {
+                    visit_field_entry_boxes(entry, f);
+                }
+            }
+            PtrInfo::Str(info) => {
+                if let Some(lgtop) = &info.lgtop {
+                    f(lgtop);
+                }
+                match &info.variant {
+                    VStringVariant::Ptr => {}
+                    VStringVariant::Plain(plain) => {
+                        for slot in &plain._chars {
+                            if let Some(operand) = slot {
+                                f(operand);
+                            }
+                        }
+                    }
+                    VStringVariant::Slice(slice) => {
+                        f(&slice.s);
+                        f(&slice.start);
+                        f(&slice.lgtop);
+                    }
+                    VStringVariant::Concat(concat) => {
+                        f(&concat.vleft);
+                        f(&concat.vright);
+                    }
+                }
+            }
         }
     }
 

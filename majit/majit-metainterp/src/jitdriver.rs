@@ -17012,10 +17012,7 @@ mod tests {
                 .warm_state_for_driver(0)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
         });
-        driver.meta.partial_trace = Some(crate::pyjitpl::PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        driver.meta.partial_trace = Some(crate::pyjitpl::PartialTrace::new(Vec::new(), Vec::new()));
         driver.meta.retracing_from = Some(start);
         let calls = std::cell::Cell::new(0u32);
         driver.merge_point(|_meta, _sym| {

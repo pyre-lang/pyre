@@ -1652,7 +1652,8 @@ impl OptHeapState {
 
     /// Extract OopSpecIndex from a call op's descriptor, if available.
     fn get_oopspecindex(op: &Op) -> OopSpecIndex {
-        op.with_call_descr(|cd| cd.get_extra_info().oopspecindex)
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe { op.with_call_descr(|cd| cd.get_extra_info().oopspecindex) }
             .unwrap_or(OopSpecIndex::None)
     }
 
@@ -1687,9 +1688,9 @@ impl OptHeapState {
         }
 
         // heap.py:504: descrs = op.getdescr().get_extra_info().extradescrs
-        let extradescrs = op
-            .with_call_descr(|cd| cd.get_extra_info().extradescrs.clone())
-            .flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let extradescrs =
+            unsafe { op.with_call_descr(|cd| cd.get_extra_info().extradescrs.clone()) }.flatten();
         let descrs = match extradescrs {
             Some(ref d) if d.len() >= 2 => d,
             _ => return false,
@@ -1800,9 +1801,11 @@ impl OptHeapState {
         // bit-count — `effectinfo.py:201-206 set_single_write_descr_array`
         // populates the field in addition to flipping the array bit, and
         // heapcache reads back the field directly.
-        let has_single_write_descr = op
-            .with_call_descr(|cd| cd.get_extra_info().single_write_descr_array.is_some())
-            .unwrap_or(false);
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let has_single_write_descr = unsafe {
+            op.with_call_descr(|cd| cd.get_extra_info().single_write_descr_array.is_some())
+        }
+        .unwrap_or(false);
         // heapcache.py:274-276 tests `isinstance(argboxes[3], ConstInt)` on the
         // raw box: it runs in the tracing-layer heapcache where operands are not
         // yet forwarded, so a constant index already IS a ConstInt. pyre fuses
@@ -2079,13 +2082,14 @@ impl OptHeapState {
     /// Calls with HAS_RANDOM_EFFECTS invalidate all caches.
     /// Calls without it only invalidate non-immutable/non-unescaped entries.
     fn call_has_random_effects(op: &Op) -> bool {
-        op.with_call_descr(|cd| cd.get_extra_info().has_random_effects())
-            .unwrap_or(true) // conservative: assume random effects if unknown
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe { op.with_call_descr(|cd| cd.get_extra_info().has_random_effects()) }.unwrap_or(true) // conservative: assume random effects if unknown
     }
 
     /// heap.py: check if a call can invalidate quasi-immutable fields.
     fn call_can_invalidate(op: &Op) -> bool {
-        op.with_call_descr(|cd| cd.get_extra_info().check_can_invalidate())
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe { op.with_call_descr(|cd| cd.get_extra_info().check_can_invalidate()) }
             .unwrap_or(true)
     }
 
@@ -2561,7 +2565,8 @@ impl OptHeapState {
             let cmp_arg1 = Operand::const_(majit_ir::Const::Int(0));
             let cmp_op = Op::new(OpCode::IntNe, &[cmp_arg0, cmp_arg1]);
             cmp_op.pos().set(cmp_pos);
-            let cmp_rc = OpRc::new(cmp_op);
+            let cmp_rc = OpRc::new_in(&ctx.arena, cmp_op);
+            ctx.arena.adopt_op(&cmp_rc);
             ctx.emit_rc(cmp_rc.clone());
             // unroll.py:409 parity: synthetic guards inherit
             // rd_resume_position from patchguardop (the optimizer's
@@ -3652,7 +3657,8 @@ impl OptHeapState {
                 // already emitted one via generate_guard (pyjitpl.py).
                 // Records quasi_immutable_deps for invalidation tracking.
                 let obj_arg = op.arg_ref(0);
-                let descr = op.getdescr();
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let descr = unsafe { op.descr_ref() };
                 // heap.py `optimize_QUASIIMMUT_FIELD`:
                 //     structvalue = self.ensure_ptr_info_arg0(op)
                 //     if not structvalue.is_constant():
@@ -3709,7 +3715,7 @@ impl OptHeapState {
                     let key = Self::field_cache_identity(
                         descr
                             .as_quasi_immut_descr()
-                            .map_or(descr, |q| q.fielddescr()),
+                            .map_or(&**descr, |q| q.fielddescr()),
                     );
                     let obj_key = DictArgKey::from_resolved(&obj_box, ctx);
                     self.quasi_immut_cache
@@ -5746,6 +5752,7 @@ mod tests {
         ctx.set_ptr_info(&p0_box, seed);
 
         let mut folded = false;
+        let mut keep = Vec::new();
         for _ in 0..2 {
             let pos = ctx.reserve_pos_typed(Type::Ref);
             let op = Op::with_descr(OpCode::GetfieldGcR, &[p0_box.clone()], d.clone());
@@ -5759,7 +5766,9 @@ mod tests {
                     .optimize_getfield(&op, &op_rc, &mut None, &mut ctx),
                 OptimizationResult::Remove
             );
+            keep.push(op_rc);
         }
+        let _ = keep;
         folded
     }
 

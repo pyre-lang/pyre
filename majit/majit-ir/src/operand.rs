@@ -4,22 +4,23 @@
 //! `resoperation.py` `N_aryOp._args` stores operands as the
 //! `AbstractValue` objects themselves — a result op, an input arg, or a
 //! constant — with no integer-position indirection. `Operand` is the Rust
-//! shape of that: a strong-ref union carrying the producer directly, so
-//! operand identity is `Rc::ptr_eq` and forwarding reads straight off the
+//! shape of that: a packed-word union naming the producer by pointer, so
+//! operand identity is pointer equality and forwarding reads straight off the
 //! carried producer's `_forwarded` slot — with no position→producer
 //! registry, no `Op::box_cache` memoization, and no position-only ref
 //! fabrication.
 //!
-//! Strong `Rc`, as in [`Forwarded`](crate::forwarding::Forwarded):
-//! operands must keep their producers alive. The trace already holds the 1st
-//! strong ref in `Trace.ops: Vec<OpRc>` (#103); an operand `Rc<Op>` is a 2nd
-//! strong ref on the acyclic SSA use-before-def DAG (operands reference
-//! predecessors only), so no `Rc` cycle can form.
+//! The packed word does not keep the producer alive. Keepalive is the
+//! compile owner (`CompileArena`, `Trace.ops`, `ShortPreamble.arena`,
+//! `ExportedState.arena`, `Forwarded::{Op,InputArg}`), matching
+//! `resoperation.py` boxes as GC references. An operand that outlives every
+//! owner of the named box is a dangling pointer.
 //!
 //! This module is the #9 foundation: `Op.args` / `Op.fail_args` carry
 //! `Operand` directly, and the `from_bound_*` constructors bind each producer
 //! identity at construction.
 
+use crate::compile_arena::CompileArena;
 use crate::forwarding::{
     Forwarded, ForwardingHost, IntBoundBorrow, IntBoundBorrowMut, PackedForwarded, PtrInfoBorrow,
     PtrInfoBorrowMut, classify_packed_forwarded,
@@ -220,13 +221,14 @@ pub(crate) fn wide_ref_index(id: u64) -> Option<u32> {
 
 /// An operand stored in `Op.args` / `Op.fail_args`.
 ///
-/// Mirror of `OpRef`'s four logical cases, but carrying the producer by
-/// strong `Rc` instead of a flat position: `Op` ⇆ `OpRef::*Op`, `InputArg`
-/// ⇆ `OpRef::InputArg*`, `Const` ⇆ the inline `OpRef::Const*`, and `None` ⇆
-/// `OpRef::None` (an absent `fail_args` slot).
+/// Mirror of `OpRef`'s four logical cases, packing the producer pointer:
+/// `Op` ⇆ `OpRef::*Op`, `InputArg` ⇆ `OpRef::InputArg*`, `Const` ⇆ the
+/// inline `OpRef::Const*`, and `None` ⇆ `OpRef::None` (an absent
+/// `fail_args` slot).
 ///
 /// Packed to 8 B so four inline args are 32 B and `Rc<Op>` leaves the
 /// 128-byte class; a 4-/6-failarg list is 32/48 B instead of 64/96 B.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Operand {
     packed: u64,
@@ -376,15 +378,15 @@ impl Operand {
     pub const NullRef: Operand = Operand { packed: OP_NULLREF };
 
     #[allow(non_snake_case)]
-    pub fn Op(op: OpRc) -> Operand {
-        let p = OpRc::into_raw(op) as u64;
+    pub fn Op(op: &OpRc) -> Operand {
+        let p = OpRc::as_ptr(op) as u64;
         debug_assert_eq!(p & OP_TAG, 0);
         Operand { packed: p }
     }
 
     #[allow(non_snake_case)]
-    pub fn InputArg(ia: InputArgRc) -> Operand {
-        let p = InputArgRc::into_raw(ia) as u64;
+    pub fn InputArg(ia: &InputArgRc) -> Operand {
+        let p = InputArgRc::as_ptr(ia) as u64;
         debug_assert_eq!(p & OP_TAG, 0);
         Operand {
             packed: p | OP_INPUTARG,
@@ -411,6 +413,7 @@ impl Operand {
 
     #[allow(non_snake_case)]
     pub fn Const(cell: Rc<Cell<Value>>) -> Operand {
+        // The cell is never released: constants built this way live for the process.
         let p = Rc::into_raw(cell) as u64;
         debug_assert_eq!(p & OP_TAG, 0);
         Operand {
@@ -418,9 +421,9 @@ impl Operand {
         }
     }
 
-    /// `regalloc.py TempVar()` as an operand.
-    pub fn temp_var(tv: TempVarRc) -> Operand {
-        let p = Rc::into_raw(tv) as u64;
+    /// `regalloc.py TempVar()` as an operand. The caller keeps `tv` alive.
+    pub fn temp_var(tv: &TempVarRc) -> Operand {
+        let p = Rc::as_ptr(tv) as u64;
         debug_assert_eq!(p & OP_TAG, 0);
         Operand {
             packed: p | OP_TEMPVAR,
@@ -467,101 +470,15 @@ impl Operand {
         self.packed == OP_NULLREF
     }
 
-    /// Steal the packed word. The caller owns the refs.
+    /// Copy the packed word. The word names a producer; it does not own a count.
     pub(crate) fn into_packed(self) -> u64 {
-        let packed = self.packed;
-        std::mem::forget(self);
-        packed
+        self.packed
     }
 
-    /// Clone an operand from a packed word the caller still owns.
+    /// Rebuild an operand from a packed word. No count is taken.
     #[inline]
     pub(crate) fn clone_from_packed(packed: u64) -> Operand {
-        let view = Operand { packed };
-        let out = view.clone();
-        std::mem::forget(view);
-        out
-    }
-
-    /// Drop the refs in a packed word the caller is releasing.
-    pub(crate) fn drop_packed(packed: u64) {
-        drop(Operand { packed });
-    }
-}
-
-impl Clone for Operand {
-    #[inline]
-    fn clone(&self) -> Self {
-        if self.packed == 0 || self.packed == OP_NULLREF {
-            return Operand {
-                packed: self.packed,
-            };
-        }
-        match self.packed & OP_TAG {
-            OP_OP => unsafe {
-                OpRc::increment_strong_count(self.packed as *const crate::resoperation::Op);
-            },
-            OP_INPUTARG => unsafe {
-                InputArgRc::increment_strong_count(
-                    (self.packed & !OP_TAG) as *const crate::value::InputArg,
-                );
-            },
-            OP_CONST => unsafe {
-                Rc::<Cell<Value>>::increment_strong_count(
-                    (self.packed & !OP_TAG) as *const Cell<Value>,
-                );
-            },
-            OP_TEMPVAR => unsafe {
-                Rc::<TempVar>::increment_strong_count((self.packed & !OP_TAG) as *const TempVar);
-            },
-            _ => {}
-        }
-        Operand {
-            packed: self.packed,
-        }
-    }
-}
-
-/// TempVar operands exist only inside the backend register allocator.
-#[cold]
-#[inline(never)]
-fn drop_tempvar_operand(packed: u64) {
-    drop(unsafe { Rc::<TempVar>::from_raw((packed & !OP_TAG) as *const TempVar) });
-}
-
-/// Release the producer/const `Rc` this packed word owns.
-#[inline(never)]
-fn drop_refcounted(packed: u64) {
-    match packed & OP_TAG {
-        OP_OP => {
-            drop(unsafe { OpRc::from_raw(packed as *const crate::resoperation::Op) });
-        }
-        OP_INPUTARG => {
-            drop(unsafe {
-                InputArgRc::from_raw((packed & !OP_TAG) as *const crate::value::InputArg)
-            });
-        }
-        OP_CONST => {
-            drop(unsafe { Rc::from_raw((packed & !OP_TAG) as *const Cell<Value>) });
-        }
-        OP_TEMPVAR => {
-            drop_tempvar_operand(packed);
-        }
-        _ => {}
-    }
-}
-
-impl Drop for Operand {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.packed & OP_TAG == OP_SMALLINT
-            || self.packed == 0
-            || self.packed == OP_NULLREF
-            || self.packed & OP_TAG == OP_SMALLWIDE
-        {
-            return;
-        }
-        drop_refcounted(self.packed)
+        Operand { packed }
     }
 }
 
@@ -586,6 +503,38 @@ impl std::fmt::Debug for Operand {
     }
 }
 
+enum MintedBox {
+    Plain(Operand),
+    Op(OpRc),
+    InputArg(InputArgRc),
+}
+
+fn mint_bound_producer(r: OpRef) -> MintedBox {
+    use crate::resoperation::Op;
+    use crate::resoperation::OpCode;
+    use crate::value::InputArg;
+    if r.is_none() || r.is_constant() {
+        return MintedBox::Plain(Operand::from_opref(r));
+    }
+    let ty = r.ty().unwrap_or(Type::Void);
+    match r {
+        OpRef::InputArgInt(_) | OpRef::InputArgFloat(_) | OpRef::InputArgRef(_) => {
+            MintedBox::InputArg(InputArgRc::new(InputArg::from_type(ty, r.raw())))
+        }
+        _ => {
+            let opcode = match ty {
+                Type::Int => OpCode::SameAsI,
+                Type::Float => OpCode::SameAsF,
+                Type::Ref => OpCode::SameAsR,
+                Type::Void => OpCode::Jump,
+            };
+            let op: OpRc = OpRc::new(Op::new(opcode, &[]));
+            op.pos().set(r);
+            MintedBox::Op(op)
+        }
+    }
+}
+
 impl Operand {
     #[inline]
     fn fresh_const_value(value: Value) -> Operand {
@@ -604,17 +553,18 @@ impl Operand {
         }
     }
 
-    /// Wrap a bound op as `Operand::Op` (`Rc::clone`, cheap). The successor
-    /// (`resoperation.py AbstractResOp`) — no `box_cache` memoization, the `Rc`
-    /// itself IS the stable identity.
+    /// Wrap a bound op as `Operand::Op`. The successor
+    /// (`resoperation.py AbstractResOp`) — no `box_cache` memoization; the
+    /// pointer IS the stable identity. The caller keeps the `OpRc` alive.
     pub fn from_bound_op(op: &OpRc) -> Operand {
-        Operand::Op(op.clone())
+        Operand::Op(op)
     }
 
-    /// Wrap a bound input arg as `Operand::InputArg` (`Rc::clone`). Successor
-    /// (`resoperation.py AbstractInputArg`).
+    /// Wrap a bound input arg as `Operand::InputArg`. Successor
+    /// (`resoperation.py AbstractInputArg`). The caller keeps the `InputArgRc`
+    /// alive.
     pub fn from_bound_inputarg(ia: &InputArgRc) -> Operand {
-        Operand::InputArg(ia.clone())
+        Operand::InputArg(ia)
     }
 
     /// A constant operand — mints a fresh const box (`history.py:227`
@@ -673,36 +623,62 @@ impl Operand {
     /// `None`/`Const` ref sheds inline (identical to `from_opref`); a ResOp /
     /// InputArg position — which `from_opref` cannot represent and panics on —
     /// binds to a freshly-minted synthetic producer (`SameAs*` / `InputArg`)
-    /// carrying the same `pos`. The returned `Operand::Op` / `Operand::InputArg`
-    /// holds a strong `Rc`, so the synthetic producer stays alive for exactly as
-    /// long as the operand is stored — no external root table.
-    /// The vector optimizer's guard-strengthening / accumulation stitching uses
-    /// this where its producer buffers hold `Op` values (not `OpRc`), so no real
-    /// producer `Rc` is reachable to bind — `guard.py` emits fresh boxes,
-    /// `renamer.py` carries box objects.
+    /// carrying the same `pos`.
+    ///
+    /// Test helper: the minted producer is never released. Production code
+    /// mints with [`bound_from_opref_in`] / [`bound_from_opref_into`] so a
+    /// keepalive owner holds the box.
     pub fn bound_from_opref(r: OpRef) -> Operand {
-        use crate::resoperation::Op;
-        use crate::resoperation::OpCode;
-        use crate::value::InputArg;
-        if r.is_none() || r.is_constant() {
-            return Operand::from_opref(r);
-        }
-        let ty = r.ty().unwrap_or(Type::Void);
-        match r {
-            OpRef::InputArgInt(_) | OpRef::InputArgFloat(_) | OpRef::InputArgRef(_) => {
-                let ia: InputArgRc = InputArgRc::new(InputArg::from_type(ty, r.raw()));
-                Operand::from_bound_inputarg(&ia)
+        match mint_bound_producer(r) {
+            MintedBox::Plain(o) => o,
+            MintedBox::Op(rc) => {
+                let operand = Operand::Op(&rc);
+                std::mem::forget(rc);
+                operand
             }
-            _ => {
-                let opcode = match ty {
-                    Type::Int => OpCode::SameAsI,
-                    Type::Float => OpCode::SameAsF,
-                    Type::Ref => OpCode::SameAsR,
-                    Type::Void => OpCode::Jump,
-                };
-                let op: OpRc = OpRc::new(Op::new(opcode, &[]));
-                op.pos().set(r);
-                Operand::from_bound_op(&op)
+            MintedBox::InputArg(ia) => {
+                let operand = Operand::InputArg(&ia);
+                std::mem::forget(ia);
+                operand
+            }
+        }
+    }
+
+    /// [`bound_from_opref`](Self::bound_from_opref) plus keepalive: adopt the
+    /// minted producer into `arena` so the box lives for the compile.
+    pub fn bound_from_opref_in(r: OpRef, arena: &CompileArena) -> Operand {
+        match mint_bound_producer(r) {
+            MintedBox::Plain(o) => o,
+            MintedBox::Op(rc) => {
+                arena.adopt_op(&rc);
+                Operand::Op(&rc)
+            }
+            MintedBox::InputArg(ia) => {
+                arena.adopt_inputarg(&ia);
+                Operand::InputArg(&ia)
+            }
+        }
+    }
+
+    /// [`bound_from_opref`](Self::bound_from_opref) plus keepalive: push the
+    /// minted producer into `ops` / `inputargs` so a non-`CompileArena` list
+    /// holds the box.
+    pub fn bound_from_opref_into(
+        r: OpRef,
+        ops: &mut Vec<OpRc>,
+        inputargs: &mut Vec<InputArgRc>,
+    ) -> Operand {
+        match mint_bound_producer(r) {
+            MintedBox::Plain(o) => o,
+            MintedBox::Op(rc) => {
+                let operand = Operand::Op(&rc);
+                ops.push(rc);
+                operand
+            }
+            MintedBox::InputArg(ia) => {
+                let operand = Operand::InputArg(&ia);
+                inputargs.push(ia);
+                operand
             }
         }
     }
@@ -721,13 +697,16 @@ impl Operand {
         }
         match self.packed & OP_TAG {
             OP_OP => {
-                // SAFETY: the operand holds a strong count for the borrow.
-                let op = unsafe { &*(self.packed as *const crate::resoperation::Op) };
+                let ptr = self.packed as *const crate::resoperation::Op;
+                OpRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                let op = unsafe { &*ptr };
                 op.pos().get()
             }
             OP_INPUTARG => {
                 let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
-                // SAFETY: the operand holds a strong count for the borrow.
+                InputArgRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
                 let ia = unsafe { &*ptr };
                 OpRef::input_arg_typed(ia.index, ia.tp.get())
             }
@@ -789,14 +768,17 @@ impl Operand {
                 if self.packed == 0 {
                     Type::Void
                 } else {
-                    // SAFETY: the operand holds a strong count for the borrow.
-                    let op = unsafe { &*(self.packed as *const crate::resoperation::Op) };
+                    let ptr = self.packed as *const crate::resoperation::Op;
+                    OpRc::debug_assert_live(ptr);
+                    // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                    let op = unsafe { &*ptr };
                     op.pos().get().ty().unwrap_or(op.type_)
                 }
             }
             OP_INPUTARG => {
                 let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
-                // SAFETY: the operand holds a strong count for the borrow.
+                InputArgRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
                 unsafe { (*ptr).tp.get() }
             }
             OP_CONST => {
@@ -884,8 +866,10 @@ impl Operand {
         if self.packed == 0 || self.packed & OP_TAG != OP_INPUTARG {
             return None;
         }
-        // SAFETY: `OP_INPUTARG` packs the `InputArg` pointer this operand holds.
-        Some(unsafe { (*((self.packed & !OP_TAG) as *const crate::value::InputArg)).index })
+        let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
+        InputArgRc::debug_assert_live(ptr);
+        // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+        Some(unsafe { (*ptr).index })
     }
 
     pub fn is_resop(&self) -> bool {
@@ -953,9 +937,9 @@ impl Operand {
     /// call, so `f` must not rewrite `_forwarded` on that chain.
     #[inline]
     pub fn with_box_replacement<R>(&self, f: impl FnOnce(&Operand) -> R) -> R {
-        let view = std::mem::ManuallyDrop::new(Operand {
+        let view = Operand {
             packed: self.replacement_packed(false),
-        });
+        };
         f(&view)
     }
 
@@ -982,12 +966,10 @@ impl Operand {
         let mut cur = self.packed;
         loop {
             let packed_fwd = if cur & OP_TAG == OP_OP {
-                // SAFETY: `self` or the previous hop's `_forwarded` slot keeps this Op alive.
-                unsafe {
-                    crate::resoperation::packed_forwarded_of_op(
-                        cur as *const crate::resoperation::Op,
-                    )
-                }
+                let ptr = cur as *const crate::resoperation::Op;
+                OpRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                unsafe { crate::resoperation::packed_forwarded_of_op(ptr) }
             } else if cur & OP_TAG == OP_TEMPVAR {
                 unsafe {
                     crate::tempvar::packed_forwarded_of_tempvar(
@@ -995,12 +977,10 @@ impl Operand {
                     )
                 }
             } else {
-                // SAFETY: `self` or the previous hop's `_forwarded` slot keeps this InputArg alive.
-                unsafe {
-                    crate::resoperation::packed_forwarded_of_inputarg(
-                        (cur & !OP_TAG) as *const crate::value::InputArg,
-                    )
-                }
+                let ptr = (cur & !OP_TAG) as *const crate::value::InputArg;
+                InputArgRc::debug_assert_live(ptr);
+                // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+                unsafe { crate::resoperation::packed_forwarded_of_inputarg(ptr) }
             };
             match classify_packed_forwarded(packed_fwd) {
                 PackedForwarded::None | PackedForwarded::Info => return cur,
@@ -1019,14 +999,14 @@ impl Operand {
                     return if not_const {
                         cur
                     } else {
-                        std::mem::ManuallyDrop::new(Operand::SmallInt(enc)).packed
+                        Operand::SmallInt(enc).packed
                     };
                 }
                 PackedForwarded::SmallWide(id) => {
                     return if not_const {
                         cur
                     } else {
-                        std::mem::ManuallyDrop::new(Operand::SmallWide(id)).packed
+                        Operand::SmallWide(id).packed
                     };
                 }
             }
@@ -1153,12 +1133,10 @@ impl Operand {
             return None;
         }
         let packed_fwd = if self.packed & OP_TAG == OP_OP {
-            // SAFETY: `OP_OP` packs the producer `Op` pointer; this operand holds it.
-            unsafe {
-                crate::resoperation::packed_forwarded_of_op(
-                    self.packed as *const crate::resoperation::Op,
-                )
-            }
+            let ptr = self.packed as *const crate::resoperation::Op;
+            OpRc::debug_assert_live(ptr);
+            // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+            unsafe { crate::resoperation::packed_forwarded_of_op(ptr) }
         } else if self.packed & OP_TAG == OP_TEMPVAR {
             // SAFETY: `OP_TEMPVAR` packs the `TempVar` pointer; this operand holds it.
             unsafe {
@@ -1167,12 +1145,10 @@ impl Operand {
                 )
             }
         } else if self.packed & OP_TAG == OP_INPUTARG {
-            // SAFETY: `OP_INPUTARG` packs the `InputArg` pointer; this operand holds it.
-            unsafe {
-                crate::resoperation::packed_forwarded_of_inputarg(
-                    (self.packed & !OP_TAG) as *const crate::value::InputArg,
-                )
-            }
+            let ptr = (self.packed & !OP_TAG) as *const crate::value::InputArg;
+            InputArgRc::debug_assert_live(ptr);
+            // SAFETY: the producer's owner (compile arena / op list) outlives every operand naming it.
+            unsafe { crate::resoperation::packed_forwarded_of_inputarg(ptr) }
         } else {
             return None;
         };
@@ -1515,7 +1491,8 @@ mod tests {
     /// exercising `{get,set,clear}_forwarded` on the carried producer.
     #[test]
     fn forwarding_get_set_clear_on_op() {
-        let a = Operand::from_bound_op(&op_at(0, Type::Int));
+        let a_op = op_at(0, Type::Int);
+        let a = Operand::from_bound_op(&a_op);
         let b = op_at(1, Type::Int);
         assert!(matches!(a.get_forwarded(), Forwarded::None));
         a.set_forwarded_op(&b);
@@ -1552,7 +1529,8 @@ mod tests {
     /// no registry-side keep-alive can be asked to prevent.
     #[test]
     fn a_forwarded_target_survives_every_other_reference_being_dropped() {
-        let a = Operand::from_bound_op(&op_at(0, Type::Int));
+        let a_op = op_at(0, Type::Int);
+        let a = Operand::from_bound_op(&a_op);
 
         // Two hops, so the walk has to hold the middle alive to reach the end.
         let (b_ptr, c_ptr) = {
@@ -1578,7 +1556,8 @@ mod tests {
 
         // The InputArg twin: `compile.py` / `unroll.py` redirect inputargs the
         // same way in bridge import and retrace remap.
-        let d = Operand::from_bound_op(&op_at(3, Type::Int));
+        let d_op = op_at(3, Type::Int);
+        let d = Operand::from_bound_op(&d_op);
         let e_ptr = {
             let e = InputArgRc::new(InputArg::from_type(Type::Int, 9));
             d.set_forwarded_inputarg(&e);
@@ -1715,7 +1694,8 @@ mod tests {
         use crate::op_info::OpInfo;
         use crate::ptr_info::PtrInfo;
 
-        let a = Operand::from_bound_op(&op_at(0, Type::Ref));
+        let a_op = op_at(0, Type::Ref);
+        let a = Operand::from_bound_op(&a_op);
         assert!(a.ptr_info().is_none() && a.int_bound().is_none());
         assert!(a.ptr_info_handle().is_none() && a.int_bound_handle().is_none());
         assert!(a.ptr_info_mut().is_none() && a.int_bound_mut().is_none());
@@ -1726,7 +1706,8 @@ mod tests {
         assert!(a.int_bound_handle().is_none());
         assert!(a.int_bound_mut().is_none());
 
-        let b = Operand::from_bound_op(&op_at(1, Type::Int));
+        let b_op = op_at(1, Type::Int);
+        let b = Operand::from_bound_op(&b_op);
         b.set_forwarded_info(OpInfo::int_bound(IntBound::from_constant(42)));
         let ib = b.int_bound().expect("int_bound Some");
         assert!(ib.is_constant());
@@ -1838,7 +1819,8 @@ mod tests {
 
     #[test]
     fn set_forwarded_const_wide_keeps_token_identity() {
-        let host = Operand::from_bound_op(&op_at(0, Type::Ref));
+        let host_op = op_at(0, Type::Ref);
+        let host = Operand::from_bound_op(&host_op);
         host.set_forwarded_const(Const::from_gcref(GcRef(0x1000)));
         let first = host.get_box_replacement(false);
         let second = host.get_box_replacement(false);
@@ -1866,7 +1848,8 @@ mod tests {
 
     #[test]
     fn temp_var_operand_is_bound_int_and_round_trips_to_opref() {
-        let tv = Operand::temp_var(crate::tempvar::TempVar::new_rc(0xFFFF_0003));
+        let tv_rc = crate::tempvar::TempVar::new_rc(0xFFFF_0003);
+        let tv = Operand::temp_var(&tv_rc);
         assert!(tv.is_temp_var());
         assert!(tv.is_bound());
         assert!(!tv.is_constant());
@@ -1932,8 +1915,7 @@ mod tests {
         assert_accessors_match_view(&Operand::from_bound_op(&op));
         let ia = InputArgRc::new(InputArg::from_type(Type::Ref, 2));
         assert_accessors_match_view(&Operand::from_bound_inputarg(&ia));
-        assert_accessors_match_view(&Operand::temp_var(crate::tempvar::TempVar::new_rc(
-            0xFFFF_0003,
-        )));
+        let tv_rc = crate::tempvar::TempVar::new_rc(0xFFFF_0003);
+        assert_accessors_match_view(&Operand::temp_var(&tv_rc));
     }
 }

@@ -2,6 +2,7 @@
 pub mod icf;
 pub use icf::{icf_identity_token, icf_path_hash};
 pub mod bitstring;
+pub mod compile_arena;
 pub mod const_ptr_table;
 pub mod debug;
 pub mod descr;
@@ -43,6 +44,7 @@ pub mod value;
 pub use linkme;
 
 // Re-export key types at crate root for convenience.
+pub use compile_arena::CompileArena;
 pub use descr::{
     AccumInfo, ArrayDescr, ArrayFlag, CallDescr, DebugMergePointDescr, DebugMergePointInfo, Descr,
     DescrRef, FailDescr, FailDescrCell, FailDescrStore, FieldDescr, GC_FLAG_SHIFT,
@@ -64,8 +66,9 @@ pub use effectinfo::{
 pub use indexmap_ext::{ConstMap, IndexMapExt};
 pub use op_type_index::{OpTypeIndex, PosIndex};
 pub use resoperation::{
-    AbstractValue, ArrayDescrInfo, BoxEnv, FieldDescrInfo, GuardPendingFieldEntry, OPCODE_COUNT,
-    Op, OpCode, OpRc, OpRef, RdVirtualInfo, VectorizationInfo, VirtualFieldsInfo, format_trace,
+    AbstractValue, ArrayDescrInfo, BoxEnv, DescrBorrow, FieldDescrInfo, GuardPendingFieldEntry,
+    OPCODE_COUNT, Op, OpCode, OpRc, OpRef, RdVirtualInfo, VectorizationInfo, VirtualFieldsInfo,
+    format_trace,
 };
 pub use resumecode::NumberingRef;
 pub use tempvar::{TempVar, TempVarRc};

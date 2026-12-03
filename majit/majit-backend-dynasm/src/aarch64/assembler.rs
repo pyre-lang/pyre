@@ -3033,14 +3033,17 @@ impl<'a> AssemblerARM64<'a> {
             | OpCode::Strlen
             | OpCode::Unicodelen => {
                 if let (Some(Loc::Reg(base)), Some(Loc::Reg(dst))) = (arglocs.first(), result_loc) {
-                    let ofs = op.with_field_descr(|fd| fd.offset() as i32).unwrap_or(0);
-                    let field_size = op.with_field_descr(|fd| fd.field_size()).unwrap_or(8);
+                    // SAFETY: op's descr is not set or cleared while this view lives.
+                    let ofs = unsafe { op.with_field_descr(|fd| fd.offset() as i32) }.unwrap_or(0);
+                    // SAFETY: op's descr is not set or cleared while this view lives.
+                    let field_size =
+                        unsafe { op.with_field_descr(|fd| fd.field_size()) }.unwrap_or(8);
                     // `ldar` has a base register and no offset. x16 is ip0.
                     // ArraylenGc/Strlen/Unicodelen share this emitter; their
                     // descrs never carry the Acquire bit.
+                    // SAFETY: op's descr is not set or cleared while this view lives.
                     let acquire = !dst.is_xmm
-                        && op
-                            .with_field_descr(|fd| fd.load_is_acquire())
+                        && unsafe { op.with_field_descr(|fd| fd.load_is_acquire()) }
                             .unwrap_or(false);
                     if dst.is_xmm {
                         dynasm!(self.mc ; .arch aarch64 ; ldr D(dst.value), [X(base.value), ofs as u32]);
@@ -3088,15 +3091,17 @@ impl<'a> AssemblerARM64<'a> {
                 if let (Some(base_loc), Some(index_loc), Some(Loc::Reg(dst))) =
                     (arglocs.first(), arglocs.get(1), result_loc)
                 {
-                    let (base_size, item_size, signed) = op
-                        .with_array_descr(|ad| {
+                    // SAFETY: op's descr is not set or cleared while this view lives.
+                    let (base_size, item_size, signed) = unsafe {
+                        op.with_array_descr(|ad| {
                             (
                                 ad.base_size() as i32,
                                 ad.item_size() as i32,
                                 op.opcode.result_type() == Type::Int && ad.is_item_signed(),
                             )
                         })
-                        .unwrap_or((0, 8, false));
+                    }
+                    .unwrap_or((0, 8, false));
                     let index_reg = match index_loc {
                         Loc::Reg(r) => r.value,
                         _ => {
@@ -3166,9 +3171,11 @@ impl<'a> AssemblerARM64<'a> {
                 if let (Some(Loc::Reg(base)), Some(index_loc), Some(value_loc)) =
                     (arglocs.first(), arglocs.get(1), arglocs.get(2))
                 {
-                    let (base_size, item_size) = op
-                        .with_array_descr(|ad| (ad.base_size() as i32, ad.item_size() as i32))
-                        .unwrap_or((0, 8));
+                    // SAFETY: op's descr is not set or cleared while this view lives.
+                    let (base_size, item_size) = unsafe {
+                        op.with_array_descr(|ad| (ad.base_size() as i32, ad.item_size() as i32))
+                    }
+                    .unwrap_or((0, 8));
                     let index_reg = 16u8;
                     let value_reg = 17u8;
 
@@ -3252,12 +3259,13 @@ impl<'a> AssemblerARM64<'a> {
                         op.opcode,
                     );
                 };
-                let ofs = op.with_field_descr(|fd| fd.offset() as i32).unwrap_or(0);
-                let field_size = op.with_field_descr(|fd| fd.field_size()).unwrap_or(8);
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let ofs = unsafe { op.with_field_descr(|fd| fd.offset() as i32) }.unwrap_or(0);
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let field_size = unsafe { op.with_field_descr(|fd| fd.field_size()) }.unwrap_or(8);
+                // SAFETY: op's descr is not set or cleared while this view lives.
                 let release = !matches!(val_loc, Loc::Reg(v) if v.is_xmm)
-                    && op
-                        .with_field_descr(|fd| fd.store_is_release())
-                        .unwrap_or(false);
+                    && unsafe { op.with_field_descr(|fd| fd.store_is_release()) }.unwrap_or(false);
                 if release {
                     // `stlr` addresses a base register, not base+offset.
                     // x16 is ip0 for the address; keep the value out of x16.
@@ -3304,17 +3312,19 @@ impl<'a> AssemblerARM64<'a> {
                     };
                     let nsize = match arglocs.get(3) {
                         Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        _ => op
-                            .with_array_descr(|ad| {
+                        // SAFETY: op's descr is not set or cleared while this view lives.
+                        _ => unsafe {
+                            op.with_array_descr(|ad| {
                                 let s = ad.item_size() as i64;
                                 if ad.is_item_signed() { -s } else { s }
                             })
-                            .unwrap_or(8),
+                        }
+                        .unwrap_or(8),
                     };
+                    // SAFETY: op's descr is not set or cleared while this view lives.
                     let acquire = matches!(op.opcode, OpCode::RawLoadI)
                         && !dst.is_xmm
-                        && op
-                            .with_array_descr(|ad| ad.load_is_acquire())
+                        && unsafe { op.with_array_descr(|ad| ad.load_is_acquire()) }
                             .unwrap_or(false);
                     match arglocs.first() {
                         Some(Loc::Reg(base)) => {
@@ -3431,12 +3441,14 @@ impl<'a> AssemblerARM64<'a> {
                 {
                     let nsize = match arglocs.get(3) {
                         Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        _ => op
-                            .with_array_descr(|ad| {
+                        // SAFETY: op's descr is not set or cleared while this view lives.
+                        _ => unsafe {
+                            op.with_array_descr(|ad| {
                                 let s = ad.item_size() as i64;
                                 if ad.is_item_signed() { -s } else { s }
                             })
-                            .unwrap_or(8),
+                        }
+                        .unwrap_or(8),
                     };
                     // aarch64/opassembler.py:402 keeps `ofs_loc.value` at
                     // the Signed word width; `_try_use_older_box` (rewrite.
@@ -3632,9 +3644,10 @@ impl<'a> AssemblerARM64<'a> {
                 // route to the metainterp `exit_frame_with_exception_descr_ref`
                 // when the FINISH was emitted for
                 // `pyjitpl.py compile_exit_frame_with_exception`.
-                let is_exit_exc = op
-                    .with_fail_descr(|fd| fd.is_exit_frame_with_exception())
-                    .unwrap_or(false);
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let is_exit_exc =
+                    unsafe { op.with_fail_descr(|fd| fd.is_exit_frame_with_exception()) }
+                        .unwrap_or(false);
                 let global_descr_ptr = if is_exit_exc {
                     self.exit_frame_with_exception_descr_ref_ptr()
                 } else {
@@ -3758,7 +3771,8 @@ impl<'a> AssemblerARM64<'a> {
             | OpCode::CallReleaseGilI
             | OpCode::CallReleaseGilF
             | OpCode::CallReleaseGilN => {
-                let oopspec = op.with_call_descr(|cd| cd.get_extra_info().oopspecindex);
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let oopspec = unsafe { op.with_call_descr(|cd| cd.get_extra_info().oopspecindex) };
                 let is_raw_free =
                     op.opcode == OpCode::CallN && oopspec == Some(majit_ir::OopSpecIndex::RawFree);
                 let is_math_sqrt = oopspec == Some(majit_ir::OopSpecIndex::MathSqrt);
@@ -3784,8 +3798,10 @@ impl<'a> AssemblerARM64<'a> {
                 }
             }
             OpCode::CallR => {
-                let is_nursery_alloc = op.with_call_descr(|cd| cd.get_extra_info().runtime_helper)
-                    == Some(majit_ir::RuntimeHelperKind::NurseryAlloc);
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let is_nursery_alloc =
+                    (unsafe { op.with_call_descr(|cd| cd.get_extra_info().runtime_helper) })
+                        == Some(majit_ir::RuntimeHelperKind::NurseryAlloc);
                 if is_nursery_alloc {
                     self.genop_nursery_alloc_inline(op, arglocs);
                 } else {
@@ -3944,9 +3960,10 @@ impl<'a> AssemblerARM64<'a> {
                 // Headerless allocators have no `GcHeader` and do not collect
                 // on the overflow path. Cranelift and wasm do not install one.
                 let headerless = op.opcode == OpCode::CallMallocNurseryVarsizeHeaderless;
-                let (base_size, type_id) = op
-                    .with_array_descr(|ad| (ad.base_size(), ad.type_id()))
-                    .expect("CallMallocNurseryVarsize requires an ArrayDescr");
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let (base_size, type_id) =
+                    unsafe { op.with_array_descr(|ad| (ad.base_size(), ad.type_id())) }
+                        .expect("CallMallocNurseryVarsize requires an ArrayDescr");
                 let base_size = base_size as i64;
                 let type_id = type_id as i64;
                 let itemsize = match arglocs.get(1) {
@@ -5011,7 +5028,8 @@ impl<'a> AssemblerARM64<'a> {
         // that was written to jf_force_descr.
         let descr: majit_ir::DescrRef = if let Some(pre) = self.pending_force_descr.take() {
             pre
-        } else if let Some(d) = op.getdescr() {
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        } else if let Some(d) = unsafe { op.descr_ref() } {
             // Guard exit — `compile.py` ResumeGuardDescr family.
             // Use the metainterp `AbstractFailDescr` Arc from `op.descr`
             // directly.  Refresh the descr's `fail_arg_types` slot when the
@@ -5027,7 +5045,7 @@ impl<'a> AssemblerARM64<'a> {
             if let Some(fd) = d.as_fail_descr() {
                 self.ensure_fail_arg_types(op, Some(op_index), fd);
             }
-            d
+            (*d).clone()
         } else {
             // Test scaffold: tests synthesise guard ops without op.descr.
             // Mint a fresh metainterp ResumeGuardDescr to carry the
@@ -5768,12 +5786,14 @@ impl<'a> AssemblerARM64<'a> {
 
     fn infer_fail_arg_types(&self, op: &Op, op_index: Option<usize>) -> SmallVec<[Type; 8]> {
         if (op.opcode == OpCode::Finish || op.opcode == OpCode::Jump)
-            && let Some(descr_types) = op
-                .with_fail_descr(|fd| {
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            && let Some(descr_types) = unsafe {
+                op.with_fail_descr(|fd| {
                     let dt = fd.fail_arg_types();
                     (!dt.is_empty()).then(|| SmallVec::from_slice(dt))
                 })
-                .flatten()
+            }
+            .flatten()
         {
             return descr_types;
         }
@@ -6413,9 +6433,10 @@ impl<'a> AssemblerARM64<'a> {
         // aarch64/opassembler.py `_emit_call`:
         // `if effectinfo is None or effectinfo.check_can_collect(): cb.emit()`
         // else `cb.emit_no_collect()`. A missing CallDescr is the None arm.
-        let can_collect = op
-            .with_call_descr(|descr| descr.get_extra_info().check_can_collect())
-            .unwrap_or(true);
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let can_collect =
+            unsafe { op.with_call_descr(|descr| descr.get_extra_info().check_can_collect()) }
+                .unwrap_or(true);
         if can_collect && let Some(gcmap) = self.pending_malloc_nursery_gcmap {
             self.push_gcmap(gcmap as *mut usize);
         }
@@ -7166,8 +7187,9 @@ impl<'a> AssemblerARM64<'a> {
         if let Some(descr) = op.getdescr() {
             majit_ir::descr::stamp_and_assert_array_tid_for_malloc(&descr, "genop_new_array");
         }
-        let (base_size, item_size, type_id, len_ofs) = op
-            .with_array_descr(|ad| {
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let (base_size, item_size, type_id, len_ofs) = unsafe {
+            op.with_array_descr(|ad| {
                 (
                     ad.base_size() as i64,
                     ad.item_size() as i64,
@@ -7175,7 +7197,8 @@ impl<'a> AssemblerARM64<'a> {
                     ad.len_descr().map_or(0, |fd| fd.offset() as i64),
                 )
             })
-            .unwrap_or((8, 8, 0, 0));
+        }
+        .unwrap_or((8, 8, 0, 0));
         let clear = matches!(op.opcode, OpCode::NewArrayClear) as i64;
         self.emit_load_to_rax(*len_loc);
         dynasm!(self.mc ; .arch aarch64 ; mov x4, x0);
@@ -7548,13 +7571,16 @@ impl<'a> AssemblerARM64<'a> {
     /// Fallback used only when the descr is missing (should never happen
     /// for NEWSTR/NEWUNICODE after `inject_builtin_string_descrs`).
     fn array_token_from_descr(op: &Op, fallback_base: i64, fallback_item: i64) -> (i64, i64, i64) {
-        op.with_array_descr(|ad| {
-            (
-                ad.base_size() as i64,
-                ad.item_size() as i64,
-                ad.type_id() as i64,
-            )
-        })
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe {
+            op.with_array_descr(|ad| {
+                (
+                    ad.base_size() as i64,
+                    ad.item_size() as i64,
+                    ad.type_id() as i64,
+                )
+            })
+        }
         .unwrap_or((fallback_base, fallback_item, 0))
     }
 
@@ -7604,9 +7630,10 @@ impl<'a> AssemblerARM64<'a> {
         if matches!(size_loc, Loc::Immed(i) | Loc::ImmedFloat(i) if i.value == 0) {
             return;
         }
-        let (base_size, item_size) = op
-            .with_array_descr(|ad| (ad.base_size() as i64, ad.item_size() as i64))
-            .unwrap_or((8, 8));
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let (base_size, item_size) =
+            unsafe { op.with_array_descr(|ad| (ad.base_size() as i64, ad.item_size() as i64)) }
+                .unwrap_or((8, 8));
 
         // The scale operands are the `st.const_int(scale)` pair that
         // `rewrite.rs` emits for every ZERO_ARRAY, so `make_sure_var_in_reg`

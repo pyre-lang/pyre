@@ -194,7 +194,9 @@ impl Clone for FieldEntry {
         if self.is_preamble_word() {
             FieldEntry::Preamble(Box::new(self.as_preamble().expect("preamble").clone()))
         } else {
-            FieldEntry::Value(crate::operand::Operand::clone_from_packed(self.packed))
+            FieldEntry {
+                packed: self.packed,
+            }
         }
     }
 }
@@ -204,8 +206,6 @@ impl Drop for FieldEntry {
         if self.is_preamble_word() {
             let p = (self.packed & !7) as *mut PreambleOp;
             drop(unsafe { Box::from_raw(p) });
-        } else {
-            crate::operand::Operand::drop_packed(self.packed);
         }
     }
 }

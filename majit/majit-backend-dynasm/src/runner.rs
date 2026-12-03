@@ -649,6 +649,7 @@ fn register_active_hooks(supports_guard_gc_type: bool, has_gcrootmap: bool) {
     majit_gc::set_active_alloc_nursery_collecting_typed_roots(Some(
         dynasm_alloc_nursery_collecting_typed_roots,
     ));
+    majit_gc::set_active_collector_id(Some(dynasm_active_collector_id));
     majit_gc::set_active_alloc_oldgen_typed(Some(dynasm_alloc_oldgen_typed));
     majit_gc::set_active_alloc_young_nonmoving_typed(Some(dynasm_alloc_young_nonmoving_typed));
     majit_gc::set_active_alloc_young_nonmoving_typed_no_collect(Some(
@@ -983,6 +984,19 @@ fn dynasm_alloc_nursery_collecting_typed(type_id: u32, size: usize) -> GcRef {
         return r;
     }
     majit_gc::GcHandle.alloc_nursery_typed(type_id, size)
+}
+
+/// MiniMark id of this thread's box, or of the `gc_sync` singleton.
+/// Same lookup as the collecting alloc trampolines; 0 when neither is
+/// installed. Read-only so it can run while a box borrow is held.
+fn dynasm_active_collector_id() -> u32 {
+    if let Some(id) = gc_box::with_reentrant_ref(|gc| gc.collector_id()) {
+        return id;
+    }
+    if majit_gc::gc_sync::is_initialized() {
+        return majit_gc::gc_sync::gc_query_reentrant(|g| g.collector_id());
+    }
+    0
 }
 
 /// Rooted collecting allocation used when a residual helper has manufactured

@@ -736,10 +736,10 @@ pub(crate) fn drop_packed_forwarded(w: u64) {
 /// Turn an `OpRef` into a **bound** [`Operand`](crate::operand::Operand) for
 /// op-argument / fail-arg fixtures: `None` / `Const` shed inline, an
 /// `InputArg` / `ResOp` position binds to a freshly-minted synthetic producer
-/// (`Operand::Op` / `Operand::InputArg`) carrying the same `pos`. The returned
-/// operand holds a strong `Rc`, so the synthetic producer stays alive as long
-/// as the operand is stored. Used behind the per-crate `as rb` import in the
-/// backend / gc / jit-trace test suites.
+/// (`Operand::Op` / `Operand::InputArg`) carrying the same `pos`. Test helper:
+/// the minted producer is never released (`Operand::bound_from_opref`). Used
+/// behind the per-crate `as rb` import in the backend / gc / jit-trace test
+/// suites.
 #[cfg(feature = "test-support")]
 pub fn bound_operand_from_opref(a: OpRef) -> crate::operand::Operand {
     crate::operand::Operand::bound_from_opref(a)
@@ -752,22 +752,11 @@ pub fn bound_operand_from_opref(a: OpRef) -> crate::operand::Operand {
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::operand::Operand;
-    use crate::resoperation::{Op, OpCode};
     use crate::{OpRef, Type};
 
-    /// A self-rooting bound `Operand::Op` at `position`: the returned operand
-    /// holds a strong `Rc` to the synthetic `SameAs*` / `Jump` producer, so it
-    /// keeps that producer alive on its own and `to_opref()`s to
-    /// `(type, position)`.
+    /// A bound `Operand::Op` at `position`. Test helper: the minted producer
+    /// is never released (`Operand::bound_from_opref`).
     pub(crate) fn bound_resop_operand(tp: Type, position: u32) -> Operand {
-        let opcode = match tp {
-            Type::Int => OpCode::SameAsI,
-            Type::Float => OpCode::SameAsF,
-            Type::Ref => OpCode::SameAsR,
-            Type::Void => OpCode::Jump,
-        };
-        let op = crate::resoperation::OpRc::new(Op::new(opcode, &[]));
-        op.pos().set(OpRef::op_typed(position, tp));
-        Operand::from_bound_op(&op)
+        Operand::bound_from_opref(OpRef::op_typed(position, tp))
     }
 }

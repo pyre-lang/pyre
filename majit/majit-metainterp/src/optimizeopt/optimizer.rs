@@ -30,13 +30,38 @@ pub const ENABLE_ALL_OPTS: &str = "intbounds:rewrite:virtualize:string:pure:earl
 /// Translated from rpython/jit/metainterp/optimizeopt/optimizer.py.
 /// Chains multiple optimization passes and drives operations through them.
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, Op, OpCode, OpRc, OpRef, Type};
+use majit_ir::{CompileArena, DescrRef, Op, OpCode, OpRc, OpRef, Type};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::optimizeopt::info::PtrInfo;
 use crate::optimizeopt::intutils::IntBound;
 use crate::optimizeopt::{SnapshotBoxes, SnapshotFramePcs, SnapshotFrameSizes};
+
+/// Debug-only: every optimizer-reachable box must outlive the compile.
+/// Production uses the arena / `live_synthetics` / `inputargs` snapshot.
+/// Tests also accept `history.rs` `test_support::PRODUCER_ROOTS`.
+#[cfg(debug_assertions)]
+pub(crate) fn audit_compile_arena(
+    arena: &CompileArena,
+    ops: &[OpRc],
+    live_synthetics: &[OpRc],
+    inputargs: &[Operand],
+) {
+    #[cfg(not(test))]
+    {
+        arena.audit_reachable(ops, live_synthetics, inputargs);
+    }
+    #[cfg(test)]
+    {
+        let (pool_ops, pool_ias) = crate::history::test_support::rooted_producers();
+        let mut extra_ops = live_synthetics.to_vec();
+        extra_ops.extend(pool_ops);
+        let mut extra_inputargs = inputargs.to_vec();
+        extra_inputargs.extend(pool_ias.iter().map(Operand::from_bound_inputarg));
+        arena.audit_reachable(ops, &extra_ops, &extra_inputargs);
+    }
+}
 
 /// optimizer.py OptimizationResult: result of an optimization pass.
 #[derive(Debug)]
@@ -344,6 +369,10 @@ pub struct Optimizer {
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
     pub jitdriver_sd: usize,
+    /// Per-compile keepalive (`opencoder.py TraceIterator` `cls()` boxes;
+    /// `compile.py compile_retrace` / `history.py TargetToken.short_preamble`
+    /// hold clones).
+    pub arena: Rc<CompileArena>,
     passes: Vec<Rc<dyn Optimization>>,
     pub pureop_historylength: usize,
     /// Final num_inputs after optimization (may increase if virtualizable
@@ -1034,7 +1063,8 @@ impl Optimizer {
             // Op.type_ carries `tp` intrinsically (`ResOperation.type` /
             // `same_as_for_type`); the immediate push below makes the
             // SameAs producer the authoritative type source.
-            let op_rc = OpRc::new(op);
+            let op_rc = OpRc::new_in(&ctx.arena, op);
+            ctx.arena.adopt_op(&op_rc);
             ctx.emitted_operations
                 .insert(majit_ir::operand::Operand::from_bound_op(&op_rc));
             let same_as_box = Operand::from_bound_op(&op_rc);
@@ -1361,6 +1391,7 @@ impl Optimizer {
         Optimizer {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            arena: CompileArena::new(),
             passes: Vec::new(),
             pureop_historylength: crate::jit::PARAMETERS.pureop_historylength as usize,
             final_num_inputs: 0,
@@ -1422,12 +1453,14 @@ impl Optimizer {
         inputarg_base: u32,
         start_next_pos: u32,
     ) -> OptContext {
-        OptContext::with_num_inputs_and_start_pos(
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(
             estimated_ops,
             num_inputs,
             inputarg_base,
             start_next_pos,
-        )
+        );
+        ctx.arena = Rc::clone(&self.arena);
+        ctx
     }
 
     /// Record a CALL_PURE result for cross-iteration constant folding.
@@ -2524,7 +2557,8 @@ impl Optimizer {
         if !op.opcode.is_call_pure() {
             return false;
         }
-        op.with_call_descr(|cd| cd.get_extra_info().check_can_raise(true))
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe { op.with_call_descr(|cd| cd.get_extra_info().check_can_raise(true)) }
             .unwrap_or(false)
     }
 
@@ -2609,7 +2643,7 @@ impl Optimizer {
         // recorded positions, so this entry keeps each op's `pos` and only
         // rebinds a later arg / fail_arg onto the fresh `Rc` of the op that
         // owns that position. Void results stay uncached.
-        let ops_rc = Self::rebind_wrapped_trace_ops(ops);
+        let ops_rc = Self::rebind_wrapped_trace_ops(ops, &self.arena);
         // This `&[Op]` convenience overload backs unit-test fixtures and the
         // legacy `propagate_all_forward` / `optimize_trace_with_constants`
         // helpers, not the production JIT path (which uses the `_oprc` /
@@ -2626,13 +2660,17 @@ impl Optimizer {
     /// Wrap each recorded `Op` in a fresh `OpRc` and rebind later args the
     /// way `TraceIterator::_cache` does: a non-void result is the object
     /// later positions name. Positions stay as the fixture recorded them.
-    pub(crate) fn rebind_wrapped_trace_ops(ops: &[Op]) -> Vec<majit_ir::OpRc> {
+    pub(crate) fn rebind_wrapped_trace_ops(
+        ops: &[Op],
+        arena: &CompileArena,
+    ) -> Vec<majit_ir::OpRc> {
         let mut wrapped: Vec<majit_ir::OpRc> = Vec::with_capacity(ops.len());
         // First InputArg at each index. Later args at that index reuse it,
         // the same way `TraceIterator` seeds `_cache` once per input.
         let mut input_cache: Vec<(u32, Operand)> = Vec::new();
         for op in ops {
-            let rc = OpRc::new(op.clone());
+            let rc = OpRc::new_in(arena, op.clone());
+            arena.adopt_op(&rc);
             for i in 0..rc.num_args() {
                 let arg = rc.arg(i);
                 if let Some(rebound) = Self::rebound_arg_to_wrapped(&arg, &wrapped)
@@ -4046,11 +4084,15 @@ impl Optimizer {
                 .unwrap_or(ops.len());
             let extra_same_as_len = loop_info.extra_same_as.len();
             for (offset, op) in loop_info.extra_same_as.into_iter().enumerate() {
-                ops.insert(term_idx + offset, OpRc::new(op));
+                let rc = OpRc::new_in(&self.arena, op);
+                self.arena.adopt_op(&rc);
+                ops.insert(term_idx + offset, rc);
             }
             let before_label_idx = term_idx + extra_same_as_len;
             for (offset, op) in loop_info.extra_before_label.into_iter().enumerate() {
-                ops.insert(before_label_idx + offset, OpRc::new(op));
+                let rc = OpRc::new_in(&self.arena, op);
+                self.arena.adopt_op(&rc);
+                ops.insert(before_label_idx + offset, rc);
             }
         }
         // resume.py:411-417 parity: store_final_boxes_in_guard
@@ -4080,6 +4122,8 @@ impl Optimizer {
             }
         }
         drop(_ctx_roots);
+        #[cfg(debug_assertions)]
+        audit_compile_arena(&ctx.arena, &ops, &ctx.live_synthetics, &ctx.inputargs);
         self.final_ctx = Some(ctx);
         drop(_emitted);
         Ok(ops)
@@ -4360,6 +4404,15 @@ impl Optimizer {
                 let result =
                     self.jump_to_preamble(&terminal_jump, target_tokens, optimized_ops, &mut ctx);
                 drop(ctx_here);
+                #[cfg(debug_assertions)]
+                if let Ok((ref result_ops, _)) = result {
+                    audit_compile_arena(
+                        &ctx.arena,
+                        result_ops,
+                        &ctx.live_synthetics,
+                        &ctx.inputargs,
+                    );
+                }
                 self.final_ctx = Some(ctx);
                 return result;
             }
@@ -4460,6 +4513,15 @@ impl Optimizer {
                         &mut ctx,
                     );
                     drop(ctx_tail);
+                    #[cfg(debug_assertions)]
+                    if let Ok((ref result_ops, _)) = result {
+                        audit_compile_arena(
+                            &ctx.arena,
+                            result_ops,
+                            &ctx.live_synthetics,
+                            &ctx.inputargs,
+                        );
+                    }
                     self.final_ctx = Some(ctx);
                     return result;
                 }
@@ -4469,6 +4531,8 @@ impl Optimizer {
                 result.append(&mut ctx.new_operations);
                 drop(result_pub);
                 drop(ctx_tail);
+                #[cfg(debug_assertions)]
+                audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
                 self.final_ctx = Some(ctx);
                 return Ok((result, false));
             }
@@ -4482,6 +4546,8 @@ impl Optimizer {
             result.append(&mut ctx.new_operations);
             drop(result_pub);
             drop(ctx_tail);
+            #[cfg(debug_assertions)]
+            audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
             self.final_ctx = Some(ctx);
             return Ok((result, false));
         }
@@ -4540,6 +4606,7 @@ impl Optimizer {
                 &ctx.quasi_immutable_deps,
             );
             state.patchguardop = self.patchguardop.clone();
+            state.adopt_exported_graph();
             self.exported_loop_state = Some(state);
             // unroll.py:234-236 returns `self._newoperations` whole, so the
             // retrace is built on the flush + end-of-preamble force + failed
@@ -4556,6 +4623,8 @@ impl Optimizer {
             Self::clean_optimization_info(&result);
             drop(result_pub);
             drop(ctx_tail);
+            #[cfg(debug_assertions)]
+            audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
             self.final_ctx = Some(ctx);
             return Ok((result, true));
         }
@@ -4590,6 +4659,8 @@ impl Optimizer {
             result.append(&mut ctx.new_operations);
             drop(result_pub);
             drop(ctx_tail);
+            #[cfg(debug_assertions)]
+            audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
             self.final_ctx = Some(ctx);
             return Ok((result, false));
         }
@@ -4614,6 +4685,10 @@ impl Optimizer {
             Ok((result, false))
         };
         drop(ctx_tail);
+        #[cfg(debug_assertions)]
+        if let Ok((ref result_ops, _)) = result {
+            audit_compile_arena(&ctx.arena, result_ops, &ctx.live_synthetics, &ctx.inputargs);
+        }
         self.final_ctx = Some(ctx);
         result
     }
@@ -4663,7 +4738,9 @@ impl Optimizer {
                 ));
             }
         }
-        self.send_extra_operation(&OpRc::new(jump_op.clone()), ctx)?;
+        let jump_rc = OpRc::new_in(&self.arena, jump_op.clone());
+        self.arena.adopt_op(&jump_rc);
+        self.send_extra_operation(&jump_rc, ctx)?;
         optimized_ops.append(&mut ctx.new_operations);
         drop(ops_pub);
         Ok((optimized_ops, false))
@@ -4879,7 +4956,8 @@ impl Optimizer {
                         // rewrite.py `replace_op_with`: the new op becomes the
                         // producer at this position before the next pass sees it;
                         // this also covers an argument-count change.
-                        let created = OpRc::new(op.clone());
+                        let created = OpRc::new_in(&self.arena, op.clone());
+                        self.arena.adopt_op(&created);
                         OptContext::link_replaced_producer(walk_rc, &created);
                         minted = Some(created);
                         replaced = false;
@@ -4927,7 +5005,8 @@ impl Optimizer {
                     );
                     // 5: Restart's new op carries `Op.type_` from
                     // construction; no side-table refresh needed.
-                    let restart_op_rc = OpRc::new(op);
+                    let restart_op_rc = OpRc::new_in(&self.arena, op);
+                    self.arena.adopt_op(&restart_op_rc);
                     // replace_op_with: the walked-in producer (recorder /
                     // iterator box) is in hand. Forward it onto the rewrite
                     // before re-dispatch so later args that still name the
@@ -5003,7 +5082,8 @@ impl Optimizer {
             self.emit(rc.clone(), ctx)?;
             rc
         } else {
-            let created = OpRc::new((*current_op).clone());
+            let created = OpRc::new_in(&self.arena, (*current_op).clone());
+            self.arena.adopt_op(&created);
             OptContext::link_replaced_producer(minted.as_ref().unwrap_or(op_rc), &created);
             self.emit_operation_inner(created.clone(), ctx, false)?;
             created
@@ -5230,7 +5310,8 @@ impl Optimizer {
 
             // optimizer.py: op = self.emit_guard_operation(op, pendingfields)
             if let Some(newop) = self.emit_guard_operation(&op, ctx) {
-                let created = OpRc::new(newop);
+                let created = OpRc::new_in(&self.arena, newop);
+                self.arena.adopt_op(&created);
                 // Guard resume sharing copies into a second object.
                 OptContext::link_replaced_producer(&op, &created);
                 op = created;
@@ -5735,7 +5816,9 @@ impl Optimizer {
             debug_assert!(false, "virtualize.py:89 assert i >= 0");
             return;
         };
-        ctx.new_operations.insert(i, OpRc::new(guard_op));
+        let guard_rc = OpRc::new_in(&ctx.arena, guard_op);
+        ctx.arena.adopt_op(&guard_rc);
+        ctx.new_operations.insert(i, guard_rc);
     }
 
     fn collect_optimizer_knowledge_for_resume(
@@ -8183,10 +8266,8 @@ mod tests {
         opt.add_pass(Box::new(OptIntBounds::new()));
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Int]);
         let a = crate::optimizeopt::unroll::OptUnroll::inputarg_from_tp(&mut ctx, Type::Int);
-        let b = Operand::from_bound_inputarg(&majit_ir::InputArg::from_type_rc(
-            a.type_(),
-            a.to_opref().raw(),
-        ));
+        let b_ia = majit_ir::InputArg::from_type_rc(a.type_(), a.to_opref().raw());
+        let b = Operand::from_bound_inputarg(&b_ia);
         assert_eq!(a.to_opref().raw(), b.to_opref().raw());
         assert!(!a.same_box(&b));
         ctx.setintbound(&a, &IntBound::bounded(0, 10));

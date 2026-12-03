@@ -1282,6 +1282,12 @@ struct OpInner {
     value: Op,
 }
 
+/// `strong` of a released slot in debug builds; any later handle use asserts.
+#[cfg(debug_assertions)]
+const RELEASED_STRONG: usize = usize::MAX;
+#[cfg(debug_assertions)]
+const RELEASE_QUARANTINE: usize = 1024;
+
 const OP_INNER_CHUNK: usize = 1024;
 
 struct OpInnerHeap {
@@ -1299,6 +1305,13 @@ static OP_INNER_HEAP: parking_lot::Mutex<OpInnerHeap> = parking_lot::Mutex::new(
 
 fn alloc_op_inner() -> std::ptr::NonNull<OpInner> {
     let mut heap = OP_INNER_HEAP.lock();
+    // Debug builds reuse a released slot only after `RELEASE_QUARANTINE` later
+    // releases, so a use of a released handle still sees `RELEASED_STRONG`.
+    #[cfg(debug_assertions)]
+    if heap.free.len() > RELEASE_QUARANTINE {
+        return heap.free.remove(0);
+    }
+    #[cfg(not(debug_assertions))]
     if let Some(p) = heap.free.pop() {
         return p;
     }
@@ -1318,6 +1331,119 @@ fn alloc_op_inner() -> std::ptr::NonNull<OpInner> {
 
 fn free_op_inner(p: std::ptr::NonNull<OpInner>) {
     OP_INNER_HEAP.lock().free.push(p);
+}
+
+/// Arena op chunks are `OP_CHUNK_BYTES`-aligned, so a slot finds its chunk
+/// header by masking its address.
+const OP_CHUNK_BYTES: usize = 8 * 1024;
+/// `OpInner.strong` bit set on a slot that lives in an arena chunk. The low
+/// bits stay the handle count.
+const ARENA_SLOT: usize = 1 << (usize::BITS - 2);
+
+#[repr(C)]
+struct OpChunkHeader {
+    /// Starts at the chunk's slot capacity. Each released slot subtracts one;
+    /// retiring the chunk subtracts the never-used slots. Zero frees the chunk.
+    live: std::sync::atomic::AtomicUsize,
+}
+
+const fn op_chunk_first_slot_offset() -> usize {
+    std::mem::size_of::<OpChunkHeader>().next_multiple_of(std::mem::align_of::<OpInner>())
+}
+
+const fn op_chunk_capacity() -> usize {
+    (OP_CHUNK_BYTES - op_chunk_first_slot_offset()) / std::mem::size_of::<OpInner>()
+}
+
+const _: () = {
+    assert!(op_chunk_capacity() >= 16);
+    assert!(std::mem::align_of::<OpInner>() <= OP_CHUNK_BYTES);
+};
+
+fn op_chunk_layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(OP_CHUNK_BYTES, OP_CHUNK_BYTES).unwrap()
+}
+
+fn op_chunk_header(slot: *mut OpInner) -> *const OpChunkHeader {
+    ((slot as usize) & !(OP_CHUNK_BYTES - 1)) as *const OpChunkHeader
+}
+
+fn op_chunk_sub(header: *const OpChunkHeader, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let prev = unsafe {
+        (*header)
+            .live
+            .fetch_sub(n, std::sync::atomic::Ordering::AcqRel)
+    };
+    debug_assert!(prev >= n);
+    if prev == n {
+        unsafe {
+            std::alloc::dealloc(header as *mut u8, op_chunk_layout());
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OpChunkCursor {
+    base: std::cell::Cell<*mut u8>,
+    next: std::cell::Cell<usize>,
+}
+
+impl OpChunkCursor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            base: std::cell::Cell::new(std::ptr::null_mut()),
+            next: std::cell::Cell::new(0),
+        }
+    }
+
+    fn alloc(&self) -> std::ptr::NonNull<OpInner> {
+        let capacity = op_chunk_capacity();
+        if self.base.get().is_null() || self.next.get() == capacity {
+            self.retire();
+            let layout = op_chunk_layout();
+            let raw = unsafe { std::alloc::alloc(layout) };
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            unsafe {
+                (raw as *mut OpChunkHeader).write(OpChunkHeader {
+                    live: std::sync::atomic::AtomicUsize::new(capacity),
+                });
+            }
+            self.base.set(raw);
+            self.next.set(0);
+        }
+        let next = self.next.get();
+        let slot = unsafe {
+            self.base
+                .get()
+                .add(op_chunk_first_slot_offset() + next * std::mem::size_of::<OpInner>())
+                as *mut OpInner
+        };
+        self.next.set(next + 1);
+        unsafe { std::ptr::NonNull::new_unchecked(slot) }
+    }
+
+    fn retire(&self) {
+        let base = self.base.get();
+        if !base.is_null() {
+            op_chunk_sub(
+                base as *const OpChunkHeader,
+                op_chunk_capacity() - self.next.get(),
+            );
+            self.base.set(std::ptr::null_mut());
+            self.next.set(0);
+        }
+    }
+}
+
+impl Drop for OpChunkCursor {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 
 /// `GuardResOp` extra lives on the ResOperation in the nursery upstream.
@@ -1458,6 +1584,20 @@ impl OpRc {
         OpRc { ptr }
     }
 
+    /// `resoperation.py` ResOperation(): the compile's nursery. Same handle
+    /// semantics as [`OpRc::new`]; the slot lives in `arena`'s chunk and
+    /// outlives the arena while any handle remains.
+    pub fn new_in(arena: &crate::compile_arena::CompileArena, op: Op) -> Self {
+        let ptr = arena.op_cursor().alloc();
+        unsafe {
+            ptr.as_ptr().write(OpInner {
+                strong: std::cell::Cell::new(1 | ARENA_SLOT),
+                value: op,
+            });
+        }
+        OpRc { ptr }
+    }
+
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         this.ptr == other.ptr
     }
@@ -1467,7 +1607,12 @@ impl OpRc {
     }
 
     pub fn strong_count(this: &Self) -> usize {
-        unsafe { this.ptr.as_ref().strong.get() }
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        #[cfg(debug_assertions)]
+        if w == RELEASED_STRONG {
+            return w;
+        }
+        w & !ARENA_SLOT
     }
 
     pub fn into_raw(this: Self) -> *const Op {
@@ -1479,9 +1624,31 @@ impl OpRc {
     pub unsafe fn from_raw(value: *const Op) -> Self {
         let offset = std::mem::offset_of!(OpInner, value);
         let inner = (value as usize).wrapping_sub(offset) as *mut OpInner;
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            unsafe { (*inner).strong.get() != RELEASED_STRONG },
+            "use of a released Op"
+        );
         OpRc {
             ptr: unsafe { std::ptr::NonNull::new_unchecked(inner) },
         }
+    }
+
+    /// Debug builds: assert that `ptr` (an `Op` inside a live `OpInner`) has
+    /// not been released. No-op in release builds.
+    #[inline(always)]
+    pub(crate) fn debug_assert_live(ptr: *const Op) {
+        #[cfg(debug_assertions)]
+        {
+            let offset = std::mem::offset_of!(OpInner, value);
+            let inner = (ptr as usize).wrapping_sub(offset) as *mut OpInner;
+            debug_assert!(
+                unsafe { (*inner).strong.get() != RELEASED_STRONG },
+                "use of a released Op"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = ptr;
     }
 
     #[inline]
@@ -1497,6 +1664,11 @@ impl Clone for OpRc {
     #[inline]
     fn clone(&self) -> Self {
         let inner = unsafe { self.ptr.as_ref() };
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released Op"
+        );
         inner.strong.set(inner.strong.get() + 1);
         OpRc { ptr: self.ptr }
     }
@@ -1506,8 +1678,14 @@ impl Drop for OpRc {
     #[inline]
     fn drop(&mut self) {
         let inner = unsafe { self.ptr.as_ref() };
-        let n = inner.strong.get() - 1;
-        if n == 0 {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released Op"
+        );
+        let w = inner.strong.get();
+        let n = w - 1;
+        if n & !ARENA_SLOT == 0 {
             release_op_inner(self.ptr);
         } else {
             inner.strong.set(n);
@@ -1520,10 +1698,19 @@ impl Drop for OpRc {
 #[cold]
 #[inline(never)]
 fn release_op_inner(ptr: std::ptr::NonNull<OpInner>) {
+    let arena = unsafe { (*ptr.as_ptr()).strong.get() & ARENA_SLOT != 0 };
+    #[cfg(debug_assertions)]
+    unsafe {
+        (*ptr.as_ptr()).strong.set(RELEASED_STRONG);
+    }
     unsafe {
         std::ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
     }
-    free_op_inner(ptr);
+    if arena {
+        op_chunk_sub(op_chunk_header(ptr.as_ptr()), 1);
+    } else {
+        free_op_inner(ptr);
+    }
 }
 
 impl std::ops::Deref for OpRc {
@@ -1689,12 +1876,8 @@ fn release_failargs(h: *mut FailArgHeader) {
             (*h).strong.set(strong);
             return;
         }
-        let len = (*h).len as usize;
         let cap = (*h).cap as usize;
-        let data = failarg_data(h);
-        for i in 0..len {
-            data.add(i).drop_in_place();
-        }
+        // Operand is Copy; failarg slots need no destructor.
         if cap <= FAILARG_SMALL {
             FAILARG8_HEAP.lock().free.push(h);
         } else if cap <= FAILARG_LARGE {
@@ -2302,20 +2485,12 @@ unsafe fn drop_arg_data(data: &mut ArgData, len: u8) {
     unsafe {
         let n = live_arg_len(len, data);
         if n <= ARG_INLINE {
-            for slot in (*data.inline).iter_mut().take(n) {
-                slot.assume_init_drop();
-            }
+            // Operand is Copy; inline slots need no destructor.
         } else {
             let heap = std::mem::ManuallyDrop::take(&mut data.heap);
             if heap.cap & ARG_SLAB_BIT != 0 {
-                for i in 0..n {
-                    heap.ptr.add(i).drop_in_place();
-                }
                 free_arg32(heap.ptr);
             } else if heap.cap & ARG_OVERFLOW_BIT != 0 {
-                for i in 0..n {
-                    heap.ptr.add(i).drop_in_place();
-                }
                 let header = overflow_header_size();
                 let base = heap.ptr.cast::<u8>().sub(header);
                 let layout = std::alloc::Layout::from_size_align(
@@ -2325,7 +2500,7 @@ unsafe fn drop_arg_data(data: &mut ArgData, len: u8) {
                 .expect("N_aryOp overflow arg heap");
                 std::alloc::dealloc(base, layout);
             } else {
-                let _ = Vec::from_raw_parts(heap.ptr, n, heap.cap);
+                let _ = Vec::from_raw_parts(heap.ptr, 0, heap.cap);
             }
         }
     }
@@ -2819,6 +2994,23 @@ pub struct DescrSlot {
     word: std::cell::UnsafeCell<u64>,
 }
 
+/// `ResOpWithDescr.getdescr` returns `self._descr` itself. A view of the
+/// descr the slot owns: it derefs to the slot's `DescrRef` without touching
+/// the count, and `(*d).clone()` takes an owned reference when one is needed.
+/// The slot must not be rewritten (`setdescr` / `cleardescr` / `set_descr`)
+/// while a view is alive.
+pub struct DescrBorrow<'a> {
+    arc: std::mem::ManuallyDrop<DescrRef>,
+    _slot: std::marker::PhantomData<&'a DescrSlot>,
+}
+
+impl std::ops::Deref for DescrBorrow<'_> {
+    type Target = DescrRef;
+    fn deref(&self) -> &DescrRef {
+        &self.arc
+    }
+}
+
 impl DescrSlot {
     pub fn new(v: Option<DescrRef>) -> Self {
         Self::from_parts(v, None)
@@ -2968,9 +3160,24 @@ impl DescrSlot {
         take_word(w)
     }
 
-    pub fn borrow(&self) -> Option<DescrRef> {
+    /// Reconstructs a view of the stored descr without incrementing the
+    /// Arc count.
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn peek(&self) -> Option<DescrBorrow<'_>> {
         let (lo, hi) = self.bits();
-        unsafe { peek_descr(lo, hi) }
+        unsafe { view_descr(lo, hi) }.map(|arc| DescrBorrow {
+            arc,
+            _slot: std::marker::PhantomData,
+        })
+    }
+
+    pub fn borrow(&self) -> Option<DescrRef> {
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.peek().map(|d| (*d).clone()) }
     }
 
     pub fn set_descr(&self, v: Option<DescrRef>) {
@@ -3025,14 +3232,16 @@ unsafe fn decode_descr_extra(lo: usize, hi: usize) -> (Option<DescrRef>, Option<
     }
 }
 
-unsafe fn peek_descr(lo: usize, hi: usize) -> Option<DescrRef> {
+unsafe fn view_descr(lo: usize, hi: usize) -> Option<std::mem::ManuallyDrop<DescrRef>> {
     unsafe {
         if lo == 0 && hi == 0 || hi == EXTRA_TAG {
             None
         } else if hi == BOTH_TAG {
-            Some((*(lo as *const BothPayload)).descr.clone())
+            Some(std::mem::ManuallyDrop::new(std::ptr::read(
+                &(*(lo as *const BothPayload)).descr,
+            )))
         } else {
-            Some(descr_arc_clone_from_bits(lo, hi))
+            Some(std::mem::ManuallyDrop::new(descr_arc_from_bits(lo, hi)))
         }
     }
 }
@@ -3047,15 +3256,6 @@ fn descr_arc_from_bits(lo: usize, hi: usize) -> DescrRef {
     let raw: *const dyn crate::descr::Descr =
         unsafe { std::mem::transmute((lo as *const u8, hi as *const u8)) };
     unsafe { std::sync::Arc::from_raw(raw) }
-}
-
-fn descr_arc_clone_from_bits(lo: usize, hi: usize) -> DescrRef {
-    let raw: *const dyn crate::descr::Descr =
-        unsafe { std::mem::transmute((lo as *const u8, hi as *const u8)) };
-    unsafe {
-        std::sync::Arc::increment_strong_count(raw);
-        std::sync::Arc::from_raw(raw)
-    }
 }
 
 unsafe fn peek_extra<'a>(lo: usize, hi: usize) -> Option<&'a OpKindExtra> {
@@ -3646,7 +3846,8 @@ impl Op {
     /// the bool return type when callers in the same file write
     /// `!op.has_descr()`.
     pub fn has_descr(&self) -> bool {
-        self.descr.borrow().is_some()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek().is_some() }
     }
 
     // `getdescr` / `setdescr` / `cleardescr` /
@@ -6072,6 +6273,61 @@ mod tests {
     }
 
     #[test]
+    fn descr_peek_leaves_count_unchanged() {
+        fn check(op: &Op, installed: &DescrRef) {
+            let before = std::sync::Arc::strong_count(installed);
+            {
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let view = unsafe { op.descr.peek() }.expect("peek sees the descr");
+                assert!(std::sync::Arc::ptr_eq(&*view, installed));
+                assert_eq!(std::sync::Arc::strong_count(installed), before);
+            }
+            assert_eq!(std::sync::Arc::strong_count(installed), before);
+            let owned = op.descr.borrow().expect("borrow clones");
+            assert!(std::sync::Arc::ptr_eq(&owned, installed));
+            assert_eq!(std::sync::Arc::strong_count(installed), before + 1);
+            drop(owned);
+            assert_eq!(std::sync::Arc::strong_count(installed), before);
+        }
+
+        // (a) plain thin descr
+        let descr = crate::make_loop_target_descr(1, false);
+        let op = Op::with_descr(OpCode::Label, &[], descr.clone());
+        check(&op, &descr);
+
+        // (b) small stamp via set_value → set_stamp_word
+        let descr_b = crate::make_loop_target_descr(2, false);
+        let stamped = Op::with_descr(OpCode::GetfieldGcI, &[], descr_b.clone());
+        stamped.set_value(crate::value::Value::Int(1));
+        check(&stamped, &descr_b);
+
+        // (c) both-payload: descr + OpKindExtra
+        let descr_c = crate::make_loop_target_descr(3, false);
+        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
+        let both = Op::with_descr(OpCode::GuardTrue, &[arg], descr_c.clone());
+        both.set_rd_resume_position(7);
+        check(&both, &descr_c);
+    }
+
+    #[test]
+    fn descr_owned_getdescr_survives_cleardescr() {
+        let descr = crate::make_loop_target_descr(1, false);
+        let before = std::sync::Arc::strong_count(&descr);
+        let op = Op::with_descr(OpCode::Label, &[], descr.clone());
+        assert_eq!(std::sync::Arc::strong_count(&descr), before + 1);
+        let owned = op.getdescr().expect("installed");
+        assert!(std::sync::Arc::ptr_eq(&owned, &descr));
+        assert_eq!(std::sync::Arc::strong_count(&descr), before + 2);
+        op.cleardescr();
+        assert!(!op.has_descr());
+        assert_eq!(std::sync::Arc::strong_count(&descr), before + 1);
+        assert!(std::sync::Arc::ptr_eq(&owned, &descr));
+        assert_eq!(owned.index(), descr.index());
+        drop(owned);
+        assert_eq!(std::sync::Arc::strong_count(&descr), before);
+    }
+
+    #[test]
     fn descr_and_stamp_coexist_in_either_order() {
         let descr = crate::make_loop_target_descr(11, false);
         let stamped_after = Op::with_descr(OpCode::GetfieldGcI, &[], descr.clone());
@@ -8057,5 +8313,62 @@ mod tests {
             }
         });
         assert_eq!(pool.as_slice()[0].getref_base(), live);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn released_op_handle_use_asserts() {
+        let rc = OpRc::new(Op::new(OpCode::SameAsI, &[]));
+        let raw = OpRc::as_ptr(&rc);
+        drop(rc);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            OpRc::increment_strong_count(raw)
+        }));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn arena_ops_outlive_their_arena() {
+        let arena = crate::compile_arena::CompileArena::new();
+        let n = 2 * op_chunk_capacity() + 3;
+        let mut kept = Vec::new();
+        for i in 0..n {
+            let op = OpRc::new_in(&arena, Op::new(OpCode::SameAsI, &[]));
+            if i % 7 == 0 {
+                kept.push(op);
+            }
+        }
+        drop(arena);
+        for op in &kept {
+            assert_eq!(op.opcode, OpCode::SameAsI);
+            assert_eq!(OpRc::strong_count(op), 1);
+        }
+        drop(kept);
+    }
+
+    #[test]
+    fn arena_op_count_ignores_flag() {
+        let arena = crate::compile_arena::CompileArena::new();
+        let op = OpRc::new_in(&arena, Op::new(OpCode::SameAsI, &[]));
+        assert_eq!(OpRc::strong_count(&op), 1);
+        let cloned = op.clone();
+        assert_eq!(OpRc::strong_count(&op), 2);
+        drop(cloned);
+        assert_eq!(OpRc::strong_count(&op), 1);
+    }
+
+    #[test]
+    fn heap_and_arena_ops_drop_their_payload_once() {
+        let descr = crate::make_loop_target_descr(1, false);
+        let before = std::sync::Arc::strong_count(&descr);
+        {
+            let heap = OpRc::new(Op::with_descr(OpCode::Label, &[], descr.clone()));
+            let arena = crate::compile_arena::CompileArena::new();
+            let arena_op = OpRc::new_in(&arena, Op::with_descr(OpCode::Label, &[], descr.clone()));
+            drop(heap);
+            drop(arena_op);
+            drop(arena);
+        }
+        assert_eq!(std::sync::Arc::strong_count(&descr), before);
     }
 }

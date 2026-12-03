@@ -92,7 +92,7 @@ fn rewrite_operand(
     gcrefs_map: &mut FxIndexMap<usize, u32>,
     recently_loaded: &mut FxIndexMap<u32, Operand>,
     next_pos: &mut u32,
-    out: &mut Vec<Op>,
+    out: &mut Vec<OpRc>,
 ) -> Operand {
     // rewrite.py `get_box_replacement(arg)` — `not_const=False`.
     let replaced = operand.get_box_replacement(false);
@@ -148,7 +148,7 @@ fn intern_constptr_operand(
     gcrefs_map: &mut FxIndexMap<usize, u32>,
     recently_loaded: &mut FxIndexMap<u32, Operand>,
     next_pos: &mut u32,
-    out: &mut Vec<Op>,
+    out: &mut Vec<OpRc>,
 ) -> Option<Operand> {
     // rewrite.py `bool(arg.value)` — null stays inline.
     let Value::Ref(gcref) = operand.const_value()? else {
@@ -173,15 +173,15 @@ fn intern_constptr_operand(
             ));
             load_op.pos().set(OpRef::ref_op(*next_pos));
             *next_pos += 1;
-            out.push((*load_op).clone());
             let load = Operand::from_bound_op(&load_op);
             recently_loaded.insert(index, load.clone());
+            out.push(load_op);
             load
         }
     })
 }
 
-pub fn remove_ref_constants(ops: &[Op], next_pos: u32) -> (Vec<Op>, Vec<GcRef>) {
+pub fn remove_ref_constants(ops: &[Op], next_pos: u32) -> (Vec<OpRc>, Vec<GcRef>) {
     remove_ref_constants_for_inputs(ops, next_pos, &[])
 }
 
@@ -194,13 +194,13 @@ pub fn remove_ref_constants_for_inputs(
     ops: &[Op],
     mut next_pos: u32,
     input_indices: &[u32],
-) -> (Vec<Op>, Vec<GcRef>) {
+) -> (Vec<OpRc>, Vec<GcRef>) {
     // rewrite.py:352-354 `gcrefs_output_list` / `gcrefs_map` /
     // `gcrefs_recently_loaded`.
     let mut gcrefs: Vec<GcRef> = Vec::new();
     let mut gcrefs_map: FxIndexMap<usize, u32> = IndexMap::default();
     let mut recently_loaded: FxIndexMap<u32, Operand> = IndexMap::default();
-    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut out: Vec<OpRc> = Vec::with_capacity(ops.len());
     let mut defined: FxHashSet<u32> = ops
         .iter()
         .filter_map(|op| {
@@ -218,7 +218,7 @@ pub fn remove_ref_constants_for_inputs(
         if op.opcode == OpCode::Label {
             recently_loaded.clear();
         }
-        let op = op.clone();
+        let op = OpRc::new(op.clone());
         // rewrite.py:105 `keep` — JIT_DEBUG keeps its constants inline.
         if op.opcode != OpCode::JitDebug {
             for i in 0..op.num_args() {
@@ -2356,7 +2356,10 @@ impl GcRewriterImpl {
     /// false (in their `gc_rewriter`), activating the delayed-zero
     /// tracking.
     fn consider_setfield_gc(&self, op: &Op, st: &mut RewriteState) {
-        let Some(descr) = op.getdescr() else { return };
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let Some(descr) = (unsafe { op.descr_ref() }) else {
+            return;
+        };
         let Some(fd) = descr.as_field_descr() else {
             return;
         };
@@ -2753,7 +2756,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:222-227 RAW_STORE
         if matches!(opnum, OpCode::RawStore) {
-            let descr = op.getdescr().expect("RAW_STORE needs ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("RAW_STORE needs ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("RAW_STORE descr must be ArrayDescr");
@@ -2767,7 +2771,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:228-232 RAW_LOAD_{I,F}
         if matches!(opnum, OpCode::RawLoadI | OpCode::RawLoadF) {
-            let descr = op.getdescr().expect("RAW_LOAD needs ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("RAW_LOAD needs ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("RAW_LOAD descr must be ArrayDescr");
@@ -2784,9 +2789,9 @@ impl GcRewriterImpl {
             opnum,
             OpCode::GetinteriorfieldGcI | OpCode::GetinteriorfieldGcR | OpCode::GetinteriorfieldGcF
         ) {
-            let descr = op
-                .getdescr()
-                .expect("GETINTERIORFIELD needs InteriorFieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("GETINTERIORFIELD needs InteriorFieldDescr");
             let ifd = descr
                 .as_interior_field_descr()
                 .expect("GETINTERIORFIELD descr must be InteriorFieldDescr");
@@ -2806,9 +2811,9 @@ impl GcRewriterImpl {
             opnum,
             OpCode::SetinteriorfieldRaw | OpCode::SetinteriorfieldGc
         ) {
-            let descr = op
-                .getdescr()
-                .expect("SETINTERIORFIELD needs InteriorFieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("SETINTERIORFIELD needs InteriorFieldDescr");
             let ifd = descr
                 .as_interior_field_descr()
                 .expect("SETINTERIORFIELD descr must be InteriorFieldDescr");
@@ -2842,7 +2847,8 @@ impl GcRewriterImpl {
                 | OpCode::GetfieldRawR
                 | OpCode::GetfieldRawF
         ) {
-            let descr = op.getdescr().expect("GETFIELD needs FieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("GETFIELD needs FieldDescr");
             let fd = descr
                 .as_field_descr()
                 .expect("GETFIELD descr must be FieldDescr");
@@ -2889,7 +2895,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:262-266 SETFIELD_{GC,RAW}
         if matches!(opnum, OpCode::SetfieldGc | OpCode::SetfieldRaw) {
-            let descr = op.getdescr().expect("SETFIELD needs FieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("SETFIELD needs FieldDescr");
             let fd = descr
                 .as_field_descr()
                 .expect("SETFIELD descr must be FieldDescr");
@@ -2914,7 +2921,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:267-272 ARRAYLEN_GC
         if matches!(opnum, OpCode::ArraylenGc) {
-            let descr = op.getdescr().expect("ARRAYLEN_GC needs ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("ARRAYLEN_GC needs ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("ARRAYLEN_GC descr must be ArrayDescr");
@@ -2935,9 +2943,9 @@ impl GcRewriterImpl {
         // unsigned.
         if matches!(opnum, OpCode::Strlen | OpCode::Unicodelen) {
             let word = std::mem::size_of::<usize>() as i64;
-            let descr = op
-                .getdescr()
-                .expect("STRLEN/UNICODELEN op must carry an ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("STRLEN/UNICODELEN op must carry an ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("STRLEN/UNICODELEN descr must be an ArrayDescr");
@@ -2956,9 +2964,9 @@ impl GcRewriterImpl {
         // (offset, size); pyre injects a FieldDescr that carries both.
         if matches!(opnum, OpCode::Strhash | OpCode::Unicodehash) {
             let word = std::mem::size_of::<usize>() as i64;
-            let descr = op
-                .getdescr()
-                .expect("STRHASH/UNICODEHASH op must carry a FieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("STRHASH/UNICODEHASH op must carry a FieldDescr");
             let fd = descr
                 .as_field_descr()
                 .expect("STRHASH/UNICODEHASH descr must be a FieldDescr");
@@ -7599,11 +7607,12 @@ mod tests {
         let ghost = Op::new(OpCode::SameAsI, &[ro(OpRef::int_op(3))]);
         ghost.pos().set(OpRef::int_op(10));
         ghost.set_forwarded_op(&live_rc);
+        let ghost_rc = OpRc::new(ghost);
 
         let cond = Op::new(OpCode::IntLt, &[ro(OpRef::int_op(3)), ro(OpRef::int_op(4))]);
         cond.pos().set(OpRef::int_op(5));
         let guard = Op::new(OpCode::GuardTrue, &[ro(OpRef::int_op(5))]);
-        guard.store_final_boxes(vec![Operand::from_bound_op(&OpRc::new(ghost))]);
+        guard.store_final_boxes(vec![Operand::from_bound_op(&ghost_rc)]);
 
         let (out, _gcrefs) = remove_ref_constants(&[live, cond, guard], 11);
         let rewritten_guard = out

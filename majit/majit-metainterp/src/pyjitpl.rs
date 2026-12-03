@@ -19,9 +19,10 @@ pub use dispatch::{
 pub use dispatch::{eval_binop_f, eval_binop_i, eval_float_cmp, eval_unary_f, eval_unary_i};
 pub use frame::{MIFrame, MIFrameStack};
 
+use std::rc::Rc;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
 
 use crate::jitprof::Instant;
@@ -152,7 +153,8 @@ use crate::warmstate::{HotResult, WarmEnterState};
 use majit_ir::descr::DescrRef;
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::{
-    Const, FailDescr, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+    CompileArena, Const, FailDescr, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type,
+    Value,
 };
 
 use crate::blackhole::ExceptionState;
@@ -854,12 +856,14 @@ pub(crate) fn snapshot_tagged_to_box(tagged: &crate::recorder::SnapshotTagged) -
 fn prepare_retrace_snapshot(
     mut trace: crate::history::TreeLoop,
     roots: &mut crate::optimizeopt::CompileLiveOpRoots,
+    arena: &Rc<CompileArena>,
 ) -> crate::history::TreeLoop {
     // `TraceIterator::next` re-interns each source value. The reminted
     // ops are a second holder; publish that vec before `next` can collect.
     let _src = roots.publish_tree_loop(&mut trace);
     let (ops, reminted_inputargs, cache) = {
         let mut iter = crate::opencoder::TraceIterator::new_with_inputargs(
+            Rc::clone(arena),
             &trace.ops,
             0,
             trace.ops.len(),
@@ -919,6 +923,7 @@ fn prepare_retrace_snapshot(
     }
     trace.ops = ops;
     trace.inputargs = reminted_inputargs;
+    trace.arena = Rc::clone(arena);
     drop(_src);
     trace
 }
@@ -1295,7 +1300,7 @@ mod byte_snapshot_map_tests {
         rec.set_last_guard_op_resume_position(id1);
 
         let live = rec.inputargs().to_vec();
-        let (ops, _inputargs, cache) = rec.get_iter_for_optimizer(&live, 10).unwrap();
+        let (ops, _inputargs, cache, _arena) = rec.get_iter_for_optimizer(&live, 10).unwrap();
         let guard = ops.iter().rev().find(|op| op.opcode.is_guard()).unwrap();
         assert_eq!(guard.rd_resume_position(), id1);
 
@@ -1501,6 +1506,7 @@ struct PreparedBridgeTrace {
     /// `None` on the `Vec<Op>` recorder, whose snapshots were already
     /// rewritten into `snapshot_boxes`.
     byte_unique_cache: Option<Vec<Option<Operand>>>,
+    arena: Rc<CompileArena>,
 }
 
 #[cfg(feature = "jit-audits")]
@@ -1656,13 +1662,10 @@ fn prepare_bridge_trace_from_owned(
     runtime_boxes: Vec<Operand>,
     bridge_inputarg_base: u32,
 ) -> PreparedBridgeTrace {
-    // `Operand::Op` already shares the producer `Rc`. Later uses hold a
-    // second strong ref, so `strong_count == 1` on every op is false on
-    // any real bridge and used to fall through to a second `cls()`.
-    // `pos` / `setarg` / guard extra are interior-mutable: rewrite the
-    // live objects and every operand already pointing at them sees the
-    // new `pos`. That is the one materialization `TraceIterator.next`
-    // would have done.
+    // `Operand` is a non-owning packed word. `pos` / `setarg` / guard extra
+    // are interior-mutable: rewrite the live objects and every operand
+    // already pointing at them sees the new `pos`. That is the one
+    // materialization `TraceIterator.next` would have done.
     #[cfg(feature = "jit-audits")]
     next_audit_prepare_generation();
     let mut max_pos = 0u32;
@@ -1681,6 +1684,7 @@ fn prepare_bridge_trace_from_owned(
     let cache_size = ((max_pos as usize) + 1).max(bridge_inputargs.len());
     let mut cache: Vec<Option<majit_ir::operand::Operand>> = vec![None; cache_size];
     let mut fresh = bridge_inputarg_base;
+    let arena = CompileArena::new();
     let reminted_inputargs: Vec<majit_ir::InputArgRc> = bridge_inputargs
         .iter()
         .map(|arg| {
@@ -1689,6 +1693,7 @@ fn prepare_bridge_trace_from_owned(
             if let Some(value) = arg.get_value() {
                 reminted.set_value(value);
             }
+            arena.adopt_inputarg(&reminted);
             reminted
         })
         .collect();
@@ -1744,6 +1749,7 @@ fn prepare_bridge_trace_from_owned(
         snapshot_frame_pcs,
         pending_bridge_rd,
         runtime_boxes,
+        arena,
     )
 }
 
@@ -1825,7 +1831,7 @@ fn prepare_bridge_from_byte_recorder(
     // the dead Ref (`make_equal_to` Box.type on compile_bridge).
     #[cfg(feature = "jit-audits")]
     next_audit_prepare_generation();
-    let (ops, reminted_inputargs, cache) =
+    let (ops, reminted_inputargs, cache, arena) =
         recorder.get_iter_for_optimizer(bridge_inputargs, bridge_inputarg_base)?;
     Some(finish_prepared_bridge(
         ops,
@@ -1839,6 +1845,7 @@ fn prepare_bridge_from_byte_recorder(
         snapshot_frame_pcs,
         pending_bridge_rd,
         runtime_boxes,
+        arena,
     ))
 }
 
@@ -1854,6 +1861,7 @@ fn finish_prepared_bridge(
     snapshot_frame_pcs: SnapshotFramePcs,
     pending_bridge_rd: Option<PendingBridgeRd>,
     runtime_boxes: Vec<Operand>,
+    arena: Rc<CompileArena>,
 ) -> PreparedBridgeTrace {
     let snapshot_boxes = translate_trace_iter_box_map(snapshot_boxes, &cache);
     let snapshot_vable_boxes = translate_trace_iter_box_map(snapshot_vable_boxes, &cache);
@@ -1881,6 +1889,7 @@ fn finish_prepared_bridge(
         pending_bridge_rd,
         runtime_boxes,
         byte_unique_cache: keep_unique_cache.then_some(cache),
+        arena,
     }
 }
 
@@ -1910,7 +1919,9 @@ where
     // RPython allocates fresh InputArg / ResOperation objects before
     // optimize_bridge() consumes the trace; majit's analogue is a fresh
     // TraceIterator walk with `start_fresh = bridge_inputarg_base`.
+    let arena = CompileArena::new();
     let mut iter = crate::opencoder::TraceIterator::new_with_inputargs(
+        Rc::clone(&arena),
         bridge_ops,
         0,
         bridge_ops.len(),
@@ -1986,6 +1997,7 @@ where
         pending_bridge_rd,
         runtime_boxes,
         byte_unique_cache: None,
+        arena,
     }
 }
 
@@ -2061,7 +2073,7 @@ fn remap_densified(replacements: &crate::FxIndexMap<OpRef, Operand>, operand: &O
 /// producer box.
 fn densify_root_loop_inputargs(
     args: &[OpRef],
-    ops: Vec<majit_ir::OpRc>,
+    ops: &[majit_ir::OpRc],
 ) -> (Vec<InputArgRc>, Vec<majit_ir::OpRc>) {
     let mut replacements: crate::FxIndexMap<OpRef, majit_ir::operand::Operand> =
         crate::FxIndexMap::default();
@@ -2085,6 +2097,9 @@ fn densify_root_loop_inputargs(
         .collect();
 
     let mut out_ops = Vec::new();
+    // Borrow the source list: each `copy_and_change` drops the previous
+    // iteration's original `OpRc` if we move, and a later arg still packs
+    // that pointer (`Operand` is `Copy` and holds no strong count).
     for op in ops {
         let mut args = majit_ir::resoperation::OpArgVec::new();
         for operand in op.args_slice() {
@@ -2222,6 +2237,18 @@ pub struct PartialTrace {
     pub(crate) ops: Vec<majit_ir::OpRc>,
     /// Inputargs from the partial trace.
     pub(crate) inputargs: Vec<InputArgRc>,
+    /// Keepalive for `compile.py compile_retrace` `partial_trace` boxes.
+    pub(crate) arena: Rc<CompileArena>,
+}
+
+impl PartialTrace {
+    pub fn new(ops: Vec<majit_ir::OpRc>, inputargs: Vec<InputArgRc>) -> Self {
+        Self {
+            ops,
+            inputargs,
+            arena: CompileArena::new(),
+        }
+    }
 }
 
 /// The meta-tracing JIT engine.
@@ -2320,16 +2347,13 @@ pub struct MetaInterp<M: Clone> {
     /// warmspot.py `WarmRunnerDesc.memory_manager`, shared by every
     /// `jitdriver_sd.warmstate` (`warmstate.py set_param_retrace_limit`).
     pub memory_manager: crate::memmgr::MemoryManager,
-    /// The `loop_token` stack locals of the `warmstate.py execute_assembler`
-    /// frames that are currently inside `func_execute_token`, innermost last;
-    /// the GC root walk seeds from them as MiniMark does from those stack
-    /// locals. Not a side table: it is pushed and popped strictly around each
-    /// execute call. Boxed because a residual call inside
-    /// `func_execute_token` re-enters a nested `execute_assembler` on this
-    /// same `MetaInterp` while the outer frame still holds `&mut self`; held
-    /// inline, the outer pop reused the length and buffer it read before the
-    /// call and freed a stale slot.
-    executing_tokens: Box<std::cell::RefCell<Vec<Arc<JitCellToken>>>>,
+    /// `warmstate.py execute_assembler` `loop_token` stack locals: `Arc::as_ptr` of the token each
+    /// `execute_*` caller holds for the whole push/run/pop scope, so the stack holds no count of its own.
+    /// Boxed because a residual call inside `func_execute_token` re-enters a nested
+    /// `execute_assembler` on this same `MetaInterp` while the outer frame still holds
+    /// `&mut self`; held inline, the outer pop reused the length and buffer it read
+    /// before the call and freed a stale slot.
+    executing_tokens: Box<std::cell::RefCell<Vec<*const JitCellToken>>>,
     /// warmspot.py creates one `cpu` and hands the same object to
     /// `codewriter` / `metainterp_sd`. Boxed so the `BackendImpl` heap
     /// address stays stable across `MetaInterp` moves (`JitDriver { meta }`);
@@ -3159,6 +3183,12 @@ pub struct HostHooks {
 /// return False`), so skip the lock.
 static STACK_ALMOST_FULL_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+/// `stack.h` `LL_stack_criticalcode_start` / `_stop` are plain global
+/// calls. The host hook is published once by [`publish_host_hooks`]; the
+/// guard-failure path reads it without taking the `HOST_HOOKS` lock.
+static CRITICALCODE_START: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+static CRITICALCODE_STOP: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
 static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(HostHooks {
     stack_almost_full: None,
     criticalcode_start: None,
@@ -3185,7 +3215,35 @@ pub fn host_hooks() -> HostHooks {
 pub fn publish_host_hooks(hooks: HostHooks) {
     let mut installed = HOST_HOOKS.lock();
     STACK_ALMOST_FULL_INSTALLED.store(hooks.stack_almost_full.is_some(), Ordering::Release);
+    CRITICALCODE_START.store(
+        hooks
+            .criticalcode_start
+            .map_or(std::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::Release,
+    );
+    CRITICALCODE_STOP.store(
+        hooks
+            .criticalcode_stop
+            .map_or(std::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::Release,
+    );
     *installed = hooks;
+}
+
+/// The published `criticalcode_start` hook, read without the lock.
+#[inline]
+pub(crate) fn criticalcode_start_hook() -> Option<fn()> {
+    let p = CRITICALCODE_START.load(Ordering::Acquire);
+    // SAFETY: only `publish_host_hooks` stores here, always a `fn()` or null.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
+}
+
+/// The published `criticalcode_stop` hook, read without the lock.
+#[inline]
+pub(crate) fn criticalcode_stop_hook() -> Option<fn()> {
+    let p = CRITICALCODE_STOP.load(Ordering::Acquire);
+    // SAFETY: only `publish_host_hooks` stores here, always a `fn()` or null.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
 }
 
 pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
@@ -3710,14 +3768,14 @@ impl<M: Clone> MetaInterp<M> {
     /// Push `token` as the innermost `warmstate.py execute_assembler`
     /// `loop_token` stack local.
     fn enter_execute(&mut self, token: &Arc<JitCellToken>) {
-        self.executing_tokens.borrow_mut().push(Arc::clone(token));
+        self.executing_tokens.borrow_mut().push(Arc::as_ptr(token));
     }
 
     /// Pop the innermost executing token and record the run
     /// (`warmstate.py execute_assembler` `keep_loop_alive(loop_token)`).
     fn leave_execute(&mut self, token: &Arc<JitCellToken>) {
         let popped = self.executing_tokens.borrow_mut().pop().unwrap();
-        debug_assert!(Arc::ptr_eq(&popped, token));
+        debug_assert!(std::ptr::eq(popped, Arc::as_ptr(token)));
         self.memory_manager.keep_loop_alive(token);
     }
 
@@ -3731,10 +3789,17 @@ impl<M: Clone> MetaInterp<M> {
         // `warmstate.py execute_assembler` holds `loop_token` as a stack
         // local through `func_execute_token`. MiniMark traces that local;
         // `executing_tokens` is the same root.
-        for token in self.executing_tokens.borrow().iter() {
-            if !tokens.iter().any(|seen| Arc::ptr_eq(seen, token)) {
-                tokens.push(Arc::clone(token));
+        for &p in self.executing_tokens.borrow().iter() {
+            if tokens.iter().any(|seen| std::ptr::eq(Arc::as_ptr(seen), p)) {
+                continue;
             }
+            // SAFETY: `p` is `Arc::as_ptr` of a token whose `Arc` the enter_execute caller
+            // holds until leave_execute pops it, so the allocation is live.
+            let token = unsafe {
+                Arc::increment_strong_count(p);
+                Arc::from_raw(p)
+            };
+            tokens.push(token);
         }
         // The bridge being traced holds its source loop's token as
         // `pyjitpl.py MetaInterp.resumekey_original_loop_token`, which the GC traces.
@@ -8118,10 +8183,10 @@ impl<M: Clone> MetaInterp<M> {
         let memory_manager = &self.memory_manager;
         // Registers the callee's token like `enter_execute` (`warmstate.py execute_assembler` keeps `loop_token` live through `func_execute_token`).
         let execute_registered = |token: &Arc<JitCellToken>, reds: &[Value]| {
-            executing_tokens.borrow_mut().push(Arc::clone(token));
+            executing_tokens.borrow_mut().push(Arc::as_ptr(token));
             let result = runtime_state.borrow_mut().execute_token_raw(token, reds);
             let popped = executing_tokens.borrow_mut().pop().unwrap();
-            debug_assert!(Arc::ptr_eq(&popped, token));
+            debug_assert!(std::ptr::eq(popped, Arc::as_ptr(token)));
             memory_manager.keep_loop_alive(token);
             result
         };
@@ -9858,14 +9923,17 @@ impl<M: Clone> MetaInterp<M> {
             .iter()
             .map(|b| recorder.operand_for_optimizer(b))
             .collect();
-        // Only the materialized cut/legacy path needs TreeLoop snapshots.
-        // An uncut byte trace keeps its recorder until optimize has numbered
-        // every guard; `snapshot_recorder` is not moved again, so the
-        // pointers the optimizers hold stay valid.
-        let (mut trace, snapshot_recorder) = if number_from_recorder {
-            (recorder.to_tree_loop(), Some(recorder))
+        // `Operand` is a non-owning packed word. Jumparg producers live on
+        // this recorder (`opencoder.py` `Trace`, `history.py` `History.trace`).
+        // `compile.py compile_loop` `trace.cut_trace_from` keeps that buffer.
+        // `get_trace` moved the ops into a TreeLoop that `cut_trace_from`
+        // then dropped, so `ExportedState.adopt_exported_graph` saw released
+        // Ops (`unroll.py export_state` `runtime_boxes`).
+        let mut trace = recorder.to_tree_loop();
+        let (snapshot_recorder, _recorder_keepalive) = if number_from_recorder {
+            (Some(recorder), None)
         } else {
-            (recorder.get_trace(), None)
+            (None, Some(recorder))
         };
         if !snapshots.is_empty() {
             trace.snapshots = snapshots;
@@ -10148,6 +10216,10 @@ impl<M: Clone> MetaInterp<M> {
                 preamble_data.runtime_boxes,
             )
         };
+        // `Operand` is a non-owning packed word: the jumparg producers live on
+        // this recorder until `export_state` has adopted them into the compile
+        // arena, so the recorder is released only here.
+        drop(_recorder_keepalive);
         let mut retried_without_unroll = false;
         let (optimized_ops, final_num_inputs, quasi_immutable_deps) = match optimize_result {
             Ok(result) => {
@@ -10380,11 +10452,13 @@ impl<M: Clone> MetaInterp<M> {
                 // Vectorizer-internal stage still carries `Vec<Op>`;
                 // convert at this (vec_all-gated) boundary.
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
+                let vec_arena = Rc::clone(&unroll_opt.compile_arena);
                 crate::optimizeopt::vector::apply_loop_vectorization(
                     plain_ops,
                     vec_size,
                     vec_cost as i32,
                     user_code,
+                    &vec_arena,
                 )
                 .into_iter()
                 .map(OpRc::new)
@@ -10457,9 +10531,18 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         drop(_ops_live);
+        let _keep_pre_dense;
         let (root_inputargs, mut optimized_ops) = match renamed_root_args {
-            Some(args) => densify_root_loop_inputargs(&args, optimized_ops),
-            None => (trace.inputargs_cloned(), optimized_ops),
+            Some(args) => {
+                let densified = densify_root_loop_inputargs(&args, &optimized_ops);
+                // Unmatched densify args still name the pre-copy producers.
+                _keep_pre_dense = optimized_ops;
+                densified
+            }
+            None => {
+                _keep_pre_dense = Vec::new();
+                (trace.inputargs_cloned(), optimized_ops)
+            }
         };
         let _ops_live = self.publish_live_ops(&optimized_ops);
         if retried_without_unroll
@@ -11559,7 +11642,11 @@ impl<M: Clone> MetaInterp<M> {
                 ops.len()
             );
         }
-        self.partial_trace = Some(PartialTrace { ops, inputargs });
+        self.partial_trace = Some(PartialTrace {
+            ops,
+            inputargs,
+            arena: Rc::clone(&exported_state.arena),
+        });
         // pyjitpl.py:2410: self.retracing_from = self.potential_retrace_position
         self.retracing_from = self.potential_retrace_position;
         if !exported_state.has_shadow_roots() {
@@ -11705,6 +11792,11 @@ impl<M: Clone> MetaInterp<M> {
             self.clear_trace_session();
             return false;
         }
+        // Retrace iterator mints (`compile.py compile_retrace`); Phase-1
+        // producers are adopted so this arena is a superset of the
+        // exported graph. Phase 2 later adopts it via imported_state.
+        let retrace_iter_arena = CompileArena::new();
+        retrace_iter_arena.adopt_all_from(&partial.arena);
         let (
             green_key,
             driver_descriptor,
@@ -11849,7 +11941,11 @@ impl<M: Clone> MetaInterp<M> {
             // `inputargs[i].get_position()`, then `next` rewrites ops and
             // snapshots onto the fresh boxes. The unroll phases walk that
             // rewritten trace with a dense `TraceIterator::new`.
-            let trace = prepare_retrace_snapshot(trace, &mut self.compile_live_op_roots);
+            let trace = prepare_retrace_snapshot(
+                trace,
+                &mut self.compile_live_op_roots,
+                &retrace_iter_arena,
+            );
             // Seed the retrace optimizer's `input_ops` directly. Retrace runs
             // no Phase 1, so the recorder ops carry no `_forwarded`, and
             // `trace.ops` (non-cut) are the recorder `Rc<Op>` themselves. Cut
@@ -11997,6 +12093,9 @@ impl<M: Clone> MetaInterp<M> {
         unroll_opt.snapshot_frame_pcs = retrace_snapshot_frame_pcs;
         // Import the exported state from the first (failed) attempt so the
         // optimizer can continue from where it left off.
+        // The retrace iterator's fresh boxes (`compile.py compile_retrace`) and the
+        // exported graph it was seeded from: Phase 2 adopts this arena.
+        start_state.arena = Rc::clone(&retrace_iter_arena);
         unroll_opt.imported_state = Some(start_state);
         // compile.py:381-382 `loop.operations + extra_same_as + [label_op] +
         // loop_ops`: a retrace splices ONLY the loop label. The
@@ -15092,11 +15191,9 @@ impl<M: Clone> MetaInterp<M> {
         //
         // `compile.py:183` `for op in loop.operations`.
         for op in ops.iter() {
-            // `compile.py descr = op.getdescr()`. Clone the Arc
-            // (single atomic bump) so the rest of this loop iteration
-            // can hold the descr value while still freely mutating
-            // `op.descr` to land the `compile.py:191/202 cleardescr()`
-            // calls on the JitCellToken/TargetToken branches below.
+            // `compile.py descr = op.getdescr()`. Owned so `cleardescr()`
+            // on the JitCellToken / TargetToken branches below cannot
+            // drop the last count while the descr is still in use.
             let Some(descr) = op.getdescr() else {
                 // `compile.py:184` returns `None` for ops without a
                 // descr; the subsequent `isinstance` checks all fail.
@@ -15857,7 +15954,8 @@ impl<M: Clone> MetaInterp<M> {
             if !op.opcode.is_guard() {
                 continue;
             }
-            let Some(descr) = op.getdescr() else {
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let Some(descr) = (unsafe { op.descr_ref() }) else {
                 continue;
             };
             let Some(fd) = descr.as_fail_descr() else {
@@ -16024,13 +16122,13 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
         // compile.py `BridgeCompileData` / unroll.py `optimize_bridge`:
-        // runtime_boxes are passed separately from the trace iterator and
-        // stay as the original live boxes from the closing JUMP, reminted
-        // to `_index` (`FrontendOp.get_position`) so the iterator cache
-        // keyed by recording position hits.
+        // runtime_boxes are the live `FrontendOp`s from the closing JUMP,
+        // reminted to `_index` (`FrontendOp.get_position`) so the iterator
+        // cache keyed by recording position hits. Resolve them to those
+        // positions without decoding the byte trace; `UnrollOptimizer.optimize_bridge`
+        // takes the live boxes and consumes `trace.get_iter()` once.
         let bridge_runtime_boxes: Vec<Operand> = if !jump_args.is_empty() {
-            if let Some(ctx) = self.tracing.as_mut() {
-                ctx.ensure_ops_materialized();
+            if let Some(ctx) = self.tracing.as_ref() {
                 jump_args
                     .iter()
                     .map(|b| ctx.recorder.operand_for_optimizer(b))
@@ -16619,18 +16717,14 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
         }
-        // compile.py: BridgeCompileData carries the trace/runtime boxes into
-        // `UnrollOptimizer.optimize_bridge`, whose first operation is
-        // `trace = trace.get_iter()`.  In the Rust port the CompileData
-        // dispatch is flattened into this method (compile.rs `CompileData`),
-        // so build its short-lived view over that iterator's canonical
-        // `Rc<Op>` objects.  Building a separate `TreeLoop` from
-        // `bridge_ops.to_vec()` here used to allocate one throw-away `Rc<Op>`
-        // for every recorded operation, immediately before TraceIterator
-        // allocated the real fresh objects consumed by the optimizer.
+        // compile.py `BridgeCompileData` / unroll.py `optimize_bridge`:
+        // runtime_boxes are the live `FrontendOp`s from the closing JUMP,
+        // reminted to `_index` (`FrontendOp.get_position`) so the iterator
+        // cache keyed by recording position hits. Resolve them to those
+        // positions without decoding the byte trace; `UnrollOptimizer.optimize_bridge`
+        // takes the live boxes and consumes `trace.get_iter()` once.
         let bridge_runtime_boxes: Vec<Operand> = if !jump_args.is_empty() {
-            if let Some(ctx) = self.tracing.as_mut() {
-                ctx.ensure_ops_materialized();
+            if let Some(ctx) = self.tracing.as_ref() {
                 jump_args
                     .iter()
                     .map(|b| ctx.recorder.operand_for_optimizer(b))
@@ -16688,14 +16782,19 @@ impl<M: Clone> MetaInterp<M> {
             pending_bridge_rd,
             runtime_boxes: prepared_runtime_boxes,
             byte_unique_cache,
+            arena,
         } = prepared;
         // `TreeLoop::from_oprc` preserves the TraceIterator identities rather
         // than wrapping a second copy of every operation.  The inputargs on
         // this CompileData-only view remain the original pre-iterator boxes,
         // matching BridgeCompileData.__init__; optimizer consumers below use
         // `prepared_inputargs`, matching `trace.get_iter().inputargs`.
-        let bridge_trace_data =
-            TreeLoop::from_oprc(bridge_inputargs.to_vec(), prepared_ops, Vec::new());
+        let bridge_trace_data = TreeLoop::from_oprc_in(
+            bridge_inputargs.to_vec(),
+            prepared_ops,
+            Vec::new(),
+            Rc::clone(&arena),
+        );
         // `enable_opts` must be owned before the optimizer borrows.
         // CompileData.resumestorage is the same payload as
         // `pending_bridge_rd` (compile.py BridgeCompileData.resumestorage);
@@ -16713,6 +16812,7 @@ impl<M: Clone> MetaInterp<M> {
         let bridge_runtime_boxes = prepared_runtime_boxes.as_slice();
 
         let mut optimizer = self.make_optimizer();
+        optimizer.arena = arena;
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         let mut constants = bridge_constants;
         optimizer.call_pure_results = bridge_call_pure_results;
@@ -31664,10 +31764,7 @@ mod tests {
             ],
             10,
         );
-        meta.partial_trace = Some(PartialTrace {
-            ops: vec![OpRc::new(op)],
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(op)], Vec::new()));
 
         meta.walk_partial_trace_refs(|slot| {
             if slot.0 == 0x97_0000_4000 {
@@ -31698,10 +31795,7 @@ mod tests {
             Operand::from_opref(OpRef::const_ptr(GcRef(0x7000))),
             Operand::from_opref(OpRef::const_int(123)),
         ]);
-        meta.partial_trace = Some(PartialTrace {
-            ops: vec![OpRc::new(guard)],
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(guard)], Vec::new()));
 
         meta.walk_partial_trace_refs(|slot| {
             if slot.0 == 0x7000 {
@@ -33474,7 +33568,7 @@ mod tests {
                 .map(majit_ir::operand::Operand::bound_from_opref)
                 .collect(),
         );
-        let (inputargs, ops) = densify_root_loop_inputargs(&renamed, vec![guard]);
+        let (inputargs, ops) = densify_root_loop_inputargs(&renamed, &[guard]);
         assert_eq!(
             inputargs.iter().map(|arg| arg.opref()).collect::<Vec<_>>(),
             vec![
@@ -35009,7 +35103,8 @@ mod tests {
             .into_iter()
             .find(|op| op.opcode == OpCode::CallAssemblerI)
             .expect("CALL_ASSEMBLER_I recorded");
-        let call_token = call.with_call_descr(|cd| cd.call_target_token()).flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let call_token = unsafe { call.with_call_descr(|cd| cd.call_target_token()) }.flatten();
         assert_eq!(call_token, Some(4242));
     }
 
@@ -35095,7 +35190,8 @@ mod tests {
             .into_iter()
             .find(|op| op.opcode == OpCode::CallAssemblerI)
             .expect("CALL_ASSEMBLER_I recorded");
-        let call_token2 = call.with_call_descr(|cd| cd.call_target_token()).flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let call_token2 = unsafe { call.with_call_descr(|cd| cd.call_target_token()) }.flatten();
         assert_eq!(call_token2, Some(token_number));
     }
 
@@ -35196,7 +35292,8 @@ mod tests {
             .into_iter()
             .find(|op| op.opcode == OpCode::CallAssemblerI)
             .expect("CALL_ASSEMBLER_I recorded");
-        let call_token = call.with_call_descr(|cd| cd.call_target_token()).flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let call_token = unsafe { call.with_call_descr(|cd| cd.call_target_token()) }.flatten();
         assert_eq!(
             call_token,
             Some(22),
@@ -37549,10 +37646,7 @@ mod tests {
             meta.has_compiled_targets(green_key.get_uhash()),
             "the fall-through compile_loop would give this key up"
         );
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(start);
         let before = meta.trace_ctx().unwrap().current_merge_points.len();
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
@@ -37623,10 +37717,7 @@ mod tests {
             meta.warm_state_for_driver(0)
                 .attach_procedure_to_interp_for_key(__p, __l, token)
         });
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(start);
         meta.exported_state = Some(crate::optimizeopt::unroll::ExportedState::new(
             Vec::new(),
@@ -37734,10 +37825,7 @@ mod tests {
                 .resolve_cell_key(hash, || closed.clone()),
             minted
         );
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(meta.trace_ctx().unwrap().current_merge_points[0].position);
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -37834,10 +37922,7 @@ mod tests {
                 vec![majit_ir::GreenType::Int],
             ));
         }
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(meta.trace_ctx().unwrap().current_merge_points[0].position);
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -37875,7 +37960,8 @@ mod tests {
         let (inputargs, ops) = rec.clone_materialized_parts();
         let trace = crate::history::TreeLoop::from_oprc(inputargs, ops, Vec::new());
         let mut roots = crate::optimizeopt::CompileLiveOpRoots::default();
-        let prepared = prepare_retrace_snapshot(trace, &mut roots);
+        let arena = CompileArena::new();
+        let prepared = prepare_retrace_snapshot(trace, &mut roots, &arena);
         assert_eq!(
             prepared.ops[0].arg(1).to_opref(),
             prepared.inputargs[1].opref(),

@@ -794,7 +794,7 @@ fn rewrite_ops_for_gc(
     nursery: Option<&codegen::NurseryAllocParams>,
     alloc: &codegen::AllocHelpers,
     wb: &codegen::WriteBarrierHelpers,
-) -> Vec<Op> {
+) -> (Vec<Op>, Vec<OpRc>) {
     let ops = fold_same_as_replacements(ops);
     let mut rewriter = gc_rewriter();
     rewriter.malloc_zero_filled = false;
@@ -825,8 +825,8 @@ fn rewrite_ops_for_gc(
         rewriter.nursery_free_addr = 0;
         rewriter.nursery_top_addr = 0;
     }
-    let (ops, _table) = rewrite_ops_for_gc_with(&rewriter, ops);
-    ops
+    let (ops, keep, _table) = rewrite_ops_for_gc_with(&rewriter, ops);
+    (ops, keep)
 }
 
 fn ops_need_gc_rewrite(ops: &[Op]) -> bool {
@@ -851,14 +851,19 @@ fn rewrite_module_inputs(mut inputs: codegen::ModuleBuildInputs) -> codegen::Mod
             .any(|region| ops_need_gc_rewrite(&region.ops))
     {
         let nursery = inputs.nursery.clone();
-        inputs.ops = rewrite_ops_for_gc(inputs.ops, nursery.as_ref(), &inputs.alloc, &inputs.wb);
+        let (ops, keep) =
+            rewrite_ops_for_gc(inputs.ops, nursery.as_ref(), &inputs.alloc, &inputs.wb);
+        inputs.ops = ops;
+        inputs.arg_producers = keep;
         for region in &mut inputs.inlined_bridges {
-            region.ops = rewrite_ops_for_gc(
+            let (ops, keep) = rewrite_ops_for_gc(
                 std::mem::take(&mut region.ops),
                 nursery.as_ref(),
                 &inputs.alloc,
                 &inputs.wb,
             );
+            region.ops = ops;
+            region.arg_producers = keep;
         }
         let value_slots = codegen::frame_value_slots(&inputs.inputargs, &inputs.ops)
             .max(inputs.frame.value_slots);
@@ -896,7 +901,7 @@ fn make_op(opcode: OpCode, args: &[OpRef], pos: OpRef) -> Op {
 
 use majit_ir::forwarding::bound_operand_from_opref as rb;
 
-fn rewrite_frontend_ops(inputargs: &[InputArgRc], ops: Vec<Op>) -> Vec<Op> {
+fn rewrite_frontend_ops(inputargs: &[InputArgRc], ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>) {
     rewrite_frontend_ops_with_gc(inputargs, ops, majit_gc::collector::MiniMarkGC::new())
 }
 
@@ -907,7 +912,7 @@ fn rewrite_frontend_ops_with_gc(
     inputargs: &[InputArgRc],
     mut ops: Vec<Op>,
     mut gc: majit_gc::collector::MiniMarkGC,
-) -> Vec<Op> {
+) -> (Vec<Op>, Vec<OpRc>) {
     let num_inputs = inputargs.len() as u32;
     for (op_idx, op) in ops.iter().enumerate() {
         if op.result_type() != Type::Void && op.pos().get().is_none() {
@@ -921,8 +926,8 @@ fn rewrite_frontend_ops_with_gc(
     let mut backend = majit_backend_wasm::WasmBackend::new();
     gc.register_type(majit_gc::TypeInfo::simple(16));
     backend.set_gc_allocator(Box::new(gc));
-    let (ops, _table) = majit_backend_wasm::rewrite_ops_for_gc(ops);
-    ops
+    let (ops, keep, _table) = majit_backend_wasm::rewrite_ops_for_gc(ops);
+    (ops, keep)
 }
 
 fn make_guard(opcode: OpCode, args: &[OpRef], fail_args: &[OpRef]) -> Op {
@@ -3962,17 +3967,18 @@ fn test_folded_producer_ref_is_interned() {
     let ops = vec![same, Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))])];
     // `compile_loop` rewrite intern runs this pass first; a leftover
     // `_resref` must become LoadFromGcTable.
-    let (ops, gcrefs) = majit_gc::rewrite::remove_ref_constants(&ops, 2);
+    let (ops_rc, gcrefs) = majit_gc::rewrite::remove_ref_constants(&ops, 2);
     assert_eq!(gcrefs, vec![majit_ir::GcRef(0x1000)]);
-    let load = ops
+    let load = ops_rc
         .iter()
         .find(|op| op.opcode == OpCode::LoadFromGcTable)
         .expect("remove_constptr must emit LoadFromGcTable");
     assert_eq!(
         load.arg(0).const_value(),
         Some(majit_ir::Value::Int(0)),
-        "LoadFromGcTable must use table index 0, ops={ops:?}"
+        "LoadFromGcTable must use table index 0, ops={ops_rc:?}"
     );
+    let ops: Vec<Op> = ops_rc.iter().map(|rc| (**rc).clone()).collect();
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 }
@@ -5042,7 +5048,7 @@ fn an_allocation_is_followed_by_a_memory_error_check() {
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _guards) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 
@@ -5095,7 +5101,7 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
     );
     set.setdescr(descr);
     let ops = vec![get, set, Op::new(OpCode::Finish, &[rb(OpRef::ref_op(3))])];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _guards) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 
@@ -5114,7 +5120,7 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
         counts
     };
     let finish_only = vec![Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))])];
-    let finish_only = rewrite_frontend_ops(&inputargs, finish_only);
+    let (finish_only, _keep_finish) = rewrite_frontend_ops(&inputargs, finish_only);
     let (entry_bytes, _guards) = build_module_default(&inputargs, &finish_only);
     validate_wasm(&entry_bytes);
     let entry = count_widths(&entry_bytes);
@@ -5153,7 +5159,7 @@ fn test_true_void_family_does_not_shift_new_call_type() {
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(2))]),
     ];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, guards) = build_module_default(&inputargs, &ops);
 
     validate_wasm(&bytes);
@@ -5202,7 +5208,7 @@ fn test_list_append_word_abi_and_new_type_indices_match_declared_i64_types() {
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(2))]),
     ];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, guards) = build_module_default(&inputargs, &ops);
 
     validate_wasm(&bytes);
@@ -7546,7 +7552,7 @@ fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
     finish.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
 
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let ops = rewrite_frontend_ops(&inputargs, vec![new_op, new_array_op, finish]);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, vec![new_op, new_array_op, finish]);
     let call_r_targets: Vec<i64> = ops
         .iter()
         .filter(|op| op.opcode == OpCode::CallR)
@@ -9907,7 +9913,7 @@ fn array_get_bytes(item_size: usize, index: OpRef) -> Vec<u8> {
         InputArg::from_type_rc(Type::Int, 1),
     ];
     let ops = vec![get, Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))])];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     bytes
@@ -9952,7 +9958,7 @@ fn array_addr_uses_get_scale_instead_of_multiply() {
             InputArg::from_type_rc(Type::Int, 1),
         ];
         let ops = vec![get, Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))])];
-        let ops = rewrite_frontend_ops(&inputargs, ops);
+        let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
         let inputs = inline_region_inputs(&inputargs, ops, vec![]);
         match codegen::build_wasm_module(&inputs) {
             Err(majit_backend::BackendError::Unsupported(msg)) => {
@@ -10028,7 +10034,7 @@ fn interior_field_ops_compile() {
         get,
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(3))]),
     ];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, guards) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     assert_eq!(guards.len(), 1);
@@ -10353,7 +10359,7 @@ fn raw_load_f_loads_a_double() {
     );
     load.setdescr(descr);
     let ops = vec![load, Op::new(OpCode::Finish, &[rb(OpRef::float_op(2))])];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     let mut f64_loads = 0;
@@ -10380,7 +10386,7 @@ fn raw_load_const_offset_uses_memarg_displacement() {
     );
     load.setdescr(descr);
     let ops = vec![load, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
-    let ops = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     let mut adds = 0;
@@ -12175,7 +12181,7 @@ fn inline_new_nulls_gc_field_when_a_guard_splits_the_store() {
 fn consecutive_new_ops_share_one_nursery_bump() {
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![plain_new(1, 53), plain_new(2, 53), finish_int_arg0()];
-    let rewritten = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, npis) = count_rewritten_malloc_nursery(&rewritten);
     assert_eq!(mallocs, 1, "gen_malloc_nursery merges consecutive New ops");
     assert_eq!(npis, 1);
@@ -12228,8 +12234,10 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
 
     let owner_ia = vec![InputArg::from_type_rc(Type::Int, 0)];
     let region_ia = vec![InputArg::from_type_rc(Type::Int, 10)];
-    let owner_ops = rewrite_frontend_ops(&owner_ia, vec![label, plain_new(2, 53), guard, jump]);
-    let region_ops = rewrite_frontend_ops(&region_ia, vec![plain_new(11, 53), region_finish]);
+    let (owner_ops, _owner_keep) =
+        rewrite_frontend_ops(&owner_ia, vec![label, plain_new(2, 53), guard, jump]);
+    let (region_ops, _region_keep) =
+        rewrite_frontend_ops(&region_ia, vec![plain_new(11, 53), region_finish]);
     let (owner_mallocs, _) = count_rewritten_malloc_nursery(&owner_ops);
     let (region_mallocs, _) = count_rewritten_malloc_nursery(&region_ops);
     assert_eq!(owner_mallocs, 1, "owner rewritten on its own");
@@ -12283,7 +12291,7 @@ fn collecting_op_between_news_keeps_separate_nursery_bumps() {
     )));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![plain_new(1, 53), call, plain_new(2, 53), finish_int_arg0()];
-    let rewritten = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, _) = count_rewritten_malloc_nursery(&rewritten);
     assert_eq!(
         mallocs, 2,
@@ -12315,7 +12323,7 @@ fn runtime_newarray_flushes_the_nursery_batch() {
         plain_new(3, 53),
         finish_int_arg0(),
     ];
-    let rewritten = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, _) = count_rewritten_malloc_nursery(&rewritten);
     let call_r = rewritten
         .iter()
@@ -12345,7 +12353,7 @@ fn newstr_without_a_descr_injects_the_builtin_layout() {
     let newstr = make_op(OpCode::Newstr, &[OpRef::const_int(3)], OpRef::ref_op(1));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![newstr, finish_int_arg0()];
-    let rewritten = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
     assert!(
         rewritten.iter().all(|op| op.opcode != OpCode::Newstr),
         "the compile path injects str_descr and the rewrite consumes Newstr"

@@ -1282,6 +1282,14 @@ pub trait GcAllocator: Send {
     /// finalizer simply runs.
     fn ignore_finalizer(&mut self, _obj: GcRef) {}
 
+    /// Process-unique MiniMark id of this collector (`NEXT_MINIMARK_ID`).
+    /// 0 for a host allocator with no MiniMark. A `NUMBERING` slot records
+    /// this so a parallel `install_gc_box` collector drains only its own
+    /// cells (`incminimark.py` `collect_oldrefs_to_nursery`).
+    fn collector_id(&self) -> u32 {
+        0
+    }
+
     /// minimark.py `id_or_identityhash(gcobj)`.
     /// Return a stable address for the object that does not change
     /// across GC moves.  For nursery objects, allocates a shadow in
@@ -2216,6 +2224,9 @@ impl GcAllocator for GcHandle {
     }
     fn ignore_finalizer(&mut self, obj: GcRef) {
         gc_sync::gc_op(|gc| gc.ignore_finalizer(obj))
+    }
+    fn collector_id(&self) -> u32 {
+        gc_sync::gc_query_reentrant(|gc| gc.collector_id())
     }
     fn id_or_identityhash(&mut self, obj_addr: usize) -> usize {
         gc_sync::gc_op(|gc| gc.id_or_identityhash(obj_addr))
@@ -3789,6 +3800,35 @@ pub fn set_active_alloc_nursery_collecting_typed_rooted(
     hook: Option<AllocNurseryCollectingTypedRootedFn>,
 ) {
     ACTIVE_ALLOC_NURSERY_COLLECTING_TYPED_ROOTED.set(hook);
+}
+
+/// MiniMark id of the collector that serves this thread's nursery
+/// allocations. Installed next to the collecting alloc trampoline;
+/// the implementer looks up the same per-thread box (or the `gc_sync`
+/// singleton) those trampolines use. 0 when no collector is installed.
+pub type ActiveCollectorIdFn = fn() -> u32;
+
+global_hook!(static ACTIVE_COLLECTOR_ID: ActiveCollectorIdFn);
+
+/// Install the active backend's collector-id query. Pass `None` to clear.
+pub fn set_active_collector_id(hook: Option<ActiveCollectorIdFn>) {
+    ACTIVE_COLLECTOR_ID.set(hook);
+}
+
+/// MiniMark id of the collector [`alloc_fast_nursery_collecting_typed_rooted`]
+/// would allocate from on this thread. 0 when no backend hook and no
+/// singleton (`NumSlot.owner` 0 is host / GC-less).
+pub fn active_collector_id() -> u32 {
+    match ACTIVE_COLLECTOR_ID.get() {
+        Some(f) => f(),
+        None => {
+            if gc_sync::is_initialized() {
+                gc_sync::gc_query_reentrant(|gc| gc.collector_id())
+            } else {
+                0
+            }
+        }
+    }
 }
 
 /// Allocate through the active rooted collecting allocator.
