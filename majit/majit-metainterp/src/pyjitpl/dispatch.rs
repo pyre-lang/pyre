@@ -10523,6 +10523,59 @@ mod tests {
         assert_eq!(after - before, 1, "one trace start is one refusal");
     }
 
+    /// A residual whose native address was never published — the
+    /// `dont_look_inside` helper `FrameBox::new_boxed` is `HelperCallKind::Unsupported`
+    /// (by-value multi-word return), so `HELPER_FNADDRS` has no row and
+    /// `fnaddr_binding_for_target` mints a `symbolic_fnaddr_for_path` hash —
+    /// is assembled with that hash, not 0 and not a published alias. Tracing
+    /// must abort (`refuse_reachable_symbolic_residuals`); compiled code must
+    /// never jump through the hash.
+    #[test]
+    fn unpublished_residual_fnaddr_aborts_the_trace() {
+        let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unpublished = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+            "pyre_interpreter",
+            "pyframe",
+            "FrameBox",
+            "new_boxed",
+        ]);
+        assert!(majit_jitcode::codewriter::call::is_symbolic_fnaddr(
+            unpublished
+        ));
+        assert!(!majit_jitcode::codewriter::call::is_callable_fnaddr(
+            unpublished
+        ));
+
+        let mut builder = JitCodeBuilder::new();
+        let target_index = builder.add_fn_ptr(unpublished as usize as *const ());
+        builder.residual_call_void_canonical_via_target_with_effect_info(
+            target_index,
+            &[],
+            residual_effect(majit_ir::descr::ExtraEffect::CannotRaise),
+        );
+        builder.void_return();
+        let jitcode = builder.finish();
+
+        assert_eq!(
+            jitcode.reachable_symbolic_residuals().targets,
+            vec![unpublished],
+            "assembly must emit the unpublished hash, not 0 or a published alias",
+        );
+
+        let before = symbolic_residual_trace_aborts();
+        let mut ctx = TraceCtx::for_test_types(&[]);
+        let mut sym = DummySym;
+        let action = trace_jitcode(&mut ctx, &mut sym, &jitcode, 0, |_pc| 0);
+        assert!(matches!(action, TraceAction::Abort));
+        assert_eq!(
+            symbolic_residual_trace_aborts() - before,
+            1,
+            "one unpublished residual is one trace-start refusal",
+        );
+    }
+
     /// Helper-innermost resume puts the helper last. Preflight stays on
     /// `frames.first()` (the portal, #2446); a helper-body hash is not a
     /// reason to refuse the whole framestack. The helper itself still
