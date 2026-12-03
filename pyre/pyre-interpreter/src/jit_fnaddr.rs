@@ -5784,6 +5784,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::PyError::from_exc_object",
         crate::error::from_exc_object_method_jit_abi,
     );
+    // `W_Zip.next_w` except-arm (`error.py OperationError.match` MRO).
+    // `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`; a
+    // symbolic hash makes the catch of a later `space.next` a remaining-
+    // body blocker (`zip_two_tuple_first_stopped`).
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::operation_error_match_stop_iteration_mro",
+        "pyre_interpreter::operation_error_match_stop_iteration_mro",
+        crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi,
+    );
     cpa1!(
         &mut entries,
         "pyre_interpreter::error::PyError::key_error_with_key",
@@ -10928,6 +10938,17 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::error::PyError::from_exc_object"],
             from_exc_method
+        );
+        let match_mro: extern "C" fn(i64) -> i64 =
+            crate::baseobjspace::operation_error_match_stop_iteration_mro_jit_abi;
+        let match_mro = match_mro as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::operation_error_match_stop_iteration_mro"],
+            match_mro
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::operation_error_match_stop_iteration_mro"],
+            match_mro
         );
         assert_eq!(
             bindings["pyre_interpreter::PyError::from_exc_object"],

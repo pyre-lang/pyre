@@ -15543,6 +15543,44 @@ fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
     }
 }
 
+#[test]
+fn zip_two_tuple_first_stopped_strict_arm_remaining_body_is_runnable() {
+    // `pyjitpl.py` `opimpl_goto_if_not` records the guard and follows the
+    // concrete arm. Remaining-body numbering of that arm (`bhimpl_goto_if_not`)
+    // must finish: the StopIteration kind getfield lives in this helper
+    // (`error.py` `OperationError.match` / `matches_stop_kind`) and the MRO
+    // residual is a native `bhimpl_inline_call_*` (`getfunctionptr`).
+    let zip = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::zip_two_tuple_first_stopped",
+    )
+    .expect("zip_two_tuple_first_stopped must be a discovered jitcode");
+    let zip_index = zip
+        .try_index()
+        .expect("zip_two_tuple_first_stopped must have a jitcode index");
+    let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&zip.code).collect();
+    let goto = ops
+        .iter()
+        .find(|op| op.key == "goto_if_not/iL")
+        .expect("strict flag is goto_if_not/iL after w_zip_get_strict");
+    assert!(
+        !helper_resume_success_remaining_reaches_blocker(zip_index, goto.next_pc, None),
+        "strict=true remaining body from pc={} must stay numbered; ops={:?}",
+        goto.next_pc,
+        ops.iter()
+            .map(|o| format!("{}@{}", o.key, o.pc))
+            .collect::<Vec<_>>(),
+    );
+    let mro = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::baseobjspace::operation_error_match_stop_iteration_mro",
+    )
+    .expect("StopIteration MRO arm must be a discovered jitcode");
+    assert!(
+        majit_jitcode::codewriter::call::is_callable_fnaddr(mro.fnaddr),
+        "MRO arm must have a getfunctionptr address; fnaddr={:#x}",
+        mro.fnaddr
+    );
+}
+
 /// GNI `record_quasiimmut_field` in `gil_ready_word` under `w_list_lock`
 /// under `_orig_extend_from_tuple`: the live after `w_list_reserve_for_extend`
 /// is the numbered-helper resume pc. A reachable `abort/>r` in a nested

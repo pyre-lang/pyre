@@ -143,4 +143,32 @@ def raise_bare_class_bridge_identity():
     for exception_class in (ValueError, UserError, RuntimeError):
         probe(exception_class)
 raise_bare_class_bridge_identity()
+
+
+class InitSide(Exception):
+    def __init__(self, *a):
+        self.marker = "init"
+
+
+class NewSide(Exception):
+    def __new__(cls, *a):
+        obj = super().__new__(cls)
+        obj.marker = "new"
+        return obj
+
+
+def raise_init_side():
+    raise InitSide
+
+
+def raise_new_side():
+    raise NewSide
+
+
+assert getattr(caught(raise_init_side, InitSide), "marker", None) == "init"
+assert getattr(caught(raise_new_side, NewSide), "marker", None) == "new"
+for _ in range(3000):
+    assert getattr(caught(raise_init_side, InitSide), "marker", None) == "init"
+    assert getattr(caught(raise_new_side, NewSide), "marker", None) == "new"
+
 print("OK")

@@ -20497,19 +20497,43 @@ unsafe fn tuple_exact_cursor_exhausted(it: PyObjectRef) -> bool {
     (index as u64) >= (pyre_object::w_tuple_len(seq) as u64)
 }
 
-/// `error.py OperationError.match` against `space.w_StopIteration`:
-/// `space.exception_match(self.w_type, w_check_class)`. Identity of the
-/// canonical class is the fast path of `baseobjspace.py exception_match`
-/// / `abstract_issubclass_w`. Kept in this graph so a virtual
-/// `OperationError` whose `w_type` is that class stays virtual; `match_`
-/// pins for the collecting tuple/MRO walk and would force it.
-#[inline(always)]
-fn operation_error_match_stop_iteration(err: &mut PyError) -> bool {
+/// `error.py OperationError.match` against `space.w_StopIteration`, class
+/// MRO arm only. Callers test `err.kind == StopIteration` first so that
+/// getfield stays in their graph (`matches_stop_kind`); a virtual
+/// `OperationError` whose `kind` was stored by
+/// `operation_error_stop_iteration` stays virtual. `pin_root` is
+/// `@dont_look_inside` (`gc_roots.rs`) and would force that carrier.
+///
+/// This body still enters `exception_match` (`with_roots!`, a safepoint).
+/// Pin the carrier and `w_type`, then reload the handle
+/// (`gctransform/framework.py` `expand_pop_roots`). `#[inline(never)]`
+/// so `bhimpl_inline_call_*` has a `getfunctionptr` address
+/// (`blackhole.py`); a symbolic fnaddr makes the catch of a later
+/// `space.next` a remaining-body blocker (`W_Zip.next_w`).
+#[inline(never)]
+fn operation_error_match_stop_iteration_mro(err: &mut PyError) -> bool {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let handle_slot = err.pin(&_roots);
     let w_type = err.w_type;
     if w_type.is_null() {
+        err.reload(&_roots, handle_slot);
         return false;
     }
-    exception_match(w_type, lookup_exc_class_for_kind(ExcKind::StopIteration))
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let matched = exception_match(
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+        lookup_exc_class_for_kind(ExcKind::StopIteration),
+    );
+    err.reload(&_roots, handle_slot);
+    matched
+}
+
+/// Word ABI for [`operation_error_match_stop_iteration_mro`].
+/// `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`.
+pub extern "C" fn operation_error_match_stop_iteration_mro_jit_abi(err: i64) -> i64 {
+    majit_ir::icf_identity!("baseobjspace::operation_error_match_stop_iteration_mro_jit_abi");
+    unsafe { operation_error_match_stop_iteration_mro(&mut *(err as *mut PyError)) as i64 }
 }
 
 /// `functional.py` `W_Zip.next_w` recordable leaf. Arm selection is
@@ -20558,7 +20582,9 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
                 match next(pyre_object::gc_roots::shadow_stack_get(it0_slot)) {
                     Ok(a) => pyre_object::w_tuple_new_one(a),
                     Err(mut err) => {
-                        if operation_error_match_stop_iteration(&mut err) {
+                        if err.kind == PyErrorKind::StopIteration
+                            || operation_error_match_stop_iteration_mro(&mut err)
+                        {
                             PY_NULL
                         } else {
                             crate::runtime_ops::jit_publish_residual_error_ref(err)
@@ -20596,7 +20622,9 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
                                 b,
                             ),
                             Err(mut err) => {
-                                if operation_error_match_stop_iteration(&mut err) {
+                                if err.kind == PyErrorKind::StopIteration
+                                    || operation_error_match_stop_iteration_mro(&mut err)
+                                {
                                     zip_two_tuple_second_stopped(
                                         pyre_object::gc_roots::shadow_stack_get(zip_slot),
                                     )
@@ -20607,7 +20635,9 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
                         }
                     }
                     Err(mut err) => {
-                        if operation_error_match_stop_iteration(&mut err) {
+                        if err.kind == PyErrorKind::StopIteration
+                            || operation_error_match_stop_iteration_mro(&mut err)
+                        {
                             zip_two_tuple_first_stopped(
                                 pyre_object::gc_roots::shadow_stack_get(zip_slot),
                                 pyre_object::gc_roots::shadow_stack_get(it1_slot),
@@ -20648,7 +20678,9 @@ unsafe fn zip_two_tuple_first_stopped(zip_obj: PyObjectRef, it1: PyObjectRef) ->
                     zip_strict_longer()
                 }
                 Err(mut err) => {
-                    if operation_error_match_stop_iteration(&mut err) {
+                    if err.kind == PyErrorKind::StopIteration
+                        || operation_error_match_stop_iteration_mro(&mut err)
+                    {
                         PY_NULL
                     } else {
                         crate::runtime_ops::jit_publish_residual_error_ref(err)
@@ -23777,21 +23809,22 @@ unsafe fn shortcut_next(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyErr
 /// `next(iterator)` — PyPy: space.next(w_iter)
 pub fn next(w_obj: PyObjectRef) -> PyResult {
     // `use_special_method_shortcut('__next__')` / `call_shortcut`
-    // (`typedef.py`): `getattr(self, shortcut_next)`. Builtin iterators
-    // match `shortcut_next` by exact `ob_type`; a miss is
-    // `shortcut_fallback_next` (`@dont_inline`). There is no
-    // `user_overridden_class` gate: that flag is a class attribute on
-    // `W_Root` (`baseobjspace.py`) and the vtable already distinguishes
-    // a user instance. `w_obj` is a livevar across `shortcut_next`.
+    // (`typedef.py`): an exact builtin runs `shortcut_next`.
+    // `_get_unique_interplevel_subclass` installs `shortcut_fallback`
+    // on every user subclass (`user_overridden_class`). `w_obj` is a
+    // livevar across `shortcut_next`.
     unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        if let Some(w_res) = shortcut_next(pyre_object::gc_roots::shadow_stack_get(obj_slot))? {
-            return Ok(w_res);
+        if !user_overridden_class(w_obj) {
+            let _roots = pyre_object::gc_roots::push_roots();
+            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_obj);
+            if let Some(w_res) = shortcut_next(pyre_object::gc_roots::shadow_stack_get(obj_slot))? {
+                return Ok(w_res);
+            }
+            return shortcut_fallback_next(pyre_object::gc_roots::shadow_stack_get(obj_slot));
         }
-        shortcut_fallback_next(pyre_object::gc_roots::shadow_stack_get(obj_slot))
     }
+    shortcut_fallback_next(w_obj)
 }
 
 /// `descroperation.py next`: lookup `__next__` on the type; missing is
