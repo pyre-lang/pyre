@@ -188,14 +188,14 @@ pub trait JitPolicy {
             }
             return false;
         }
-        let contains_loop =
-            contains_unroll_unsafe_loop(!find_backedges(graph).is_empty(), graph.func.unroll_safe);
+        let mut contains_loop = !find_backedges(graph).is_empty();
         let see_function = if let Some(flag) = graph.func.jit_look_inside {
             // policy.py:56-57: `_jit_look_inside_` override.
             flag
         } else {
             self.look_inside_function(graph) && !self._reject_function(graph)
         };
+        contains_loop = contains_loop && !graph.func.unroll_safe;
 
         let res = see_function
             && !contains_unsupported_variable_type(
@@ -665,87 +665,6 @@ pub fn collect_declared_value_types<'a>(kind: &'a OpKind, out: &mut Vec<&'a Valu
     }
 }
 
-/// Harvested `_jit_look_inside_` tokens. `jit_look_inside` wins when both
-/// spellings are present (`hints_reject_body`, `look_inside_graph` reads
-/// the Option already projected onto `func`).
-pub(crate) fn jit_look_inside_from_hint_tokens(hints: &[String]) -> Option<bool> {
-    if hints.iter().any(|h| h == "jit_look_inside") {
-        Some(true)
-    } else if hints.iter().any(|h| h == "dont_look_inside") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// `policy.py` `look_inside_graph`: a back-edge is a loop unless
-/// `func._jit_unroll_safe_` (`rlib/jit.py` `unroll_safe` /
-/// `look_inside_iff`).
-pub(crate) fn contains_unroll_unsafe_loop(has_backedge: bool, unroll_safe: bool) -> bool {
-    has_backedge && !unroll_safe
-}
-
-/// Decidable-at-MIR fragment of `policy.py` `JitPolicy.look_inside_graph`
-/// / `_reject_function`.
-///
-/// `_jit_look_inside_` overrides; otherwise an `_elidable_function_`
-/// callee is opaque. A reachable back-edge without `_jit_unroll_safe_`
-/// is opaque. `look_inside_function`, the rtyper-module prefix, and
-/// `contains_unsupported_variable_type` still need a `FunctionGraph` /
-/// policy instance after the front end has typed call results.
-pub(crate) fn looked_inside_from_mir_facts(
-    has_unstructured_body: bool,
-    jit_look_inside: Option<bool>,
-    elidable: bool,
-    has_backedge: bool,
-    unroll_safe: bool,
-) -> bool {
-    if !has_unstructured_body {
-        return false;
-    }
-    let see_function = match jit_look_inside {
-        Some(flag) => flag,
-        None => !elidable,
-    };
-    see_function && !contains_unroll_unsafe_loop(has_backedge, unroll_safe)
-}
-
-/// `rpython.translator.backendopt.support.find_backedges`: a successor
-/// still on the DFS stack is a back-edge. Shared by
-/// [`JitPolicy::look_inside_graph`] and the MIR STR classifier, which
-/// walks the FunDecl CFG before a `FunctionGraph` exists.
-pub(crate) fn cfg_collect_backedges<F>(start: usize, succs: F) -> Vec<(usize, usize)>
-where
-    F: Fn(usize) -> Vec<usize>,
-{
-    let mut backedges = Vec::new();
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut seeing: HashSet<usize> = HashSet::new();
-    seen.insert(start);
-    seeing.insert(start);
-    let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
-    while let Some(&(node, idx)) = stack.last() {
-        let targets = succs(node);
-        if idx < targets.len() {
-            stack.last_mut().unwrap().1 += 1;
-            let nxt = targets[idx];
-            if seen.contains(&nxt) {
-                if seeing.contains(&nxt) {
-                    backedges.push((node, nxt));
-                }
-            } else {
-                seen.insert(nxt);
-                seeing.insert(nxt);
-                stack.push((nxt, 0));
-            }
-        } else {
-            seeing.remove(&node);
-            stack.pop();
-        }
-    }
-    backedges
-}
-
 /// `rpython.translator.backendopt.support.find_backedges(graph)`.
 ///
 /// Standard DFS classification: edges from a block back to an ancestor
@@ -763,25 +682,53 @@ fn find_backedges(graph: &FunctionGraph) -> Vec<(usize, usize)> {
         .filter(|b| !b.dead)
         .map(|b| (b.id, b))
         .collect();
+    let mut backedges = Vec::new();
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut seeing: HashSet<BlockId> = HashSet::new();
     if !by_id.contains_key(&graph.startblock) {
-        return Vec::new();
+        return backedges;
     }
-    cfg_collect_backedges(graph.startblock.0, |id| {
-        let Some(block) = by_id.get(&BlockId(id)) else {
-            return Vec::new();
-        };
-        // `iterblocks` derives the successor set from `Block.exits` only;
-        // final blocks (`exits == ()`) have no outgoing targets. Skip a
-        // `dead` / missing target — it is a Charon CFG artefact, not a
-        // source-level back-edge.
-        block
-            .exits
-            .iter()
-            .map(|link| link.target)
-            .filter(|target| by_id.contains_key(target))
-            .map(|target| target.0)
-            .collect()
-    })
+    seen.insert(graph.startblock);
+    find_backedges_dfs(
+        &by_id,
+        graph.startblock,
+        &mut seen,
+        &mut seeing,
+        &mut backedges,
+    );
+    backedges
+}
+
+fn find_backedges_dfs(
+    by_id: &std::collections::HashMap<BlockId, &Block>,
+    block_id: BlockId,
+    seen: &mut HashSet<BlockId>,
+    seeing: &mut HashSet<BlockId>,
+    backedges: &mut Vec<(usize, usize)>,
+) {
+    seeing.insert(block_id);
+    let Some(block) = by_id.get(&block_id) else {
+        seeing.remove(&block_id);
+        return;
+    };
+    // `iterblocks` derives the successor set from `Block.exits` only;
+    // final blocks (`exits == ()`) have no outgoing targets. Skip a
+    // `dead` / missing target — it is a Charon CFG artefact, not a
+    // source-level back-edge.
+    for target in block.exits.iter().map(|link| link.target) {
+        if !by_id.contains_key(&target) {
+            continue;
+        }
+        if seen.contains(&target) {
+            if seeing.contains(&target) {
+                backedges.push((block_id.0, target.0));
+            }
+        } else {
+            seen.insert(target);
+            find_backedges_dfs(by_id, target, seen, seeing, backedges);
+        }
+    }
+    seeing.remove(&block_id);
 }
 
 #[cfg(test)]

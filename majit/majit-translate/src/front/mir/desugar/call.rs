@@ -403,15 +403,12 @@ impl<'a> Lowering<'a> {
             }
             _ => &call.dest.ty,
         };
-        // Looked-inside `AbstractStringRepr.ll_str` identity yields
-        // `Ptr(STR)`. A residual native still returns rust-heap `String`;
-        // the caller sees that declared lltype and converts at the
-        // boundary (`lowlevel_string.rs` `jit_ll_str_from_rust_string`,
-        // `policy.py` `look_inside_graph`).
+        // Body identity is `Ptr(STR)` (`rstr.py` `StringRepr.lowleveltype`)
+        // whether or not the JIT enters. Residual native ABI is still
+        // rust-heap `String`; `handle_residual_call` converts once
+        // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
         let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
-            && callee_fd.is_some_and(|fd| {
-                fun_decl_looked_inside_string_return_is_ll_str(self.llbc, fd, self.func_hints)
-            });
+            && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
         let result_ty = if is_unit_type(&call.dest.ty, self.llbc) {
             ValueType::Void
         } else if callee_is_std_alloc_raw {

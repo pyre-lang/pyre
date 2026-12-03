@@ -17898,6 +17898,8 @@ impl<'a> Transformer<'a> {
         // jtransform.py: `handle_regular_indirect_call` passes
         // `may_call_jitcodes=True`, which forces a trailing `-live-`.
         let can_raise = descriptor.extra_info.check_can_raise(false) || indirect_targets.is_some();
+        let convert_rust_heap_string = indirect_targets.is_none()
+            && self.residual_call_needs_rust_heap_string_to_str(target, result_ty);
         let mut ops = vec![
             funcptr_op,
             SpaceOperation {
@@ -17919,7 +17921,83 @@ impl<'a> Transformer<'a> {
                 kind: OpKind::live(),
             });
         }
+        // `rstr.py` `StringRepr.lowleveltype` is `Ptr(STR)` even when this
+        // call is residual (`policy.py` `JitPolicy.look_inside_graph` does
+        // not change representation). Native ABI is still rust-heap
+        // `String`; convert once here, for every residual reason.
+        // `jit_ll_str_from_rust_string` takes `*const String`, copies
+        // bytes, and does not drop — the same ownership as leftover
+        // `str()` of a rust-heap `String`.
+        if convert_rust_heap_string {
+            if self.config.rust_string_str_helper.is_empty() {
+                return self.abort_unwired_ref_result(op.result.clone());
+            }
+            let native_tmp = self.fresh_synthetic_variable_typed(
+                graph,
+                crate::codewriter::type_state::ConcreteType::GcRef,
+            );
+            let Some(call_op) = ops
+                .iter_mut()
+                .find(|o| matches!(o.kind, OpKind::CallResidual { .. }))
+            else {
+                return RewriteResult::Replace(ops);
+            };
+            call_op.result = Some(native_tmp.clone());
+            let helper_target =
+                CallTarget::function_path([self.config.rust_string_str_helper.as_str()]);
+            let (helper_funcptr, helper_funcptr_op) =
+                self.direct_funcptr_value(graph, &helper_target);
+            if let Some(result) = op.result.as_ref() {
+                result.set_concretetype(Some(
+                    crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
+                ));
+            }
+            ops.push(helper_funcptr_op);
+            ops.push(SpaceOperation {
+                result: op.result.clone(),
+                kind: OpKind::CallResidual {
+                    funcptr: CallFuncPtr::Value(helper_funcptr),
+                    descriptor: CallDescriptor::from_signature(
+                        &[majit_ir::value::Type::Ref],
+                        majit_ir::value::Type::Ref,
+                        EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
+                    ),
+                    args_i: vec![],
+                    args_r: vec![native_tmp],
+                    args_f: vec![],
+                    result_kind: 'r',
+                    indirect_targets: None,
+                },
+            });
+            ops.push(SpaceOperation {
+                result: None,
+                kind: OpKind::live(),
+            });
+        }
         RewriteResult::Replace(ops)
+    }
+
+    /// Residual native of a body-identity `-> String` function: the
+    /// result variable is STR, the callee graph still names the rust-heap
+    /// header (`return_class_root`), and this op is a true native residual
+    /// (no jitcode targets). Indirect residual that may call jitcode
+    /// already returns STR from that jitcode.
+    fn residual_call_needs_rust_heap_string_to_str(
+        &self,
+        target: &CallTarget,
+        result_ty: &ValueType,
+    ) -> bool {
+        if !matches!(result_ty, ValueType::Str) {
+            return false;
+        }
+        self.callcontrol.as_deref().is_some_and(|cc| {
+            cc.target_to_path_and_graph(target).is_some_and(|(_, g)| {
+                g.return_is_str
+                    && g.return_class_root
+                        .as_deref()
+                        .is_some_and(crate::front::mir::is_rust_heap_string_root)
+            })
+        })
     }
 
     /// RPython orthodox dispatch for `OpKind::IndirectCall` — line-by-line
@@ -29303,11 +29381,10 @@ mod tests {
         (graph, s_var)
     }
 
-    /// Residual native of a `-> String` function returns rust-heap
-    /// `String`, even when the body would be `AbstractStringRepr.ll_str`
-    /// identity if looked inside (`policy.py` `look_inside_graph`).
-    /// `str()` converts at that boundary
-    /// (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
+    /// Leftover `str` of a rust-heap `String` operand copies into STR
+    /// (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). A residual
+    /// call whose result is already STR converts at `handle_residual_call`
+    /// instead.
     #[test]
     fn transform_graph_lowers_rust_string_str_to_copy_residual() {
         let (graph, s_var) = rust_string_str_graph();
