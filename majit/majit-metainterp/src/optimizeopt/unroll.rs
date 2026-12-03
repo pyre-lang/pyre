@@ -8262,6 +8262,16 @@ mod tests {
         let call = {
             let op = Op::new(OpCode::CallLoopinvariantI, &[Operand::from_opref(func)]);
             op.pos().set(OpRef::int_op(11));
+            // shortpreamble.py LoopInvariantOp.add_op_to_short:
+            // `op.copy_and_change(opnum, args=arglist)` keeps getdescr().
+            op.setdescr(majit_ir::descr::make_call_descr(
+                Vec::new(),
+                Type::Int,
+                majit_ir::EffectInfo::new(
+                    majit_ir::ExtraEffect::ElidableCannotRaise,
+                    majit_ir::OopSpecIndex::None,
+                ),
+            ));
             OpRc::new(op)
         };
         let call_box = Operand::from_bound_op(&call);
@@ -8299,12 +8309,20 @@ mod tests {
         let label_args = import_state(&targetargs, &exported, &mut optimizer, &mut ctx2);
         import_short_preamble_state(&label_args, &exported, &mut optimizer, &mut ctx2);
 
-        assert_eq!(
-            ctx2.imported_loop_invariant_results
-                .iter()
-                .find(|(k, _)| *k == func_ptr)
-                .map(|(_, pop)| pop.op.same_box(&call_box)),
-            Some(true)
+        let pop = ctx2
+            .imported_loop_invariant_results
+            .iter()
+            .find(|(k, _)| *k == func_ptr)
+            .map(|(_, pop)| pop)
+            .expect("imported loop-invariant result");
+        assert!(pop.op.same_box(&call_box));
+        let imported_descr = pop
+            .preamble_op
+            .getdescr()
+            .expect("imported LoopInvariant replay keeps descr");
+        assert!(
+            imported_descr.as_call_descr().is_some(),
+            "imported LoopInvariant replay keeps CallDescr"
         );
         // history.py ConstInt.value inline — the imported func
         // address lands at `OpRef::ConstInt(func_ptr)`, which

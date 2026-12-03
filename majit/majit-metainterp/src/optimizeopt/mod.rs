@@ -3956,9 +3956,23 @@ impl OptContext {
                     if produced_op.preamble_op.arg(0).const_int().is_none() {
                         return false;
                     }
-                    let func_b = rebind_arg(&produced, produced_op.preamble_op.arg(0));
-                    let op = Op::new(loop_invariant_opcode(result_type), &[func_b]);
-                    op.pos().set(produced_op.preamble_op.pos().get());
+                    // shortpreamble.py LoopInvariantOp.add_op_to_short:
+                    //   arglist = [sb.produce_arg(arg) for arg in op.getarglist()]
+                    //   opnum = OpHelpers.call_loopinvariant_for_descr(op.getdescr())
+                    //   return ProducedShortOp(self, op.copy_and_change(opnum, args=arglist))
+                    // `copy_and_change` keeps the calldescr; rebuilding with
+                    // `Op::new(opcode, &[func])` dropped it (and extra args).
+                    let resolved_arg_boxes: Vec<Operand> = produced_op
+                        .preamble_op
+                        .args_slice()
+                        .iter()
+                        .map(|a| rebind_arg(&produced, a.clone()))
+                        .collect();
+                    let op = produced_op.preamble_op.copy_and_change(
+                        loop_invariant_opcode(result_type),
+                        Some(&resolved_arg_boxes),
+                        None,
+                    );
                     let preamble_op = OpRc::new(op);
                     let res = Operand::from_bound_op(&preamble_op);
                     let new_pop = ProducedShortOp {
