@@ -5567,11 +5567,13 @@ fn live_merge_point_args(
     Some(live)
 }
 
-/// Reds (`gen`, `w_arg`) of a generatorentry `ContinueRunningNormally`
-/// payload, for `run_compiled_generatorentry` re-entry.
-pub(crate) fn genentry_continue_reds(
+/// Green (`pycode`) and reds (`gen`, `w_arg`) of a generatorentry
+/// merge-point live bank: the `*args` `pyjitpl.py
+/// raise_continue_running_normally` hands to `portal_ptr`.
+pub(crate) fn genentry_continue_args(
     live_args: &[majit_ir::Value],
-) -> Option<(PyObjectRef, PyObjectRef)> {
+) -> Option<(PyObjectRef, PyObjectRef, PyObjectRef)> {
+    let pycode = value_as_ref(live_args.first()?)?;
     let w_gen = value_as_ref(live_args.get(1)?)?;
     if !is_live_generator(w_gen) {
         return None;
@@ -5583,7 +5585,7 @@ pub(crate) fn genentry_continue_reds(
         Some(_) => pyre_object::w_none(),
         None => return None,
     };
-    Some((w_gen, w_arg))
+    Some((pycode, w_gen, w_arg))
 }
 
 /// `jitexc.py ContinueRunningNormally` / `warmspot.py handle_jitexception`
@@ -6210,13 +6212,6 @@ fn compile_tuple_hash_bridge_close(
     // Collect live reds before `compile_loop` takes the tracer
     // (`compile_loop_body` `self.tracing.take()`).
     let live_args = live_tuple_hash_args(jump_args);
-    let start_cell_key = {
-        let (driver, _) = crate::eval::driver_pair();
-        driver
-            .meta_interp_mut()
-            .trace_ctx()
-            .map(|ctx| ctx.root_green_key())
-    };
     let outcome = {
         let (driver, _) = crate::eval::driver_pair();
         driver.meta_interp_mut().compile_loop(&boxes)
@@ -6251,17 +6246,7 @@ fn compile_tuple_hash_bridge_close(
                 }
                 None
             } else {
-                if let Some(gk) = start_cell_key {
-                    let (driver, _) = crate::eval::driver_pair();
-                    let jd_no = driver
-                        .meta_interp()
-                        .active_jitdriver_sd
-                        .unwrap_or(pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX);
-                    driver
-                        .meta_interp_mut()
-                        .warm_state_for_driver(jd_no)
-                        .finish_tracing(gk);
-                }
+                // Bridges never mark `JC_TRACING` (`handle_guard_failure`).
                 Some(BridgeResolution::ResumeBlackhole)
             }
         }

@@ -53,6 +53,43 @@ pub enum BaseJitCellState {
     Invalidated,
 }
 
+/// `warmstate.py bound_reached` holds the `cell` it marked across
+/// `metainterp.compile_and_run_once(...)`; dropping the mark is its
+/// `finally: cell.flags &= ~JC_TRACING`.
+///
+/// `TraceCtx` carries it, so every way an attempt's History ends (abort,
+/// FINISH or loop compilation, decline) runs the `finally`. A caller with a
+/// lexical `finally` of its own takes the cell out with [`Self::into_cell`].
+pub struct TracingCellMark(Option<Rc<BaseJitCell>>);
+
+impl TracingCellMark {
+    pub(crate) fn new(cell: Rc<BaseJitCell>) -> Self {
+        Self(Some(cell))
+    }
+
+    /// The marked cell.
+    pub fn cell(&self) -> &Rc<BaseJitCell> {
+        self.0
+            .as_ref()
+            .expect("a TracingCellMark holds its cell until dropped")
+    }
+
+    /// Hand the cell to an enclosing `finally` without clearing the flag.
+    pub fn into_cell(mut self) -> Rc<BaseJitCell> {
+        self.0
+            .take()
+            .expect("a TracingCellMark holds its cell until dropped")
+    }
+}
+
+impl Drop for TracingCellMark {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0.take() {
+            cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+        }
+    }
+}
+
 /// Per-greenkey cell that tracks JIT state for a specific program location.
 ///
 /// Mirrors rpython/jit/metainterp/warmstate.py BaseBaseJitCell.
@@ -1463,8 +1500,8 @@ impl WarmEnterState {
     /// typed greens share the back-edge counter while keeping
     /// independent cell state.
     ///
-    /// The typed chain-walk variant [`Self::finish_tracing_for_key`] keeps
-    /// the typed path's full lifecycle self-consistent on its own buckets.
+    /// The typed path's full lifecycle stays self-consistent on its own
+    /// buckets: `start_tracing_cell` marks the comparekey-matched cell.
     pub fn maybe_compile_with_key(&mut self, pin: &GreenRefPin, key: &mut GreenKey) -> HotResult {
         let (hash, mut live) = pin.live_after_hash(key);
         let (result, cell) = self.maybe_compile_decision_with_live(pin, hash, &mut live, &[]);
@@ -1529,16 +1566,6 @@ impl WarmEnterState {
         live: &GreenKey,
     ) -> Option<Rc<BaseJitCell>> {
         self.lookup_chain_with_key(pin, live)
-    }
-
-    /// Typed-key variant of [`Self::finish_tracing`]. Walks the bucket
-    /// chain by comparekey so a typed green that collides with another
-    /// clears `JC_TRACING` on its own cell rather than the bucket head.
-    pub fn finish_tracing_for_key(&mut self, pin: &GreenRefPin, live: &GreenKey) {
-        if let Some(cell) = self.lookup_chain_with_key_mut(pin, live) {
-            cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
-            // State remains Tracing until attach_procedure_to_interp is called.
-        }
     }
 
     /// Greens stored on the installed cell named by `cell_key`.
@@ -1613,52 +1640,12 @@ impl WarmEnterState {
         HotResult::StartTracing
     }
 
-    /// Mark that tracing is done for a green key. Clears the TRACING flag.
-    /// The caller is responsible for compiling the trace and calling
-    /// `attach_procedure_to_interp` with the resulting JitCellToken.
-    pub fn finish_tracing(&mut self, cell_key: u64) {
-        if let Some(cell) = self.cell_by_key_mut(cell_key) {
-            cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
-            // State remains Tracing until attach_procedure_to_interp is called.
-        }
-    }
-
-    /// Undo a tracing start which the frontend declined before recording.
-    ///
-    /// This is the local counterpart of `warmstate.py`
-    /// `maybe_compile_and_run`'s unconditional `finally` clear when the
-    /// pre-trace policy refuses a graph: there is no `SwitchToBlackhole`, so
-    /// `aborted_tracing` does not run.
-    pub fn decline_tracing(&mut self, cell_key: u64) {
-        if let Some(cell) = self.cell_by_key_mut(cell_key) {
-            cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
-        }
-    }
-
-    /// Mark that tracing was aborted for a green key.
-    ///
-    /// `warmstate.py` `bound_reached` `finally` clears `JC_TRACING`. When
-    /// `disable_noninlinable_function` is set, this also calls
-    /// `WarmEnterState.disable_noninlinable_function`.
-    pub fn abort_tracing(&mut self, cell_key: u64, disable_noninlinable_function: bool) {
-        if let Some(cell) = self.cell_by_key_mut(cell_key) {
-            cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
-        }
-
-        if disable_noninlinable_function {
-            self.disable_noninlinable_function(cell_key);
-        }
-    }
-
     /// Install a compiled loop token for a green key.
     ///
-    /// The cell transitions to Compiled state and takes ownership of
-    /// the procedure token. Also clears TRACING on the cell the token
-    /// is attached to — this covers the same-key compile path, while
-    /// cross-loop cut (compile.py:269) compiles under an inner cell
-    /// and the outer (starting) cell's TRACING is cleared separately
-    /// by the `clear_tracing_flag` call in the tracing entry point's
-    /// finally block (warmstate.py:444 parity).
+    /// The cell takes ownership of the procedure token.
+    /// `warmstate.py attach_procedure_to_interp` does not touch `cell.flags`;
+    /// `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
+    /// is the attempt teardown.
     ///
     /// The hash form names an installed cell. Installing one needs the
     /// greenkey (`warmstate.py` `attach_procedure_to_interp`
@@ -1673,7 +1660,6 @@ impl WarmEnterState {
             "attach_procedure_to_interp names an installed cell; installing one needs greens, \
              warmstate.py attach_procedure_to_interp ensure_jit_cell_at_key(greenkey) — use the `_for_key` twin",
         );
-        cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
         cell.set_procedure_token(token, false)
     }
 
@@ -1681,6 +1667,7 @@ impl WarmEnterState {
     ///
     /// `JitCell.__init__` (warmstate.py) always stores the green args
     /// on the cell (`ensure_jit_cell_at_key(greenkey)`).
+    /// `warmstate.py attach_procedure_to_interp` does not touch `cell.flags`.
     pub fn attach_procedure_to_interp_for_key(
         &mut self,
         pin: &GreenRefPin,
@@ -1693,31 +1680,7 @@ impl WarmEnterState {
         let cell = self
             .lookup_chain_with_key_mut(pin, live)
             .expect("ensure_cell_for_key just installed a cell matching this key");
-        cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
         cell.set_procedure_token(token, false)
-    }
-
-    /// warmstate.py `finally: cell.flags &= ~JC_TRACING` parity —
-    /// unconditional flag clear on the starting cell after tracing ends.
-    /// Called from the synchronous tracing entry point
-    /// regardless of whether tracing succeeded, aborted, or cross-loop-cut
-    /// installed under a different inner cell. Does not alter state: the
-    /// companion `attach_procedure_to_interp` / `abort_tracing` calls own
-    /// the state transition for whichever cell they touch.
-    pub fn clear_tracing_flag(&mut self, cell_key: u64) {
-        if let Some(cell) = self.cell_by_key_mut(cell_key) {
-            cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
-        }
-    }
-
-    /// `warmstate.py bound_reached` `cell.flags |= JC_TRACING`.
-    /// Re-marks the starting cell after `abort_tracing` cleared it, so
-    /// `convert_and_run_from_pyjitpl` still sees the flag through the
-    /// blackhole cash; `clear_tracing_flag` is the `finally` that drops it.
-    pub fn set_tracing_flag(&mut self, cell_key: u64) {
-        if let Some(cell) = self.cell_by_key_mut(cell_key) {
-            cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
-        }
     }
 
     /// Get a reference to the compiled loop token for a green key.
@@ -2506,8 +2469,8 @@ impl WarmEnterState {
     /// Explicitly transition a cell to a new state.
     ///
     /// This is the low-level state-machine driver. Most callers should use
-    /// the higher-level methods (`maybe_compile_with_key`, `finish_tracing`,
-    /// `attach_procedure_to_interp`, `abort_tracing`) which call this internally.
+    /// the higher-level methods (`maybe_compile_with_key`,
+    /// `attach_procedure_to_interp`) which call this internally.
     ///
     /// No typed twin: every caller is in this file's own test module, so the
     /// comparator-less cells it installs exist only in fixtures. That also
@@ -3405,8 +3368,7 @@ impl WarmEnterState {
     /// This is the resolve half of [`Self::cell_key_for`], which is how the
     /// `u64` API surface reaches the same cell without holding the greens: the
     /// walk happens ONCE, at the hash producer, and the cell key it yields is
-    /// what `counter_tick`, `maybe_compile`,
-    /// `finish_tracing`, `abort_tracing`, `get_cell` and the rest are handed —
+    /// what `counter_tick`, `maybe_compile`, `get_cell` and the rest are handed —
     /// the same cell the token is filed on. That is the
     /// property the `u64` currency previously lacked: it named a bucket, and a
     /// bucket is not a cell.
@@ -3517,6 +3479,24 @@ mod tests {
         GreenRefPin::with(&gk(raw as i64), |__p, __l| {
             ws.maybe_compile_with_key(__p, __l)
         })
+    }
+
+    /// `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`.
+    fn bound_reached_finally(cell: &BaseJitCell) {
+        cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+    }
+
+    fn end_tracing_key(ws: &WarmEnterState, cell_key: u64) {
+        if let Some(cell) = ws.get_cell(cell_key) {
+            bound_reached_finally(&cell);
+        }
+    }
+
+    fn abort_too_long_raw(ws: &mut WarmEnterState, raw: i64) {
+        let cell_key =
+            GreenRefPin::with(&gk(raw), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
+        ws.disable_noninlinable_function(cell_key);
+        end_tracing_key(ws, cell_key);
     }
 
     /// `attach_procedure_to_interp` with the ownership every production attach
@@ -3836,7 +3816,8 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
 
@@ -3857,10 +3838,7 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
-        ws.abort_tracing(
-            GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            true,
-        );
+        abort_too_long_raw(&mut ws, 42);
 
         let cell = ws
             .get_cell(
@@ -3888,9 +3866,9 @@ mod tests {
             _ => panic!("expected StartTracing"),
         }
         // Abort without DONT_TRACE_HERE
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         // `maybe_compile_and_run`: a tokenless aborted cell is `cleanup_chain`
@@ -3972,7 +3950,8 @@ mod tests {
         ));
 
         // Phase 4: Finish tracing, install compiled code
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -4116,10 +4095,7 @@ mod tests {
         }
 
         // Simulate: recorder.is_too_long() was true, so abort with dont_trace.
-        ws.abort_tracing(
-            GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            true,
-        );
+        abort_too_long_raw(&mut ws, 42);
 
         // The key is now blacklisted.
         let cell = ws
@@ -4181,10 +4157,7 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing for key 42"),
         }
-        ws.abort_tracing(
-            GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            true,
-        );
+        abort_too_long_raw(&mut ws, 42);
 
         // Key 99: should still work normally.
         assert!(matches!(maybe_compile(&mut ws, 99), HotResult::NotHot));
@@ -4209,9 +4182,9 @@ mod tests {
         }
 
         // Phase 2: trace is too long, abort without blacklist.
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         // Phase 3: `maybe_compile_and_run` drops the tokenless aborted cell
@@ -4225,7 +4198,8 @@ mod tests {
         match maybe_compile(&mut ws, key) {
             HotResult::StartTracing => {
                 // Phase 4: this time the trace succeeds.
-                ws.finish_tracing(
+                end_tracing_key(
+                    &ws,
                     GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
                         .expect("cell"),
                 );
@@ -4256,9 +4230,9 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing (attempt 1)"),
         }
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         // Second attempt: `maybe_compile_and_run` `cleanup_chain`s the aborted
@@ -4273,9 +4247,9 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing (attempt 2)"),
         }
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         // Third attempt: succeeds and gets compiled.
@@ -4286,7 +4260,8 @@ mod tests {
         assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
         match maybe_compile(&mut ws, key) {
             HotResult::StartTracing => {
-                ws.finish_tracing(
+                end_tracing_key(
+                    &ws,
                     GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
                         .expect("cell"),
                 );
@@ -4322,9 +4297,9 @@ mod tests {
             .unwrap();
         assert!(cell.flags.get().contains(JcFlags::JC_TRACING_OCCURRED));
 
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         let cell = ws
@@ -4569,7 +4544,8 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = make_token(JitCellToken::NUMBER_UNASSIGNED);
@@ -4697,9 +4673,9 @@ mod tests {
         }
 
         // Abort without blacklisting
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         // Lower threshold for retry
@@ -4715,7 +4691,8 @@ mod tests {
         assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
         match maybe_compile(&mut ws, key) {
             HotResult::StartTracing => {
-                ws.finish_tracing(
+                end_tracing_key(
+                    &ws,
                     GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
                         .expect("cell"),
                 );
@@ -4937,7 +4914,8 @@ mod tests {
         );
 
         // Finish tracing and install → Compiled
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -4986,7 +4964,8 @@ mod tests {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5069,7 +5048,8 @@ mod tests {
         assert_eq!(stats.num_tracing, 2);
 
         // Compile key 1
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(1), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5080,10 +5060,7 @@ mod tests {
         assert_eq!(stats.num_tracing, 1);
 
         // Abort key 2 with dont_trace
-        ws.abort_tracing(
-            GreenRefPin::with(&gk(2), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            true,
-        );
+        abort_too_long_raw(&mut ws, 2);
 
         let stats = ws.get_stats();
         assert_eq!(stats.num_compiled, 1);
@@ -5115,10 +5092,7 @@ mod tests {
         }
 
         // Abort with DONT_TRACE_HERE → the cell carries the flag
-        ws.abort_tracing(
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            true,
-        );
+        abort_too_long_raw(&mut ws, key as i64);
         assert!(
             ws.get_cell(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5182,7 +5156,7 @@ mod tests {
 
         for _ in 0..6 {
             GreenRefPin::with(&key, |__p, __l| ws.mark_as_being_traced_for_key(__p, __l));
-            ws.decline_tracing(hash);
+            end_tracing_key(&ws, hash);
         }
 
         let cell = GreenRefPin::with(&key, |__p, __l| ws.get_cell_for_key(__p, __l))
@@ -5294,7 +5268,7 @@ mod tests {
 
     /// The set/clear pair for `JC_TRACING` agrees on the one cell a green
     /// key owns. `mark_as_being_traced_for_key` writes that cell;
-    /// `clear_tracing_flag` on the hash key clears the same cell.
+    /// `bound_reached` `finally` on that cell object clears it.
     #[test]
     fn a_typed_clear_reaches_the_cell_a_typed_mark_wrote() {
         let mut ws = WarmEnterState::new(100);
@@ -5317,7 +5291,7 @@ mod tests {
             "the hash key and the typed key name one cell",
         );
 
-        ws.clear_tracing_flag(hash);
+        end_tracing_key(&ws, hash);
         assert!(
             !GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
                 .expect("the cell exists")
@@ -5408,7 +5382,8 @@ mod tests {
         // Key 1: compiled (should NOT be removed)
         assert!(matches!(maybe_compile(&mut ws, 1), HotResult::NotHot));
         assert!(matches!(maybe_compile(&mut ws, 1), HotResult::StartTracing));
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(1), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5421,9 +5396,9 @@ mod tests {
         // Key 3: aborted without dont_trace → NotHot, removable
         assert!(matches!(maybe_compile(&mut ws, 3), HotResult::NotHot));
         assert!(matches!(maybe_compile(&mut ws, 3), HotResult::StartTracing));
-        ws.abort_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(3), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            false,
         );
 
         assert_eq!(ws.get_stats().num_cells, 3);
@@ -5462,7 +5437,8 @@ mod tests {
             maybe_compile(&mut ws, key),
             HotResult::StartTracing
         ));
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5549,7 +5525,8 @@ mod tests {
             maybe_compile(&mut ws, key),
             HotResult::StartTracing
         ));
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5586,7 +5563,8 @@ mod tests {
             maybe_compile(&mut ws, key),
             HotResult::StartTracing
         ));
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5654,7 +5632,8 @@ mod tests {
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
             force_start_for_key(&mut ws, __p, __l)
         });
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5713,7 +5692,8 @@ mod tests {
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
             force_start_for_key(&mut ws, __p, __l)
         });
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5769,7 +5749,8 @@ mod tests {
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
             force_start_for_key(&mut ws, __p, __l)
         });
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
@@ -5831,7 +5812,8 @@ mod tests {
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
             force_start_for_key(&mut ws, __p, __l)
         });
-        ws.finish_tracing(
+        end_tracing_key(
+            &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = token_with_compiled_code();
@@ -6160,7 +6142,7 @@ mod tests {
             GreenRefPin::with(&aborted, |__p, __l| ws.maybe_compile_with_key(__p, __l)),
             HotResult::StartTracing
         ));
-        ws.abort_tracing(aborted.get_uhash(), false);
+        end_tracing_key(&ws, aborted.get_uhash());
         assert!(
             GreenRefPin::with(&aborted, |__p, __l| ws.lookup_chain_with_key(__p, __l)).is_some()
         );
@@ -6282,7 +6264,7 @@ mod tests {
             GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l)),
             HotResult::StartTracing
         ));
-        ws.abort_tracing(key.get_uhash(), false);
+        end_tracing_key(&ws, key.get_uhash());
         assert!(GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l)).is_some());
         assert!(!GreenRefPin::with(&key, |__p, __l| ws
             .should_trace_function_entry_for_key(__p, __l)));
@@ -7117,22 +7099,19 @@ mod tests {
     }
 
     #[test]
-    fn finish_tracing_for_key_clears_tracing_on_matching_cell_only() {
+    fn bound_reached_finally_clears_tracing_on_the_marked_cell_only() {
         let target = GreenKey::new(vec![5, 6]);
         let decoy = GreenKey::new(vec![7, 8]);
-        let mut ws = chain_decoy_then_target(&target, &decoy);
-        GreenRefPin::with(&target, |__p, __l| ws.finish_tracing_for_key(__p, __l));
+        let ws = chain_decoy_then_target(&target, &decoy);
+        let hit = GreenRefPin::with(&target, |__p, __l| ws.lookup_chain_with_key(__p, __l))
+            .expect("target cell");
+        bound_reached_finally(&hit);
         let head = ws.lookup_chain(target.get_uhash()).expect("bucket head");
         assert_eq!(&head.greens[..], &decoy.values[..]);
         assert!(
             head.flags.get().contains(JcFlags::JC_TRACING),
             "decoy head untouched"
         );
-        let hit = head
-            .next
-            .borrow()
-            .clone()
-            .expect("target chained behind decoy");
         assert_eq!(&hit.greens[..], &target.values[..]);
         assert!(
             !hit.flags.get().contains(JcFlags::JC_TRACING),
@@ -8146,6 +8125,7 @@ mod tests {
             ws.disable_noninlinable_function_for_key(__p, __l)
         });
         assert!(GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l)).is_some());
+        GreenRefPin::with(&key, |__p, __l| ws.mark_as_being_traced_for_key(__p, __l));
 
         let token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
         GreenRefPin::with(&key, |__p, __l| {
@@ -8159,8 +8139,8 @@ mod tests {
             "the procedure token must land on the key's own cell",
         );
         assert!(
-            !cell.flags.get().contains(JcFlags::JC_TRACING),
-            "and TRACING must be cleared on that same cell",
+            cell.flags.get().contains(JcFlags::JC_TRACING),
+            "attach_procedure_to_interp does not touch cell.flags",
         );
     }
 
@@ -9220,7 +9200,7 @@ mod tests {
             GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l)),
             HotResult::StartTracing
         ));
-        ws.abort_tracing(hash, false);
+        end_tracing_key(&ws, hash);
 
         // Two leftover ticks would fire threshold=3 if cleanup did not reset.
         assert!(!ws.tick_empty_chain(hash));

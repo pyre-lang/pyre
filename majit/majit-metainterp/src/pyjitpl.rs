@@ -3767,9 +3767,9 @@ impl<M: Clone> MetaInterp<M> {
     /// so the next `bound_reached` sees the same empty attempt fields a fresh
     /// MetaInterp would.
     ///
-    /// `JC_TRACING` is cleared by [`JitDriver::abort_entry_tracing`] on the
-    /// entering driver's `WarmEnterState`, not here.
-    pub fn discard_unfinished_compile_and_run_once(&mut self, _starting_tracing_key: u64) {
+    /// `JC_TRACING` is cleared on the marked cell by
+    /// [`JitDriver::close_bound_reached_attempt`], not here.
+    pub fn discard_unfinished_compile_and_run_once(&mut self) {
         let _ = self.tracing.take();
         let _ = self.compile_tracing.take();
         self.clear_trace_session();
@@ -7036,6 +7036,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut typed_values,
             finish_pin,
             force_finish,
+            marked,
         )
     }
 
@@ -7049,6 +7050,7 @@ impl<M: Clone> MetaInterp<M> {
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
+        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         // The commit marked this cell. Carry that cell's identity into
         // the TraceCtx, JitCellToken and the unconditional
@@ -7085,6 +7087,7 @@ impl<M: Clone> MetaInterp<M> {
             typed_values.clone(),
             self.staticdata.clone(),
         );
+        ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, typed_values);
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &typed_values.types) as usize,
@@ -7271,6 +7274,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut typed_values,
             finish_pin,
             force_finish,
+            marked,
         )
     }
 
@@ -7283,6 +7287,7 @@ impl<M: Clone> MetaInterp<M> {
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
+        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         pin.reload(typed_values);
         self.prepare_trace_start_runtime();
@@ -7299,6 +7304,7 @@ impl<M: Clone> MetaInterp<M> {
             live_values,
             pin,
             force_finish,
+            jitcell,
         )
     }
 
@@ -7455,8 +7461,8 @@ impl<M: Clone> MetaInterp<M> {
     /// pycode]` that matches `warmstate.py make_green_key`.
     ///
     /// `code_slot` is the live pin of the portal `W_Code`. The pin is the
-    /// only Ref root; Int greens live in a function-local TLS key that is
-    /// not walked. After a collecting call, reload the Ref from `pin`
+    /// only Ref root; the key's Ref word is a copy that is not walked.
+    /// After a collecting call, reload the Ref from `pin`
     /// (`gctransform/shadowstack.py`).
     ///
     /// Returns `None` when the slot is not a live Ref pin (out of range
@@ -7475,13 +7481,6 @@ impl<M: Clone> MetaInterp<M> {
             return None;
         }
         let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
-        thread_local! {
-            static DECISION_KEY: std::cell::RefCell<majit_ir::GreenKey> =
-                std::cell::RefCell::new(majit_ir::GreenKey::with_types(
-                    vec![0_i64, 0, 0],
-                    vec![Type::Int, Type::Int, Type::Ref],
-                ));
-        }
         let live_code = pin.get();
         let profiled = majit_ir::pypyjit_greenkey_uhash(pc, true, live_code as u64) == green_key;
         if !profiled && majit_ir::pypyjit_greenkey_uhash(pc, false, live_code as u64) != green_key {
@@ -7490,13 +7489,14 @@ impl<M: Clone> MetaInterp<M> {
             // driver's spec, or the hash-only fallback.
             return None;
         }
-        Some(DECISION_KEY.with(|cell| {
-            let mut key = cell.borrow_mut();
-            key.values[0] = pc as i64;
-            key.values[1] = profiled as i64;
-            key.values[2] = live_code as i64;
-            f(&key, &pin)
-        }))
+        // `warmstate.py maybe_compile_and_run(*args)`: the greenargs are the
+        // caller's own arguments. `GreenKey` keeps three greens inline, so
+        // the key lives in this frame.
+        let key = majit_ir::GreenKey::with_types(
+            &[pc as i64, profiled as i64, live_code as i64][..],
+            [Type::Int, Type::Int, Type::Ref],
+        );
+        Some(f(&key, &pin))
     }
 
     /// `warmstate.py bound_reached` steps 4-5: mark the matched cell, or
@@ -7782,6 +7782,7 @@ impl<M: Clone> MetaInterp<M> {
         live_values: &[Value],
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
+        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         // warmstate.py bound_reached: MetaInterp(...) then
         // compile_and_run_once. The long-lived object stays; attempt
@@ -7812,6 +7813,7 @@ impl<M: Clone> MetaInterp<M> {
             green_key_values.clone(),
             self.staticdata.clone(),
         );
+        ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, &mut green_key_values);
         let green_key_raw = (
             crate::warmstate::caller_pin_live_code(pin.save(), &green_key_values.types) as usize,
@@ -12777,12 +12779,16 @@ impl<M: Clone> MetaInterp<M> {
         self.pending_abort_reason.take()
     }
 
-    /// `warmstate.py bound_reached` finally `cell.flags &= ~JC_TRACING`
-    /// on `jitdriver_sd.warmstate`'s cell.
+    /// `rlib/rjitlog` abort count, plus `warmstate.py disable_noninlinable_function`
+    /// when `disable_noninlinable` is true. `JC_TRACING` is not cleared here:
+    /// `warmstate.py bound_reached` `finally` owns that, on `ctx.jitcell` or
+    /// the cell a guard already took.
     fn abort_tracing_on_compiling_driver(&mut self, green_key: u64, disable_noninlinable: bool) {
-        let jd_no = self.active_jitdriver_sd.unwrap_or(0);
-        self.warm_state_for_driver(jd_no)
-            .abort_tracing(green_key, disable_noninlinable);
+        if disable_noninlinable {
+            let jd_no = self.active_jitdriver_sd.unwrap_or(0);
+            self.warm_state_for_driver(jd_no)
+                .disable_noninlinable_function(green_key);
+        }
         self.staticdata.log_trace_aborted();
     }
 
@@ -12811,7 +12817,8 @@ impl<M: Clone> MetaInterp<M> {
                     green_key, permanent
                 );
             }
-            // Dropping `ctx` at end of scope releases the recorder.
+            // Dropping `ctx` at end of scope releases the recorder and runs
+            // `warmstate.py bound_reached`'s `finally` on `ctx.jitcell`.
             self.abort_tracing_on_compiling_driver(green_key, permanent);
             self.pending_green_key = None;
             // `pyjitpl.py aborted_tracing`: a bridge has no merge points,
@@ -12860,8 +12867,6 @@ impl<M: Clone> MetaInterp<M> {
         self.clear_retrace_state();
         if let Some(ctx) = self.tracing.take() {
             let green_key = ctx.green_key;
-            let jd_no = self.active_jitdriver_sd.unwrap_or(0);
-            self.warm_state_for_driver(jd_no).finish_tracing(green_key);
             self.pending_green_key = None;
             self.pending_abort_green_key = Some(green_key);
             self.pending_abort_permanent = false;
@@ -12877,16 +12882,15 @@ impl<M: Clone> MetaInterp<M> {
     /// `TraceAction::Decline` is pyre's pre-trace coverage fallback.  Its
     /// upstream counterpart refuses the graph before entering
     /// `MetaInterp._interpret`, so no `SwitchToBlackhole` reaches
-    /// `MetaInterp.aborted_tracing`; `WarmEnterState.maybe_compile_and_run`
-    /// only clears `JC_TRACING` in its `finally` arm.  Undo the locally-started
+    /// `MetaInterp.aborted_tracing`; `warmstate.py bound_reached` only
+    /// clears `JC_TRACING` in its `finally` arm.  Undo the locally-started
     /// tracing state without calling `aborted_tracing`.
     pub fn decline_trace_live(&mut self) {
         self.force_finish_trace = false;
         self.clear_retrace_state();
-        if let Some(ctx) = self.tracing.take() {
-            let jd_no = self.active_jitdriver_sd.unwrap_or(0);
-            self.warm_state_for_driver(jd_no)
-                .decline_tracing(ctx.green_key);
+        // Dropping the context runs `bound_reached`'s `finally` on
+        // `ctx.jitcell`.
+        if self.tracing.take().is_some() {
             self.pending_green_key = None;
         }
         self.clear_pending_abort();
@@ -14184,6 +14188,23 @@ impl<M: Clone> MetaInterp<M> {
         self.tracing.as_ref().map(|ctx| ctx.green_key)
     }
 
+    /// `warmstate.py bound_reached` `cell` of the active attempt.
+    pub fn starting_jitcell(&self) -> Option<std::rc::Rc<crate::warmstate::BaseJitCell>> {
+        self.tracing
+            .as_ref()
+            .and_then(|ctx| ctx.jitcell.as_ref())
+            .map(|mark| std::rc::Rc::clone(mark.cell()))
+    }
+
+    /// Move the marked cell out of the live `TraceCtx`.
+    /// `warmstate.py bound_reached` `finally` then owns `cell.flags &= ~JC_TRACING`.
+    pub fn take_starting_jitcell(&mut self) -> Option<std::rc::Rc<crate::warmstate::BaseJitCell>> {
+        self.tracing
+            .as_mut()
+            .and_then(|ctx| ctx.jitcell.take())
+            .map(crate::warmstate::TracingCellMark::into_cell)
+    }
+
     /// Run compiled code and return detailed guard failure information.
     ///
     /// Unlike `run_compiled`, this returns the full `CompileResult` including
@@ -14899,6 +14920,10 @@ impl<M: Clone> MetaInterp<M> {
     ///         self.cpu.redirect_call_assembler(old_token, procedure_token)
     ///         old_token.record_jump_to(procedure_token)
     /// ```
+    ///
+    /// `attach_procedure_to_interp` does not touch `cell.flags`.
+    /// `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
+    /// is the attempt teardown.
     ///
     /// Caller-side helper because pyre's `WarmEnterState` does not
     /// hold a `&mut Backend` (the upstream `self.cpu` lives on the
@@ -24915,6 +24940,52 @@ mod metainterp_static_data_tests {
         );
     }
 
+    /// `warmstate.py bound_reached` `finally` covers every way the attempt
+    /// ends. A compile path that consumes the `TraceCtx` without calling a
+    /// teardown helper (`compile_trace_finish_from_interp`,
+    /// `compile_simple_loop`) still clears the marked cell; a caller that
+    /// took the cell (`take_starting_jitcell`) keeps the flag until its own
+    /// `finally`.
+    #[test]
+    fn consuming_the_trace_ctx_clears_the_marked_cell() {
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let start = |meta: &mut MetaInterp<()>, raw: i64| {
+            let key = gk(raw);
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+            let action = meta.force_start_tracing(
+                key.get_uhash(),
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                None,
+                &[],
+            );
+            assert!(matches!(action, crate::BackEdgeAction::StartedTracing));
+            meta.starting_jitcell()
+                .expect("force_start_tracing marked a cell")
+        };
+
+        let cell = start(&mut meta, 0);
+        assert!(cell.is_tracing());
+        drop(meta.tracing.take());
+        assert!(!cell.is_tracing(), "the consumed TraceCtx ran the finally");
+        meta.clear_trace_session();
+
+        let cell = start(&mut meta, 1);
+        let taken = meta.take_starting_jitcell().expect("the attempt's cell");
+        assert!(std::rc::Rc::ptr_eq(&cell, &taken));
+        drop(meta.tracing.take());
+        assert!(taken.is_tracing(), "the taker owns the finally");
+    }
+
     #[test]
     fn compile_loop_abort_does_not_set_dont_trace_here() {
         // pyjitpl.py disable_noninlinable_function is only ABORT_TOO_LONG.
@@ -24952,11 +25023,10 @@ mod metainterp_static_data_tests {
             .cell_by_key(key)
             .expect("compiling-driver cell");
         assert!(
-            !cell
-                .flags
+            cell.flags
                 .get()
                 .contains(crate::warmstate::JcFlags::JC_TRACING),
-            "compile_loop abort clears JC_TRACING"
+            "abort_tracing_on_compiling_driver leaves JC_TRACING"
         );
         assert!(
             !cell
@@ -24964,6 +25034,18 @@ mod metainterp_static_data_tests {
                 .get()
                 .contains(crate::warmstate::JcFlags::JC_DONT_TRACE_HERE),
             "compile_loop abort does not ban the cell"
+        );
+        meta.abort_trace_live(false);
+        let cell = meta
+            .warm_state_for_driver(0)
+            .cell_by_key(key)
+            .expect("compiling-driver cell");
+        assert!(
+            !cell
+                .flags
+                .get()
+                .contains(crate::warmstate::JcFlags::JC_TRACING),
+            "abort_trace_live clears ctx.jitcell"
         );
     }
 
@@ -37036,8 +37118,7 @@ mod tests {
             "TraceCtx carries the resolved cell identity"
         );
 
-        meta.warm_state_for_driver(0)
-            .clear_tracing_flag(typed_cell_key);
+        meta.abort_trace_live(false);
         assert!(
             !crate::warmstate::GreenRefPin::with(&key, |__p, __l| meta
                 .warm_state_for_driver(0)
@@ -38102,7 +38183,7 @@ mod loop_side_table_tests {
             "pending_vable_ptr and the MIFrame ConstPtr are extra roots"
         );
 
-        meta.discard_unfinished_compile_and_run_once(0);
+        meta.discard_unfinished_compile_and_run_once();
 
         let mut after = 0usize;
         meta.walk_active_trace_refs(|_| after += 1);

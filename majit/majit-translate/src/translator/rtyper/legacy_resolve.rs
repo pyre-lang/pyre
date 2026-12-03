@@ -776,7 +776,9 @@ fn propagate_fn_ptr_stamps(graph: &FunctionGraph) {
 
 /// A stamped raw `Ptr` (`CArrayPtr` / `CCHARP`, `Ptr(FuncType)`,
 /// `Ptr(Struct)` spill cell, `Ptr(Array(Char))` varsize cell) is the
-/// `ann_malloc` / `ann_cast_int_to_ptr` concretetype.
+/// `ann_malloc` / `ann_cast_int_to_ptr` concretetype. A stamped
+/// `llmemory.Address` (a raw static such as `_alloc_flavor_ = "raw"`
+/// `GIL_READY_STATE`) is int-kinded the same way.
 /// `history.getkind` of a raw `Ptr` is `'int'`. A later kind-only
 /// commit (`Signed` from `infer_op_type` `RawMalloc`, or `GcRef` from
 /// `somevalue_to_valuetype` of a non-function `SomePtr`) must not
@@ -786,6 +788,7 @@ fn commit_concretetype(var: &Variable, concrete: ConcreteType) {
         && matches!(
             &ty,
             crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(_)
+                | crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address
         )
         && crate::model::try_getkind(&ty, true, true, true) == Ok(ConcreteType::Signed)
     {
