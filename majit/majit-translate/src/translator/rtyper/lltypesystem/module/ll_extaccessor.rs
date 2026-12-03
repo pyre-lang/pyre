@@ -93,6 +93,10 @@ pub struct DeclinedFunDecl {
     pub has_translatable_body: bool,
     /// Why the declaration has no graph.
     pub decline_reason: String,
+    /// FunDecl identity (`registered_path_for_fun_decl`) when collected
+    /// from an LLBC FunDecl (`extfunc.py register_external` `_about_ =
+    /// function`). `None` for a synthetic host-only row.
+    pub identity: Option<crate::parse::CallPath>,
 }
 
 /// One accepted `register_external` row, driven off [`DeclinedFunDecl`]
@@ -102,6 +106,7 @@ pub struct AtomicLoadLlexternal {
     pub segments: Vec<String>,
     pub arg_lltypes: Vec<LowLevelType>,
     pub result: LowLevelType,
+    pub identity: Option<crate::parse::CallPath>,
 }
 
 impl AtomicLoadLlexternal {
@@ -166,6 +171,7 @@ where
             segments: decl.segments.clone(),
             arg_lltypes: decl.arg_lltypes.clone(),
             result: decl.result_lltype.clone(),
+            identity: decl.identity.clone(),
         })
         .collect()
 }
@@ -207,6 +213,7 @@ mod tests {
             result_lltype: LowLevelType::Unsigned,
             has_translatable_body: has_body,
             decline_reason: reason,
+            identity: None,
         }
     }
 
@@ -273,6 +280,7 @@ mod tests {
             result_lltype: LowLevelType::Unsigned,
             has_translatable_body: false,
             decline_reason: acquire_reason(),
+            identity: None,
         };
         assert!(!is_external_shaped_atomic_accessor(&decl));
         assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
@@ -289,6 +297,7 @@ mod tests {
             result_lltype: LowLevelType::Void,
             has_translatable_body: false,
             decline_reason: acquire_reason(),
+            identity: None,
         };
         assert!(!is_external_shaped_atomic_accessor(&decl));
         assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
@@ -346,6 +355,7 @@ mod tests {
             result_lltype: LowLevelType::Unsigned,
             has_translatable_body: false,
             decline_reason: acquire_reason(),
+            identity: None,
         };
         assert!(!is_external_shaped_atomic_accessor(&decl));
         assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
@@ -364,6 +374,7 @@ mod tests {
             )),
             has_translatable_body: false,
             decline_reason: acquire_reason(),
+            identity: None,
         };
         assert!(!is_external_shaped_atomic_accessor(&decl));
     }

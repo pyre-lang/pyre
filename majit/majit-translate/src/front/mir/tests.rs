@@ -40103,6 +40103,88 @@ fn pair_slice_copy_from_slice_is_arraycopy_of_the_destination_length() {
     );
 }
 
+/// `&mut [u8]::copy_from_slice` of bytearray `Vec<u8>` storage is
+/// `ll_slice_arraycopy_u8` (`rgc.ll_arraycopy` / `rlist.py`
+/// `ll_listsetslice`). The outer `buffered_writer::write_bytes` only
+/// builds the `with_lock` closure; the copy lives in that closure and
+/// in `interp_bytesio::write_bytes`.
+#[test]
+fn mut_u8_copy_from_slice_emits_ll_slice_arraycopy_u8() {
+    use crate::model::{CallTarget, OpKind};
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let names: Vec<String> = llbc
+        .iter_local_fns()
+        .map(|fd| fd.item_meta.name_path_str().to_string())
+        .filter(|p| {
+            p.contains("write_bytes")
+                && (p.contains("interp_bytesio")
+                    || ((p.contains("buffered_writer") || p.contains("buffered_random"))
+                        && p.contains("closure")))
+        })
+        .collect();
+    assert!(
+        !names.is_empty(),
+        "expected write_bytes bodies that contain copy_from_slice"
+    );
+    let helper: Vec<String> = majit_ir::rvec::SLICE_ARRAYCOPY_U8
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let mut seen: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    let mut hit = false;
+    for name in &names {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let calls: Vec<Vec<String>> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(segments.clone()),
+                _ => None,
+            })
+            .collect();
+        if calls.iter().any(|segments| segments == &helper) {
+            hit = true;
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|segments| segments.last().map(String::as_str) == Some("copy_from_slice")),
+            "{name} must not residual copy_from_slice; calls={calls:?}"
+        );
+        seen.push((name.clone(), calls));
+    }
+    assert!(
+        hit,
+        "write_bytes must Call ll_slice_arraycopy_u8; graphs={seen:?}"
+    );
+}
+
+/// `from_raw_parts_mut(p, n).copy_from_slice(...)` of a body-local
+/// `&mut [u8]` is a pair dest the producer populates (`slice::from_raw_parts_mut`).
+/// `memoryview_setitem` packed write is that producer/receiver pair
+/// (`from_raw_parts_mut(target, isz).copy_from_slice(&packed)`).
+#[test]
+fn mut_u8_from_raw_parts_mut_copy_from_slice_lowers() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let names: Vec<String> = llbc
+        .iter_local_fns()
+        .map(|fd| fd.item_meta.name_path_str().to_string())
+        .filter(|p| p.contains("memoryview_setitem"))
+        .collect();
+    assert!(!names.is_empty(), "expected memoryview_setitem");
+    for name in &names {
+        crate::test_support::lower_function(llbc, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
 /// `<[T]>::as_ptr` / `as_mut_ptr` on a pair return the pointer word.
 #[test]
 fn pair_slice_as_ptr_is_the_pointer_word() {

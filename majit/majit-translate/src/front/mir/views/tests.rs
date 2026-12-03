@@ -5,8 +5,8 @@ use majit_charon_reader::{Llbc, ullbc::TyRef};
 use crate::front::mir::tests::{
     fixture_item_meta, graph_ops, ident_path, std_extern_call_fixture_with_types,
     window_call_leafs, window_empty_generics, window_graph_ops, window_llbc, window_local,
-    window_meta, window_opaque_fun, window_place, window_shared_slice, window_span,
-    window_unwind_and_return_blocks, window_usize,
+    window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
+    window_span, window_u8, window_unwind_and_return_blocks, window_usize,
 };
 
 /// `k = w_bytes_data(key); entries.get(k)` keeps `k` as one `Ptr(STR)`
@@ -773,4 +773,172 @@ fn alloc_vec_from_elem_requires_the_allocator_namespace() {
         "vec".into(),
         "from_elem".into(),
     ]));
+}
+
+/// `from_mut(&mut byte).copy_from_slice(src)` on a body-local `&mut [u8]`
+/// is `ll_slice_arraycopy_u8` (`rgc.ll_arraycopy` / `rlist.py`
+/// `ll_listsetslice`). The producer fills `(ptr, 1)`.
+#[test]
+fn from_mut_copy_from_slice_is_arraycopy() {
+    let mut_slice = window_mut_slice();
+    let shared = window_shared_slice();
+    let mut_byte = serde_json::json!({"Ref": ["Erased", window_u8(), "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let from_mut = window_opaque_fun(
+        1,
+        &["core", "slice", "from_mut"],
+        vec![mut_byte.clone()],
+        mut_slice.clone(),
+    );
+    let copy_from_slice = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "copy_from_slice"],
+        vec![mut_slice.clone(), shared.clone()],
+        unit.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "from_mut_copy_from_slice"], true),
+        "signature": {"is_unsafe": true, "inputs": [mut_byte, shared], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &unit),
+                window_local(1, &mut_byte),
+                window_local(2, &shared),
+                window_local(3, &mut_slice)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &mut_byte)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 3}), &mut_slice), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 3}), &mut_slice)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &shared)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_mut, copy_from_slice]);
+    let graph = crate::test_support::lower_function(&llbc, "from_mut_copy_from_slice")
+        .expect("lower from_mut.copy_from_slice");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "from_mut"),
+        "from_mut inlines as (ptr, 1); leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "copy_from_slice"),
+        "copy_from_slice of a mut window is ll_slice_arraycopy_u8; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_slice_arraycopy_u8"),
+        "CHAR copy is ll_slice_arraycopy_u8; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `v.extend_from_slice(window)` of a CHAR list dest copies the window
+/// into the dest (`rlist.py` `ll_extend_with_str`). No intermediate
+/// `ll_charpsize2uintlist` list.
+#[test]
+fn window_extend_from_slice_is_ll_extend_with_charp() {
+    let shared = window_shared_slice();
+    let u8_ty = window_u8();
+    let unit = serde_json::json!({"Tuple": []});
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ref = serde_json::json!({"Ref": ["Erased", vec_ty, "Mut"]});
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let extend = window_opaque_fun(
+        1,
+        &["alloc", "vec", "<Impl>", "extend_from_slice"],
+        vec![vec_ref.clone(), shared.clone()],
+        unit.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_extend_from_slice"], true),
+        "signature": {"is_unsafe": false, "inputs": [vec_ref, shared], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &unit),
+                window_local(1, &vec_ref),
+                window_local(2, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &vec_ref)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &shared)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl], vec![caller, extend]);
+    let graph = crate::test_support::lower_function(&llbc, "window_extend_from_slice")
+        .expect("lower window extend_from_slice");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs
+            .iter()
+            .any(|leaf| leaf == crate::front::join_chars::LL_EXTEND_WITH_CHARP),
+        "window extend_from_slice is ll_extend_with_charp; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| leaf == crate::front::join_chars::LL_CHARPSIZE2UINTLIST),
+        "window extend_from_slice does not allocate ll_charpsize2uintlist; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "extend_from_slice"),
+        "extend_from_slice must not remain as a residual; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
 }

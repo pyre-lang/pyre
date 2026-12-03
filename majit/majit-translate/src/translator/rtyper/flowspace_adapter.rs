@@ -11587,7 +11587,8 @@ mod tests {
             &[Some(s_obj), Some(s_root)],
             &std::collections::HashMap::new(),
         )
-        .expect("string-root cast must accept a PyObject instance");
+        .expect("string-root cast must accept a PyObject instance")
+        .expect("cast analyser returns a cell");
         assert!(
             matches!(s_dest, SomeValue::String(_)),
             "w_str_get_wtf8 dest must annotate SomeString, got {s_dest:?}"
@@ -17127,9 +17128,7 @@ mod tests {
             kind: OpKind::IndirectCall {
                 funcptr: vars[1].clone(),
                 args: vec![vars[2].clone()],
-                graphs: Some(vec![crate::parse::CallPath::from_segments([
-                    "eval_with_jit",
-                ])]),
+                graphs: Some(vec![crate::parse::CallPath::from_segments(["eval_with_jit"])].into()),
                 family_key: None,
                 result_ty: ValueType::Int,
             },

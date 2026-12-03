@@ -619,6 +619,13 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
 ) -> Result<crate::front::semantic::SemanticProgram, LowerError> {
     let llbc_refs: Vec<&Llbc> = llbcs.iter().map(std::borrow::Borrow::borrow).collect();
     let llbcs: &[&Llbc] = &llbc_refs;
+    // Same seed as `build_semantic_program_via_active_frontend`
+    // (`local_crates.rs`). Fixtures that skip that driver still lower
+    // `<localcrate>::m::f` as one DefPath with `m::f`
+    // (`bookkeeper.py Bookkeeper.getdesc`).
+    crate::local_crates::register_local_crate_roots(
+        llbcs.iter().map(|llbc| llbc.crate_name().to_string()),
+    );
     if link_scalars {
         link_transparent_scalar_types(llbcs);
     }
@@ -4526,6 +4533,7 @@ impl<'l> CrateLowering<'l> {
             &[],
             &[],
             &block_u8,
+            &[],
             self.static_addrs.error_carrier,
         );
         rewrite_exception_transformed_input_ops(
@@ -5685,6 +5693,13 @@ impl SemanticFunctionHeader {
             owner_root: self.self_ty_root.clone(),
             source_identity: self.source_identity.clone(),
             funcobj_identity: self.funcobj_identity.clone(),
+            func_identity_path: if self.call_segments.is_empty() {
+                None
+            } else {
+                Some(std::rc::Rc::new(crate::parse::CallPath::from_segments(
+                    self.call_segments.iter().cloned(),
+                )))
+            },
             fun_decl_id: self.fun_decl_id,
             module: self.module.clone(),
             hints: self.hints.clone(),
@@ -5775,6 +5790,7 @@ pub(crate) struct GraphStamp {
     owner_root: Option<String>,
     source_identity: String,
     funcobj_identity: String,
+    func_identity_path: Option<std::rc::Rc<crate::parse::CallPath>>,
     fun_decl_id: u64,
     module: Option<String>,
     hints: Vec<String>,
@@ -5801,6 +5817,9 @@ impl GraphStamp {
             .with_source_identity(self.source_identity.clone())
             .with_funcobj_identity(self.funcobj_identity.clone())
             .with_fun_decl_id(self.fun_decl_id);
+        if let Some(path) = self.func_identity_path.clone() {
+            graph.func_identity_path = Some(path);
+        }
         graph.func.module = self.module.clone();
         if !self.hints.is_empty() {
             crate::front::llbc_hints::merge_hints_into_graph(&mut graph, &self.hints);
@@ -10651,7 +10670,8 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     // is `scope_owner_identity`.
     Ok(graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id))
+        .with_fun_decl_id(fd.def_id)
+        .with_func_identity_path(registered_path_for_fun_decl(llbc, fd)))
 }
 
 #[path = "shadow_stack_erase.rs"]
@@ -11205,6 +11225,14 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         } else {
             Vec::new()
         };
+        let iterator_position_synthesized = if !lo.iterator_position_sites.is_empty() {
+            crate::front::iter_adapter::rewire_iterator_position_sites(
+                &mut lo.graph,
+                &lo.iterator_position_sites,
+            )
+        } else {
+            Vec::new()
+        };
         let residual_slice_iter_next =
             crate::front::iter_next::graph_has_residual_slice_iter_next(&lo.graph);
         if !lo.result_exc_call_results.is_empty()
@@ -11244,6 +11272,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         lo.next_call_results.extend(map_collect_synthesized);
         lo.next_call_results.extend(iterator_any_synthesized);
         lo.next_call_results.extend(iterator_find_synthesized);
+        lo.next_call_results.extend(iterator_position_synthesized);
         let mut tail_forwarded_returns = 0usize;
         if !lo.slice_index_rangefrom_sites.is_empty() {
             crate::front::slice_index::rewire_slice_index_rangefrom_sites(

@@ -1856,11 +1856,14 @@ pub enum OpKind {
     /// vlist.append(hop.inputconst(Void, row_of_graphs.values()))
     /// v = hop.genop('indirect_call', vlist, resulttype=rresult)
     /// ```
+    /// `FunctionReprBase.call` / `FunctionsPBCRepr` take that list from
+    /// the desc row (`description.py FunctionDesc` / `row_of_graphs`):
+    /// one list object per family, referenced from every call op.
     /// Lowered downstream by `jtransform.py rewrite_op_indirect_call`.
     IndirectCall {
         funcptr: crate::flowspace::model::Variable,
         args: Vec<crate::flowspace::model::Variable>,
-        graphs: Option<Vec<crate::parse::CallPath>>,
+        graphs: Option<std::rc::Rc<[crate::parse::CallPath]>>,
         /// Pre-rtyping identity of the call family. The MIR frontend
         /// preserves the loaded `funcptr`; `rpbc::lower_indirect_calls`
         /// consumes this key to fill the same `c_graphs` family as
@@ -8757,7 +8760,7 @@ pub(crate) fn rec_op_has_side_effects(
             let Some(graphs) = graphs else {
                 return true;
             };
-            for path in graphs {
+            for path in graphs.as_ref() {
                 let Some(graph) = lookup.indirect_graph(path) else {
                     return true;
                 };
@@ -10504,6 +10507,12 @@ pub struct FunctionGraph {
     /// synthetic and test graphs, which fall back to `source_identity` /
     /// `owner_root`.
     pub funcobj_identity: Option<String>,
+    /// FunDecl identity `CallPath` (`registered_path_for_fun_decl` /
+    /// `identity_path_for_fun_decl`). GraphStore records this on the slot
+    /// at insert (`flowspace/objspace.py` `build_flow` / `FunctionGraph.func`).
+    /// Shared so copies of the graph carry the same object. `None` on
+    /// synthetic graphs with no FunDecl.
+    pub func_identity_path: Option<std::rc::Rc<crate::parse::CallPath>>,
     /// Caller's LLBC-local `FunDecl.def_id` of the declaration this graph
     /// was lowered from. Unique within that artefact only; graph lookup
     /// uses the registered path, never this number. `None` for synthetic
@@ -10740,6 +10749,7 @@ pub fn copygraph(graph: &FunctionGraph) -> FunctionGraph {
         name: graph.name.clone(),
         source_identity: graph.source_identity.clone(),
         funcobj_identity: graph.funcobj_identity.clone(),
+        func_identity_path: graph.func_identity_path.clone(),
         fun_decl_id: graph.fun_decl_id,
         owner_root: graph.owner_root.clone(),
         startblock: graph.startblock,
@@ -10913,6 +10923,7 @@ impl FunctionGraph {
             owner_root: None,
             source_identity: None,
             funcobj_identity: None,
+            func_identity_path: None,
             fun_decl_id: None,
             hints: Vec::new(),
             access_directly: false,
@@ -11008,6 +11019,11 @@ impl FunctionGraph {
 
     pub fn with_funcobj_identity(mut self, identity: impl Into<String>) -> Self {
         self.funcobj_identity = Some(identity.into());
+        self
+    }
+
+    pub fn with_func_identity_path(mut self, path: crate::parse::CallPath) -> Self {
+        self.func_identity_path = Some(std::rc::Rc::new(path));
         self
     }
 
@@ -14539,7 +14555,7 @@ mod tests {
         let known = OpKind::IndirectCall {
             funcptr: funcptr.clone(),
             args: Vec::new(),
-            graphs: Some(vec![pure_path]),
+            graphs: Some(vec![pure_path].into()),
             family_key: None,
             result_ty: ValueType::Int,
         };

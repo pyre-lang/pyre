@@ -104,10 +104,12 @@ pub(crate) type ResidualStubSpec = (
 );
 
 /// FunDecl identity, harvest, and other display spellings of the same
-/// callable (`bookkeeper.py Bookkeeper.getdesc`). After host-name tables
-/// register harvest keys, alias the identity onto those entries.
-/// A display spelling is an alias iff exactly one FunDecl in this
-/// collection claims it; an ambiguous display is never aliased.
+/// callable (`bookkeeper.py Bookkeeper.getdesc`). Host-name producers
+/// that describe this FunDecl record the identity on the entry
+/// (`extfunc.py register_external` `_about_ = function`). The later
+/// alias pass binds an occupant iff it records that identity.
+/// `export_name` is backend naming, not the registry key
+/// (`extregistry.py AutoRegisteringType._register_value`).
 /// Displays include Type-split Method keys. Harvest is
 /// `harvest_path_for_fun_decl`; when it equals identity the residual
 /// publish occupies identity and not a later Type-split.
@@ -116,6 +118,16 @@ pub(crate) type FunDeclIdentityAlias = (
     crate::parse::CallPath,
     Vec<Vec<String>>,
     Option<crate::model::ValueType>,
+);
+
+/// Harvested foreign-opaque residual: display spelling, signature,
+/// result shell, and the FunDecl identity the collector already held
+/// (`registered_path_for_fun_decl` / `_about_ = function`).
+pub(crate) type ForeignOpaqueMethodExternal = (
+    Vec<String>,
+    Signature,
+    crate::model::ValueType,
+    crate::parse::CallPath,
 );
 
 /// Residual FUNC.RESULT token for an rstr `STR` result (`ValueType::Str`):
@@ -3606,7 +3618,7 @@ pub(crate) fn is_known_unported(msg: &str) -> bool {
 pub(crate) fn populate_call_registry_from_call_graphs(
     function_graphs: &crate::codewriter::call::GraphStore,
     unsafe_fn_stubs: &[ResidualStubSpec],
-    foreign_opaque_method_externals: &[(Vec<String>, Signature, crate::model::ValueType)],
+    foreign_opaque_method_externals: &[ForeignOpaqueMethodExternal],
     atomic_load_decls: &[crate::translator::rtyper::lltypesystem::module::ll_extaccessor::DeclinedFunDecl],
     fun_decl_identity_aliases: &[FunDeclIdentityAlias],
     registry: &Rc<CallRegistry>,
@@ -3727,6 +3739,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
             by_canonical_path.insert(canonical_strip, key.clone());
             entry
         };
+        record_fun_decl_identity_for_graphstore_path(function_graphs, &entry, path);
         publish_source_signature(&graph, &entry);
         let entry_ptr = Rc::as_ptr(&entry);
         let should_store = match pending.get(&entry_ptr) {
@@ -3809,7 +3822,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // `register_external` / `@jit.dont_look_inside` analog.  Same
     // non-overwriting, between-passes seeding contract as the unsafe-fn
     // stubs above.
-    register_foreign_stdlib_externals(registry);
+    register_foreign_stdlib_externals(registry, fun_decl_identity_aliases);
     // Zero-arg Void no-effect externals (`icf_identity_token` /
     // `icf_identity_token_of`). Same
     // between-passes seeding as the stdlib table; jtransform drops the
@@ -3837,11 +3850,9 @@ pub(crate) fn populate_call_registry_from_call_graphs(
     // and unsafe-fn stubs above.
     register_foreign_opaque_method_externals(registry, foreign_opaque_method_externals);
     // FunDecl identity is the CallRegistry key (`Bookkeeper.getdesc`).
-    // Host-name tables (FOREIGN_STDLIB, saturating knowntype,
-    // foreign-opaque harvest) register display spellings. A display
-    // spelling is an alias of an identity iff exactly one FunDecl in
-    // `fun_decl_identity_aliases` claims it. An ambiguous display
-    // (`parent#2` / `parent#3` sharing `parent::f`) is never aliased.
+    // Host-name tables that describe a FunDecl already recorded that
+    // identity on the entry (`extfunc.py register_external`
+    // `_about_ = function`). Bind identity onto that occupant.
     alias_fun_decl_identities_onto_registered_display(
         function_graphs,
         registry,
@@ -4099,53 +4110,64 @@ fn getdesc_display_mismatch_panic(ident_key: &FunctionPathKey, displays: &[Funct
     );
 }
 
-/// Keys this FunDecl may record: identity, unique displays, and the
-/// crate-stripped spellings `CallRegistry::lookup` accepts.
-fn claimed_funcobj_key_set(
-    ident_key: &FunctionPathKey,
-    displays: &[FunctionPathKey],
-) -> HashSet<FunctionPathKey> {
-    let mut set = HashSet::new();
-    let mut insert = |key: &FunctionPathKey| {
-        for spelling in crate::local_crates::call_registry_funcobj_spellings(key.segments()) {
-            set.insert(FunctionPathKey::from_segments(spelling));
-        }
-    };
-    insert(ident_key);
-    for display in displays {
-        insert(display);
-    }
-    set
+/// Record this FunDecl on `entry` (`extfunc.py register_external`
+/// `_about_ = function`). `export_name` stays the CallRegistry key.
+fn record_fun_decl_identity(entry: &FunctionEntry, identity: &crate::parse::CallPath) {
+    let ident_key = FunctionPathKey::from(identity);
+    entry
+        .function_desc
+        .borrow_mut()
+        .record_funcobj_key(ident_key.shared_path());
 }
 
-/// True when `entry`'s recorded keys name a different callable
-/// (`bookkeeper.py Bookkeeper.getdesc`): another FunDecl identity
-/// (verbatim `funcobj_keys` row in `identities`; crate-strip of that
-/// identity is this FunDecl's harvest and must not hide the other
-/// pyobj), a host-name / FOREIGN stub registered under a spelling this
-/// FunDecl never claimed, or an empty key list that cannot be told
-/// apart.
-fn entry_records_other_callable(
+fn stamp_fun_decl_identity_on_key(
+    registry: &CallRegistry,
+    key: &FunctionPathKey,
+    identity: &crate::parse::CallPath,
+) {
+    if let Some(entry) = registry.lookup_registered(key) {
+        record_fun_decl_identity(&entry, identity);
+    }
+}
+
+/// GraphStore's own identity for this graph (`alias_paths` and slot
+/// `funcobj_identity`). A FunDecl that uniquely claims the display is
+/// not this graph's function object (`bookkeeper.py Bookkeeper.getdesc`).
+fn record_fun_decl_identity_for_graphstore_path(
+    store: &crate::codewriter::call::GraphStore,
+    entry: &FunctionEntry,
+    path: &crate::parse::CallPath,
+) {
+    for alias in store.alias_paths(path) {
+        let alias_key = FunctionPathKey::from(&alias);
+        entry
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(alias_key.shared_path());
+    }
+    if let Some(identity) = store.funcobj_identity(path) {
+        record_fun_decl_identity(entry, &identity);
+    }
+}
+
+/// Occupant records this FunDecl (`_about_ = function`) and no other
+/// FunDecl identity. Empty keys are a pure host symbol.
+fn occupant_records_this_fun_decl(
     entry: &FunctionEntry,
     ident_key: &FunctionPathKey,
     identities: &HashSet<FunctionPathKey>,
-    claimed: &HashSet<FunctionPathKey>,
 ) -> bool {
     let keys = &entry.function_desc.borrow().funcobj_keys;
     if keys.is_empty() {
-        return true;
+        return false;
     }
     if keys.iter().any(|segs| {
         let key = FunctionPathKey::from_segments(segs.as_slice().iter().cloned());
         &key != ident_key && identities.contains(&key)
     }) {
-        return true;
+        return false;
     }
-    keys.iter().any(|segs| {
-        crate::local_crates::call_registry_funcobj_spellings(segs.as_slice())
-            .into_iter()
-            .all(|spelling| !claimed.contains(&FunctionPathKey::from_segments(spelling)))
-    })
+    keys.iter().any(|k| k.as_slice() == ident_key.segments())
 }
 
 /// True when identity and a unique display name different GraphKeys
@@ -4168,11 +4190,8 @@ fn store_graph_disagrees(
 }
 
 /// A unique display already in CallRegistry names this FunDecl only
-/// when GraphStore GraphKeys match (`bookkeeper.py Bookkeeper.getdesc`).
-/// Unregistered displays alias later. Neither side having a GraphKey is
-/// a host spelling: uniqueness is the proof. Occupant without GraphKey
-/// proof is another funcobj — a Type-split stub beside this harvest,
-/// not a second FunctionDesc of the same pyobj.
+/// when it is the same callable (`bookkeeper.py Bookkeeper.getdesc`).
+/// Unregistered displays alias later.
 fn registered_occupant_is_identity(
     store: &crate::codewriter::call::GraphStore,
     registry: &CallRegistry,
@@ -4182,21 +4201,20 @@ fn registered_occupant_is_identity(
     let Some(entry) = registry.lookup_registered(display) else {
         return true;
     };
-    match (
-        store.key_for(identity),
-        graph_key_of_registry_entry(store, registry, &entry),
-    ) {
-        (Some(igk), Some(egk)) => igk == egk,
-        (None, None) => true,
-        _ => false,
-    }
+    crate::translator::rtyper::call_registry::occupant_is_same_callable(
+        Some(store),
+        &FunctionPathKey::from(identity),
+        &entry,
+        display,
+    )
 }
 
 /// Occupant to alias identity onto when identity is still free.
-/// One FunctionDesc: that row. Several rows whose GraphKeys match
-/// identity (CallRegistry split of one GraphStore funcobj: harvest
-/// beside a Type-split stub) pick the first unique display — harvest
-/// in `claimed_display_keys` order. GraphKeys that disagree panic.
+/// One FunctionDesc: that row. Several distinct rows with the
+/// identity's GraphKey are a broken invariant (`bookkeeper.py
+/// Bookkeeper.getdesc`: one desc per function object) — diagnose
+/// rather than pick the first or drop silently. Unequal known
+/// GraphKeys are distinct callables and skip.
 fn unique_display_entry<'a>(
     store: &crate::codewriter::call::GraphStore,
     registry: &CallRegistry,
@@ -4227,15 +4245,13 @@ fn unique_display_entry<'a>(
             matching.push(entry);
         }
     }
-    let chosen = matching.first()?;
-    let gks: Vec<_> = matching
-        .iter()
-        .map(|entry| graph_key_of_registry_entry(store, registry, entry))
-        .collect();
-    if gks.windows(2).any(|pair| pair[0] != pair[1]) {
+    if matching.is_empty() {
+        return None;
+    }
+    if matching.len() != 1 {
         getdesc_display_mismatch_panic(ident_key, unique_displays);
     }
-    Some(*chosen)
+    Some(matching[0])
 }
 
 /// Uniqueness of display spellings over every local FunDecl
@@ -4258,17 +4274,17 @@ fn fun_decl_display_owners(
     owners
 }
 
-/// Point each FunDecl identity at a CallRegistry entry already
-/// registered under that FunDecl's *unique* display spellings.
-/// `bookkeeper.py Bookkeeper.getdesc`: identity and harvest are one
-/// funcobj when exactly one FunDecl claims the display. A display
-/// claimed by two FunDecls is never aliased (graphless `parent#2` /
+/// Point each FunDecl identity at a CallRegistry entry that already
+/// records that FunDecl (`extfunc.py register_external` `_about_ =
+/// function`; `bookkeeper.py Bookkeeper.getdesc`). A display claimed
+/// by two FunDecls is never aliased (graphless `parent#2` /
 /// `parent#3` sharing `parent::f`). Unique displays GraphStore binds
 /// to this identity that are already different FunctionDescs panic.
 /// A unique Type-split already a different FunctionDesc without
 /// GraphKey proof is that other callable: skip it, do not panic.
-/// A unique display whose FunctionDesc already records a different
-/// FunDecl identity is that other callable: do not alias.
+/// A unique display whose FunctionDesc does not record this FunDecl
+/// is a different callable (a pure host symbol, or another pyobj):
+/// do not alias.
 fn alias_fun_decl_identities_onto_registered_display(
     store: &crate::codewriter::call::GraphStore,
     registry: &CallRegistry,
@@ -4296,10 +4312,6 @@ fn alias_fun_decl_identities_onto_registered_display(
                         && registered_occupant_is_identity(store, registry, identity, display)
                 })
                 .collect();
-        let registered: Vec<Rc<FunctionEntry>> = unique_displays
-            .iter()
-            .filter_map(|display| registry.lookup_registered(display))
-            .collect();
         if let Some(ident_entry) = registry.lookup_registered(&ident_key) {
             // A unique display already registered as a different
             // FunctionDesc is another funcobj (`try_alias_key_onto_entry`
@@ -4312,19 +4324,18 @@ fn alias_fun_decl_identities_onto_registered_display(
             }
             continue;
         }
-        // Host-name / FOREIGN / knowntype tables key the funcobj by
-        // spelling (`extfunc.py register_external`). The table can
-        // only name that function object by the spelling it registered.
-        // When exactly one local FunDecl claims that spelling
-        // (`fun_decl_display_owners`, the same uniqueness both passes
-        // use), the occupant is this FunDecl (`Bookkeeper.getdesc`).
-        // Several FunctionDescs with one GraphKey are one funcobj
-        // split across CallRegistry rows: alias identity onto the
-        // harvest occupant. Fail closed only when a recorded key is
-        // another FunDecl identity, is claimed by another FunDecl, or
-        // is a spelling this FunDecl does not claim
-        // (`entry_records_other_callable`), or GraphStore GraphKeys
-        // among matching occupants disagree.
+        // Host-name / FOREIGN / knowntype producers that describe this
+        // FunDecl recorded `_about_ = function` on the occupant
+        // (`extfunc.py register_external`). A unique display spelling
+        // is `export_name`, not identity (`extregistry.py
+        // AutoRegisteringType._register_value`). Several FunctionDescs
+        // with one GraphKey are one funcobj split across CallRegistry
+        // rows: alias identity onto the occupant that records it.
+        let registered: Vec<Rc<FunctionEntry>> = unique_displays
+            .iter()
+            .filter_map(|display| registry.lookup_registered(display))
+            .filter(|entry| occupant_records_this_fun_decl(entry, &ident_key, &identities))
+            .collect();
         let Some(entry) = unique_display_entry(
             store,
             registry,
@@ -4343,10 +4354,7 @@ fn alias_fun_decl_identities_onto_registered_display(
             })
             .cloned()
             .collect();
-        let claimed = claimed_funcobj_key_set(&ident_key, &alias_displays);
-        if entry_records_other_callable(entry, &ident_key, &identities, &claimed)
-            || store_graph_disagrees(store, identity, &alias_displays)
-        {
+        if store_graph_disagrees(store, identity, &alias_displays) {
             continue;
         }
         try_alias_key_onto_entry(registry, &ident_key, entry);
@@ -6576,11 +6584,11 @@ fn register_opaque_external(
     segments: &[&str],
     argnames: &[&str],
     return_lltype: LowLevelType,
-) {
+) -> bool {
     let Some(s_result) = default_someshell_for_lltype(&return_lltype) else {
-        return;
+        return false;
     };
-    register_opaque_external_shell(registry, segments, argnames, return_lltype, s_result);
+    register_opaque_external_shell(registry, segments, argnames, return_lltype, s_result)
 }
 
 fn register_opaque_external_shell(
@@ -6589,7 +6597,7 @@ fn register_opaque_external_shell(
     argnames: &[&str],
     return_lltype: LowLevelType,
     s_result: crate::annotator::model::SomeValue,
-) {
+) -> bool {
     let signature = Signature::new(
         argnames.iter().map(|n| (*n).to_string()).collect(),
         None,
@@ -6625,11 +6633,12 @@ fn register_opaque_external_shell(
                 entry.install_external_stub(stub_pygraph, s_result);
             }
         }
-        return;
+        return false;
     }
     let entry = registry.get_or_register(key, signature);
     entry.install_external_stub(stub_pygraph, s_result);
     entry.set_declared_funcptr_type(declared_ft);
+    true
 }
 
 /// Register a bodyless foreign external with `specialize:argtype(i)`.
@@ -6785,6 +6794,203 @@ fn register_saturating_arith_externals(registry: &CallRegistry) {
     }
 }
 
+fn path_segments_eq(path: &[&str], segs: &[String]) -> bool {
+    path.len() == segs.len() && path.iter().zip(segs.iter()).all(|(a, b)| *a == b)
+}
+
+fn saturating_knowntype_lltype(segs: &[String]) -> Option<LowLevelType> {
+    use crate::translator::rtyper::call_registry::CORE_NUM_SATURATING_ARITH_LEAVES;
+    let n = segs.len();
+    if n < 4 {
+        return None;
+    }
+    if segs[n - 3] != "<Impl>" || segs[n - 4] != "num" {
+        return None;
+    }
+    if !CORE_NUM_SATURATING_ARITH_LEAVES.contains(&segs[n - 1].as_str()) {
+        return None;
+    }
+    match segs[n - 2].as_str() {
+        "int" => Some(LowLevelType::Signed),
+        "r_uint" => Some(LowLevelType::Unsigned),
+        _ => None,
+    }
+}
+
+/// A saturating knowntype stub (`specialize.py specialize_argtype`)
+/// stands in for every FunDecl that rewrites to that display and has
+/// no GraphStore graph of its own. Stamp `_about_ = function` and
+/// alias the FunDecl identity onto the stub (`extfunc.py
+/// register_external` takes the function object). An identity that
+/// already has a FunctionDesc (Pass 1 GraphStore graph) is that other
+/// callable; leave the stub alone.
+fn saturating_knowntype_stands_in_for_fun_decl(
+    registry: &CallRegistry,
+    identity: &crate::parse::CallPath,
+) -> bool {
+    if registry
+        .lookup_registered(&FunctionPathKey::from(identity))
+        .is_some()
+    {
+        return false;
+    }
+    match registry.function_graphs() {
+        Some(store) => store.key_for(identity).is_none(),
+        None => true,
+    }
+}
+
+/// Register a host-table display that this FunDecl uniquely claims, and
+/// record `_about_ = function` on an entry this registration created
+/// for that FunDecl, or an occupant whose GraphKey equals the FunDecl's
+/// GraphKey. A saturating FunDecl identity is its own
+/// `register_external` (`extfunc.py`); siblings may share the knowntype
+/// signature, not the FunctionEntry. An existing occupant with no
+/// matching evidence is left alone. wrapping_* is inlined
+/// (`wrapping_plan`); checked_* is lowered (`checked_arith` /
+/// `checked_arith_uint`); neither is this host-stub family.
+fn register_host_display_about(
+    registry: &CallRegistry,
+    display: &FunctionPathKey,
+    identity: &crate::parse::CallPath,
+) {
+    let existed = registry.lookup_registered(display).is_some();
+    let segs = display.segments();
+    let mut matched = false;
+    for (path, argnames, return_lltype) in FOREIGN_STDLIB_EXTERNALS {
+        if path_segments_eq(path, segs) {
+            register_opaque_external(registry, path, argnames, return_lltype.clone());
+            matched = true;
+            break;
+        }
+    }
+    if !matched && path_segments_eq(&["alloc", "slice", "<Impl>", "to_vec"], segs) {
+        register_opaque_external(
+            registry,
+            &["alloc", "slice", "<Impl>", "to_vec"],
+            &["self"],
+            (*crate::translator::rtyper::lltypesystem::lltype::GCREF).clone(),
+        );
+        matched = true;
+    }
+    if !matched && let Some(lltype) = saturating_knowntype_lltype(segs) {
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        register_opaque_external(registry, &refs, &["self", "rhs"], lltype);
+        matched = true;
+    }
+    if !matched {
+        for (path, argnames, argtype_index, return_lltype) in FIXED_RESULT_ARGTYPE_EXTERNALS {
+            if path_segments_eq(path, segs) {
+                register_opaque_external_argtype_with_result(
+                    registry,
+                    path,
+                    argnames,
+                    *argtype_index,
+                    return_lltype.clone(),
+                );
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched {
+        for (path, argnames, argtype_index) in ATOMIC_PTR_ARGTYPE_EXTERNALS {
+            if path_segments_eq(path, segs) {
+                register_opaque_external_argtype(registry, path, argnames, *argtype_index);
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched {
+        for (path, argnames, return_lltype) in NO_EFFECT_EXTERNALS {
+            if path_segments_eq(path, segs) {
+                register_residual_signature_external(
+                    registry,
+                    path,
+                    argnames,
+                    return_lltype.clone(),
+                );
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched {
+        for (path, argnames, return_lltype) in RUNTIME_RESIDUAL_EXTERNALS {
+            if path_segments_eq(path, segs) {
+                register_opaque_external(registry, path, argnames, return_lltype.clone());
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched && path_segments_eq(&["pyre_interpreter", "function", "sys_exc_info_code"], segs) {
+        register_opaque_external(
+            registry,
+            &["pyre_interpreter", "function", "sys_exc_info_code"],
+            &[],
+            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+        );
+        matched = true;
+    }
+    if !matched {
+        for (path, argnames, return_lltype) in JIT_OOPSPEC_EXTERNALS {
+            if path_segments_eq(path, segs) {
+                register_opaque_external(registry, path, argnames, return_lltype.clone());
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched && path_segments_eq(&["__deref_write"], segs) {
+        register_opaque_external(
+            registry,
+            &["__deref_write"],
+            &["ptr", "value"],
+            LowLevelType::Void,
+        );
+        matched = true;
+    }
+    if !matched {
+        return;
+    }
+    if saturating_knowntype_lltype(segs).is_some() {
+        // Graph-backed saturating_add/sub already have a FunctionDesc
+        // (`Bookkeeper.getdesc`); do not stamp that identity onto this
+        // knowntype stub. Each FunDecl identity is its own
+        // `register_external` (`extfunc.py`); siblings may share the
+        // knowntype signature, not the FunctionEntry.
+        if saturating_knowntype_stands_in_for_fun_decl(registry, identity)
+            && let Some(lltype) = saturating_knowntype_lltype(segs)
+        {
+            let ident_refs: Vec<&str> = identity.segments.iter().map(String::as_str).collect();
+            register_opaque_external(registry, &ident_refs, &["self", "rhs"], lltype);
+            stamp_fun_decl_identity_on_key(registry, &FunctionPathKey::from(identity), identity);
+        }
+        return;
+    }
+    if !existed {
+        stamp_fun_decl_identity_on_key(registry, display, identity);
+        return;
+    }
+    let Some(entry) = registry.lookup_registered(display) else {
+        return;
+    };
+    let Some(store) = registry.function_graphs() else {
+        return;
+    };
+    match (
+        store.key_for(identity),
+        store.key_for(&entry.canonical_key.to_call_path()),
+    ) {
+        (Some(igk), Some(egk)) if igk == egk => {
+            record_fun_decl_identity(&entry, identity);
+        }
+        _ => {}
+    }
+}
+
 /// Register the [`FOREIGN_STDLIB_EXTERNALS`] table into `registry`.
 ///
 /// Faithful analog of `extfuncregistry.py`'s `_register` table being
@@ -6799,7 +7005,34 @@ fn register_saturating_arith_externals(registry: &CallRegistry) {
 /// or unsafe-fn pass wins, and the codewriter residualizes the call
 /// through its fnaddr lowering (these foreign stubs are never present in
 /// `CallControl::function_graphs`, so they never compile into JITCode).
-pub(crate) fn register_foreign_stdlib_externals(registry: &CallRegistry) {
+///
+/// FunDecls that uniquely claim a table display record that identity on
+/// the entry (`extfunc.py register_external` `_about_ = function`).
+/// Remaining table rows are pure host symbols.
+pub(crate) fn register_foreign_stdlib_externals(
+    registry: &CallRegistry,
+    fun_decl_identity_aliases: &[FunDeclIdentityAlias],
+) {
+    let owners = fun_decl_display_owners(fun_decl_identity_aliases);
+    for (identity, _harvest, displays, result_ty) in fun_decl_identity_aliases {
+        if registration_decline(&identity.segments).is_some() {
+            continue;
+        }
+        let ident_key = FunctionPathKey::from(identity);
+        for display in claimed_display_keys(identity, displays, result_ty.as_ref()) {
+            let unique = owners
+                .get(&display)
+                .is_some_and(|set| set.len() == 1 && set.contains(&ident_key));
+            // Charon `<Impl>` is shared across integer widths, so
+            // i32/i64/isize all claim `core::num::<Impl>::int::saturating_*`.
+            // Uniqueness fails; the knowntype stub still stands in for
+            // each FunDecl (`specialize.py specialize_argtype`).
+            if !unique && saturating_knowntype_lltype(display.segments()).is_none() {
+                continue;
+            }
+            register_host_display_about(registry, &display, identity);
+        }
+    }
     for (segments, argnames, return_lltype) in FOREIGN_STDLIB_EXTERNALS {
         register_opaque_external(registry, segments, argnames, return_lltype.clone());
     }
@@ -6879,18 +7112,38 @@ pub(crate) fn register_ll_math_llexternals(registry: &CallRegistry) {
 pub(crate) fn register_atomic_load_llexternals(
     registry: &CallRegistry,
     decls: &[crate::translator::rtyper::lltypesystem::module::ll_extaccessor::DeclinedFunDecl],
-) {
+) -> usize {
     use crate::translator::rtyper::lltypesystem::module::ll_extaccessor::collect_atomic_load_llexternals;
     let collected = collect_atomic_load_llexternals(decls);
     let _ = crate::translator::rtyper::extfuncregistry::register_atomic_load_accessor_externals(
         &collected,
     );
+    let mut skipped_stamps = 0usize;
     for row in &collected {
         let argname_storage: Vec<String> = (0..row.arity()).map(|i| format!("arg{i}")).collect();
         let argnames: Vec<&str> = argname_storage.iter().map(String::as_str).collect();
         let segments: Vec<&str> = row.segments.iter().map(String::as_str).collect();
-        register_opaque_external(registry, &segments, &argnames, row.result.clone());
+        let key = FunctionPathKey::from_segments(row.segments.iter().cloned());
+        let created = register_opaque_external(registry, &segments, &argnames, row.result.clone());
+        if let Some(identity) = &row.identity {
+            let ident_key = FunctionPathKey::from(identity);
+            if created {
+                stamp_fun_decl_identity_on_key(registry, &key, identity);
+            } else if let Some(entry) = registry.lookup_registered(&key) {
+                if crate::translator::rtyper::call_registry::occupant_is_same_callable(
+                    registry.function_graphs().as_ref(),
+                    &ident_key,
+                    &entry,
+                    &key,
+                ) {
+                    record_fun_decl_identity(&entry, identity);
+                } else {
+                    skipped_stamps += 1;
+                }
+            }
+        }
     }
+    skipped_stamps
 }
 
 /// Register the foreign opaque-ADT method externals
@@ -6921,45 +7174,140 @@ pub(crate) fn register_atomic_load_llexternals(
 /// contract as [`register_foreign_stdlib_externals`].
 pub(crate) fn register_foreign_opaque_method_externals(
     registry: &CallRegistry,
-    externals: &[(Vec<String>, Signature, crate::model::ValueType)],
+    externals: &[ForeignOpaqueMethodExternal],
 ) {
     let mut harvest_count: HashMap<&[String], usize> = HashMap::new();
-    for (segments, _, _) in externals {
+    for (segments, _, _, _) in externals {
         *harvest_count.entry(segments.as_slice()).or_default() += 1;
     }
-    for (segments, signature, result_ty) in externals {
+    let mut by_ident: IndexMap<
+        FunctionPathKey,
+        Vec<(
+            FunctionPathKey,
+            Signature,
+            crate::model::ValueType,
+            crate::parse::CallPath,
+        )>,
+    > = IndexMap::new();
+    for (segments, signature, result_ty, identity) in externals {
+        let ident_key = FunctionPathKey::from(identity);
+        let spelling = FunctionPathKey::from_segments(segments.iter().cloned());
+        by_ident.entry(ident_key).or_default().push((
+            spelling,
+            signature.clone(),
+            result_ty.clone(),
+            identity.clone(),
+        ));
+    }
+    for (ident_key, rows) in &by_ident {
+        let Some((_, _, result_ty, identity)) = rows.first() else {
+            continue;
+        };
         let Some(return_someval) = foreign_opaque_method_return_shell(registry, result_ty) else {
             continue;
         };
-        let key = FunctionPathKey::from_segments(segments.iter().cloned());
-        if registry.lookup(&key).is_some() {
+        let colliding = rows.iter().any(|(spelling, signature, _, _)| {
+            !signature.argnames.is_empty()
+                && harvest_count.get(spelling.segments()).copied().unwrap_or(0) > 1
+        });
+        let Some(entry) = resolve_or_create_foreign_method_entry(
+            registry,
+            ident_key,
+            rows,
+            &return_someval,
+            colliding,
+        ) else {
             continue;
-        }
-        let stub_pygraph = build_stub_pygraph_with_result_shell(
-            segments.last().cloned().unwrap_or_default(),
-            signature.clone(),
-            return_someval.clone(),
-        );
-        // `spec_segments` / `CallPath::for_impl_method` drop type args, so
-        // two Charon monomorphizations of a bodyless foreign
-        // (`Mutex::new<Decompressor>` and `Mutex::new<Option<..>>::None`)
-        // share this harvest spelling. `specialize.py` `specialize_argtype`
-        // keys `cachedgraph` on `args_s[i].knowntype` so `mergeinputargs`
-        // does not union unrelated classdescs on one stub.
-        let colliding = harvest_count.get(segments.as_slice()).copied().unwrap_or(0) > 1
-            && !signature.argnames.is_empty();
-        let entry = if colliding {
-            let mut graph_func = GraphFunc::new(
-                segments.last().cloned().unwrap_or_default(),
-                Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
-            );
-            graph_func.annspecialcase = Some("specialize:argtype(0)".to_string());
-            registry.get_or_register_with_func(key, signature.clone(), graph_func)
-        } else {
-            registry.get_or_register(key, signature.clone())
         };
-        entry.install_external_stub(stub_pygraph, return_someval);
+        record_fun_decl_identity(&entry, identity);
+        for (spelling, _, _, _) in rows {
+            match registry.lookup_registered(spelling) {
+                None => try_alias_key_onto_entry(registry, spelling, &entry),
+                Some(occupant) if Rc::ptr_eq(&occupant, &entry) => {}
+                Some(_) => {}
+            }
+        }
     }
+}
+
+fn create_foreign_method_stub(
+    registry: &CallRegistry,
+    key: &FunctionPathKey,
+    signature: Signature,
+    return_someval: crate::annotator::model::SomeValue,
+    specialize_argtype: bool,
+) -> Rc<FunctionEntry> {
+    let stub_pygraph = build_stub_pygraph_with_result_shell(
+        key.name().to_string(),
+        signature.clone(),
+        return_someval.clone(),
+    );
+    let entry = if specialize_argtype {
+        // Preserve `specialize.py specialize_argtype` for opaque generic
+        // calls while their spellings are grouped by FunDecl identity.
+        let mut func = GraphFunc::new(
+            key.name().to_string(),
+            Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
+        );
+        func.annspecialcase = Some("specialize:argtype(0)".to_string());
+        registry.get_or_register_with_func(key.clone(), signature, func)
+    } else {
+        registry.get_or_register(key.clone(), signature)
+    };
+    entry.install_external_stub(stub_pygraph, return_someval);
+    entry
+}
+
+/// One FunctionDesc for this FunDecl (`bookkeeper.py Bookkeeper.getdesc`),
+/// then alias each emitted spelling onto it when the spelling is free
+/// or already that entry. A stolen identity spelling is another
+/// callable: create at the first free spelling instead of stamping.
+fn resolve_or_create_foreign_method_entry(
+    registry: &CallRegistry,
+    ident_key: &FunctionPathKey,
+    rows: &[(
+        FunctionPathKey,
+        Signature,
+        crate::model::ValueType,
+        crate::parse::CallPath,
+    )],
+    return_someval: &crate::annotator::model::SomeValue,
+    specialize_argtype: bool,
+) -> Option<Rc<FunctionEntry>> {
+    let signature = rows.first()?.1.clone();
+    let store = registry.function_graphs();
+    if let Some(occupant) = registry.lookup_registered(ident_key) {
+        if crate::translator::rtyper::call_registry::occupant_is_same_callable(
+            store.as_ref(),
+            ident_key,
+            &occupant,
+            ident_key,
+        ) {
+            return Some(occupant);
+        }
+    } else if let Some(existing) = registry.existing_graphstore_registered(ident_key) {
+        return Some(existing);
+    } else {
+        return Some(create_foreign_method_stub(
+            registry,
+            ident_key,
+            signature,
+            return_someval.clone(),
+            specialize_argtype,
+        ));
+    }
+    for (spelling, spelling_sig, _, _) in rows {
+        if registry.lookup_registered(spelling).is_none() {
+            return Some(create_foreign_method_stub(
+                registry,
+                spelling,
+                spelling_sig.clone(),
+                return_someval.clone(),
+                specialize_argtype,
+            ));
+        }
+    }
+    None
 }
 
 /// Annotator shell for a harvested foreign-opaque residual result.
@@ -14928,15 +15276,27 @@ mod tests {
         let signature = Signature::new(vec!["arg0".into()], None, None);
         let result = crate::model::ValueType::Void;
         let mutex_new = vec!["Mutex".into(), "new".into()];
+        let mutex_identity = crate::parse::CallPath::from_segments(["foreign", "Mutex", "new"]);
         register_foreign_opaque_method_externals(
             &registry,
             &[
-                (mutex_new.clone(), signature.clone(), result.clone()),
-                (mutex_new.clone(), signature.clone(), result.clone()),
+                (
+                    mutex_new.clone(),
+                    signature.clone(),
+                    result.clone(),
+                    mutex_identity.clone(),
+                ),
+                (
+                    mutex_new.clone(),
+                    signature.clone(),
+                    result.clone(),
+                    mutex_identity,
+                ),
                 (
                     vec!["HashMap".into(), "new".into()],
                     Signature::new(Vec::new(), None, None),
                     result.clone(),
+                    crate::parse::CallPath::from_segments(["foreign", "HashMap", "new"]),
                 ),
             ],
         );
@@ -26903,7 +27263,7 @@ mod tests {
         use crate::translator::rtyper::call_registry::CallRegistry;
 
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&registry);
+        register_foreign_stdlib_externals(&registry, &[]);
         for (segments, argnames) in [
             (["cell", "Cell", "get"].as_slice(), ["self"].as_slice()),
             (
@@ -26936,7 +27296,7 @@ mod tests {
         use crate::annotator::annrpython::RPythonAnnotator;
         let ann = RPythonAnnotator::new(None, None, None, false);
         let registry = CallRegistry::new(ann.bookkeeper.clone());
-        register_foreign_stdlib_externals(&registry);
+        register_foreign_stdlib_externals(&registry, &[]);
         (ann, registry)
     }
 
@@ -27368,7 +27728,7 @@ mod tests {
         use crate::translator::rtyper::call_registry::CallRegistry;
 
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&registry);
+        register_foreign_stdlib_externals(&registry, &[]);
         let entry = registry
             .lookup(&FunctionPathKey::from_segments([
                 "string", "String", "push_str",
@@ -27399,7 +27759,7 @@ mod tests {
         use crate::translator::rtyper::call_registry::CallRegistry;
 
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&registry);
+        register_foreign_stdlib_externals(&registry, &[]);
         assert!(
             registry
                 .lookup(&FunctionPathKey::from_segments(["cell", "RefCell", "get"]))
@@ -27514,7 +27874,7 @@ mod tests {
         use crate::translator::rtyper::call_registry::CallRegistry;
 
         let keys = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&keys);
+        register_foreign_stdlib_externals(&keys, &[]);
 
         let shared = FunctionPathKey::from_segments(["core", "num", "<Impl>", "saturating_mul"]);
         let signed_key =
@@ -27541,7 +27901,7 @@ mod tests {
         );
 
         let signed_registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&signed_registry);
+        register_foreign_stdlib_externals(&signed_registry, &[]);
         let (signed_graph, signed_result) = saturating_mul_call_graph(ValueType::Int);
         let (signed_map, _) = specialize_legacy_graph_with_registry_returning_value_to_var(
             &signed_graph,
@@ -27554,7 +27914,7 @@ mod tests {
         );
 
         let unsigned_registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&unsigned_registry);
+        register_foreign_stdlib_externals(&unsigned_registry, &[]);
         let (unsigned_graph, unsigned_result) = saturating_mul_call_graph(ValueType::Unsigned);
         let (unsigned_map, _) = specialize_legacy_graph_with_registry_returning_value_to_var(
             &unsigned_graph,
@@ -27579,7 +27939,7 @@ mod tests {
         let identity =
             crate::parse::CallPath::from_segments(["core", "num", "i64", "saturating_mul"]);
         let signed_registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&signed_registry);
+        register_foreign_stdlib_externals(&signed_registry, &[]);
         let (signed_graph, signed_result) =
             saturating_mul_call_graph_stamped(ValueType::Int, Some(identity.clone()));
         let (signed_map, _) = specialize_legacy_graph_with_registry_returning_value_to_var(
@@ -27595,7 +27955,7 @@ mod tests {
         let unsigned_identity =
             crate::parse::CallPath::from_segments(["core", "num", "usize", "saturating_mul"]);
         let unsigned_registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&unsigned_registry);
+        register_foreign_stdlib_externals(&unsigned_registry, &[]);
         let (unsigned_graph, unsigned_result) =
             saturating_mul_call_graph_stamped(ValueType::Unsigned, Some(unsigned_identity));
         let (unsigned_map, _) = specialize_legacy_graph_with_registry_returning_value_to_var(
@@ -27878,7 +28238,7 @@ mod tests {
         use majit_ir::rvec::VecItemKind;
 
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&registry);
+        register_foreign_stdlib_externals(&registry, &[]);
 
         let bare_segs = ["alloc", "slice", "<Impl>", "to_vec"]
             .into_iter()
@@ -28020,7 +28380,7 @@ mod tests {
         );
 
         let plain = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&plain);
+        register_foreign_stdlib_externals(&plain, &[]);
         let (graph, result) = slice_to_vec_call_graph(None, None);
         let (map, _) = specialize_legacy_graph_with_registry_returning_value_to_var(&graph, &plain)
             .expect("unstamped to_vec annotates");
@@ -28043,7 +28403,7 @@ mod tests {
 
         let identity = crate::parse::CallPath::from_segments(["alloc", "slice", "i64", "to_vec"]);
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
-        register_foreign_stdlib_externals(&registry);
+        register_foreign_stdlib_externals(&registry, &[]);
         let gcref_shell = lltype_to_annotation((*GCREF).clone());
         let (graph, result) = slice_to_vec_call_graph_stamped(None, None, Some(identity));
         let (map, _) =
@@ -28358,6 +28718,10 @@ mod tests {
             "lock",
         ]);
         let harvest = vec!["mutex".to_string(), "Mutex".to_string(), "lock".to_string()];
+        let harvest_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments(harvest.clone()))
+            .expect("harvest stub");
+        record_fun_decl_identity(&harvest_entry, &identity);
         alias_fun_decl_identities_onto_registered_display(
             &crate::codewriter::call::GraphStore::default(),
             &registry,
@@ -28413,6 +28777,7 @@ mod tests {
         let signature = Signature::new(vec!["self".to_string()], None, None);
         let harvest_entry =
             registry.get_or_register(FunctionPathKey::from(&harvest), signature.clone());
+        record_fun_decl_identity(&harvest_entry, &identity);
         let split_entry = registry.get_or_register(
             FunctionPathKey::from_segments(type_split.clone()),
             signature,
@@ -28442,9 +28807,9 @@ mod tests {
         assert!(!std::rc::Rc::ptr_eq(&after_split, &harvest_entry));
     }
 
-    /// Harvest and Type-split share a GraphKey but are different
-    /// FunctionDescs (CallRegistry split). Identity aliases onto harvest;
-    /// Type-split stays. Corpus `IntoIterator::into_iter`.
+    /// Harvest and Type-split share a GraphKey: one FunctionDesc
+    /// (`bookkeeper.py Bookkeeper.getdesc`). `get_or_register` reuses the
+    /// GraphStore alias rather than minting a second row.
     #[test]
     fn alias_fun_decl_identity_skips_unique_type_split_same_graphkey_other_desc() {
         use crate::annotator::bookkeeper::Bookkeeper;
@@ -28472,12 +28837,20 @@ mod tests {
         store.share_path(identity.clone(), &harvest);
         store.share_path(type_split_path.clone(), &harvest);
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        registry.set_function_graphs(store.clone());
         let signature = Signature::new(vec!["self".to_string()], None, None);
         let harvest_entry =
             registry.get_or_register(FunctionPathKey::from(&harvest), signature.clone());
+        harvest_entry
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(FunctionPathKey::from(&identity).shared_path());
         let split_entry =
             registry.get_or_register(FunctionPathKey::from(&type_split_path), signature);
-        assert!(!std::rc::Rc::ptr_eq(&harvest_entry, &split_entry));
+        assert!(
+            std::rc::Rc::ptr_eq(&harvest_entry, &split_entry),
+            "one GraphKey is one FunctionDesc"
+        );
         alias_fun_decl_identities_onto_registered_display(
             &store,
             &registry,
@@ -28490,13 +28863,69 @@ mod tests {
         );
         let ident_entry = registry
             .lookup_registered(&FunctionPathKey::from(&identity))
-            .expect("identity aliases onto harvest");
+            .expect("identity aliases onto the one desc");
         assert!(std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry));
         let after_split = registry
             .lookup_registered(&FunctionPathKey::from(&type_split_path))
-            .expect("Type-split occupant stays");
-        assert!(std::rc::Rc::ptr_eq(&after_split, &split_entry));
-        assert!(!std::rc::Rc::ptr_eq(&after_split, &harvest_entry));
+            .expect("Type-split spelling of the same GraphKey");
+        assert!(std::rc::Rc::ptr_eq(&after_split, &harvest_entry));
+    }
+
+    /// Two pointer-distinct entries with one GraphKey are a broken
+    /// `Bookkeeper.getdesc` invariant: diagnose, do not drop silently.
+    #[test]
+    #[should_panic(expected = "Bookkeeper.getdesc: FunDecl identity")]
+    fn unique_display_entry_diagnoses_duplicate_same_graphkey() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::codewriter::call::GraphStore;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let identity = crate::parse::CallPath::from_segments([
+            "alloc",
+            "vec",
+            "<Impl>",
+            "<impl core::iter::traits::collect::IntoIterator<alloc::vec::Vec<v0,v1>>>",
+            "into_iter",
+        ]);
+        let harvest = crate::parse::CallPath::from_segments([
+            "vec",
+            "Vec",
+            "<impl core::iter::traits::collect::IntoIterator<alloc::vec::Vec<v0,v1>>>",
+            "into_iter",
+        ]);
+        let type_split_path = crate::parse::CallPath::from_segments(["vec", "Vec", "into_iter"]);
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let signature = Signature::new(vec!["self".to_string()], None, None);
+        let harvest_entry =
+            registry.get_or_register(FunctionPathKey::from(&harvest), signature.clone());
+        harvest_entry
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(FunctionPathKey::from(&identity).shared_path());
+        let split_entry =
+            registry.get_or_register(FunctionPathKey::from(&type_split_path), signature);
+        assert!(!std::rc::Rc::ptr_eq(&harvest_entry, &split_entry));
+        let mut store = GraphStore::default();
+        store.insert(
+            harvest.clone(),
+            crate::model::FunctionGraph::new("into_iter").with_funcobj_identity("into_iter_trait"),
+        );
+        store.share_path(identity.clone(), &harvest);
+        store.share_path(type_split_path.clone(), &harvest);
+        registry.set_function_graphs(store.clone());
+        let ident_key = FunctionPathKey::from(&identity);
+        let unique_displays = vec![
+            FunctionPathKey::from(&harvest),
+            FunctionPathKey::from(&type_split_path),
+        ];
+        let registered = vec![harvest_entry, split_entry];
+        let _ = unique_display_entry(
+            &store,
+            &registry,
+            &identity,
+            &ident_key,
+            &unique_displays,
+            &registered,
+        );
     }
 
     #[test]
@@ -28739,11 +29168,12 @@ mod tests {
         );
     }
 
-    /// Host-name / FOREIGN occupant whose keys are all uniquely claimed
-    /// by this FunDecl is this funcobj (`extfunc.py register_external`
-    /// names the function object by spelling).
+    /// Host occupant and a different local FunDecl share a unique
+    /// spelling; the occupant records no FunDecl identity. Unique
+    /// spelling is `export_name`, not `_about_ = function`
+    /// (`extfunc.py register_external`).
     #[test]
-    fn alias_fun_decl_identity_onto_host_name_leaf_subset_of_claimed() {
+    fn alias_fun_decl_identity_skips_host_name_occupant_without_recorded_identity() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::translator::rtyper::call_registry::CallRegistry;
         let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
@@ -28760,13 +29190,326 @@ mod tests {
                 None,
             )],
         );
+        assert!(
+            registry
+                .lookup_registered(&FunctionPathKey::from(&local))
+                .is_none(),
+            "must not bind identity onto a host occupant that records no FunDecl"
+        );
+        assert!(
+            registry
+                .lookup_registered(&FunctionPathKey::from_segments(["f"]))
+                .is_some(),
+            "host-name occupant stays its own FunctionDesc"
+        );
+    }
+
+    /// Host occupant that records this FunDecl (`_about_ = function`)
+    /// aliases onto that desc (`extfunc.py register_external`).
+    #[test]
+    fn alias_fun_decl_identity_onto_host_occupant_that_records_this_fun_decl() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_opaque_external(&registry, &["f"], &["x"], LowLevelType::Signed);
+        let local = crate::parse::CallPath::from_segments(["local_mod", "f"]);
+        let harvest = vec!["local_mod".to_string(), "f".to_string()];
+        let occupant = registry
+            .lookup_registered(&FunctionPathKey::from_segments(["f"]))
+            .expect("host-name occupant");
+        occupant
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(FunctionPathKey::from(&local).shared_path());
+        occupant
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(FunctionPathKey::from_segments(["unrelated_host"]).shared_path());
+        alias_fun_decl_identities_onto_registered_display(
+            &crate::codewriter::call::GraphStore::default(),
+            &registry,
+            &[(
+                local.clone(),
+                crate::parse::CallPath::from_segments(harvest.clone()),
+                vec![harvest, vec!["f".to_string()]],
+                None,
+            )],
+        );
         let ident_entry = registry
             .lookup_registered(&FunctionPathKey::from(&local))
-            .expect("unique host-name leaf aliases onto this FunDecl");
+            .expect("occupant that records this FunDecl aliases onto it");
         let leaf_entry = registry
             .lookup_registered(&FunctionPathKey::from_segments(["f"]))
             .expect("host-name occupant");
         assert!(std::rc::Rc::ptr_eq(&ident_entry, &leaf_entry));
+    }
+
+    /// Occupant records this FunDecl; identity has a GraphKey, occupant
+    /// does not. `(Some, None)` with recorded identity aliases.
+    #[test]
+    fn alias_fun_decl_identity_onto_graphless_occupant_that_records_this_fun_decl() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::codewriter::call::GraphStore;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_opaque_external(&registry, &["f"], &["x"], LowLevelType::Signed);
+        let local = crate::parse::CallPath::from_segments(["local_mod", "f"]);
+        let harvest = vec!["local_mod".to_string(), "f".to_string()];
+        let mut store = GraphStore::default();
+        store.insert(
+            local.clone(),
+            crate::model::FunctionGraph::new("f").with_funcobj_identity("local_mod::f"),
+        );
+        let occupant = registry
+            .lookup_registered(&FunctionPathKey::from_segments(["f"]))
+            .expect("host-name occupant");
+        occupant
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(FunctionPathKey::from(&local).shared_path());
+        alias_fun_decl_identities_onto_registered_display(
+            &store,
+            &registry,
+            &[(
+                local.clone(),
+                crate::parse::CallPath::from_segments(harvest.clone()),
+                vec![harvest, vec!["f".to_string()]],
+                None,
+            )],
+        );
+        let ident_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&local))
+            .expect("graphless occupant that records this FunDecl aliases onto it");
+        let leaf_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments(["f"]))
+            .expect("host-name occupant");
+        assert!(std::rc::Rc::ptr_eq(&ident_entry, &leaf_entry));
+    }
+
+    /// GraphStore records only its own identity for that graph. A FunDecl
+    /// that uniquely claims the display is not stamped.
+    #[test]
+    fn record_fun_decl_identity_for_graphstore_path_records_only_graphstore_identity() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::codewriter::call::GraphStore;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let path = crate::parse::CallPath::from_segments(["f"]);
+        let claimed = crate::parse::CallPath::from_segments(["local_mod", "f"]);
+        let mut store = GraphStore::default();
+        store.insert(path.clone(), crate::model::FunctionGraph::new("f"));
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let entry = registry.get_or_register(
+            FunctionPathKey::from(&path),
+            Signature::new(vec!["x".to_string()], None, None),
+        );
+        record_fun_decl_identity_for_graphstore_path(&store, &entry, &path);
+        let keys = entry.function_desc.borrow().funcobj_keys.clone();
+        assert!(
+            keys.iter()
+                .any(|k| k.as_slice() == path.segments.as_slice()),
+            "GraphStore alias_paths of this graph are recorded"
+        );
+        assert!(
+            keys.iter()
+                .all(|k| k.as_slice() != claimed.segments.as_slice()),
+            "a FunDecl that uniquely claims this display is not this graph's identity"
+        );
+    }
+
+    /// FunDecl-lowered graph registered under harvest; identity differs;
+    /// occupant records no other FunDecl evidence. After GraphStore
+    /// indexes the stamped identity, the alias pass resolves identity
+    /// to that graph's desc (`FunctionGraph.func` / `build_flow`).
+    #[test]
+    fn stamped_fun_decl_identity_resolves_harvest_graph_desc() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::codewriter::call::GraphStore;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let harvest = crate::parse::CallPath::from_segments(["W_Deque", "appendleft"]);
+        let identity = crate::parse::CallPath::from_segments([
+            "pyre_interpreter",
+            "collections",
+            "deque",
+            "W_Deque",
+            "appendleft",
+        ]);
+        let mut store = GraphStore::default();
+        store.insert(
+            harvest.clone(),
+            crate::model::FunctionGraph::new("appendleft")
+                .with_funcobj_identity("collections::deque::W_Deque::appendleft")
+                .with_func_identity_path(identity.clone()),
+        );
+        assert_eq!(
+            store.key_for(&identity),
+            store.key_for(&harvest),
+            "GraphStore indexes the stamped FunDecl identity"
+        );
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let harvest_entry = registry.get_or_register(
+            FunctionPathKey::from(&harvest),
+            Signature::new(vec!["self".to_string(), "x".to_string()], None, None),
+        );
+        record_fun_decl_identity_for_graphstore_path(&store, &harvest_entry, &harvest);
+        alias_fun_decl_identities_onto_registered_display(
+            &store,
+            &registry,
+            &[(
+                identity.clone(),
+                harvest.clone(),
+                vec![harvest.segments.clone()],
+                None,
+            )],
+        );
+        let ident_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity))
+            .expect("stamped FunDecl identity resolves to the harvest graph's desc");
+        assert!(std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry));
+    }
+
+    /// An existing host-table occupant with no GraphKey evidence is left
+    /// alone (`extfunc.py register_external` `_about_ = function`).
+    #[test]
+    fn register_host_display_about_does_not_stamp_existing_occupant() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_opaque_external(
+            &registry,
+            &["core", "mem", "size_of"],
+            &[],
+            LowLevelType::Unsigned,
+        );
+        let identity = crate::parse::CallPath::from_segments(["local_mod", "size_of"]);
+        let display = FunctionPathKey::from_segments(["core", "mem", "size_of"]);
+        register_host_display_about(&registry, &display, &identity);
+        let occupant = registry
+            .lookup_registered(&display)
+            .expect("host-table occupant");
+        let keys = occupant.function_desc.borrow().funcobj_keys.clone();
+        assert!(
+            keys.iter()
+                .all(|k| k.as_slice() != identity.segments.as_slice()),
+            "existing occupant with no GraphKey match must not acquire the FunDecl identity"
+        );
+    }
+
+    /// Two emitted spellings of one FunDecl share one FunctionDesc /
+    /// HostObject (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn register_foreign_opaque_method_one_entry_per_identity() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let identity =
+            crate::parse::CallPath::from_segments(["num_bigint", "bigint", "<Impl>", "add"]);
+        let harvest = vec![
+            "bigint".to_string(),
+            "BigInt".to_string(),
+            "add".to_string(),
+        ];
+        let owner_leaf = vec![
+            "num_bigint".to_string(),
+            "bigint".to_string(),
+            "BigInt".to_string(),
+            "add".to_string(),
+        ];
+        let signature = Signature::new(vec!["self".to_string(), "rhs".to_string()], None, None);
+        register_foreign_opaque_method_externals(
+            &registry,
+            &[
+                (
+                    harvest.clone(),
+                    signature.clone(),
+                    crate::model::ValueType::Int,
+                    identity.clone(),
+                ),
+                (
+                    owner_leaf.clone(),
+                    signature,
+                    crate::model::ValueType::Int,
+                    identity.clone(),
+                ),
+            ],
+        );
+        let ident_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity))
+            .expect("identity entry");
+        let harvest_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments(harvest))
+            .expect("harvest spelling");
+        let owner_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments(owner_leaf))
+            .expect("owner/leaf spelling");
+        assert!(
+            std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry)
+                && std::rc::Rc::ptr_eq(&ident_entry, &owner_entry),
+            "one FunDecl identity is one FunctionDesc"
+        );
+        assert_eq!(ident_entry.host_object, harvest_entry.host_object);
+        assert_eq!(ident_entry.host_object, owner_entry.host_object);
+    }
+
+    /// A shared owner/leaf occupant created for method A does not
+    /// acquire method B's identity.
+    #[test]
+    fn register_foreign_opaque_method_does_not_stamp_shared_leaf_occupant() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let identity_a = crate::parse::CallPath::from_segments(["crate_a", "Owner", "shared_leaf"]);
+        let identity_b = crate::parse::CallPath::from_segments(["crate_b", "Owner", "shared_leaf"]);
+        let shared = vec!["Owner".to_string(), "shared_leaf".to_string()];
+        let harvest_b = vec![
+            "b".to_string(),
+            "Owner".to_string(),
+            "shared_leaf".to_string(),
+        ];
+        let signature = Signature::new(vec!["self".to_string()], None, None);
+        register_foreign_opaque_method_externals(
+            &registry,
+            &[
+                (
+                    shared.clone(),
+                    signature.clone(),
+                    crate::model::ValueType::Int,
+                    identity_a.clone(),
+                ),
+                (
+                    shared.clone(),
+                    signature.clone(),
+                    crate::model::ValueType::Int,
+                    identity_b.clone(),
+                ),
+                (
+                    harvest_b.clone(),
+                    signature,
+                    crate::model::ValueType::Int,
+                    identity_b.clone(),
+                ),
+            ],
+        );
+        let a_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity_a))
+            .expect("method A identity");
+        let shared_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments(shared))
+            .expect("shared leaf");
+        assert!(std::rc::Rc::ptr_eq(&a_entry, &shared_entry));
+        let keys = a_entry.function_desc.borrow().funcobj_keys.clone();
+        assert!(
+            keys.iter()
+                .all(|k| k.as_slice() != identity_b.segments.as_slice()),
+            "method B must not stamp its identity onto method A's occupant"
+        );
+        let b_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity_b))
+            .expect("method B gets its own entry");
+        assert!(!std::rc::Rc::ptr_eq(&a_entry, &b_entry));
+        let harvest_b_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments(harvest_b))
+            .expect("method B harvest");
+        assert!(std::rc::Rc::ptr_eq(&b_entry, &harvest_b_entry));
     }
 
     /// Residual stub A whose harvest is already a look-inside GraphStore
@@ -29084,7 +29827,7 @@ mod tests {
         .unwrap();
         let ident_entry = registry
             .lookup_registered(&FunctionPathKey::from(&identity))
-            .expect("i64 saturating_mul identity reaches the knowntype stub");
+            .expect("i64 saturating_mul identity has its own entry");
         let knowntype_entry = registry
             .lookup_registered(&FunctionPathKey::from_segments([
                 "core",
@@ -29094,7 +29837,102 @@ mod tests {
                 "saturating_mul",
             ]))
             .expect("int knowntype stub");
-        assert!(std::rc::Rc::ptr_eq(&ident_entry, &knowntype_entry));
+        assert!(
+            !std::rc::Rc::ptr_eq(&ident_entry, &knowntype_entry),
+            "FunDecl identity is its own register_external, not the knowntype stub"
+        );
+        assert!(
+            ident_entry
+                .function_desc
+                .borrow()
+                .funcobj_keys
+                .iter()
+                .any(|k| k.as_slice() == identity.segments.as_slice()),
+            "identity entry records _about_ = i64::saturating_mul"
+        );
+    }
+
+    /// Two FunDecls that rewrite to the same saturating knowntype
+    /// (`specialize.py specialize_argtype`) each get a FunctionEntry
+    /// (`extfunc.py register_external` `_about_ = function`). They may
+    /// share the knowntype signature, not the entry.
+    #[test]
+    fn saturating_mul_sibling_fun_decls_alias_shared_knowntype_stub() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let ident_i32 =
+            crate::parse::CallPath::from_segments(["core", "num", "i32", "saturating_mul"]);
+        let ident_i64 =
+            crate::parse::CallPath::from_segments(["core", "num", "i64", "saturating_mul"]);
+        let harvest = vec![
+            "core".to_string(),
+            "num".to_string(),
+            "<Impl>".to_string(),
+            "saturating_mul".to_string(),
+        ];
+        let harvest_path = crate::parse::CallPath::from_segments(harvest.clone());
+        let registry = std::rc::Rc::new(CallRegistry::new(std::rc::Rc::new(Bookkeeper::new())));
+        populate_call_registry_from_call_graphs(
+            &crate::codewriter::call::GraphStore::default(),
+            &[],
+            &[],
+            &[],
+            &[
+                (
+                    ident_i32.clone(),
+                    harvest_path.clone(),
+                    vec![harvest.clone()],
+                    Some(crate::model::ValueType::Int),
+                ),
+                (
+                    ident_i64.clone(),
+                    harvest_path,
+                    vec![harvest],
+                    Some(crate::model::ValueType::Int),
+                ),
+            ],
+            &registry,
+        )
+        .unwrap();
+        let i32_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&ident_i32))
+            .expect("i32 saturating_mul identity has its own entry");
+        let i64_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&ident_i64))
+            .expect("i64 saturating_mul identity has its own entry");
+        let knowntype_entry = registry
+            .lookup_registered(&FunctionPathKey::from_segments([
+                "core",
+                "num",
+                "<Impl>",
+                "int",
+                "saturating_mul",
+            ]))
+            .expect("int knowntype stub");
+        assert!(
+            !std::rc::Rc::ptr_eq(&i32_entry, &i64_entry)
+                && !std::rc::Rc::ptr_eq(&i32_entry, &knowntype_entry)
+                && !std::rc::Rc::ptr_eq(&i64_entry, &knowntype_entry),
+            "sibling FunDecls each have a FunctionEntry"
+        );
+        assert!(
+            i32_entry
+                .function_desc
+                .borrow()
+                .funcobj_keys
+                .iter()
+                .any(|k| k.as_slice() == ident_i32.segments.as_slice()),
+            "i32 entry records its own identity"
+        );
+        assert!(
+            i64_entry
+                .function_desc
+                .borrow()
+                .funcobj_keys
+                .iter()
+                .any(|k| k.as_slice() == ident_i64.segments.as_slice()),
+            "i64 entry records its own identity"
+        );
     }
 
     #[test]
@@ -29264,6 +30102,7 @@ mod tests {
             decline_reason: "unsupported MIR: atomic load ordering Acquire requires \
                  address-preserving ordered lowering"
                 .into(),
+            identity: None,
         };
         let drop_ptr = DeclinedFunDecl {
             segments: vec![
@@ -29280,6 +30119,7 @@ mod tests {
             result_lltype: LowLevelType::Unsigned,
             has_translatable_body: false,
             decline_reason: keep.decline_reason.clone(),
+            identity: None,
         };
         let drop_other = DeclinedFunDecl {
             segments: vec![
@@ -29291,8 +30131,10 @@ mod tests {
             result_lltype: LowLevelType::Void,
             has_translatable_body: false,
             decline_reason: "declaration-has-no-unstructured-body".into(),
+            identity: None,
         };
-        register_atomic_load_llexternals(&registry, &[keep, drop_ptr, drop_other]);
+        let skipped = register_atomic_load_llexternals(&registry, &[keep, drop_ptr, drop_other]);
+        assert_eq!(skipped, 0, "fresh rows stamp only the created entries");
         let key = FunctionPathKey::from_segments([
             "pyre_object",
             "lowlevel_string",
@@ -29352,6 +30194,55 @@ mod tests {
                 ]))
                 .is_none(),
             "a non-atomic-load decline must not become an external"
+        );
+    }
+
+    /// An occupant already at the accessor path that is not this FunDecl
+    /// is not stamped (`extfunc.py register_external` `_about_ = function`).
+    #[test]
+    fn atomic_load_does_not_stamp_unrelated_occupant() {
+        use crate::translator::rtyper::lltypesystem::module::ll_extaccessor::DeclinedFunDecl;
+        let registry = CallRegistry::new(std::rc::Rc::new(
+            crate::annotator::bookkeeper::Bookkeeper::new(),
+        ));
+        let key = FunctionPathKey::from_segments([
+            "pyre_object",
+            "lowlevel_string",
+            "lowlevel_str_gc_type_id",
+        ]);
+        let occupant = registry.get_or_register(key.clone(), Signature::new(vec![], None, None));
+        occupant.function_desc.borrow_mut().record_funcobj_key(
+            FunctionPathKey::from_segments(["unrelated", "callable"]).shared_path(),
+        );
+        let identity = crate::parse::CallPath::from_segments([
+            "pyre_object",
+            "lowlevel_string",
+            "lowlevel_str_gc_type_id_fun",
+        ]);
+        let keep = DeclinedFunDecl {
+            segments: vec![
+                "pyre_object".into(),
+                "lowlevel_string".into(),
+                "lowlevel_str_gc_type_id".into(),
+            ],
+            arg_lltypes: vec![],
+            result_lltype: LowLevelType::Unsigned,
+            has_translatable_body: false,
+            decline_reason: "unsupported MIR: atomic load ordering Acquire requires \
+                 address-preserving ordered lowering"
+                .into(),
+            identity: Some(identity.clone()),
+        };
+        let skipped = register_atomic_load_llexternals(&registry, &[keep]);
+        assert_eq!(skipped, 1, "unrelated occupant is not stamped");
+        assert!(
+            !occupant
+                .function_desc
+                .borrow()
+                .funcobj_keys
+                .iter()
+                .any(|k| k.as_slice() == identity.segments.as_slice()),
+            "row FunDecl identity must not be stamped on an unrelated occupant"
         );
     }
 
@@ -29630,6 +30521,7 @@ mod tests {
             decline_reason: "unsupported MIR: atomic load ordering Acquire requires \
                  address-preserving ordered lowering"
                 .into(),
+            identity: None,
         }];
         let registry = std::rc::Rc::new(CallRegistry::new(std::rc::Rc::new(
             crate::annotator::bookkeeper::Bookkeeper::new(),

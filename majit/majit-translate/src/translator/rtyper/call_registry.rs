@@ -670,6 +670,62 @@ pub struct CallRegistry {
 /// registry has none for, or `None` when the path names no function object.
 pub type Getdesc = Rc<dyn Fn(&FunctionPathKey) -> Option<Rc<FunctionEntry>>>;
 
+/// A stripped spelling names `occupant` iff it is the same callable
+/// (`bookkeeper.py Bookkeeper.getdesc`: one desc per function object).
+///
+/// GraphKeys known and equal → true; known and unequal → false even
+/// when a spelling is recorded (`record_funcobj_key` also stores the
+/// crate-stripped path). Query GraphKey with no occupant graph binds
+/// only a recorded spelling (R3). Otherwise a recorded spelling or
+/// `local_crate_same_item_path` (`crate::m::f` / `<localcrate>::m::f`
+/// / `m::f` inside that crate). A harvested foreign crate root is not
+/// a local-crate alias.
+pub(crate) fn occupant_is_same_callable(
+    store: Option<&crate::codewriter::call::GraphStore>,
+    query: &FunctionPathKey,
+    occupant: &FunctionEntry,
+    occupant_lookup_key: &FunctionPathKey,
+) -> bool {
+    if let Some(store) = store {
+        let query_gk = store.key_for(&query.to_call_path());
+        let occupant_gk = store.key_for(&occupant.canonical_key.to_call_path());
+        match (query_gk, occupant_gk) {
+            (Some(q), Some(o)) => return q == o,
+            // Query names a GraphStore funcobj; the occupant does not.
+            // Missing occupant graph information is never a hit; only
+            // a recorded spelling binds this pair (R3).
+            (Some(_), None) => return occupant_records_query_spelling(occupant, query),
+            (None, _) => {}
+        }
+    }
+    occupant_records_query_spelling(occupant, query)
+        || local_crate_same_item_path(query, occupant_lookup_key)
+}
+
+fn occupant_records_query_spelling(occupant: &FunctionEntry, query: &FunctionPathKey) -> bool {
+    occupant
+        .function_desc
+        .borrow()
+        .funcobj_keys
+        .iter()
+        .any(|segs| segs.as_slice() == query.segments())
+}
+
+/// Rust path normalization of one item: `crate::m::f` /
+/// `<localcrate>::m::f` / `m::f` inside that crate. A harvested
+/// foreign crate root is not an alias root.
+pub(crate) fn local_crate_same_item_path(
+    query: &FunctionPathKey,
+    occupant_lookup_key: &FunctionPathKey,
+) -> bool {
+    let query_segs = query.segments();
+    let occupant_segs = occupant_lookup_key.segments();
+    if query_segs.len() < 2 || occupant_segs.is_empty() {
+        return false;
+    }
+    crate::local_crates::is_crate_alias_root(&query_segs[0]) && query_segs[1..] == occupant_segs[..]
+}
+
 impl CallRegistry {
     /// Construct an empty registry sharing `bookkeeper`.
     pub fn new(bookkeeper: Rc<Bookkeeper>) -> Self {
@@ -697,6 +753,11 @@ impl CallRegistry {
         *self.graphs.borrow_mut() = Some(store);
     }
 
+    /// GraphStore threaded by [`Self::set_function_graphs`], if any.
+    pub(crate) fn function_graphs(&self) -> Option<crate::codewriter::call::GraphStore> {
+        self.graphs.borrow().clone()
+    }
+
     /// Describe a function object the registry has no entry for through
     /// `getdesc`, on its first lookup.
     pub fn set_getdesc(&self, getdesc: Getdesc) {
@@ -708,12 +769,17 @@ impl CallRegistry {
     /// (`translator.buildflowgraph`). The annotator is complete; no
     /// graph is built after it, so the `getdesc` callback that describes
     /// a declared function object on its first lookup goes too, with the
-    /// graph store it reads.
+    /// graph store it reads. Drop that store as well: `FunctionDesc.cachedgraph`
+    /// owns the graph (`description.py`); a second `GraphStore` Rc
+    /// (`set_function_graphs`) keeps `GraphSlot` handles alive across
+    /// `CallControl::lower_registered_indirect_calls`, so
+    /// `GraphStore::take_graph` `Rc::unwrap_or_clone` copies every body.
     pub fn release_source_graphs(&self) {
         for entry in self.entries.borrow().values() {
             entry.function_desc.borrow().release_source_graph();
         }
         self.getdesc.borrow_mut().take();
+        self.graphs.borrow_mut().take();
     }
 
     /// Mutable access to the two-phase type cache.
@@ -1024,12 +1090,19 @@ impl CallRegistry {
     /// annotates as `SomePBC([getdesc(func)])`
     /// (`bookkeeper.py Bookkeeper.immutablevalue`). `FunctionsPBCRepr`
     /// / `FunctionReprBase.call` emit `indirect_call` with `c_graphs`.
-    pub fn seed_fnptr_field_pbc_attrs(&self, families: &HashMap<(String, String), Vec<CallPath>>) {
+    pub fn seed_fnptr_field_pbc_attrs<V: AsRef<[CallPath]>>(
+        &self,
+        families: &HashMap<(String, String), V>,
+    ) {
         let mut rows: Vec<(String, String, Vec<CallPath>)> = families
             .iter()
-            .filter(|(_, members)| !members.is_empty())
+            .filter(|(_, members)| !members.as_ref().is_empty())
             .map(|((struct_path, field), members)| {
-                (struct_path.clone(), field.clone(), members.clone())
+                (
+                    struct_path.clone(),
+                    field.clone(),
+                    members.as_ref().to_vec(),
+                )
             })
             .collect();
         rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
@@ -1265,14 +1338,17 @@ impl CallRegistry {
         if let Some(entry) = self.lookup_same_callable(key) {
             return Some(entry);
         }
-        // Identity miss: mint a residual instantiation
-        // (`annlowlevel.specialize` / `getfunctionptr`), including the
-        // crate-stripped inst spelling. Not a second occupant probe —
-        // `getdesc` on the stripped key would describe the occupant's
-        // funcobj (`describe_declared_funcobj`).
+        // Identity miss: the stripped path is consulted only when it
+        // names the same callable. `getdesc` / declared `f__inst_*`
+        // keeps precedence (`describe_or_materialize_residual_inst`);
+        // do not mint a template residual on the stripped spelling
+        // ahead of that (`description.py FunctionDesc.cachedgraph`).
         if let Some(stripped) = self.strip_lookup_segments(key.segments()) {
             let stripped_key = key.with_segments(stripped);
-            if let Some(entry) = self.materialize_residual_inst(&stripped_key) {
+            if stripped_key.segments() != key.segments()
+                && self.stripped_names_same_callable(key, &stripped_key)
+                && let Some(entry) = self.describe_or_materialize_residual_inst(&stripped_key)
+            {
                 return Some(entry);
             }
         }
@@ -1281,13 +1357,8 @@ impl CallRegistry {
 
     /// One identity rule for [`Self::lookup`] and [`Self::lookup_existing`].
     ///
-    /// A stripped / prefixed spelling hits an occupant iff it names the
-    /// same callable: occupant's GraphKey vs the query's GraphKey in
-    /// GraphStore (`bookkeeper.py Bookkeeper.getdesc`). Not "is this
-    /// spelling recorded" in `funcobj_keys`.
-    ///
-    /// When the query names no GraphStore callable identity (a host
-    /// spelling), keep main's crate-strip onto the occupant.
+    /// A stripped spelling hits an occupant iff
+    /// [`occupant_is_same_callable`] (`bookkeeper.py Bookkeeper.getdesc`).
     fn lookup_same_callable(&self, key: &FunctionPathKey) -> Option<Rc<FunctionEntry>> {
         if let Some(entry) = self.lookup_registered(key) {
             return Some(entry);
@@ -1298,7 +1369,7 @@ impl CallRegistry {
         }
         let stripped_key = key.with_segments(stripped);
         let occupant = self.lookup_registered(&stripped_key)?;
-        self.strip_occupant_is_query_callable(key, &occupant)
+        self.strip_occupant_is_query_callable(key, &occupant, &stripped_key)
             .then_some(occupant)
     }
 
@@ -1315,29 +1386,26 @@ impl CallRegistry {
         &self,
         query: &FunctionPathKey,
         occupant: &FunctionEntry,
+        occupant_lookup_key: &FunctionPathKey,
     ) -> bool {
         let graphs = self.graphs.borrow();
-        let Some(store) = graphs.as_ref() else {
-            // Query names no GraphStore callable identity: a host
-            // spelling. Main accepted the crate-stripped occupant
-            // (`strip_alias_crate_prefix`).
-            return true;
-        };
-        let query_gk = store.key_for(&query.to_call_path());
-        let occupant_gk = store.key_for(&occupant.canonical_key.to_call_path());
-        match (query_gk, occupant_gk) {
-            (Some(q), Some(o)) => q == o,
-            (None, _) => {
-                // Query is not a GraphStore funcobj. Keep main's strip
-                // of a host spelling onto the occupant.
-                true
-            }
-            (Some(_), None) => {
-                // Query names a GraphStore funcobj; the occupant has no
-                // graph. Distinct callables.
-                false
-            }
+        occupant_is_same_callable(graphs.as_ref(), query, occupant, occupant_lookup_key)
+    }
+
+    /// Stripped spelling names the query callable: an occupant that
+    /// [`occupant_is_same_callable`] accepts, or an unregistered
+    /// stripped path whose prefix is the local crate root of the same
+    /// item (`crate::m::f` / `<localcrate>::m::f` / `m::f`).
+    fn stripped_names_same_callable(
+        &self,
+        query: &FunctionPathKey,
+        stripped_key: &FunctionPathKey,
+    ) -> bool {
+        if let Some(occupant) = self.lookup_registered(stripped_key) {
+            let graphs = self.graphs.borrow();
+            return occupant_is_same_callable(graphs.as_ref(), query, &occupant, stripped_key);
         }
+        local_crate_same_item_path(query, stripped_key)
     }
 
     /// A declared `leaf__inst_*` funcobj (`FunctionDesc.cachedgraph`)
@@ -1444,6 +1512,28 @@ impl CallRegistry {
         }
         let canonical = self.aliases.borrow().get(key).cloned()?;
         self.entries.borrow().get(&canonical).cloned()
+    }
+
+    /// Already-registered GraphStore alias of `key`'s funcobj, if any.
+    /// `Bookkeeper.getdesc(pyobj)`: every spelling of one GraphKey is
+    /// one FunctionDesc. [`GraphStore::alias_paths`] is that set.
+    /// Reuse only when the occupant is the same callable
+    /// ([`occupant_is_same_callable`]).
+    pub(crate) fn existing_graphstore_registered(
+        &self,
+        key: &FunctionPathKey,
+    ) -> Option<Rc<FunctionEntry>> {
+        let graphs = self.graphs.borrow();
+        let store = graphs.as_ref()?;
+        for alias in store.alias_paths(&key.to_call_path()) {
+            let alias_key = FunctionPathKey::from(&alias);
+            if let Some(entry) = self.lookup_registered(&alias_key)
+                && occupant_is_same_callable(Some(store), key, &entry, &alias_key)
+            {
+                return Some(entry);
+            }
+        }
+        None
     }
 
     /// The already-started session pair, without creating one.
@@ -1698,6 +1788,32 @@ impl CallRegistry {
                 .borrow_mut()
                 .record_funcobj_key(key.shared_path());
             return existing.clone();
+        }
+        // GraphStore aliases of one GraphKey are one funcobj
+        // (`bookkeeper.py Bookkeeper.getdesc`). Harvest then Type-split
+        // of the same GraphKey must reuse that FunctionDesc rather than
+        // mint a second row.
+        if let Some(existing) = self.existing_graphstore_registered(&key) {
+            assert_eq!(
+                existing.function_desc.borrow().signature,
+                signature,
+                "CallRegistry.get_or_register: conflicting signatures for \
+                 FunctionPath {:?} — upstream description.py:205 \
+                 FunctionDesc.__init__ binds the signature to the underlying \
+                 Python function object once at creation time, so a single \
+                 callable cannot legally project to two distinct signatures.",
+                key.segments(),
+            );
+            if let Some(canonical) = self.canonical_key_of(&existing)
+                && canonical != key
+            {
+                self.alias(key.clone(), &canonical);
+            }
+            existing
+                .function_desc
+                .borrow_mut()
+                .record_funcobj_key(key.shared_path());
+            return existing;
         }
         // `annlowlevel.specialize` / `getfunctionptr` name residual
         // instantiations `leaf__inst_<types>`. `lookup_registered` does
@@ -2144,6 +2260,48 @@ mod tests {
         );
     }
 
+    /// GraphStore spelling `s` of function A, registry occupant B at `s`:
+    /// registering A does not reuse B (`Bookkeeper.getdesc`).
+    #[test]
+    fn existing_graphstore_registered_does_not_reuse_unrelated_occupant() {
+        let bk = Rc::new(Bookkeeper::new());
+        let registry = CallRegistry::new(bk);
+        let a_path = crate::parse::CallPath::from_segments(["mod", "a"]);
+        let s_path = crate::parse::CallPath::from_segments(["mod", "s"]);
+        let b_key = FunctionPathKey::from_segments(["mod", "b"]);
+        let s_key = FunctionPathKey::from(&s_path);
+        let a_key = FunctionPathKey::from(&a_path);
+        let b = registry.get_or_register(b_key.clone(), signature(&["x"]));
+        registry.alias(s_key.clone(), &b_key);
+        let mut store = crate::codewriter::call::GraphStore::default();
+        store.insert(
+            a_path.clone(),
+            crate::model::FunctionGraph::new("a").with_funcobj_identity("mod::a"),
+        );
+        store.share_path(s_path, &a_path);
+        registry.set_function_graphs(store);
+        assert!(
+            Rc::ptr_eq(
+                &b,
+                &registry
+                    .lookup_registered(&s_key)
+                    .expect("B occupies spelling s")
+            ),
+            "s looks up B"
+        );
+        let a = registry.get_or_register(a_key.clone(), signature(&["x"]));
+        assert!(
+            !Rc::ptr_eq(&a, &b),
+            "registering A must not reuse unrelated B at GraphStore spelling s"
+        );
+        assert!(Rc::ptr_eq(
+            &a,
+            &registry
+                .lookup_registered(&a_key)
+                .expect("A has its own entry")
+        ));
+    }
+
     /// `mod::f` is callable X, `crate::mod::f` is FunDecl Y's identity:
     /// both lookups miss X (`Bookkeeper.getdesc`).
     #[test]
@@ -2376,6 +2534,17 @@ mod tests {
         fields.note_foreign_body_callable("core", "num::<Impl>::div_ceil");
         bk.set_struct_fields(Rc::new(fields));
         let registry = CallRegistry::new(bk);
+        let occupant_path = crate::parse::CallPath::from_segments(["num", "<Impl>", "div_ceil"]);
+        let query_path =
+            crate::parse::CallPath::from_segments(["core", "num", "<Impl>", "div_ceil"]);
+        let mut store = crate::codewriter::call::GraphStore::default();
+        store.insert(
+            occupant_path.clone(),
+            crate::model::FunctionGraph::new("div_ceil")
+                .with_funcobj_identity("num::<Impl>::div_ceil"),
+        );
+        store.share_path(query_path.clone(), &occupant_path);
+        registry.set_function_graphs(store);
         let registered = registry.get_or_register(
             FunctionPathKey::from_segments(["num", "<Impl>", "div_ceil"]),
             signature(&["self", "rhs"]),
@@ -2389,6 +2558,226 @@ mod tests {
             Rc::ptr_eq(&registered, &crate_hit),
             "stripped lookup must return the same FunctionEntry"
         );
+    }
+
+    /// Harvested foreign crate root is not a local-crate DefPath
+    /// alias (`bookkeeper.py Bookkeeper.getdesc`). Missing GraphStore
+    /// and an unrecorded identity are not a hit.
+    #[test]
+    fn lookup_stripped_harvested_foreign_prefix_misses_without_identity() {
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.note_foreign_body_callable("core", "num::<Impl>::div_ceil");
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
+        let _occupant = registry.get_or_register(
+            FunctionPathKey::from_segments(["num", "<Impl>", "div_ceil"]),
+            signature(&["self", "rhs"]),
+        );
+        assert!(
+            registry
+                .lookup_existing(&FunctionPathKey::from_segments([
+                    "core", "num", "<Impl>", "div_ceil",
+                ]))
+                .is_none(),
+            "harvested foreign strip without GraphKey or recorded identity must miss"
+        );
+        assert!(
+            registry
+                .lookup(&FunctionPathKey::from_segments([
+                    "core", "num", "<Impl>", "div_ceil",
+                ]))
+                .is_none(),
+            "lookup must use the same identity rule as lookup_existing"
+        );
+    }
+
+    /// Declared `f__inst_*` from `getdesc` wins over cloning the
+    /// template on a crate-stripped inst spelling
+    /// (`describe_or_materialize_residual_inst`).
+    #[test]
+    fn lookup_declared_inst_wins_over_stripped_residual_template() {
+        crate::local_crates::with_local_crate_root("c", || {
+            let bk = Rc::new(Bookkeeper::new());
+            let registry = CallRegistry::new(bk);
+            let template_sig = signature(&["x"]);
+            let _template = registry.get_or_register(
+                FunctionPathKey::from_segments(["mod", "f"]),
+                template_sig.clone(),
+            );
+            let declared = registry.get_or_register(
+                FunctionPathKey::from_segments(["declared", "f__inst_i64"]),
+                template_sig,
+            );
+            let occupant = declared.clone();
+            registry.set_getdesc(Rc::new(move |key| {
+                (key.segments() == ["mod".to_string(), "f__inst_i64".to_string()].as_slice())
+                    .then(|| occupant.clone())
+            }));
+            let looked = registry
+                .lookup(&FunctionPathKey::from_segments(["c", "mod", "f__inst_i64"]))
+                .expect("declared inst must win over a template residual");
+            assert!(
+                Rc::ptr_eq(&declared, &looked),
+                "getdesc declared f__inst_* keeps precedence on the stripped path"
+            );
+        });
+    }
+
+    /// Two callables whose crate-stripped spellings collide and whose
+    /// GraphKeys differ are not the same funcobj (`Bookkeeper.getdesc`).
+    #[test]
+    fn occupant_is_same_callable_rejects_stripped_spelling_when_graphkeys_differ() {
+        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
+            crate::local_crates::with_local_crate_root("pyre_module", || {
+                let bk = Rc::new(Bookkeeper::new());
+                let registry = CallRegistry::new(bk);
+                let interp_path =
+                    crate::parse::CallPath::from_segments(["pyre_interpreter", "module", "x", "f"]);
+                let module_path =
+                    crate::parse::CallPath::from_segments(["pyre_module", "module", "x", "f"]);
+                let stripped = crate::parse::CallPath::from_segments(["module", "x", "f"]);
+                let interp_key = FunctionPathKey::from(&interp_path);
+                let module_key = FunctionPathKey::from(&module_path);
+                let stripped_key = FunctionPathKey::from(&stripped);
+                let interp = registry.get_or_register(interp_key.clone(), signature(&["x"]));
+                let module = registry.get_or_register(module_key.clone(), signature(&["x"]));
+                let mut store = crate::codewriter::call::GraphStore::default();
+                store.insert(
+                    interp_path.clone(),
+                    crate::model::FunctionGraph::new("f")
+                        .with_funcobj_identity("pyre_interpreter::module::x::f"),
+                );
+                store.insert(
+                    module_path.clone(),
+                    crate::model::FunctionGraph::new("f")
+                        .with_funcobj_identity("pyre_module::module::x::f"),
+                );
+                store.share_path(stripped.clone(), &module_path);
+                assert_ne!(
+                    store.key_for(&interp_path),
+                    store.key_for(&module_path),
+                    "fixture GraphKeys must differ"
+                );
+                assert_eq!(
+                    store.key_for(&stripped),
+                    store.key_for(&module_path),
+                    "stripped spelling names the pyre_module funcobj"
+                );
+                assert!(
+                    !occupant_is_same_callable(Some(&store), &stripped_key, &interp, &interp_key),
+                    "recorded crate-stripped spelling must not override unequal GraphKeys"
+                );
+                assert!(
+                    !occupant_is_same_callable(Some(&store), &interp_key, &module, &module_key),
+                    "unequal GraphKeys are distinct callables"
+                );
+                assert!(
+                    occupant_is_same_callable(Some(&store), &stripped_key, &module, &module_key),
+                    "stripped spelling of the matching GraphKey is that callable"
+                );
+            });
+        });
+    }
+
+    /// Occupant records the query identity; query has a GraphKey,
+    /// occupant does not. `(Some, None)` with recorded identity is a hit.
+    #[test]
+    fn lookup_stripped_occupant_records_identity_without_occupant_graphkey() {
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.note_foreign_body_callable("core", "num::<Impl>::div_ceil");
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
+        let query_path =
+            crate::parse::CallPath::from_segments(["core", "num", "<Impl>", "div_ceil"]);
+        let mut store = crate::codewriter::call::GraphStore::default();
+        store.insert(
+            query_path.clone(),
+            crate::model::FunctionGraph::new("div_ceil")
+                .with_funcobj_identity("core::num::<Impl>::div_ceil"),
+        );
+        registry.set_function_graphs(store);
+        let occupant = registry.get_or_register(
+            FunctionPathKey::from_segments(["num", "<Impl>", "div_ceil"]),
+            signature(&["self", "rhs"]),
+        );
+        occupant
+            .function_desc
+            .borrow_mut()
+            .record_funcobj_key(FunctionPathKey::from(&query_path).shared_path());
+        let looked = registry
+            .lookup(&FunctionPathKey::from(&query_path))
+            .expect("recorded identity hits the graphless occupant");
+        assert!(
+            Rc::ptr_eq(&occupant, &looked),
+            "occupant that records the query identity is that callable"
+        );
+    }
+
+    /// `pyre_interpreter::pycode::f` and `pycode::f` are one DefPath
+    /// (`bookkeeper.py Bookkeeper.getdesc`). GraphStore holds the
+    /// stripped spelling; the crate prefix is a lookup alias.
+    #[test]
+    fn lookup_stripped_local_crate_hits_graphstore_stripped_occupant() {
+        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
+            let bk = Rc::new(Bookkeeper::new());
+            let registry = CallRegistry::new(bk);
+            let stripped =
+                crate::parse::CallPath::from_segments(["pycode", "w_code_firstlineno_raw"]);
+            let query = crate::parse::CallPath::from_segments([
+                "pyre_interpreter",
+                "pycode",
+                "w_code_firstlineno_raw",
+            ]);
+            let mut store = crate::codewriter::call::GraphStore::default();
+            store.insert(
+                stripped.clone(),
+                crate::model::FunctionGraph::new("w_code_firstlineno_raw"),
+            );
+            registry.set_function_graphs(store);
+            let occupant =
+                registry.get_or_register(FunctionPathKey::from(&stripped), signature(&["w_code"]));
+            let looked = registry
+                .lookup(&FunctionPathKey::from(&query))
+                .expect("local crate DefPath names the GraphStore occupant");
+            assert!(
+                Rc::ptr_eq(&occupant, &looked),
+                "crate-prefixed query is the same callable as the stripped graph"
+            );
+        });
+    }
+
+    /// `(Some, None)` without a recorded identity is not a local-crate
+    /// DefPath hit (`bookkeeper.py Bookkeeper.getdesc`).
+    #[test]
+    fn lookup_stripped_local_crate_misses_graphless_occupant_without_recorded_identity() {
+        crate::local_crates::with_local_crate_root("c", || {
+            let bk = Rc::new(Bookkeeper::new());
+            let registry = CallRegistry::new(bk);
+            let query_path = crate::parse::CallPath::from_segments(["c", "mod", "f"]);
+            let mut store = crate::codewriter::call::GraphStore::default();
+            store.insert(
+                query_path.clone(),
+                crate::model::FunctionGraph::new("f").with_funcobj_identity("c::mod::f"),
+            );
+            registry.set_function_graphs(store);
+            let occupant = registry.get_or_register(
+                FunctionPathKey::from_segments(["mod", "f"]),
+                signature(&["x"]),
+            );
+            let query = FunctionPathKey::from(&query_path);
+            assert!(
+                registry.lookup_existing(&query).is_none(),
+                "graphless occupant without recorded identity must miss"
+            );
+            if let Some(looked) = registry.lookup(&query) {
+                assert!(
+                    !Rc::ptr_eq(&occupant, &looked),
+                    "lookup must not return the graphless occupant"
+                );
+            }
+        });
     }
 
     #[test]

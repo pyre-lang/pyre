@@ -1178,6 +1178,39 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
 
+        // `v.extend_from_slice(window)` onto a CHAR list is `rlist.py`
+        // `ll_extend_with_str`: grow the dest and `ll_setitem_fast` from
+        // the CCHARP items. A pair-ABI splice would residualize the
+        // three words; intercept before that, the same place
+        // `<[u8]>::to_vec` of a window becomes `ll_charpsize2uintlist`.
+        if let CallFunc::Regular(reg) = &call.func
+            && args.len() == 2
+            && regular_call_name_path(reg, self.llbc).as_deref()
+                == Some("alloc::vec::<Impl>::extend_from_slice")
+            && first_arg_ty
+                .as_ref()
+                .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+        {
+            let src_is_window = second_arg_ty.as_ref().is_some_and(|ty| {
+                tyref_is_u8_window(ty, self.llbc) || tyref_is_mut_u8_slice(ty, self.llbc)
+            });
+            if src_is_window
+                && let Some(src_len) = pair_lens
+                    .iter()
+                    .find(|(at, _)| *at == 1)
+                    .map(|(_, len)| len.clone())
+                    .or_else(|| self.window_len_companion(&args[1]))
+            {
+                self.emit_ll_extend_with_charp(mir_bb, args[0].clone(), args[1].clone(), src_len);
+                let bb_id = self.emit_bb(mir_bb);
+                self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+                let target_bb = self.block_id[target];
+                let link_args = self.edge_args(mir_bb, target)?;
+                self.graph.set_goto(bb_id, target_bb, link_args);
+                return Ok(());
+            }
+        }
+
         let op_kind = match (class, call.func) {
             (CallClass::Direct | CallClass::Trait, CallFunc::Regular(_))
                 if let Some(kind) = vec_extend_kind =>
@@ -6302,6 +6335,25 @@ impl<'a> Lowering<'a> {
                 {
                     args[1] = self.emit_ll_str_to_u8_list(bb_id, args[1].clone());
                 }
+                // `v.extend_from_slice(s)` of a `Vec<u8>` source onto a CHAR
+                // list stays `list.extend` (`rtype_method_extend`). A window
+                // source is `rlist.py` `ll_extend_with_str` at the FunDecl
+                // intercept (`alloc::vec::<Impl>::extend_from_slice`): this
+                // Direct Regular arm is not reached when the FunDecl spells
+                // `&[u8]` (`pair_lens` takes the pair-ABI splice) or when
+                // the intercept already returned.
+                let mut extend_window_to_list = false;
+                if args.len() == 2
+                    && segments.last().map(String::as_str) == Some("extend_from_slice")
+                    && first_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+                    && second_arg_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc))
+                {
+                    extend_window_to_list = true;
+                }
                 // `<[T]>::to_vec(slice)` copies the slice into an owned Vec —
                 // the RPython `list(slice)` builtin, whose `rtype_bltn_list`
                 // (`rlist.py`) `gendirectcall`s `ll_copy`. Retarget the
@@ -6319,7 +6371,7 @@ impl<'a> Lowering<'a> {
                 {
                     (vec!["list".to_string()], None)
                 } else if args.len() == 2
-                    && second_arg_is_string_byte_view
+                    && (second_arg_is_string_byte_view || extend_window_to_list)
                     && segments.last().map(String::as_str) == Some("extend_from_slice")
                 {
                     (
@@ -6487,6 +6539,12 @@ impl<'a> Lowering<'a> {
                         self.graph.set_goto(bb_id, target_bb, link_args);
                         return Ok(());
                     }
+                    // `u8` is not a pair item (`raw_ptr_one_word_item_kind`
+                    // is None). Inlined `copy_from_slice` of a window is
+                    // lowered in `views.rs` when the call is still
+                    // `slice::copy_from_slice`. A raw `*u8` / usize
+                    // `copy_nonoverlapping` (`copy_longdouble`, cffi
+                    // `raw_read_u8`) stays HOST_ENV.
                 }
                 // A `Vec` of one-word items is the raw header `RustVecRepr`
                 // lowers; its constructors, `push`, and `as_ptr` /
@@ -7853,7 +7911,7 @@ impl<'a> Lowering<'a> {
                     OpKind::IndirectCall {
                         funcptr,
                         args,
-                        graphs: Some(graphs),
+                        graphs: Some(graphs.into()),
                         family_key: None,
                         result_ty,
                     }
@@ -7878,7 +7936,7 @@ impl<'a> Lowering<'a> {
                 } else if let Some(family) = fn_ptr_family {
                     let funcptr = self.resolve_operand(mir_bb, dyn_operand)?;
                     let graphs = match family {
-                        FnPtrFamily::BuiltinWrapper => Some(Vec::new()),
+                        FnPtrFamily::BuiltinWrapper => Some(Vec::new().into()),
                         FnPtrFamily::Unknown => None,
                     };
                     OpKind::IndirectCall {
@@ -9329,6 +9387,8 @@ impl<'a> Lowering<'a> {
             && args.len() == 2
             && let Some(find_kind) =
                 crate::front::iter_adapter::is_iterator_find_or_position_target(target)
+            // Counted position sites below retain their exact Option layouts.
+            && find_kind == crate::front::iter_adapter::IteratorFindKind::Find
             && let Some((option_owner, some_owner, dest_payload_ty)) =
                 self.resolve_option_consumer_owners(&call.dest.ty)
             && let Some(recv_ty) = first_arg_ty.as_ref()
@@ -9382,6 +9442,73 @@ impl<'a> Lowering<'a> {
                         niche_null_cast: self.option_niche_null_cast(&call.dest.ty),
                         payload_narrow_root,
                     });
+            }
+        }
+        // Capture `Iterator::position(it, f)` at the construction site,
+        // where the closure env is a concrete ADT.  The default body is
+        // polymorphic (Charon does not monomorphise per iterator item);
+        // `mergeinputargs` would union the index `r_uint` with the item
+        // (`ProfilerEntry`).  A miss — dest not `Option<usize>`, or env
+        // that does not resolve to a closure ADT — leaves the residual.
+        if let OpKind::Call { target, args, .. } = &op_kind
+            && args.len() == 2
+            && crate::front::iter_adapter::is_iterator_position_target(target)
+            && let Some(pred_ty) = second_arg_ty.as_ref()
+            && let Some(env_def_id) = self
+                .tyref_adt_def_id(pred_ty)
+                .or_else(|| self.tyref_ref_adt_def_id(pred_ty))
+            && let Some(env_td) = self.llbc.type_by_id(env_def_id)
+            && type_decl_is_closure_env(env_td)
+        {
+            let dest_ty = if crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc) {
+                &call.dest.ty
+            } else {
+                dest_class_ty
+            };
+            if let Some((option_owner, some_owner, index_ty)) =
+                self.resolve_option_dest_owners(dest_ty)
+                && matches!(index_ty, ValueType::Int | ValueType::Unsigned)
+                && let Some(recv_ty) = first_arg_ty.as_ref()
+            {
+                let call_once_owner = closure_env_call_once_owner(env_td);
+                if !call_once_owner.is_empty() {
+                    let iter_ty = match self.tyref_peel_ref_to_pointee(recv_ty) {
+                        Some(ty) => ty,
+                        None => recv_ty.clone(),
+                    };
+                    let item_tyref = self
+                        .tyref_adt_type_arg(&iter_ty, 0)
+                        .unwrap_or_else(|| clone_tyref(&iter_ty));
+                    let payload_ty = tyref_to_value_type_with(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
+                    let payload_class_root = enum_payload_instance_class_root(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                    );
+                    let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                    self.iterator_position_sites.push(
+                        crate::front::iter_adapter::IteratorPositionSite {
+                            result_var: result_var.clone(),
+                            call_once_owner,
+                            payload_ty: payload_ty.clone(),
+                            payload_class_root,
+                            args_tuple_suffix,
+                            inner_item_ty: payload_ty,
+                            option_owner,
+                            some_owner,
+                            index_ty,
+                            some_vsid: self.stamp_variant_vsid(dest_ty, "Some"),
+                            none_vsid: self.stamp_variant_vsid(dest_ty, "None"),
+                        },
+                    );
+                }
             }
         }
         // Transparent std wrappers (`Cell::{new,get}`, `Atomic*::new`,
