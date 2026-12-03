@@ -13751,6 +13751,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // at the portal `jit_merge_point`, past the startblock `ref_copy`s
     // that would read unbound r0. Seed the Int greens
     // `[next_instr=0, is_being_profiled=0]` the merge lists (`gi`).
+    // The `**kwargs` dict build above can minor-collect; read the callee
+    // code back from its shadow slot.
+    w_code = pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const ();
     let inline_merge_pc = crate::state::pyjitcode_for_code(w_code).and_then(|pjc| {
         crate::trace::static_entry_merge_point(body.code, pjc.loop_scan(), 0).map(|op| op.pc)
     });
@@ -14664,6 +14667,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                         }
                         _ => None,
                     });
+            // The callee frame setup and sub-walk allocate; the shadow slot
+            // holds the forwarded code.
+            let w_code = pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const ();
             let w_code_pin = residual_call::owner_root_if_gc(w_code as usize);
             let resolved_tail = ResolvedCallTailState {
                 dst_bank,
