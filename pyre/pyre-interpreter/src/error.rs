@@ -1423,17 +1423,26 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             return exc_object;
         }
         // Un-normalized carrier: `error.py OperationError.setup(w_type)`
-        // with `_w_value is None`. `OperationError.get_w_value` does not
-        // instantiate; `OperationError.normalize_exception` does `Class()`
-        // when the value is read. The residual ABI still needs a
-        // `W_BaseException`, so this is `objspace.py allocate_instance` as
-        // malloc + setfield (`w_exception_setup_empty`).
+        // with `_w_value is None`. `OperationError.normalize_exception`
+        // does `Class()` when the value is read. The empty shell stands
+        // in only where that call is unobservable: `w_type` is the
+        // canonical builtin class for `kind` (getfield + `@jit.elidable`
+        // `lookup_exc_class_for_kind` + ptr_eq). A user class, or a
+        // carrier whose class is not that identity, goes through
+        // `normalize_exception` / `objspace.py allocate_instance`
+        // (`user_setup`, finalizer registration).
         if exc_object.is_null()
             && (*err).message.is_null()
             && (*err).fmt_valuefmt_len == 0
             && !(*err).w_type.is_null()
         {
-            return pyerror_to_exc_object_unnormalized(err);
+            let w_type = (*err).w_type;
+            let canonical = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                kind_to_exc_kind((*err).kind),
+            );
+            if std::ptr::eq(w_type, canonical) {
+                return pyerror_to_exc_object_unnormalized(err);
+            }
         }
         pyerror_to_exc_object_materialize(err)
     }

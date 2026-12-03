@@ -1952,118 +1952,38 @@ pub(crate) fn level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
 ) -> bool {
-    // `run` (`blackhole.py`) takes one arm of `goto_if_not*`. After an
-    // executed CALL (`execute_varargs` / `make_result_of_lastop` in
-    // `pyjitpl.py`) the standing result is the taken arm: `shortcut_next`
-    // (`typedef.py use_special_method_shortcut`) returns into `ref_return`,
-    // and scanning the raise arm treats `shortcut_fallback_next` as
-    // `may_stop`, refuses the latch, and re-enters `generator.py`
-    // `_send_ex`. A mid-body abort still has both arms ahead, so the CFG
-    // `may_stop` scan is the one that keeps pickle / kwargs from latching
-    // into an unresolved residual.
-    if frame_resume_after_executed_call(frame) {
-        match must_execute_pcs(frame) {
-            Some(starts) => frame
-                .jitcode
-                .blackhole_may_reject_unresolved_call_at(&starts),
-            None => frame.jitcode.blackhole_may_reject_unresolved_call(),
-        }
-    } else {
-        codeless_level_may_stop_cfg(frame, in_flight_callee_may_raise)
-    }
+    // `BlackholeInterpreter.run` (`blackhole.py` `_run_forever` /
+    // `_resume_mainloop`) dispatches CFG successors from the resume pc,
+    // including both arms of `goto_if_not*` / `switch`. After an
+    // executed CALL, `blackhole_scan_root_pcs` starts at `pc` so that
+    // CALL is not re-dispatched; `catch_predecessor_is_reachable` then
+    // skips only that call's landing catch.
+    codeless_level_may_stop_cfg(frame, in_flight_callee_may_raise)
 }
 
-/// Resume is the success `-live-` after a CALL that already ran.
-///
-/// The walker's own `MIFrame` keeps `last_opcode_position` at that CALL
-/// (`pyjitpl.py` `execute_varargs` / `make_result_of_lastop`). Abort
-/// handoff mints a fresh frame through `take_standalone_frame` /
-/// `MIFrame.setup`, which seats `last_opcode_position` at `pc`, so the
-/// CALL is no longer sitting in that field. `handle_exception_in_frame`
-/// (`blackhole.py`) still names the same startpoint: skip one `-live-`
-/// and read `catch_exception`. `shortcut_next`
-/// (`typedef.py use_special_method_shortcut`) resumes there after
-/// `generator.py` `_send_ex`; a CFG scan of the catch arm treats
-/// `shortcut_fallback_next` as `may_stop` and re-enters `_send_ex`.
-fn frame_resume_after_executed_call(frame: &majit_metainterp::MIFrame) -> bool {
-    let pc = frame.pc;
-    let lastop = frame.last_opcode_position;
-    if lastop != pc {
-        return decode_op_at(&frame.jitcode.code, lastop).is_some_and(|op| {
-            (op.opname.starts_with("inline_call") || op.opname.starts_with("residual_call"))
-                && op.next_pc == pc
-        });
-    }
-    let code = frame.jitcode.code.as_slice();
-    decode_op_at(code, pc).is_some_and(|op| {
-        op.opname == "live"
-            && decode_op_at(code, op.next_pc).is_some_and(|next| next.opname == "catch_exception")
-    })
-}
-
-/// Instruction starts `BlackholeInterpreter.run` must dispatch from `pc`
-/// before the first branch. `bhimpl_catch_exception` is a no-op and
-/// falls through; `goto_if_not*` / `switch` end the walk.
-fn must_execute_pcs(frame: &majit_metainterp::MIFrame) -> Option<Vec<usize>> {
-    let code = frame.jitcode.code.as_slice();
-    let mut pcs = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut pc = frame.pc;
-    loop {
-        if pc >= code.len() || !seen.insert(pc) {
-            return Some(pcs);
-        }
-        let op = decode_op_at(code, pc)?;
-        pcs.push(pc);
-        if op.opname.starts_with("goto_if_not") || op.opname == "switch" {
-            return Some(pcs);
-        }
-        if matches!(
-            op.opname,
-            "int_return"
-                | "ref_return"
-                | "float_return"
-                | "void_return"
-                | "raise"
-                | "reraise"
-                | "abort"
-                | "abort_permanent"
-        ) {
-            return Some(pcs);
-        }
-        if op.opname == "goto" {
-            if code.len() < pc + 1 + majit_jitcode::jitcode::LABEL_OPERAND_SIZE {
-                return None;
-            }
-            pc = majit_jitcode::jitcode::read_label_at(code, pc + 1);
-            continue;
-        }
-        pc = op.next_pc;
-    }
-}
-
-/// Ancestor helpers, outermost first, may stop the blackhole on the
-/// success path `run` actually takes.
-///
-/// `convert_and_run_from_pyjitpl` (`blackhole.py`) with
-/// `raising_exception=False` starts `_run_forever` / `_resume_mainloop`
-/// with a NULL exception, so a paused caller's landing catch is not
-/// entered at convert. `handle_exception_in_frame` follows it only if a
-/// later op raises. `in_flight_callee_may_raise` would still pull in
-/// that catch (`blackhole_resume_reachable_starts`), and a catch-path
-/// `new` plus symbolic residual in `shortcut_next`
-/// (`typedef.py use_special_method_shortcut`) then looks like `may_stop`.
-/// The already-latched innermost continues; a yield from
-/// `generator.py` `_send_ex` returns on the success path
-/// (`pyjitpl.py` `execute_varargs` / `make_result_of_lastop`).
+/// Ancestor helpers, outermost first, may stop the blackhole. The already
+/// latched innermost level is the in-flight callee of the last helper.
+/// `_resume_mainloop` (`blackhole.py`) returns a newly raised exception
+/// to `_run_forever`, which delivers it into the caller's landing catch
+/// (`handle_exception_in_frame`).
 pub(crate) fn spliced_helpers_may_stop_blackhole(helpers: &[AbortHandoffFrame]) -> bool {
-    // Splice parents sit at a CALL live, but convert does not deliver
-    // into their catch (`raising_exception=False`). The CFG remaining
-    // scan is the one that refuses a helper whose other `goto_if_not*`
-    // arm still reaches an unresolved residual (`save_long` / kwargs).
-    helpers
-        .iter()
-        .any(|helper| codeless_level_may_stop_cfg(&helper.miframe, false))
+    if helpers.is_empty() {
+        return false;
+    }
+    let mut deeper_may_raise = FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|latched| latched.framestack.frames.last())
+            .map(|frame| level_may_raise(frame, false))
+            .unwrap_or(true)
+    });
+    for helper in helpers.iter().rev() {
+        if level_may_stop_blackhole(&helper.miframe, deeper_may_raise) {
+            return true;
+        }
+        deeper_may_raise = level_may_raise(&helper.miframe, deeper_may_raise);
+    }
+    false
 }
 
 fn codeless_level_may_stop_cfg(
@@ -2354,10 +2274,11 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
     }
 
     // Innermost first: every non-innermost level has an in-flight callee in
-    // this image. `_resume_mainloop` can deliver that callee's exception to
-    // the landing `catch_exception`. Index 0 is the root: a bail there
-    // resumes at its own stamped coordinate, so it is not a replay. Every
-    // deeper level, Python or MAX, is a `BailToInterpreter` hole.
+    // this image. `_resume_mainloop` (`blackhole.py`) can deliver that
+    // callee's exception to the landing `catch_exception`. Index 0 is the
+    // root: a bail there resumes at its own stamped coordinate, so it is not
+    // a replay. Every deeper level, Python or MAX, is a `BailToInterpreter`
+    // hole.
     let mut deeper_may_raise = false;
     for (index, frame) in framestack.frames.iter().enumerate().rev() {
         let Ok(jitcode_index) = i32::try_from(frame.jitcode.index()) else {

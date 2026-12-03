@@ -448,4 +448,55 @@ zip_user_iter_hot()
 zip_strict_mismatch_hot()
 zip_raising_next_hot()
 
+
+import itertools
+
+
+class ZipNextOverride(zip):
+    def __next__(self):
+        return 99
+
+
+class MapNextOverride(map):
+    def __next__(self):
+        return 99
+
+
+class FilterNextOverride(filter):
+    def __next__(self):
+        return 99
+
+
+class RepeatNextOverride(itertools.repeat):
+    def __next__(self):
+        return 99
+
+
+def zsub_once():
+    z = ZipNextOverride([1, 2, 3])
+    assert [next(z) for _ in range(3)] == [99, 99, 99]
+    assert next(iter(ZipNextOverride([1]))) == 99
+    m = MapNextOverride(lambda x: x, [1, 2, 3])
+    assert [next(m) for _ in range(3)] == [99, 99, 99]
+    f = FilterNextOverride(lambda x: True, [1, 2, 3])
+    assert [next(f) for _ in range(3)] == [99, 99, 99]
+    r = RepeatNextOverride(1)
+    assert [next(r) for _ in range(3)] == [99, 99, 99]
+
+
+def zsub_hot():
+    for _ in range(3000):
+        z = ZipNextOverride([1, 2, 3])
+        assert [next(z) for _ in range(3)] == [99, 99, 99]
+        m = MapNextOverride(lambda x: x, [1, 2, 3])
+        assert [next(m) for _ in range(3)] == [99, 99, 99]
+        f = FilterNextOverride(lambda x: True, [1, 2, 3])
+        assert [next(f) for _ in range(3)] == [99, 99, 99]
+        r = RepeatNextOverride(1)
+        assert next(r) == 99
+
+
+zsub_once()
+zsub_hot()
+
 print("OK")

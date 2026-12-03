@@ -1349,7 +1349,24 @@ pub(crate) fn walker_inline_guard_resumes_in_callee<Sym: WalkSym>(
          (n_parents={n_parents} n_callees={n_callees}); every admitted \
          inline records its caller (`pyjitpl.py` `capture_resumedata`)"
     );
-    complete
+    if complete {
+        return true;
+    }
+    // Driver-portal `perform_call` (`pyjitpl.py` `_opimpl_recursive_call`
+    // / `newframe`): the portal jitcode is not a user `PyCode`, so
+    // `w_code == 0` and the Python-callee census above skips it.
+    // `capture_resumedata` still numbers that MIFrame plus the paused
+    // callers `setup_call` left on `framestack`. `inline_callee_consts`
+    // is the portal jitcode this walk executes.
+    if !ctx.fbw_mode.transparent_helper_subwalk
+        && ctx.inline_callee_consts.is_some()
+        && session
+            .last_inline()
+            .is_some_and(|frame| !frame.parents.is_empty())
+    {
+        return true;
+    }
+    false
 }
 
 /// `pyopcode.py dispatch_bytecode`: `self.last_instr = intmask(next_instr)`
@@ -5763,6 +5780,10 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     // FOR_ITER). A non-carrier tracing abort still runs past those
     // guards, so SuccessRemaining keeps a residual after a `goto_if`
     // as a trailing blocker (`kwargs_dict_abort_resumes_at_the_call`).
+    // `operation_error_match_stop_iteration_mro` is a native
+    // `bhimpl_inline_call_*` (`jit_fnaddr.rs` `cpa1!`), so both
+    // `goto_if_not` arms of `zip_two_tuple_first_stopped` stay
+    // blocker-free without narrowing this scan to the taken arm.
     for (i, (frame, helper_entry_array_len)) in helper_section_pairs.iter().enumerate() {
         match frame.resume_marker_jit_pc {
             Some(pc) => {
