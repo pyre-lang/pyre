@@ -6218,7 +6218,7 @@ impl SemanticFunctionHeader {
             } else {
                 None
             };
-        let mut return_class_root = dont_look_inside_return_class_root(
+        let return_class_root = dont_look_inside_return_class_root(
             &signature.output,
             llbc,
             error_carrier,
@@ -6247,13 +6247,17 @@ impl SemanticFunctionHeader {
             raw_alloc_flavor_structs,
         );
         // `GraphStamp::apply` overwrites `finish()`'s `return_is_str`.
-        // Looked-inside `AbstractStringRepr.ll_str` identity yields
-        // `Ptr(STR)`. A residual native still returns rust-heap `String`
-        // (`policy.py` `look_inside_graph`); the caller sees that
-        // declared lltype (`annrpython.py` `RPythonAnnotator.recursivecall`).
-        if !return_is_str && fun_decl_looked_inside_string_return_is_ll_str(llbc, fd, func_hints) {
+        // `rstr.py` `StringRepr.lowleveltype` is `Ptr(STR)` whether or
+        // not the JIT enters (`policy.py` `JitPolicy.look_inside_graph`
+        // never changes representation). An entered function returns STR
+        // from its jitcode. An unentered function has no jitcode, so this
+        // stamp is the caller's view only. Residual native ABI is still
+        // rust-heap `String`; `handle_residual_call` converts once
+        // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
+        // `return_class_root` as the rust-heap header so that conversion
+        // can tell native `String` from an already-STR `Utf8Str*` residual.
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
             return_is_str = true;
-            return_class_root = None;
         }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
         // to `look_inside_graph` and the BFS, so the first registration
@@ -11439,14 +11443,12 @@ pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
 /// token covers all three.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn hints_reject_body(hints: &[String]) -> bool {
-    // Function-level half of `looked_inside_from_mir_facts` (no CFG yet).
-    !crate::codewriter::policy::looked_inside_from_mir_facts(
-        true,
-        crate::codewriter::policy::jit_look_inside_from_hint_tokens(hints),
-        hints.iter().any(|h| h == "elidable"),
-        false,
-        false,
-    )
+    if hints.iter().any(|h| h == "jit_look_inside") {
+        return false;
+    }
+    hints
+        .iter()
+        .any(|h| h == "dont_look_inside" || h == "elidable")
 }
 
 /// The set of paths in this LLBC whose bodies [`hints_reject_body`] keeps out
@@ -11741,8 +11743,8 @@ pub(crate) use self::lltype::{
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
     is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
     is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
-    is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root,
-    is_str_length_field_class_root, is_str_oopspec_class_root,
+    is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
+    is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
@@ -12056,15 +12058,13 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         );
         lo.graph.return_is_str =
             dont_look_inside_return_is_str(output, llbc, static_addrs.error_carrier);
-        // Looked-inside `AbstractStringRepr.ll_str` identity yields
-        // `Ptr(STR)`. Residual natives keep rust-heap `String`
-        // (`policy.py` `look_inside_graph`); `GraphStamp::apply`
-        // overwrites this from the header, which uses the same rule.
-        if !lo.graph.return_is_str
-            && fun_decl_looked_inside_string_return_is_ll_str(llbc, fd, func_hints)
-        {
+        // Same stamp as the header: body identity is `Ptr(STR)`
+        // (`rstr.py` `StringRepr.lowleveltype`) even when this graph is
+        // later residual. `GraphStamp::apply` overwrites this from the
+        // header. Keep `return_class_root` so residual conversion can
+        // prove the native ABI is rust-heap `String`.
+        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
             lo.graph.return_is_str = true;
-            lo.graph.return_class_root = None;
         }
         lo.graph.return_container_root = dont_look_inside_return_container_root(
             output,
@@ -12955,7 +12955,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 self_dont_look_inside,
                 keep_zst_self,
                 program_oopspec,
-                func_hints,
                 value_type_by_id,
                 Some(struct_fields),
                 input_bindings.clone(),
@@ -13030,7 +13029,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         self_dont_look_inside,
         keep_zst_self,
         program_oopspec,
-        func_hints,
         value_type_by_id,
         Some(struct_fields),
         input_bindings.clone(),
@@ -13091,7 +13089,6 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 self_dont_look_inside,
                 keep_zst_self,
                 program_oopspec,
-                func_hints,
                 value_type_by_id,
                 Some(struct_fields),
                 input_bindings.clone(),
@@ -13334,21 +13331,6 @@ pub(in crate::front::mir) fn mir_cfg_loop_headers(llbc: &Llbc, body: &Unstructur
     }
     headers
 }
-
-/// Reachable CFG back-edge on the unstructured body, the MIR-time half of
-/// `policy.py` `JitPolicy.look_inside_graph` (`support.py` `find_backedges`).
-/// Successors are [`successor_blocks`] with panic defaults dropped — the
-/// same edges [`Lowering::model_succs`] materialises.
-pub(in crate::front::mir) fn unstructured_has_backedge(llbc: &Llbc, body: &Unstructured) -> bool {
-    if body.body().is_empty() {
-        return false;
-    }
-    !crate::codewriter::policy::cfg_collect_backedges(0, |bb| {
-        successor_blocks(llbc, body, bb, false)
-    })
-    .is_empty()
-}
-
 
 /// Successors [`Lowering::lower_terminator`] materialises, plus — when
 /// `include_panic_default` — a `SwitchInt` default that targets a panic

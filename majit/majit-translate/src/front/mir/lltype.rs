@@ -7368,7 +7368,7 @@ pub(in crate::front::mir) fn tyref_is_rust_heap_string(ty: &TyRef, llbc: &Llbc) 
 /// Class root of the Rust-heap `alloc::string::String` (crate-stripped
 /// identity `string::String`; the bare `String` spelling is still
 /// produced by synthesized roots).
-pub(in crate::front::mir) fn is_rust_heap_string_root(root: &str) -> bool {
+pub(crate) fn is_rust_heap_string_root(root: &str) -> bool {
     matches!(root, "String" | "string::String")
 }
 
@@ -17499,7 +17499,14 @@ fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass
 }
 
 /// `-> String` whose return value is always already-STR
-/// (`rstr.py` `AbstractStringRepr.ll_str` identity).
+/// (`rstr.py` `StringRepr.lowleveltype` / `AbstractStringRepr.ll_str`).
+///
+/// Representation is a property of the body, not of JIT admission:
+/// `policy.py` `JitPolicy.look_inside_graph` never changes a function's
+/// lltype. A residual native still returns rust-heap `String` by ABI
+/// (`helper_return_to_i64` has no `String` arm); the codewriter converts
+/// once at `jtransform.py` `handle_residual_call`
+/// (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
 ///
 /// The return binding is the union of every definition that reaches the
 /// return place, followed through copies/moves/temporaries and across
@@ -17511,98 +17518,29 @@ fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass
 /// source stays `Uninit` and is not identity; a recursive function whose
 /// every non-recursive source is STR joins to `Str` and reflows callers,
 /// the annotator's notify-on-returnblock fixpoint.
-#[cfg(test)]
 pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     llbc: &Llbc,
     fd: &FunDecl,
 ) -> bool {
-    string_return_is_ll_str(llbc, fd, None)
+    string_return_is_ll_str(llbc, fd)
 }
 
-/// Harvested `_jit_*_` / `_elidable_function_` tokens for one FunDecl
-/// (`llbc_hints::fun_decl_hint_keys`).
-fn fun_decl_hint_tokens<'a>(
-    llbc: &Llbc,
-    fd: &FunDecl,
-    func_hints: &'a std::collections::HashMap<String, Vec<String>>,
-) -> &'a [String] {
-    for key in crate::front::llbc_hints::fun_decl_hint_keys(llbc, fd) {
-        if let Some(hints) = func_hints.get(&key) {
-            return hints.as_slice();
-        }
-    }
-    &[]
-}
-
-/// Whether the JIT enters this FunDecl: the one `policy.py`
-/// `JitPolicy.look_inside_graph` / `_reject_function` predicate the
-/// callee stamp, caller-side result type, and transitive
-/// `call_str_class` share. Elidable, `dont_look_inside`, and a reachable
-/// back-edge without `unroll_safe` / `look_inside_iff` are opaque here;
-/// unsupported variable types and `look_inside_function` still need a
-/// `FunctionGraph`.
-pub(in crate::front::mir) fn fun_decl_is_looked_inside(
-    llbc: &Llbc,
-    fd: &FunDecl,
-    func_hints: &std::collections::HashMap<String, Vec<String>>,
-) -> bool {
-    let hints = fun_decl_hint_tokens(llbc, fd, func_hints);
-    let has_backedge = fd
-        .unstructured_transient()
-        .is_some_and(|body| unstructured_has_backedge(llbc, &body));
-    crate::codewriter::policy::looked_inside_from_mir_facts(
-        fd.has_unstructured_body(),
-        crate::codewriter::policy::jit_look_inside_from_hint_tokens(hints),
-        hints.iter().any(|h| h == "elidable"),
-        has_backedge,
-        hints.iter().any(|h| h == "unroll_safe"),
-    )
-}
-
-/// Looked-inside identity: the body would yield `Ptr(STR)`, and the
-/// callee is entered (`policy.py` `look_inside_graph` /
-/// `_reject_function`). A residual native still returns rust-heap
-/// `String` (`helper_return_to_i64` has no `String` arm); the caller
-/// sees that declared lltype and converts at the boundary
-/// (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Residual
-/// callees are `NotStr` sources so a wrapper that only forwards one
-/// does not stamp `return_is_str`.
-pub(in crate::front::mir) fn fun_decl_looked_inside_string_return_is_ll_str(
-    llbc: &Llbc,
-    fd: &FunDecl,
-    func_hints: &std::collections::HashMap<String, Vec<String>>,
-) -> bool {
-    fun_decl_is_looked_inside(llbc, fd, func_hints)
-        && string_return_is_ll_str(llbc, fd, Some(func_hints))
-}
-
-fn string_return_is_ll_str(
-    llbc: &Llbc,
-    fd: &FunDecl,
-    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
-) -> bool {
+fn string_return_is_ll_str(llbc: &Llbc, fd: &FunDecl) -> bool {
     if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
         return false;
     }
     if !fd.has_unstructured_body() {
         return false;
     }
-    matches!(
-        string_return_class_of(llbc, fd.def_id, func_hints),
-        StrReturnClass::Str
-    )
+    matches!(string_return_class_of(llbc, fd.def_id), StrReturnClass::Str)
 }
 
 /// Return-var binding of `start_id`, computed as the annotator's
 /// union-until-stable over the String-returning call closure. The map is
 /// that query's `binding(getreturnvar())`, discarded when the query
 /// returns — not a persistent name side-table.
-fn string_return_class_of(
-    llbc: &Llbc,
-    start_id: u64,
-    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
-) -> StrReturnClass {
-    let worklist = string_return_closure(llbc, start_id, func_hints);
+fn string_return_class_of(llbc: &Llbc, start_id: u64) -> StrReturnClass {
+    let worklist = string_return_closure(llbc, start_id);
     if worklist.is_empty() {
         return StrReturnClass::Uninit;
     }
@@ -17617,7 +17555,7 @@ fn string_return_class_of(
             let Some(fd) = llbc.fn_by_id(id) else {
                 continue;
             };
-            let next = string_return_class_in_body(llbc, fd, &classes, func_hints);
+            let next = string_return_class_in_body(llbc, fd, &classes);
             if classes.get(&id).copied() != Some(next) {
                 classes.insert(id, next);
                 changed = true;
@@ -17633,11 +17571,7 @@ fn string_return_class_of(
         .unwrap_or(StrReturnClass::Uninit)
 }
 
-fn string_return_closure(
-    llbc: &Llbc,
-    start_id: u64,
-    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
-) -> Vec<u64> {
+fn string_return_closure(llbc: &Llbc, start_id: u64) -> Vec<u64> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![start_id];
@@ -17652,11 +17586,6 @@ fn string_return_closure(
             continue;
         }
         if !fd.has_unstructured_body() {
-            continue;
-        }
-        if func_hints
-            .is_some_and(|hints| id != start_id && !fun_decl_is_looked_inside(llbc, fd, hints))
-        {
             continue;
         }
         out.push(id);
@@ -17690,7 +17619,6 @@ fn string_return_class_in_body(
     llbc: &Llbc,
     fd: &FunDecl,
     classes: &std::collections::HashMap<u64, StrReturnClass>,
-    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> StrReturnClass {
     let Some(body) = fd.unstructured_transient() else {
         return StrReturnClass::Uninit;
@@ -17703,6 +17631,15 @@ fn string_return_class_in_body(
     let forward = forward_reachable_mask(llbc, &body);
     let mut entry = vec![vec![StrReturnClass::Uninit; n_locals]; n_blocks];
     let arg_count = body.locals.arg_count as usize;
+    // Formals of rust-heap `String` / `&str` start from the declared
+    // type (`NotStr` for `String`, `Str` for already-STR `&str`).
+    // `annrpython.py` `RPythonAnnotator.recursivecall` unions each
+    // caller's `inputcells` into the callee formals. This query walks
+    // callees of `start_id` only, so call sites outside the closure
+    // (unknown caller, address taken, trait object, exported symbol)
+    // are not knowable here. A half-union that stamps a formal STR
+    // while some caller still passes a native String would be unsound.
+    // Whole-program call-site collection is the missing pass.
     for index in 1..=arg_count {
         let Some(local) = body.locals.locals.get(index) else {
             continue;
@@ -17752,7 +17689,7 @@ fn string_return_class_in_body(
         };
         match term {
             TermKind::Call { call, .. } => {
-                let class = call_str_class(llbc, call, classes, func_hints);
+                let class = call_str_class(llbc, call, classes);
                 assign_str_class(&call.dest, class, &mut state);
             }
             TermKind::Return => {
@@ -17856,7 +17793,6 @@ fn call_str_class(
     llbc: &Llbc,
     call: &CallPayload,
     classes: &std::collections::HashMap<u64, StrReturnClass>,
-    func_hints: Option<&std::collections::HashMap<String, Vec<String>>>,
 ) -> StrReturnClass {
     // Opaque `ToString::to_string` of already-STR is a STR source even
     // though the FunDecl has no body (`rstr.py` `AbstractStringRepr.ll_str`).
@@ -17872,12 +17808,10 @@ fn call_str_class(
     let Some(id) = regular_call_fun_decl_id(&reg.kind) else {
         return StrReturnClass::NotStr;
     };
-    if let Some(hints) = func_hints
-        && let Some(callee) = llbc.fn_by_id(id)
-        && !fun_decl_is_looked_inside(llbc, callee, hints)
-    {
-        return StrReturnClass::NotStr;
-    }
+    // The callee's class is its body class whether or not the JIT
+    // enters (`rstr.py` `StringRepr.lowleveltype`). Residual ABI is
+    // converted at `handle_residual_call`, not by typing the callee
+    // `NotStr`.
     classes.get(&id).copied().unwrap_or(StrReturnClass::NotStr)
 }
 
