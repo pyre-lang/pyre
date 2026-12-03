@@ -8,21 +8,23 @@
 //! handle around it is the same `PyFrame` instance [`FrameAnchor`] paints
 //! (`ValueType::Ref` of [`FRAME_CLASS_ROOT`]).
 //!
-//! Construction `FrameBox { ptr, owner_root, borrowed }` takes the `ptr`
-//! operand (`*mut PyFrame` → `Instance(PyFrame)`). A field read of `ptr`
-//! or `owner_root` is that instance. `deref` / `deref_mut` / `frame_ptr`
-//! are the word. Drop is nothing: a GC frame is reclaimed by reachability
-//! (`pyframe.py class PyFrame(W_Root)`; `executioncontext.py leave` frees
-//! nothing).
+//! Construction `FrameBox { ptr, owner_root, borrowed }` takes the operand
+//! [`frame_ptr`](ErasedTyRef::IDENTITY_ACCESSORS) reads: `owner_root` when
+//! that operand is syntactically `Option::Some(..)`, `ptr` when it is
+//! syntactically `Option::None`. A field read of `ptr` or `owner_root` is
+//! that instance. `deref` / `deref_mut` / `frame_ptr` are the word. Drop is
+//! nothing: a GC frame is reclaimed by reachability (`pyframe.py class
+//! PyFrame(W_Root)`; `executioncontext.py leave` frees nothing).
 //!
 //! A callee that still runs as Rust observes the real two-word layout. A
 //! pointer to the handle passed to such a callee declines the graph the
 //! same way a pointer to `OwnerRootGuard` does.
 
 use majit_charon_reader::Llbc;
-use majit_charon_reader::ullbc::{TyRef, TypeDeclKind};
+use majit_charon_reader::ullbc::{Operand, PlaceKind, Rvalue, TyRef, TypeDeclKind, Unstructured};
 
 use super::frame_anchor::FRAME_CLASS_ROOT;
+use super::{LowerError, defining_assign, type_decl_ref_adt_id};
 
 /// Charon declaration leaf of the handle. Matched with the `pyframe`
 /// parent so a user type of the same leaf stays a struct.
@@ -127,12 +129,67 @@ pub(super) fn field_is_frame_gcref(name: &str) -> bool {
     name == "ptr" || name == "owner_root"
 }
 
-/// Operand of the Aggregate that is already the `PyFrame` livevar.
+/// Operand of a `FrameBox { ptr, owner_root, borrowed }` Aggregate that
+/// `frame_ptr()` reads.
 ///
-/// `ptr` is declared `*mut PyFrame` and annotates `Instance(PyFrame)`.
-/// `owner_root` is `Option<OwnerRootGuard>` (a GCREF word by declaration);
-/// never take it — that union is `Instance(PyFrame) ∪ Ptr(GCREF)`.
-pub(super) fn gcref_operand_index(ty: &TyRef, llbc: &Llbc) -> Option<usize> {
+/// [`ErasedTyRef::IDENTITY_ACCESSORS`] (`deref` / `deref_mut` / `frame_ptr`)
+/// ARE the erased word. Construction yields that same word: `owner_root`
+/// when the operand is syntactically `Option::Some(..)`, `ptr` when it is
+/// syntactically `Option::None`. The erased word IS what `frame_ptr()`
+/// returns (`g.get().0 as *mut PyFrame` vs `self.ptr`).
+///
+/// "Syntactically" means a constant `None`, or a local whose single
+/// defining statement in this body is an `Aggregate` of `Option`'s `Some`
+/// / `None` variant. A phi, a call result, a parameter, or multiple
+/// assignments is [`LowerError::Unsupported`]. Never guess, and never
+/// fall back to `ptr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConstructionOperand {
+    /// `owner_root: Some(..)` — the erased `OwnerRootGuard` word.
+    OwnerRoot { index: usize },
+    /// `owner_root: None` — the `*mut PyFrame` operand.
+    Ptr { index: usize },
+}
+
+impl ConstructionOperand {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::OwnerRoot { index } | Self::Ptr { index } => index,
+        }
+    }
+}
+
+/// [`ConstructionOperand`] of a FrameBox Aggregate. See that type's doc
+/// for the identity-accessor rule.
+pub(crate) fn construction_operand(
+    dest_ty: &TyRef,
+    llbc: &Llbc,
+    operands: &[Operand],
+    body: &Unstructured,
+) -> Result<ConstructionOperand, LowerError> {
+    let owner_idx = struct_field_index(dest_ty, llbc, "owner_root").ok_or_else(|| {
+        LowerError::Unsupported(
+            "FrameBox owner_root operand is neither Some(..) nor None (no owner_root field)"
+                .to_string(),
+        )
+    })?;
+    let ptr_idx = struct_field_index(dest_ty, llbc, "ptr").ok_or_else(|| {
+        LowerError::Unsupported(
+            "FrameBox owner_root operand is neither Some(..) nor None (no ptr field)".to_string(),
+        )
+    })?;
+    let owner_op = operands.get(owner_idx).ok_or_else(|| {
+        LowerError::Unsupported(format!(
+            "FrameBox owner_root operand is neither Some(..) nor None (missing operand {owner_idx})"
+        ))
+    })?;
+    match owner_root_option_shape(llbc, body, owner_op)? {
+        OwnerRootShape::Some => Ok(ConstructionOperand::OwnerRoot { index: owner_idx }),
+        OwnerRootShape::None => Ok(ConstructionOperand::Ptr { index: ptr_idx }),
+    }
+}
+
+fn struct_field_index(ty: &TyRef, llbc: &Llbc, name: &str) -> Option<usize> {
     let node = super::tyref_node(ty, llbc)?;
     let node = super::strip_ty_indirections(node, llbc)?;
     let id = super::adt_node_def_id(node)?;
@@ -142,7 +199,76 @@ pub(super) fn gcref_operand_index(ty: &TyRef, llbc: &Llbc) -> Option<usize> {
     };
     fields
         .iter()
-        .position(|field| field.name.as_deref() == Some("ptr"))
+        .position(|field| field.name.as_deref() == Some(name))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerRootShape {
+    Some,
+    None,
+}
+
+fn owner_root_option_shape(
+    llbc: &Llbc,
+    body: &Unstructured,
+    operand: &Operand,
+) -> Result<OwnerRootShape, LowerError> {
+    match operand {
+        Operand::Const(value) => const_option_shape(llbc, value),
+        Operand::Copy(place) | Operand::Move(place) => {
+            let PlaceKind::Local(local) = place.kind else {
+                return Err(unsupported_owner_root());
+            };
+            match defining_assign(llbc, body, local as usize) {
+                Some(Rvalue::Aggregate(kind, _)) => match option_aggregate_variant(llbc, kind) {
+                    Some("Some") => Ok(OwnerRootShape::Some),
+                    Some("None") => Ok(OwnerRootShape::None),
+                    _ => Err(unsupported_owner_root()),
+                },
+                _ => Err(unsupported_owner_root()),
+            }
+        }
+    }
+}
+
+fn const_option_shape(
+    llbc: &Llbc,
+    value: &serde_json::Value,
+) -> Result<OwnerRootShape, LowerError> {
+    if let Some(kind) = llbc.const_expr_kind(value)
+        && let Some(variant) = option_aggregate_variant(llbc, &kind)
+    {
+        return match variant {
+            "Some" => Ok(OwnerRootShape::Some),
+            "None" => Ok(OwnerRootShape::None),
+            _ => Err(unsupported_owner_root()),
+        };
+    }
+    Err(unsupported_owner_root())
+}
+
+fn option_aggregate_variant<'a>(llbc: &'a Llbc, kind: &serde_json::Value) -> Option<&'a str> {
+    let adt = kind.get("Adt")?.as_array()?;
+    let head = adt.first()?;
+    let type_id = match head.as_u64() {
+        Some(id) => id,
+        None => type_decl_ref_adt_id(head.as_object()?)?,
+    };
+    let td = llbc.type_by_id(type_id)?;
+    if td.item_meta.name_path_str() != "core::option::Option" {
+        return None;
+    }
+    let TypeDeclKind::Enum(variants) = &td.kind else {
+        return None;
+    };
+    let variant_idx = adt.get(1).and_then(serde_json::Value::as_u64)? as usize;
+    Some(variants.get(variant_idx)?.name.as_str())
+}
+
+fn unsupported_owner_root() -> LowerError {
+    LowerError::Unsupported(
+        "FrameBox owner_root operand is neither Some(..) nor None ...".to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -162,9 +288,12 @@ fn named_struct_ty(path: &[&str]) -> (Llbc, TyRef) {
 
 #[cfg(test)]
 mod tests {
+    use majit_charon_reader::ullbc::{Operand, TyRef, Unstructured};
+
     use super::{
-        ErasedTyRef, FRAME_CLASS_ROOT, erased_tyref_lowering, field_is_frame_gcref,
-        is_frame_box_path, named_struct_ty, owner_is_frame_box,
+        ConstructionOperand, ErasedTyRef, FRAME_CLASS_ROOT, LowerError, construction_operand,
+        erased_tyref_lowering, field_is_frame_gcref, is_frame_box_path, named_struct_ty,
+        owner_is_frame_box,
     };
 
     #[test]
@@ -203,5 +332,184 @@ mod tests {
         assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
         let (llbc, ty) = named_struct_ty(&["pyre_jit", "eval", "FrameRoot"]);
         assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
+    }
+
+    fn span() -> serde_json::Value {
+        serde_json::json!({"data": {
+            "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+        }})
+    }
+
+    fn field(name: &str, ty: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"name": name, "ty": ty, "attr_info": null})
+    }
+
+    fn construction_fixture() -> (majit_charon_reader::Llbc, TyRef, serde_json::Value) {
+        let generics = serde_json::json!({
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        });
+        let frame_adt = serde_json::json!({
+            "Adt": {"id": 1, "generics": generics, "builtin": null}
+        });
+        let guard_adt = serde_json::json!({
+            "Adt": {"id": 3, "generics": {
+                "regions": [], "types": [], "const_generics": [], "trait_refs": []
+            }, "builtin": null}
+        });
+        let ptr_ty = serde_json::json!({"RawPtr": [frame_adt, "Mut"]});
+        let option_ty = serde_json::json!({
+            "Adt": {"id": 2, "generics": {
+                "regions": [],
+                "types": [guard_adt],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null}
+        });
+        let bool_ty = serde_json::json!({"Scalar": "Bool"});
+        let frame_box = super::super::tests::type_decl_struct(
+            0,
+            &["pyre_interpreter", "pyframe", "FrameBox"],
+            vec![
+                field("ptr", ptr_ty),
+                field("owner_root", option_ty.clone()),
+                field("borrowed", bool_ty),
+            ],
+        );
+        let pyframe = super::super::tests::type_decl_struct(
+            1,
+            &["pyre_interpreter", "pyframe", "PyFrame"],
+            Vec::new(),
+        );
+        let option = super::super::tests::option_enum(2);
+        let guard = super::super::tests::type_decl_struct(
+            3,
+            &["majit_gc", "shadow_stack", "OwnerRootGuard"],
+            Vec::new(),
+        );
+        let llbc = super::super::tests::llbc_with_types(
+            "fixture",
+            vec![frame_box, pyframe, option, guard],
+            Vec::new(),
+        );
+        let dest_ty = super::super::tests::adt_ty(0);
+        (llbc, dest_ty, option_ty)
+    }
+
+    fn operand(v: serde_json::Value) -> Operand {
+        serde_json::from_value(v).expect("operand JSON parses")
+    }
+
+    fn body_from_assign(
+        local: u64,
+        rvalue: serde_json::Value,
+        ty: serde_json::Value,
+    ) -> Unstructured {
+        let span = span();
+        serde_json::from_value(serde_json::json!({
+            "span": span,
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": ty},
+                {"index": local, "name": "owner_root", "span": span, "ty": ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        {"kind": {"Local": local}, "ty": ty},
+                        rvalue
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }))
+        .expect("Unstructured parses")
+    }
+
+    fn dummy_operands(owner: Operand) -> Vec<Operand> {
+        let ptr = operand(serde_json::json!({"Const": [
+            {"Integer": {"Unsigned": ["Usize", "0"]}},
+            {"RawPtr": [{"Adt": {"id": 1, "generics": {
+                "regions": [], "types": [], "const_generics": [], "trait_refs": []
+            }, "builtin": null}}, "Mut"]}
+        ]}));
+        let borrowed = operand(serde_json::json!({"Const": [
+            {"Bool": false},
+            {"Scalar": "Bool"}
+        ]}));
+        vec![ptr, owner, borrowed]
+    }
+
+    #[test]
+    fn construction_operand_some_is_owner_root() {
+        let (llbc, dest_ty, option_ty) = construction_fixture();
+        let owner_local = 2u64;
+        let body = body_from_assign(
+            owner_local,
+            serde_json::json!({"Aggregate": [
+                {"Adt": [2, 1, null]},
+                [{"Move": {"kind": {"Local": 4}, "ty": option_ty}}]
+            ]}),
+            option_ty.clone(),
+        );
+        let operands = dummy_operands(operand(serde_json::json!({
+            "Move": {"kind": {"Local": owner_local}, "ty": option_ty}
+        })));
+        assert_eq!(
+            construction_operand(&dest_ty, &llbc, &operands, &body).expect("Some"),
+            ConstructionOperand::OwnerRoot { index: 1 }
+        );
+    }
+
+    #[test]
+    fn construction_operand_none_is_ptr() {
+        let (llbc, dest_ty, option_ty) = construction_fixture();
+        let owner_local = 2u64;
+        let body = body_from_assign(
+            owner_local,
+            serde_json::json!({"Aggregate": [
+                {"Adt": [2, 0, null]},
+                []
+            ]}),
+            option_ty.clone(),
+        );
+        let operands = dummy_operands(operand(serde_json::json!({
+            "Move": {"kind": {"Local": owner_local}, "ty": option_ty}
+        })));
+        assert_eq!(
+            construction_operand(&dest_ty, &llbc, &operands, &body).expect("None"),
+            ConstructionOperand::Ptr { index: 0 }
+        );
+    }
+
+    #[test]
+    fn construction_operand_parameter_is_unsupported() {
+        let (llbc, dest_ty, option_ty) = construction_fixture();
+        let span = span();
+        let body: Unstructured = serde_json::from_value(serde_json::json!({
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": option_ty},
+                {"index": 1, "name": "owner_root", "span": span, "ty": option_ty}
+            ]},
+            "body": [{
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }))
+        .expect("Unstructured parses");
+        let operands = dummy_operands(operand(serde_json::json!({
+            "Move": {"kind": {"Local": 1}, "ty": option_ty}
+        })));
+        match construction_operand(&dest_ty, &llbc, &operands, &body) {
+            Err(LowerError::Unsupported(msg)) => {
+                assert!(
+                    msg.contains("neither Some(..) nor None"),
+                    "unexpected unsupported: {msg}"
+                );
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 }

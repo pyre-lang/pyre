@@ -9030,6 +9030,190 @@ fn frame_box_deref_mut_aliases_the_receiver() {
     );
 }
 
+/// Managed `FrameBox { ptr: null_mut(), owner_root: Some(g), borrowed: false }`
+/// recasts the guard word to the PyFrame class root. The result is not the
+/// null `ptr` operand.
+#[test]
+fn frame_box_managed_construction_recasts_owner_root_to_pyframe() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
+    let box_adt =
+        serde_json::json!({"Adt": {"id": 0, "generics": generics.clone(), "builtin": null}});
+    let frame_adt =
+        serde_json::json!({"Adt": {"id": 1, "generics": generics.clone(), "builtin": null}});
+    let guard_adt =
+        serde_json::json!({"Adt": {"id": 3, "generics": generics.clone(), "builtin": null}});
+    let box_ty = serde_json::json!({"Value": [0, box_adt.clone()]});
+    let frame_ty = serde_json::json!({"Value": [1, frame_adt.clone()]});
+    let guard_ty = serde_json::json!({"Value": [3, guard_adt.clone()]});
+    let ptr_ty = serde_json::json!({"RawPtr": [frame_ty.clone(), "Mut"]});
+    let option_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "generics": {
+                "regions": [],
+                "types": [guard_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            },
+            "builtin": null
+        }
+    });
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let place =
+        |id: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+    let build = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [ident("fixture"), ident("build")],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [guard_ty.clone()],
+            "output": box_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": box_ty.clone()},
+                {"index": 1, "name": "guard", "span": span, "ty": guard_ty.clone()},
+                {"index": 2, "name": "opt", "span": span, "ty": option_ty.clone()},
+                {"index": 3, "name": "box", "span": span, "ty": box_ty.clone()}
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                place(2, &option_ty),
+                                {"Aggregate": [
+                                    {"Adt": [2, 1, null]},
+                                    [{"Move": place(1, &guard_ty)}]
+                                ]}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                place(3, &box_ty),
+                                {"Aggregate": [
+                                    {"Adt": [0, null, null]},
+                                    [
+                                        {"Const": [
+                                            {"Integer": {"Unsigned": ["Usize", "0"]}},
+                                            ptr_ty.clone()
+                                        ]},
+                                        {"Move": place(2, &option_ty)},
+                                        {"Const": [
+                                            {"Bool": false},
+                                            bool_ty.clone()
+                                        ]}
+                                    ]
+                                ]}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                place(0, &box_ty),
+                                {"Use": [
+                                    {"Read": {
+                                        "kind": {"Projection": [
+                                            place(3, &box_ty),
+                                            {"Field": [null, 0]}
+                                        ]},
+                                        "ty": ptr_ty.clone()
+                                    }},
+                                    "No"
+                                ]}
+                            ]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = crate::front::mir::tests::llbc_with_types(
+        "fixture",
+        vec![
+            crate::front::mir::tests::type_decl_struct(
+                0,
+                &["pyre_interpreter", "pyframe", "FrameBox"],
+                vec![
+                    field("ptr", ptr_ty.clone()),
+                    field("owner_root", option_ty.clone()),
+                    field("borrowed", bool_ty.clone()),
+                ],
+            ),
+            crate::front::mir::tests::type_decl_struct(
+                1,
+                &["pyre_interpreter", "pyframe", "PyFrame"],
+                Vec::new(),
+            ),
+            crate::front::mir::tests::option_enum(2),
+            crate::front::mir::tests::type_decl_struct(
+                3,
+                &["majit_gc", "shadow_stack", "OwnerRootGuard"],
+                Vec::new(),
+            ),
+        ],
+        vec![build],
+    );
+    let graph = crate::front::mir::lower_function(&llbc, "build")
+        .unwrap_or_else(|err| panic!("lower build: {err}"));
+    let input = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("OwnerRootGuard input");
+    let recast = crate::front::mir::tests::graph_ops(&graph)
+        .into_iter()
+        .find(|op| {
+            crate::model::cast_instance_of(&op.kind, input)
+                == Some(crate::front::mir::frame_anchor::FRAME_CLASS_ROOT)
+        });
+    let recast = recast.unwrap_or_else(|| {
+        panic!(
+            "managed FrameBox construction must be cast_instance of the guard word to {}; graph: {graph:#?}",
+            crate::front::mir::frame_anchor::FRAME_CLASS_ROOT
+        )
+    });
+    let recast_result = recast.result.as_ref().expect("cast_instance result");
+    assert!(
+        !matches!(
+            recast.kind,
+            crate::model::OpKind::ConstInt(0)
+                | crate::model::OpKind::ConstUInt(0)
+                | crate::model::OpKind::ConstRefNull
+        ),
+        "managed construction must not be the null ptr operand; graph: {graph:#?}"
+    );
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.exits.iter())
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first())
+        .expect("return link");
+    assert!(
+        matches!(returned, crate::model::LinkArg::Value(value) if value == recast_result),
+        "field use of the constructed FrameBox must be the PyFrame recast, not null; graph: {graph:#?}"
+    );
+}
+
 fn named_copy_field(name: &str, ty: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"name": name, "ty": ty, "attr_info": null})
 }

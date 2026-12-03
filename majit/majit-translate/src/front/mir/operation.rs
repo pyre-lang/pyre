@@ -5610,6 +5610,49 @@ impl<'a> Lowering<'a> {
             // `CallTarget::SyntheticTransparentCtor` for the later rewrites
             // that still match that shape.
             Rvalue::Aggregate(kind, operands) => {
+                if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some() {
+                    let chosen =
+                        frame_box::construction_operand(dest_ty, self.llbc, &operands, self.body)
+                            .map_err(|err| match err {
+                            LowerError::Unsupported(msg) => {
+                                LowerError::Unsupported(format!("bb{mir_bb}: {msg}"))
+                            }
+                            other => other,
+                        })?;
+                    let index = chosen.index();
+                    if index >= operands.len() {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: FrameBox construction operand {index} is past the aggregate"
+                        )));
+                    }
+                    let operand = operands
+                        .into_iter()
+                        .nth(index)
+                        .expect("index checked against operands.len()");
+                    let value = self.resolve_operand(mir_bb, operand)?;
+                    return match chosen {
+                        frame_box::ConstructionOperand::Ptr { .. } => {
+                            Ok(self.retag_error_carrier(dest_ty, value))
+                        }
+                        frame_box::ConstructionOperand::OwnerRoot { .. } => {
+                            // `lltype.cast_opaque_ptr`; `frame_ptr` spells
+                            // `g.get().0 as *mut PyFrame`. Recast the erased
+                            // OwnerRootGuard word to the PyFrame instance here,
+                            // never at call sites, and never by painting
+                            // OwnerRootGuard as Instance(PyFrame).
+                            let res = self
+                                .graph
+                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            Ok((
+                                Some(crate::model::cast_instance_call(
+                                    frame_anchor::FRAME_CLASS_ROOT,
+                                    value,
+                                )),
+                                res,
+                            ))
+                        }
+                    };
+                }
                 let shape = self
                     .aggregate_shape(&kind, dest_ty, operands.len())
                     .map_err(|msg| LowerError::Unsupported(format!("bb{mir_bb}: {msg}")))?;
@@ -5650,10 +5693,12 @@ impl<'a> Lowering<'a> {
                         // `llmemory.cast_ptr_to_adr` / `cast_opaque_ptr(..., GCREF)`
                         // is the same retype; `__cast_instance_intrinsic("GCREF")`
                         // annotates `SomePtr(GCREF)`.
-                        // Erasure of FrameBox attaches no class: the `ptr`
-                        // operand is already `*mut PyFrame` (CAST_INSTANCE).
-                        // Recasting that word onto GCREF would union
-                        // `Instance(PyFrame)` with `Ptr(GCREF)`.
+                        // Erasure of FrameBox is handled before this arm
+                        // (`construction_operand`): Ptr is already
+                        // `*mut PyFrame`, OwnerRoot recasts the guard word
+                        // to `Instance(PyFrame)` at construction. Recasting
+                        // either onto GCREF would union `Instance(PyFrame)`
+                        // with `Ptr(GCREF)`.
                         if transparent
                             && frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_none()
                             && let Some(orig) = self.address_cast_pointer(&value)
@@ -12906,17 +12951,9 @@ impl<'a> Lowering<'a> {
                 transparent: true,
             });
         }
-        // `createframe` returns the GC `PyFrame`. Construction takes the
-        // `ptr` operand (`*mut PyFrame`), never `owner_root` (GCREF).
-        if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some()
-            && let Some(index) = frame_box::gcref_operand_index(dest_ty, self.llbc)
-                .filter(|&index| index < n_operands)
-        {
-            return Ok(AggregateShape::Operand {
-                index,
-                transparent: true,
-            });
-        }
+        // `createframe` returns the GC `PyFrame`. Construction is decided
+        // by `frame_box::construction_operand` in the Aggregate arm, from
+        // the `owner_root` operand's Some/None syntax.
         // `OperationError` is the exception instance. The host `PyError`
         // handle is that GCREF (`rclass.py` MRO through the carrier).
         if tyref_is_error_carrier(dest_ty, self.llbc) && n_operands > 0 {
