@@ -1264,6 +1264,22 @@ fn real_main() {
                     "baseobjspace",
                     "zip_two_tuple_next",
                 ]),
+                // `zip_two_tuple_second_stopped` / `first_stopped` are
+                // `inline(never)` and called from the recorded length-2
+                // `W_Zip.next_w` except arm (`_raise_strict_error`). Seed
+                // them like `zip_two_tuple_next` so the translator still
+                // emits their jitcodes when the portal residual never
+                // calls them.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "zip_two_tuple_second_stopped",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "zip_two_tuple_first_stopped",
+                ]),
                 // `format_int_or_long`'s decimal arm. The portal's
                 // `format_w` residual never calls it, so the descent looks
                 // the body up by this graph key.
@@ -1327,6 +1343,16 @@ fn real_main() {
                     "pyre_interpreter",
                     "baseobjspace",
                     "iter",
+                ]),
+                // `descroperation.py next`. `W_Zip.next_w` calls `space.next`
+                // (`zip_two_tuple_next`); FOR_ITER is residual `jit_next`, so
+                // the portal never reaches this split. The walker looks the
+                // body up by this graph key the way `_orig_build_iterators_from_args`
+                // looks up `iter`.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "next",
                 ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_object",

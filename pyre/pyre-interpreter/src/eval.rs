@@ -2115,18 +2115,26 @@ pub fn handle_exception_with_context(
     // JIT built is a nursery object (`emit_new_pyframe_inline_with_params`),
     // so `frame` names the abandoned copy after any of them collect.  Anchor it
     // once and re-read at each point the frame is next used.
+    //
+    // The carrier is a young `PyErrorObject`. `to_exc_object`'s
+    // `pin_root` / `w_exception_setup_empty` is a safepoint
+    // (`gc_roots.rs pin_root` / `shadowstack.py expand_pop_roots`), so
+    // the handle must already sit on the shadow stack — otherwise the
+    // first field load in `pyerror_to_exc_object` reads a recycled
+    // nursery word (`MAJIT_GC_NURSERY_POISON`).
+    let _exc_roots = pyre_object::gc_roots::push_roots();
+    let mut err_slot = err.pin(&_exc_roots);
     let frame_anchor = FrameAnchor::new(frame);
+    err.reload(&_exc_roots, err_slot);
     let exc_obj = err.to_exc_object();
+    err.reload(&_exc_roots, err_slot);
     if err.exc_object.is_null() {
         err.set_exc_object(exc_obj);
     }
     // Nursery exception: the trace hooks, `record_application_traceback` and
-    // `w_int_new` can move both the instance and the carrier. Pin the carrier
-    // first — `pin_root` is a safepoint — and reload it the way
-    // `expand_pop_roots` reloads every live variable. The instance word is
-    // pinned too, because later calls take that word.
-    let _exc_roots = pyre_object::gc_roots::push_roots();
-    let mut err_slot = err.pin(&_exc_roots);
+    // `w_int_new` can move both the instance and the carrier. The carrier
+    // is already pinned above; pin the instance word too, because later
+    // calls take that word.
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(err.exc_object);
     err.reload(&_exc_roots, err_slot);

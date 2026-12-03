@@ -5189,11 +5189,9 @@ fn numbered_helper_runnable_frames<Sym: WalkSym>(
 
 /// Marker and blocker facts for every helper section in `parent_frames`.
 ///
-/// The innermost is last, numbered at its resume pc. Its remaining-body
-/// scan, and the whole-body callee summaries
-/// [`helper_resume_reaches_blocker`] consults, cover every helper that
-/// remaining body can still enter. A later plain guard runs this same
-/// scan (`numbered_helper_runnable_frames` with `after_residual_call=false`).
+/// The innermost is last, numbered at its resume pc. A later plain guard
+/// runs this same scan (`numbered_helper_runnable_frames` with
+/// `after_residual_call=false`).
 fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     parent_frames: &[InlineParentFrame],
@@ -5219,6 +5217,23 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     let mut sections_have_markers = true;
     let mut ancestor_blocker = false;
     let mut trailing_blocker = false;
+    // `pyjitpl.py` `MetaInterp.handle_guard_failure` /
+    // `capture_resumedata` numbers every live `MIFrame`;
+    // `resume.py` `rebuild_from_resumedata` restores that chain;
+    // `blackhole.py` `handle_exception_in_frame` continues a paused
+    // caller at its `catch_exception`. Tracing records a residual only
+    // when it reaches it (`finishframe_exception` then
+    // `opimpl_residual_call_*`); `bhimpl_catch_exception` is a no-op
+    // fallthrough and `bhimpl_goto_if_not*` takes one arm.
+    // A trailing blocker is a residual the blackhole cannot resolve
+    // (`reject_unresolved_call`), so numbering is refused and the
+    // guard collapses to CALL-entry. CFG from a CALL live seeded
+    // `catch_exception L` and counted `zip_two_tuple_first_stopped`
+    // behind `goto_if_not strict` (`W_Zip.next_w`) as unavoidable
+    // even though that arm is not taken at trace time. Success-path
+    // remaining body still has to see a residual after a `goto_if`
+    // the blackhole takes (`kwargs_dict_abort_resumes_at_the_call`).
+    let exception_resume = ctx.fbw_mode.carrier_resume && session.last_exc_value.is_some();
     // Transparent-helper ancestors below the trailing helper levels also run their continuation in the blackhole (`blackhole.py` `_resume_mainloop` runs every recorded frame), so they are checked like the trailing sections.
     for frame in &parent_frames[..split] {
         if !crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
@@ -5226,7 +5241,16 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
         }
         match frame.resume_marker_jit_pc {
             Some(pc) => {
-                if helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, None) {
+                let blocked = if exception_resume {
+                    helper_resume_must_execute_reaches_blocker(
+                        frame.jitcode_index as usize,
+                        pc,
+                        None,
+                    )
+                } else {
+                    helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, None)
+                };
+                if blocked {
                     ancestor_blocker = true;
                 }
             }
@@ -5236,14 +5260,56 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
             }
         }
     }
-    for (frame, level) in parent_frames[split..].iter().zip(levels.iter().rev()) {
+    let helper_section_pairs: Vec<_> = parent_frames[split..]
+        .iter()
+        .zip(levels.iter().rev())
+        .collect();
+    let innermost_index = helper_section_pairs.len().saturating_sub(1);
+    let carrier_resume = ctx.fbw_mode.carrier_resume;
+    // Exception-resume non-innermost: `blackhole.py`
+    // `handle_exception_in_frame` jumps to `catch_exception`; scan
+    // from that target. A carrier FBW (`pyjitpl.py`
+    // `MetaInterp.handle_guard_failure`) has already taken the
+    // recorded arm. Must-execute is only the CALL `-live-`
+    // (`bhimpl_catch_exception` fallthrough): CFG-seeding that catch
+    // counted `zip_two_tuple_first_stopped` behind `goto_if_not
+    // strict` (`W_Zip.next_w`) as unavoidable. A type-guard
+    // `goto_if*` in a later helper still uses CFG so a residual on
+    // the other arm stays a trailing blocker (`heapq.py` `heapify`
+    // FOR_ITER). A non-carrier tracing abort still runs past those
+    // guards, so SuccessRemaining keeps a residual after a `goto_if`
+    // as a trailing blocker (`kwargs_dict_abort_resumes_at_the_call`).
+    for (i, (frame, level)) in helper_section_pairs.iter().enumerate() {
         match frame.resume_marker_jit_pc {
             Some(pc) => {
-                if helper_resume_reaches_blocker(
-                    frame.jitcode_index as usize,
-                    pc,
-                    level.helper_entry_array_len,
-                ) {
+                let blocked = if exception_resume && i != innermost_index {
+                    match helper_section_catch_target(frame.jitcode_index as i32, pc as i32) {
+                        Some(catch) => helper_resume_must_execute_reaches_blocker(
+                            frame.jitcode_index as usize,
+                            catch,
+                            level.helper_entry_array_len,
+                        ),
+                        None => false,
+                    }
+                } else if carrier_resume {
+                    // Must-execute only at a CALL `-live-` (`bhimpl_catch_exception`
+                    // fallthrough). A type-guard `goto_if*` keeps CFG so a
+                    // residual on the other arm stays a trailing blocker
+                    // (`helper_resume_carrier_section_reaches_blocker` /
+                    // `capture_resumedata`).
+                    helper_resume_carrier_section_reaches_blocker(
+                        frame.jitcode_index as usize,
+                        pc,
+                        level.helper_entry_array_len,
+                    )
+                } else {
+                    helper_resume_success_remaining_reaches_blocker(
+                        frame.jitcode_index as usize,
+                        pc,
+                        level.helper_entry_array_len,
+                    )
+                };
+                if blocked {
                     trailing_blocker = true;
                 }
             }

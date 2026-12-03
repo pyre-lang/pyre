@@ -28,6 +28,34 @@ import unittest
 from test import test_heapq as T
 
 
+class LT:
+    def __init__(self, x):
+        self.x = x
+
+    def __lt__(self, other):
+        return self.x > other.x
+
+
+def heapify_user_ordered_after_tuple_versions():
+    # Compile `heapq.py` `heapify` on 2-tuples then 3-tuples. A later
+    # user-ordered list takes a compiled bridge at the item-type guard
+    # inside `_siftup`. FOR_ITER must still see the `reversed(range(n//2))`
+    # iterator, not `n//2` (`blackhole.py` `bhimpl_goto_if_not*` /
+    # `resume.py` `capture_resumedata`).
+    for n in (2, 10, 100, 400, 999):
+        T.py_heapq.heapify([(i, -i) for i in range(n)])
+    for k in range(200):
+        T.py_heapq.heapify([(i, k) for i in range(100)])
+    for n in (2, 10, 100, 400, 999):
+        T.py_heapq.heapify([(i, -i, i) for i in range(n)])
+    random.seed(3)
+    data = [LT(random.random()) for _ in range(100)]
+    T.py_heapq.heapify(data)
+
+
+heapify_user_ordered_after_tuple_versions()
+
+
 def run_seed(seed):
     random.seed(seed)
     names = ["TestErrorHandlingC", "TestHeapC", "TestHeapPython"]

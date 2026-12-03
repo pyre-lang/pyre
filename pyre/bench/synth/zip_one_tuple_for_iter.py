@@ -2,8 +2,8 @@
 # FOR_ITER over zip of one tuple. The outer `zip()` constructor records
 # `W_Zip___new__` / `build_iterators_from_args` at `len(args_w)==1` via
 # `w_list_new_one` (`rlist.py ll_newlist` / `jtransform.py do_fixed_newlist`).
-# Length-1 `W_Zip.next_w` records `tuple_iter_descr_next` plus `w_tuple_new_one`
-# in the same `zip_two_tuple_next` leaf as the two-tuple fixture.
+# Length-1 `W_Zip.next_w` records `space.next` (`descroperation.py next`) plus
+# `w_tuple_new_one` in the same `zip_two_tuple_next` leaf as the two-tuple fixture.
 
 try:
     import pypyjit
