@@ -869,6 +869,12 @@ impl CodeWriter {
                         ),
                     )
                 },
+                &|name| {
+                    crate::front::llbc_hints::alloc_flavor_raw_contains(
+                        &callcontrol.raw_alloc_flavor_structs,
+                        name,
+                    )
+                },
             );
         } else {
             crate::codewriter::interior_ptr::lower_through_ptr_without_annotation(&mut graph_owned);

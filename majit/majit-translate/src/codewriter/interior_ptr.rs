@@ -1004,13 +1004,16 @@ fn interior_malloc_results(graph: &FunctionGraph) -> HashSet<Variable> {
 fn cleanup_virtual_interior_mallocs(
     graph: &mut FunctionGraph,
     layout: &dyn Fn(&str) -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    is_raw_flavor: &dyn Fn(&str) -> bool,
 ) {
     remove_same_as_ops(graph);
     // `malloc.py remove_mallocs`: when mallocs were removed, drop the typical
     // leftovers with `removenoops.remove_same_as` and
     // `simplify.eliminate_empty_blocks`; the codewriter's later
     // `transform_dead_op_vars` is the third step.
-    if crate::translator::backendopt::malloc::remove_simple_mallocs(graph, layout) > 0 {
+    if crate::translator::backendopt::malloc::remove_simple_mallocs(graph, layout, is_raw_flavor)
+        > 0
+    {
         remove_same_as_ops(graph);
         crate::model::eliminate_empty_blocks(graph);
     }
@@ -1030,12 +1033,13 @@ pub(crate) fn rewrite_store_through_ptr(
         &str,
     )
         -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    is_raw_flavor: &dyn Fn(&str) -> bool,
 ) {
     rewrite_interior_getitem_producers(graph, value_to_var);
     rewrite_block_stores(graph, value_to_var, struct_is_repr_transparent);
     identity_exposes_after_stores(graph);
     reject_leftover_interior_ops(graph);
-    cleanup_virtual_interior_mallocs(graph, struct_layout);
+    cleanup_virtual_interior_mallocs(graph, struct_layout, is_raw_flavor);
 }
 
 #[cfg(test)]
@@ -1117,7 +1121,7 @@ mod tests {
         let (mut graph, ptr, _value) = store_through_graph(Some(annotation));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
     }
 
     #[test]
@@ -1125,7 +1129,7 @@ mod tests {
         let (mut graph, ptr, _value) = store_through_graph(Some(leaf_interior_ptr_annotation()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1208,7 +1212,7 @@ mod tests {
             load_through_graph(leaf_interior_ptr_annotation(), Some(signed_word_descr()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1230,7 +1234,7 @@ mod tests {
         let (mut graph, ptr) = load_through_graph(leaf_interior_ptr_annotation(), None);
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1263,7 +1267,7 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&result, ConcreteType::Void);
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
         assert!(graph.iter_block_ops().all(|(_, op)| !matches!(
             op.kind,
             OpKind::LoadThroughPtr { .. }
@@ -1281,7 +1285,7 @@ mod tests {
         );
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
         let loads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1355,7 +1359,7 @@ mod tests {
         *ptr.annotation.borrow_mut() = Some(Rc::new(integer_address_annotation_value()));
         let mut value_to_var = HashMap::new();
         value_to_var.insert(ptr.clone(), ptr.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
         let stores: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1534,7 +1538,7 @@ mod tests {
         let mut value_to_var = HashMap::new();
         value_to_var.insert(elem.clone(), elem.clone());
         value_to_var.insert(exposed.clone(), exposed.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
 
         let ops: Vec<_> = graph
             .iter_block_ops()
@@ -1638,7 +1642,7 @@ mod tests {
 
         let mut value_to_var = HashMap::new();
         value_to_var.insert(elem.clone(), elem.clone());
-        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &value_to_var, &|_| false, &|_| None, &|_| false);
 
         let ops: Vec<_> = graph.iter_block_ops().map(|(_, op)| op).collect();
         let dump: Vec<_> = ops.iter().map(|op| format!("{:?}", op.kind)).collect();
@@ -1738,7 +1742,9 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(key));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None, &|_| {
+            false
+        });
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1820,7 +1826,9 @@ mod tests {
             false,
         );
         graph.set_return(entry, None);
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None, &|_| {
+            false
+        });
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -1902,7 +1910,9 @@ mod tests {
             false,
         );
         graph.set_return(entry, None);
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None, &|_| {
+            false
+        });
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -2004,7 +2014,9 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(inner_read));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None, &|_| {
+            false
+        });
     }
 
     fn one_field_key_struct() -> Struct {
@@ -2083,6 +2095,7 @@ mod tests {
             &HashMap::new(),
             struct_is_repr_transparent,
             &|_| None,
+            &|_| false,
         );
         graph
     }
@@ -2157,7 +2170,9 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(read));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None, &|_| {
+            false
+        });
         let reads: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
@@ -2233,7 +2248,9 @@ mod tests {
             )
             .unwrap();
         graph.set_return(entry, Some(r0));
-        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(&mut graph, &HashMap::new(), &|_| false, &|_| None, &|_| {
+            false
+        });
         let ops: Vec<_> = graph
             .iter_block_ops()
             .map(|(_, op)| format!("{:?}", op.kind))

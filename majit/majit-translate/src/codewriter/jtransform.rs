@@ -19298,7 +19298,7 @@ fn remap_value(
 /// a Constant occupying a Variable-only slot is a Const* that defines that
 /// variable. Called once at `do_rename(result, Constant)` so later
 /// Variable-only uses of `result` stay defined.
-fn materialize_const_result(
+pub(crate) fn materialize_const_result(
     result: crate::flowspace::model::Variable,
     c: &crate::flowspace::model::Constant,
 ) -> SpaceOperation {
