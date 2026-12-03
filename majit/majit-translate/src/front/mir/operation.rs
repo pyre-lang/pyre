@@ -10823,6 +10823,12 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: pair slice projection read as one value"
             )));
         }
+        // `(usize, &mut T)` inside `Enumerate::next`'s `Some`. One
+        // `__pos_0` read is the index; field 1 is the item address.
+        // A direct `Option<&mut T>` field stays on `pair_iter_item`.
+        if let Some(var) = self.try_resolve_repeat_enumerate_tuple_field(mir_bb, &place)? {
+            return Ok(var);
+        }
         // The `Some` payload of a pair-slice iterator's `next` is the item at
         // the index the range iterator yielded. The option local holds that
         // iterator's items and the `next` result.

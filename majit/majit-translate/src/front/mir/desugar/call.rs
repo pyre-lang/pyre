@@ -287,6 +287,13 @@ impl<'a> Lowering<'a> {
         if self.is_pair_call(&call, dest_local) {
             return self.lower_pair_call(mir_bb, call, dest_local, target);
         }
+        // `Enumerate::next` of a Repeat object array is `IterMut::next`
+        // of the slice-iterator index (`ListIteratorRepr`). The generic
+        // recorder would treat the original target as `Enumerate::next`
+        // and store the `(usize, item)` tuple.
+        if self.try_lower_repeat_enumerate_next(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
         let slice_next = self.slice_iter_next_value(&call);
         // Consumed at the block close below, after the producer call op.
         self.owner_root_reroot = self.owner_root_reroot_call(mir_bb, &call, dest_local)?;

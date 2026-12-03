@@ -2774,12 +2774,15 @@ impl<'a> Lowering<'a> {
             let Some(LocalValue::One(second)) = out.get(shadow).cloned().flatten() else {
                 continue;
             };
-            let is_iter = self
-                .body
-                .locals
-                .locals
-                .get(local)
-                .is_some_and(|loc| self.pair_iter_kind(&loc.ty).is_some());
+            // `Enumerate<IterMut<T>>` of a Repeat object array is the
+            // same slice iterator (`ListIteratorRepr`): the local word
+            // is the index and the shadow is the item pointer. A pair
+            // slice's shadow is the length, so only the adapter value
+            // rebuilds `SliceIter`.
+            let is_iter = self.body.locals.locals.get(local).is_some_and(|loc| {
+                self.pair_iter_kind(&loc.ty).is_some()
+                    || tyref_is_object_enumerate_value(&loc.ty, self.llbc)
+            });
             let owner = self
                 .owner_shadow
                 .get(local)
