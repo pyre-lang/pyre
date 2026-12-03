@@ -4870,6 +4870,76 @@ mod tests {
         assert_eq!(int_fd.borrow().cache.borrow().len(), 1);
     }
 
+    #[test]
+    fn default_specialize_external_stub_splits_list_item_types() {
+        // Bodyless generic residual (`register_external` /
+        // `SomeExternalFunction.call`): `default_specialize` keys
+        // `FunctionDesc.cachedgraph` per argument instantiation
+        // (`specialize.py` `specialize_arglistitemtype` /
+        // `specialize_argtype`, `annlowlevel.py` `lowlevelspecialize`).
+        // Two `pycall`s with `SomeList` of distinct item types annotate
+        // on distinct graphs; `cachedgraph(None)` would `mergeinputargs`
+        // `ListItem.merge` (`listdef.py`).
+        let (_ann, bk) = ann_bk();
+        let declared = SomeValue::Integer(SomeInteger::default());
+        let fd = residual_function_desc(bk, "find_item", "iter", declared);
+
+        let list_str = SomeValue::List(SomeList::new(ListDef::new(
+            None,
+            SomeValue::String(SomeString::default()),
+            false,
+            false,
+        )));
+        let list_inst = SomeValue::List(SomeList::new(ListDef::new(
+            None,
+            SomeValue::Instance(SomeInstance::new(
+                Some(ClassDef::new_standalone("mod::Entry", None)),
+                false,
+                std::collections::BTreeMap::new(),
+            )),
+            false,
+            false,
+        )));
+        fd.pycall(
+            None,
+            &ArgumentsForTranslation::new(vec![Some(list_str.clone())], None, None),
+            &SomeValue::Impossible,
+            None,
+        )
+        .expect("list-of-str pycall");
+        fd.pycall(
+            None,
+            &ArgumentsForTranslation::new(vec![Some(list_inst.clone())], None, None),
+            &SomeValue::Impossible,
+            None,
+        )
+        .expect("list-of-instance pycall");
+        let g_str = fd
+            .specialize(&mut vec![Some(list_str.clone())], None)
+            .expect("list-of-str specialize")
+            .expect_graph()
+            .unwrap();
+        let g_inst = fd
+            .specialize(&mut vec![Some(list_inst)], None)
+            .expect("list-of-instance specialize")
+            .expect_graph()
+            .unwrap();
+        let g_str_again = fd
+            .specialize(&mut vec![Some(list_str)], None)
+            .expect("list-of-str again")
+            .expect_graph()
+            .unwrap();
+        assert!(
+            !Rc::ptr_eq(&g_str, &g_inst),
+            "list item types must not share a cached stub graph"
+        );
+        assert!(
+            Rc::ptr_eq(&g_str, &g_str_again),
+            "the same list item type reuses the cached stub graph"
+        );
+        assert_eq!(fd.cache.borrow().len(), 2);
+    }
+
     /// `annlowlevel.py` `LowLevelAnnotatorPolicy.lowlevelspecialize`
     /// keys `cachedgraph` on `annotation_to_lltype` for pointer args.
     /// The keyed copy of a bodyless external (`register_external` /
