@@ -7186,9 +7186,10 @@ impl PyFrame {
                         false,
                         "unexpected opcode in generator prologue at pc {pc}: {other:?}"
                     );
-                    return Err(crate::PyError::system_error(format!(
-                        "unexpected opcode in generator prologue at pc {pc}: {other:?}"
-                    )));
+                    // pyframe.py initialize_as_generator: constant message on the impossible arm.
+                    return Err(crate::PyError::system_error(
+                        "unexpected opcode in generator prologue",
+                    ));
                 }
             }
             pc += 1;
