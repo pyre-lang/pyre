@@ -54,7 +54,7 @@ use crate::codewriter::type_state::{ConcreteType, valuetype_to_concrete};
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{
     AlwaysInline, Block, BlockKey, BlockRef, BlockRefExt, ConstValue, Constant, GraphFunc,
-    GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, Variable,
+    GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, SpaceOperation, Variable,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::model::{FunctionGraph as LegacyGraph, OpKind};
@@ -4258,7 +4258,7 @@ fn build_stub_pygraph_with_result_shell_and_func(
         .iter()
         .map(|n| Hlvalue::Variable(Variable::named(n)))
         .collect();
-    let startblock = Block::shared(inputargs);
+    let startblock = Block::shared(inputargs.clone());
     let shell = Rc::new(return_someval);
     // Link arg: a Variable carrying FUNC.RESULT, never a Constant
     // (`Bookkeeper::immutableconstant` would leak `const_box`). Distinct
@@ -4277,6 +4277,23 @@ fn build_stub_pygraph_with_result_shell_and_func(
         Hlvalue::Variable(return_var),
     );
     graph_inner.func = Some(func.clone());
+    // `checkgraph` (`model.py`): every Variable used in a block must
+    // be an inputarg or an `op.result`. A body of one `direct_call` of
+    // the opaque funcobj is `ExternalFunctionRepr.rtype_simple_call`
+    // (`extfunc.py` `hop2.genop('direct_call', …)` of
+    // `functionptr(..., _external_name=name)`) and the
+    // `look_inside_iff` trampoline (`rlib/jit.py`). `flowin` does not
+    // dispatch `direct_call`, so the pre-seeded shells stay.
+    let mut call_args = Vec::with_capacity(1 + inputargs.len());
+    call_args.push(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+        HostObject::new_user_function(func.clone()),
+    ))));
+    call_args.extend(inputargs);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "direct_call",
+        call_args,
+        Hlvalue::Variable(stub_result.clone()),
+    ));
     let link = Rc::new(RefCell::new(Link::new(
         vec![Hlvalue::Variable(stub_result)],
         Some(graph_inner.returnblock.clone()),
@@ -23768,6 +23785,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_stub_pygraph_passes_checkgraph() {
+        let sig = Signature::new(vec!["obj".to_string()], None, None);
+        let pygraph = build_stub_pygraph_for_lltype("is_none".to_string(), sig, LowLevelType::Bool)
+            .expect("Bool return must produce a stub pygraph");
+        let graph = pygraph.graph.borrow();
+        crate::flowspace::model::checkgraph(&graph);
+        let start = graph.startblock.borrow();
+        assert_eq!(
+            start.operations.len(),
+            1,
+            "one opaque call defines the result"
+        );
+        assert_eq!(start.operations[0].opname, "direct_call");
+        assert!(
+            matches!(start.operations[0].args.first(), Some(Hlvalue::Constant(_))),
+            "direct_call args[0] is the funcobj Constant"
+        );
+        let link = start.exits[0].borrow();
+        assert_eq!(
+            start.operations[0].result,
+            *link.args[0]
+                .as_ref()
+                .expect("stub Link carries the defined result"),
+            "link arg is the direct_call result"
+        );
+    }
+
     fn bodyless_extern_wrapper_call_graph(
         ext_segments: &[&str],
         result_ty: ValueType,
@@ -24511,10 +24556,14 @@ mod tests {
     ) -> (String, crate::annotator::model::SomeValue) {
         let graph = pygraph.graph.borrow();
         let start = graph.startblock.borrow();
-        assert!(
-            start.operations.is_empty(),
-            "argtype stub has no residual body"
+        // One `direct_call` of the opaque funcobj defines the result
+        // (`extfunc.py` `ExternalFunctionRepr.rtype_simple_call`).
+        assert_eq!(
+            start.operations.len(),
+            1,
+            "argtype stub body is one opaque call"
         );
+        assert_eq!(start.operations[0].opname, "direct_call");
         let link = start.exits[0].borrow();
         let Some(Hlvalue::Variable(ret)) = link.args[0].as_ref() else {
             panic!("stub return is a Variable");

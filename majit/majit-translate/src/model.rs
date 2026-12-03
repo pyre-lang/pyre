@@ -5031,6 +5031,39 @@ pub(crate) fn container_leaf_descriptor(
     nest_inline_leaf(container_field, at_offset_zero, leaf).field
 }
 
+/// Leaves `lower_struct_ptr_writes_with` `FieldInit::Copy` writes for
+/// `owner.field` (`heaptracker.py all_fielddescrs` /
+/// `llmemory._reccopy_lazy`).
+///
+/// `Inline` with a known offset is one descriptor per inner leaf
+/// (`container_leaf_descriptor`). `NotInline`, `Unknown`, and `Inline`
+/// with unknown offset keep the field as one word: the copy path must
+/// not invent a layout.
+pub(crate) fn copy_field_write_leaves(
+    field: &FieldDescriptor,
+    ty: &ValueType,
+    shape: &InlineFieldShape,
+) -> Vec<(FieldDescriptor, ValueType)> {
+    match shape {
+        InlineFieldShape::Inline(expansion) => match expansion.offset_zero {
+            Some(at_offset_zero) => expansion
+                .leaves
+                .iter()
+                .map(|leaf| {
+                    (
+                        container_leaf_descriptor(field, at_offset_zero, leaf),
+                        leaf.ty.clone(),
+                    )
+                })
+                .collect(),
+            None => vec![(field.clone(), ty.clone())],
+        },
+        InlineFieldShape::NotInline | InlineFieldShape::Unknown => {
+            vec![(field.clone(), ty.clone())]
+        }
+    }
+}
+
 pub(crate) fn lower_struct_ptr_writes_with(
     graph: &mut FunctionGraph,
     struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
@@ -5350,23 +5383,14 @@ pub(crate) fn lower_struct_ptr_writes_with(
             FieldInit::Copy { source, fields } => {
                 let mut copies = Vec::new();
                 for (field, ty) in fields {
-                    match expand_inline_struct(&rewrite.owner, &field.name) {
-                        InlineFieldShape::Inline(expansion) => {
-                            // `_reccopy_lazy` descends into both `subsrc` and `subdst`;
-                            // the read uses the same container descriptor as the write.
-                            let Some(at_offset_zero) = expansion.offset_zero else {
-                                copies.push((field.clone(), field, ty));
-                                continue;
-                            };
-                            for leaf in expansion.leaves {
-                                let write =
-                                    container_leaf_descriptor(&field, at_offset_zero, &leaf);
-                                copies.push((write.clone(), write, leaf.ty));
-                            }
-                        }
-                        InlineFieldShape::NotInline | InlineFieldShape::Unknown => {
-                            copies.push((field.clone(), field, ty))
-                        }
+                    // `_reccopy_lazy` descends into both `subsrc` and `subdst`;
+                    // the read uses the same container descriptor as the write.
+                    for (leaf, leaf_ty) in copy_field_write_leaves(
+                        &field,
+                        &ty,
+                        &expand_inline_struct(&rewrite.owner, &field.name),
+                    ) {
+                        copies.push((leaf.clone(), leaf, leaf_ty));
                     }
                 }
                 for (read_field, write_field, ty) in copies {

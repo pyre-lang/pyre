@@ -2489,6 +2489,18 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // `ptr::write(dest, T { .. })` of a fused struct-field
+                // `ptr::add` is `setinteriorfield` (`rewrite_op_setinteriorfield`).
+                if self.try_lower_interior_aggregate_ptr_write(
+                    mir_bb,
+                    &reg,
+                    &args,
+                    &arg_locals,
+                    dest_local,
+                    target,
+                )? {
+                    return Ok(());
+                }
                 // `core::ptr::write` of a Copy scalar or thin pointer is a
                 // raw store into the already-allocated object.  An aggregate
                 // write is left for `lower_struct_ptr_writes`.

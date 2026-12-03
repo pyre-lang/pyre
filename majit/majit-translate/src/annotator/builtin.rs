@@ -3555,7 +3555,6 @@ fn cast_instance_to_base_ptr(
             "cast_instance_to_base_ptr() expects one positional argument",
         ));
     }
-    let _ = arg_at(args_s, 0, "cast_instance_to_base_ptr");
     Ok(lltype_to_annotation(OBJECTPTR.clone()))
 }
 
@@ -3572,7 +3571,6 @@ fn hlstr(
             "hlstr() expects one positional argument",
         ));
     }
-    let _ = arg_at(args_s, 0, "hlstr");
     Ok(SomeValue::String(SomeString::new(true, false)))
 }
 
@@ -3591,7 +3589,6 @@ fn llstr(
             "llstr() expects one positional argument",
         ));
     }
-    let _ = arg_at(args_s, 0, "llstr");
     Ok(lltype_to_annotation(STRPTR.clone()))
 }
 
@@ -4157,6 +4154,29 @@ mod tests {
     }
 
     #[test]
+    fn cast_instance_to_base_ptr_annotates_unannotated_slot_as_objectptr() {
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        let out = super::cast_instance_to_base_ptr(&bk(), &[None], &HashMap::new())
+            .expect("CastObjectToPtrEntry.compute_result_annotation ignores the instance");
+        assert_eq!(out, lltype_to_annotation(OBJECTPTR.clone()));
+    }
+
+    #[test]
+    fn hlstr_annotates_unannotated_slot_as_nullable_somestring() {
+        use crate::annotator::model::SomeObjectTrait;
+        let out = super::hlstr(&bk(), &[None], &HashMap::new())
+            .expect("HLStrEntry.compute_result_annotation ignores the argument");
+        let SomeValue::String(s) = &out else {
+            panic!("hlstr annotates as SomeString, got {out:?}");
+        };
+        assert!(
+            s.can_be_none(),
+            "hlstr is SomeString(can_be_None=True), got {s:?}"
+        );
+        assert!(!s.inner.no_nul);
+    }
+
+    #[test]
     fn llstr_annotates_as_strptr() {
         use crate::translator::rtyper::llannotation::lltype_to_annotation;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
@@ -4166,6 +4186,19 @@ mod tests {
             &HashMap::new(),
         )
         .expect("LLStrEntry.compute_result_annotation ignores the argument");
+        assert_eq!(
+            out,
+            lltype_to_annotation(STRPTR.clone()),
+            "llstr annotates as lltype_to_annotation(STRPTR)"
+        );
+    }
+
+    #[test]
+    fn llstr_annotates_unannotated_slot_as_strptr() {
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        let out = super::llstr(&bk(), &[None], &HashMap::new())
+            .expect("LLStrEntry.compute_result_annotation ignores the argument");
         assert_eq!(
             out,
             lltype_to_annotation(STRPTR.clone()),

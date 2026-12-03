@@ -389,11 +389,26 @@ pub(crate) struct AggregateCtor {
     pub(in crate::front::mir) fields: Vec<AggregateField>,
 }
 
+/// Mix-level conversion of a store into a harvested low-level struct
+/// field (`annlowlevel.py` `LLStrEntry` / `CastObjectToPtrEntry`).
+/// Classified from the instantiated field type and the row lltype, never
+/// a type or field name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::front::mir) enum HarvestedLlptrKind {
+    /// `rclass::OBJECTPTR`: `cast_instance_to_base_ptr`.
+    ObjectPtr,
+    /// `rstr.STRPTR`: `llstr`.
+    StrPtr,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::front::mir) struct AggregateField {
     pub(in crate::front::mir) name: String,
     /// Zero-sized: no slot, no write.
     pub(in crate::front::mir) void: bool,
+    /// Mix-level store conversion. Set from the substituted field type
+    /// (`aggregate_shape` / `constructor_fn_item_shape`).
+    pub(in crate::front::mir) harvested_llptr: Option<HarvestedLlptrKind>,
     /// Instance root the stored value is narrowed to.
     pub(in crate::front::mir) narrow_root: Option<String>,
     /// Shared `&[u8]` field: store `{data, len}` via `FatData`/`FatLen`,
@@ -644,12 +659,56 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
     Ok(res)
 }
 
+/// Operand of a mix-level store into a harvested low-level struct field
+/// (`annlowlevel.py` `LLStrEntry.specialize_call` /
+/// `CastObjectToPtrEntry.specialize_call`). A Variable, or
+/// `ConstValue::None` materialised as `ConstNone`. Any other Const is
+/// not a high-level string / instance.
+pub(in crate::front::mir) fn emit_harvested_llptr_store_operand(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    value: LinkArg,
+    field_name: &str,
+    kind: HarvestedLlptrKind,
+) -> Result<LinkArg, LowerError> {
+    let (unsupported, expect_msg) = match kind {
+        HarvestedLlptrKind::StrPtr => (
+            format!("llstr of a non-None constant into harvested STRPTR field {field_name}"),
+            "llstr defines a result",
+        ),
+        HarvestedLlptrKind::ObjectPtr => (
+            format!(
+                "cast_instance_to_base_ptr of a non-None constant into harvested OBJECTPTR field {field_name}"
+            ),
+            "cast_instance_to_base_ptr defines a result",
+        ),
+    };
+    let operand = match value {
+        LinkArg::Value(var) => var,
+        LinkArg::Const(constant) => match &constant.value {
+            crate::flowspace::model::ConstValue::None => graph
+                .push_op_var(block, OpKind::ConstNone, true)
+                .expect(expect_msg),
+            _ => return Err(LowerError::Unsupported(unsupported)),
+        },
+    };
+    let call = match kind {
+        HarvestedLlptrKind::StrPtr => crate::model::llstr_call(operand),
+        HarvestedLlptrKind::ObjectPtr => crate::model::cast_instance_to_base_ptr_call(operand),
+    };
+    Ok(LinkArg::Value(
+        graph.push_op_var(block, call, true).expect(expect_msg),
+    ))
+}
+
 /// Store a CCHARP operand as the int-banked field (`rffi.py` `CCHARP`).
 /// `rptr.py` `PtrRepr.rtype_setattr` / `rtuple.py` `newtuple` take the
 /// operand with `hop.inputarg` (converted to the field repr); a missing
 /// conversion is a `TyperError`. CCHARP paints Unsigned only for a raw `*u8`
 /// field. A `cast_instance` Ref retype would union `SomePtr` with
-/// `SomeInstance`.
+/// `SomeInstance`. A harvested `STRPTR` / `OBJECTPTR` field converts
+/// through [`emit_harvested_llptr_store_operand`] first
+/// (`InstanceRepr.rtype_setattr` / `HighLevelOp.inputargs`).
 fn ctor_ccharp_field_store(
     graph: &mut FunctionGraph,
     block: BlockId,
@@ -695,6 +754,23 @@ fn ctor_ccharp_field_store(
             field.name,
             value.concretetype(),
         )));
+    }
+    if let Some(kind) = field.harvested_llptr {
+        let wrapped = emit_harvested_llptr_store_operand(
+            graph,
+            block,
+            LinkArg::Value(value.clone()),
+            &field.name,
+            kind,
+        )?;
+        let stored = wrapped
+            .as_variable()
+            .cloned()
+            .expect("harvested llptr store materialises a Variable");
+        return Ok((
+            stored,
+            positional_ctor_field_value_type(&ctor.result_owner, &field.name),
+        ));
     }
     let stored = match &field.narrow_root {
         Some(root) => {

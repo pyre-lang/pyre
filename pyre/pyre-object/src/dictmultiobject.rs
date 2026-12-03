@@ -93,6 +93,10 @@ impl crate::rordereddict::EntryDummy for ObjectKey {
 impl crate::rordereddict::DirectCompare for ObjectKey {
     #[inline]
     fn direct_compare(&self, key: &Self) -> bool {
+        // Same pending-rpyexc rule and placement as `dict_keys_equal`.
+        if crate::interp_exceptions::rpyexc_occurred() {
+            return false;
+        }
         std::ptr::eq(self.0, key.0)
     }
 }
@@ -9219,6 +9223,73 @@ mod tests {
             // The dict is unchanged: k1 intact, k2 never inserted.
             assert_eq!(w_int_get_value(w_dict_lookup(dict, k1).unwrap()), 1);
             assert!(w_dict_lookup(dict, k2).is_none());
+        }
+    }
+
+    /// `ObjectKey::direct_compare` is the identity test `ll_dict_lookup`
+    /// runs before hash-gated `keyeq`.  A pending rpyexc from an earlier
+    /// comparison in the same probe must make even `(k, k)` a miss, the
+    /// same rule `dict_keys_equal` uses above its identity shortcut.
+    #[test]
+    fn object_key_direct_compare_is_false_while_rpyexc_pending() {
+        crate::interp_exceptions::install_test_rpyexc();
+        let obj = w_int_new(1);
+        let k = ObjectKey(obj);
+        assert!(crate::rordereddict::DirectCompare::direct_compare(&k, &k));
+        crate::interp_exceptions::rpyexc_raise(obj);
+        assert!(crate::interp_exceptions::rpyexc_occurred());
+        assert!(!crate::rordereddict::DirectCompare::direct_compare(&k, &k));
+        let _ = crate::interp_exceptions::rpyexc_fetch();
+        assert!(crate::rordereddict::DirectCompare::direct_compare(&k, &k));
+    }
+
+    /// A bucket that already holds a raising key and the incoming key's
+    /// own object: `lookup_for_store` probes the raising key first, then
+    /// the own-key slot.  Direct-compare must not match the own object
+    /// after that raise, or `insert` REPLACES and the checked store's
+    /// `dict_entries_pop_last` undo drops an unrelated last entry.
+    #[test]
+    fn raising_eq_then_own_key_in_same_bucket_does_not_replace() {
+        let _guard = RAISING_EQ_CALLS_LOCK.lock();
+        crate::interp_exceptions::install_test_rpyexc();
+        unsafe {
+            let mut entries = object_dict_storage_new();
+            let hash = 42i64;
+            let k_raise = w_int_new(1);
+            let k_own = w_int_new(2);
+            let k_later = w_int_new(3);
+            let v_raise = w_int_new(10);
+            let v_own = w_int_new(20);
+            let v_later = w_int_new(30);
+            let v_new = w_int_new(99);
+            assert!(dict_entries_insert_hashed(&mut entries, hash, k_raise, v_raise).is_none());
+            assert!(dict_entries_insert_hashed(&mut entries, hash, k_own, v_own).is_none());
+            assert!(dict_entries_insert_hashed(&mut entries, hash, k_later, v_later).is_none());
+            assert_eq!(entries.len(), 3);
+
+            RAISING_EQ_CALLS.with(|c| c.set(0));
+            crate::dict_eq_hook::register_eq_w_hook(raising_eq);
+            let previous = dict_entries_insert_hashed(&mut entries, hash, k_own, v_new);
+            crate::dict_eq_hook::clear_eq_w_hook();
+
+            assert!(previous.is_none(), "raise must miss, so the store appends");
+            assert!(crate::interp_exceptions::rpyexc_occurred());
+            dict_entries_pop_last(&mut entries);
+            let _ = crate::interp_exceptions::rpyexc_fetch();
+            assert_eq!(RAISING_EQ_CALLS.with(std::cell::Cell::get), 1);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(
+                w_int_get_value(dict_entries_probe_hashed(&entries, hash, k_own).unwrap()),
+                20
+            );
+            assert_eq!(
+                w_int_get_value(dict_entries_probe_hashed(&entries, hash, k_later).unwrap()),
+                30
+            );
+            assert_eq!(
+                w_int_get_value(dict_entries_probe_hashed(&entries, hash, k_raise).unwrap()),
+                10
+            );
         }
     }
 

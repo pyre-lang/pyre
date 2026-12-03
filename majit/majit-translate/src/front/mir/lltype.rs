@@ -8266,6 +8266,37 @@ pub(in crate::front::mir) fn inline_struct_field_leaves(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> crate::model::InlineFieldShape {
+    inline_struct_field_leaves_for_ty(
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        owner,
+        field_name,
+        raw_alloc_flavor_structs,
+        struct_fields,
+        None,
+    )
+}
+
+/// Same as [`inline_struct_field_leaves`], with an optional use-site
+/// field type. `None` keeps the declaration type (ordinary copy path).
+/// The interior ITEM path passes the substituted field type of the
+/// instantiated ITEM (`tyref_subst_bound_typevar` /
+/// `substitute_spill_typevars`) so `Item<T>` with `T = Inner { a, b }`
+/// walks Inner's leaves (`llmemory.py` `_reccopy`) instead of storing
+/// the container as one word (`rptr.py` `InteriorPtrRepr.rtype_setattr`
+/// `not isinstance(FIELD_TYPE, lltype.ContainerType)`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    owner: &str,
+    field_name: &str,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+    instantiated_field_ty: Option<&TyRef>,
+) -> crate::model::InlineFieldShape {
     let Some(td) = type_decl_by_owner_root(llbc, owner) else {
         return crate::model::InlineFieldShape::Unknown;
     };
@@ -8279,23 +8310,24 @@ pub(in crate::front::mir) fn inline_struct_field_leaves(
     else {
         return crate::model::InlineFieldShape::Unknown;
     };
+    let field_ty = instantiated_field_ty.unwrap_or(&field.ty);
     // A pointer field is one word whatever its pointee's generic arguments
     // (`lltype.Ptr`); only a by-value field can hide an inline struct.
-    let is_pointer_word = tyref_node(&field.ty, llbc)
+    let is_pointer_word = tyref_node(field_ty, llbc)
         .and_then(|n| strip_ty_indirections(n, llbc))
         .is_some_and(|node| {
             node.as_object()
                 .is_some_and(|o| o.contains_key("Ref") || o.contains_key("RawPtr"))
                 || type_node_is_thin_box(node, llbc)
         });
-    // The declaration's field type is not substituted with the owner's
-    // generic arguments; a type variable in a by-value field leaves the
-    // shape unknown.
-    if !is_pointer_word && super::tyref_mentions_typevar(&field.ty, llbc) {
+    // A type variable in a by-value field leaves the shape unknown.
+    // The interior path substitutes first; a remaining TypeVar is still
+    // unknown.
+    if !is_pointer_word && super::tyref_mentions_typevar(field_ty, llbc) {
         return crate::model::InlineFieldShape::Unknown;
     }
     match tyref_by_value_struct_shape(
-        &field.ty,
+        field_ty,
         llbc,
         tombstoned,
         gc_struct_ids,
@@ -8314,7 +8346,7 @@ pub(in crate::front::mir) fn inline_struct_field_leaves(
                 offset_zero,
                 leaves: collect_by_value_struct_leaves(
                     nested,
-                    &field.ty,
+                    field_ty,
                     llbc,
                     tombstoned,
                     gc_struct_ids,

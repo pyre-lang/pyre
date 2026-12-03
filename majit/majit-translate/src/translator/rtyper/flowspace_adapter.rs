@@ -3846,14 +3846,29 @@ pub fn translate_op(
         // `SomeInstance(owner)`.  `getuniqueclassdef_for_struct_root` first
         // forces the struct's field rows to be projected so the trailing
         // payload `FieldWrite(result, …)` resolves.
+        // A leftover `GcArray` ITEM ctor (`rordereddict.py` `DICTENTRY`)
+        // is not an rtyped shape: `get_ll_dict` builds `GcArray(DICTENTRY)`
+        // and `_ll_malloc_entries` allocates the array. A ClassDef intern
+        // would make mix-level `cast_instance_to_base_ptr` / `llstr` stores
+        // setattr through `SomeInstance` and union `Ptr ∪ Instance`.
         OpKind::New { owner, .. } | OpKind::NewWithVtable { owner, .. } => {
             let bk = call_registry.bookkeeper();
+            let result = resolve_result_hlvalue(op, value_map)?;
+            if bk.struct_fields.borrow().as_ref().is_some_and(|reg| {
+                crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, owner)
+            }) {
+                return Err(TyperError::message(format!(
+                    "translate_op: allocation owner {owner:?} is a GcArray ITEM Struct \
+                     (rordereddict.py DICTENTRY). get_ll_dict builds GcArray(DICTENTRY); \
+                     _ll_malloc_entries allocates the array; a standalone ITEM malloc \
+                     is not an rtyped shape"
+                )));
+            }
             bk.getuniqueclassdef_for_struct_root(owner).map_err(|e| {
                 TyperError::message(format!(
                     "translate_op: allocation owner {owner:?} is not a known struct root: {e}"
                 ))
             })?;
-            let result = resolve_result_hlvalue(op, value_map)?;
             Ok(vec![instantiate_op(
                 bk.intern_class_by_qualname(owner),
                 result,
@@ -5109,6 +5124,26 @@ pub fn translate_op(
                              its field writes. Result slot = {}",
                             arg_hls.len(),
                             fmt_op_result(op),
+                        )));
+                    }
+                    if call_registry
+                        .bookkeeper()
+                        .struct_fields
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|reg| {
+                            crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(
+                                reg,
+                                class_host.qualname(),
+                            )
+                        })
+                    {
+                        return Err(TyperError::message(format!(
+                            "translate_op: SyntheticTransparentCtor {name:?} owner {:?} is a \
+                             GcArray ITEM Struct (rordereddict.py DICTENTRY). get_ll_dict \
+                             builds GcArray(DICTENTRY); _ll_malloc_entries allocates the \
+                             array; a standalone ITEM malloc is not an rtyped shape",
+                            class_host.qualname(),
                         )));
                     }
                     Ok(vec![instantiate_op(class_host, result)?])

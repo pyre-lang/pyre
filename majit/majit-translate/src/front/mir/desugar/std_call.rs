@@ -7023,8 +7023,9 @@ impl<'a> Lowering<'a> {
     }
 
     /// `core::ptr::write` of a Copy scalar or thin pointer.  An aggregate
-    /// write stays a residual call so `lower_struct_ptr_writes` can still
-    /// turn a constructor-shaped operand into field stores.
+    /// write of a fused GcArray ITEM is `setinteriorfield`; any other
+    /// aggregate stays a residual call so `lower_struct_ptr_writes` can
+    /// still turn a constructor-shaped operand into field stores.
     pub(in crate::front::mir) fn ptr_write_store_descr(
         &self,
         reg: &RegularCall,

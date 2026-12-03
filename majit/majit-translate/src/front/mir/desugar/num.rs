@@ -1633,6 +1633,7 @@ impl<'a> Lowering<'a> {
                 .map(|i| AggregateField {
                     name: format!("__pos_{i}"),
                     void: false,
+                    harvested_llptr: None,
                     narrow_root: None,
                     window: false,
                     dyn_fat: false,

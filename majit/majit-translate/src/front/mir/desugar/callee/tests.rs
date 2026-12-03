@@ -2997,6 +2997,95 @@ fn add_dest_struct_field_guard_classifies_uses() {
     );
 }
 
+#[test]
+fn add_dest_struct_field_guard_accepts_ptr_write_of_dest() {
+    use majit_charon_reader::ullbc::Unstructured;
+    let span = || {
+        serde_json::json!({
+            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
+            "generated_from_span": null
+        })
+    };
+    let ty = || serde_json::json!({"Deduplicated": 0});
+    let adt = || adt_ty(0);
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let field = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "ty": i64_ty,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            }
+        })
+    };
+    let place_local =
+        |i: u64, t: serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": t});
+    let local = |i: u64, t: serde_json::Value| serde_json::json!({"index": i, "name": null, "span": span(), "ty": t});
+    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![type_decl_struct(
+            0,
+            &["fixture", "Point"],
+            vec![field("x"), field("y")],
+        )],
+        vec![opaque_decl(
+            0,
+            &["core", "ptr", "write"],
+            vec![ty(), adt()],
+            unit_ty(),
+        )],
+    );
+    let body_json = serde_json::json!({
+        "span": span(),
+        "locals": {"arg_count": 0, "locals": [
+            local(0, unit_ty()),
+            local(1, ty()),
+            local(2, adt())
+        ]},
+        "body": [{
+            "statements": [stmt(serde_json::json!({
+                "Assign": [place_local(1, ty()), {"Use": [{"Const": null}, "No"]}]
+            }))],
+            "kind": "Regular",
+            "terminator": {
+                "kind": {
+                    "Call": {
+                        "call": {
+                            "func": {
+                                "Regular": {
+                                    "kind": {"Fun": 0},
+                                    "generics": {
+                                        "regions": [],
+                                        "types": [],
+                                        "const_generics": [],
+                                        "trait_refs": []
+                                    }
+                                }
+                            },
+                            "args": [
+                                {"Read": place_local(1, ty())},
+                                {"Read": place_local(2, adt())}
+                            ]
+                        },
+                        "dest": place_local(0, unit_ty()),
+                        "target": 0,
+                        "on_unwind": 0
+                    }
+                }
+            }
+        }]
+    });
+    let body: Unstructured = serde_json::from_value(body_json).expect("ptr::write fixture parses");
+    assert!(
+        super::struct_field_whole_entry_aliases(&llbc, &body, 1).is_some(),
+        "ptr::write(dest, T) is a whole-struct field store"
+    );
+}
+
 /// Distinctive `fn(bool) -> bool` so this fixture cannot collide with
 /// `unit_fn_ptr` / BuiltinCodeFn. Member names are invented (`hook_a` /
 /// `hook_b`); discovery keys on the `ProfileFunc` type, not those names.

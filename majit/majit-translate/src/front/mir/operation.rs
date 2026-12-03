@@ -97,6 +97,272 @@ fn path_is_option_or_result_unwrap_or_expect(path: &str) -> bool {
         || is_core_result_method(path, "expect")
 }
 
+/// Allocation that `try_lower_interior_aggregate_ptr_write` may drop
+/// when moving stores (`is_fresh_aggregate_ctor`, plus `New` /
+/// `NewWithVtable` from `scalar_replace_named_struct_aggregates`).
+fn is_interior_ptr_write_aggregate_alloc(kind: &OpKind) -> bool {
+    matches!(kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })
+        || crate::model::is_fresh_aggregate_ctor(kind)
+}
+
+fn interior_ptr_write_aggregate_has_alloc(graph: &FunctionGraph, aggregate: &Variable) -> bool {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            op.result.as_ref() == Some(aggregate) && is_interior_ptr_write_aggregate_alloc(&op.kind)
+        })
+}
+
+/// `FieldWrite`s of `aggregate` already in `operations` (the current
+/// emit block, before this `ptr::write`).
+fn field_writes_of_aggregate(
+    operations: &[SpaceOperation],
+    aggregate: &Variable,
+) -> Vec<(FieldDescriptor, LinkArg, ValueType)> {
+    operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite {
+                base,
+                field,
+                value,
+                ty,
+            } if base == aggregate => Some((field.clone(), value.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Exactly one `FieldWrite` named `name`, or `Ok(None)` when none.
+/// Two or more is `Err`: a later store is not a unique initializer
+/// (`malloc.py` `BaseMallocRemover._try_inline_malloc`).
+fn unique_named_store(
+    stores: &[(FieldDescriptor, LinkArg, ValueType)],
+    name: &str,
+) -> Result<Option<(FieldDescriptor, LinkArg, ValueType)>, ()> {
+    let mut found = None;
+    for store in stores {
+        if store.0.name == name {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(store.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// One-word ITEM leaf: a primitive scalar, or a pointer word (`lltype.Ptr`).
+/// A by-value struct paints `Ref` and is not this (`InteriorPtrRepr.rtype_setattr`
+/// refuses `lltype.ContainerType`).
+fn interior_item_field_is_one_word_leaf(ty: &ValueType, field_ty: &TyRef, llbc: &Llbc) -> bool {
+    match ty {
+        ValueType::Int
+        | ValueType::Unsigned
+        | ValueType::Bool
+        | ValueType::Float
+        | ValueType::SingleFloat
+        | ValueType::Int128
+        | ValueType::UInt128
+        | ValueType::Str
+        | ValueType::StringBuilder => true,
+        _ => tyref_node(field_ty, llbc)
+            .and_then(|n| strip_ty_indirections(n, llbc))
+            .and_then(|node| node.as_object())
+            .is_some_and(|o| o.contains_key("Ref") || o.contains_key("RawPtr")),
+    }
+}
+
+fn interior_leaf_is_void(ty: &ValueType) -> bool {
+    matches!(ty, ValueType::Void)
+}
+
+/// Stored operand of each ITEM leaf in `layout` order
+/// (`malloc.py` `BaseMallocRemover._try_inline_malloc`).
+///
+/// Every leaf has exactly one `FieldWrite` in `operations`: on the
+/// aggregate itself, or (for an inlined struct field) on the unique
+/// stored inner value. A partial set of leaf stores is refused. Every
+/// aggregate `FieldWrite` must be one of those initializers.
+/// Void fields are not in `layout` (`lltype.py` `Struct._names_without_voids`).
+///
+/// Inner objects collected in the second tuple slot still need the
+/// same lifetime proof as the outer aggregate before their stores
+/// may be forwarded.
+fn ordered_interior_leaf_stores(
+    layout: &[(FieldDescriptor, ValueType, TyRef)],
+    operations: &[SpaceOperation],
+    aggregate: &Variable,
+    expand_inline_struct: &dyn Fn(&FieldDescriptor, &TyRef) -> crate::model::InlineFieldShape,
+) -> Option<(
+    Vec<(FieldDescriptor, LinkArg, ValueType)>,
+    Vec<(Variable, String)>,
+)> {
+    let stores = field_writes_of_aggregate(operations, aggregate);
+    let mut ordered = Vec::new();
+    let mut used = Vec::new();
+    let mut inner_objects = Vec::new();
+    for (field, ty, field_ty) in layout {
+        if interior_leaf_is_void(ty) {
+            continue;
+        }
+        match expand_inline_struct(field, field_ty) {
+            crate::model::InlineFieldShape::Inline(expansion) => {
+                let at_offset_zero = expansion.offset_zero?;
+                let mut from_agg = Vec::new();
+                let mut any_leaf = false;
+                let mut missing_leaf = false;
+                for leaf in &expansion.leaves {
+                    if interior_leaf_is_void(&leaf.ty) {
+                        continue;
+                    }
+                    let desc = crate::model::container_leaf_descriptor(field, at_offset_zero, leaf);
+                    match unique_named_store(&stores, &desc.name).ok()? {
+                        Some(store) => {
+                            any_leaf = true;
+                            from_agg.push((desc, store.1, leaf.ty.clone()));
+                        }
+                        None => missing_leaf = true,
+                    }
+                }
+                if any_leaf && missing_leaf {
+                    return None;
+                }
+                if any_leaf {
+                    for (desc, _, _) in &from_agg {
+                        used.push(desc.name.clone());
+                    }
+                    ordered.extend(from_agg);
+                    continue;
+                }
+                let container = unique_named_store(&stores, &field.name).ok()??;
+                used.push(field.name.clone());
+                let inner = container.1.as_variable()?.clone();
+                let inner_stores = field_writes_of_aggregate(operations, &inner);
+                for leaf in &expansion.leaves {
+                    if interior_leaf_is_void(&leaf.ty) {
+                        continue;
+                    }
+                    let store = unique_named_store(&inner_stores, &leaf.field.name).ok()??;
+                    ordered.push((
+                        crate::model::container_leaf_descriptor(field, at_offset_zero, leaf),
+                        store.1,
+                        leaf.ty.clone(),
+                    ));
+                }
+                for (store_field, _, _) in &inner_stores {
+                    if !expansion
+                        .leaves
+                        .iter()
+                        .any(|leaf| leaf.field.name == store_field.name)
+                    {
+                        return None;
+                    }
+                }
+                inner_objects.push((inner, field.name.clone()));
+            }
+            crate::model::InlineFieldShape::NotInline | crate::model::InlineFieldShape::Unknown => {
+                let store = unique_named_store(&stores, &field.name).ok()??;
+                used.push(field.name.clone());
+                ordered.push((store.0, store.1, ty.clone()));
+            }
+        }
+    }
+    for (field, _, _) in &stores {
+        if !used.iter().any(|name| name == &field.name) {
+            return None;
+        }
+    }
+    Some((ordered, inner_objects))
+}
+
+/// True when `aggregate` appears as an op operand or link arg other
+/// than `FieldWrite.base` of its own stores.
+///
+/// `allowed_container_store` is the one extra use an inlined inner
+/// object may have: `FieldWrite(outer, field, inner)` (`malloc.py`
+/// `BaseMallocRemover._try_inline_malloc`). The outer aggregate
+/// passes `None`.
+fn graph_uses_aggregate_besides_field_stores(
+    graph: &FunctionGraph,
+    aggregate: &Variable,
+    allowed_container_store: Option<(&Variable, &str)>,
+) -> bool {
+    let mut seen_container_store = false;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if let OpKind::FieldWrite {
+                base, field, value, ..
+            } = &op.kind
+            {
+                if base == aggregate {
+                    if value.as_variable() == Some(aggregate) {
+                        return true;
+                    }
+                    continue;
+                }
+                if let Some((outer, name)) = allowed_container_store
+                    && base == outer
+                    && field.name == name
+                    && value.as_variable() == Some(aggregate)
+                {
+                    if seen_container_store {
+                        return true;
+                    }
+                    seen_container_store = true;
+                    continue;
+                }
+            }
+            if crate::inline::op_variable_refs(&op.kind)
+                .iter()
+                .any(|var| var == aggregate)
+            {
+                return true;
+            }
+        }
+        match &block.exitswitch {
+            Some(ExitSwitch::Value(var)) if var == aggregate => return true,
+            Some(ExitSwitch::Fused { args, .. }) if args.iter().any(|arg| arg == aggregate) => {
+                return true;
+            }
+            Some(ExitSwitch::LastException | ExitSwitch::Value(_) | ExitSwitch::Fused { .. })
+            | None => {}
+        }
+        for link in &block.exits {
+            if link
+                .args
+                .iter()
+                .any(|arg| arg.as_variable() == Some(aggregate))
+            {
+                return true;
+            }
+            if link.last_exception.as_ref().and_then(LinkArg::as_variable) == Some(aggregate)
+                || link.last_exc_value.as_ref().and_then(LinkArg::as_variable) == Some(aggregate)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inner object stored as a whole inlined field: same
+/// `_try_inline_malloc` lifetime as the outer aggregate, plus the one
+/// `FieldWrite(outer, field, inner)` that wraps it.
+fn interior_inner_object_is_full_move(
+    graph: &FunctionGraph,
+    inner: &Variable,
+    outer: &Variable,
+    container_field: &str,
+    link_args: &[Variable],
+) -> bool {
+    interior_ptr_write_aggregate_has_alloc(graph, inner)
+        && !link_args.iter().any(|var| var == inner)
+        && !graph_uses_aggregate_besides_field_stores(graph, inner, Some((outer, container_field)))
+}
+
 impl<'a> Lowering<'a> {
     /// `ptr::add` of a named struct pointee.
     ///
@@ -987,6 +1253,7 @@ impl<'a> Lowering<'a> {
         place_ty: &TyRef,
         container_is_enum: bool,
         owner_is_closure_env: bool,
+        convert_harvested_mix_level: bool,
     ) -> Result<Option<Variable>, LowerError> {
         let PlaceKind::Projection(pre, ProjectionElem::Atom(name)) = &inner.kind else {
             return Ok(None);
@@ -1081,23 +1348,15 @@ impl<'a> Lowering<'a> {
             });
             return Ok(Some(signed));
         }
-        if let Some(narrowed) = self.maybe_cast_harvested_objectptr_field_load(
+        if let Some(converted) = self.try_harvested_mix_level_field_load(
             bb_id,
             owner_root,
             place_ty,
             Some(field_ty),
             res.clone(),
+            convert_harvested_mix_level,
         ) {
-            return Ok(Some(narrowed));
-        }
-        if let Some(hl) = self.maybe_hlstr_harvested_strptr_field_load(
-            bb_id,
-            owner_root,
-            place_ty,
-            Some(field_ty),
-            res.clone(),
-        ) {
-            return Ok(Some(hl));
+            return Ok(Some(converted));
         }
         Ok(Some(res))
     }
@@ -1146,6 +1405,7 @@ impl<'a> Lowering<'a> {
             &place_ty,
             container_is_enum,
             owner_is_closure_env,
+            true,
         )
     }
 
@@ -1218,6 +1478,280 @@ impl<'a> Lowering<'a> {
             },
         });
         Ok(())
+    }
+
+    /// Registered ITEM fields of `ty` (`tyref_registered_struct_fields`,
+    /// the same list `lower_struct_ptr_writes_with` reads through
+    /// `registered_struct_layout`). Each descriptor is the low-level
+    /// value-read shape (`base_is_deref` left unset until the use).
+    /// Void fields are dropped (`lltype.py` `Struct._names_without_voids`).
+    /// The third slot is the substituted field type of the instantiated ITEM.
+    fn interior_item_struct_fields(
+        &self,
+        ty: &TyRef,
+    ) -> Option<Vec<(FieldDescriptor, ValueType, TyRef)>> {
+        let fields = tyref_registered_struct_fields(ty, self.llbc)?;
+        let owner_declared_gc = container_declared_gc(
+            ty,
+            self.llbc,
+            self.gc_struct_ids,
+            self.immutable_fields,
+            &self.raw_alloc_flavor_structs,
+        );
+        let mut out = Vec::with_capacity(fields.len());
+        for i in 0..fields.len() {
+            let payload = serde_json::json!([null, i]);
+            let (owner_root, field_name, mut field_ty, owner_id, host_index) =
+                self.resolve_adt_field(ty, &payload)?;
+            if super::tyref_mentions_typevar(&field_ty, self.llbc) {
+                if let Some(owner) =
+                    tyref_node(ty, self.llbc).and_then(|n| strip_ty_wrappers(n, self.llbc))
+                    && let Some(subst) = substitute_spill_typevars(&field_ty, owner, self.llbc)
+                {
+                    field_ty = subst;
+                }
+                if super::tyref_mentions_typevar(&field_ty, self.llbc) {
+                    field_ty = tyref_subst_bound_typevar(&field_ty, ty, self.llbc);
+                }
+            }
+            if self.field_lowers_as_void(&field_ty) {
+                continue;
+            }
+            let vty = crate::virtualizable_decl::overlay_virtualizable_llfield_value_type(
+                &owner_root,
+                &field_name,
+                self.value_type_of(&field_ty),
+            );
+            if interior_leaf_is_void(&vty) {
+                continue;
+            }
+            out.push((
+                FieldDescriptor::new(field_name, Some(owner_root))
+                    .with_owner_id(owner_id)
+                    .with_owner_declared_gc(owner_declared_gc)
+                    .with_host_index(host_index),
+                vty,
+                field_ty,
+            ));
+        }
+        Some(out)
+    }
+
+    /// Inline shape of an ITEM field against its instantiated type.
+    fn expand_inline_item_field(
+        &self,
+        field: &FieldDescriptor,
+        instantiated_field_ty: &TyRef,
+    ) -> crate::model::InlineFieldShape {
+        match field.owner_root.as_deref() {
+            Some(owner) => inline_struct_field_leaves_for_ty(
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                owner,
+                &field.name,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+                Some(instantiated_field_ty),
+            ),
+            None => crate::model::InlineFieldShape::Unknown,
+        }
+    }
+
+    /// ITEM fields expanded to non-container leaves
+    /// (`rptr.py InteriorPtrRepr.rtype_setattr` requires
+    /// `not isinstance(FIELD_TYPE, lltype.ContainerType)`).
+    /// An inlined struct with no Charon offset cannot spell
+    /// `container_leaf_descriptor` and is refused rather than stored
+    /// as one container word. Unknown layout of a non-leaf is the same
+    /// refusal: never one write of a container.
+    fn interior_item_leaf_fields(
+        &self,
+        layout: &[(FieldDescriptor, ValueType, TyRef)],
+    ) -> Result<Vec<(FieldDescriptor, ValueType)>, LowerError> {
+        let mut leaves = Vec::new();
+        for (field, ty, field_ty) in layout {
+            if interior_leaf_is_void(ty) {
+                continue;
+            }
+            let shape = self.expand_inline_item_field(field, field_ty);
+            if let crate::model::InlineFieldShape::Inline(expansion) = &shape
+                && expansion.offset_zero.is_none()
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "interior aggregate ptr::write of inlined struct field {} has no Charon offset",
+                    field.name
+                )));
+            }
+            if matches!(shape, crate::model::InlineFieldShape::Unknown)
+                && !interior_item_field_is_one_word_leaf(ty, field_ty, self.llbc)
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "interior aggregate ptr::write of field {} has unknown inline layout",
+                    field.name
+                )));
+            }
+            for (leaf, leaf_ty) in crate::model::copy_field_write_leaves(field, ty, &shape) {
+                if interior_leaf_is_void(&leaf_ty) {
+                    continue;
+                }
+                leaves.push((leaf, leaf_ty));
+            }
+        }
+        Ok(leaves)
+    }
+
+    /// `ptr::write(dest, T)` of a recorded struct-field `ptr::add`.
+    ///
+    /// Every ITEM *leaf* is `setinteriorfield`
+    /// (`jtransform.py rewrite_op_setinteriorfield` /
+    /// `rptr.py InteriorPtrRepr.rtype_setattr`). A fused dest never
+    /// residualizes: the `ptr::add` index lives only in
+    /// `interior_field_alias`. An embedded container is copied through
+    /// its leaves (`lower_struct_ptr_writes_with` /
+    /// `copy_field_write_leaves`).
+    ///
+    /// The constructor already wrapped harvested `STRPTR` / `OBJECTPTR`
+    /// fields (`annlowlevel.py` `LLStrEntry` / `CastObjectToPtrEntry`).
+    /// A `FieldRead` of those words stays low-level: no `hlstr` /
+    /// `cast_base_ptr_to_instance`.
+    ///
+    /// Stored operands are forwarded only for a full move: alloc
+    /// present, every leaf written exactly once in this emit block,
+    /// `graph_uses_aggregate_besides_field_stores` false, and the
+    /// aggregate not a link arg (`malloc.py`
+    /// `BaseMallocRemover._try_inline_malloc`). An inlined inner
+    /// object is forwarded only under the same proof, with the one
+    /// wrapping `FieldWrite` as its extra use. Then those allocs and
+    /// `FieldWrite`s leave the graph. Any other lifetime is a
+    /// `FieldRead` of each leaf (`lower_struct_ptr_writes_with`
+    /// `FieldInit::Copy`); a partial move is not allowed.
+    pub(in crate::front::mir) fn try_lower_interior_aggregate_ptr_write(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        args: &[Variable],
+        arg_locals: &[Option<usize>],
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 || !regular_call_is_ptr_write(reg, self.llbc) {
+            return Ok(false);
+        }
+        let Some(ptr_local) = arg_locals.first().copied().flatten() else {
+            return Ok(false);
+        };
+        if !self.interior_field_alias.contains_key(&ptr_local) {
+            return Ok(false);
+        }
+        let Some(agg_local) = arg_locals.get(1).copied().flatten() else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: interior aggregate ptr::write lost its value local"
+            )));
+        };
+        let Some(agg_ty) = self
+            .body
+            .locals
+            .locals
+            .get(agg_local)
+            .map(|loc| clone_tyref(&loc.ty))
+        else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: interior aggregate ptr::write value local {agg_local} has no type"
+            )));
+        };
+        let Some(layout) = self.interior_item_struct_fields(&agg_ty) else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: interior aggregate ptr::write has no registered struct field list"
+            )));
+        };
+        let leaves = self.interior_item_leaf_fields(&layout)?;
+        let aggregate = args[1].clone();
+        let bb_id = self.emit_bb(mir_bb);
+        self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        let full_move = interior_ptr_write_aggregate_has_alloc(&self.graph, &aggregate)
+            && !graph_uses_aggregate_besides_field_stores(&self.graph, &aggregate, None)
+            && !link_args.iter().any(|var| var == &aggregate);
+        let move_stores = if full_move {
+            let operations = self.graph.block(bb_id).operations.clone();
+            ordered_interior_leaf_stores(&layout, &operations, &aggregate, &|field, field_ty| {
+                self.expand_inline_item_field(field, field_ty)
+            })
+        } else {
+            None
+        };
+        let move_stores = match move_stores {
+            Some((stores, inners))
+                if inners.iter().all(|(inner, field_name)| {
+                    interior_inner_object_is_full_move(
+                        &self.graph,
+                        inner,
+                        &aggregate,
+                        field_name,
+                        &link_args,
+                    )
+                }) =>
+            {
+                Some((stores, inners))
+            }
+            _ => None,
+        };
+        if let Some((stores, _)) = move_stores.as_ref() {
+            for (field, value, ty) in stores {
+                self.emit_interior_field_write(
+                    mir_bb,
+                    bb_id,
+                    ptr_local,
+                    field.clone().with_base_is_deref(true),
+                    value.clone(),
+                    ty.clone(),
+                )?;
+            }
+        } else {
+            for (field, ty) in &leaves {
+                let read = self
+                    .graph
+                    .alloc_value_var_with_type(concretetype_for_field(ty));
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(read.clone()),
+                    kind: OpKind::FieldRead {
+                        base: aggregate.clone(),
+                        field: field.clone().with_base_is_deref(false),
+                        ty: ty.clone(),
+                        pure: false,
+                    },
+                });
+                self.emit_interior_field_write(
+                    mir_bb,
+                    bb_id,
+                    ptr_local,
+                    field.clone().with_base_is_deref(true),
+                    LinkArg::Value(read),
+                    ty.clone(),
+                )?;
+            }
+        }
+        if let Some((_, inners)) = move_stores.as_ref() {
+            for block in &mut self.graph.blocks {
+                block.operations.retain(|op| {
+                    let drop_alloc = op.result.as_ref().is_some_and(|res| {
+                        is_interior_ptr_write_aggregate_alloc(&op.kind)
+                            && (res == &aggregate || inners.iter().any(|(inner, _)| res == inner))
+                    });
+                    let drop_store = match &op.kind {
+                        OpKind::FieldWrite { base, .. } => {
+                            *base == aggregate || inners.iter().any(|(inner, _)| base == inner)
+                        }
+                        _ => false,
+                    };
+                    !drop_alloc && !drop_store
+                });
+            }
+        }
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
     }
 
     /// `&mut *dest` of a getitem element is that element InteriorPtr.
@@ -1406,7 +1940,7 @@ impl<'a> Lowering<'a> {
             (ValueType::Float, DecodedConst::Float(bits)) => Some(ConstValue::Float(bits)),
             // A harvested OBJECTPTR dest is a Ref, so the arms above do
             // not fire. Keep the Const so
-            // `emit_cast_instance_to_base_ptr_store` can accept `None`
+            // `emit_harvested_llptr_store_operand` can accept `None`
             // and decline any other constant
             // (`CastObjectToPtrEntry.specialize_call`).
             (_, decoded) if self.harvested_objectptr_field_projection(inner, elem, dest_ty) => {
@@ -2762,40 +3296,21 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Mix-level store of a classed instance into a harvested
-    /// `OBJECTPTR` field (`annlowlevel.py` `cast_instance_to_base_ptr`).
-    fn maybe_wrap_harvested_objectptr_store(
-        &mut self,
-        bb_id: BlockId,
+    /// Mix-level store kind of a harvested low-level struct field from
+    /// the instantiated field type and the row lltype
+    /// (`annlowlevel.py` `cast_instance_to_base_ptr` / `llstr`).
+    fn harvested_llptr_kind(
+        &self,
         owner_root: &str,
         dest_ty: &TyRef,
-        field_name: &str,
-        value: LinkArg,
-    ) -> Result<LinkArg, LowerError> {
-        let Some(reg) = self.struct_fields else {
-            return Ok(value);
-        };
-        let spelling = tyref_to_ast_string(dest_ty, self.llbc);
-        if !super::lltype::harvested_ll_objectptr_field(reg, owner_root, &spelling) {
-            return Ok(value);
+    ) -> Option<HarvestedLlptrKind> {
+        if self.harvested_objectptr_field(owner_root, dest_ty) {
+            Some(HarvestedLlptrKind::ObjectPtr)
+        } else if self.harvested_strptr_field(owner_root, dest_ty) {
+            Some(HarvestedLlptrKind::StrPtr)
+        } else {
+            None
         }
-        self.emit_cast_instance_to_base_ptr_store(bb_id, value, field_name)
-    }
-
-    /// Mix-level store of a high-level string into a harvested
-    /// `STRPTR` field (`annlowlevel.py` `llstr` / `LLStrEntry`).
-    fn maybe_wrap_harvested_strptr_store(
-        &mut self,
-        bb_id: BlockId,
-        owner_root: &str,
-        dest_ty: &TyRef,
-        field_name: &str,
-        value: LinkArg,
-    ) -> Result<LinkArg, LowerError> {
-        if !self.harvested_strptr_field(owner_root, dest_ty) {
-            return Ok(value);
-        }
-        self.emit_llstr_store(bb_id, value, field_name)
     }
 
     fn harvested_objectptr_field(&self, owner_root: &str, dest_ty: &TyRef) -> bool {
@@ -2877,41 +3392,6 @@ impl<'a> Lowering<'a> {
         self.harvested_objectptr_field(&owner_root, dest_ty)
     }
 
-    /// `cast_instance_to_base_ptr(instance)` (`annlowlevel.py`
-    /// `CastObjectToPtrEntry.specialize_call`). Only a Variable instance
-    /// or `ConstValue::None` (materialised as `ConstNone`) is an
-    /// argument; any other Const is not an instance.
-    fn emit_cast_instance_to_base_ptr_store(
-        &mut self,
-        bb_id: BlockId,
-        value: LinkArg,
-        field_name: &str,
-    ) -> Result<LinkArg, LowerError> {
-        let operand = match value {
-            LinkArg::Value(var) => var,
-            LinkArg::Const(constant) => match &constant.value {
-                crate::flowspace::model::ConstValue::None => self
-                    .graph
-                    .push_op_var(bb_id, OpKind::ConstNone, true)
-                    .expect("cast_instance_to_base_ptr defines a result"),
-                _ => {
-                    return Err(LowerError::Unsupported(format!(
-                        "cast_instance_to_base_ptr of a non-None constant into harvested OBJECTPTR field {field_name}"
-                    )));
-                }
-            },
-        };
-        Ok(LinkArg::Value(
-            self.graph
-                .push_op_var(
-                    bb_id,
-                    crate::model::cast_instance_to_base_ptr_call(operand),
-                    true,
-                )
-                .expect("cast_instance_to_base_ptr defines a result"),
-        ))
-    }
-
     /// Mix-level load of a harvested `STRPTR` field onto a high-level
     /// string dest (`annlowlevel.py` `hlstr` / `HLStrEntry`).
     /// `SomePtr.getattr` (`lltype.py`) of the field stays `SomePtr`;
@@ -2936,34 +3416,48 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// `llstr(s)` (`annlowlevel.py` `LLStrEntry.specialize_call`). Only a
-    /// Variable string or `ConstValue::None` (materialised as `ConstNone`)
-    /// is an argument; any other Const is not a high-level string.
-    fn emit_llstr_store(
+    /// Mix-level load of a harvested `STRPTR` / `OBJECTPTR` field
+    /// (`annlowlevel.py` `hlstr` / `HLStrEntry`, `cast_base_ptr_to_instance`
+    /// / `CastBasePtrToInstanceEntry`). `SomePtr.getattr` (`lltype.py`) of
+    /// the field stays `SomePtr`; a VALUE dest crosses at this boundary.
+    /// An exclusive / raw-mut address-taking borrow is `direct_fieldptr`
+    /// (`rbuiltin.py` `rtype_direct_fieldptr`) and keeps the FieldRead:
+    /// `hlstr` converts a value, not a slot address. A shared / Fake /
+    /// `&raw const` borrow is a value read (`getfield`) even when
+    /// [`BorrowAddress`] is Field. `convert` is that value-read case;
+    /// the row lltype is `rstr.STRPTR` / `rclass.OBJECTPTR`.
+    fn try_harvested_mix_level_field_load(
         &mut self,
         bb_id: BlockId,
-        value: LinkArg,
-        field_name: &str,
-    ) -> Result<LinkArg, LowerError> {
-        let operand = match value {
-            LinkArg::Value(var) => var,
-            LinkArg::Const(constant) => match &constant.value {
-                crate::flowspace::model::ConstValue::None => self
-                    .graph
-                    .push_op_var(bb_id, OpKind::ConstNone, true)
-                    .expect("llstr defines a result"),
-                _ => {
-                    return Err(LowerError::Unsupported(format!(
-                        "llstr of a non-None constant into harvested STRPTR field {field_name}"
-                    )));
-                }
-            },
-        };
-        Ok(LinkArg::Value(
-            self.graph
-                .push_op_var(bb_id, crate::model::llstr_call(operand), true)
-                .expect("llstr defines a result"),
-        ))
+        owner_root: &str,
+        dest_ty: &TyRef,
+        alt_ty: Option<&TyRef>,
+        value: Variable,
+        convert: bool,
+    ) -> Option<Variable> {
+        if convert {
+            return self
+                .maybe_cast_harvested_objectptr_field_load(
+                    bb_id,
+                    owner_root,
+                    dest_ty,
+                    alt_ty,
+                    value.clone(),
+                )
+                .or_else(|| {
+                    self.maybe_hlstr_harvested_strptr_field_load(
+                        bb_id, owner_root, dest_ty, alt_ty, value,
+                    )
+                });
+        }
+        if self.harvested_objectptr_field(owner_root, dest_ty)
+            || alt_ty.is_some_and(|ty| self.harvested_objectptr_field(owner_root, ty))
+            || self.harvested_strptr_field(owner_root, dest_ty)
+            || alt_ty.is_some_and(|ty| self.harvested_strptr_field(owner_root, ty))
+        {
+            return Some(value);
+        }
+        None
     }
 
     /// Rust field type-check is the proof needed to narrow that producer
@@ -4487,10 +4981,13 @@ impl<'a> Lowering<'a> {
                 } else {
                     BorrowAddress::None
                 };
-                let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
                 // A Deref reborrow of an existing `&[u8]` keeps the identity.
-                let v = self.resolve_place(mir_bb, place)?;
-                self.mark_place_address_of(mir_bb, address, before, &v);
+                let v = self.resolve_borrowed_place(
+                    mir_bb,
+                    place,
+                    address,
+                    borrow_kind_is_exclusive(&kind),
+                )?;
                 // Remaining-pointer `&mut *mut T` of a field is the slot
                 // address (`rdict.py` `ll_get` / `jtransform.py`
                 // `rewrite_op_getsubstruct`). Recast onto `llmemory.GCREF`
@@ -4512,7 +5009,7 @@ impl<'a> Lowering<'a> {
             // tracking lives outside the JIT).
             // `&raw const *p` is the address `p`. Resolving the deref
             // would `RawLoad` the pointee (`rewrite_op_raw_load`).
-            Rvalue::RawPtr { place, .. } => {
+            Rvalue::RawPtr { place, kind, .. } => {
                 if let Some(v) = self.whole_entry_interior_alias_var(dest_local, &place) {
                     return Ok((None, v));
                 }
@@ -4558,9 +5055,12 @@ impl<'a> Lowering<'a> {
                 // (`cast_ptr_to_adr` / `rewrite_op_getsubstruct`).
                 // `ann_direct_fieldptr` is not a jitcode address.
                 let address = self.place_borrow_takes_address(&place, dest_ty);
-                let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
-                let v = self.resolve_place(mir_bb, place)?;
-                self.mark_place_address_of(mir_bb, address, before, &v);
+                let v = self.resolve_borrowed_place(
+                    mir_bb,
+                    place,
+                    address,
+                    borrow_kind_is_exclusive(&kind),
+                )?;
                 Ok((None, v))
             }
             // `Repeat(elem, elem_ty, count)` — `[v; N]` literal. The
@@ -5229,38 +5729,6 @@ impl<'a> Lowering<'a> {
                                 LinkArg::Value(arg.clone()),
                             );
                             if let Some(value) = coerced.as_variable() {
-                                *arg = value.clone();
-                            }
-                        }
-                        for (i, arg) in arg_vars.iter_mut().enumerate() {
-                            let Some(field) = ctor.fields.get(i) else {
-                                continue;
-                            };
-                            let Some(field_ty) = self
-                                .named_field_decl(dest_ty, &field.name)
-                                .map(|decl| decl.ty.clone())
-                            else {
-                                continue;
-                            };
-                            let owner = field
-                                .owner_root
-                                .as_deref()
-                                .unwrap_or(ctor.result_owner.as_str());
-                            let wrapped = self.maybe_wrap_harvested_objectptr_store(
-                                bb_id,
-                                owner,
-                                &field_ty,
-                                &field.name,
-                                LinkArg::Value(arg.clone()),
-                            )?;
-                            let wrapped = self.maybe_wrap_harvested_strptr_store(
-                                bb_id,
-                                owner,
-                                &field_ty,
-                                &field.name,
-                                wrapped,
-                            )?;
-                            if let Some(value) = wrapped.as_variable() {
                                 *arg = value.clone();
                             }
                         }
@@ -8820,6 +9288,7 @@ impl<'a> Lowering<'a> {
         inner: &Place,
         field_payload: &serde_json::Value,
         place_ty: &TyRef,
+        convert_harvested_mix_level: bool,
     ) -> Result<Variable, LowerError> {
         // Length header of a declared two-field `GcArray`
         // wrapper (`lltype.py`): offset-0 integer immediately
@@ -9314,26 +9783,21 @@ impl<'a> Lowering<'a> {
         // Mix-level load: harvested `OBJECTPTR` field stays
         // SomePtr (`lltype.py` `SomePtr.getattr`); recast onto
         // the dest instance (`annlowlevel.py`
-        // `cast_base_ptr_to_instance`). Return before the
-        // overlay / raw-owner GCREF recasts so those paths
-        // cannot skip as identity or emit a second cast.
-        if let Some(narrowed) = self.maybe_cast_harvested_objectptr_field_load(
+        // `cast_base_ptr_to_instance`). A harvested `STRPTR`
+        // field is `hlstr`. Return before the overlay /
+        // raw-owner GCREF recasts so those paths cannot skip
+        // as identity or emit a second cast. An exclusive
+        // address-taking borrow keeps the FieldRead
+        // (`direct_fieldptr`).
+        if let Some(converted) = self.try_harvested_mix_level_field_load(
             bb_id,
             &owner_root,
             &place_ty,
             Some(&field_ty),
             res.clone(),
+            convert_harvested_mix_level,
         ) {
-            return Ok(narrowed);
-        }
-        if let Some(hl) = self.maybe_hlstr_harvested_strptr_field_load(
-            bb_id,
-            &owner_root,
-            &place_ty,
-            Some(&field_ty),
-            res.clone(),
-        ) {
-            return Ok(hl);
+            return Ok(converted);
         }
         // Overlay `w_cls` is GCREF (`overlay_field_lltype`).
         // Recast that SomePtr getattr onto the instance so
@@ -9444,10 +9908,14 @@ impl<'a> Lowering<'a> {
                 // (`lltype.py`) has no SomeInstance case, so mix-level
                 // code writes `cast_instance_to_base_ptr` first
                 // (`annlowlevel.py`; `rclass.py` `ll_cast_to_object`).
-                if self.harvested_objectptr_field(&owner_root, dest_ty) {
-                    value = self.emit_cast_instance_to_base_ptr_store(bb_id, value, &field_name)?;
-                } else if self.harvested_strptr_field(&owner_root, dest_ty) {
-                    value = self.emit_llstr_store(bb_id, value, &field_name)?;
+                if let Some(kind) = self.harvested_llptr_kind(&owner_root, dest_ty) {
+                    value = emit_harvested_llptr_store_operand(
+                        &mut self.graph,
+                        bb_id,
+                        value,
+                        &field_name,
+                        kind,
+                    )?;
                 } else {
                     value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
                 }
@@ -9578,8 +10046,14 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         };
         let owner = self.defined_local(mir_bb, local)?;
-        let res =
-            self.emit_resolved_adt_field_read(mir_bb, owner, &inner, &field_payload, &place_ty)?;
+        let res = self.emit_resolved_adt_field_read(
+            mir_bb,
+            owner,
+            &inner,
+            &field_payload,
+            &place_ty,
+            true,
+        )?;
         Ok(Some(res))
     }
 
@@ -9764,6 +10238,30 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Resolve a `Ref` / `RawPtr` place. `hlstr` /
+    /// `cast_base_ptr_to_instance` (`annlowlevel.py` `HLStrEntry` /
+    /// `CastBasePtrToInstanceEntry`) convert a `SomePtr.getattr` VALUE
+    /// (`lltype.py`). A shared / Fake / `&raw const` borrow is that
+    /// value read even when [`BorrowAddress`] is Field. An exclusive /
+    /// raw-mut address-taking borrow is `direct_fieldptr`
+    /// (`rbuiltin.py` `rtype_direct_fieldptr`) and keeps the FieldRead
+    /// so [`Self::mark_place_address_of`] stamps `taken_by_address`.
+    /// Decision is [`BorrowAddress`] plus exclusive vs shared, and the
+    /// harvested row lltype (`rstr.STRPTR` / `rclass.OBJECTPTR`).
+    fn resolve_borrowed_place(
+        &mut self,
+        mir_bb: usize,
+        place: Place,
+        address: BorrowAddress,
+        exclusive: bool,
+    ) -> Result<Variable, LowerError> {
+        let convert_harvested_mix_level = matches!(address, BorrowAddress::None) || !exclusive;
+        let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
+        let v = self.resolve_place_as(mir_bb, place, false, convert_harvested_mix_level)?;
+        self.mark_place_address_of(mir_bb, address, before, &v);
+        Ok(v)
+    }
+
     /// Record that the `Variable` just resolved for a place is the
     /// **address** of a field, not its value.
     ///
@@ -9911,17 +10409,22 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         place: Place,
     ) -> Result<Variable, LowerError> {
-        self.resolve_place_as(mir_bb, place, false)
+        self.resolve_place_as(mir_bb, place, false, true)
     }
 
     /// [`Self::resolve_place`].  A projection whose value is a pair slice
     /// is two words, so it resolves only for `pair_field`, the pointer-word
-    /// read [`Self::pair_field_parts`] builds on.
+    /// read [`Self::pair_field_parts`] builds on. `convert_harvested_mix_level`
+    /// is a VALUE dest of a harvested `STRPTR` / `OBJECTPTR` field
+    /// (`annlowlevel.py` `hlstr` / `cast_base_ptr_to_instance`); an
+    /// exclusive / raw-mut address-taking borrow passes false so the
+    /// FieldRead stays the last op [`Self::mark_place_address_of`] stamps.
     pub(in crate::front::mir) fn resolve_place_as(
         &mut self,
         mir_bb: usize,
         place: Place,
         pair_field: bool,
+        convert_harvested_mix_level: bool,
     ) -> Result<Variable, LowerError> {
         let place_ty = clone_tyref(&place.ty);
         // A pair slice's `PtrMetadata` is its length word. A window's is
@@ -10245,6 +10748,7 @@ impl<'a> Lowering<'a> {
                         &place_ty,
                         tyref_is_enum_free(&inner.ty, self.llbc),
                         tyref_is_closure_env(&inner.ty, self.llbc),
+                        convert_harvested_mix_level,
                     )? {
                         return Ok(res);
                     }
@@ -10536,6 +11040,7 @@ impl<'a> Lowering<'a> {
                         &inner_place,
                         field_payload,
                         &place_ty,
+                        convert_harvested_mix_level,
                     );
                 }
                 // `xs[i]` element read — the symmetric counterpart of
@@ -11340,6 +11845,7 @@ impl<'a> Lowering<'a> {
                         &inner_place,
                         field_payload,
                         &place_ty,
+                        convert_harvested_mix_level,
                     );
                 }
                 if let ProjectionElem::Tagged(v) = &elem
@@ -12184,17 +12690,18 @@ impl<'a> Lowering<'a> {
                 // (`PyErrorObject`), matching `recast_error_carrier_field_store`.
                 // A harvested `OBJECTPTR` field is `cast_instance_to_base_ptr`
                 // at the FieldWrite (`annlowlevel.py`); a harvested `STRPTR`
-                // field is `llstr`. Skip the instance recast so setattr
-                // sees `SomePtr`.
+                // field is `llstr`. Classify from the substituted field
+                // type (the same `declared_ty` `_names_without_voids`
+                // sees), never the TypeDecl TypeVar spelling. Skip the
+                // instance recast so setattr sees `SomePtr`.
                 let field_owner = owner_root.as_deref().unwrap_or(result_owner.as_str());
-                let skip_instance_narrow = declared_ty.is_some_and(|ty| {
-                    self.harvested_objectptr_field(field_owner, ty)
-                        || self.harvested_strptr_field(field_owner, ty)
-                });
+                let harvested_llptr =
+                    declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
                 AggregateField {
                     name,
                     void,
-                    narrow_root: if skip_instance_narrow {
+                    harvested_llptr,
+                    narrow_root: if harvested_llptr.is_some() {
                         None
                     } else {
                         handle_store_root

@@ -4511,6 +4511,76 @@ pub(in crate::front::mir) fn regular_call_is_ptr_add(reg: &RegularCall, llbc: &L
         .is_some_and(|fd| is_core_ptr_add_path(fd.item_meta.name_path_str()))
 }
 
+/// `core::ptr::write` / `core::ptr::mut_ptr::<Impl>::write`.
+pub(in crate::front::mir) fn regular_call_is_ptr_write(reg: &RegularCall, llbc: &Llbc) -> bool {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    llbc.fn_by_id(*id)
+        .is_some_and(|fd| is_core_ptr_write_path(fd.item_meta.name_path_str()))
+}
+
+/// Named-struct field list of `ty` (`type_decl_struct_fields`).
+///
+/// Same gate `gc_array_id_for_named_struct_node` uses for an ITEM
+/// pointee, plus the field list `lower_struct_ptr_writes_with` walks
+/// via `registered_struct_layout`. `None` when the type is not a
+/// registered struct, so `ptr::write` of it is not a field-only use
+/// (`call_is_ptr_write_of_local`).
+pub(in crate::front::mir) fn tyref_registered_struct_fields<'a>(
+    ty: &TyRef,
+    llbc: &'a Llbc,
+) -> Option<&'a [FieldDecl]> {
+    let node = tyref_node(ty, llbc)?;
+    let td = llbc.type_by_id(adt_node_def_id(node)?)?;
+    if td.published_struct_copy {
+        return None;
+    }
+    if tyref_transparent_nonzst_field(ty, llbc).is_some() {
+        return None;
+    }
+    type_decl_struct_fields(td, llbc)
+}
+
+/// `ptr::write(dest, T)` of a named-struct value is a whole-struct
+/// store, equivalent to writing every `(*dest).field`
+/// (`InteriorPtrRepr.rtype_setattr` / `jtransform.py rewrite_op_setinteriorfield`).
+/// `T` must have a registered field list: otherwise this is a
+/// whole-pointer use and fusion must not drop the `ptr::add` index.
+fn call_is_ptr_write_of_local(llbc: &Llbc, call: &CallPayload, dest: usize) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    call.args.len() == 2
+        && regular_call_is_ptr_write(reg, llbc)
+        && operand_local(call.args.first()) == Some(dest)
+        && call
+            .args
+            .get(1)
+            .and_then(operand_place)
+            .is_some_and(|place| tyref_registered_struct_fields(&place.ty, llbc).is_some())
+}
+
+fn scan_call_struct_field(
+    llbc: &Llbc,
+    call: &CallPayload,
+    dest: usize,
+    fields: &mut usize,
+    other: &mut usize,
+) {
+    if let CallFunc::Dynamic(op, _) = &call.func {
+        bump_struct_field_use(operand_struct_field_use(op, dest), fields, other);
+    }
+    let ptr_write_of_dest = call_is_ptr_write_of_local(llbc, call, dest);
+    for (i, arg) in call.args.iter().enumerate() {
+        if ptr_write_of_dest && i == 0 {
+            *fields += 1;
+            continue;
+        }
+        bump_struct_field_use(operand_struct_field_use(arg, dest), fields, other);
+    }
+}
+
 /// The wrapping twin used only by `IntArray::base` / `FloatArray::base`.
 /// Their null storage form deliberately computes an aligned, non-null address
 /// for Rust's zero-length slice contract, while every live element access has
@@ -6412,20 +6482,7 @@ pub(in crate::front::mir) fn struct_field_census(
                 &mut census.other,
             ),
             Ok(TermKind::Call { call, .. }) => {
-                if let CallFunc::Dynamic(op, _) = &call.func {
-                    bump_struct_field_use(
-                        operand_struct_field_use(op, dest),
-                        &mut census.fields,
-                        &mut census.other,
-                    );
-                }
-                for arg in &call.args {
-                    bump_struct_field_use(
-                        operand_struct_field_use(arg, dest),
-                        &mut census.fields,
-                        &mut census.other,
-                    );
-                }
+                scan_call_struct_field(llbc, call, dest, &mut census.fields, &mut census.other);
                 classify_struct_field_write(
                     &call.dest,
                     dest,
@@ -6446,7 +6503,11 @@ pub(in crate::front::mir) fn struct_field_census(
 }
 
 /// Accepted whole-entry alias locals of `dest`, not including `dest`.
-/// `None` when `dest` or an alias escapes.
+/// A field-only use is a `(*dest).field` / `(*dest).field[i]` value read
+/// or write, an identity-word `&(*dest).field`, or `ptr::write(dest, T)`
+/// of a value whose type has a registered struct field list
+/// (`rewrite_op_setinteriorfield`). `None` when `dest` or an alias
+/// escapes, including a `ptr::write` whose value has no field list.
 pub(in crate::front::mir) fn struct_field_whole_entry_aliases(
     llbc: &Llbc,
     body: &Unstructured,
@@ -7140,7 +7201,11 @@ pub(in crate::front::mir) fn term_assigns_local(term: &TermKind, local: usize) -
     }
 }
 
-pub(in crate::front::mir) fn term_has_struct_field_value_use(term: &TermKind, dest: usize) -> bool {
+pub(in crate::front::mir) fn term_has_struct_field_value_use(
+    llbc: &Llbc,
+    term: &TermKind,
+    dest: usize,
+) -> bool {
     let mut fields = 0usize;
     let mut other = 0usize;
     match term {
@@ -7152,12 +7217,7 @@ pub(in crate::front::mir) fn term_has_struct_field_value_use(term: &TermKind, de
             );
         }
         TermKind::Call { call, .. } => {
-            if let CallFunc::Dynamic(op, _) = &call.func {
-                bump_struct_field_use(operand_struct_field_use(op, dest), &mut fields, &mut other);
-            }
-            for arg in &call.args {
-                bump_struct_field_use(operand_struct_field_use(arg, dest), &mut fields, &mut other);
-            }
+            scan_call_struct_field(llbc, call, dest, &mut fields, &mut other);
         }
         TermKind::Assert { assert, .. } => {
             bump_struct_field_use(
@@ -7218,7 +7278,7 @@ pub(in crate::front::mir) fn captured_local_reaches_field_uses_on(
         if stale
             && field_locals
                 .iter()
-                .any(|&d| term_has_struct_field_value_use(term, d))
+                .any(|&d| term_has_struct_field_value_use(llbc, term, d))
         {
             return false;
         }
@@ -7454,9 +7514,10 @@ pub(in crate::front::mir) fn trace_struct_ptr_add_header(
 ///
 /// Requires `ptr::add` (not `sub`), a MIR-local index, a named
 /// non-transparent struct pointee, and a destination used only as
-/// `(*dest).field`. The ARRAY identity is the instantiation's
-/// (`get_ll_dict` `DICTENTRYARRAY`), taken from the add's pointer
-/// type, which is `*mut Entry` even when the header is a `GcEntries`.
+/// `(*dest).field` or `ptr::write(dest, T)` of that pointee. The ARRAY
+/// identity is the instantiation's (`get_ll_dict` `DICTENTRYARRAY`),
+/// taken from the add's pointer type, which is `*mut Entry` even when
+/// the header is a `GcEntries`.
 ///
 /// A reassignment of the index or the header that reaches a `(*dest).field`
 /// use is a miss. [`Lowering::realias_operand`] reads the local's binding
@@ -7913,6 +7974,13 @@ pub(in crate::front::mir) fn struct_field_value_dests_in_block(
         Ok(TermKind::Call { call, .. }) => {
             if let CallFunc::Dynamic(op, _) = &call.func {
                 collect_struct_field_dest_from_operand(op, dests);
+            }
+            if let CallFunc::Regular(reg) = &call.func
+                && regular_call_is_ptr_write(reg, llbc)
+                && call.args.len() == 2
+                && let Some(ptr_local) = operand_local(call.args.first())
+            {
+                dests.insert(ptr_local);
             }
             for arg in &call.args {
                 collect_struct_field_dest_from_operand(arg, dests);

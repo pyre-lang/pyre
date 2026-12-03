@@ -26056,6 +26056,55 @@ fn harvested_ll_strptr_field_is_type_based() {
     );
 }
 
+/// Unique-fill intern remaps the template lookup to the monomorph
+/// ClassDef spelling (`unique_foreign_generic_struct_instantiation_suffix`).
+/// The unsuffixed template is still the `GcArray` ITEM
+/// (`struct_root_template_is_gcarray_item`); classify from that identity
+/// and the substituted field type, never the TypeVar declaration row.
+#[test]
+fn harvested_ll_strptr_field_unique_fill_instantiation() {
+    use crate::front::semantic::ClassIdentity;
+    let mut reg = crate::front::StructFieldRegistry::default();
+    let template_rows = vec![
+        ("hash".to_string(), "usize".to_string()),
+        ("key".to_string(), "??TypeVar#0".to_string()),
+        ("value".to_string(), "??TypeVar#1".to_string()),
+    ];
+    for key in ["fixture::Entry", "Entry", "Entry<*mut Utf8Str,i64>"] {
+        reg.fields.insert(key.to_string(), template_rows.clone());
+    }
+    let intern = "Entry<*mut Utf8Str,i64>";
+    let ci = ClassIdentity {
+        id: majit_ir::descr::StructId::from_canonical("Entry"),
+        spelling: intern.to_string(),
+        layout_kind: crate::front::semantic::LayoutKind::Record,
+    };
+    for key in ["fixture::Entry", "Entry", intern] {
+        reg.class_identity.insert(key.to_string(), Some(ci.clone()));
+    }
+    reg.fields.insert(
+        "fixture::GcEntries".to_string(),
+        vec![
+            ("length".to_string(), "usize".to_string()),
+            (
+                "items".to_string(),
+                "[Entry<*mut Utf8Str,i64>;0]".to_string(),
+            ),
+        ],
+    );
+    reg.note_declared_gc_name("fixture::GcEntries");
+    let owner = "fixture::Entry<*mut Utf8Str,i64>";
+    let spelling = "*mut Utf8Str";
+    assert!(
+        crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(&reg, owner),
+        "unique-fill intern of the template is still the GcArray ITEM"
+    );
+    assert!(
+        super::harvested_ll_strptr_field(&reg, owner, spelling),
+        "generic ITEM instantiation whose substituted field is STRPTR"
+    );
+}
+
 #[test]
 fn harvested_ll_strptr_field_skips_high_level_instance() {
     let mut reg = crate::front::StructFieldRegistry::default();

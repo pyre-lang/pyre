@@ -1867,8 +1867,8 @@ def _jit_stats_vacuous(stderr):
     return ""
 
 
-def _jit_stats_context(current):
-    """Return " (observed loops_compiled=N bridges_compiled=M)", or "".
+def _jit_stats_context(current, run_fields=None):
+    """Return " (observed loops_compiled=N bridges_compiled=M[; aborts: ...])", or "".
 
     Report what the run compiled alongside what moved. A `guard_failures` change
     costs nothing to explain when the same run also compiled more loops or
@@ -1877,6 +1877,16 @@ def _jit_stats_context(current):
     reader unable to tell that case from a real defect without re-running the
     bench. On a platform the developer does not have (the CI runners),
     re-running is not an option and the row is unjudgeable without this.
+
+    When the same run aborted at least one trace (`loops_aborted > 0`), also
+    name the nonzero `abrt_*` tallies from that run's unfiltered merged map.
+    The CI runner is a platform the developer may not have, so the abort
+    reason has to travel with the SNAPDIFF / BANDED message rather than being
+    recovered later. `abrt_bridge` is the unclassified bucket and is rendered
+    as `unclassified(abrt_bridge)`, matching `render_abort_delta`. These
+    tallies are message context only: they are not part of the recorded
+    `.jitstats` surface. An older binary that printed no `abrt_*` field
+    contributes nothing extra.
     """
     fields = _parse_jit_stats(current)
     context = " ".join(
@@ -1884,7 +1894,45 @@ def _jit_stats_context(current):
         for f in ("loops_compiled", "bridges_compiled")
         if f in fields
     )
-    return f" (observed {context})" if context else ""
+    if not context:
+        return ""
+    source = run_fields if run_fields is not None else fields
+    abort_part = ""
+    if source:
+        try:
+            aborted = int(source.get("loops_aborted", "0"))
+        except (TypeError, ValueError):
+            aborted = 0
+        if aborted > 0:
+            named = []
+            for key, raw in source.items():
+                if not key.startswith("abrt_"):
+                    continue
+                try:
+                    n = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if n == 0:
+                    continue
+                name = (
+                    "unclassified(abrt_bridge)" if key == "abrt_bridge" else key
+                )
+                named.append(f"{name}={n}")
+            if named:
+                abort_part = "aborts: " + " ".join(named)
+    if abort_part:
+        context = f"{context}; {abort_part}"
+    # A breaker-poll bailout is tallied apart from `guard_failures`, but the
+    # re-entry after it can still take an ordinary branch the counter records.
+    # Name the poll count, so a `guard_failures` move on a runner says whether a
+    # collection crossed the run.
+    try:
+        polls = int((source or {}).get("back_edge_polls", "0"))
+    except (TypeError, ValueError):
+        polls = 0
+    if polls > 0:
+        context = f"{context}; back_edge_polls={polls}"
+    return f" (observed {context})"
 
 
 def scaled_timeout(base, scale):
@@ -4716,7 +4764,7 @@ class Check:
                     parts.append("within band: " + ", ".join(banded))
                 reason = (
                     "jit-stats change — " + "; ".join(parts)
-                    + _jit_stats_context(jitstats)
+                    + _jit_stats_context(jitstats, _jit_stats_merged(stderr))
                     + f" (re-record with `pyre/check.py --snapshot --backend {backend} "
                     f"--synthetic-pattern {Path(script).stem}`)"
                 )
@@ -4734,7 +4782,7 @@ class Check:
                 self.jitstats_banded.append(f"{backend}/{name}")
                 status, reason = "banded", (
                     "jit-stats within band — " + ", ".join(banded)
-                    + _jit_stats_context(jitstats)
+                    + _jit_stats_context(jitstats, _jit_stats_merged(stderr))
                 )
 
         if self.args.snapshot_mode == "record":

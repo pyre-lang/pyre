@@ -2767,11 +2767,10 @@ impl Bookkeeper {
             && !self.field_ty_is_nullable_ptr(ty)
             && !self.struct_ty_has_raw_pointer_field(ty)
             && !self.ty_is_raw_word_owner(ty)
-            && !self
-                .struct_fields
-                .borrow()
-                .as_ref()
-                .is_some_and(|reg| struct_root_is_gcarray_item(reg, ty))
+            && !self.struct_fields.borrow().as_ref().is_some_and(|reg| {
+                struct_root_is_gcarray_item(reg, ty)
+                    || struct_root_template_is_gcarray_item(reg, ty)
+            })
     }
 
     fn ty_is_raw_word_owner(&self, ty: &str) -> bool {
@@ -5429,10 +5428,17 @@ impl Bookkeeper {
             return crate::flowspace::model::HostObject::new_opaque(cur);
         }
         // `rordereddict.py` `DICTENTRY` is `lltype.py` `Struct`, not a
-        // class (`bookkeeper.py` `getdesc`). A monomorph intern's under
-        // its own `<…>` key.
+        // class (`bookkeeper.py` `getdesc`). An instantiation of that
+        // ITEM is the same Struct (`llannotation.py`
+        // `lltype_to_annotation` of `Ptr(DICTENTRY)` is SomePtr): mix-level
+        // `cast_instance_to_base_ptr` / `llstr` stores (`annlowlevel.py`)
+        // setattr through `SomePtr.setattr` (`lltype.py`). A ClassDef intern
+        // of the `<…>` key made `SomeInstance.setattr` union `Ptr ∪ Instance`.
         if self.struct_fields.borrow().as_ref().is_some_and(|reg| {
-            struct_root_is_gcarray_item(reg, name) || struct_root_is_gcarray_item(reg, &cur)
+            struct_root_is_gcarray_item(reg, name)
+                || struct_root_is_gcarray_item(reg, &cur)
+                || struct_root_template_is_gcarray_item(reg, name)
+                || struct_root_template_is_gcarray_item(reg, &cur)
         }) {
             return crate::flowspace::model::HostObject::new_opaque(cur);
         }
@@ -6850,7 +6856,8 @@ impl Bookkeeper {
         {
             let guard = self.struct_fields.borrow();
             if let Some(reg) = guard.as_ref()
-                && struct_root_is_gcarray_item(reg, stripped)
+                && (struct_root_is_gcarray_item(reg, stripped)
+                    || struct_root_template_is_gcarray_item(reg, stripped))
             {
                 if let Some(s_ptr) =
                     crate::front::mir::gcarray_item_struct_ptr_annotation(reg, stripped)
@@ -8634,10 +8641,11 @@ fn gcarray_wrapper_items_field(
 /// ([`intern_key_is_declared_gc`]): `note_declared_gc_owner` also stores
 /// the leaf `StructId`, which is not this TypeDecl.
 ///
-/// A monomorph `Entry<K, V>` keeps its own ClassDef
-/// (`bookkeeper.py` `getdesc` / `getuniqueclassdef` intern one class
-/// object per instantiation). Only the unsuffixed template is the
-/// inlined `lltype.py` `Struct`.
+/// A monomorph intern key carries `<…>` and is not this helper's
+/// unsuffixed template. Intern still refuses that instantiation
+/// ([`struct_root_template_is_gcarray_item`]): `rordereddict.py`
+/// `DICTENTRY` is `lltype.py` `Struct` for the template and for a
+/// monomorph (`bookkeeper.py` `getdesc` does not intern a Struct).
 pub(crate) fn struct_root_is_gcarray_item(
     reg: &crate::front::StructFieldRegistry,
     root: &str,
@@ -8658,15 +8666,23 @@ pub(crate) fn struct_root_is_gcarray_item(
 
 /// Lowering recast skip: the unsuffixed template is ITEM, so an
 /// instantiation is too (`rordereddict.py` `DICTENTRY` is `lltype.py`
-/// `Struct` in `GcArray`). Intern of a monomorph still keeps its
-/// ClassDef ([`struct_root_is_gcarray_item`] is false when the intern
-/// key carries `<…>`).
+/// `Struct` in `GcArray`). [`struct_root_is_gcarray_item`] is false
+/// when the intern key carries `<…>`; unique-fill remaps the template
+/// lookup to that monomorph spelling
+/// (`unique_foreign_generic_struct_instantiation_suffix`). Identity is
+/// the stripped key [`gcarray_item_identity_key`] already returns.
+/// Intern of the instantiation is refused the same way as the template
+/// (`llannotation.py` `lltype_to_annotation` of `Ptr(DICTENTRY)` is
+/// SomePtr; a ClassDef intern unions `Instance ∪ Ptr`).
 pub(crate) fn struct_root_template_is_gcarray_item(
     reg: &crate::front::StructFieldRegistry,
     root: &str,
 ) -> bool {
     let template = majit_ir::descr::strip_generic_args(root);
-    struct_root_is_gcarray_item(reg, template.as_ref())
+    let Some(item_key) = gcarray_item_identity_key(reg, template.as_ref()) else {
+        return false;
+    };
+    gcarray_item_keys_contain(reg, &item_key)
 }
 
 /// Class-identity key of a non-GC `GcArray` ITEM spelling.
@@ -8792,9 +8808,8 @@ fn struct_root_is_raw_word_c_struct(root: &str, reg: &crate::front::StructFieldR
 /// handles, raw-storage C structs,
 /// core Option/Result, a `ListRepr.items` GcArray payload, a
 /// declared `GcArray` wrapper, and a non-GC `GcArray` ITEM Struct
-/// (`rordereddict.py` `DICTENTRY`, `lltype.py` `Struct`). A monomorph
-/// `Entry<K, V>` intern's its own ClassDef (`bookkeeper.py`
-/// `getuniqueclassdef`); the unsuffixed template does not.
+/// (`rordereddict.py` `DICTENTRY`, `lltype.py` `Struct`), including an
+/// instantiation of that ITEM.
 pub(crate) fn struct_root_refuses_classdef_intern(
     root: &str,
     registry: Option<&crate::front::StructFieldRegistry>,
@@ -8808,6 +8823,7 @@ pub(crate) fn struct_root_refuses_classdef_intern(
             struct_root_is_raw_word_c_struct(root, reg)
                 || reg.is_list_items_gcarray_owner(root)
                 || struct_root_is_gcarray_item(reg, root)
+                || struct_root_template_is_gcarray_item(reg, root)
                 || transparent_pointer_wrapper_root(reg, root)
         })
 }
@@ -8819,10 +8835,9 @@ pub(crate) fn struct_root_refuses_classdef_intern(
 /// mint one payload for every `T`); a monomorph intern's on first use
 /// so `Option<i64>::Some.__pos_0` getattr is that instantiation's
 /// ClassDef. A `GcArray` wrapper has no instance ClassDef on New either.
-/// A non-GC `GcArray` ITEM template (`rordereddict.py` `DICTENTRY`) is
-/// the same: `ensure_session` must not mint `SomeInstance` beside dest's
-/// `SomePtr`. A monomorph `Entry<K, V>` intern's (`struct_root_is_gcarray_item`
-/// is false when the intern key carries `<…>`). A raw-word owner with
+/// A non-GC `GcArray` ITEM (`rordereddict.py` `DICTENTRY`) is the same
+/// for the template and for an instantiation: `ensure_session` must not
+/// mint `SomeInstance` beside dest's `SomePtr`. A raw-word owner with
 /// fields (`RootedSlotStore`, `PinnedResult`) intern's as a prebuilt
 /// instance on New; dest/harvest still skip it.
 fn struct_root_refuses_classdef_new(
@@ -8834,7 +8849,9 @@ fn struct_root_refuses_classdef_new(
         || struct_root_is_core_option_or_result_template(root, registry)
         || struct_root_is_gcarray_ptr_wrapper(root, registry)
         || registry.is_some_and(|reg| {
-            struct_root_is_gcarray_item(reg, root) || transparent_pointer_wrapper_root(reg, root)
+            struct_root_is_gcarray_item(reg, root)
+                || struct_root_template_is_gcarray_item(reg, root)
+                || transparent_pointer_wrapper_root(reg, root)
         })
 }
 
@@ -13678,11 +13695,11 @@ mod tests {
             Some(fields.as_ref()),
         ));
         assert!(
-            !struct_root_refuses_classdef_intern(
+            struct_root_refuses_classdef_intern(
                 "rordereddict_entries::Entry<StrKey, *mut PyObject>",
                 Some(fields.as_ref()),
             ),
-            "a monomorph intern's its own ClassDef"
+            "a monomorph ITEM is still DICTENTRY Struct"
         );
 
         let _pos = bk.at_position(None);
@@ -13745,14 +13762,15 @@ mod tests {
                 .is_err(),
             "New intern of the unsuffixed ITEM must refuse"
         );
-        // A monomorph intern's its own ClassDef (`bookkeeper.py`
-        // `getuniqueclassdef`).
+        // A monomorph is still `lltype.py` `Struct` (`rordereddict.py`
+        // `DICTENTRY`). `bookkeeper.py` `getuniqueclassdef` intern's
+        // classes, not that Struct.
         assert!(
             bk.getuniqueclassdef_for_struct_root(
                 "rordereddict_entries::Entry<StrKey, *mut PyObject>"
             )
-            .is_ok(),
-            "New intern of a monomorph must still succeed"
+            .is_err(),
+            "New intern of a monomorph ITEM must refuse"
         );
         assert!(
             bk.getuniqueclassdef_for_struct_root("rordereddict_entries::Entry")
@@ -13847,7 +13865,14 @@ mod tests {
                 fields.as_ref(),
                 "rordereddict_entries::Entry<dictmultiobject::ObjectKey, ()>"
             ),
-            "a monomorph keeps its ClassDef"
+            "the unsuffixed intern-key helper rejects a <…> spelling"
+        );
+        assert!(
+            struct_root_template_is_gcarray_item(
+                fields.as_ref(),
+                "rordereddict_entries::Entry<dictmultiobject::ObjectKey, ()>"
+            ),
+            "a monomorph is still the DICTENTRY Struct"
         );
 
         let bk = bk();
@@ -13858,6 +13883,13 @@ mod tests {
                 Some(fields.as_ref())
             ),
             "unsuffixed ITEM must refuse ClassDef intern"
+        );
+        assert!(
+            struct_root_refuses_classdef_intern(
+                "rordereddict_entries::Entry<dictmultiobject::ObjectKey, ()>",
+                Some(fields.as_ref())
+            ),
+            "a monomorph ITEM must refuse ClassDef intern"
         );
         assert!(
             bk.classdef_for_known_struct_root("rordereddict_entries::Entry")
