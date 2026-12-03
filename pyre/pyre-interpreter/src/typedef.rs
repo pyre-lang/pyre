@@ -474,6 +474,9 @@ pub fn r#type(obj: PyObjectRef) -> Option<NonNull<PyObject>> {
         return gettypefor(&pyre_object::INT_TYPE);
     }
     unsafe {
+        // `StdObjSpace.type`: `jit.promote(w_obj.__class__); w_obj.getclass(space)`.
+        // The RPython class is the layout vtable `ob_type` that `guard_class` checks.
+        let _ = majit_metainterp::jit::promote((*obj).ob_type);
         // Trust a specialised class for every object, exception or not.
         // The generic `EXCEPTION_TYPE` stub is not the real class — only
         // then walk the `ExcKind` registry (`lookup_exc_class_for_kind`).
@@ -15442,6 +15445,48 @@ fn type_dictoffset_getter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     Ok(w_int_new(dict))
 }
 
+/// typeobject.py `type_isinstance` — `interp2app` body for `type.__instancecheck__`.
+pub fn type_isinstance(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    // `args` is the gateway's native copy; `arity_exact` may allocate.
+    // After a collecting call, later reads come from the root slots
+    // (`shadowstack.py` `gc_pop_roots`), never from the pre-pin slice.
+    let n = args.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(args);
+    let pinned: Vec<_> = (0..n)
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
+        .collect();
+    crate::type_methods::arity_exact(&pinned, "__instancecheck__", 1)?;
+    let matched = unsafe {
+        crate::baseobjspace::p_recursive_isinstance_type_w(
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+            pyre_object::gc_roots::shadow_stack_get(base),
+        )?
+    };
+    Ok(pyre_object::w_bool_from(matched))
+}
+
+/// Manual interp2app gateway for `type.__instancecheck__`.
+///
+/// Same shape as `__majit_wrap_builtin_isinstance`: the wrapper reads each
+/// positional slot out of the slice before entering the typed body so the
+/// gateway descent walker can key heap-cache entries off that element read.
+pub fn __majit_wrap_type_isinstance(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.len() != 2 {
+        return type_isinstance(args);
+    }
+    let w_type = args[0];
+    let w_inst = args[1];
+    Ok(pyre_object::w_bool_from(unsafe {
+        crate::baseobjspace::p_recursive_isinstance_type_w(w_inst, w_type)?
+    }))
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_wrap_type_isinstance_target,
+    __majit_wrap_type_isinstance
+);
+
 fn type_weakrefoffset_getter(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let Some((_, weakref)) = cpython_type_offsets(args[1]) else {
         return Err(crate::PyError::attribute_error("__weakrefoffset__"));
@@ -15765,15 +15810,8 @@ fn init_type_type(ns: PyObjectRef) {
     // typeobject.py / W_TypeObject.typedef:1317-1318.
     // Keep these as the public type slots which delegate to abstractinst's
     // recursive implementations, just as PyPy does.
-    let instancecheck = make_builtin_function_with_arity(
-        "__instancecheck__",
-        |args| {
-            Ok(pyre_object::w_bool_from(unsafe {
-                crate::baseobjspace::p_recursive_isinstance_type_w(args[1], args[0])?
-            }))
-        },
-        2,
-    );
+    let instancecheck =
+        make_builtin_function_with_arity("__instancecheck__", __majit_wrap_type_isinstance, 2);
     let instancecheck_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instancecheck);
     unsafe {
@@ -16310,12 +16348,7 @@ fn init_type_type(ns: PyObjectRef) {
     // looping, and what `super().__instancecheck__(x)` in a metaclass reaches.
     let instancecheck_method = crate::gateway::make_builtin_function_with_arity_and_text_signature(
         "__instancecheck__",
-        |args| {
-            crate::type_methods::arity_exact(args, "__instancecheck__", 1)?;
-            let matched =
-                unsafe { crate::baseobjspace::p_recursive_isinstance_type_w(args[1], args[0])? };
-            Ok(pyre_object::w_bool_from(matched))
-        },
+        __majit_wrap_type_isinstance,
         2,
         "($self, inst, /)",
     );

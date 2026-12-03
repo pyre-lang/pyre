@@ -2587,6 +2587,7 @@ fn ensure_enum_variant_instance_layout(
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         raw_alloc_flavor_structs,
+        &std::collections::HashMap::new(),
     );
     if let Some(host) = enum_layout
         .as_ref()
@@ -6078,6 +6079,18 @@ fn published_struct_field_layout(
         // `*mut u8` stays on the Ref fallback for GCREF / STR producers
         // (`raw_thin_pointer_spelling`).
         "*const u8".to_string()
+    } else if owner_is_closure_env
+        && let Some(pointee) = tyref_shared_borrow_primitive_pointee(field_ty, llbc)
+        && let Some(spelling) = json_ty_scalar_element_spelling(&pointee, llbc)
+    {
+        // Shared `&P` capture aliases the local (`Rvalue::Ref`).
+        // `tyref_to_attr_value_type_for_struct_field` already peels to
+        // the primitive so the getfield is Int-banked; the layout row
+        // must match. `&usize` would intern FLAG_POINTER
+        // (`get_type_flag` `s.starts_with('&')`) and `do_setfield_gc`
+        // would refuse the Int store, leaving the New() field zero
+        // after RandomEffects `clean_caches`.
+        spelling
     } else {
         // `FloatArray.block` / `IntArray.block` stay `*mut TypedItemsBlock`.
         // That spelling projects as `SomePtr(GcArray(ITEM))` of the
@@ -10314,11 +10327,12 @@ pub use self::views::inherited_dyn_impl_methods;
 pub(crate) use self::views::inherited_dyn_impl_methods_across;
 use self::views::*;
 
+#[cfg(any(test, feature = "mir-frontend"))]
+pub(crate) use self::consteval::register_ambiguous_impl_foldable_const_lits;
 pub(crate) use self::consteval::{
     attach_foldable_const_lits, discover_foldable_const_lits, discover_transparent_scalar_kinds,
-    harvest_named_const_folds, push_named_const_folds, register_ambiguous_impl_foldable_const_lits,
-    register_foldable_const_lits, transparent_scalar_inner_value_for_path,
-    type_flag_for_external_transparent_scalar,
+    harvest_named_const_folds, push_named_const_folds, register_foldable_const_lits,
+    transparent_scalar_inner_value_for_path, type_flag_for_external_transparent_scalar,
 };
 pub use self::desugar::callee::discover_fnptr_field_families;
 pub(crate) use self::desugar::callee::{
@@ -10349,8 +10363,7 @@ pub(crate) use self::lltype::{
     RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS, ThreadLocalRefLlop,
     adt_head_instantiation_suffix, cached_global_marker_str, charon_array_len_to_string,
     charon_literal_to_ast_string, charon_type_value_to_ast_string,
-    collect_foreign_opaque_method_externals, collect_fun_decl_identity_aliases,
-    collect_policy_opaque_fn_stubs_from_llbc, entry_family_is_entry_path, entry_family_name_path,
+    collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
     fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
     host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
@@ -10363,6 +10376,10 @@ pub(crate) use self::lltype::{
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
     struct_item_flexible_gcarray_block_annotation, type_decl_ref_adt_id, type_decl_ref_builtin,
     type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+};
+#[cfg(any(test, feature = "mir-frontend"))]
+pub(crate) use self::lltype::{
+    collect_foreign_opaque_method_externals, collect_policy_opaque_fn_stubs_from_llbc,
 };
 pub use self::lltype::{collect_unsafe_fn_stubs_from_llbc, slice_array_type_id};
 pub(crate) use self::malloc::forward_identity;

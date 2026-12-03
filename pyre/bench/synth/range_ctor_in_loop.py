@@ -1,5 +1,5 @@
 # pyre-check: trace-shape=main:absent=CallMayForceR
-# Pins virtual range construction for one-, two-, and three-bound calls while
+# Pins range construction for one-, two-, and three-bound calls while
 # retaining correct residual behavior for exceptional, subclass, index, and
 # escaping-object shapes. `range(...)` records `W_Range.descr_new`
 # (`RANGE_NEW_*_DESCENT`); not a spec-fold row.
@@ -9,8 +9,7 @@
 # the gap between them picks up that comprehension's call-bearing `FOR_ITER`
 # -- an opcode this loop never reaches -- and `main` then runs interpreted end
 # to end. With the region built from the exception table instead, the while
-# loop and the three `for` loops compile.  The fold census verifies the range
-# construction itself without sizing the arithmetic loop to a timer floor.
+# loop and the three `for` loops compile.
 # Inspect the `FOR_ITER` loop traces that cover the range constructors.
 # This fixture does not guarantee an entry bridge for `main`.
 try:

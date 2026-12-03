@@ -679,10 +679,11 @@ fn borrowed_segments(segments: &[String]) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
-    use crate::model::{CallTarget, FunctionGraph, OpKind};
+    use crate::flowspace::model::Variable;
+    use crate::model::{BlockId, CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
 
@@ -1257,5 +1258,576 @@ mod tests {
             }
         });
         file.to_string()
+    }
+    const OBJECT_LLBC: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    );
+    const INTERP_LLBC: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-interpreter.ullbc"
+    );
+
+    fn load_llbc_if_present(path: &str) -> Option<Llbc> {
+        if !std::path::Path::new(path).is_file() {
+            eprintln!("skipping: {path} is missing; run `python3 scripts/extract-llbc.py`");
+            return None;
+        }
+        Some(Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
+    }
+
+    fn program_function<'a>(
+        program: &'a SemanticProgram,
+        module_path: &str,
+        name: &str,
+    ) -> &'a SemanticFunction {
+        program
+            .functions
+            .iter()
+            .find(|function| function.module_path == module_path && function.name == name)
+            .unwrap_or_else(|| {
+                let names: Vec<_> = program
+                    .functions
+                    .iter()
+                    .map(|function| format!("{}::{}", function.module_path, function.name))
+                    .collect();
+                panic!("missing {module_path}::{name} in {names:?}")
+            })
+    }
+
+    fn producer(graph: &FunctionGraph, var_id: u64) -> Option<(BlockId, &SpaceOperation)> {
+        graph.blocks.iter().find_map(|block| {
+            block
+                .operations
+                .iter()
+                .find(|op| {
+                    op.result
+                        .as_ref()
+                        .is_some_and(|result| result.id() == var_id)
+                })
+                .map(|op| (block.id, op))
+        })
+    }
+
+    fn is_cast_op(kind: &OpKind) -> Option<&Variable> {
+        match kind {
+            OpKind::UnaryOp { op, operand, .. }
+                if op == "same_as" || op == "cast_int_to_ptr" || op == "cast_ptr_to_int" =>
+            {
+                Some(operand)
+            }
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|s| {
+                s == "cast_int_to_ptr" || s == "cast_ptr_to_int" || s == "same_as"
+            }) =>
+            {
+                args.first().and_then(|arg| arg.as_variable())
+            }
+            _ => None,
+        }
+    }
+
+    fn call_leaf_name(target: &CallTarget) -> Option<&str> {
+        match target {
+            CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
+            CallTarget::Method { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn op_call_leaf(op: &SpaceOperation) -> Option<&str> {
+        match &op.kind {
+            OpKind::Call { target, .. } => call_leaf_name(target),
+            _ => None,
+        }
+    }
+
+    fn is_pair_slot_helper(leaf: &str) -> bool {
+        matches!(
+            leaf,
+            "ll_slice_len_slot_new"
+                | "ll_slice_len_slot_take"
+                | "ll_slice_len_slot_store"
+                | "ll_dyn_meta_slot_take"
+                | "ll_dyn_meta_slot_store"
+        )
+    }
+
+    fn unwrap_same_as<'a>(graph: &'a FunctionGraph, var: &'a Variable) -> &'a Variable {
+        if let Some((_, op)) = producer(graph, var.id()) {
+            match &op.kind {
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    return unwrap_same_as(graph, operand);
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("same_as") => {
+                    if let Some(src) = args.first().and_then(|arg| arg.as_variable()) {
+                        return unwrap_same_as(graph, src);
+                    }
+                }
+                _ => {}
+            }
+        }
+        var
+    }
+
+    /// Follow casts / `same_as` / block-argument links to the `Call` that
+    /// produced `var`. Phi predecessors must agree on the call leaf.
+    fn walk_to_producing_call<'a>(
+        graph: &'a FunctionGraph,
+        block: BlockId,
+        var: &Variable,
+        seen: &mut HashSet<(usize, u64)>,
+    ) -> Option<&'a SpaceOperation> {
+        if !seen.insert((block.0, var.id())) {
+            return None;
+        }
+        if let Some((def_block, op)) = producer(graph, var.id()) {
+            return match &op.kind {
+                kind if is_cast_op(kind).is_some() => {
+                    walk_to_producing_call(graph, def_block, is_cast_op(kind).unwrap(), seen)
+                }
+                OpKind::Call { .. } => Some(op),
+                _ => None,
+            };
+        }
+        let Some(block_ref) = graph.blocks.get(block.0) else {
+            return None;
+        };
+        let preds = graph.predecessors(block);
+        if preds.is_empty() {
+            return None;
+        }
+        let index = block_ref.inputargs.iter().position(|arg| arg == var);
+        let mut found: Option<&SpaceOperation> = None;
+        for pred in &preds {
+            let Some(pred_block) = graph.blocks.get(pred.0) else {
+                return None;
+            };
+            let incoming: Vec<_> = pred_block
+                .exits
+                .iter()
+                .filter(|link| link.target == block)
+                .collect();
+            if incoming.is_empty() {
+                return None;
+            }
+            for link in &incoming {
+                let src = if let Some(index) = index {
+                    link.args.get(index).and_then(|arg| arg.as_variable())
+                } else {
+                    Some(var)
+                };
+                let Some(src) = src else {
+                    return None;
+                };
+                let Some(op) = walk_to_producing_call(graph, *pred, src, seen) else {
+                    return None;
+                };
+                match found {
+                    None => found = Some(op),
+                    Some(prev) if op_call_leaf(prev) == op_call_leaf(op) => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        found
+    }
+
+    /// The pair-ABI data call is the non-helper `Call` that received the
+    /// same slot `ll_dyn_meta_slot_take` later reads.
+    fn pair_abi_data_call_leaf(graph: &FunctionGraph, meta_op: &SpaceOperation) -> Option<String> {
+        let OpKind::Call { target, args, .. } = &meta_op.kind else {
+            return None;
+        };
+        if call_leaf_name(target) != Some("ll_dyn_meta_slot_take") {
+            return None;
+        }
+        let slot = args.first().and_then(|arg| arg.as_variable())?;
+        let slot_id = unwrap_same_as(graph, slot).id();
+        let mut found: Option<String> = None;
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let OpKind::Call { target, args, .. } = &op.kind else {
+                    continue;
+                };
+                let Some(leaf) = call_leaf_name(target) else {
+                    continue;
+                };
+                if is_pair_slot_helper(leaf) {
+                    continue;
+                }
+                let uses_slot = args.iter().any(|arg| {
+                    arg.as_variable()
+                        .is_some_and(|var| unwrap_same_as(graph, var).id() == slot_id)
+                });
+                if !uses_slot {
+                    continue;
+                }
+                match &found {
+                    None => found = Some(leaf.to_string()),
+                    Some(prev) if prev == leaf => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        found
+    }
+
+    fn assert_vtable_slot_indirect_call(
+        graph: &FunctionGraph,
+        trait_root: &str,
+        method_name: &str,
+    ) {
+        let field_name = format!("method_{method_name}");
+        let expected_key = Some(crate::model::IndirectFamilyKey::dyn_trait(
+            trait_root,
+            method_name,
+        ));
+        let mut hits = 0usize;
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let OpKind::IndirectCall {
+                    funcptr,
+                    args,
+                    family_key,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if family_key != &expected_key {
+                    continue;
+                }
+                hits += 1;
+                let Some((_, funcptr_op)) = producer(graph, funcptr.id()) else {
+                    panic!(
+                        "{trait_root}::{method_name} funcptr has no producer\n{}",
+                        graph.dump()
+                    );
+                };
+                let OpKind::FieldRead { base, field, .. } = &funcptr_op.kind else {
+                    panic!(
+                        "{trait_root}::{method_name} funcptr is not a FieldRead: {:?}\n{}",
+                        funcptr_op.kind,
+                        graph.dump()
+                    );
+                };
+                assert_eq!(
+                    field.name, field_name,
+                    "{trait_root}::{method_name} funcptr field"
+                );
+                assert_eq!(
+                    field.owner_root.as_deref(),
+                    Some("dictmultiobject::DictStrategy::{vtable}"),
+                    "{trait_root}::{method_name} vtable owner_root"
+                );
+                let mut seen = HashSet::new();
+                let Some(meta_op) = walk_to_producing_call(graph, block.id, base, &mut seen) else {
+                    panic!("{field_name} base does not reach a Call\n{}", graph.dump());
+                };
+                assert_eq!(
+                    op_call_leaf(meta_op),
+                    Some("ll_dyn_meta_slot_take"),
+                    "{field_name} base does not reach ll_dyn_meta_slot_take\n{}",
+                    graph.dump()
+                );
+                let data_leaf = pair_abi_data_call_leaf(graph, meta_op).unwrap_or_else(|| {
+                    panic!(
+                        "{trait_root}::{method_name} ll_dyn_meta_slot_take slot has no unique pair-ABI data call\n{}",
+                        graph.dump()
+                    )
+                });
+                let receiver = args.first().unwrap_or_else(|| {
+                    panic!("{trait_root}::{method_name} IndirectCall has no args[0]")
+                });
+                let mut seen = HashSet::new();
+                let Some(data_op) = walk_to_producing_call(graph, block.id, receiver, &mut seen)
+                else {
+                    panic!(
+                        "{trait_root}::{method_name} args[0] does not reach a Call\n{}",
+                        graph.dump()
+                    );
+                };
+                assert_eq!(
+                    op_call_leaf(data_op),
+                    Some(data_leaf.as_str()),
+                    "{trait_root}::{method_name} args[0] does not reach {data_leaf}\n{}",
+                    graph.dump()
+                );
+                let concrete = FunctionGraph::concretetype_of(base);
+                let OpKind::Call { result_ty, .. } = &meta_op.kind else {
+                    panic!(
+                        "{field_name} producer is not a Call: {:?}\n{}",
+                        meta_op.kind,
+                        graph.dump()
+                    );
+                };
+                assert_eq!(
+                    result_ty,
+                    &ValueType::Int,
+                    "vtable word must be an int so getfield_raw_i loads it; concretetype={concrete:?} result_ty={result_ty:?}\n{}",
+                    graph.dump()
+                );
+            }
+        }
+        assert!(
+            hits > 0,
+            "no IndirectCall family_key=({trait_root}, {method_name})\n{}",
+            graph.dump()
+        );
+    }
+
+    /// Path B: a bodyless `dyn DictStrategy` method lowers to a
+    /// `{vtable}.method_*` FieldRead plus `IndirectCall { family_key }`
+    /// (`rclass.py` `getclsfield`, `rpbc.py` `FunctionReprBase.call`).
+    /// The vtable word is `ll_dyn_meta_slot_take` of the pair-ABI slot the
+    /// `&dyn` call filled; the receiver is that call's data word.
+    ///
+    /// `finditem_str_named`'s jitted shortcut calls
+    /// `get_strategy().getitem_str_hashed` (`W_DictMultiObject.getitem_str`
+    /// is `get_strategy().getitem_str`; hashed is the digest-carrying slot,
+    /// `rstr.py` `ll_strhash`). The default of `getitem_str_hashed` is
+    /// `getitem_str`, but overrides live on the hashed slot, so the vtable
+    /// word is `method_getitem_str_hashed`.
+    #[test]
+    fn finditem_str_named_calls_getitem_str_hashed_through_the_vtable_slot() {
+        let Some(object_llbc) = load_llbc_if_present(OBJECT_LLBC) else {
+            return;
+        };
+        let Some(interp_llbc) = load_llbc_if_present(INTERP_LLBC) else {
+            return;
+        };
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(object_llbc, &["w_dict_get_strategy"]);
+        let program =
+            provider.lower_named_for_test(interp_llbc, &["finditem_str_named", "view_as_kwargs"]);
+        let finditem = program_function(&program, "baseobjspace", "finditem_str_named");
+        let finditem_graph = finditem.lazy_graph().get().unwrap_or_else(|| {
+            panic!(
+                "{}::{} body did not lower",
+                finditem.module_path, finditem.name
+            )
+        });
+        assert_vtable_slot_indirect_call(finditem_graph, "DictStrategy", "getitem_str_hashed");
+        let view = program_function(&program, "baseobjspace", "view_as_kwargs");
+        let view_graph = view
+            .lazy_graph()
+            .get()
+            .unwrap_or_else(|| panic!("{}::{} body did not lower", view.module_path, view.name));
+        assert_vtable_slot_indirect_call(view_graph, "DictStrategy", "view_as_kwargs");
+    }
+
+    fn impls_with_owner_leaf<'a>(
+        program: &'a SemanticProgram,
+        method: &str,
+        owner_leaf: &str,
+    ) -> Vec<&'a SemanticFunction> {
+        program
+            .functions
+            .iter()
+            .filter(|function| {
+                function.name == method
+                    && function
+                        .self_ty_root
+                        .as_deref()
+                        .is_some_and(|owner| owner.rsplit("::").next() == Some(owner_leaf))
+            })
+            .collect()
+    }
+
+    fn require_impl<'a>(
+        program: &'a SemanticProgram,
+        method: &str,
+        owner_leaf: &str,
+    ) -> &'a SemanticFunction {
+        let impls = impls_with_owner_leaf(program, method, owner_leaf);
+        let trait_impls: Vec<_> = impls
+            .iter()
+            .copied()
+            .filter(|function| function.trait_root.is_some())
+            .collect();
+        match trait_impls.as_slice() {
+            [one] => *one,
+            [] => panic!(
+                "no trait-impl {owner_leaf}::{method}; candidates: {:?}",
+                impls
+                    .iter()
+                    .map(|function| (
+                        function.self_ty_root.as_deref(),
+                        function.trait_root.as_deref(),
+                        function.trait_qualified.as_deref(),
+                        function.trait_impl_identity.as_deref()
+                    ))
+                    .collect::<Vec<_>>()
+            ),
+            _ => panic!(
+                "ambiguous trait-impl {owner_leaf}::{method}: {} matches",
+                trait_impls.len()
+            ),
+        }
+    }
+
+    fn family_mentions(family: &[crate::parse::CallPath], needle: &str) -> bool {
+        family
+            .iter()
+            .any(|path| path.segments.iter().any(|segment| segment.contains(needle)))
+    }
+
+    /// `lib.rs` family insert (`rpbc.py FunctionReprBase.call` /
+    /// `row_of_graphs.values()`): every `(self_ty_root, trait_root)` pair.
+    fn register_trait_families_like_production(
+        program: &SemanticProgram,
+        call_control: &mut crate::call::CallControl,
+    ) {
+        for func in &program.functions {
+            let (Some(owner), Some(trait_leaf)) = (&func.self_ty_root, &func.trait_root) else {
+                continue;
+            };
+            let path = match func.trait_impl_identity.as_deref() {
+                Some(identity) => crate::parse::CallPath::from_segments(
+                    crate::front::mir::trait_impl_identity_path(owner, identity, &func.name),
+                ),
+                None => crate::parse::CallPath::for_impl_method(owner, &func.name),
+            };
+            call_control.register_trait_family_path(&func.name, trait_leaf, path);
+        }
+        for func in &program.functions {
+            let (None, Some(trait_leaf)) = (&func.self_ty_root, &func.trait_root) else {
+                continue;
+            };
+            let impl_type = format!("<default methods of {trait_leaf}>");
+            call_control.register_trait_family_member(&func.name, trait_leaf, &impl_type);
+        }
+    }
+
+    /// Interpreter-crate overrides of a pyre-object trait join the same
+    /// PBC family the object-crate impls and the vtable call sites use.
+    /// Charon `item_meta.is_local` is the extraction crate, not the
+    /// translated-program boundary (`local_crates::is_local_crate_root`).
+    #[test]
+    fn dict_strategy_indirect_families_include_cross_crate_overrides() {
+        let Some(object_llbc) = load_llbc_if_present(OBJECT_LLBC) else {
+            return;
+        };
+        let Some(interp_llbc) = load_llbc_if_present(INTERP_LLBC) else {
+            return;
+        };
+        let object_crate = object_llbc.crate_name().to_string();
+        let interp_crate = interp_llbc.crate_name().to_string();
+        crate::local_crates::with_local_crate_root(&object_crate, || {
+            crate::local_crates::with_local_crate_root(&interp_crate, || {
+                let skipped: mir::LoweringSkips = Default::default();
+                let mut provider = GraphBodyProvider::new(
+                    crate::HostStaticAddrs::default(),
+                    &[],
+                    HashMap::new(),
+                    FuncObjDeclarations::default(),
+                    skipped.clone(),
+                );
+                let object_program =
+                    provider.lower_named_for_test(object_llbc, &["getitem_str", "view_as_kwargs"]);
+                let interp_program =
+                    provider.lower_named_for_test(interp_llbc, &["getitem_str", "view_as_kwargs"]);
+
+                let object_get = require_impl(&object_program, "getitem_str", "ObjectDictStrategy");
+                let unicode_get =
+                    require_impl(&object_program, "getitem_str", "UnicodeDictStrategy");
+                let module_get = require_impl(&object_program, "getitem_str", "ModuleDictStrategy");
+                let mapdict_get = require_impl(&interp_program, "getitem_str", "MapDictStrategy");
+                let classdict_get =
+                    require_impl(&interp_program, "getitem_str", "ClassDictStrategySlot");
+                let unicode_kwargs =
+                    require_impl(&object_program, "view_as_kwargs", "UnicodeDictStrategy");
+                let default_get = object_program
+                    .functions
+                    .iter()
+                    .find(|function| {
+                        function.name == "getitem_str"
+                            && function.self_ty_root.is_none()
+                            && function.trait_root.as_deref() == Some("DictStrategy")
+                    })
+                    .expect("DictStrategy default getitem_str");
+
+                let trait_root = object_get.trait_root.as_deref();
+                let trait_qualified = object_get.trait_qualified.as_deref();
+                assert_eq!(
+                    trait_root,
+                    Some("DictStrategy"),
+                    "object-side trait_root={trait_root:?} trait_qualified={trait_qualified:?}"
+                );
+                for (label, function) in [
+                    ("ObjectDictStrategy", object_get),
+                    ("UnicodeDictStrategy", unicode_get),
+                    ("ModuleDictStrategy", module_get),
+                    ("MapDictStrategy", mapdict_get),
+                    ("ClassDictStrategySlot", classdict_get),
+                    ("UnicodeDictStrategy.view_as_kwargs", unicode_kwargs),
+                ] {
+                    assert_eq!(
+                        (
+                            function.trait_root.as_deref(),
+                            function.trait_qualified.as_deref()
+                        ),
+                        (trait_root, trait_qualified),
+                        "{label} trait_root={:?} trait_qualified={:?} vs object-side {trait_root:?} {trait_qualified:?}",
+                        function.trait_root,
+                        function.trait_qualified
+                    );
+                }
+                // Default bodies leave `trait_qualified` empty; the family
+                // key is still the leaf `trait_root`.
+                assert_eq!(default_get.trait_root.as_deref(), Some("DictStrategy"));
+                assert_eq!(default_get.trait_qualified, None);
+
+                let mut call_control = crate::call::CallControl::new();
+                register_trait_families_like_production(&object_program, &mut call_control);
+                register_trait_families_like_production(&interp_program, &mut call_control);
+                let family_get = call_control.all_impls_for_indirect("DictStrategy", "getitem_str");
+                let family_kw =
+                    call_control.all_impls_for_indirect("DictStrategy", "view_as_kwargs");
+                for needle in [
+                    "MapDictStrategy",
+                    "ClassDictStrategySlot",
+                    "ObjectDictStrategy",
+                    "UnicodeDictStrategy",
+                    "ModuleDictStrategy",
+                    "<default methods of DictStrategy>",
+                ] {
+                    assert!(
+                        family_mentions(&family_get, needle),
+                        "getitem_str family missing {needle}: {family_get:?}"
+                    );
+                }
+                assert!(
+                    family_mentions(&family_kw, "UnicodeDictStrategy"),
+                    "view_as_kwargs family missing UnicodeDictStrategy: {family_kw:?}"
+                );
+
+                let unicode_lowered = unicode_kwargs.lazy_graph().get();
+                let skips = skipped.borrow();
+                let unicode_skips: Vec<_> = skips
+                    .iter()
+                    .filter(|(name, _)| name.contains("view_as_kwargs"))
+                    .cloned()
+                    .collect();
+                eprintln!(
+                    "UnicodeDictStrategy::view_as_kwargs lowered={} DeclBuildError skips={unicode_skips:?}",
+                    unicode_lowered.is_some()
+                );
+            })
+        });
     }
 }
