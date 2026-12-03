@@ -2266,10 +2266,12 @@ fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
 
 /// `w_list_pop_end_inner` no longer emits `abort/` — the Float arm inlines
 /// `w_float_new` as `inline_call_irf_r` after `ll_list_float_length`. A
-/// helper section seated at the strategy `switch` still reaches a
-/// remaining-body blocker (Object-arm `residual_call_*`), so capture must
-/// not number that pc (`blackhole.py` `convert_and_run_from_pyjitpl`;
-/// `numbered_helper_sections_blocker_free`).
+/// helper section seated at the strategy `switch` reaches no
+/// remaining-body blocker: the one `residual_call_*` left (the Bytes arm's
+/// `w_bytes_from_block` wrap) is bound to a host function pointer
+/// (`call.py` `getcalldescr` / `getfunctionptr`), not a symbolic address,
+/// so the blackhole can finish the section (`blackhole.py`
+/// `convert_and_run_from_pyjitpl`; `numbered_helper_sections_blocker_free`).
 #[test]
 fn helper_resume_from_list_pop_end_switch_reaches_abort() {
     let jc = crate::jitcode_runtime::list_pop_end_jitcode()
@@ -2293,7 +2295,7 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
     );
     assert!(
         ops.iter().any(|op| op.opname.starts_with("residual_call")),
-        "Object arm still residualizes; that remaining-body call is the switch blocker"
+        "the Bytes arm still wraps through a residual call"
     );
     assert!(
         !super::inline_call::helper_resume_can_reach_abort(index, switch.pc),
@@ -2301,8 +2303,8 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
         switch.pc
     );
     assert!(
-        super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
-        "numbering the strategy switch would seat the blackhole on a remaining-body blocker"
+        !super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
+        "the remaining residual is bound; the strategy switch pc is not a resume blocker"
     );
 }
 
