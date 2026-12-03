@@ -14960,10 +14960,11 @@ pub(crate) fn green_pc_position(pc: i64) -> Option<usize> {
 /// A green of 0 would store `last_instr = -1`; leave the
 /// field as the blackhole wrote it.
 ///
-/// `handle_jitexception` does not rewrite `valuestackdepth`;
-/// `bhimpl_setfield_vable_i` / `bhimpl_setarrayitem_vable_r` (`blackhole.py`)
-/// already wrote those fields, and `dispatch` (`interp_jit.py`) promotes
-/// the live `valuestackdepth`.
+/// Upstream does not rewrite `valuestackdepth` on CRN: the assembler
+/// reads the green pc. Fallthrough `eval_loop_jit` dispatches at
+/// `last_instr`, so the published depth must be that green's entry depth
+/// (`liveness.py` stack_depth_at). A leftover inner vsd at the outer
+/// FOR_ITER makes `opcode_for_iter` `peek_at(1)` NULL.
 #[majit_macros::dont_look_inside]
 fn apply_blackhole_crn_handoff(frame: &mut PyFrame, green_int: &[i64]) {
     let Some(green_pc) = green_int.first().copied().and_then(green_pc_position) else {
@@ -14973,6 +14974,12 @@ fn apply_blackhole_crn_handoff(frame: &mut PyFrame, green_int: &[i64]) {
         return;
     }
     frame.set_last_instr_from_next_instr(green_pc);
+    if let Some(corrected) =
+        pyre_jit_trace::state::depth_based_vsd_for_wcode(frame.pycode as usize, green_pc)
+    {
+        frame.valuestackdepth = corrected;
+        frame.clear_stack_above(corrected);
+    }
 }
 
 /// compile.py handle_fail.
