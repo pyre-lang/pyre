@@ -2510,6 +2510,13 @@ impl TraceCtx {
 
     /// history.py: cut — restore recorder to a saved position.
     ///
+    /// Keeps the heap cache. Callers that only drop a trailing JUMP /
+    /// FINISH (`MetaInterp.compile_trace`) can leave cached field /
+    /// array / arraylen facts: those boxes still live. Callers that
+    /// discard a whole speculative walk and keep this `TraceCtx` must
+    /// `heap_cache_mut().reset()` after the cut, or a surviving object's
+    /// cache entry can name a box whose defining op was cut.
+    ///
     /// Does NOT truncate `self.snapshots` — matches the pre-
     /// `recorder::Trace::cut` behavior where snapshots grew monotonically
     /// even across rewinds. Downstream code only indexes new snapshot ids
@@ -2546,6 +2553,13 @@ impl TraceCtx {
         if let Some(observer) = self.cut_observer {
             observer(&pos);
         }
+        // A rewind discards ops that filled the heap cache: a cut
+        // `GuardClass` or `GETFIELD` leaves its fact on a surviving box
+        // (`_heapc_flags`) or its result box in a field / array / length
+        // entry. `HeapCache.reset` bumps `head_version`, outdating both.
+        // `cut_trace` keeps the cache: trailing JUMP / FINISH trims do
+        // not drop defining ops a later reader still names.
+        self.heap_cache.reset();
     }
 
     /// pyjitpl.py `MetaInterp.replace_box(oldbox, newbox)` —
@@ -4825,8 +4839,9 @@ impl TraceCtx {
         let descr_index = descr.index();
         let arg0_int = func_ptr as usize as i64;
         // heapcache: check loop-invariant cache
-        if let Some((cached, _resvalue)) =
-            self.call_loopinvariant_live_result(descr_index, arg0_int)
+        if let Some((cached, _resvalue)) = self
+            .heap_cache
+            .call_loopinvariant_known_result(descr_index, arg0_int)
         {
             // Legacy trace_ctx helper does not yet thread the concrete
             // resvalue from this call site; the cached symbolic OpRef
@@ -5052,21 +5067,8 @@ impl TraceCtx {
         );
         let descr_index = descr.index();
         let arg0_int = func_ptr as usize as i64;
-        self.call_loopinvariant_live_result(descr_index, arg0_int)
-    }
-
-    /// `heapcache.py` `call_loopinvariant_known_result`, answered as a miss
-    /// when the cached result box was cut out of the trace. Every
-    /// loop-invariant path reads the cache through here, so the lookup and
-    /// the recording that follows a miss agree.
-    fn call_loopinvariant_live_result(
-        &self,
-        descr_index: u32,
-        arg0_int: i64,
-    ) -> Option<(OpRef, i64)> {
         self.heap_cache
             .call_loopinvariant_known_result(descr_index, arg0_int)
-            .filter(|hit| self.recorder.frontend_value_box_is_live(hit.0))
     }
 
     /// `call_loopinvariant_impl` variant preserving the caller-supplied
@@ -5090,8 +5092,9 @@ impl TraceCtx {
             crate::call_descr::make_call_descr_with_effect(arg_types, ret_type, effect_info);
         let descr_index = descr.index();
         let arg0_int = func_ptr as usize as i64;
-        if let Some((cached, _resvalue)) =
-            self.call_loopinvariant_live_result(descr_index, arg0_int)
+        if let Some((cached, _resvalue)) = self
+            .heap_cache
+            .call_loopinvariant_known_result(descr_index, arg0_int)
         {
             return cached;
         }

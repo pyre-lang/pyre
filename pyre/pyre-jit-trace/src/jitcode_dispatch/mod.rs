@@ -6006,6 +6006,20 @@ pub(crate) fn write_no_driver_finishframe_dest<Sym: WalkSym>(
     helper_blackhole_after_no_driver_finishframe(ctx, latch_pc, op_pc)
 }
 
+/// `finishframe` / `make_result_of_lastop` dest-write of a helper result
+/// with no driver, then continue at `next_pc` (`MetaInterp._interpret`).
+pub(crate) fn continue_after_helper_result_dest<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    next_pc: usize,
+    dst: usize,
+    dst_bank: char,
+    result: OpRef,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    write_no_driver_finishframe_dest(ctx, op_pc, next_pc, dst, dst_bank, result)?;
+    Ok((DispatchOutcome::Continue, next_pc))
+}
+
 /// Continue after a no-driver `finishframe` dest-write or caught-handler
 /// selection (`finishframe_exception` then `_interpret`).
 pub(crate) fn continue_after_no_driver_finishframe<Sym: WalkSym>(
@@ -10990,9 +11004,7 @@ pub unsafe fn fbw_store_journal_root_walker_area(
     // as a root.
     let foriter = unsafe { &mut *(*area.foriter).as_ptr() };
     for entry in foriter.iter_mut() {
-        // SAFETY: as above — only the `PyObjectRef` slot is a root; the
-        // `usize` body pc and the bool flag are plain scalars.
-        visitor(unsafe { &mut *(&mut entry.item as *mut pyre_object::PyObjectRef).cast() });
+        fbw_state::visit_inflight_foriter(entry, visitor);
     }
     // Same field list as `walk_parked_walk_tls_stack`: frame-address words
     // plus the slots those journals already forwarded

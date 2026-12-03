@@ -1217,11 +1217,9 @@ impl TraceCtx {
         HeapCacheView::new(&self.heap_cache, &self.recorder)
     }
 
-    /// `heapcache.py` `arraylen` whose result is still the live FrontendOp.
+    /// `heapcache.py` `arraylen`.
     pub fn heapcache_arraylen(&self, array: OpRef) -> Option<OpRef> {
-        self.heap_cache()
-            .arraylen(array)
-            .filter(|&b| self.recorder.frontend_value_box_is_live(b))
+        self.heap_cache().arraylen(array)
     }
 
     /// Mutable access to the tracing-time heap cache.
@@ -1792,10 +1790,8 @@ impl TraceCtx {
             _ => return None,
         };
         let oracle: &dyn crate::heapcache::SameConstantOracle = &crate::history::ConstOprefOracle;
-        let cached = self
-            .heap_cache_mut()
-            .getarrayitem_cache(array, index_value, descr, oracle);
-        cached.filter(|&b| self.recorder.frontend_value_box_is_live(b))
+        self.heap_cache_mut()
+            .getarrayitem_cache(array, index_value, descr, oracle)
     }
 
     /// heapcache.py `setarrayitem` parity.  `None` index_value
@@ -1848,12 +1844,8 @@ impl TraceCtx {
             return None;
         }
         let oracle: &dyn crate::heapcache::SameConstantOracle = &crate::history::ConstOprefOracle;
-        let cached = self
-            .heap_cache_mut()
-            .getfield_cached(obj, field_index, oracle);
-        // HeapCache keeps the row across `cut` (`history.py` `History.cut`).
-        // A discarded FrontendOp is not a recording operand.
-        cached.filter(|&b| self.recorder.frontend_value_box_is_live(b))
+        self.heap_cache_mut()
+            .getfield_cached(obj, field_index, oracle)
     }
 
     /// heapcache.py `setfield` parity.  Same canonicalisation

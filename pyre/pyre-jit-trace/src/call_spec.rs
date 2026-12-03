@@ -463,7 +463,7 @@ pub const PYFRAME_CALL_EFFECTS: &[CallEffectSpec] = &[
         effect: CallEffectKind::Residual,
     },
     // ensure_iter_value is GET_ITER semantics (iterable → iterator),
-    // not next/branch semantics. Residual, not RangeIterNext.
+    // not next/branch semantics. Residual, not FOR_ITER next.
     CallEffectSpec {
         target: CallTargetSpec::Method {
             name: "ensure_iter_value",

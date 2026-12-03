@@ -10187,6 +10187,15 @@ fn try_perform_call<Sym: WalkSym>(
     // its own frame. Installing it here made nested residual descents save
     // the caller's pc against the callee's unrelated bytecode.
     let exc_before = ctx.last_exc_value();
+    if dst_bank != 'v' {
+        // `perform_call` raises `ChangeFrame`; `finishframe` /
+        // `make_result_of_lastop` write the dest and `_interpret` continues
+        // the caller after the call. An unlowered op in that body aborts
+        // tracing (`pyjitpl.py MIFrame.perform_call`); it does not become
+        // a residual of the native function.
+        keep_residual_recordings_across_suspend::<Sym>();
+        resume_perform_call_caller_by_dest_write::<Sym>();
+    }
     let walk = run_codewriter_helper_inline_call(
         ctx,
         op_pc,
@@ -10785,9 +10794,12 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
     if ctx.is_authoritative_executor
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::LoadImportGlobals
         && let Some(&frame_op) = r_args.first()
-        && try_walker_descend_frame_get_w_globals(ctx, op.pc, frame_op, dst, dst_bank)?.is_some()
+        && let Some(outcome) =
+            try_walker_descend_frame_get_w_globals(ctx, op.pc, frame_op, dst, dst_bank)?
     {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
+        // `Continue` dest-writes; `SubRaise` is `finishframe_exception`
+        // (`try_walker_orthodox_range_new`, `walk` catch scan at `op.next_pc`).
+        return Ok((outcome, op.next_pc));
     }
 
     // `space.getexecutioncontext()` in an inlined translated helper is the
@@ -11345,19 +11357,21 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::ForIterNext
     {
         if let Some(item_op) = spec_gate(SpecFold::ForIterNext, || {
-            try_walker_specialize_for_iter_next(ctx, op.pc, &r_args, dst, dst_bank)
+            try_walker_specialize_for_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)
         })? {
-            write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, item_op)?;
-            return Ok((DispatchOutcome::Continue, op.next_pc));
+            return continue_after_helper_result_dest(
+                ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
+            );
         }
         // Every list iterator records `W_FastListIterObject.descr_next`
         // (`list_iter_descr_next`) by sub-walking the interpreter body.
         // Not a spec-fold row.
         if let Some(item_op) =
-            try_walker_orthodox_list_iter_next(ctx, op.pc, &r_args, dst, dst_bank)?
+            try_walker_orthodox_list_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)?
         {
-            write_no_driver_finishframe_dest(ctx, op.pc, op.next_pc, dst, dst_bank, item_op)?;
-            return Ok((DispatchOutcome::Continue, op.next_pc));
+            return continue_after_helper_result_dest(
+                ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
+            );
         }
         // Exact `zip` records `W_Zip.next_w` (`zip_two_tuple_next` /
         // `zip_next_method`). Not a spec-fold row.
@@ -13138,13 +13152,18 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         })? {
                             return Ok((outcome, op.next_pc));
                         }
-                        // BINARY_SUBSCR list[int] getitem (int/float storage);
-                        // falls through to the generic may-force leg otherwise.
-                        spec_gate(SpecFold::Subscr, || {
+                        // BINARY_SUBSCR list/str/bytes getitem. A helper
+                        // `SubRaise` is the CALL outcome (`pyjitpl.py`
+                        // `MetaInterp.finishframe_exception`), paired with
+                        // `op.next_pc` like `try_walker_orthodox_range_new`.
+                        if let Some(outcome) = spec_gate(SpecFold::Subscr, || {
                             try_walker_specialize_subscr(
                                 ctx, op.pc, &r_args, &allboxes, call_descr, dst, dst_bank,
                             )
-                        })?
+                        })? {
+                            return Ok((outcome, op.next_pc));
+                        }
+                        None
                     } else {
                         // The exact-int zero-divisor raise runs BEFORE the
                         // descent: the descended body reaches its

@@ -1832,6 +1832,8 @@ fn discard_bridge_carrier_walk<Sym: WalkSym>(
         }
     }
     ctx.cut_trace(pre_pos);
+    // The cut dropped ops the heap cache may name; `HeapCache.reset`.
+    ctx.heap_cache_mut().reset();
     ctx.restore_virtualref_boxes(pre_virtualref_boxes[..restore_depth].to_vec());
 }
 
@@ -6950,6 +6952,8 @@ fn probe_walk_perfn_jitcode<Sym: WalkSym>(
     // Roll the recorder back so the aborted trace leaves no partial ops.
     if let Some(ctx) = meta.trace_ctx() {
         ctx.cut_trace(pre_pos);
+        // The cut dropped ops the heap cache may name; `HeapCache.reset`.
+        ctx.heap_cache_mut().reset();
     }
     // The probe discards its trace; clear the walk-local bool-box-truth map and
     // stashed Finish payload so they cannot leak into the next walk (the

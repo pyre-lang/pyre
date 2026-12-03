@@ -1400,21 +1400,6 @@ impl Trace {
         value_slot_index(box_id, self.box_prefix()).and_then(|i| self.value_slots.get_mut(i))
     }
 
-    /// Constants and InputArgs are always live. A recorded value box is live
-    /// iff it is the FrontendOp currently occupying its `_index`.
-    pub fn frontend_value_box_is_live(&self, opref: OpRef) -> bool {
-        if opref.is_none() || opref.is_constant() || opref.is_input_arg() {
-            return true;
-        }
-        if matches!(opref, OpRef::VoidOp(_)) {
-            return true;
-        }
-        match self.value_slot(opref.raw()) {
-            Some(vs) => self.live_box_id_at(vs.position) == Some(opref.raw()),
-            None => true,
-        }
-    }
-
     fn live_box_id_at(&self, position: u32) -> Option<u32> {
         let n = self.box_prefix();
         position
@@ -2347,7 +2332,7 @@ impl Trace {
             let nops = pos._count.saturating_sub(n) as usize;
             self.slots.truncate(nops);
             let nvalues = pos._index.saturating_sub(n) as usize;
-            self.kill_cut_value_slots(nvalues, pos._index);
+            self.drop_cut_fallback_positions(pos._index);
             self.live_boxes.truncate(nvalues);
             self.op_count = pos._count;
             self.box_count = pos._index;
@@ -2357,23 +2342,19 @@ impl Trace {
         self.ops.truncate(pos._pos);
         let n = self.max_num_inputargs;
         let nvalues = pos._index.saturating_sub(n) as usize;
-        self.kill_cut_value_slots(nvalues, pos._index);
+        self.drop_cut_fallback_positions(pos._index);
         self.live_boxes.truncate(nvalues);
         self.op_count = pos._count;
         self.box_count = pos._index;
     }
 
     /// `opencoder.py` `Trace.cut_at` rewinds `_pos` / `_count` / `_index`
-    /// and leaves the FrontendOp objects alone, so a cut box keeps its
-    /// concrete value. Its slot stays on `young_ref_slots`: a `Value::Ref`
-    /// there is settled against every collection like any other slot.
-    fn kill_cut_value_slots(&mut self, keep: usize, live_index: u32) {
-        let dead: Vec<u32> = self.live_boxes.get(keep..).unwrap_or(&[]).to_vec();
-        for box_id in &dead {
-            if let Some(vs) = self.value_slot_mut(*box_id) {
-                vs.heapc = majit_trace::heapcache::HeapcRecord::default();
-            }
-        }
+    /// and leaves the FrontendOp objects alone: a cut box keeps its concrete
+    /// value and its `_heapc_flags` / `_heapc_deps`, and its slot stays on
+    /// `young_ref_slots`, so a `Value::Ref` there is settled against every
+    /// collection like any other slot. Only the decoded-op fallback list is
+    /// positional and follows the cut.
+    fn drop_cut_fallback_positions(&mut self, live_index: u32) {
         self.young_fallback_positions
             .borrow_mut()
             .retain(|&p| p < live_index);
@@ -3156,7 +3137,6 @@ mod tests {
         let retained = rec.box_for_operand(dropped);
         assert_eq!(rec.young_ref_slots.borrow().len(), 2);
         rec.cut(saved);
-        assert!(!rec.frontend_value_box_is_live(dropped));
         assert_eq!(retained.get_value(), Some(Value::Ref(young)));
         assert_eq!(
             *rec.young_ref_slots.borrow(),
