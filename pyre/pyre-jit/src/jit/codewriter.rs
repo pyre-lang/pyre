@@ -7444,6 +7444,28 @@ fn filter_liveness_in_place(
                         .collect()
                 })
                 .unwrap_or_default();
+            // `get_list_of_active_boxes` (`pyjitpl.py`) reads the marker
+            // AFTER the call when `after_residual_call`. The surviving
+            // operand-stack slots live at `semantic_fallthrough_pc` (CALL
+            // pops args then pushes the result); the runtime inverts
+            // through `after_residual_fallthrough_py_pc` at that same
+            // coordinate. Call-entry slots would restore the popped args.
+            let after_call_frame_live: std::collections::BTreeSet<u16> = if after_residual_call {
+                pcdep_color_slots
+                    .get(pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(
+                        code, py_pc,
+                    ))
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|&&(b, _, _)| b == 1)
+                            .map(|&(_, color, _)| color)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeSet::new()
+            };
             let forced_live: std::collections::BTreeSet<u16> = {
                 let mut s: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
                 // Portal red args (`interp_jit.py PyPyJitDriver.reds`
@@ -7505,8 +7527,12 @@ fn filter_liveness_in_place(
                 // then `liveness.py compute_liveness`). Opcode-start frame
                 // colors stay out; `get_list_of_active_boxes` names the
                 // call result and the portal reds stay force-alive
-                // (`liveness.py` extra `-live-` args).
-                for &idx in &forced_live {
+                // (`liveness.py` extra `-live-` args). CALL's leftover
+                // operand-stack values (append / self) are frame-live at
+                // the fallthrough coordinate but SSA-backward-DEAD there;
+                // `after_call_frame_live` names them so the guard snapshot
+                // does not leave the slot `OpRef::NONE`.
+                for &idx in after_call_frame_live.union(&forced_live) {
                     if !pc_live_r.contains(&idx) {
                         pc_live_r.push(idx);
                     }
@@ -22033,8 +22059,11 @@ mod tests {
         let mut walker_after_call_pc_indices = vec![None; code.instructions.len()];
         walker_after_call_pc_indices[reachable_pc] = Some(after_call_idx);
 
-        let pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
-            vec![vec![(1, DEAD_ARG, 0)]; code.instructions.len()];
+        // The argument color is a frame color of the call's own opcode
+        // start only; the fallthrough coordinate no longer holds it.
+        let mut pcdep_color_slots: Vec<Vec<(u8, u16, u16)>> =
+            vec![Vec::new(); code.instructions.len()];
+        pcdep_color_slots[reachable_pc] = vec![(1, DEAD_ARG, 0)];
         let (_, after_call_post_merge, _, _, _) = filter_liveness_in_place(
             &mut ssarepr,
             &code,
