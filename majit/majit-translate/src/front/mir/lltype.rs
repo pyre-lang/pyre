@@ -9284,6 +9284,22 @@ pub(in crate::front::mir) fn tyref_is_oncelock_fn(ty: &TyRef, llbc: &Llbc) -> bo
             .is_some_and(|payload| tyref_is_bare_fn_ptr(&payload, llbc))
 }
 
+/// `std::sync::OnceLock<usize>` / `core::sync::once_lock::OnceLock<usize>`.
+/// Keyed on the ADT path and generic 0, never on the static's name.
+pub(in crate::front::mir) fn tyref_is_oncelock_usize(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_oncelock(ty, llbc)
+        && tyref_adt_generics_type_arg(ty, 0, llbc)
+            .is_some_and(|payload| tyref_is_usize_scalar(&payload, llbc))
+}
+
+/// Unsigned `usize` scalar, including behind the usual type wrappers.
+pub(in crate::front::mir) fn tyref_is_usize_scalar(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|n| json_ty_scalar_element_spelling(n, llbc))
+        .as_deref()
+        == Some("usize")
+}
+
 fn tyref_is_bare_fn_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
 }
@@ -9298,19 +9314,29 @@ pub(in crate::front::mir) fn tyref_type_decl<'a>(
     llbc.type_by_id(adt_node_def_id(node)?)
 }
 
-/// Byte offset of the `OnceLock<fn>` payload word — the LLBC `value`
-/// field. `OnceLock` is `repr(Rust)` with a platform-dependent layout,
-/// so only Charon's computed layout may be used: the `value` field
-/// offset from `field_offsets` (`type_decl_struct_field_offset`). `None`
-/// when that offset is missing or unchosen; the caller must not fold
-/// `OnceLock::get`.
+/// Byte offset of the `OnceLock` payload word — the LLBC `value` field.
+/// Charon's computed layout is used when present
+/// (`type_decl_struct_field_offset`). Generic `OnceLock` leaves
+/// `field_offsets` Deduplicated, so that offset is unchosen. A
+/// word-sized payload (`fn` or `usize`) is then at
+/// [`crate::layout::target_word_size`]: `Once` occupies the first word
+/// and the payload is word-aligned. Other payloads leave `None` so
+/// `OnceLock::get` residualizes.
 pub(in crate::front::mir) fn oncelock_fn_payload_offset(ty: &TyRef, llbc: &Llbc) -> Option<i64> {
     let td = tyref_type_decl(ty, llbc)?;
     let fields = type_decl_struct_fields(td, llbc)?;
     let idx = fields
         .iter()
         .position(|f| f.name.as_deref() == Some("value"))?;
-    type_decl_struct_field_offset(td, llbc, idx).and_then(|off| i64::try_from(off).ok())
+    if let Some(off) =
+        type_decl_struct_field_offset(td, llbc, idx).and_then(|off| i64::try_from(off).ok())
+    {
+        return Some(off);
+    }
+    if tyref_is_oncelock_fn(ty, llbc) || tyref_is_oncelock_usize(ty, llbc) {
+        return Some(i64::try_from(crate::layout::target_word_size()).ok()?);
+    }
+    None
 }
 
 /// Whether `td` declares a field named `name` — a struct field, or any

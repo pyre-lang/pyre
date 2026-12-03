@@ -4383,10 +4383,10 @@ impl<'a> Lowering<'a> {
                 // of the payload word as `Option<F>` with `F: Ptr(FuncType)`
                 // (`NicheIntNull::FnPtr`, `history.getkind` `'int'`). Null
                 // / uninitialized is `None`. The offset is the LLBC layout
-                // of the `value` field. The initializer does not run
-                // (`bookkeeper.immutablevalue` is the prebuilt address, not
-                // a baked payload). Layout missing from the artefact leaves
-                // the Call so the miss names `OnceLock::get`.
+                // of the `value` field, or `target_word_size` when that
+                // layout is unchosen (`oncelock_fn_payload_offset`). The
+                // initializer does not run (`bookkeeper.immutablevalue` is
+                // the prebuilt address, not a baked payload).
                 if args.len() == 1
                     && self.is_oncelock_fn_get(&reg, first_arg_ty.as_ref())
                     && let Some(offset) = first_arg_ty
@@ -4399,6 +4399,31 @@ impl<'a> Lowering<'a> {
                     let stamp = stamp_ty.as_ref().unwrap_or(&call.dest.ty);
                     let res =
                         self.emit_signed_word_fn_ptr_load(bb_id, args[0].clone(), offset, stamp);
+                    self.local_var[dest_local] = Some(LocalValue::One(res));
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // `OnceLock::get` on a `OnceLock<usize>` receiver. Std dest
+                // is `Option<&usize>`: None is null and Some is the address
+                // of the payload slot (`cell + offset`). A usize dest
+                // (fixture) is a signed word load of that slot. Offset is
+                // the LLBC `value` field, or `target_word_size` when that
+                // layout is unchosen (`oncelock_fn_payload_offset`). The
+                // initializer does not run (`bookkeeper.immutablevalue` is
+                // the prebuilt cell address, not a baked payload).
+                if args.len() == 1
+                    && self.is_oncelock_usize_get(&reg, first_arg_ty.as_ref())
+                    && let Some(offset) = first_arg_ty
+                        .as_ref()
+                        .and_then(|ty| oncelock_fn_payload_offset(ty, self.llbc))
+                {
+                    let res = if tyref_is_usize_scalar(&call.dest.ty, self.llbc) {
+                        self.emit_signed_word_load(bb_id, args[0].clone(), offset)
+                    } else {
+                        self.emit_oncelock_usize_payload_addr(bb_id, args[0].clone(), offset)
+                    };
                     self.local_var[dest_local] = Some(LocalValue::One(res));
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
@@ -11906,14 +11931,13 @@ impl Lowering<'_> {
         })
     }
 
-    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
-    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
-    fn emit_signed_word_fn_ptr_load(
+    /// Signed-word `raw_load` at `offset` (`OnceLock<usize>::get` payload
+    /// when dest is the `usize` scalar).
+    fn emit_signed_word_load(
         &mut self,
         bb_id: crate::model::BlockId,
         base: Variable,
         offset: i64,
-        stamp_ty: &TyRef,
     ) -> Variable {
         let offset_v = self
             .graph
@@ -11925,13 +11949,6 @@ impl Lowering<'_> {
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        stamp_fn_ptr(
-            &res,
-            stamp_ty,
-            self.llbc,
-            self.static_addrs.error_carrier,
-            self.struct_fields,
-        );
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::RawLoad {
@@ -11942,6 +11959,108 @@ impl Lowering<'_> {
                 is_item_signed: true,
             },
         });
+        res
+    }
+
+    /// Address of the `OnceLock<usize>` payload slot (`cell + offset`).
+    /// Std `OnceLock::get` dest is `Option<&usize>`: the word is a
+    /// nullable pointer to the slot, not the loaded integer.
+    fn emit_oncelock_usize_payload_addr(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        offset: i64,
+    ) -> Variable {
+        if let Some(addr) = self.const_ref_addr_of(&base) {
+            let payload = addr.wrapping_add(offset);
+            let res = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            res.set_concretetype(Some(
+                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address,
+            ));
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(res.clone()),
+                kind: OpKind::ConstRefAddr(payload),
+            });
+            return res;
+        }
+        let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, base);
+        let offset_v = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(offset_v.clone()),
+            kind: OpKind::ConstInt(offset),
+        });
+        let sum = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(sum.clone()),
+            kind: OpKind::BinOp {
+                op: "add".to_string(),
+                lhs: addr,
+                rhs: offset_v,
+                result_ty: ValueType::Int,
+            },
+        });
+        let raw = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(raw.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::FunctionPath {
+                    segments: [
+                        "rpython",
+                        "rtyper",
+                        "lltypesystem",
+                        "lltype",
+                        "cast_int_to_ptr",
+                    ]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                    resolved_path: None,
+                    fun_decl_id: None,
+                    specialization: crate::parse::GraphSpecialization::Regular,
+                },
+                args: crate::model::call_args(vec![sum]),
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        raw
+    }
+
+    fn const_ref_addr_of(&self, var: &Variable) -> Option<i64> {
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match (&op.kind, op.result.as_ref()) {
+                (OpKind::ConstRefAddr(addr), Some(dest)) if dest == var => Some(*addr),
+                _ => None,
+            })
+    }
+
+    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
+    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
+    fn emit_signed_word_fn_ptr_load(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        offset: i64,
+        stamp_ty: &TyRef,
+    ) -> Variable {
+        let res = self.emit_signed_word_load(bb_id, base, offset);
+        stamp_fn_ptr(
+            &res,
+            stamp_ty,
+            self.llbc,
+            self.static_addrs.error_carrier,
+            self.struct_fields,
+        );
         res
     }
 }
