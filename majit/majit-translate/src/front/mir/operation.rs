@@ -10104,7 +10104,9 @@ impl<'a> Lowering<'a> {
         {
             return Some(descr);
         }
-        let pointee = tyref_peel_one_ref_node(&ty, self.llbc)?;
+        // Dest of a raw reborrow is `*mut T` / `*const T`.
+        let pointee = tyref_peel_one_ref_node(&ty, self.llbc)
+            .or_else(|| tyref_peel_one_raw_ptr_node(&ty, self.llbc))?;
         function_local_primitive_cell_descr(
             &TyRef::Other(pointee.clone().into()),
             self.llbc,

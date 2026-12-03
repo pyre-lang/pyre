@@ -3854,9 +3854,11 @@ impl<'a> Lowering<'a> {
     /// (`InteriorPtrRepr.convert_from_to`). `q = &*p` of a
     /// ScalarAddress is the pointee (`InteriorPtrRepr.rtype_getattr` /
     /// `build_rvalue`): a lowerable shared `&T` is the value word.
-    /// `q = &raw *p` of a ScalarAddress is the address word as `One`
-    /// (`cast_ptr_to_adr`); `*q` is the raw-pointer arm. `q = &*p` of a
-    /// raw primitive pointer is `cast_ptr_to_adr`.
+    /// `q = &raw *p` of a ScalarAddress: Raw kind is the address word as
+    /// `One` (`cast_ptr_to_adr`); Interior kind inherits the binding
+    /// (`InteriorPtrRepr`; `ann_cast_ptr_to_adr` rejects an interior
+    /// pointer). `q = &*p` of a raw primitive pointer is
+    /// `cast_ptr_to_adr`.
     fn apply_scalar_address_rvalue(&mut self, dest: usize, rvalue: &Rvalue) -> bool {
         if dest >= self.local_var.len() {
             return false;
@@ -3881,10 +3883,14 @@ impl<'a> Lowering<'a> {
         }
         if let Rvalue::RawPtr { .. } = rvalue
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
-            && let Some(LocalValue::ScalarAddress(addr, _)) =
+            && let Some(LocalValue::ScalarAddress(addr, kind)) =
                 self.local_var.get(src).cloned().flatten()
         {
-            self.local_var[dest] = Some(LocalValue::One(addr));
+            let dest_value = match kind {
+                ScalarAddressKind::Raw => LocalValue::One(addr),
+                ScalarAddressKind::Interior => LocalValue::ScalarAddress(addr, kind),
+            };
+            self.local_var[dest] = Some(dest_value);
             return true;
         }
         if let Rvalue::Ref { .. } = rvalue
@@ -4169,7 +4175,10 @@ impl<'a> Lowering<'a> {
                     // binding (`apply_field_interior_rvalue`). `q = &mut *p`
                     // of a ScalarAddress inherits that binding; `q = &*p`
                     // of one is the pointee (`build_rvalue`);
-                    // `q = &raw *p` of one is the address word as `One`.
+                    // `q = &raw *p` of one: Raw kind is the address word
+                    // as `One` (`cast_ptr_to_adr`); Interior kind inherits
+                    // the binding (`InteriorPtrRepr`; `ann_cast_ptr_to_adr`
+                    // rejects an interior pointer).
                     // A raw-address reborrow of `p`'s current binding is `p`
                     // (`cast_ptr_to_adr`); it is not recorded.
                     // Ordinary `&mut local` still records here

@@ -61054,6 +61054,114 @@ fn raw_reborrow_of_call_returned_mut_bool_look_inside_arg_is_the_pointer_word() 
     );
 }
 
+/// Lowerable `get_slot_mut() -> &mut i64` (Interior kind), then
+/// `q = &raw mut *p; *q = 7; return *q`. The raw reborrow inherits the
+/// exposed-interior binding (`InteriorPtrRepr`; `ann_cast_ptr_to_adr`
+/// rejects an interior pointer). Load and store are `LoadThroughPtr` /
+/// `StoreThroughPtr` with `raw: Some(_)` through the Call result word.
+#[test]
+fn raw_reborrow_of_call_returned_mut_i64_load_store_are_through_ptr() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let adt = interior_adt(0);
+    let ptr = interior_raw_mut(adt);
+    let v_ref = interior_mut_ref(i64_ty.clone());
+    let raw_i64 = interior_raw_mut(i64_ty.clone());
+    let (helper, add) = mut_i64_field_slot_helper();
+    let p_place = interior_place(3, &v_ref);
+    let q_place = interior_place(4, &raw_i64);
+    let seven_place = interior_place(5, &i64_ty);
+    let caller = interior_fun(
+        2,
+        "raw_reborrow_store_load",
+        2,
+        vec![ptr.clone(), usize_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("arr"), &ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("p"), &v_ref),
+            interior_local(4, Some("q"), &raw_i64),
+            interior_local(5, Some("seven"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    p_place,
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    assign_raw_mut_deref_reborrow(q_place, interior_deref(3, &v_ref, &i64_ty)),
+                    interior_assign(
+                        seven_place.clone(),
+                        serde_json::json!({"Use": [interior_const_i64("7", &i64_ty), "No"]}),
+                    ),
+                    interior_assign(
+                        interior_deref(4, &raw_i64, &i64_ty),
+                        interior_use(seven_place),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        interior_use(interior_deref(4, &raw_i64, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![interior_point()], vec![helper, add, caller]);
+    let graph = lower_interior(&llbc, "raw_reborrow_store_load");
+    let ops = graph_ops(&graph);
+    let call_res = call_named_result(&ops, "get_slot_mut");
+    let loaded = load_through_ptr_of_call_word(&graph, &ops, &call_res).unwrap_or_else(|| {
+        panic!("raw reborrow of get_slot_mut must LoadThroughPtr the Call word; ops={ops:?}")
+    });
+    let stores: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::StoreThroughPtr {
+                ptr, raw: Some(_), ..
+            } if var_is_call_word(&graph, &ops, ptr, &call_res) => Some(ptr.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stores.len(),
+        1,
+        "raw reborrow must StoreThroughPtr the Call word; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::RawLoad { .. } | OpKind::RawStore { .. })),
+        "Interior raw reborrow must not emit RawLoad/RawStore; ops={ops:?}"
+    );
+    let returned = graph_return_var(&graph);
+    let loaded_is_return = returned == loaded
+        || graph.blocks.iter().any(|block| {
+            block.inputargs.iter().any(|v| v == &returned)
+                && block.exits.iter().any(|link| {
+                    link.args
+                        .iter()
+                        .any(|arg| arg.as_variable() == Some(&loaded))
+                })
+        });
+    assert!(
+        loaded_is_return,
+        "return *q must be the loaded pointee; returned={returned:?} loaded={loaded:?} ops={ops:?}"
+    );
+}
+
 /// Lowerable `get_slot` returning a shared `&i64` of field 1, plus
 /// `ptr::add`. The dest is the field word (`call_result_through_ptr_word`).
 fn shared_i64_field_slot_helper() -> (serde_json::Value, serde_json::Value) {
