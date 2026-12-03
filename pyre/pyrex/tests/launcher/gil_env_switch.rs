@@ -413,3 +413,40 @@ fn pyre_gil_zero_compiles_no_loop() {
         0
     );
 }
+
+#[test]
+fn default_gil_jit_runs_hot_loops_on_python_threads() {
+    let source = r#"
+import threading
+import time
+
+results = [None] * 5
+
+def hot_loop(tid):
+    value = tid
+    for i in range(3000):
+        time.sleep(0)
+        value = (value * 33 + i) & 0x7fffffff
+    results[tid] = value
+
+threads = [threading.Thread(target=hot_loop, args=(tid,)) for tid in range(4)]
+for thread in threads:
+    thread.start()
+hot_loop(4)
+for thread in threads:
+    thread.join()
+
+expected = []
+for tid in range(5):
+    value = tid
+    for i in range(3000):
+        value = (value * 33 + i) & 0x7fffffff
+    expected.append(value)
+
+print(results == expected, results)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout("gil_jit_python_threads.py", source, &[], 120),
+        "True [1998120260, 1521445957, 1044771654, 568097351, 91423048]"
+    );
+}
