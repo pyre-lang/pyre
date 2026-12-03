@@ -197,22 +197,18 @@ pub(crate) fn init_sentinel_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "__new__",
-            crate::function_set_kwonly_defaults!(
-                make_new_descr_with_signature(
-                    sentinel_descr_new,
-                    Signature::new(vec!["cls", "name", "repr"], None, None, 1, 2),
+            crate::gateway::function_set_text_signature(
+                crate::function_set_kwonly_defaults!(
+                    make_new_descr_with_signature(
+                        sentinel_descr_new,
+                        Signature::new(vec!["cls", "name", "repr"], None, None, 1, 2),
+                    ),
+                    "repr" => w_none(),
                 ),
-                "repr" => w_none(),
+                Some("($type, name, /, *, repr=None)"),
             )
         )
     };
-    unsafe {
-        crate::function::fset_func_text_signature(
-            w_dict_getitem_str(gc_roots::shadow_stack_get(ns_slot), "__new__")
-                .expect("sentinel.__new__"),
-            w_str_new("($type, name, /, *, repr=None)"),
-        );
-    }
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,

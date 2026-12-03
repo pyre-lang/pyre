@@ -237,6 +237,11 @@ static HANDLERS: AtomicUsize = AtomicUsize::new(0);
 /// moduledef.py:15 `default_int_handler`, likewise one object-space-owned
 /// callable.  The handler dict owns it after startup; this cell preserves the
 /// public identity used by both the module attribute and `getsignal(SIGINT)`.
+///
+/// The wrapper is nursery-born (`malloc_fixedsize`). A store into this
+/// prebuilt slot is `remember_young_pointer_from_prebuilt`;
+/// [`walk_check_signal_action_roots`] forwards the raw copy on every
+/// collection, matching `space.fromcache(Handlers)`.
 static DEFAULT_INT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
 fn handlers_dict() -> PyObjectRef {
@@ -868,14 +873,33 @@ fn check_signal_action() -> *mut CheckSignalAction {
 /// Trace the object-space-owned signal action's managed `space` slot.  PyPy's
 /// translated object graph reaches it through `space.check_signal_action`;
 /// pyre's process-owned Rust allocation needs that edge forwarded explicitly.
+///
+/// `Handlers` (`space.fromcache`) and the `default_int_handler` interp2app
+/// identity live in the same process cells. Nursery Function births write
+/// young pointers into those prebuilt slots (`incminimark.py`
+/// `remember_young_pointer_from_prebuilt`); this walk is the corresponding
+/// visit, so a later `register_module` load does not store a recycled
+/// nursery interior into the module dict.
 pub(crate) fn walk_check_signal_action_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    let action = check_signal_action();
-    if action.is_null() {
-        return;
-    }
-    let slot = unsafe { &mut (*action).base.base.space };
-    if !slot.is_null() {
+    let mut fwd = |slot: &mut PyObjectRef| {
         visitor(unsafe { &mut *(slot as *mut PyObjectRef as *mut majit_ir::GcRef) });
+    };
+    let action = check_signal_action();
+    if !action.is_null() {
+        let slot = unsafe { &mut (*action).base.base.space };
+        if !slot.is_null() {
+            fwd(slot);
+        }
+    }
+    let mut handlers = HANDLERS.load(Ordering::Acquire) as PyObjectRef;
+    if !handlers.is_null() {
+        fwd(&mut handlers);
+        HANDLERS.store(handlers as usize, Ordering::Release);
+    }
+    let mut handler = DEFAULT_INT_HANDLER.load(Ordering::Acquire) as PyObjectRef;
+    if !handler.is_null() {
+        fwd(&mut handler);
+        DEFAULT_INT_HANDLER.store(handler as usize, Ordering::Release);
     }
 }
 

@@ -101,23 +101,34 @@ pub fn seq_index_to_i64(value: isize) -> i64 {
 /// identity.  Each public constructor below inlines this with a literal
 /// type so `fuse_boxing_alloc` sees a constant `ob_type`/`w_class`
 /// (`rclass.py InstanceRepr.new_instance`).
+///
+/// `malloc_typed_managed` is `malloc_fixedsize` (`incminimark.py`): ordinary
+/// instances of this size are born in the nursery and may move.
 macro_rules! seq_iter_ctor {
     ($(#[$meta:meta])* $name:ident, $ty:expr, $empty_kind:expr) => {
         $(#[$meta])*
         pub fn $name(seq: PyObjectRef, length: usize) -> PyObjectRef {
             let _roots = crate::gc_roots::push_roots();
-            let seq = crate::gc_roots::pin_root(seq);
-            let value = W_SeqIterObject {
+            let seq_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(seq);
+            let w_class = crate::pyobject::get_instantiate(&$ty);
+            let seq = crate::gc_roots::shadow_stack_get(seq_slot);
+            let obj = crate::lltype::malloc_typed_managed(W_SeqIterObject {
                 ob: PyObject {
                     ob_type: &$ty as *const PyType,
-                    w_class: crate::pyobject::get_instantiate(&$ty),
+                    w_class,
                 },
                 seq,
                 index: 0,
                 length: length as i64,
                 empty_kind: $empty_kind,
-            };
-            crate::lltype::malloc_typed_stable(value) as PyObjectRef
+            }) as PyObjectRef;
+            if !obj.is_null() {
+                unsafe {
+                    w_seq_iter_set_seq(obj, crate::gc_roots::shadow_stack_get(seq_slot));
+                }
+            }
+            obj
         }
     };
 }
@@ -166,20 +177,42 @@ pub fn w_list_iter_allocate(seq: PyObjectRef) -> PyObjectRef {
 }
 
 pub fn w_list_iter_new(mut seq: PyObjectRef) -> PyObjectRef {
-    crate::with_roots!(seq => { w_list_iter_allocate(seq) })
+    // `malloc_typed_managed` is a no-collect nursery bump (`try_gc_alloc`)
+    // that spills old-gen when the nursery is full. The iterator can move at
+    // the next minor collection. Pin `seq` so the payload store uses the live
+    // handle, then rewrite the payload.
+    let obj = crate::with_roots!(seq => { w_list_iter_allocate(seq) });
+    if !obj.is_null() {
+        unsafe {
+            w_list_iter_set_seq(obj, seq);
+        }
+    }
+    obj
 }
 
+/// `iterobject.py W_ReverseSeqIterObject` constructor. `malloc_typed_managed`
+/// / `malloc_fixedsize` (`incminimark.py`): ordinary instances of this size
+/// are born in the nursery and may move.
 pub fn w_list_reverse_iter_new(seq: PyObjectRef, index: isize) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
-    let seq = crate::gc_roots::pin_root(seq);
-    W_ListReverseIterObject::allocate_stable(W_ListReverseIterObject {
+    let seq_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(seq);
+    let w_class = crate::pyobject::get_instantiate(&LIST_REVERSE_ITER_TYPE);
+    let seq = crate::gc_roots::shadow_stack_get(seq_slot);
+    let obj = crate::lltype::malloc_typed_managed(W_ListReverseIterObject {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &LIST_REVERSE_ITER_TYPE as *const PyType,
+            w_class,
         },
         seq,
         index,
-    })
+    }) as PyObjectRef;
+    if !obj.is_null() {
+        unsafe {
+            w_list_reverse_iter_set_seq(obj, crate::gc_roots::shadow_stack_get(seq_slot));
+        }
+    }
+    obj
 }
 
 /// `iterobject.py W_FastTupleIterObject` constructor. `malloc_typed_managed`
@@ -203,40 +236,69 @@ pub fn w_tuple_iter_allocate(seq: PyObjectRef) -> PyObjectRef {
 }
 
 pub fn w_tuple_iter_new(mut seq: PyObjectRef) -> PyObjectRef {
-    crate::with_roots!(seq => { w_tuple_iter_allocate(seq) })
+    // `malloc_typed_managed` is a no-collect nursery bump (`try_gc_alloc`)
+    // that spills old-gen when the nursery is full. The iterator can move at
+    // the next minor collection. Pin `seq` so the payload store uses the live
+    // handle, then rewrite the payload.
+    let obj = crate::with_roots!(seq => { w_tuple_iter_allocate(seq) });
+    if !obj.is_null() {
+        unsafe {
+            w_tuple_iter_set_seq(obj, seq);
+        }
+    }
+    obj
 }
 
 /// `unicodeobject.py W_UnicodeObject.descr_iter` → `W_FastUnicodeIterObject`,
 /// 3.15-visible as `str_iterator` when the string is not all ASCII.
+/// `malloc_typed_managed` / `malloc_fixedsize` (`incminimark.py`).
 pub fn w_str_iter_new(seq: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
-    let seq = crate::gc_roots::pin_root(seq);
-    W_FastUnicodeIterObject::allocate_stable(W_FastUnicodeIterObject {
+    let seq_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(seq);
+    let w_class = crate::pyobject::get_instantiate(&STR_ITER_TYPE);
+    let seq = crate::gc_roots::shadow_stack_get(seq_slot);
+    let obj = crate::lltype::malloc_typed_managed(W_FastUnicodeIterObject {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &STR_ITER_TYPE as *const PyType,
+            w_class,
         },
         seq,
         index: 0,
         byteindex: 0,
-    })
+    }) as PyObjectRef;
+    if !obj.is_null() {
+        unsafe {
+            w_fast_unicode_iter_set_seq(obj, crate::gc_roots::shadow_stack_get(seq_slot));
+        }
+    }
+    obj
 }
 
 /// `unicodeobject.py W_UnicodeObject.descr_iter` → `W_FastUnicodeIterObject`,
 /// 3.15-visible as `str_ascii_iterator` when the string is all ASCII.
+/// `malloc_typed_managed` / `malloc_fixedsize` (`incminimark.py`).
 pub fn w_str_ascii_iter_new(seq: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
-    let seq = crate::gc_roots::pin_root(seq);
-    let value = W_FastUnicodeIterObject {
+    let seq_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(seq);
+    let w_class = crate::pyobject::get_instantiate(&STR_ASCII_ITER_TYPE);
+    let seq = crate::gc_roots::shadow_stack_get(seq_slot);
+    let obj = crate::lltype::malloc_typed_managed(W_FastUnicodeIterObject {
         ob: PyObject {
             ob_type: &STR_ASCII_ITER_TYPE as *const PyType,
-            w_class: crate::pyobject::get_instantiate(&STR_ASCII_ITER_TYPE),
+            w_class,
         },
         seq,
         index: 0,
         byteindex: 0,
-    };
-    crate::lltype::malloc_typed_stable(value) as PyObjectRef
+    }) as PyObjectRef;
+    if !obj.is_null() {
+        unsafe {
+            w_fast_unicode_iter_set_seq(obj, crate::gc_roots::shadow_stack_get(seq_slot));
+        }
+    }
+    obj
 }
 
 /// # Safety
@@ -552,6 +614,17 @@ pub unsafe fn w_seq_iter_set_index(obj: PyObjectRef, value: isize) {
     unsafe {
         (*(obj as *mut W_SeqIterObject)).index = value;
     }
+}
+
+/// Store `seq` on a `W_SeqIterObject`. A promoted iterator storing a young
+/// sequence needs the write barrier; a nursery iterator ignores it.
+///
+/// # Safety
+/// `obj` must point to a valid `W_SeqIterObject`.
+#[inline]
+pub unsafe fn w_seq_iter_set_seq(obj: PyObjectRef, seq: PyObjectRef) {
+    (*(obj as *mut W_SeqIterObject)).seq = seq;
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
 }
 
 #[cfg(test)]

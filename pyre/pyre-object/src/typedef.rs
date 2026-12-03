@@ -375,21 +375,50 @@ pub fn w_getset_property_new(
     use_closure: bool,
     name: PyObjectRef,
 ) -> PyObjectRef {
-    GetSetProperty::allocate(GetSetProperty {
+    // `gct_fv_gc_malloc` bracket (`framework.py`): pin Function getters
+    // across the young-nonmoving malloc (and its collecting fallback) and
+    // write the forwarded addresses.
+    let _roots = crate::gc_roots::push_roots();
+    let save = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_roots(&[fget, fset, fdel, doc, reqcls, name]);
+    let mut raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+        W_GETSET_PROPERTY_GC_TYPE_ID,
+        W_GETSET_PROPERTY_OBJECT_SIZE,
+    );
+    if raw.is_null() && !crate::gc_hook::gc_alloc_failed_pending() {
+        raw = crate::gc_hook::GcAllocOutcome::from_hook(crate::gc_hook::try_gc_alloc_collecting(
+            W_GETSET_PROPERTY_GC_TYPE_ID,
+            W_GETSET_PROPERTY_OBJECT_SIZE,
+        ))
+        .allocated_or_raise()
+        .unwrap_or(std::ptr::null_mut());
+    }
+    let value = GetSetProperty {
         ob: PyObject {
-            ob_type: std::ptr::null(),
-            w_class: std::ptr::null_mut(),
+            ob_type: &GETSET_DESCRIPTOR_TYPE as *const PyType,
+            w_class: crate::pyobject::get_instantiate(&GETSET_DESCRIPTOR_TYPE),
         },
-        fget,
-        fset,
-        fdel,
-        doc,
-        reqcls,
-        name,
+        fget: crate::gc_roots::shadow_stack_get(save),
+        fset: crate::gc_roots::shadow_stack_get(save + 1),
+        fdel: crate::gc_roots::shadow_stack_get(save + 2),
+        doc: crate::gc_roots::shadow_stack_get(save + 3),
+        reqcls: crate::gc_roots::shadow_stack_get(save + 4),
+        name: crate::gc_roots::shadow_stack_get(save + 5),
         w_objclass: PY_NULL,
         w_qualname: PY_NULL,
         use_closure,
-    })
+    };
+    if raw.is_null() {
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return crate::PY_NULL;
+        }
+        return crate::lltype::malloc_typed(value) as PyObjectRef;
+    }
+    unsafe {
+        std::ptr::write(raw as *mut GetSetProperty, value);
+        crate::gc_hook::try_gc_write_barrier_managed(raw);
+    }
+    raw as PyObjectRef
 }
 
 /// `typedef.py GetSetProperty.copy_for_type`: `instantiate(GetSetProperty)`.

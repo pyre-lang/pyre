@@ -93,7 +93,8 @@ const WORDS: usize = 1024;
 
 /// Allocations attempted: `ROUNDS * WORDS * 8` = 200 MiB, twice the limit, so
 /// the limited arms breach well before the end and the unbounded control still
-/// finishes in under a second. Bounded rather than `while True` so an arm that
+/// finishes in under a second. That "twice the limit" assumes the pinned
+/// nursery in [`run_shape`]. Bounded rather than `while True` so an arm that
 /// never raises terminates with a diagnosis instead of hanging.
 const ROUNDS: usize = 25_000;
 
@@ -163,6 +164,11 @@ fn run_shape(env: &[(&str, &str)], args: &[&str], rounds: usize, words: usize) -
     // Ahead of `env`, so an arm can still name its own.
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("PYRE_MAX_MEMORY", "0");
+    // Nursery sized from the host cache; a runner's 480 MB L3 gives a nursery
+    // bigger than this shape, so nothing is promoted and the old generation
+    // never reaches `--heapsize`. PyPy completes the same way. 4 MiB is
+    // `pyre/check.py` `PYPY_GC_NURSERY_PIN`.
+    cmd.env("PYPY_GC_NURSERY", "4194304");
     for (k, v) in env {
         cmd.env(k, v);
     }

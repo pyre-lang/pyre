@@ -458,7 +458,7 @@ impl DictStrategy for IdentityDictStrategy {
     /// the typed `IndexMap<IdentityKey, _>` backing and wrap with the
     /// same IdentityDictStrategy.
     unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
-        let storage = identity_storage(w_dict);
+        let storage = identity_storage_mut(w_dict);
         let new_storage = storage.clone_to_young_box(identity_dict_storage_gc_type_id());
         crate::dictmultiobject::w_dict_new_with(
             identity_dict_strategy_ref(),
@@ -476,12 +476,12 @@ impl DictStrategy for IdentityDictStrategy {
     /// Trace key and value pointers so the GC updates them in place.
     unsafe fn walk_gc_refs(&self, w_dict: PyObjectRef, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
         let entries = identity_storage_mut(w_dict);
+        visitor(entries.entries_slot() as *mut PyObjectRef);
         for (k, v) in entries.iter_mut_for_trace() {
             let key_ptr = k as *const IdentityKey as *mut IdentityKey;
             visitor(std::ptr::addr_of_mut!((*key_ptr).0));
             visitor(v as *mut PyObjectRef);
         }
-        visitor(entries.entries_slot() as *mut PyObjectRef);
         entries.visit_indexes(&mut |slot| visitor(slot as *mut PyObjectRef));
     }
 }

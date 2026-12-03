@@ -660,11 +660,7 @@ pub fn malloc_typed<T: GcType>(value: T) -> *mut T {
 ///
 /// Hence the restriction to payloads holding no heap reference: `None`,
 /// `True`, `False`, `NotImplemented`, `Ellipsis`, interned exact-str wrappers
-/// (`w_str_from_wtf8_immortal`), and a box whose constructor runs a write
-/// barrier on the whole box before anything can collect and whose every later
-/// reference store is barriered, which is the builtin `Function`
-/// (`function_new_impl`): that barrier ends `GCFLAG_NO_HEAP_PTRS` with the
-/// construction-time fields covered. Any other box with reference fields must
+/// (`w_str_from_wtf8_immortal`). Any other box with reference fields must
 /// use [`malloc_typed`] and be reached through the raw-root walkers instead;
 /// `majit_gc::header::alloc_with_gc_header_immortal` records the measured
 /// failure that follows from stamping one anyway.

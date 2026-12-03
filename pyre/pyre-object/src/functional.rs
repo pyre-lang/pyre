@@ -1053,30 +1053,48 @@ pub fn get_len_of_range(lo: i64, hi: i64, step: i64) -> i64 {
 /// `malloc_typed_managed` is the boxing `_int_add` / specialised-tuple
 /// constructors use; `fuse_boxing_alloc` rewrites it to `new_with_vtable`.
 /// `allocate_stable`'s `push_roots` is a symbolic residual and aborts
-/// `RANGE_NEW_*_DESCENT`.
+/// `RANGE_NEW_*_DESCENT`. The four wrapped bounds are nursery ints
+/// (`WITHPREBUILTINT=false`); `collect_and_reserve` inside that malloc
+/// moves them. Pin across it (`framework.py` `gct_fv_gc_malloc` /
+/// `push_roots`) and store the restored words into the shell, the same
+/// allocate-then-`__init__` shape as `descr_new`.
 #[inline(never)]
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
 )]
 pub fn w_range_allocate(
-    start: PyObjectRef,
-    stop: PyObjectRef,
-    step: PyObjectRef,
-    length: PyObjectRef,
+    mut start: PyObjectRef,
+    mut stop: PyObjectRef,
+    mut step: PyObjectRef,
+    mut length: PyObjectRef,
     promote_step: bool,
 ) -> PyObjectRef {
-    crate::lltype::malloc_typed_managed(W_Range {
-        ob: PyObject {
-            ob_type: &RANGE_TYPE as *const PyType,
-            w_class: get_instantiate(&RANGE_TYPE),
-        },
-        start,
-        stop,
-        step,
-        length,
-        promote_step,
-    }) as PyObjectRef
+    let obj = crate::with_roots!(start, stop, step, length => {
+        crate::lltype::malloc_typed_managed(W_Range {
+            ob: PyObject {
+                ob_type: &RANGE_TYPE as *const PyType,
+                w_class: get_instantiate(&RANGE_TYPE),
+            },
+            start: crate::PY_NULL,
+            stop: crate::PY_NULL,
+            step: crate::PY_NULL,
+            length: crate::PY_NULL,
+            promote_step,
+        }) as PyObjectRef
+    });
+    if obj.is_null() {
+        return obj;
+    }
+    unsafe {
+        let p = obj as *mut W_Range;
+        (*p).start = start;
+        (*p).stop = stop;
+        (*p).step = step;
+        (*p).length = length;
+    }
+    crate::gc_hook::try_gc_write_barrier_managed(obj as crate::gc_hook::GCREF);
+    obj
 }
 
 /// Box three machine-int bounds and the `get_len_of_range` length.

@@ -548,27 +548,76 @@ impl<K, V, S> RDict<K, V, S> {
     ///
     /// Answers the slot holding `d.entries`, null for an empty dict. A
     /// nursery array moves at a collection, so the caller reads it back
-    /// with [`pinned_entries`] instead of re-reading the field.
+    /// with [`pinned_entries`] / [`Self::reload_table_and_entries`] instead
+    /// of re-reading the field.
     #[inline]
     pub(crate) fn pin_table_and_entries(&self) -> usize {
-        self.barrier_entries();
+        // Publish both array livevars (`framework.py` push_roots). A stack
+        // table has no traced owner slot that would otherwise keep its
+        // nursery index alive or rewrite `d.indexes` / `d.entries`.
+        let entries_slot = crate::gc_roots::pin_roots(&[
+            self.entries as crate::PyObjectRef,
+            self.indexes as crate::PyObjectRef,
+        ]);
+        let entries = crate::gc_roots::shadow_stack_get(entries_slot);
+        if !entries.is_null() {
+            crate::gc_hook::try_gc_write_barrier(entries as crate::gc_hook::GCREF);
+        }
         let table = self as *const Self as crate::gc_hook::GCREF;
+        crate::gc_hook::try_gc_write_barrier(table);
         if crate::gc_hook::try_gc_owns_object(table) {
             let _ = crate::gc_roots::pin_root(table as crate::PyObjectRef);
-        }
-        let entries_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(self.entries as crate::PyObjectRef);
-        if !self.indexes.is_null() {
-            let _ = crate::gc_roots::pin_root(self.indexes as crate::PyObjectRef);
         }
         entries_slot
     }
 
+    /// `framework.py` `pop_roots` for the pinned `d.entries` / `d.indexes`.
+    ///
+    /// A GC-owned table (`try_gc_owns_object`, the same predicate
+    /// [`Self::pin_table_and_entries`] uses to pin the table): the collector
+    /// traces `d.entries` / `d.indexes`, so the fields are already the live
+    /// arrays (`ll_dict_lookup` re-reads `d.entries` from `d`). A key
+    /// callback may have replaced them (`ll_dict_grow`, `ll_dict_clear`);
+    /// never overwrite them from the pin.
+    ///
+    /// A stack table: Python code cannot reach it, so no callback can
+    /// replace its arrays. Write the forwarded pinned addresses back
+    /// (`framework.py` `push_roots` / `pop_roots` livevar reload).
+    ///
+    /// The equality early-out keeps the ownership query off the common path.
+    /// The receiver is `&mut self` so that write is a field store, not a
+    /// store through a pointer derived from `&self`.
+    #[inline]
+    fn reload_table_and_entries(&mut self, entries_slot: usize) {
+        let entries = pinned_entries(entries_slot);
+        let indexes = crate::gc_roots::shadow_stack_get(entries_slot + 1) as *mut TypedItemsBlock;
+        if self.entries == entries && self.indexes == indexes {
+            return;
+        }
+        if crate::gc_hook::try_gc_owns_object(self as *mut Self as crate::gc_hook::GCREF) {
+            return;
+        }
+        self.entries = entries;
+        self.indexes = indexes;
+    }
+
+    /// Publish the live `d.entries` / `d.indexes` into an existing pin after
+    /// a replacement (`ll_malloc_indexes_and_choose_lookup`) so a later
+    /// collecting call forwards the new arrays.
+    #[inline]
+    fn publish_table_to_pin(&self, entries_slot: usize) {
+        crate::gc_roots::shadow_stack_set(entries_slot, self.entries as PyObjectRef);
+        crate::gc_roots::shadow_stack_set(entries_slot + 1, self.indexes as PyObjectRef);
+    }
+
     /// `ll_dict_copy` into a table that is already a GC object.
     ///
-    /// `_ll_malloc_entries` for the dest array may collect; both tables
-    /// and the source array stay on the shadow stack for that malloc.
-    pub fn copy_from(&mut self, src: &Self)
+    /// Dest `DICTENTRYARRAY` is a nursery bump (`alloc_entries`). The source
+    /// index malloc (`alloc_typed_items_block`) can collect; both tables stay
+    /// on the shadow stack and `pop_roots` writes the forwarded source arrays
+    /// back into the source table's fields. `src` is `&mut` so a stack-owned
+    /// source has a mutable origin for that write-back.
+    pub fn copy_from(&mut self, src: &mut Self)
     where
         K: Copy + GcRefOffsets,
         V: Copy + GcRefOffsets,
@@ -577,7 +626,8 @@ impl<K, V, S> RDict<K, V, S> {
     {
         let n = src.allocated_len();
         let _roots = crate::gc_roots::push_roots();
-        self.pin_table_and_entries();
+        let had_old_indexes = !self.indexes.is_null();
+        let old_entries_slot = self.pin_table_and_entries();
         let src_slot = src.pin_table_and_entries();
         // `ll_dict_copy`: both replacement arrays complete before `self` is
         // published. A null index is legitimate when `src.num_live_items == 0`.
@@ -586,6 +636,8 @@ impl<K, V, S> RDict<K, V, S> {
         } else {
             let entries = alloc_entries::<K, V>(n);
             if crate::gc_hook::gc_alloc_failed_pending() && entries.is_null() {
+                self.reload_table_and_entries(old_entries_slot);
+                src.reload_table_and_entries(src_slot);
                 return;
             }
             unsafe {
@@ -602,15 +654,22 @@ impl<K, V, S> RDict<K, V, S> {
         let entries_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(entries as PyObjectRef);
         let fresh = src.clone_index_block();
+        src.reload_table_and_entries(src_slot);
         if crate::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
+            self.reload_table_and_entries(old_entries_slot);
             return;
         }
         let fresh_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(fresh as PyObjectRef);
-        self.barrier_self();
-        let old_indexes = self.indexes;
+        let hash_builder = src.hash_builder.clone();
         self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
         self.indexes = crate::gc_roots::shadow_stack_get(fresh_slot) as *mut TypedItemsBlock;
+        self.barrier_dicttable();
+        let old_indexes = if had_old_indexes {
+            crate::gc_roots::shadow_stack_get(old_entries_slot + 1) as *mut TypedItemsBlock
+        } else {
+            std::ptr::null_mut()
+        };
         unsafe { dealloc_typed_items_block(old_indexes) };
         self.indexes = crate::gc_roots::shadow_stack_get(fresh_slot) as *mut TypedItemsBlock;
         self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
@@ -618,7 +677,7 @@ impl<K, V, S> RDict<K, V, S> {
         self.num_ever_used_items = src.num_ever_used_items;
         self.resize_counter = src.resize_counter;
         self.generation = self.generation.wrapping_add(1);
-        self.hash_builder = src.hash_builder.clone();
+        self.hash_builder = hash_builder;
     }
 
     /// The `DICTENTRYARRAY` pointer, for a caller that must pin it across
@@ -672,9 +731,10 @@ impl<K, V, S> RDict<K, V, S> {
         let entries_slot = self.pin_table_and_entries();
         let newitems = alloc_entries::<K, V>(new_allocated);
         if crate::gc_hook::gc_alloc_failed_pending() && newitems.is_null() {
+            self.reload_table_and_entries(entries_slot);
             return false;
         }
-        self.entries = pinned_entries(entries_slot);
+        self.reload_table_and_entries(entries_slot);
         unsafe {
             ll_arraycopy(self.entries, newitems, 0, 0, self.allocated_len());
         }
@@ -686,10 +746,12 @@ impl<K, V, S> RDict<K, V, S> {
 
     /// `AbstractTypedStrategy.copy`: clone this dicttable into a young box.
     ///
-    /// `ll_dict_copy` mallocs a new `DICTENTRYARRAY` and may collect; the
-    /// clone's entries stay pinned until the box allocation publishes them
-    /// as a traced field.
-    pub fn clone_to_young_box(&self, tid: u32) -> *mut Self
+    /// `ll_dict_copy` mallocs a new index block (`alloc_typed_items_block`)
+    /// which can collect. [`Self::clone_rooted`] restores a stack-owned
+    /// source through `&mut self`; a GC `dstorage` box is already forwarded
+    /// by the tracer. The dest box is a young nonmoving birth
+    /// (`gc_alloc_young_storage_box`).
+    pub fn clone_to_young_box(&mut self, tid: u32) -> *mut Self
     where
         K: Copy + GcRefOffsets + 'static,
         V: Copy + GcRefOffsets + 'static,
@@ -697,8 +759,7 @@ impl<K, V, S> RDict<K, V, S> {
         (K, V): GcEntriesType,
     {
         let _roots = crate::gc_roots::push_roots();
-        self.pin_table_and_entries();
-        let mut cloned = self.clone();
+        let mut cloned = self.clone_rooted();
         if crate::gc_hook::gc_alloc_failed_pending() {
             return std::ptr::null_mut();
         }
@@ -752,38 +813,37 @@ impl<K, V, S> RDict<K, V, S> {
         slot
     }
 
-    /// RPython locals of a GC pointer (`ll_dict_move_to_first` `old_entry.key`
-    /// / `old_entry.value`) are shadow-stack slots here.
-    fn pin_gcrefs_of<T: Copy + GcRefOffsets>(value: T) {
-        for &off in T::GC_REF_OFFSETS {
-            let p = unsafe { *((&value as *const T as *const u8).add(off) as *const PyObjectRef) };
-            if !p.is_null() {
-                let _ = crate::gc_roots::pin_root(p);
-            }
-        }
-    }
-
     /// Refresh a [`Self::pin_indexes`] slot after a reindex replaced the block.
     pub fn reload_indexes_root(&self, slot: usize) {
         crate::gc_roots::shadow_stack_set(slot, self.indexes as PyObjectRef);
     }
 
-    /// `alloc_typed_items_block` returns an old-gen block with no
-    /// `GCFLAG_VISITED`. Until `self.indexes` holds it, `visit_indexes`
-    /// cannot mark it, and `dealloc_typed_items_block` on the outgoing
-    /// table is a safepoint (`IntArray::install` / `IntArray::pin_block`).
+    /// `alloc_typed_items_block` may return a movable nursery block. Until
+    /// `self.indexes` holds it, `visit_indexes` cannot forward it, and
+    /// `dealloc_typed_items_block` on the outgoing table is a safepoint
+    /// (`IntArray::install` / `IntArray::pin_block`).
     fn install_index_block(&mut self, new_size: usize) -> bool {
         let _roots = crate::gc_roots::push_roots();
-        let entries_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(self.entries as PyObjectRef);
+        let had_old_indexes = !self.indexes.is_null();
+        let entries_slot = self.pin_table_and_entries();
         let fresh = Self::alloc_index_block(new_size);
         if crate::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
+            self.reload_table_and_entries(entries_slot);
             return false;
         }
         let slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(fresh as PyObjectRef);
-        let old = self.indexes;
+        self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
         self.indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
+        // `ll_malloc_indexes_and_choose_lookup`: `d.indexes = newindexes`
+        // is a GC-pointer store even though the array's items are scalars.
+        // The allocation may have consumed the earlier remembered-set entry.
+        self.barrier_dicttable();
+        let old = if had_old_indexes {
+            crate::gc_roots::shadow_stack_get(entries_slot + 1) as *mut TypedItemsBlock
+        } else {
+            std::ptr::null_mut()
+        };
         unsafe { dealloc_typed_items_block(old) };
         self.indexes = crate::gc_roots::shadow_stack_get(slot) as *mut TypedItemsBlock;
         self.entries = crate::gc_roots::shadow_stack_get(entries_slot) as *mut GcEntries<K, V>;
@@ -791,22 +851,38 @@ impl<K, V, S> RDict<K, V, S> {
     }
 
     fn release_index_block(&mut self) {
+        let _roots = crate::gc_roots::push_roots();
         let old = self.indexes;
+        let old_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(old as PyObjectRef);
         self.indexes = std::ptr::null_mut();
+        let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
         unsafe { dealloc_typed_items_block(old) };
     }
 
-    fn clone_index_block(&self) -> *mut TypedItemsBlock {
+    /// `ll_dict_copy`'s `newindexes = malloc(INDEXES, n)` then `ll_arraycopy`.
+    ///
+    /// `alloc_typed_items_block` can collect. The copy reads the forwarded
+    /// `d.indexes` livevar from its shadow-stack slot; `&mut self` is the
+    /// mutable origin for writing that address back with
+    /// [`Self::reload_table_and_entries`].
+    fn clone_index_block(&mut self) -> *mut TypedItemsBlock {
         if self.indexes.is_null() {
             return std::ptr::null_mut();
         }
-        let n = self.index_len();
+        let _roots = crate::gc_roots::push_roots();
+        let entries_slot = self.pin_table_and_entries();
+        let n = unsafe { typed_items_block_capacity(self.indexes) };
         let fresh = Self::alloc_index_block(n);
+        // `ll_dict_copy`: `pop_roots` writes forwarded `d.entries` /
+        // `d.indexes` back into a stack-owned source.
+        self.reload_table_and_entries(entries_slot);
         if crate::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
             return std::ptr::null_mut();
         }
         // `ll_dict_copy`: `rgc.ll_arraycopy(indexes, newindexes, 0, 0, n)`.
-        unsafe { ll_arraycopy_int_items_block(self.indexes, fresh, 0, 0, n as i64) };
+        let indexes = crate::gc_roots::shadow_stack_get(entries_slot + 1) as *mut TypedItemsBlock;
+        unsafe { ll_arraycopy_int_items_block(indexes, fresh, 0, 0, n as i64) };
         fresh
     }
 
@@ -1047,7 +1123,7 @@ impl<K, V, S> RDict<K, V, S> {
 
     pub fn iter_mut(&mut self) -> LiveIterMut<'_, K, V> {
         self.barrier_entries();
-        self.iter_mut_for_trace()
+        LiveIterMut::new(&self.entries, self.num_ever_used_items)
     }
 
     pub fn keys(&self) -> LiveKeys<'_, K, V> {
@@ -1070,9 +1146,14 @@ impl<K, V, S> RDict<K, V, S> {
 
     /// [`iter_mut`](Self::iter_mut) for a GC walk that updates references in
     /// place during a collection. Takes no write barrier; a mutator store
-    /// goes through `iter_mut`.
+    /// goes through `iter_mut`. `get_ll_dict`'s `DICTENTRYARRAY`
+    /// (`rordereddict.py`) is traced by its physical array length, independently
+    /// of the table's counters. In `ll_dict_clear`, `entries` is already the
+    /// empty array when the index allocation collects, but
+    /// `num_ever_used_items` has not yet been reset. Unused physical slots are
+    /// zero-filled invalid entries (`_ll_malloc_entries`).
     pub fn iter_mut_for_trace(&mut self) -> LiveIterMut<'_, K, V> {
-        LiveIterMut::new(&self.entries, self.num_ever_used_items)
+        LiveIterMut::new(&self.entries, self.allocated_len())
     }
 
     /// [`values_mut`](Self::values_mut) for a GC walk; see
@@ -1454,19 +1535,23 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
         let _roots = crate::gc_roots::push_roots();
         let value_slot = pin_gcrefs(&_roots, &value);
         let key_slot = pin_gcrefs(&_roots, &key);
-        d.pin_table_and_entries();
+        let entries_slot = d.pin_table_and_entries();
         if d.num_ever_used_items == d.allocated_len() {
             reindexed = ll_dict_grow(d);
             if crate::gc_hook::gc_alloc_failed_pending() {
+                d.reload_table_and_entries(entries_slot);
                 return;
             }
+            d.publish_table_to_pin(entries_slot);
         }
         rc = d.resize_counter - 3;
         if rc <= 0 {
             ll_dict_resize(d);
             if crate::gc_hook::gc_alloc_failed_pending() {
+                d.reload_table_and_entries(entries_slot);
                 return;
             }
+            d.publish_table_to_pin(entries_slot);
             reindexed = true;
             rc = d.resize_counter - 3;
         }
@@ -1812,6 +1897,7 @@ where
         self.num_ever_used_items = self.num_live_items;
         let size = self.index_len();
         if !self.reindex(size) {
+            self.reload_table_and_entries(entries_slot);
             return;
         }
     }
@@ -1954,8 +2040,9 @@ where
         let mut value = value;
         let value_slot = pin_gcrefs(&_roots, &value);
         let key_slot = pin_gcrefs(&_roots, &key);
-        self.pin_table_and_entries();
+        let entries_slot = self.pin_table_and_entries();
         let hash = self.hash_of(&key);
+        self.reload_table_and_entries(entries_slot);
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
         self.insert_with_hash(hash, key, value)
@@ -1973,12 +2060,17 @@ where
         let mut value = value;
         let value_slot = pin_gcrefs(&_roots, &value);
         let key_slot = pin_gcrefs(&_roots, &key);
-        self.pin_table_and_entries();
-        if self.index_len() == 0 && !self.reindex(DICT_INITSIZE) {
-            return None;
+        let entries_slot = self.pin_table_and_entries();
+        if self.index_len() == 0 {
+            if !self.reindex(DICT_INITSIZE) {
+                self.reload_table_and_entries(entries_slot);
+                return None;
+            }
+            self.publish_table_to_pin(entries_slot);
         }
         let index_slot = match self.lookup_for_store(hash, &key) {
             Ok(slot) => {
+                self.reload_table_and_entries(entries_slot);
                 reload_gcrefs(&_roots, &mut value, value_slot);
                 assert!(self.entry_valid(slot), "valid slot");
                 let e = self.entry_at_mut(slot);
@@ -1986,6 +2078,7 @@ where
             }
             Err(index_slot) => index_slot,
         };
+        self.reload_table_and_entries(entries_slot);
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
         self.setitem_lookup_done(hash, Some(index_slot), key, value);
@@ -2017,8 +2110,9 @@ where
         let mut value = value;
         let value_slot = pin_gcrefs(&_roots, &value);
         let key_slot = pin_gcrefs(&_roots, &key);
-        self.pin_table_and_entries();
+        let entries_slot = self.pin_table_and_entries();
         let hash = self.hash_of(&key);
+        self.reload_table_and_entries(entries_slot);
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
         self.insert_known_absent_with_hash(hash, key, value);
@@ -2036,9 +2130,13 @@ where
         let mut value = value;
         let value_slot = pin_gcrefs(&_roots, &value);
         let key_slot = pin_gcrefs(&_roots, &key);
-        self.pin_table_and_entries();
-        if self.index_len() == 0 && !self.reindex(DICT_INITSIZE) {
-            return;
+        let entries_slot = self.pin_table_and_entries();
+        if self.index_len() == 0 {
+            if !self.reindex(DICT_INITSIZE) {
+                self.reload_table_and_entries(entries_slot);
+                return;
+            }
+            self.publish_table_to_pin(entries_slot);
         }
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
@@ -2092,8 +2190,9 @@ where
         Q: Hash + Equivalent<K> + ?Sized,
     {
         let _roots = crate::gc_roots::push_roots();
-        self.pin_table_and_entries();
+        let entries_slot = self.pin_table_and_entries();
         let hash = self.hash_of(key);
+        self.reload_table_and_entries(entries_slot);
         self.remove_with_hash(hash, key)
     }
 
@@ -2104,7 +2203,11 @@ where
         V: EntryDummy,
         Q: Equivalent<K> + ?Sized,
     {
-        let slot = self.lookup(hash, key)?;
+        let _roots = crate::gc_roots::push_roots();
+        let entries_slot = self.pin_table_and_entries();
+        let found = self.lookup(hash, key);
+        self.reload_table_and_entries(entries_slot);
+        let slot = found?;
         let value = self.take_slot(hash, slot).1;
         Some(value)
     }
@@ -2115,8 +2218,13 @@ where
         V: EntryDummy,
         Q: Hash + Equivalent<K> + ?Sized,
     {
+        let _roots = crate::gc_roots::push_roots();
+        let entries_slot = self.pin_table_and_entries();
         let hash = self.hash_of(key);
-        let slot = self.lookup(hash, key)?;
+        self.reload_table_and_entries(entries_slot);
+        let found = self.lookup(hash, key);
+        self.reload_table_and_entries(entries_slot);
+        let slot = found?;
         Some(self.take_slot(hash, slot))
     }
 
@@ -2177,8 +2285,8 @@ where
     /// the dict, so this does too.
     pub fn move_slot_to_end(&mut self, slot: usize, last: bool) -> bool
     where
-        K: EntryDummy + GcRefOffsets + DirectCompare,
-        V: EntryDummy + GcRefOffsets,
+        K: Copy + EntryDummy + GcRefOffsets + DirectCompare,
+        V: Copy + EntryDummy + GcRefOffsets,
     {
         if slot >= self.num_ever_used_items {
             return false;
@@ -2192,9 +2300,15 @@ where
                 return false;
             }
             let _roots = crate::gc_roots::push_roots();
-            let (k, v) = self.take_slot(hash, slot);
-            Self::pin_gcrefs_of(k);
-            Self::pin_gcrefs_of(v);
+            // `ll_dict_move_to_end`: `old_entry.key` / `old_entry.value` are
+            // livevars (`pop_roots`) across `_ll_dict_setitem_lookup_done`.
+            let k = self.key_at(slot);
+            let v = unsafe { self.value_at(slot) };
+            let k_slot = pin_key_gc_refs(&k);
+            let v_slot = pin_key_gc_refs(&v);
+            let _ = self.take_slot(hash, slot);
+            let k = reload_key_gc_refs(k, k_slot);
+            let v = reload_key_gc_refs(v, v_slot);
             self.insert_with_hash(hash, k, v);
         } else {
             if self.next_valid_slot(0) == Some(slot) {
@@ -2202,17 +2316,22 @@ where
             }
             let _roots = crate::gc_roots::push_roots();
             let _ = crate::gc_roots::pin_root(self.entries as PyObjectRef);
-            let (k, v) = self.take_slot(hash, slot);
-            Self::pin_gcrefs_of(k);
-            Self::pin_gcrefs_of(v);
+            // `ll_dict_move_to_first`: saved key/value words are livevars;
+            // keep their shadow-stack slots and reload at each reinsertion
+            // (`pop_roots`).
+            let k = self.key_at(slot);
+            let v = unsafe { self.value_at(slot) };
+            let first_k = pin_key_gc_refs(&k);
+            let first_v = pin_key_gc_refs(&v);
+            let _ = self.take_slot(hash, slot);
             let mut rest = Vec::with_capacity(self.num_live_items);
             for i in 0..self.num_ever_used_items {
                 if self.entry_valid(i) {
                     // SAFETY: `entry_valid(i)` just established this slot is live.
                     let (h, k, v) = (self.hash_at(i), self.key_at(i), unsafe { self.value_at(i) });
-                    Self::pin_gcrefs_of(k);
-                    Self::pin_gcrefs_of(v);
-                    rest.push((h, k, v));
+                    let k_slot = pin_key_gc_refs(&k);
+                    let v_slot = pin_key_gc_refs(&v);
+                    rest.push((h, k, v, k_slot, v_slot));
                 }
             }
             // The old array is left to the collector, as `ll_dict_clear` does.
@@ -2222,8 +2341,12 @@ where
             self.num_live_items = 0;
             self.resize_counter = 0;
             self.generation = self.generation.wrapping_add(1);
+            let k = reload_key_gc_refs(k, first_k);
+            let v = reload_key_gc_refs(v, first_v);
             self.insert_with_hash(hash, k, v);
-            for (h, k, v) in rest {
+            for (h, k, v, k_slot, v_slot) in rest {
+                let k = reload_key_gc_refs(k, k_slot);
+                let v = reload_key_gc_refs(v, v_slot);
                 self.insert_with_hash(h, k, v);
             }
         }
@@ -2237,8 +2360,13 @@ where
         V: EntryDummy + GcRefOffsets,
         Q: Hash + Equivalent<K> + ?Sized,
     {
+        let _roots = crate::gc_roots::push_roots();
+        let entries_slot = self.pin_table_and_entries();
         let hash = self.hash_of(key);
-        let slot = self.lookup(hash, key)?;
+        self.reload_table_and_entries(entries_slot);
+        let found = self.lookup(hash, key);
+        self.reload_table_and_entries(entries_slot);
+        let slot = found?;
         Some(self.move_slot_to_end(slot, last))
     }
 
@@ -2254,8 +2382,11 @@ where
     /// `num_ever_used_items`; `keys[i]` is the image of a live slot `i` and is
     /// ignored for a tombstone. The index is `ll_dict_reindex` on the new
     /// keys' hashes, not a copy of the old probe table.
+    ///
+    /// `&mut self` so a stack-owned source gets the forwarded `d.entries` /
+    /// `d.indexes` written back after `_ll_malloc_entries`.
     pub fn map_keys_preserving_layout<K2, S2>(
-        &self,
+        &mut self,
         keys: &[K2],
         hashes: &[u64],
     ) -> RDict<K2, V, S2>
@@ -2280,6 +2411,7 @@ where
         let mut dst = RDict::with_hasher(S2::default());
         dst.entries = alloc_entries::<K2, V>(n);
         if crate::gc_hook::gc_alloc_failed_pending() && dst.entries.is_null() {
+            self.reload_table_and_entries(entries_slot);
             return RDict::with_hasher(S2::default());
         }
         let _ = crate::gc_roots::pin_root(dst.entries as crate::pyobject::PyObjectRef);
@@ -2322,8 +2454,10 @@ where
             DICT_INITSIZE
         };
         if !dst.reindex(index_size) {
+            self.reload_table_and_entries(entries_slot);
             return RDict::with_hasher(S2::default());
         }
+        self.reload_table_and_entries(entries_slot);
 
         dst
     }
@@ -2496,21 +2630,28 @@ where
 }
 
 /// `ll_dict_copy`: allocate `len(d.entries)` items, copy the used prefix, barrier.
-impl<K, V, S> Clone for RDict<K, V, S>
+///
+/// `ll_dict_copy` takes the GC pointer of the source; `pop_roots` restores
+/// `d.entries` / `d.indexes`. A stack-owned source needs the same write-back
+/// (`copy_from`); `&mut self` is the mutable origin for that store.
+impl<K, V, S> RDict<K, V, S>
 where
     K: Copy + GcRefOffsets,
     V: Copy + GcRefOffsets,
     S: Clone,
     (K, V): GcEntriesType,
 {
-    fn clone(&self) -> Self {
+    pub fn clone_rooted(&mut self) -> Self {
         let n = self.allocated_len();
         let _roots = crate::gc_roots::push_roots();
         let entries_slot = self.pin_table_and_entries();
+        // `ll_dict_copy`: `pop_roots` restores a stack-owned source's
+        // `d.entries` / `d.indexes` (`copy_from` uses the same helper).
         let entries = if n == 0 {
             std::ptr::null_mut()
         } else {
             let entries = alloc_entries::<K, V>(n);
+            self.reload_table_and_entries(entries_slot);
             if crate::gc_hook::gc_alloc_failed_pending() && entries.is_null() {
                 return Self::with_hasher(self.hash_builder.clone());
             }
@@ -2532,13 +2673,17 @@ where
         // hasher clone; read it back from its slot after them.
         let new_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(entries as crate::pyobject::PyObjectRef);
+        self.reload_table_and_entries(entries_slot);
         let indexes = self.clone_index_block();
+        self.reload_table_and_entries(entries_slot);
         if crate::gc_hook::gc_alloc_failed_pending() && indexes.is_null() {
             return Self::with_hasher(self.hash_builder.clone());
         }
+        let indexes_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(indexes as PyObjectRef);
         let hash_builder = self.hash_builder.clone();
         Self {
-            indexes,
+            indexes: crate::gc_roots::shadow_stack_get(indexes_slot) as *mut TypedItemsBlock,
             entries: pinned_entries(new_slot),
             num_live_items: self.num_live_items,
             num_ever_used_items: self.num_ever_used_items,

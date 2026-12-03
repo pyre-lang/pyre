@@ -788,18 +788,24 @@ pub fn function_new_from_code(w_code: PyObjectRef, w_func_globals_obj: PyObjectR
         PY_NULL,
         true,
     );
+    if func.is_null() {
+        return PY_NULL;
+    }
+    // `malloc_fixedsize` births the Function in the nursery; pin it before
+    // the construction-time name/qualname stamps, which may collect.
+    let func_slot = roots.publish(&[func]);
     // `pick_builtin_obj` inside the constructor is a collection point, so read
     // the realized values back through the forwarded code root rather than a
     // stale pre-call copy. These calls are plain cache hits.
     let w_name = unsafe { crate::pycode::w_code_name_obj(roots.get(root_base)) };
     if !w_name.is_null() {
-        unsafe { function_set_name_obj(func, w_name) };
+        unsafe { function_set_name_obj(roots.get(func_slot), w_name) };
     }
     let w_qualname = unsafe { crate::pycode::w_code_qualname_obj(roots.get(root_base)) };
     if !w_qualname.is_null() {
-        unsafe { function_set_qualname(func, w_qualname) };
+        unsafe { function_set_qualname(roots.get(func_slot), w_qualname) };
     }
-    func
+    roots.get(func_slot)
 }
 
 /// Field block `function_new_impl` publishes for a new `Function`.
@@ -868,8 +874,12 @@ fn function_object_value(
 /// Allocate a `Function` object.
 ///
 /// `function.py` `class Function(W_Root)` — one GC object for builtin and
-/// user code. `try_gc_alloc_stable_raw` is that allocation once the collector
-/// hook is installed; `lltype::malloc_typed` is only the pre-hook fallback.
+/// user code. `malloc_typed_managed` is `malloc_fixedsize` (`incminimark.py`):
+/// ordinary instances of this size are born in the nursery and may move.
+/// Compiled loops keep a Function as a `gcrefs` / `load_from_gc_table`
+/// constant (`rewrite.py` `remove_constptr`); the GC updates the slot, so
+/// a move is not a loop invalidation.
+/// `lltype::malloc_typed` is only the pre-hook fallback.
 /// The tracer cannot model either call, so the JIT residualises this function
 /// (`@dont_look_inside`, `rlib/jit.py`), the `box_str_constant` /
 /// `try_gc_add_root` twin.
@@ -883,15 +893,16 @@ pub(crate) fn function_new_impl(
     can_change_code: bool,
 ) -> PyObjectRef {
     // `gct_fv_gc_malloc` bracket pattern (`framework.py`) for
-    // the `lltype::malloc_typed` call below. `closure`, `code`,
-    // `w_func_globals_obj`, and the name `STR` (`function.py self.name =
-    // forcename or code.co_name`) are GCREF roots across the alloc —
-    // `BuiltinCode` lives in the GC heap (`gateway.rs`'s
+    // `malloc_typed_managed` / `malloc_fixedsize` (`incminimark.py`).
+    // `closure`, `code`, `w_func_globals_obj`, and the name `STR`
+    // (`function.py self.name = forcename or code.co_name`) are GCREF roots
+    // across the alloc — `BuiltinCode` lives in the GC heap (`gateway.rs`'s
     // `builtin_code_new_full` malloc_typed) and `PyCode` is movable; the
     // walker's `is_in_nursery` filter (`majit-gc/src/collector.rs`)
     // is what makes the heterogeneous case safe. The name `STR` is a
-    // residual argument (`Ptr(STR)`); `try_gc_alloc_stable_raw` does not
-    // collect.
+    // residual argument (`Ptr(STR)`); `malloc_typed_managed` may collect,
+    // so every pinned input is reloaded after the allocation before it is
+    // stored.
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[
         name as PyObjectRef,
@@ -950,12 +961,9 @@ pub(crate) fn function_new_impl(
     let w_builtins = pyre_object::gc_roots::shadow_stack_get(builtins_slot);
 
     // `function.py` `Function` is one GC object whether or not its code is a
-    // `BuiltinCode`. `try_gc_alloc_stable_raw` returns null when no collector
-    // hook is installed, or when `_ll_malloc_fixedsize` stored MemoryError.
-    let raw =
-        pyre_object::gc_hook::try_gc_alloc_stable_raw(FUNCTION_GC_TYPE_ID, FUNCTION_OBJECT_SIZE);
-    let managed = !raw.is_null();
-    let function = function_object_value(
+    // `BuiltinCode`. `malloc_typed_managed` returns null when
+    // `_ll_malloc_fixedsize` stored MemoryError.
+    let obj = pyre_object::lltype::malloc_typed_managed(function_object_value(
         ob_type,
         code,
         name_ptr,
@@ -963,41 +971,26 @@ pub(crate) fn function_new_impl(
         closure,
         w_builtins,
         can_change_code,
-    );
-
-    // `function.py` `class Function(W_Root)`: builtin and user functions are
-    // the same GC object. The stable hook is old-gen and non-moving, and the
-    // builtin-type / module-dict root walks mark the pointer, so a major
-    // traces `FUNCTION_GC_PTR_OFFSETS` — including `w_module` stamped later
-    // by `builtin_function_set_module`.
-    if managed {
-        unsafe {
-            std::ptr::write(raw as *mut Function, function);
-        }
-        // The fields were published by the `ptr::write` above, which no
-        // barrier sees. An old-gen Function that never joins the
-        // remembered set is not scanned by a minor collection, so a
-        // freshly nursery-born `w_func_globals_obj` reached only through
-        // it is neither forwarded nor kept alive. The setters barrier
-        // just ahead of their single store; a bulk write has no such
-        // point, so barrier once behind it for the whole initial set.
-        // Nothing collectable runs in between.
-        function_write_barrier(raw as PyObjectRef);
-        return raw as PyObjectRef;
-    }
-    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+    )) as PyObjectRef;
+    if obj.is_null() {
         return PY_NULL;
     }
-
-    // Immortal holder with the prebuilt header (`init_gc_object_immortal`):
-    // every later field store (`__name__`, `__qualname__`, `__module__`,
-    // `__doc__` materialised on first read, the JIT's `SETFIELD_GC`) goes
-    // through a barrier on this box, and the barrier just below covers the
-    // construction-time fields. `remember_young_pointer` then puts the box in
-    // `old_objects_pointing_to_young` and `prebuilt_root_objects`, so the
-    // collector traces it by `FUNCTION_GC_TYPE_ID` whichever holder reaches
-    // it (`incminimark.py` `prebuilt_root_objects`).
-    let obj = pyre_object::lltype::malloc_typed_immortal(function) as PyObjectRef;
+    // `malloc_fixedsize` may collect. Store the forwarded inputs into the
+    // new Function; the payload `malloc_typed_managed` wrote can still name
+    // pre-forwarding addresses.
+    unsafe {
+        let func = obj as *mut Function;
+        (*func).name = pyre_object::gc_roots::shadow_stack_get(base) as *mut UnicodeValueStorage;
+        (*func).closure = pyre_object::gc_roots::shadow_stack_get(base + 1);
+        (*func).code = pyre_object::gc_roots::shadow_stack_get(base + 2) as *const ();
+        (*func).w_func_globals_obj = pyre_object::gc_roots::shadow_stack_get(base + 3);
+        (*func).w_builtins = pyre_object::gc_roots::shadow_stack_get(builtins_slot);
+    }
+    // Nursery birth ignores the barrier. A nursery-full spill is old-gen
+    // with `TRACK_YOUNG_PTRS` and must join the remembered set so a minor
+    // forwards the young children. The setters barrier just ahead of their
+    // single store; a bulk write has no such point, so barrier once behind
+    // it for the whole initial set.
     function_write_barrier(obj);
     obj
 }
@@ -1382,32 +1375,54 @@ pub unsafe fn demote_module_function_to_builtin(obj: PyObjectRef) {
 /// quasi-immutable watchers. `ob_type`
 /// and `w_class` are tagged `BUILTIN_FUNCTION_TYPE` the same way
 /// `demote_module_function_to_builtin` tags them. Allocation is the
-/// GC-managed arm of `function_new_impl` (`try_gc_alloc_stable_raw` of
-/// `FUNCTION_GC_TYPE_ID` / `FUNCTION_OBJECT_SIZE`, then `ptr::write` and
-/// `function_write_barrier`). `GcAllocOutcome::Failed` already stored
-/// MemoryError (`_ll_malloc_fixedsize`); this returns `PY_NULL`.
-/// `NoRoute` (no GC hook) falls back to `demote_module_function_to_builtin`
-/// and returns `func`.
+/// GC-managed arm of `function_new_impl` (`malloc_typed_managed` /
+/// `malloc_fixedsize` of `FUNCTION_GC_TYPE_ID` / `FUNCTION_OBJECT_SIZE`,
+/// then the forwarded source slots and `function_write_barrier`).
+/// `GcAllocOutcome::Failed` already stored MemoryError
+/// (`_ll_malloc_fixedsize`); this returns `PY_NULL`.
 ///
 /// # Safety
 /// `func` must be a live `Function` carrier (`FUNCTION_TYPE` or
 /// `BUILTIN_FUNCTION_TYPE`).
 #[majit_macros::dont_look_inside]
 pub unsafe fn builtin_function_new_managed(func: PyObjectRef) -> PyObjectRef {
-    // `try_gc_alloc_stable_raw` does not collect, so the copied slots stay
-    // valid across it. End the source borrow before that allocation.
-    let src = unsafe { &*(func as *const Function) };
-    let code = src.code;
-    let name = src.name;
-    let w_name = src.w_name;
-    let closure = src.closure;
-    let defs_w = src.defs_w;
-    let w_func_globals_obj = src.w_func_globals_obj;
-    let w_doc = src.w_doc;
-    let w_func_dict = src.w_func_dict;
-    let w_module = src.w_module;
-    let w_kw_defs = src.w_kw_defs;
-    let w_text_signature = src.w_text_signature;
+    // `malloc_typed_managed` / `malloc_fixedsize` may collect. Pin the
+    // source Function and reload every copied slot after the allocation.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let func_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(func);
+    // Copy slots into locals, then drop the `&Function` before
+    // `malloc_typed_managed` so a collection cannot leave a live
+    // reference into a moved source.
+    let (
+        code,
+        name,
+        w_name,
+        closure,
+        defs_w,
+        w_func_globals_obj,
+        w_doc,
+        w_func_dict,
+        w_module,
+        w_kw_defs,
+        w_text_signature,
+    ) = {
+        let src =
+            unsafe { &*(pyre_object::gc_roots::shadow_stack_get(func_slot) as *const Function) };
+        (
+            src.code,
+            src.name,
+            src.w_name,
+            src.closure,
+            src.defs_w,
+            src.w_func_globals_obj,
+            src.w_doc,
+            src.w_func_dict,
+            src.w_module,
+            src.w_kw_defs,
+            src.w_text_signature,
+        )
+    };
     let mut function = function_object_value(
         &BUILTIN_FUNCTION_TYPE,
         code,
@@ -1425,22 +1440,29 @@ pub unsafe fn builtin_function_new_managed(func: PyObjectRef) -> PyObjectRef {
     function.w_kw_defs = w_kw_defs;
     function.w_text_signature = w_text_signature;
 
-    let raw =
-        pyre_object::gc_hook::try_gc_alloc_stable_raw(FUNCTION_GC_TYPE_ID, FUNCTION_OBJECT_SIZE);
-    if raw.is_null() {
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return pyre_object::PY_NULL;
-        }
-        unsafe { demote_module_function_to_builtin(func) };
-        return func;
+    let obj = pyre_object::lltype::malloc_typed_managed(function) as PyObjectRef;
+    if obj.is_null() {
+        return pyre_object::PY_NULL;
     }
     unsafe {
-        std::ptr::write(raw as *mut Function, function);
+        let src = &*(pyre_object::gc_roots::shadow_stack_get(func_slot) as *const Function);
+        let dst = obj as *mut Function;
+        (*dst).code = src.code;
+        (*dst).name = src.name;
+        (*dst).w_name = src.w_name;
+        (*dst).closure = src.closure;
+        (*dst).defs_w = src.defs_w;
+        (*dst).w_func_globals_obj = src.w_func_globals_obj;
+        (*dst).w_doc = src.w_doc;
+        (*dst).w_func_dict = src.w_func_dict;
+        (*dst).w_module = src.w_module;
+        (*dst).w_kw_defs = src.w_kw_defs;
+        (*dst).w_text_signature = src.w_text_signature;
     }
-    // Same bulk-write barrier as the managed arm of `function_new_impl`:
-    // `ptr::write` publishes every slot before any setter runs.
-    function_write_barrier(raw as PyObjectRef);
-    raw as PyObjectRef
+    // Same bulk-write barrier as `function_new_impl`: the restamp publishes
+    // every slot before any setter runs.
+    function_write_barrier(obj);
+    obj
 }
 
 /// `mixedmodule.py _load_lazily` after `BuiltinFunction(func)`:
@@ -1449,8 +1471,7 @@ pub unsafe fn builtin_function_new_managed(func: PyObjectRef) -> PyObjectRef {
 /// object exists (`builtin_function_set_module_obj`).
 ///
 /// Install runs once per name, so the `_builtinversion_` cache is not kept.
-/// `NoRoute` leaves `func` unchanged (`demote` does not retag a function
-/// that still has globals). `Failed` returns `PY_NULL`.
+/// `Failed` returns `PY_NULL`.
 ///
 /// # Safety
 /// `func` must be a live plain `Function`. `w_module` must be the module-name
@@ -2154,7 +2175,8 @@ pub unsafe fn function_set_kwdefaults_from_definition(obj: PyObjectRef, kwdefaul
 
 // Function.getdict / fget_func_annotations / fget_func_doc run under PyPy's GIL
 // (`pypy/interpreter/function.py`). The stripe covers a mutator that has
-// dropped the GIL. Keyed on the Function address: allocation is stable.
+// dropped the GIL. `LockFamily::acquire` keys on MiniMark `gc_id`, which
+// stays put when a nursery Function moves (`malloc_fixedsize`).
 static FUNCTION_ATTR_LOCKS: pyre_object::objlock::LockFamily =
     pyre_object::objlock::LockFamily::new();
 
@@ -2277,8 +2299,8 @@ pub unsafe fn function_set_annotate(
 
 /// MAKE_FUNCTION helper for the compiler-provided PEP 649 callable.  The
 /// callable is already validated by bytecode construction, but the GC write
-/// barrier is still required: Function objects are old-generation carriers
-/// and the annotate function may be in the nursery.
+/// barrier is still required: a Function that spilled out of the nursery
+/// (or a prebuilt one) is old, and the annotate function may be young.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime

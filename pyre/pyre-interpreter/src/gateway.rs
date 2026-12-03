@@ -1984,11 +1984,10 @@ pub fn make_builtin_function_with_text_signature(
     func: BuiltinCodeFn,
     text_signature: &'static str,
 ) -> PyObjectRef {
-    let function = make_builtin_function(name, func);
-    unsafe {
-        crate::function::fset_func_text_signature(function, pyre_object::w_str_new(text_signature));
-    }
-    function
+    // `gateway.py GatewayCache.build`: `fn.w_text_signature = space.newtext(text_sig)`.
+    // `newtext` allocates; `ShadowStackFrameworkGCTransformer.push_roots` keeps
+    // the newborn Function across it (`function_set_text_signature`).
+    function_set_text_signature(make_builtin_function(name, func), Some(text_signature))
 }
 
 /// `make_builtin_function_with_text_signature` that also records an argument
@@ -2002,11 +2001,10 @@ pub fn make_builtin_function_with_text_signature_and_sig(
     text_signature: &'static str,
     signature: Option<Signature>,
 ) -> PyObjectRef {
-    let function = make_builtin_function_maybe_sig(name, func, signature);
-    unsafe {
-        crate::function::fset_func_text_signature(function, pyre_object::w_str_new(text_signature));
-    }
-    function
+    function_set_text_signature(
+        make_builtin_function_maybe_sig(name, func, signature),
+        Some(text_signature),
+    )
 }
 
 /// Fixed-arity twin of `make_builtin_function_with_text_signature`.
@@ -2016,11 +2014,10 @@ pub fn make_builtin_function_with_arity_and_text_signature(
     arity: u16,
     text_signature: &'static str,
 ) -> PyObjectRef {
-    let function = make_builtin_function_with_arity(name, func, arity);
-    unsafe {
-        crate::function::fset_func_text_signature(function, pyre_object::w_str_new(text_signature));
-    }
-    function
+    function_set_text_signature(
+        make_builtin_function_with_arity(name, func, arity),
+        Some(text_signature),
+    )
 }
 
 /// `GatewayCache.build`: `fn.w_text_signature = space.newtext(text_sig)` when

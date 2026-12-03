@@ -1140,13 +1140,15 @@ pub(super) fn carg_type() -> pyre_object::PyObjectRef {
 
 #[cfg(all(any(unix, windows), feature = "host_env"))]
 #[pyre_macros::gc_roots]
-pub(super) fn make_carg(
-    addr: usize,
-    mut obj: pyre_object::PyObjectRef,
-) -> pyre_object::PyObjectRef {
-    let mut carg = pyre_object::w_instance_new(carg_type());
-    let d =
-        pyre_object::with_roots!(carg, obj => pyre_interpreter::baseobjspace::getdict_native(carg));
+pub(super) fn make_carg(addr: usize, obj: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
+    // `w_instance_new` births a nursery instance (`allocate_instance`).
+    // `w_int_new` / `w_dict_setitem_str` collect after that pin, so the
+    // carrier is re-read from its slot (`framework.py` `pop_roots`).
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.pin_roots(&[obj]);
+    let carg = pyre_object::w_instance_new(carg_type());
+    let carg_slot = roots.pin_roots(&[carg]);
+    let d = pyre_interpreter::baseobjspace::getdict_native(roots.get(carg_slot));
     if !d.is_null() {
         // The instance dictionary moves under a minor collection and both
         // stores allocate — the address value, the key string each store
@@ -1154,18 +1156,14 @@ pub(super) fn make_carg(
         // pinned on acquisition and read back for every store.  The address is
         // hoisted out of the call: arguments evaluate left to right, so an
         // inline slot read would precede that allocation and go stale.
-        let roots = pyre_object::gc_roots::push_roots();
-        let dict_slot = roots.base();
-        let _ = roots.pin_root(d);
-        let obj_slot = dict_slot + 1;
-        let _ = roots.pin_root(obj);
+        let dict_slot = roots.pin_roots(&[d]);
         let ptr = pyre_object::w_int_new(addr as i64);
         unsafe {
             pyre_object::w_dict_setitem_str(roots.get(dict_slot), "_ptr", ptr);
             pyre_object::w_dict_setitem_str(roots.get(dict_slot), "_obj", roots.get(obj_slot));
         }
     }
-    carg
+    roots.get(carg_slot)
 }
 
 /// Whether `obj` is a `byref()` carrier (consumed by [`super::funcptr`]).

@@ -81,8 +81,8 @@ impl IntArray {
     /// writes one typed pair and leaves the other's `block` NULL from
     /// `NewWithVtable`'s zero fill. `from_vec(Vec::new())` does not produce it:
     /// `try_alloc_typed_items_block` clamps `cap` to 1 (rlist.py:251
-    /// overallocation) and takes the old-gen `try_gc_alloc_stable_raw`, so each
-    /// non-Integer list bought a block it never reads.
+    /// overallocation), so each non-Integer list would buy a block it never
+    /// reads.
     ///
     /// The block helpers already read null as capacity zero, `grow` and
     /// `dealloc` already special-case it, and `list_object_custom_trace`
@@ -208,13 +208,10 @@ impl IntArray {
     ///
     /// `gct_fv_gc_malloc` (`framework.py`) brackets every malloc with
     /// `push_roots`/`pop_roots` over the live vars, and that bracket is about
-    /// *liveness*, not only relocation: old-gen here is mark-sweep
-    /// (`incminimark.py` `STATE_SWEEPING` frees every old object that did not
-    /// gain `GCFLAG_VISITED` during this cycle), so **non-moving does not mean
-    /// non-collected**. A block born while the cycle is still scanning gets no
-    /// `VISITED` bit (`collector.rs` `oldgen_birth_flags`), and until the owning
-    /// field store lands it is reachable from a Rust local only — no root, no
-    /// heap edge — so this cycle's sweep is entitled to reclaim it.
+    /// *liveness* and relocation. `malloc_varsize` (`incminimark.py`) puts a
+    /// non-large block in the nursery, so a minor collection can move it before
+    /// the owning field store lands; a large `external_malloc` block still
+    /// needs the same root for liveness until that edge exists.
     ///
     /// Every GC operation in that window is a real safepoint: with more than one
     /// registered thread `gc_op` takes `gc_op_slow`, which clears `running` and
@@ -245,10 +242,8 @@ impl IntArray {
     /// (which allocates `fresh.block`), then drops the value being replaced, and
     /// [`Drop`] runs `dealloc_typed_items_block` whose `try_gc_owns_object` query
     /// is a safepoint — with `fresh.block` still unrooted and unreferenced. A
-    /// concurrent cycle reaching `STATE_SWEEPING` in that window frees the cell
-    /// into the arena free list, and the store below then publishes freed memory
-    /// as the list's storage. See [`Self::pin_block`] for why old-gen membership
-    /// is no protection.
+    /// minor collection can otherwise relocate or reclaim it before the store
+    /// below publishes the list edge.
     pub fn install(&mut self, fresh: IntArray) {
         let _roots = crate::gc_roots::push_roots();
         let slot = fresh.pin_block();

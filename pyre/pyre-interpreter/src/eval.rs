@@ -725,9 +725,10 @@ unsafe fn walk_immortal_rec(
 /// (`GetSetProperty`).  The descriptor itself is Box-immortal
 /// (`pyre_class` `allocate` → `malloc_typed`), so its `W_TYPE_GC_TYPE_ID`
 /// custom trace never fires.  Its `fget`/`fset`/`fdel` getters are
-/// GC-managed `try_gc_alloc_stable` functions — non-moving but still
-/// *collectable* — so when a descriptor's only holder is a Box-immortal
-/// type dict, nothing marks the getters reachable and the collector frees
+/// GC-managed `malloc_typed_managed` / `malloc_fixedsize` (`incminimark.py`)
+/// functions — nursery-born and collectable — so when a descriptor's only
+/// holder is a Box-immortal type dict, nothing marks the getters reachable
+/// and the collector frees
 /// them, leaving `descr.fget` dangling (a fresh `obj.__dict__` after a
 /// collection then calls a freed getter → SIGSEGV).  Visit every
 /// `PyObjectRef` field and recurse into the getter functions, the same

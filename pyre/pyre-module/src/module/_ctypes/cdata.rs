@@ -784,12 +784,17 @@ pub(super) fn simple_from_param(
     let converted = new_simplecdata_obj(cls, &tc, Some(value))?;
     // A converted temporary is reachable only from here, and both the address
     // lookup and the carrier allocate — the address is into its buffer, so the
-    // instance has to outlive them.  It does not move, so one pin is enough.
+    // instance has to outlive them.  `w_instance_new` births a nursery object,
+    // so the word is re-read from its slot after `cdata_addr` (`framework.py`
+    // `get_livevars_for_roots` / `pop_roots`).
     let _roots = pyre_object::gc_roots::push_roots();
-    let converted = pyre_object::gc_roots::pin_root(converted);
-    let addr = cdata_addr(converted)
+    let converted_slot = _roots.pin_roots(&[converted]);
+    let addr = cdata_addr(_roots.get(converted_slot))
         .ok_or_else(|| pyre_interpreter::PyError::type_error("ctypes instance has no buffer"))?;
-    Ok(super::interp_ctypes::make_carg(addr, converted))
+    Ok(super::interp_ctypes::make_carg(
+        addr,
+        _roots.get(converted_slot),
+    ))
 }
 
 /// `GenericPyCData_new` — allocate the instance and leave the buffer zeroed.
@@ -924,34 +929,31 @@ pub(super) fn new_cdata_obj_from_bytes(
     // Until the store below links them, the bytearray and the instance are
     // reachable only from this frame, and `w_bytearray_new`, `w_instance_new`,
     // `getdict_native` and the store each allocate.  `w_bytearray_new` can
-    // collect, so `cls` is rooted across it.  The instance does not move, so
-    // its pin only keeps it live; the bytearray is a nursery object, so it is
-    // filled before anything else allocates and read back from its pin at the
-    // store.
+    // collect, so `cls` is rooted across it.  The instance is a nursery object
+    // (`w_instance_new` / `allocate_instance`), so it is re-read from its pin
+    // after the dictionary store (`framework.py` `pop_roots`).  The bytearray
+    // is filled before anything else allocates and read back from its pin at
+    // the store.
     let ba = pyre_object::with_roots!(cls => pyre_object::w_bytearray_new(size));
     unsafe {
         let n = bytes.len().min(size);
         pyre_object::w_bytearray_data_mut(ba)[..n].copy_from_slice(&bytes[..n]);
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let ba_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(ba);
-    let obj = pyre_object::w_instance_new(cls);
-    let obj = pyre_object::gc_roots::pin_root(obj);
-    let d = pyre_interpreter::baseobjspace::getdict_native(obj);
+    let ba_slot = _roots.pin_roots(&[ba, cls]);
+    let obj = pyre_object::w_instance_new(_roots.get(ba_slot + 1));
+    let obj_slot = _roots.pin_roots(&[obj]);
+    let d = pyre_interpreter::baseobjspace::getdict_native(_roots.get(obj_slot));
     if d.is_null() {
         return Err(pyre_interpreter::PyError::type_error(
             "ctypes instance has no instance dict",
         ));
     }
+    let d_slot = _roots.pin_roots(&[d]);
     unsafe {
-        pyre_object::w_dict_setitem_str(
-            d,
-            CDATA_BUFFER_KEY,
-            pyre_object::gc_roots::shadow_stack_get(ba_slot),
-        );
+        pyre_object::w_dict_setitem_str(_roots.get(d_slot), CDATA_BUFFER_KEY, _roots.get(ba_slot));
     }
-    Ok(obj)
+    Ok(_roots.get(obj_slot))
 }
 
 pub(super) fn ctype_size_of(mut cls: PyObjectRef) -> Option<usize> {
@@ -1483,61 +1485,42 @@ pub(super) fn make_subview(
     field_offset: usize,
     size: usize,
 ) -> PyObjectRef {
-    // The fresh instance is reachable only from this frame, so it is pinned for
-    // its lifetime; it does not move, so its word is never re-read.  An instance
-    // dictionary does move, and every store below allocates, so that is pinned
-    // and read back at each store.  Each value is built into a local first: call
-    // arguments evaluate left to right, so an inline allocating value would
-    // consume a pre-move dictionary word.  `parent` is the caller's word for an
-    // object this function does not construct, so it is pinned and read back at
-    // each use for the same reason the dictionary is.
+    // `w_instance_new` births a nursery instance (`allocate_instance`).
+    // `w_int_new` / `w_dict_setitem_str` collect after that pin, so the
+    // instance word is re-read from its slot (`framework.py`
+    // `get_livevars_for_roots` / `pop_roots`).  PyPy `_CDataMeta._CData_output`
+    // keeps `res` live across the `_buffer` / `_base` / `_index` stores the
+    // same way.  An instance dictionary does move, and every store below
+    // allocates, so that is pinned and read back at each store.  Each value is
+    // built into a local first: call arguments evaluate left to right, so an
+    // inline allocating value would consume a pre-move dictionary word.
+    // `parent` is the caller's word for an object this function does not
+    // construct, so it is pinned and read back at each use for the same reason
+    // the dictionary is.
     let _roots = pyre_object::gc_roots::push_roots();
-    let parent_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(parent);
-    let inst = pyre_object::w_instance_new(proto);
-    let inst = pyre_object::gc_roots::pin_root(inst);
-    let d = pyre_interpreter::baseobjspace::getdict_native(inst);
+    let parent_slot = _roots.pin_roots(&[parent, proto]);
+    let inst = pyre_object::w_instance_new(_roots.get(parent_slot + 1));
+    let inst_slot = _roots.pin_roots(&[inst]);
+    let d = pyre_interpreter::baseobjspace::getdict_native(_roots.get(inst_slot));
     if d.is_null() {
-        return inst;
+        return _roots.get(inst_slot);
     }
-    let _ = pyre_object::gc_roots::pin_root(d);
-    let d_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let d_slot = _roots.pin_roots(&[d]);
     unsafe {
-        if let Some(ba) = cdata_buffer(pyre_object::gc_roots::shadow_stack_get(parent_slot)) {
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(d_slot),
-                CDATA_BUFFER_KEY,
-                ba,
-            );
-            let w_offset = pyre_object::w_int_new(
-                (boff(pyre_object::gc_roots::shadow_stack_get(parent_slot)) + field_offset) as i64,
-            );
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(d_slot),
-                BOFF_KEY,
-                w_offset,
-            );
-        } else if let Some(addr) = baddr(pyre_object::gc_roots::shadow_stack_get(parent_slot)) {
+        if let Some(ba) = cdata_buffer(_roots.get(parent_slot)) {
+            pyre_object::w_dict_setitem_str(_roots.get(d_slot), CDATA_BUFFER_KEY, ba);
+            let w_offset =
+                pyre_object::w_int_new((boff(_roots.get(parent_slot)) + field_offset) as i64);
+            pyre_object::w_dict_setitem_str(_roots.get(d_slot), BOFF_KEY, w_offset);
+        } else if let Some(addr) = baddr(_roots.get(parent_slot)) {
             let w_address = pyre_object::w_int_new((addr + field_offset) as i64);
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(d_slot),
-                BADDR_KEY,
-                w_address,
-            );
+            pyre_object::w_dict_setitem_str(_roots.get(d_slot), BADDR_KEY, w_address);
         }
         let w_size = pyre_object::w_int_new(size as i64);
-        pyre_object::w_dict_setitem_str(
-            pyre_object::gc_roots::shadow_stack_get(d_slot),
-            BSZ_KEY,
-            w_size,
-        );
-        pyre_object::w_dict_setitem_str(
-            pyre_object::gc_roots::shadow_stack_get(d_slot),
-            BBASE_KEY,
-            pyre_object::gc_roots::shadow_stack_get(parent_slot),
-        );
+        pyre_object::w_dict_setitem_str(_roots.get(d_slot), BSZ_KEY, w_size);
+        pyre_object::w_dict_setitem_str(_roots.get(d_slot), BBASE_KEY, _roots.get(parent_slot));
     }
-    inst
+    _roots.get(inst_slot)
 }
 
 pub(super) fn make_indexed_subview(
@@ -1550,22 +1533,20 @@ pub(super) fn make_indexed_subview(
     let view = make_subview(proto, parent, field_offset, size);
     // `make_subview` dropped its own root bracket on the way out, so the view is
     // reachable only from this frame again across the lookup and the store.
+    // `w_int_new` collects, so the view is re-read from its slot (`framework.py`
+    // `pop_roots`); PyPy `_CDataMeta._CData_output` keeps `res` live across the
+    // `_index` store the same way.
     let _roots = pyre_object::gc_roots::push_roots();
-    let view = pyre_object::gc_roots::pin_root(view);
-    let d = pyre_interpreter::baseobjspace::getdict_native(view);
+    let view_slot = _roots.pin_roots(&[view]);
+    let d = pyre_interpreter::baseobjspace::getdict_native(_roots.get(view_slot));
     if !d.is_null() {
-        let _ = pyre_object::gc_roots::pin_root(d);
-        let d_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let d_slot = _roots.pin_roots(&[d]);
         let w_index = pyre_object::w_int_new(index as i64);
         unsafe {
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(d_slot),
-                BINDEX_KEY,
-                w_index,
-            );
+            pyre_object::w_dict_setitem_str(_roots.get(d_slot), BINDEX_KEY, w_index);
         }
     }
-    view
+    _roots.get(view_slot)
 }
 
 /// An `address`-backed instance of `proto` viewing `size` bytes of external
@@ -1578,44 +1559,34 @@ pub(super) fn make_at_address(
     size: usize,
     base: PyObjectRef,
 ) -> PyObjectRef {
-    // The fresh instance is reachable only from this frame across the lookup and
-    // the stores below; it does not move, so one pin covers it.  `base` is the
-    // caller's word for an arbitrary object — `in_dll` forwards its library
-    // argument, which can be a bound method — so it is pinned and read back at
-    // the store, past the dictionary the lookup allocates.
+    // `w_instance_new` births a nursery instance (`allocate_instance`).
+    // `w_int_new` / `w_dict_setitem_str` collect after that pin, so the
+    // instance word is re-read from its slot (`framework.py`
+    // `get_livevars_for_roots` / `pop_roots`).  PyPy `cdata_from_address` plus
+    // `_Pointer.getcontents` keep `instance` live across the `_buffer` /
+    // `_base` stores the same way.  `base` is the caller's word for an
+    // arbitrary object — `in_dll` forwards its library argument, which can be
+    // a bound method — so it is pinned and read back at the store, past the
+    // dictionary the lookup allocates.
     let _roots = pyre_object::gc_roots::push_roots();
-    let base_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(base);
-    let inst = pyre_object::w_instance_new(proto);
-    let inst = pyre_object::gc_roots::pin_root(inst);
-    let d = pyre_interpreter::baseobjspace::getdict_native(inst);
+    let base_slot = _roots.pin_roots(&[base, proto]);
+    let inst = pyre_object::w_instance_new(_roots.get(base_slot + 1));
+    let inst_slot = _roots.pin_roots(&[inst]);
+    let d = pyre_interpreter::baseobjspace::getdict_native(_roots.get(inst_slot));
     if !d.is_null() {
-        let _ = pyre_object::gc_roots::pin_root(d);
-        let d_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let d_slot = _roots.pin_roots(&[d]);
         unsafe {
             let w_address = pyre_object::w_int_new(address as i64);
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(d_slot),
-                BADDR_KEY,
-                w_address,
-            );
+            pyre_object::w_dict_setitem_str(_roots.get(d_slot), BADDR_KEY, w_address);
             let w_size = pyre_object::w_int_new(size as i64);
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(d_slot),
-                BSZ_KEY,
-                w_size,
-            );
-            let base = pyre_object::gc_roots::shadow_stack_get(base_slot);
+            pyre_object::w_dict_setitem_str(_roots.get(d_slot), BSZ_KEY, w_size);
+            let base = _roots.get(base_slot);
             if !base.is_null() && !pyre_object::is_none(base) {
-                pyre_object::w_dict_setitem_str(
-                    pyre_object::gc_roots::shadow_stack_get(d_slot),
-                    BBASE_KEY,
-                    base,
-                );
+                pyre_object::w_dict_setitem_str(_roots.get(d_slot), BBASE_KEY, base);
             }
         }
     }
-    inst
+    _roots.get(inst_slot)
 }
 
 /// The object a field or item write has to retain for the bytes it stored.

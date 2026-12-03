@@ -2506,14 +2506,22 @@ fn array_type_from_ctype(elem: PyObjectRef, n: usize) -> PyResult {
             ns_roots.get(w_length_slot),
         );
     }
-    let bases = ns_roots.pin_root(pyre_object::w_tuple_new(vec![array_type()]));
-    let w_name = ns_roots.pin_root(pyre_object::w_str_new_managed(&name));
+    let bases_slot = ns_roots.pin_roots(&[pyre_object::w_tuple_new(vec![array_type()])]);
+    let w_name_slot = ns_roots.pin_roots(&[pyre_object::w_str_new_managed(&name)]);
     let new_cls = pyre_interpreter::call::type_call_instantiate(
         pycarraytype_type(),
-        &[w_name, bases, ns_roots.get(ns_slot)],
+        &[
+            ns_roots.get(w_name_slot),
+            ns_roots.get(bases_slot),
+            ns_roots.get(ns_slot),
+        ],
     )?;
-    unsafe { pyre_object::w_dict_setitem(roots.get(cache_slot), n as i64, new_cls) };
-    Ok(new_cls)
+    let cls_slot = ns_roots.pin_roots(&[new_cls]);
+    // `type_call_instantiate` / `w_dict_setitem` collect (`framework.py
+    // gct_direct_call`); the cache store and the returned class are
+    // `pop_roots`.
+    unsafe { pyre_object::w_dict_setitem(roots.get(cache_slot), n as i64, ns_roots.get(cls_slot)) };
+    Ok(ns_roots.get(cls_slot))
 }
 
 /// Resolved array-instance metadata.
@@ -2557,15 +2565,14 @@ fn array_new(args: &[PyObjectRef]) -> PyResult {
             "ctypes instance has no dict",
         ));
     }
-    // The instance `dict` moves under the buffer allocation; `obj` does not
-    // move and takes one pin for liveness.
+    // The instance and its dict are nursery-born; `w_bytearray_new` and
+    // the dict store collect (`framework.py gct_direct_call`).
     let roots = pyre_object::gc_roots::push_roots();
-    let obj = roots.pin_root(obj);
-    let d_slot = roots.base() + 1;
-    let _ = roots.pin_root(d);
+    let obj_slot = roots.pin_roots(&[obj, d]);
+    let d_slot = obj_slot + 1;
     let buffer = pyre_object::w_bytearray_new(size);
     unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), "_b_", buffer) };
-    Ok(obj)
+    Ok(roots.get(obj_slot))
 }
 
 fn array_init(args: &[PyObjectRef]) -> PyResult {

@@ -100,6 +100,43 @@ pub fn gc_alloc_young_storage_box<T: 'static>(value: T, tid: u32) -> *mut T {
     crate::lltype::malloc_raw(value)
 }
 
+/// [`gc_alloc_storage_box`] born in the nursery: `malloc_fixedsize`
+/// (`incminimark.py`).
+///
+/// The box is a no-collect nursery bump via [`crate::gc_hook::try_gc_alloc`].
+/// It can move at the next minor collection; the caller owes every live
+/// handle a root across a later collecting call and reloads it afterwards.
+/// A nursery-full request may spill old-gen; the barrier after the payload
+/// write covers that placement. Same tid-0 / no-hook
+/// [`crate::lltype::malloc_raw`] fallback and failed-request abort as
+/// [`gc_alloc_storage_box`].
+// `specialize:argtype(0)` (`specialize.py` `specialize_argtype`) gives each
+// payload shape its own residual graph, matching [`gc_alloc_storage_box`].
+#[majit_macros::specialize_argtype(0)]
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub fn gc_alloc_nursery_storage_box<T: 'static>(value: T, tid: u32) -> *mut T {
+    if tid != 0 {
+        let raw = crate::gc_hook::GcAllocOutcome::from_hook(crate::gc_hook::try_gc_alloc(
+            tid,
+            std::mem::size_of::<T>(),
+        ))
+        .allocated_or_raise()
+        .unwrap_or(core::ptr::null_mut());
+        if !raw.is_null() {
+            unsafe {
+                std::ptr::write(raw as *mut T, value);
+            }
+            crate::gc_hook::try_gc_write_barrier_managed(raw);
+            return raw as *mut T;
+        }
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            crate::gc_hook::gc_alloc_failed(std::mem::size_of::<T>());
+        }
+    }
+    crate::lltype::malloc_raw(value)
+}
+
 /// GC-sweep destructor for a storage box built by
 /// [`gc_alloc_storage_box::<T>`].
 ///

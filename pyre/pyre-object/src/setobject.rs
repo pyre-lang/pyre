@@ -1593,7 +1593,7 @@ where
 
 /// `get_storage_copy` — `erase(d.copy())`.
 ///
-/// `RDict::clone` reaches `_ll_malloc_entries` / `alloc_entries`, a
+/// `RDict::clone_rooted` reaches `_ll_malloc_entries` / `alloc_entries`, a
 /// collection point. `src` and `dst` are nursery set objects; pin both
 /// before the clone and write through the reloaded `dst`.
 unsafe fn unwrapped_copy_storage<S>(strategy: &S, src: PyObjectRef, dst: PyObjectRef)
@@ -1605,8 +1605,8 @@ where
     let dst_slot = crate::gc_roots::pin_roots(&[dst, src]);
     let src_slot = dst_slot + 1;
     let src = crate::gc_roots::shadow_stack_get(src_slot);
-    let copied = unsafe { (*strategy.storage_ptr(&*(src as *const W_SetObject))).clone() };
-    // `RDict::clone` is `ll_dict_copy` and has no error channel; a failed
+    let copied = unsafe { (*strategy.storage_ptr(&*(src as *const W_SetObject))).clone_rooted() };
+    // `RDict::clone_rooted` is `ll_dict_copy` and has no error channel; a failed
     // entries/index allocation leaves an empty table and the pending flag.
     // Drop that table unboxed so the destination keeps its prior storage.
     if crate::gc_hook::gc_alloc_failed_pending() {
@@ -1969,10 +1969,10 @@ unsafe fn unwrapped_walk_gc_refs<S>(
     }
     let entries = unsafe { &mut *strategy.storage_ptr(set) };
     if strategy.key_is_gc_ref() {
+        visitor(entries.entries_slot() as *mut PyObjectRef);
         for (key, _) in entries.iter_mut_for_trace() {
             unsafe { strategy.trace_key(key, visitor) };
         }
-        visitor(entries.entries_slot() as *mut PyObjectRef);
     }
     entries.visit_indexes(&mut |slot| visitor(slot as *mut PyObjectRef));
 }
@@ -3526,14 +3526,14 @@ pub unsafe fn w_set_popitem(mut obj: PyObjectRef) -> Option<PyObjectRef> {
 /// what makes the operand's elements reach the new set without handing them
 /// to a user `__hash__` (or `__eq__`) a second time.
 ///
-/// `RDict::clone` allocates a young `DICTENTRYARRAY` (`_ll_malloc_entries` /
+/// `RDict::clone_rooted` allocates a young `DICTENTRYARRAY` (`_ll_malloc_entries` /
 /// `alloc_entries`), which is a collection point. `src` and `dst` are
 /// nursery-born set objects, so they live on the shadow stack across that
 /// malloc and `get_storage_copy` writes through the reloaded `dst`.
 ///
 /// `#[dont_look_inside]` (`@jit.dont_look_inside`, `rlib/jit.py`), the
 /// `w_set_new` twin: cloning `src`'s `SetItemsStorage` (`RDict<ObjectKey,
-/// ()>`) and boxing it into `d.sstorage` is a foreign `RDict::clone` +
+/// ()>`) and boxing it into `d.sstorage` is a foreign `RDict::clone_rooted` +
 /// storage-box write. Tracing into it carries that host container op into the
 /// caller and unifies the `sstorage` field as `Instance(RDict)`; residualising
 /// the whole assignment keeps the box off the trace, modelling it as a void
@@ -4605,15 +4605,15 @@ impl SetStrategy for ObjectSetStrategy {
         let dst_slot = crate::gc_roots::pin_roots(&[dst, src]);
         let src_slot = dst_slot + 1;
         let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let copied = (*object_set_storage_ptr(&*(src as *const W_SetObject))).clone();
-        // `RDict::clone` is `ll_dict_copy` and has no error channel; a failed
+        let copied = (*object_set_storage_ptr(&*(src as *const W_SetObject))).clone_rooted();
+        // `RDict::clone_rooted` is `ll_dict_copy` and has no error channel; a failed
         // entries/index allocation leaves an empty table and the pending flag.
         // Drop that table unboxed so the destination keeps its prior storage.
         if crate::gc_hook::gc_alloc_failed_pending() {
             return;
         }
         // `gc_alloc_storage_box` is a stable allocation and never collects.
-        // `RDict::clone` above already did: write into the forwarded `dst`.
+        // `RDict::clone_rooted` above already did: write into the forwarded `dst`.
         let dst = crate::gc_roots::shadow_stack_get(dst_slot);
         {
             let d = &mut *(dst as *mut W_SetObject);
@@ -4760,12 +4760,12 @@ impl SetStrategy for ObjectSetStrategy {
             return;
         }
         let entries = &mut *object_set_storage_ptr(set);
+        visitor(entries.entries_slot() as *mut PyObjectRef);
         for (key, _) in entries.iter_mut_for_trace() {
             let key_ptr = key as *const crate::dictmultiobject::ObjectKey
                 as *mut crate::dictmultiobject::ObjectKey;
             visitor(std::ptr::addr_of_mut!((*key_ptr).0) as *mut PyObjectRef);
         }
-        visitor(entries.entries_slot() as *mut PyObjectRef);
         entries.visit_indexes(&mut |slot| visitor(slot as *mut PyObjectRef));
     }
 }

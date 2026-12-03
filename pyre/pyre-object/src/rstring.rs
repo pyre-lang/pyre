@@ -573,15 +573,33 @@ impl StringBuilder {
     #[inline]
     #[majit_macros::not_rpython]
     pub fn append(&mut self, s: *mut UnicodeValueStorage) {
-        rbuilder_runtime::ll_append(self.0, s as i64);
+        // `not_rpython`: the JIT residualises this body, so the pin is not a
+        // loop residual. `ll_append` may grow with a no-collect nursery STR
+        // (`bh_alloc_lowlevel_string`); the builder can move at the next
+        // minor collection, so reload the handle after.
+        let _roots = crate::gc_roots::push_roots();
+        let base =
+            crate::gc_roots::pin_roots(&[self.0 as crate::PyObjectRef, s as crate::PyObjectRef]);
+        rbuilder_runtime::ll_append(
+            crate::gc_roots::shadow_stack_get(base) as i64,
+            crate::gc_roots::shadow_stack_get(base + 1) as i64,
+        );
+        self.0 = crate::gc_roots::shadow_stack_get(base) as i64;
     }
 
     /// `StringBuilder.build()` — the rstr `STR` payload.
     #[inline]
     #[majit_macros::not_rpython]
     pub fn build(&mut self) -> *mut UnicodeValueStorage {
-        rbuilder_runtime::ll_build(self.0, rbuilder_runtime::STR_ITEM_SIZE)
-            as *mut UnicodeValueStorage
+        let _roots = crate::gc_roots::push_roots();
+        let slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(self.0 as crate::PyObjectRef);
+        let result = rbuilder_runtime::ll_build(
+            crate::gc_roots::shadow_stack_get(slot) as i64,
+            rbuilder_runtime::STR_ITEM_SIZE,
+        );
+        self.0 = crate::gc_roots::shadow_stack_get(slot) as i64;
+        result as *mut UnicodeValueStorage
     }
 }
 

@@ -352,16 +352,25 @@ impl DictStrategy for KwargsDictStrategy {
         w_key: PyObjectRef,
         w_default: PyObjectRef,
     ) -> PyObjectRef {
+        let roots = crate::gc_roots::push_roots();
+        let base = roots.publish(&[w_dict, w_key, w_default]);
         if Self::is_correct_type(w_key) {
-            let w_result = self.getitem(w_dict, w_key);
+            let w_result = self.getitem(roots.get(base), roots.get(base + 1));
             if !w_result.is_null() {
                 return w_result;
             }
-            self.setitem(w_dict, w_key, w_default);
-            return w_default;
+            self.setitem(roots.get(base), roots.get(base + 1), roots.get(base + 2));
+            // `kwargsdict.py KwargsDictStrategy.setdefault` `return w_default`
+            // after `setitem`; `setitem` is a collecting malloc, so the
+            // default is `pop_roots` (`framework.py`).
+            return roots.get(base + 2);
         }
-        self.switch_to_object_strategy(w_dict);
-        crate::dictmultiobject::w_dict_get_strategy(w_dict).setdefault(w_dict, w_key, w_default)
+        self.switch_to_object_strategy(roots.get(base));
+        crate::dictmultiobject::w_dict_get_strategy(roots.get(base)).setdefault(
+            roots.get(base),
+            roots.get(base + 1),
+            roots.get(base + 2),
+        )
     }
 
     /// `kwargsdict.py setitem` — `is_correct_type` → `setitem_correct` /

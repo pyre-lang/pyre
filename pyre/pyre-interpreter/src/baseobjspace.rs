@@ -4494,11 +4494,12 @@ pub(crate) fn seq_iter_setstate_method(args: &[PyObjectRef]) -> PyResult {
             let length = pyre_object::unicodeobject::w_str_len(seq) as i64;
             index = index.min(length);
             pyre_object::w_fast_unicode_iter_set_index(w_iter, cursor_from_i64(index)?);
-            pyre_object::with_roots!(w_iter, seq => {
-                let byteindex =
-                    pyre_object::unicodeobject::w_str_index_to_byte(seq, index as usize);
-                pyre_object::w_fast_unicode_iter_set_byteindex(w_iter, byteindex);
+            // `_index_to_byte` may allocate `UTF8_INDEX_STORAGE`; write the
+            // byte cursor on the iterator reloaded after that malloc.
+            let byteindex = pyre_object::with_roots!(w_iter, seq => {
+                pyre_object::unicodeobject::w_str_index_to_byte(seq, index as usize)
             });
+            pyre_object::w_fast_unicode_iter_set_byteindex(w_iter, byteindex);
             return Ok(w_none());
         }
         if is_string_iter(w_iter) {
@@ -4548,17 +4549,18 @@ pub(crate) fn seq_iter_setstate_method(args: &[PyObjectRef]) -> PyResult {
 /// `iterobject.c iter_len` at v3.15.0 (`_PyObject_HasLen` → `Py_RETURN_NOTIMPLEMENTED`).
 pub(crate) fn seq_iter_length_hint_method(args: &[PyObjectRef]) -> PyResult {
     unsafe {
-        let (seq, index) = if pyre_object::iterobject::is_str_iter(args[0]) {
+        let mut w_iter = args[0];
+        let (mut seq, index) = if pyre_object::iterobject::is_str_iter(w_iter) {
             (
-                pyre_object::w_fast_unicode_iter_seq(args[0]),
-                pyre_object::w_fast_unicode_iter_index(args[0]),
+                pyre_object::w_fast_unicode_iter_seq(w_iter),
+                pyre_object::w_fast_unicode_iter_index(w_iter),
             )
-        } else if is_string_iter(args[0]) {
-            (w_string_iter_seq(args[0]), w_string_iter_index(args[0]))
+        } else if is_string_iter(w_iter) {
+            (w_string_iter_seq(w_iter), w_string_iter_index(w_iter))
         } else {
             (
-                pyre_object::w_seq_iter_seq(args[0]),
-                pyre_object::w_seq_iter_index(args[0]),
+                pyre_object::w_seq_iter_seq(w_iter),
+                pyre_object::w_seq_iter_index(w_iter),
             )
         };
         // A negative cursor is `bytearray_iterator`'s exhausted sentinel; it
@@ -4566,12 +4568,15 @@ pub(crate) fn seq_iter_length_hint_method(args: &[PyObjectRef]) -> PyResult {
         if seq.is_null() || index < 0 {
             return Ok(w_int_new(0));
         }
-        if is_instance(seq) && lookup(seq, "__len__").is_none() {
-            return Ok(pyre_object::special::w_not_implemented());
+        // `lookup` / `len_w` can collect; pin the nursery-born iterator
+        // (`malloc_fixedsize`) before either call.
+        if is_instance(seq) {
+            let found = pyre_object::with_roots!(w_iter, seq => lookup(seq, "__len__"));
+            if found.is_none() {
+                return Ok(pyre_object::special::w_not_implemented());
+            }
         }
-        // `args` is the gateway's native copy; `len_w` can run `__len__`.
-        let mut w_iter = args[0];
-        let length = pyre_object::with_roots!(w_iter => len_w(seq))?;
+        let length = pyre_object::with_roots!(w_iter, seq => len_w(seq))?;
         let index = if pyre_object::iterobject::is_str_iter(w_iter) {
             pyre_object::w_fast_unicode_iter_index(w_iter)
         } else if is_string_iter(w_iter) {
@@ -19809,8 +19814,12 @@ pub fn iter(obj: PyObjectRef) -> PyResult {
         }
         // `range` sequence → a `rangeiterator` (machine-int, JIT) when the
         // bounds fit a word, else a `longrange_iterator`.
+        // `W_Range` is nursery (`malloc_typed_managed`); reload the receiver
+        // the list/tuple arms do (`framework.py` `pop_roots`).
         if pyre_object::is_w_range(obj) {
-            return Ok(pyre_object::w_range_iter(obj));
+            return Ok(pyre_object::w_range_iter(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            ));
         }
         // `functional.py W_AbstractRangeIterator.descr_iter` — `return self`.
         if is_range_iter(obj) || pyre_object::is_long_range_iter(obj) {
@@ -20591,32 +20600,56 @@ unsafe fn zip_two_tuple_fast_pyresult(zip_obj: PyObjectRef) -> Option<PyResult> 
 /// through an empty `String`, and that constructor does not record, so the
 /// miss path would fall back to a residual `jit_next`.
 unsafe fn list_iter_descr_next(obj: PyObjectRef) -> PyObjectRef {
-    let seq = pyre_object::w_list_iter_seq(obj);
-    if seq.is_null() {
-        return PY_NULL;
-    }
-    let index = pyre_object::w_list_iter_index(obj);
-    // `gil.py` `GILThreadLocals.gil_ready` (`_immutable_fields_ =
-    // ['gil_ready?']`). While that word is still 0 the process has no
-    // other thread (`setup_threads` publishes it before `spawn`), so the
-    // stripe lock stays out of the step. Publication fails the guard and
-    // the retrace takes `list_iter_descr_next_locked`.
-    let ready = pyre_object::gil_ready::gil_ready_word();
-    if ready != 0 {
-        if index < 0 {
-            return PY_NULL;
+    // `w_list_iter_item` boxes (`w_int_new` / `w_float_new` / bytes / str)
+    // and that malloc can collect. The iterator is born in the nursery
+    // (`malloc_fixedsize`), so re-read it after the item fetch.
+    // One RootScope so the body stays depth-neutral
+    // (`is_stack_depth_neutral_fn`), matching `tuple_iter_descr_next`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+
+    {
+        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        let seq = pyre_object::w_list_iter_seq(obj);
+        if seq.is_null() {
+            PY_NULL
+        } else {
+            let index = pyre_object::w_list_iter_index(obj);
+            // `gil.py` `GILThreadLocals.gil_ready` (`_immutable_fields_ =
+            // ['gil_ready?']`). While that word is still 0 the process has no
+            // other thread (`setup_threads` publishes it before `spawn`), so the
+            // stripe lock stays out of the step. Publication fails the guard and
+            // the retrace takes `list_iter_descr_next_locked`.
+            let ready = pyre_object::gil_ready::gil_ready_word();
+            if ready != 0 {
+                if index < 0 {
+                    PY_NULL
+                } else {
+                    list_iter_descr_next_locked(
+                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        seq,
+                        index,
+                    )
+                }
+            } else {
+                let item = pyre_object::w_list_iter_item(seq, pyre_object::seq_index_to_i64(index));
+                if item.is_null() {
+                    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                        PY_NULL
+                    } else {
+                        list_iter_stop(pyre_object::gc_roots::shadow_stack_get(obj_slot), index)
+                    }
+                } else {
+                    pyre_object::w_list_iter_set_index(
+                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        index + 1,
+                    );
+                    item
+                }
+            }
         }
-        return list_iter_descr_next_locked(obj, seq, index);
     }
-    let item = pyre_object::w_list_iter_item(seq, pyre_object::seq_index_to_i64(index));
-    if item.is_null() {
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return PY_NULL;
-        }
-        return list_iter_stop(obj, index);
-    }
-    pyre_object::w_list_iter_set_index(obj, index + 1);
-    item
 }
 
 /// Negative `__setstate__` cursor: null, and the source stays. Any other
@@ -20904,7 +20937,22 @@ pub(crate) fn seq_iter_descr_next(obj: PyObjectRef) -> PyResult {
             (*p).seq = std::ptr::null_mut();
             return Err(PyError::stop_iteration());
         } else if is_tuple(seq) {
-            pyre_object::w_tuple_getitem(seq, pyre_object::seq_index_to_i64(idx))
+            // Specialised `Cls_ii` / `Cls_ff` wrap through `w_int_new` /
+            // `w_float_new`. Advance the cursor on the reloaded iterator.
+            let _roots = pyre_object::gc_roots::push_roots();
+            let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, seq]);
+            let got = pyre_object::w_tuple_getitem(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot + 1),
+                pyre_object::seq_index_to_i64(idx),
+            );
+            let p = pyre_object::gc_roots::shadow_stack_get(obj_slot)
+                as *mut pyre_object::W_SeqIterObject;
+            if let Some(v) = got {
+                (*p).index += 1;
+                return Ok(v);
+            }
+            (*p).seq = std::ptr::null_mut();
+            return Err(PyError::stop_iteration());
         } else if pyre_object::is_generic_alias(seq) {
             if idx == 0 {
                 let _roots = pyre_object::gc_roots::push_roots();

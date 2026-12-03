@@ -14,6 +14,8 @@
 # affected. (A non-empty nested-list element `[[i] …]` is intentionally omitted:
 # it declines to the interpreter until the fold threads the inner list's backing
 # block into guard-exit resume data.)
+# Each comprehension is warmed at n=32 for 250 calls (cheap ones first) so the
+# 200-tick guard window cannot straddle a 32-minor JitCounter decay.
 
 
 def tuple_comp(n):
@@ -41,6 +43,30 @@ def int_comp(n):
 
 
 def main():
+    k = 0
+    while k < 250:
+        int_comp(32)
+        k += 1
+    k = 0
+    while k < 250:
+        none_comp(32)
+        k += 1
+    k = 0
+    while k < 250:
+        str_comp(32)
+        k += 1
+    k = 0
+    while k < 250:
+        tuple_comp(32)
+        k += 1
+    k = 0
+    while k < 250:
+        fstring_comp(32)
+        k += 1
+    k = 0
+    while k < 250:
+        dict_comp(32)
+        k += 1
     total = 0
     k = 0
     while k < 500:

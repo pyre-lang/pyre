@@ -259,8 +259,14 @@ pub unsafe fn walk_module_value_slot(
         visitor(slot);
         return;
     }
+    // A collector-owned cell is the slot; its `w_value` is traced through
+    // the cell type's offsets (`typeobject.py` `unwrap_cell`). Nursery
+    // membership is the GC-safe owns test: `try_gc_owns_object` can miss a
+    // live cell reentrantly during a minor (`incminimark.py` traces the
+    // cell, not the unwrapped field).
     if !is_mutable_cell(w_value)
         || crate::gc_hook::try_gc_owns_object(w_value as crate::gc_hook::GCREF)
+        || majit_gc::gc_is_nursery_object(w_value as usize)
     {
         visitor(slot);
         return;
@@ -329,12 +335,17 @@ pub unsafe fn write_cell(
         CellWrite::Unchanged => None,
         CellWrite::StoreBare => Some(w_value),
         CellWrite::Replace => {
-            if crate::listobject::is_plain_int1(w_value) {
+            let _roots = crate::gc_roots::push_roots();
+            let value_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(w_value);
+            if crate::listobject::is_plain_int1(crate::gc_roots::shadow_stack_get(value_slot)) {
                 return Some(w_int_mutable_cell_new(crate::listobject::plain_int_w(
-                    w_value,
+                    crate::gc_roots::shadow_stack_get(value_slot),
                 )));
             }
-            Some(w_object_mutable_cell_new(w_value))
+            Some(w_object_mutable_cell_new(
+                crate::gc_roots::shadow_stack_get(value_slot),
+            ))
         }
     }
 }
@@ -628,11 +639,23 @@ pub fn module_dict_entries_insert(
     if let Some(slot) = entries.get_mut(key) {
         return Some(crate::rordereddict::replace_value(slot, w_value));
     }
+    // `module_dict_key_block` is interned or `bh_alloc_str_nofill` (no
+    // collect). Insert can reindex (`alloc_typed_items_block` collects).
+    // Pin the value (a nursery Function on STORE_NAME) and the new key
+    // block and reload both before `insert`.
+    let _roots = crate::gc_roots::push_roots();
+    let value_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_value);
     let block = module_dict_key_block(key);
     if block.is_null() {
         return None;
     }
-    entries.insert(StrKey(block), w_value)
+    let block_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(block as PyObjectRef);
+    entries.insert(
+        StrKey(crate::gc_roots::shadow_stack_get(block_slot) as *mut crate::unicodeobject::Utf8Str),
+        crate::gc_roots::shadow_stack_get(value_slot),
+    )
 }
 
 /// `celldict.py` `self.unerase(w_dict.dstorage)[key] = w_value`.
@@ -760,6 +783,12 @@ fn cache_set_cell(
     cell: Option<PyObjectRef>,
 ) {
     cache.lock().cell = cell;
+}
+
+/// Reload a possibly-moved cell from its shadow-stack slot.
+fn cell_from_shadow_stack(slot: usize) -> Option<PyObjectRef> {
+    let c = crate::gc_roots::shadow_stack_get(slot);
+    if c.is_null() { None } else { Some(c) }
 }
 
 /// `caches_get` plus `cache.cell =` under the registry lock so a
@@ -997,10 +1026,23 @@ impl ModuleDictStrategy {
         if let Some(cache) = cached {
             return cache;
         }
-        let cell = self.getdictvalue_no_unwrapping(w_dict, key);
-        let mut cache = GlobalCache::new(cell);
+        // `getdictvalue_no_unwrapping` copies a possibly-young Function
+        // into this non-GC `GlobalCache`. Pin the cell across the
+        // builtin-cache recursion (`malloc_fixedsize`).
+        let _roots = crate::gc_roots::push_roots();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        let builtin_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_builtin_dict);
+        let cell =
+            self.getdictvalue_no_unwrapping(crate::gc_roots::shadow_stack_get(dict_slot), key);
+        let cell_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(cell.unwrap_or(std::ptr::null_mut()));
+        let mut cache = GlobalCache::new(cell_from_shadow_stack(cell_slot));
+        let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
+        let w_builtin_dict = crate::gc_roots::shadow_stack_get(builtin_slot);
         if !w_builtin_dict.is_null()
-            && cell.is_none()
+            && cell_from_shadow_stack(cell_slot).is_none()
             && !std::ptr::eq(w_dict, w_builtin_dict)
             && unsafe { crate::dictmultiobject::is_module_dict(w_builtin_dict) }
             && !unsafe { crate::dictmultiobject::w_module_dict_is_object_strategy(w_builtin_dict) }
@@ -1021,6 +1063,7 @@ impl ModuleDictStrategy {
                 ));
             }
         }
+        cache.cell = cell_from_shadow_stack(cell_slot);
         let caches = cache_registry.as_mut().unwrap();
         // `celldict.py` `self.caches[key] = cache`. The registry is
         // Box-immortal. `remember_young_pointer` records the prebuilt walk
@@ -1185,13 +1228,32 @@ impl ModuleDictStrategy {
         key: &str,
         w_value: PyObjectRef,
     ) {
+        let cell_was_none = cell.is_none();
+        // `celldict.py write_cell`: in-place IntMutableCell / ObjectMutableCell
+        // stores allocate nothing. The JIT looks inside this function, so a
+        // `pin_root` residual on that arm would land in every STORE_GLOBAL
+        // loop. A nursery Function is StoreBare / Replace; pin it below
+        // before `mutated` / `_ll_malloc_entries`. Compiled loops keep the
+        // Function as a `load_from_gc_table` constant (`rewrite.py`
+        // `remove_constptr`).
         let Some(w_to_store) = crate::with_roots!(w_dict => unsafe { write_cell(cell, w_value) })
         else {
             // In-place cell mutation: storage slot unchanged, version
             // stays valid (matches the JIT-cache-stable fast path).
             return;
         };
+        // `write_cell` returned the original value (`StoreBare`) or a
+        // fresh cell (`Replace`, `malloc_typed_managed`). Pin it before
+        // `mutated` (`VersionTag::fresh`, no-collect nursery birth) and
+        // the dicttable reindex (`alloc_typed_items_block` can collect).
+        let _roots = crate::gc_roots::push_roots();
+        let dict_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_dict);
+        let store_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(w_to_store);
         self.mutated();
+        let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
+        let w_to_store = crate::gc_roots::shadow_stack_get(store_slot);
         unsafe {
             module_dict_storage_set(
                 crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict),
@@ -1202,6 +1264,7 @@ impl ModuleDictStrategy {
         if crate::gc_hook::gc_alloc_failed_pending() {
             return;
         }
+        let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
         // The store lands in `w_dict.dstorage`; an in-place `write_cell`
         // above barriered the cell it wrote instead.
         crate::dictmultiobject::dict_write_barrier(w_dict);
@@ -1209,14 +1272,20 @@ impl ModuleDictStrategy {
         // with the new stored value so subsequent LOAD_GLOBAL through
         // the cache reads the fresh entry without an invalidation
         // round-trip.
-        caches_set_cell(self, key, Some(w_to_store));
+        caches_set_cell(
+            self,
+            key,
+            Some(crate::gc_roots::shadow_stack_get(store_slot)),
+        );
         // A missing key is a structural insert.  Value-only replacement
         // must not bump `keys_version` (`w_dict_bump_keys_version`).
         // Recording `storage.len()` around every `setitem_str` kept two
         // `RDict.num_live_items` reads on the in-place cell store.
-        if cell.is_none() {
+        if cell_was_none {
             unsafe {
-                crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
+                crate::dictmultiobject::w_dict_bump_keys_version(
+                    crate::gc_roots::shadow_stack_get(dict_slot),
+                );
             }
         }
     }
@@ -1668,13 +1737,24 @@ pub unsafe fn remove_cell(w_dict: PyObjectRef, name: &str) {
     if crate::dictmultiobject::w_module_dict_is_object_strategy(w_dict) {
         return;
     }
-    let strategy = crate::dictmultiobject::w_module_dict_module_strategy_mut(w_dict);
-    let Some(w_value) = strategy.getitem_str(w_dict, name) else {
+    let _roots = crate::gc_roots::push_roots();
+    let dict_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_dict);
+    let strategy = crate::dictmultiobject::w_module_dict_module_strategy_mut(
+        crate::gc_roots::shadow_stack_get(dict_slot),
+    );
+    let Some(w_value) = strategy.getitem_str(crate::gc_roots::shadow_stack_get(dict_slot), name)
+    else {
         return;
     };
+    let value_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_value);
     strategy.mutated();
+    let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
+    let w_value = crate::gc_roots::shadow_stack_get(value_slot);
     let storage = crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict);
     module_dict_storage_set(storage, name, w_value);
+    crate::dictmultiobject::dict_write_barrier(crate::gc_roots::shadow_stack_get(dict_slot));
 }
 
 #[cfg(test)]

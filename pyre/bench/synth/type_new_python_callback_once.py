@@ -26,6 +26,15 @@
 # The four counters must equal what an interpreter counts, and the
 # checksums over the caught values, the forced locals and the traceback shape
 # match.
+# decay=0 so a 200-tick guard window cannot straddle a 32-minor JitCounter
+# decay.
+try:
+    import pypyjit
+
+    pypyjit.set_param("decay=0")
+except ImportError:
+    pass
+
 import gc
 import sys
 

@@ -1522,13 +1522,11 @@ unsafe fn integer_to_int_or_float(obj: PyObjectRef) -> bool {
         };
         values.push(encoded);
     }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
     let fresh = IntArray::from_vec(values);
     if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
         return false;
     }
-    list.int_items.install(fresh);
+    install_rooted_int_items(obj_slot, fresh);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
     list.strategy = ListStrategy::IntOrFloat;
@@ -1559,20 +1557,16 @@ unsafe fn float_to_int_or_float(obj: PyObjectRef) -> bool {
         };
         values.push(encoded);
     }
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
     let fresh = IntArray::from_vec(values);
     if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
         return false;
     }
-    list.int_items.install(fresh);
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
+    install_rooted_int_items(obj_slot, fresh);
     let empty_float = FloatArray::from_vec(Vec::new());
     if crate::gc_hook::gc_alloc_failed_pending() && empty_float.block.is_null() {
         return false;
     }
-    list.float_items.install(empty_float);
+    install_rooted_float_items(obj_slot, empty_float);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
     list.strategy = ListStrategy::IntOrFloat;
@@ -1806,16 +1800,12 @@ pub unsafe fn switch_to_object_strategy(list: &mut W_ListObject) -> PyObjectRef 
     // reference is the `items` edge the trace is still skipping — a collection
     // in that window reclaims it and leaves `items` naming reused nursery.
     list.strategy = ListStrategy::Object;
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
     // Object strategy reads none of the typed arrays again, so drop all three
     // to the empty form instead of installing fresh single-slot blocks.  The
     // list is read back from its slot before each `install`, the livevar
     // reload of the rooted list.
-    list.int_items.install(IntArray::empty());
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
-    list.float_items.install(FloatArray::empty());
+    install_rooted_int_items(obj_slot, IntArray::empty());
+    install_rooted_float_items(obj_slot, FloatArray::empty());
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
     list.bytes_items.install(BytesArray::empty());
@@ -1846,13 +1836,9 @@ unsafe fn switch_range_to_integer_strategy(list: &mut W_ListObject) -> PyObjectR
     if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
         return crate::PY_NULL;
     }
-    let fresh_slot = fresh.pin_block();
+    install_rooted_int_items(obj_slot, fresh);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
-    list.int_items.install(fresh);
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
-    list.int_items.reload_block(fresh_slot);
     list.items = std::ptr::null_mut();
     list.strategy = ListStrategy::Integer;
     carry_capacity_on_strategy_switch(obj, old_cap);
@@ -2212,39 +2198,53 @@ pub fn w_list_make_empty() -> PyObjectRef {
 /// (`jtransform.py do_fixed_newlist` / `@jit.oopspec("newlist_clear(count)")`)
 /// then `new_with_vtable` of `W_ListObject`. `build_iterators_from_args`
 /// calls it for `len(args_w)==2`.
+///
+/// The struct literal captured `block` before the collecting header malloc, so
+/// `items` held the pre-move nursery address; `items` is now stored from the
+/// block's root after the malloc (`framework.py` `push_roots`/`pop_roots`).
 #[inline(never)]
-pub fn w_list_new_two(mut a: PyObjectRef, mut b: PyObjectRef) -> PyObjectRef {
-    crate::with_roots!(a, b => {
-        let mut block = unsafe { ll_new_items_array(2) } as PyObjectRef;
-        if block.is_null() {
-            return crate::PY_NULL;
-        }
-        crate::with_roots!(a, b, block => {
-            unsafe {
-                items_block_set_ref(block as *mut ItemsBlock, 0, a);
-            }
-            crate::with_roots!(b, block => {
-                unsafe {
-                    items_block_set_ref(block as *mut ItemsBlock, 1, b);
-                }
-                crate::with_roots!(block => {
-                    crate::lltype::malloc_typed_managed(W_ListObject {
-                        ob_header: PyObject {
-                            ob_type: &LIST_TYPE as *const PyType,
-                            w_class: get_instantiate(&LIST_TYPE),
-                        },
-                        length: AtomicUsize::new(2),
-                        items: block as *mut ItemsBlock,
-                        strategy: ListStrategy::Object,
-                        int_items: IntArray::empty(),
-                        float_items: FloatArray::empty(),
-                        bytes_items: BytesArray::empty(),
-                        ascii_items: UnicodeArray::empty(),
-                    }) as PyObjectRef
-                })
-            })
-        })
-    })
+pub fn w_list_new_two(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
+    let _roots = crate::gc_roots::push_roots();
+    let base = _roots.pin_roots(&[a, b]);
+    let block = unsafe { ll_new_items_array(2) } as PyObjectRef;
+    if block.is_null() {
+        return crate::PY_NULL;
+    }
+    let block_slot = _roots.pin_roots(&[block]);
+    unsafe {
+        items_block_set_ref(
+            crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock,
+            0,
+            _roots.get(base),
+        );
+        items_block_set_ref(
+            crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock,
+            1,
+            _roots.get(base + 1),
+        );
+    }
+    let obj = crate::lltype::malloc_typed_managed(W_ListObject {
+        ob_header: PyObject {
+            ob_type: &LIST_TYPE as *const PyType,
+            w_class: get_instantiate(&LIST_TYPE),
+        },
+        length: AtomicUsize::new(2),
+        items: std::ptr::null_mut(),
+        strategy: ListStrategy::Object,
+        int_items: IntArray::empty(),
+        float_items: FloatArray::empty(),
+        bytes_items: BytesArray::empty(),
+        ascii_items: UnicodeArray::empty(),
+    }) as PyObjectRef;
+    if obj.is_null() {
+        return crate::PY_NULL;
+    }
+    unsafe {
+        (*(obj as *mut W_ListObject)).items =
+            crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
+    }
+    list_write_barrier_impl(obj, true);
+    obj
 }
 
 /// Object-strategy list from a fixed item slice. `rlist.py ll_newlist` /
@@ -2266,8 +2266,7 @@ pub fn w_list_from_object_items(items: &[PyObjectRef]) -> PyObjectRef {
             if block.is_null() {
                 return crate::PY_NULL;
             }
-            let _ = crate::gc_roots::pin_root(block);
-            let block_slot = crate::gc_roots::shadow_stack_len() - 1;
+            let block_slot = _roots.pin_roots(&[block]);
             for i in 0..n {
                 let block = crate::gc_roots::shadow_stack_get(block_slot);
                 let item = crate::gc_roots::shadow_stack_get(items_base + i);
@@ -2275,20 +2274,28 @@ pub fn w_list_from_object_items(items: &[PyObjectRef]) -> PyObjectRef {
                     items_block_set_ref(block as *mut ItemsBlock, i, item);
                 }
             }
-            let block = crate::gc_roots::shadow_stack_get(block_slot);
-            crate::lltype::malloc_typed_managed(W_ListObject {
+            let obj = crate::lltype::malloc_typed_managed(W_ListObject {
                 ob_header: PyObject {
                     ob_type: &LIST_TYPE as *const PyType,
                     w_class: get_instantiate(&LIST_TYPE),
                 },
                 length: AtomicUsize::new(n),
-                items: block as *mut ItemsBlock,
+                items: std::ptr::null_mut(),
                 strategy: ListStrategy::Object,
                 int_items: IntArray::empty(),
                 float_items: FloatArray::empty(),
                 bytes_items: BytesArray::empty(),
                 ascii_items: UnicodeArray::empty(),
-            }) as PyObjectRef
+            }) as PyObjectRef;
+            if obj.is_null() {
+                return crate::PY_NULL;
+            }
+            unsafe {
+                (*(obj as *mut W_ListObject)).items =
+                    crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
+            }
+            list_write_barrier_impl(obj, true);
+            obj
         }
     }
 }
@@ -2555,9 +2562,9 @@ pub unsafe fn w_list_clone_if_size(obj: PyObjectRef) -> Option<PyObjectRef> {
 /// caller must pin it across any further allocation before storing it.
 ///
 /// Each typed block stays a bare Rust local until the caller installs it, so
-/// every one of them is pinned across the allocations that follow it: old-gen
-/// is mark-sweep, and an unrooted block with no heap edge yet is sweepable, not
-/// merely immobile (`IntArray::pin_block`).  The caller owns the `push_roots`
+/// every one of them is pinned across the allocations that follow it: a small
+/// nursery block can move and a large external block still needs liveness
+/// (`IntArray::pin_block`). The caller owns the `push_roots`
 /// scope those pins live in and closes the bracket with
 /// [`ListStorage::reload_typed_blocks`] after its last allocation.
 unsafe fn build_list_storage(items: &[PyObjectRef], strategy: ListStrategy) -> ListStorage {
@@ -2786,11 +2793,15 @@ pub fn w_list_new_with_strategy(items: Vec<PyObjectRef>, strategy: ListStrategy)
     }
     // A nursery header needs no creation barrier. The collecting allocator can
     // spill to old-gen (for example around pinned nursery gaps); only that
-    // placement needs remembering for its young Object-strategy items edge.
-    // Integer/Float blocks are old-gen leaf arrays and need no barrier.
+    // placement needs remembering for any young backing-array edge.
     if matches!(
         strategy,
-        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii
+        ListStrategy::Object
+            | ListStrategy::Integer
+            | ListStrategy::IntOrFloat
+            | ListStrategy::Float
+            | ListStrategy::Bytes
+            | ListStrategy::Ascii
     ) {
         list_write_barrier_impl(raw as PyObjectRef, true);
     }
@@ -2907,7 +2918,12 @@ unsafe fn w_list_from_storage_and_strategy(
     };
     if matches!(
         strategy,
-        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii
+        ListStrategy::Object
+            | ListStrategy::Integer
+            | ListStrategy::IntOrFloat
+            | ListStrategy::Float
+            | ListStrategy::Bytes
+            | ListStrategy::Ascii
     ) {
         list_write_barrier_impl(obj, true);
     }
@@ -3576,6 +3592,9 @@ pub fn ll_list_int_set_len(l: &mut W_ListObject, n: usize) {
 #[majit_macros::oopspec("list.int_set_items(l, items)")]
 pub fn ll_list_int_set_items(l: &mut W_ListObject, items: *mut TypedItemsBlock) {
     l.int_items.block = items;
+    // `l.items = newitems`: the GC transform's remembered-set barrier for a
+    // nursery `GcArray(Signed)` published into a promoted list.
+    crate::gc_hook::try_gc_write_barrier(l as *mut W_ListObject as crate::gc_hook::GCREF);
 }
 
 /// `rlist.py LIST.ll_items` for Integer storage (`l.items`).
@@ -3615,12 +3634,17 @@ pub unsafe fn ll_list_int_resize_hint_really(obj: PyObjectRef, newsize: i64, ove
         debug_assert!(newsize == 0, "negative list length");
         let list = &mut *(obj as *mut W_ListObject);
         let old = ll_list_int_items(list);
+        let old_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let list = &mut *(obj as *mut W_ListObject);
         ll_list_int_set_len(list, 0);
         ll_list_int_set_items(
             list,
             crate::object_array::ll_prebuilt_empty_int_items_block(),
         );
         if !majit_rlib::jit::we_are_jitted() {
+            let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
             crate::object_array::dealloc_typed_items_block(old);
         }
         return;
@@ -3632,16 +3656,22 @@ pub unsafe fn ll_list_int_resize_hint_really(obj: PyObjectRef, newsize: i64, ove
     } else {
         newsize
     };
-    // `newitems = malloc(LIST.items.TO, new_allocated)`: a nursery malloc
-    // that may collect, so `l` is reloaded after it. Nothing between the
-    // malloc and `l.items = newitems` collects, so `newitems` needs no root.
+    // `_ll_list_resize_hint_really`: `items = l.items` then
+    // `newitems = malloc(...)`. Pin `l` and `items` before malloc, pin
+    // `newitems` immediately after; `pin_root` normalizes and can collect.
+    let old = ll_list_int_items(list);
+    let old_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
     let newitems = int_ll_newlist(new_allocated);
     if crate::gc_hook::gc_alloc_failed_pending() && newitems.is_null() {
         return;
     }
+    let new_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(newitems as crate::PyObjectRef);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
-    let old = ll_list_int_items(list);
+    let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
+    let newitems = crate::gc_roots::shadow_stack_get(new_slot) as *mut TypedItemsBlock;
     // `if before_len:` — skip `ll_arraycopy` on the prebuilt empty array.
     if before_len > 0 {
         let p = if (before_len as i64) < newsize {
@@ -3652,19 +3682,14 @@ pub unsafe fn ll_list_int_resize_hint_really(obj: PyObjectRef, newsize: i64, ove
         // `rgc.ll_arraycopy(l.items, newitems, 0, 0, p)`.
         crate::object_array::ll_arraycopy_int_items_block(old, newitems, 0, 0, p as i64);
     }
-    // `l.items = newitems`. gctransform inserts `gc_writebarrier` on that
-    // setfield (`framework.py gct_gc_writebarrier`); the codewriter reads
-    // pre-gctransform graphs, so the JIT never sees it, and
-    // `rewrite.py handle_write_barrier_setfield` emits `COND_CALL_GC_WB` on
-    // the traced store. Spell the interpreter barrier as
-    // `gc_hook::try_gc_write_barrier` on the same `list` pointer the store
-    // uses, immediately before it; `drop_guarded_gc_write_barriers` drops
-    // it when that GC-ref setfield follows.
-    crate::gc_hook::try_gc_write_barrier(list as *mut W_ListObject as crate::gc_hook::GCREF);
+    // Publish before the remembered-set barrier. The rooted owner then
+    // forwards `newitems` in place, and the outgoing array remains live in
+    // `old_slot`.
     ll_list_int_set_items(list, newitems);
     // A block outside the collector's heap (no GC installed) has no other
     // owner to free it; a collector-owned one is left to the collector.
     if !majit_rlib::jit::we_are_jitted() {
+        let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
         crate::object_array::dealloc_typed_items_block(old);
     }
 }
@@ -3790,6 +3815,8 @@ pub fn ll_list_float_set_len(l: &mut W_ListObject, n: usize) {
 #[majit_macros::oopspec("list.float_set_items(l, items)")]
 pub fn ll_list_float_set_items(l: &mut W_ListObject, items: *mut TypedItemsBlock) {
     l.float_items.block = items;
+    // `l.items = newitems`: the `GcArray(Float)` twin of the Integer store.
+    crate::gc_hook::try_gc_write_barrier(l as *mut W_ListObject as crate::gc_hook::GCREF);
 }
 
 /// `rlist.py LIST.ll_items` for Float storage (`l.items`); see
@@ -3823,12 +3850,17 @@ pub unsafe fn ll_list_float_resize_hint_really(obj: PyObjectRef, newsize: i64, o
         debug_assert!(newsize == 0, "negative list length");
         let list = &mut *(obj as *mut W_ListObject);
         let old = ll_list_float_items(list);
+        let old_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        let list = &mut *(obj as *mut W_ListObject);
         ll_list_float_set_len(list, 0);
         ll_list_float_set_items(
             list,
             crate::object_array::ll_prebuilt_empty_float_items_block(),
         );
         if !majit_rlib::jit::we_are_jitted() {
+            let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
             crate::object_array::dealloc_typed_items_block(old);
         }
         return;
@@ -3840,16 +3872,22 @@ pub unsafe fn ll_list_float_resize_hint_really(obj: PyObjectRef, newsize: i64, o
     } else {
         newsize
     };
-    // `newitems = malloc(LIST.items.TO, new_allocated)`: a nursery malloc
-    // that may collect, so `l` is reloaded after it. Nothing between the
-    // malloc and `l.items = newitems` collects, so `newitems` needs no root.
+    // `_ll_list_resize_hint_really`: `items = l.items` then
+    // `newitems = malloc(...)`. Pin `l` and `items` before malloc, pin
+    // `newitems` immediately after; `pin_root` normalizes and can collect.
+    let old = ll_list_float_items(list);
+    let old_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
     let newitems = float_ll_newlist(new_allocated);
     if crate::gc_hook::gc_alloc_failed_pending() && newitems.is_null() {
         return;
     }
+    let new_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(newitems as crate::PyObjectRef);
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let list = &mut *(obj as *mut W_ListObject);
-    let old = ll_list_float_items(list);
+    let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
+    let newitems = crate::gc_roots::shadow_stack_get(new_slot) as *mut FloatItemsBlock;
     // `if before_len:` — skip `ll_arraycopy` on the prebuilt empty array.
     if before_len > 0 {
         let p = if (before_len as i64) < newsize {
@@ -3866,19 +3904,13 @@ pub unsafe fn ll_list_float_resize_hint_really(obj: PyObjectRef, newsize: i64, o
             p as i64,
         );
     }
-    // `l.items = newitems`. gctransform inserts `gc_writebarrier` on that
-    // setfield (`framework.py gct_gc_writebarrier`); the codewriter reads
-    // pre-gctransform graphs, so the JIT never sees it, and
-    // `rewrite.py handle_write_barrier_setfield` emits `COND_CALL_GC_WB` on
-    // the traced store. Spell the interpreter barrier as
-    // `gc_hook::try_gc_write_barrier` on the same `list` pointer the store
-    // uses, immediately before it; `drop_guarded_gc_write_barriers` drops
-    // it when that GC-ref setfield follows.
-    crate::gc_hook::try_gc_write_barrier(list as *mut W_ListObject as crate::gc_hook::GCREF);
+    // See the Integer twin: store first so owner tracing can forward the new
+    // block. The remembered-set barrier is not a collection point.
     ll_list_float_set_items(list, newitems as *mut TypedItemsBlock);
     // A block outside the collector's heap (no GC installed) has no other
     // owner to free it; a collector-owned one is left to the collector.
     if !majit_rlib::jit::we_are_jitted() {
+        let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
         crate::object_array::dealloc_typed_items_block(old);
     }
 }
@@ -5034,14 +5066,7 @@ pub unsafe fn ll_listslice_new_float_list(obj: PyObjectRef, start: usize, n: usi
     if crate::gc_hook::gc_alloc_failed_pending() && items.block.is_null() {
         return crate::PY_NULL;
     }
-    let block_slot = items.pin_block();
-    let mut items = items;
-    items.reload_block(block_slot);
-    let result = crate::gc_roots::shadow_stack_get(result_slot);
-    list_write_barrier(result);
-    let result = crate::gc_roots::shadow_stack_get(result_slot);
-    let list = unsafe { &mut *(result as *mut W_ListObject) };
-    list.float_items.install(items);
+    install_rooted_float_items(result_slot, items);
     crate::gc_roots::shadow_stack_get(result_slot)
 }
 
@@ -5953,12 +5978,12 @@ unsafe fn resize_backing_to(obj: PyObjectRef, root_base: usize, target: usize) -
             let obj = crate::gc_roots::shadow_stack_get(root_base);
             let list = &mut *(obj as *mut W_ListObject);
             if float {
-                list.float_items.block = fresh;
+                ll_list_float_set_items(list, fresh);
                 if target == 0 {
                     list.float_items.set_len(0);
                 }
             } else {
-                list.int_items.block = fresh;
+                ll_list_int_set_items(list, fresh);
                 if target == 0 {
                     list.int_items.set_len(0);
                 }
@@ -6196,11 +6221,14 @@ pub unsafe fn w_list_reserve_for_extend(obj: PyObjectRef, extra: usize) {
                 let state = alloc_sizehint_state(target as i64);
                 if !(crate::gc_hook::gc_alloc_failed_pending() && state.is_null()) {
                     let obj = crate::gc_roots::shadow_stack_get(root_base);
-                    list_write_barrier(obj);
-                    let obj = crate::gc_roots::shadow_stack_get(root_base);
                     let list = &mut *(obj as *mut W_ListObject);
                     list.strategy = ListStrategy::Size;
                     list.items = state as *mut ItemsBlock;
+                    // No call may sit between the nursery allocation and this
+                    // owner store. Once the edge exists, the barrier can wait
+                    // on the GC gate safely: tracing the rooted list forwards
+                    // `items` before the owner enters the remembered set.
+                    list_write_barrier(obj);
                 }
             }
             ListStrategy::Size => {
@@ -7339,12 +7367,17 @@ pub unsafe fn w_list_init_items(obj: PyObjectRef, items: Vec<PyObjectRef>) {
     list.float_items = storage.float_items;
     list.bytes_items = storage.bytes_items;
     list.ascii_items = storage.ascii_items;
-    // Object and Bytes storage both publish a freshly allocated GC block from
-    // an existing list header. Integer/Float blocks are old-generation leaf
-    // arrays and need no remembered-set edge.
+    // Every non-empty storage strategy may publish a nursery GC block into an
+    // existing (possibly promoted) list header. Scalar arrays are leaves, but
+    // their owner edge still needs the remembered set.
     if matches!(
         strategy,
-        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii
+        ListStrategy::Object
+            | ListStrategy::Integer
+            | ListStrategy::IntOrFloat
+            | ListStrategy::Float
+            | ListStrategy::Bytes
+            | ListStrategy::Ascii
     ) {
         list_write_barrier(obj);
     }
@@ -7445,7 +7478,7 @@ pub unsafe fn w_list_switch_to_strategy_for(obj: PyObjectRef, value: PyObjectRef
                 return crate::gc_roots::shadow_stack_get(root_base);
             }
             let obj = crate::gc_roots::shadow_stack_get(root_base);
-            (*(obj as *mut W_ListObject)).int_items.block = fresh;
+            ll_list_int_set_items(&mut *(obj as *mut W_ListObject), fresh);
         }
         ListStrategy::Float => {
             let fresh = crate::object_array::grow_float_items_block(list.float_items.block, 4, 0);
@@ -7453,7 +7486,7 @@ pub unsafe fn w_list_switch_to_strategy_for(obj: PyObjectRef, value: PyObjectRef
                 return crate::gc_roots::shadow_stack_get(root_base);
             }
             let obj = crate::gc_roots::shadow_stack_get(root_base);
-            (*(obj as *mut W_ListObject)).float_items.block = fresh;
+            ll_list_float_set_items(&mut *(obj as *mut W_ListObject), fresh);
         }
         ListStrategy::Object => {
             let _ = W_ListObject::object_resize_capacity(obj, 4);
@@ -8020,15 +8053,136 @@ unsafe fn publish_empty_list_strategy(obj_slot: usize, strategy: ListStrategy) {
     list_write_barrier(obj);
 }
 
+/// Publish a freshly allocated scalar items array into a rooted list.
+///
+/// The allocation that produced `fresh` may have moved the owner, and dropping
+/// the outgoing array inside `install` is another GC operation. Pin the new
+/// block, reload the owner before touching its interior field, reload the block
+/// afterwards, then remember an old owner that now points at a young array.
+unsafe fn install_rooted_int_items(obj_slot: usize, mut fresh: IntArray) {
+    let fresh_slot = fresh.pin_block();
+    fresh.reload_block(fresh_slot);
+    let fresh = std::mem::ManuallyDrop::new(fresh);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &mut *(obj as *mut W_ListObject);
+    let old = list.int_items.block;
+    let old_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &mut *(obj as *mut W_ListObject);
+    list.int_items.block = crate::gc_roots::shadow_stack_get(fresh_slot) as *mut TypedItemsBlock;
+    list.int_items.set_len(fresh.len());
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
+    crate::object_array::dealloc_typed_items_block(old);
+}
+
+/// [`install_rooted_int_items`] for `GcArray(Float)`.
+unsafe fn install_rooted_float_items(obj_slot: usize, mut fresh: FloatArray) {
+    let fresh_slot = fresh.pin_block();
+    fresh.reload_block(fresh_slot);
+    let fresh = std::mem::ManuallyDrop::new(fresh);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &mut *(obj as *mut W_ListObject);
+    let old = list.float_items.block;
+    let old_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &mut *(obj as *mut W_ListObject);
+    list.float_items.block = crate::gc_roots::shadow_stack_get(fresh_slot) as *mut TypedItemsBlock;
+    list.float_items.set_len(fresh.len());
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut TypedItemsBlock;
+    crate::object_array::dealloc_typed_items_block(old);
+}
+
+/// True when `donor` is a view into `receiver`'s storage (including
+/// `list[i:j] = list` where the donor is the receiver itself).
+fn donor_slice_aliases_receiver<T>(receiver: &[T], donor: &[T]) -> bool {
+    if donor.is_empty() || receiver.is_empty() {
+        return false;
+    }
+    let r_start = receiver.as_ptr() as usize;
+    let r_end = r_start + receiver.len() * std::mem::size_of::<T>();
+    let d = donor.as_ptr() as usize;
+    d >= r_start && d < r_end
+}
+
+unsafe fn splice_rooted_int_items(
+    obj_slot: usize,
+    start: usize,
+    remove_count: usize,
+    values: &[i64],
+) -> bool {
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &*(obj as *const W_ListObject);
+    let removed = remove_count.min(list.int_items.len().saturating_sub(start));
+    let new_len = list.int_items.len() - removed + values.len();
+    let must_grow = new_len > list.int_items.heap_capacity();
+    // Grow is `alloc_typed_items_block` (collects); a borrowed donor slice
+    // into a nursery block would go stale. Overlap with the receiver is
+    // `copy_from_slice` UB even without a malloc. Copy only those paths;
+    // `_ll_list_resize_ge` overallocates (`rlist.py`).
+    let owned;
+    let src: &[i64] =
+        if must_grow || donor_slice_aliases_receiver(list.int_items.as_slice(), values) {
+            owned = values.to_vec();
+            &owned
+        } else {
+            values
+        };
+    if must_grow {
+        ll_list_int_resize_hint_really(obj, new_len as i64, true);
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return false;
+        }
+    }
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &mut *(obj as *mut W_ListObject);
+    list.int_items.splice(start, remove_count, src);
+    !crate::gc_hook::gc_alloc_failed_pending()
+}
+
+unsafe fn splice_rooted_float_items(
+    obj_slot: usize,
+    start: usize,
+    remove_count: usize,
+    values: &[f64],
+) -> bool {
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &*(obj as *const W_ListObject);
+    let removed = remove_count.min(list.float_items.len().saturating_sub(start));
+    let new_len = list.float_items.len() - removed + values.len();
+    let must_grow = new_len > list.float_items.heap_capacity();
+    let owned;
+    let src: &[f64] =
+        if must_grow || donor_slice_aliases_receiver(list.float_items.as_slice(), values) {
+            owned = values.to_vec();
+            &owned
+        } else {
+            values
+        };
+    if must_grow {
+        ll_list_float_resize_hint_really(obj, new_len as i64, true);
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return false;
+        }
+    }
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let list = &mut *(obj as *mut W_ListObject);
+    list.float_items.splice(start, remove_count, src);
+    !crate::gc_hook::gc_alloc_failed_pending()
+}
+
 /// Install `IntegerListStrategy` over `EmptyListStrategy` or
 /// `SizeListStrategy`. Returns false when the list already has another
 /// strategy. Caller holds no list lock; this acquires it.
 ///
 /// The block is built and pinned before the stripe. `IntArray::pin_block`
-/// is the bracket for an old-gen block that is not yet stored: a contended
-/// `w_list_lock` parks in `before_external_block`, and mark-sweep reclaims
-/// an unrooted block. Allocation stays outside the lock so a collection
-/// cannot wait on this stripe.
+/// is the bracket for a movable nursery block that is not yet stored: a
+/// contended `w_list_lock` parks in `before_external_block`, where a minor
+/// collection can relocate or reclaim an unrooted block. Allocation stays
+/// outside the lock so a collection cannot wait on this stripe.
 ///
 /// # Safety
 /// `obj` must be a live `W_ListObject`.
@@ -8052,12 +8206,7 @@ pub unsafe fn w_list_install_int_items(obj: PyObjectRef, values: &[i64]) -> bool
     }
     let mut fresh = fresh;
     fresh.reload_block(fresh_slot);
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
-    list.int_items.install(fresh);
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let list = &mut *(obj as *mut W_ListObject);
-    list.int_items.reload_block(fresh_slot);
+    install_rooted_int_items(obj_slot, fresh);
     publish_empty_list_strategy(obj_slot, ListStrategy::Integer);
     // `list_extend_set`: `list_resize` from empty (2 → 8), not
     // `list_preallocate_exact`.
@@ -8317,10 +8466,14 @@ unsafe fn w_list_setslice_inner(
                     for &value in &items {
                         fresh.push(value);
                     }
+                    let obj = crate::gc_roots::shadow_stack_get(root_base);
+                    let list = &mut *(obj as *mut W_ListObject);
                     if drop_size_hint {
                         list.items = std::ptr::null_mut();
                     }
-                    list.int_items.install(fresh);
+                    install_rooted_int_items(root_base, fresh);
+                    let obj = crate::gc_roots::shadow_stack_get(root_base);
+                    let list = &mut *(obj as *mut W_ListObject);
                     list.strategy = ListStrategy::Integer;
                     return Ok(());
                 }
@@ -8333,10 +8486,14 @@ unsafe fn w_list_setslice_inner(
                     for &value in &items {
                         fresh.push(value);
                     }
+                    let obj = crate::gc_roots::shadow_stack_get(root_base);
+                    let list = &mut *(obj as *mut W_ListObject);
                     if drop_size_hint {
                         list.items = std::ptr::null_mut();
                     }
-                    list.int_items.install(fresh);
+                    install_rooted_int_items(root_base, fresh);
+                    let obj = crate::gc_roots::shadow_stack_get(root_base);
+                    let list = &mut *(obj as *mut W_ListObject);
                     list.strategy = ListStrategy::IntOrFloat;
                     return Ok(());
                 }
@@ -8349,10 +8506,14 @@ unsafe fn w_list_setslice_inner(
                     for &value in &items {
                         fresh.push(value);
                     }
+                    let obj = crate::gc_roots::shadow_stack_get(root_base);
+                    let list = &mut *(obj as *mut W_ListObject);
                     if drop_size_hint {
                         list.items = std::ptr::null_mut();
                     }
-                    list.float_items.install(fresh);
+                    install_rooted_float_items(root_base, fresh);
+                    let obj = crate::gc_roots::shadow_stack_get(root_base);
+                    let list = &mut *(obj as *mut W_ListObject);
                     list.strategy = ListStrategy::Float;
                     return Ok(());
                 }
@@ -8443,8 +8604,7 @@ unsafe fn w_list_setslice_inner(
             let donated = range_list_values(other);
             let s = start.min(list.int_items.len());
             let e = end.min(list.int_items.len());
-            list.int_items.splice(s, e - s, &donated);
-            if crate::gc_hook::gc_alloc_failed_pending() {
+            if !splice_rooted_int_items(root_base, s, e - s, &donated) {
                 return Err("MemoryError");
             }
             return Ok(());
@@ -8497,8 +8657,7 @@ unsafe fn w_list_setslice_inner(
             if let Some(converted) = converted {
                 let s = start.min(list.int_items.len());
                 let e = end.min(list.int_items.len());
-                list.int_items.splice(s, e - s, &converted);
-                if crate::gc_hook::gc_alloc_failed_pending() {
+                if !splice_rooted_int_items(root_base, s, e - s, &converted) {
                     return Err("MemoryError");
                 }
                 return Ok(());
@@ -8529,12 +8688,11 @@ unsafe fn w_list_setslice_inner(
                         if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
                             return Err("MemoryError");
                         }
-                        list.int_items.install(fresh);
+                        install_rooted_int_items(root_base, fresh);
                     } else {
                         // RPython AbstractUnwrappedStrategy.setslice mutates
                         // the unerased typed storage directly.
-                        list.int_items.splice(s, e - s, new_items);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
+                        if !splice_rooted_int_items(root_base, s, e - s, new_items) {
                             return Err("MemoryError");
                         }
                     }
@@ -8555,10 +8713,9 @@ unsafe fn w_list_setslice_inner(
                         if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
                             return Err("MemoryError");
                         }
-                        list.int_items.install(fresh);
+                        install_rooted_int_items(root_base, fresh);
                     } else {
-                        list.int_items.splice(s, e - s, new_items);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
+                        if !splice_rooted_int_items(root_base, s, e - s, new_items) {
                             return Err("MemoryError");
                         }
                     }
@@ -8579,12 +8736,11 @@ unsafe fn w_list_setslice_inner(
                         if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
                             return Err("MemoryError");
                         }
-                        list.float_items.install(fresh);
+                        install_rooted_float_items(root_base, fresh);
                     } else {
                         // RPython AbstractUnwrappedStrategy.setslice mutates
                         // the unerased typed storage directly.
-                        list.float_items.splice(s, e - s, new_items);
-                        if crate::gc_hook::gc_alloc_failed_pending() {
+                        if !splice_rooted_float_items(root_base, s, e - s, new_items) {
                             return Err("MemoryError");
                         }
                     }

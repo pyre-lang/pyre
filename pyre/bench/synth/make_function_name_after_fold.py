@@ -4,10 +4,12 @@
 # the `__code__` setter's free-variable error, which reads `Function.name`
 # rather than the wrapped `__name__`. The name must be the code object's
 # `co_name` on compiled iterations and after a collection.
+# decay=0 so the 200-tick assignment-path guard window cannot straddle a
+# 32-minor JitCounter decay.
 try:
     import pypyjit
 
-    pypyjit.set_param("threshold=20,function_threshold=20")
+    pypyjit.set_param("threshold=20,function_threshold=20,decay=0")
 except ImportError:
     pass
 

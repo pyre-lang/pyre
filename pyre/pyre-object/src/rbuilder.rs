@@ -51,7 +51,8 @@ pub fn set_stringbuilder_gc_type_id(id: u32) {
 /// `gc.register_type` registration is visible here. A 0 result is the
 /// pre-publish sentinel: `build_gc` publishes the real tid before any JIT
 /// allocation, so 0 only occurs pre-init or in a unit test, where
-/// `gc_alloc_storage_box` treats it as the documented `malloc_raw` fallback.
+/// `gc_alloc_nursery_storage_box` treats it as the documented `malloc_raw`
+/// fallback.
 #[majit_macros::dont_look_inside]
 pub fn stringbuilder_gc_type_id() -> u32 {
     STRINGBUILDER_GC_TYPE_ID.load(std::sync::atomic::Ordering::Acquire)
@@ -82,7 +83,8 @@ pub fn set_stringpiece_gc_type_id(id: u32) {
 /// `gc.register_type` registration is visible here. A 0 result is the
 /// pre-publish sentinel: `build_gc` publishes the real tid before any JIT
 /// allocation, so 0 only occurs pre-init or in a unit test, where
-/// `gc_alloc_storage_box` treats it as the documented `malloc_raw` fallback.
+/// `gc_alloc_nursery_storage_box` treats it as the documented `malloc_raw`
+/// fallback.
 #[majit_macros::dont_look_inside]
 pub fn stringpiece_gc_type_id() -> u32 {
     STRINGPIECE_GC_TYPE_ID.load(std::sync::atomic::Ordering::Acquire)
@@ -99,9 +101,10 @@ pub fn stringpiece_gc_type_id() -> u32 {
 /// `New{"stringbuilder"}` size descriptor mirrors: current_buf@0, current_pos@8,
 /// current_end@16, total_size@24, extra_pieces@32, size 40.
 // Built via an `alloc_builder` struct literal in the `ll_new` ctor and handed to
-// `gc_alloc_storage_box` (task #48); `current_pos`/`current_end`/`total_size` are
-// then written in place by the ctor/append/grow primitives. The layout slots are
-// load-bearing, so silence the unread-field lints.
+// `gc_alloc_nursery_storage_box` (`malloc_fixedsize`); `current_pos` /
+// `current_end`/`total_size` are then written in place by the ctor/append/grow
+// primitives. The layout slots are load-bearing, so silence the unread-field
+// lints.
 #[repr(C)]
 struct StringBuilderBox {
     current_buf: i64,
@@ -143,7 +146,7 @@ const _: () = assert!(
 /// A bare (no `w_class`) headered GcStruct: `bh_new`/`malloc(STRINGPIECE)`
 /// allocates it; the item size for `buf` is the STR width (1).
 // Built via an `alloc_piece` struct literal in the `ll_grow_by` grow primitive
-// and handed to `gc_alloc_storage_box` (task #48).
+// and handed to `gc_alloc_nursery_storage_box` (`malloc_fixedsize`).
 #[repr(C)]
 struct StringPieceBox {
     buf: i64,
@@ -227,10 +230,13 @@ pub mod rbuilder_runtime {
             return 0;
         }
         let base = str_base_size(item_size);
+        let _roots = crate::gc_roots::push_roots();
+        let buf_slot = handle_slot(buf);
         let new_buf = bh_alloc_lowlevel_string(new_len, base, item_size);
         if new_buf == 0 {
             return 0;
         }
+        let buf = handle_at(buf_slot);
         copy_string_contents(buf, new_buf, 0, 0, new_len, item_size);
         bh_free_lowlevel_string(buf, base, item_size);
         new_buf
@@ -244,18 +250,61 @@ pub mod rbuilder_runtime {
     }
 
     #[inline]
-    fn alloc_builder(value: StringBuilderBox) -> i64 {
-        let tid = crate::rbuilder::stringbuilder_gc_type_id();
-        let obj = crate::gc_storage::gc_alloc_storage_box::<StringBuilderBox>(value, tid) as i64;
-        barrier_gc_fields(obj);
-        obj
+    fn handle_slot(handle: i64) -> usize {
+        let slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(handle as crate::PyObjectRef);
+        slot
     }
 
     #[inline]
+    fn handle_at(slot: usize) -> i64 {
+        crate::gc_roots::shadow_stack_get(slot) as i64
+    }
+
+    /// `gc_alloc_nursery_storage_box` / `try_gc_alloc`: STRINGBUILDER is a
+    /// nursery birth that can move at the next minor collection. The alloc
+    /// itself is a no-collect bump that spills old-gen when the nursery is
+    /// full. Pin the payload GC edges across the birth and rewrite them into
+    /// the box.
+    #[inline]
+    fn alloc_builder(value: StringBuilderBox) -> i64 {
+        let tid = crate::rbuilder::stringbuilder_gc_type_id();
+        let _roots = crate::gc_roots::push_roots();
+        let buf_slot = handle_slot(value.current_buf);
+        let extra_slot = handle_slot(value.extra_pieces);
+        let obj =
+            crate::gc_storage::gc_alloc_nursery_storage_box::<StringBuilderBox>(value, tid) as i64;
+        if obj != 0 {
+            unsafe {
+                let b = obj as *mut StringBuilderBox;
+                (*b).current_buf = handle_at(buf_slot);
+                (*b).extra_pieces = handle_at(extra_slot);
+            }
+            barrier_gc_fields(obj);
+        }
+        obj
+    }
+
+    /// `gc_alloc_nursery_storage_box` / `try_gc_alloc`: STRINGPIECE is a
+    /// nursery birth that can move at the next minor collection. The alloc
+    /// itself is a no-collect bump. Pin `buf` / `prev_piece` across the birth
+    /// and store the reloaded words through the creation barrier.
+    #[inline]
     fn alloc_piece(value: StringPieceBox) -> i64 {
         let tid = crate::rbuilder::stringpiece_gc_type_id();
-        let obj = crate::gc_storage::gc_alloc_storage_box::<StringPieceBox>(value, tid) as i64;
-        barrier_gc_fields(obj);
+        let _roots = crate::gc_roots::push_roots();
+        let buf_slot = handle_slot(value.buf);
+        let prev_slot = handle_slot(value.prev_piece);
+        let obj =
+            crate::gc_storage::gc_alloc_nursery_storage_box::<StringPieceBox>(value, tid) as i64;
+        if obj != 0 {
+            unsafe {
+                let p = obj as *mut StringPieceBox;
+                (*p).buf = handle_at(buf_slot);
+                (*p).prev_piece = handle_at(prev_slot);
+            }
+            barrier_gc_fields(obj);
+        }
         obj
     }
 
@@ -321,6 +370,16 @@ pub mod rbuilder_runtime {
         };
         let needed = needed as usize;
         let base = str_base_size(item_size);
+        // `bh_alloc_lowlevel_string` / `alloc_piece` are no-collect nursery
+        // births (`try_gc_alloc`); the new STR / STRINGPIECE can move at the
+        // next minor collection. Pin the builder, the filled buffer, and the
+        // existing piece chain across both births.
+        let _roots = crate::gc_roots::push_roots();
+        let base_slot = crate::gc_roots::pin_roots(&[
+            builder as crate::PyObjectRef,
+            old_buf as crate::PyObjectRef,
+            old_extra as crate::PyObjectRef,
+        ]);
         let new_string = bh_alloc_lowlevel_string(needed, base, item_size);
         // A null buffer with a non-zero `current_end` would make later appends
         // silently drop their data (`copy_string_contents` / `bh_write_lowlevel_char`
@@ -331,12 +390,14 @@ pub mod rbuilder_runtime {
             new_string != 0,
             "StringBuilder grow failed to allocate {needed} bytes; MemoryError propagation is not ported yet",
         );
+        let new_string_slot = handle_slot(new_string);
         let old_piece = alloc_piece(StringPieceBox {
-            buf: old_buf,
-            prev_piece: old_extra,
+            buf: handle_at(base_slot + 1),
+            prev_piece: handle_at(base_slot + 2),
         });
+        let builder = handle_at(base_slot);
         let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
-        b.current_buf = new_string;
+        b.current_buf = handle_at(new_string_slot);
         b.current_pos = 0;
         b.current_end = needed as i64;
         b.total_size = new_total;
@@ -346,6 +407,16 @@ pub mod rbuilder_runtime {
 
     /// `rbuilder.py ll_grow_and_append`.
     fn ll_grow_and_append(builder: i64, ll_str: i64, start: i64, size: i64, item_size: usize) {
+        // Both arms allocate (`alloc_piece` or `ll_grow_by`). Pin the builder
+        // and the source string across those births; `ll_append_char` /
+        // `_ll_append` keep the no-grow copy pin-free.
+        let _roots = crate::gc_roots::push_roots();
+        let base = crate::gc_roots::pin_roots(&[
+            builder as crate::PyObjectRef,
+            ll_str as crate::PyObjectRef,
+        ]);
+        let builder = handle_at(base);
+        let ll_str = handle_at(base + 1);
         let (current_pos, total_size, old_extra) = {
             let b = unsafe { &*(builder as *const StringBuilderBox) };
             (b.current_pos, b.total_size, b.extra_pieces)
@@ -356,10 +427,12 @@ pub mod rbuilder_runtime {
             && size == bh_lowlevel_string_len(ll_str) as i64
             && let Some(total_size) = total_size.checked_add(size)
         {
+            let extra_slot = handle_slot(old_extra);
             let old_piece = alloc_piece(StringPieceBox {
-                buf: ll_str,
-                prev_piece: old_extra,
+                buf: handle_at(base + 1),
+                prev_piece: handle_at(extra_slot),
             });
+            let builder = handle_at(base);
             let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
             b.total_size = total_size;
             b.extra_pieces = old_piece;
@@ -368,12 +441,12 @@ pub mod rbuilder_runtime {
         }
 
         let (part1, cur_pos, cur_buf) = {
-            let b = unsafe { &*(builder as *const StringBuilderBox) };
+            let b = unsafe { &*(handle_at(base) as *const StringBuilderBox) };
             (b.current_end - b.current_pos, b.current_pos, b.current_buf)
         };
         // First, the part that still fits in the current piece.
         copy_string_contents(
-            ll_str,
+            handle_at(base + 1),
             cur_buf,
             start as usize,
             cur_pos as usize,
@@ -383,13 +456,20 @@ pub mod rbuilder_runtime {
         let start = start + part1;
         let size = size - part1;
         // Allocate the new piece, then copy the remainder into the fresh buffer.
-        ll_grow_by(builder, size, item_size);
+        ll_grow_by(handle_at(base), size, item_size);
         let new_buf = {
-            let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
+            let b = unsafe { &mut *(handle_at(base) as *mut StringBuilderBox) };
             b.current_pos = size;
             b.current_buf
         };
-        copy_string_contents(ll_str, new_buf, start as usize, 0, size as usize, item_size);
+        copy_string_contents(
+            handle_at(base + 1),
+            new_buf,
+            start as usize,
+            0,
+            size as usize,
+            item_size,
+        );
     }
 
     /// `rbuilder.py _ll_append`.
@@ -420,7 +500,7 @@ pub mod rbuilder_runtime {
     }
 
     /// `rbuilder.py ll_append_char`.
-    pub fn ll_append_char(builder: i64, char: i64, item_size: usize) {
+    pub fn ll_append_char(mut builder: i64, char: i64, item_size: usize) {
         // STR-only — see [`ll_new`].
         assert_eq!(
             item_size, 1,
@@ -431,7 +511,13 @@ pub mod rbuilder_runtime {
             b.current_pos == b.current_end
         };
         if full {
-            ll_grow_by(builder, 1, item_size);
+            // Grow is the only allocating arm. The JIT looks inside this
+            // function (`always_inline`); a pin on the in-place write would
+            // residualise `pin_root` on every char.
+            let _roots = crate::gc_roots::push_roots();
+            let slot = handle_slot(builder);
+            ll_grow_by(handle_at(slot), 1, item_size);
+            builder = handle_at(slot);
         }
         let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
         let pos = b.current_pos;
@@ -447,10 +533,17 @@ pub mod rbuilder_runtime {
 
     /// `rbuilder.py ll_shrink_final`.
     fn ll_shrink_final(builder: i64, item_size: usize) {
-        let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
-        let final_size = b.current_pos;
+        let _roots = crate::gc_roots::push_roots();
+        let builder_slot = handle_slot(builder);
+        let (final_size, old_buf) = {
+            let b = unsafe { &*(handle_at(builder_slot) as *const StringBuilderBox) };
+            (b.current_pos, b.current_buf)
+        };
         // The old buffer remains collector-owned after replacement.
-        b.current_buf = ll_shrink_array(b.current_buf, final_size as usize, item_size);
+        let new_buf = ll_shrink_array(old_buf, final_size as usize, item_size);
+        let builder = handle_at(builder_slot);
+        let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
+        b.current_buf = new_buf;
         b.current_end = final_size;
         b.total_size = final_size;
         barrier_gc_fields(builder);
@@ -463,7 +556,6 @@ pub mod rbuilder_runtime {
         let (extra, current_pos, current_buf) = {
             let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
             let e = b.extra_pieces;
-            b.extra_pieces = 0;
             (e, b.current_pos, b.current_buf)
         };
         let extra_box = unsafe { &*(extra as *const StringPieceBox) };
@@ -471,6 +563,7 @@ pub mod rbuilder_runtime {
             let piece = extra_box.buf;
             debug_assert_eq!(final_size, bh_lowlevel_string_len(piece) as i64);
             let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
+            b.extra_pieces = 0;
             b.total_size = final_size;
             b.current_buf = piece;
             b.current_pos = final_size;
@@ -478,20 +571,37 @@ pub mod rbuilder_runtime {
             barrier_gc_fields(builder);
             return;
         }
-        // Allocate the result and copy every piece back-to-front.
-        let base = str_base_size(item_size);
-        let result = bh_alloc_lowlevel_string(final_size as usize, base, item_size);
+        // Detaching `extra_pieces` drops the traced chain; pin the builder,
+        // the head piece, and `current_buf` before the result alloc
+        // (`bh_alloc_lowlevel_string`, a no-collect nursery birth).
+        let _roots = crate::gc_roots::push_roots();
+        let base = crate::gc_roots::pin_roots(&[
+            builder as crate::PyObjectRef,
+            extra as crate::PyObjectRef,
+            current_buf as crate::PyObjectRef,
+        ]);
         {
+            let b = unsafe { &mut *(handle_at(base) as *mut StringBuilderBox) };
+            b.extra_pieces = 0;
+            barrier_gc_fields(handle_at(base));
+        }
+        // Allocate the result and copy every piece back-to-front.
+        let str_base = str_base_size(item_size);
+        let result = bh_alloc_lowlevel_string(final_size as usize, str_base, item_size);
+        let result_slot = handle_slot(result);
+        {
+            let builder = handle_at(base);
             let b = unsafe { &mut *(builder as *mut StringBuilderBox) };
             b.total_size = final_size;
-            b.current_buf = result;
+            b.current_buf = handle_at(result_slot);
             b.current_pos = final_size;
             b.current_end = final_size;
             barrier_gc_fields(builder);
         }
-        let mut piece = current_buf;
+        let mut piece = handle_at(base + 2);
         let mut piece_lgt = current_pos;
-        let mut extra = extra;
+        let mut extra = handle_at(base + 1);
+        let result = handle_at(result_slot);
         let mut dst = final_size;
         loop {
             dst -= piece_lgt;
@@ -536,11 +646,23 @@ pub mod rbuilder_runtime {
             let b = unsafe { &*(builder as *const StringBuilderBox) };
             (b.extra_pieces, b.current_pos, b.total_size)
         };
-        if extra_pieces != 0 {
-            ll_fold_pieces(builder, item_size);
+        // Fold/shrink allocate a nursery STR (`bh_alloc_lowlevel_string`);
+        // the builder can move at the next minor collection, so reload the
+        // handle after. A rebinding keeps the `look_inside_iff` trampoline
+        // free of an unused `mut` on the residual signature.
+        let builder = if extra_pieces != 0 {
+            let _roots = crate::gc_roots::push_roots();
+            let slot = handle_slot(builder);
+            ll_fold_pieces(handle_at(slot), item_size);
+            handle_at(slot)
         } else if current_pos != total_size {
-            ll_shrink_final(builder, item_size);
-        }
+            let _roots = crate::gc_roots::push_roots();
+            let slot = handle_slot(builder);
+            ll_shrink_final(handle_at(slot), item_size);
+            handle_at(slot)
+        } else {
+            builder
+        };
         unsafe { (*(builder as *const StringBuilderBox)).current_buf }
     }
 
@@ -727,8 +849,8 @@ pub mod rbuilder_runtime {
 
         // These tests exercise the append/grow/build LOGIC + buffer arithmetic
         // over the real low-level-string primitives. The GC is not initialized in
-        // a unit test, so `gc_alloc_storage_box` falls back to `malloc_raw` (no
-        // sweep destructor) — GC tracing/reclamation of the builder + chain is
+        // a unit test, so `gc_alloc_nursery_storage_box` falls back to `malloc_raw`
+        // (no sweep destructor) — GC tracing/reclamation of the builder + chain is
         // validated by the end-to-end fixture (task #50). STRINGPIECE nodes the
         // fold detaches therefore leak here; that is expected without a collector.
 

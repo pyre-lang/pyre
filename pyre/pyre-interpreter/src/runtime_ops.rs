@@ -352,12 +352,17 @@ pub(crate) fn take_owed_memory_error() -> bool {
 /// allocation-driven MemoryError (`incminimark.py major_collection_step`
 /// `raise MemoryError`). Taking the owed breaker is that raise.
 ///
+/// Compare the prebuilt cell only (`memory_error_singleton_prebuilt`).
+/// `memory_error_singleton()` would allocate as a side effect of the
+/// identity test, and before `register_exc_class` that occupancy is a slim
+/// `W_BaseException` with no map.
+///
 /// Opaque with [`rpyexc_fetch_exception`]: the OnceLock static is not a
 /// CallRegistry path. `exception_object_matches_stop_iteration` is the same
 /// `dont_look_inside` identity test against a process cell.
 #[majit_macros::dont_look_inside]
 pub(crate) fn rpyexc_fetched_is_memory_error_singleton(value: PyObjectRef) -> bool {
-    if value == pyre_object::interp_exceptions::memory_error_singleton() {
+    if pyre_object::interp_exceptions::memory_error_singleton_prebuilt() == Some(value) {
         let _ = take_owed_memory_error();
         true
     } else {
@@ -994,18 +999,26 @@ pub fn build_set_from_refs(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::
 /// `str` arm is the `Utf8StringBuilder.append_utf8` + `newutf8` path and runs
 /// no user code.
 pub fn build_string_from_refs(parts: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    // `Utf8StringBuilder::new` / `append_utf8` allocate nursery STR / builder
+    // boxes (`bh_alloc_lowlevel_string` / `gc_alloc_nursery_storage_box`);
+    // those births do not collect. The fragments can move at the next minor
+    // collection, so pin them and reload on each append.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(parts);
+    let n = parts.len();
     let mut builder = pyre_object::rutf8::Utf8StringBuilder::new(0);
-    for (i, part) in parts.iter().enumerate() {
+    for i in 0..n {
+        let part = pyre_object::gc_roots::shadow_stack_get(base + i);
         unsafe {
-            if !crate::baseobjspace::isinstance_str_w(*part) {
+            if !crate::baseobjspace::isinstance_str_w(part) {
                 return Err(crate::PyError::type_error(format!(
                     "sequence item {i}: expected str instance, {} found",
-                    crate::baseobjspace::object_functionstr_type_name(*part)
+                    crate::baseobjspace::object_functionstr_type_name(part)
                 )));
             }
             builder.append_utf8(
-                pyre_object::unicodeobject::w_str_storage(*part),
-                pyre_object::unicodeobject::w_str_len(*part) as i64,
+                pyre_object::unicodeobject::w_str_storage(part),
+                pyre_object::unicodeobject::w_str_len(part) as i64,
             );
         }
     }
@@ -2335,27 +2348,42 @@ pub fn range_iter_next_or_null(iter: PyObjectRef) -> Result<PyObjectRef, PyError
             };
         }
         if is_seq_iter(iter) {
-            let si = &mut *(iter as *mut W_SeqIterObject);
+            let seq = pyre_object::w_seq_iter_seq(iter);
+            let idx = pyre_object::w_seq_iter_index(iter);
             // An exhausted cursor cleared its sequence (iterobject.py:90-98
             // `self.w_seq = None`); a re-entry stays exhausted without
             // dereferencing the freed sequence.  A negative cursor is
             // `bytearray_iterator`'s exhausted sentinel and keeps its source.
-            if si.seq.is_null() || si.index < 0 {
+            if seq.is_null() || idx < 0 {
                 return Ok(PY_NULL);
             }
-            let idx = si.index;
             // Bounds come from the sequence's CURRENT state (see
             // range_iter_continues): getitem returns None past the live
             // length, so an element appended during iteration is yielded and a
             // removed tail ends the loop. Mirrors baseobjspace::next.
             let idx_i64 = pyre_object::seq_index_to_i64(idx);
-            let item = if is_list(si.seq) {
-                w_list_getitem(si.seq, idx_i64)
-            } else if is_tuple(si.seq) {
-                w_tuple_getitem(si.seq, idx_i64)
-            } else if pyre_object::interp_array::is_array(si.seq) {
+            if is_list(seq) || is_tuple(seq) {
+                // `w_list_getitem` / specialised-tuple wrap can collect.
+                // The iterator is nursery-born (`malloc_fixedsize`); write
+                // the cursor on the reloaded pointer.
+                let _roots = pyre_object::gc_roots::push_roots();
+                let base = pyre_object::gc_roots::pin_roots(&[iter, seq]);
+                let item = if is_list(pyre_object::gc_roots::shadow_stack_get(base + 1)) {
+                    w_list_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
+                } else {
+                    w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
+                };
+                let it = pyre_object::gc_roots::shadow_stack_get(base);
+                if let Some(v) = item {
+                    pyre_object::w_seq_iter_set_index(it, idx + 1);
+                    return Ok(v);
+                }
+                pyre_object::w_seq_iter_set_seq(it, PY_NULL);
+                return Ok(PY_NULL);
+            }
+            if pyre_object::interp_array::is_array(seq) {
                 if let Some(hooks) = crate::importing::optional_module_hooks()
-                    && idx < pyre_object::interp_array::w_array_len(si.seq) as isize
+                    && idx < pyre_object::interp_array::w_array_len(seq) as isize
                 {
                     // [3.15-spec] `array_w_getitem_hook` (direct storage getter) ↔
                     // `interp_array.py W_ArrayBase.descr_iter` → `W_SeqIterObject` +
@@ -2364,37 +2392,42 @@ pub fn range_iter_next_or_null(iter: PyObjectRef) -> Result<PyObjectRef, PyError
                     // pyre/bench/synth/get_iter_str_bytes_array_subclass.py print("4") /
                     // print("4c"); `arraymodule.c arrayiter_next` at v3.15.0
                     // (`return (*it->getitem)(ao, it->index++);`).
-                    si.index += 1;
-                    return (hooks.array_w_getitem)(si.seq, idx as usize, false);
+                    pyre_object::w_seq_iter_set_index(iter, idx + 1);
+                    return (hooks.array_w_getitem)(seq, idx as usize, false);
                 }
-                None
-            } else {
-                None
-            };
-            if let Some(v) = item {
-                si.index += 1;
-                return Ok(v);
             }
             // iterobject.py:96-98 — clear the sequence ref on exhaustion so a
             // held iterator's `__reduce__`/`__length_hint__` report it as an
             // exhausted cursor (matches the generic-`__getitem__` arm of
             // `baseobjspace::next`).
-            si.seq = PY_NULL;
+            pyre_object::w_seq_iter_set_seq(iter, PY_NULL);
             return Ok(PY_NULL);
         }
         if is_list_iter(iter) {
-            let si = &mut *(iter as *mut W_ListIterObject);
+            let seq = pyre_object::w_list_iter_seq(iter);
+            let index = pyre_object::w_list_iter_index(iter);
             // The `__setstate__` sentinel keeps the sequence so a later
             // in-range state can revive the iterator (mirrors
             // `baseobjspace::next`).
-            if si.seq.is_null() || si.index < 0 {
+            if seq.is_null() || index < 0 {
                 return Ok(PY_NULL);
             }
-            if let Some(item) = w_list_getitem(si.seq, pyre_object::seq_index_to_i64(si.index)) {
-                si.index += 1;
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[iter, seq]);
+            if let Some(item) = w_list_getitem(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::seq_index_to_i64(index),
+            ) {
+                pyre_object::w_list_iter_set_index(
+                    pyre_object::gc_roots::shadow_stack_get(base),
+                    index + 1,
+                );
                 return Ok(item);
             }
-            si.seq = PY_NULL;
+            pyre_object::w_list_iter_set_seq(
+                pyre_object::gc_roots::shadow_stack_get(base),
+                PY_NULL,
+            );
             return Ok(PY_NULL);
         }
         if is_tuple_iter(iter) {

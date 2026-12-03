@@ -929,15 +929,14 @@ fn path_helper_fn(
         Some(docstring),
         crate::gateway::Signature::new(vec![param], None, None, 0, 0),
     );
-    let function = crate::function::function_new_with_fixed_code(
-        code as *const (),
-        name.to_string(),
-        pyre_object::PY_NULL,
-    );
-    unsafe {
-        crate::function::fset_func_text_signature(function, pyre_object::w_str_new(text_signature));
-    }
-    function
+    crate::gateway::function_set_text_signature(
+        crate::function::function_new_with_fixed_code(
+            code as *const (),
+            name.to_string(),
+            pyre_object::PY_NULL,
+        ),
+        Some(text_signature),
+    )
 }
 
 /// A name answered back in the units the question was asked in:

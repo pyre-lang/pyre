@@ -141,9 +141,8 @@ impl FloatArray {
     }
 
     /// Pin `block` on the shadow stack and return its slot. The
-    /// [`crate::int_array::IntArray::pin_block`] twin — see it for why an
-    /// old-gen, non-moving block still has to be rooted before the next GC
-    /// operation.
+    /// [`crate::int_array::IntArray::pin_block`] twin — see it for the
+    /// nursery relocation and large-block liveness rules.
     #[must_use]
     pub fn pin_block(&self) -> usize {
         let slot = crate::gc_roots::shadow_stack_len();

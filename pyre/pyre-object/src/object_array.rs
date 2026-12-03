@@ -48,10 +48,10 @@ pub(crate) fn ll_chars_strcmp(left: &[u8], right: &[u8]) -> isize {
     left.len() as isize - right.len() as isize
 }
 
-// The `GcArray(Float)` / `GcArray(Signed)` body and its no-collect allocation
+// The `GcArray(Float)` / `GcArray(Signed)` body and its nursery allocation
 // live with `rbigint`, whose `_digits` is lowered to one
-// (`majit_rlib::lltypesystem::rlist`). The stable-tier constructors below are
-// this crate's, because they root through this crate's shadow stack.
+// (`majit_rlib::lltypesystem::rlist`). The list-strategy constructors below
+// are this crate's, because they root through this crate's shadow stack.
 // The two `GcArray` tids are read through accessors rather than re-exported as
 // constants: they are slots in *this* host's type registry, so pyre declares
 // them from its own `gc.register_type` results (`pyre-jit/src/eval.rs`) instead
@@ -1624,9 +1624,8 @@ unsafe fn try_grow_items_block(
 // FloatListStrategy / IntegerListStrategy) and `rbigint._digits` are the same
 // `erase([float])` / `erase([int])` lowering, so one body serves all three.
 //
-// What remains here is the stable (old-gen) tier the list strategies allocate
-// in, which roots through this crate's shadow stack, plus the array tokens the
-// descr registry reads.
+// What remains here is the list-strategy surface, which roots through this
+// crate's shadow stack, plus the array tokens the descr registry reads.
 
 /// `get_array_token(GcArray(Signed))` — [`gc_int_array_gc_type_id`].
 pub const TYPED_ITEMS_BLOCK_INT_TOKEN: ArrayToken = ArrayToken {
@@ -1653,23 +1652,18 @@ const _: () = assert!(
 
 /// Allocate a fresh zero-filled `TypedItemsBlock` with the given capacity, as a
 /// `tid` (`GC_INT_ARRAY` / `GC_FLOAT_ARRAY`) varsize GcArray. Zero-fill matches
-/// `gc_malloc_array` (rlist.py `_ll_list_resize_really`) and the
-/// Float/Int strategy `_none_value` (0.0 / 0); `try_gc_alloc_stable` memory is
-/// not guaranteed zeroed, so the items are cleared explicitly. `cap` is clamped
-/// to at least 1 (rlist.py:251 overallocation policy). Falls back to
-/// `std::alloc::alloc_zeroed` when no GC hook is installed
-/// (pure interpreter / early startup).
+/// `ll_newlist` / `_ll_list_resize_really` (`rlist.py`) allocate `l.items` with
+/// `malloc(LIST.items.TO, n)`. `malloc_varsize` (`incminimark.py`) puts a block
+/// whose GC-header-inclusive total is at most `nonlarge_max` in the nursery and
+/// sends a larger block through `external_malloc`; the majit-rlib allocator
+/// below implements that split. Float/Int strategy callers rely on zeroed
+/// `_none_value` slots (0.0 / 0), so clear the scalar body explicitly after the
+/// allocation. `cap` is clamped to at least 1 by the shared allocator.
 ///
-/// The block is allocated `stable` (old-gen, mark-sweep, non-moving) — the same
-/// tier as its `W_ListObject` owner (`listobject.rs` `try_gc_alloc_stable`).
-/// The items are plain scalars (no GC pointers), so the block is a varsize leaf
-/// the collector marks: it never relocates and never holds a young pointer, so
-/// the owning list needs no remembered-set barrier when the block changes. Its
-/// `int_items.block` / `float_items.block` owner slot is marked-live by
-/// `list_object_custom_trace` — but only once that slot holds the block. Being
-/// old-gen buys immobility, not survival: a block born before this cycle
-/// finished scanning carries no `GCFLAG_VISITED`, so between this call and the
-/// owner store the caller must root it (`IntArray::pin_block`).
+/// A nursery block can move. Callers must shadow-stack every live block across
+/// a collecting call, reload it afterwards, and remember an old owner when
+/// publishing the young block. `list_object_custom_trace` forwards the
+/// `int_items.block` / `float_items.block` owner slots in place.
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
@@ -1691,28 +1685,12 @@ pub unsafe fn alloc_typed_items_block(cap: usize, tid: u32) -> *mut TypedItemsBl
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn try_alloc_typed_items_block(cap: usize, tid: u32) -> Option<*mut TypedItemsBlock> {
     let cap = cap.max(1);
-    let layout = try_typed_items_block_layout(cap)?;
-    let payload = layout.size();
-    match crate::gc_hook::GcAllocOutcome::from_hook(crate::gc_hook::try_gc_alloc_stable(
-        tid, payload,
-    ))
-    .allocated_or_raise()
-    {
-        Some(raw) => {
-            let block = raw as *mut TypedItemsBlock;
-            unsafe {
-                (*block).capacity = cap;
-                std::ptr::write_bytes(
-                    typed_items_block_items_base(block),
-                    0,
-                    cap * std::mem::size_of::<u64>(),
-                );
-            }
-            return Some(block);
-        }
-        None if crate::gc_hook::gc_alloc_failed_pending() => return None,
-        None => {}
+    if majit_gc::gc_allocator_installed() {
+        let block = unsafe { try_alloc_typed_items_block_nursery(cap, tid)? };
+        unsafe { typed_items_block_clear(block) };
+        return Some(block);
     }
+    let layout = try_typed_items_block_layout(cap)?;
     unsafe {
         let block = std_alloc_gc_array(layout, true)? as *mut TypedItemsBlock;
         (*block).capacity = cap;
@@ -1748,8 +1726,8 @@ const _: () = assert!(
 /// rlist.py `_ll_list_resize_hint_really` `newitems = malloc(ITEMS, some)` for
 /// `GcArray(Signed)`; `do_fixed_newlist` rewrites the call to `new_array`.
 ///
-/// The body allocates the block old and non-moving, so the owner store that
-/// follows needs no remembered-set barrier outside the JIT.
+/// `malloc_varsize` chooses nursery or `external_malloc`; the owner store that
+/// follows therefore needs the ordinary GC-pointer remembered-set barrier.
 #[inline(never)]
 #[majit_macros::oopspec("newlist(length)")]
 pub(crate) unsafe fn ll_new_int_items(length: i64) -> *mut TypedItemsBlock {
@@ -1860,14 +1838,16 @@ macro_rules! typed_items_block_grow {
             live_len: usize,
         ) -> Option<*mut TypedItemsBlock> {
             unsafe {
-                let fresh = try_alloc_typed_items_block(new_cap, $tid())?;
-                // `fresh` has no owner field yet, so nothing on the heap names
-                // it for the span below. Old-gen is mark-sweep and a block born
-                // outside `GcState::Marking` carries no `VISITED`, so the next
-                // cycle sweeps an unreachable one — root it for the span, as
-                // `gct_fv_gc_malloc` roots every livevar it brackets a malloc
-                // with (`framework.py gct_fv_gc_malloc`).
                 let _roots = crate::gc_roots::push_roots();
+                // `old` is live across `malloc(LIST.items.TO, n)`. Publish it
+                // before the allocator can take `collect_and_reserve`, then
+                // reload it for the array copy (`framework.py
+                // gct_fv_gc_malloc`).
+                let old_root = crate::gc_roots::shadow_stack_len();
+                let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
+                let fresh = try_alloc_typed_items_block(new_cap, $tid())?;
+                // Nothing on the heap names `fresh` until the caller's
+                // `l.items = newitems`, so root it across the remaining calls.
                 let fresh_root = crate::gc_roots::shadow_stack_len();
                 let _ = crate::gc_roots::pin_root(fresh as crate::PyObjectRef);
                 // rlist.py `_ll_list_resize_hint_really`: `rgc.ll_arraycopy`
@@ -1875,10 +1855,8 @@ macro_rules! typed_items_block_grow {
                 // what writeanalyze records as this ARRAY's read and write, so
                 // `force_from_effectinfo` flushes lazy SETARRAYITEM_GC before
                 // the residual COND_CALL.
-                // A null `old` is pinned too, so every path publishes the
-                // same slots.
-                let old_root = crate::gc_roots::shadow_stack_len();
-                let _ = crate::gc_roots::pin_root(old as crate::PyObjectRef);
+                // A null `old` is pinned too, so every path publishes the same
+                // slots.
                 if !old.is_null() && live_len > 0 {
                     $arraycopy(
                         crate::gc_roots::shadow_stack_get(old_root) as *mut $block,

@@ -5369,16 +5369,24 @@ fn init_none_type(ns: PyObjectRef) {
     // `__repr__`, then `__doc__` after the 3.14-only rich-comparison slots).
     // [3.14-spec] The extra slots and their public docs/signatures are the
     // values measured on CPython 3.14.2; None storage and identity stay PyPy's.
-    let entries = [
-        (
+    // Install each newborn Function before the next allocation
+    // (`__pyre_put_new!` / `ShadowStackFrameworkGCTransformer.push_roots`).
+    // An array of raw Function pointers is invisible to the collector;
+    // `function.py Function` is a nursery `malloc_fixedsize`.
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__new__",
             make_new_descr_passthrough1_with_doc(
                 none_descr_new,
                 none_descr_new_args,
                 "Create and return a new object.  See help(type) for accurate signature.",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__bool__",
             crate::gateway::make_slot_wrapper_with_arity_and_doc(
                 "__bool__",
@@ -5388,9 +5396,12 @@ fn init_none_type(ns: PyObjectRef) {
                 },
                 1,
                 "True if self else False",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__repr__",
             crate::gateway::make_slot_wrapper_with_arity_and_doc(
                 "__repr__",
@@ -5400,9 +5411,12 @@ fn init_none_type(ns: PyObjectRef) {
                 },
                 1,
                 "Return repr(self).",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__hash__",
             crate::gateway::make_slot_wrapper_with_arity_and_doc(
                 "__hash__",
@@ -5418,9 +5432,12 @@ fn init_none_type(ns: PyObjectRef) {
                 },
                 1,
                 "Return hash(self).",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__eq__",
             crate::gateway::make_slot_wrapper_with_arity_and_doc(
                 "__eq__",
@@ -5434,9 +5451,12 @@ fn init_none_type(ns: PyObjectRef) {
                 },
                 2,
                 "Return self==value.",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__ne__",
             crate::gateway::make_slot_wrapper_with_arity_and_doc(
                 "__ne__",
@@ -5450,12 +5470,9 @@ fn init_none_type(ns: PyObjectRef) {
                 },
                 2,
                 "Return self!=value.",
-            ),
-        ),
-    ];
-    for (name, value) in entries {
-        unsafe { crate::__pyre_put_new!(ns_slot, name, value) };
-    }
+            )
+        )
+    };
     for (name, function, doc) in [
         ("__lt__", none_lt as DunderFn, "Return self<value."),
         ("__le__", none_le as DunderFn, "Return self<=value."),
@@ -5463,10 +5480,10 @@ fn init_none_type(ns: PyObjectRef) {
         ("__ge__", none_ge as DunderFn, "Return self>=value."),
     ] {
         unsafe {
-            pyre_object::w_dict_setitem_str(
-                pyre_object::gc_roots::shadow_stack_get(ns_slot),
+            crate::__pyre_put_new!(
+                ns_slot,
                 name,
-                crate::gateway::make_slot_wrapper_with_arity_and_doc(name, function, 2, doc),
+                crate::gateway::make_slot_wrapper_with_arity_and_doc(name, function, 2, doc)
             )
         };
     }
@@ -6512,49 +6529,62 @@ fn init_super_type(ns: PyObjectRef) {
     // `__new__` allocates and ignores extras; `__init__` validates the
     // zero-to-two user arguments.  A pos-only Signature here would reject
     // `super(int, int, int)` before `descr_init` can say `expected at most 2`.
-    let new_descr = make_new_descr(super_descr_new);
     unsafe {
-        crate::function::fset_func_text_signature(new_descr, w_str_new("($type, *args, **kwargs)"))
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__new__",
+            crate::gateway::function_set_text_signature(
+                make_new_descr(super_descr_new),
+                Some("($type, *args, **kwargs)"),
+            )
+        )
     };
-    for (name, value) in [
-        ("__new__", new_descr),
-        (
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__init__",
             crate::gateway::make_builtin_function_with_text_signature(
                 "__init__",
                 descr_init,
                 "($self, /, *args, **kwargs)",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__repr__",
             crate::gateway::make_builtin_function_with_arity_and_text_signature(
                 "__repr__",
                 super_descr_repr,
                 1,
                 "($self, /)",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__getattribute__",
             crate::gateway::make_builtin_function_with_arity_and_text_signature(
                 "__getattribute__",
                 super_descr_getattribute,
                 2,
                 "($self, name, /)",
-            ),
-        ),
-        (
+            )
+        )
+    };
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
             "__get__",
             crate::gateway::make_builtin_function_with_text_signature(
                 "__get__",
                 super_descr_get,
                 "($self, instance, owner=None, /)",
-            ),
-        ),
-    ] {
-        unsafe { crate::__pyre_put_new!(ns_slot, name, value) };
-    }
+            )
+        )
+    };
     for (name, kind, doc) in [
         (
             "__thisclass__",
@@ -6700,113 +6730,72 @@ fn init_range_type(ns: PyObjectRef) {
             ),
         )
     };
-    let new_descr = make_new_descr(range_descr_new);
     unsafe {
-        crate::function::fset_func_text_signature(new_descr, w_str_new("($type, *args, **kwargs)"))
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__new__",
+            crate::gateway::function_set_text_signature(
+                make_new_descr(range_descr_new),
+                Some("($type, *args, **kwargs)"),
+            )
+        )
     };
-    let entries = [
-        ("__new__", new_descr),
-        (
-            "__repr__",
-            make_range_method("__repr__", range_descr_repr, 1, "($self, /)"),
-        ),
-        (
-            "__getitem__",
-            make_range_method("__getitem__", descr_getitem, 2, "($self, key, /)"),
-        ),
+    for (name, function, arity, text_signature) in [
+        ("__repr__", range_descr_repr as DunderFn, 1, "($self, /)"),
+        ("__getitem__", descr_getitem, 2, "($self, key, /)"),
         (
             "__iter__",
-            make_range_method(
-                "__iter__",
-                crate::baseobjspace::range_iter_method,
-                1,
-                "($self, /)",
-            ),
+            crate::baseobjspace::range_iter_method,
+            1,
+            "($self, /)",
         ),
-        (
-            "__len__",
-            make_range_method("__len__", range_descr_len, 1, "($self, /)"),
-        ),
+        ("__len__", range_descr_len, 1, "($self, /)"),
         (
             "__reversed__",
-            make_range_method(
-                "__reversed__",
-                crate::baseobjspace::range_reversed_method,
-                1,
-                "($self, /)",
-            ),
+            crate::baseobjspace::range_reversed_method,
+            1,
+            "($self, /)",
         ),
         (
             "__reduce__",
-            make_range_method(
-                "__reduce__",
-                crate::baseobjspace::range_reduce_method,
-                1,
-                "($self, /)",
-            ),
+            crate::baseobjspace::range_reduce_method,
+            1,
+            "($self, /)",
         ),
-        (
-            "__contains__",
-            make_range_method("__contains__", range_descr_contains, 2, "($self, key, /)"),
-        ),
-        (
-            "__eq__",
-            make_range_method("__eq__", range_descr_eq, 2, "($self, value, /)"),
-        ),
-        (
-            "__ne__",
-            make_range_method("__ne__", range_descr_ne, 2, "($self, value, /)"),
-        ),
-        (
-            "__lt__",
-            make_range_method("__lt__", range_descr_lt, 2, "($self, value, /)"),
-        ),
-        (
-            "__le__",
-            make_range_method("__le__", range_descr_le, 2, "($self, value, /)"),
-        ),
-        (
-            "__gt__",
-            make_range_method("__gt__", range_descr_gt, 2, "($self, value, /)"),
-        ),
-        (
-            "__ge__",
-            make_range_method("__ge__", range_descr_ge, 2, "($self, value, /)"),
-        ),
+        ("__contains__", range_descr_contains, 2, "($self, key, /)"),
+        ("__eq__", range_descr_eq, 2, "($self, value, /)"),
+        ("__ne__", range_descr_ne, 2, "($self, value, /)"),
+        ("__lt__", range_descr_lt, 2, "($self, value, /)"),
+        ("__le__", range_descr_le, 2, "($self, value, /)"),
+        ("__gt__", range_descr_gt, 2, "($self, value, /)"),
+        ("__ge__", range_descr_ge, 2, "($self, value, /)"),
         (
             "__hash__",
-            make_range_method(
-                "__hash__",
-                crate::baseobjspace::range_hash_method,
-                1,
-                "($self, /)",
-            ),
+            crate::baseobjspace::range_hash_method,
+            1,
+            "($self, /)",
         ),
-        (
-            "__bool__",
-            make_range_method("__bool__", descr_bool, 1, "($self, /)"),
-        ),
+        ("__bool__", descr_bool, 1, "($self, /)"),
         (
             "count",
-            make_range_method(
-                "count",
-                crate::baseobjspace::range_count_method,
-                2,
-                "($self, object, /)",
-            ),
+            crate::baseobjspace::range_count_method,
+            2,
+            "($self, object, /)",
         ),
         (
             "index",
-            make_range_method(
-                "index",
-                crate::baseobjspace::range_index_method,
-                2,
-                "($self, object, /)",
-            ),
+            crate::baseobjspace::range_index_method,
+            2,
+            "($self, object, /)",
         ),
-    ];
-    for (name, value) in entries {
-        unsafe { crate::__pyre_put_new!(ns_slot, name, value) };
+    ] {
+        unsafe {
+            crate::__pyre_put_new!(
+                ns_slot,
+                name,
+                make_range_method(name, function, arity, text_signature)
+            )
+        };
     }
     for (name, kind) in [
         ("start", pyre_object::MEMBER_RANGE_START),
@@ -6830,33 +6819,30 @@ fn make_functional_new_descr_passthrough1(
     function: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
     func_args: crate::gateway::BuiltinCodePassThroughFn1,
 ) -> PyObjectRef {
-    let descr = make_new_descr_passthrough1(function, func_args);
-    unsafe {
-        crate::function::fset_func_text_signature(descr, w_str_new("($type, *args, **kwargs)"))
-    };
-    descr
+    crate::gateway::function_set_text_signature(
+        make_new_descr_passthrough1(function, func_args),
+        Some("($type, *args, **kwargs)"),
+    )
 }
 
 fn make_functional_new_descr_posonly(
     function: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
     argnames: Vec<&'static str>,
 ) -> PyObjectRef {
-    let descr = make_new_descr_posonly(function, argnames);
-    unsafe {
-        crate::function::fset_func_text_signature(descr, w_str_new("($type, *args, **kwargs)"))
-    };
-    descr
+    crate::gateway::function_set_text_signature(
+        make_new_descr_posonly(function, argnames),
+        Some("($type, *args, **kwargs)"),
+    )
 }
 
 fn make_functional_new_descr_with_signature(
     function: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
     signature: crate::gateway::Signature,
 ) -> PyObjectRef {
-    let descr = make_new_descr_with_signature(function, signature);
-    unsafe {
-        crate::function::fset_func_text_signature(descr, w_str_new("($type, *args, **kwargs)"))
-    };
-    descr
+    crate::gateway::function_set_text_signature(
+        make_new_descr_with_signature(function, signature),
+        Some("($type, *args, **kwargs)"),
+    )
 }
 
 fn make_functional_method(name: &'static str, function: DunderFn, arity: u16) -> PyObjectRef {
@@ -13667,10 +13653,15 @@ fn init_slice_type(ns: PyObjectRef) {
             )
         )
     };
-    let new_descr = make_new_descr_passthrough1(slice_descr_new, slice_descr_new_args);
     unsafe {
-        crate::function::fset_func_text_signature(new_descr, w_str_new("($type, *args, **kwargs)"));
-        crate::__pyre_put_new!(ns_slot, "__new__", new_descr)
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__new__",
+            crate::gateway::function_set_text_signature(
+                make_new_descr_passthrough1(slice_descr_new, slice_descr_new_args),
+                Some("($type, *args, **kwargs)"),
+            )
+        )
     };
     unsafe {
         crate::__pyre_put_new!(
@@ -15148,11 +15139,16 @@ pub fn make_getset_property_named_doc(
     doc: &str,
     name: &str,
 ) -> pyre_object::PyObjectRef {
+    // `w_str_new(doc)` collects; pin the Function getters first
+    // (`framework.py ShadowStackFrameworkGCTransformer.push_roots`).
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[fget, fset, fdel]);
+    let w_doc = pyre_object::w_str_new(doc);
     make_getset_property_full(
-        fget,
-        fset,
-        fdel,
-        pyre_object::w_str_new(doc),
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+        pyre_object::gc_roots::shadow_stack_get(base + 2),
+        w_doc,
         pyre_object::PY_NULL,
         Some(name),
     )
@@ -15172,6 +15168,10 @@ fn make_getset_property_full(
     cls: pyre_object::PyObjectRef,
     name: Option<&str>,
 ) -> pyre_object::PyObjectRef {
+    // Pin Function getters across `getset_descriptor_type` / `w_str_new`
+    // (`framework.py ShadowStackFrameworkGCTransformer.push_roots`).
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[fget, fset, fdel, doc, cls]);
     // Force `getset_descriptor_type` registration so the static
     // PyType's `instantiate` slot points at the W_TypeObject before
     // the first allocation reads it.  Returns the (cached)
@@ -15187,11 +15187,11 @@ fn make_getset_property_full(
         None => pyre_object::w_str_new("<generic property>"),
     };
     pyre_object::typedef::w_getset_property_new(
-        fget,
-        fset,
-        fdel,
-        doc,
-        cls,
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+        pyre_object::gc_roots::shadow_stack_get(base + 2),
+        pyre_object::gc_roots::shadow_stack_get(base + 3),
+        pyre_object::gc_roots::shadow_stack_get(base + 4),
         false, // use_closure
         resolved_name,
     )
@@ -16282,12 +16282,10 @@ fn init_type_type(ns: PyObjectRef) {
         );
         let func_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(prepare_func);
-        unsafe {
-            crate::function::fset_func_text_signature(
-                pyre_object::gc_roots::shadow_stack_get(func_slot),
-                pyre_object::w_str_new("($cls, name, bases, /, **kwds)"),
-            );
-        }
+        let _ = crate::gateway::function_set_text_signature(
+            pyre_object::gc_roots::shadow_stack_get(func_slot),
+            Some("($cls, name, bases, /, **kwds)"),
+        );
         let prepare = pyre_object::function::w_classmethod_new(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
         );
@@ -19250,7 +19248,8 @@ fn init_builtin_function_type(ns: PyObjectRef) {
                         }
                         Ok(pyre_object::w_int_new(value))
                     } else {
-                        Ok(pyre_object::w_int_new(function as i64))
+                        // MiniMark identityhash: nursery Function objects move.
+                        Ok(default_identity_hash(pyre_object::PY_NULL, function))
                     }
                 },
                 1,
@@ -22862,30 +22861,26 @@ fn init_property_type(ns: PyObjectRef) {
     );
     unsafe {
         crate::__pyre_put_new!(ns_slot, "__init__", {
-            let descr = crate::gateway::function_set_null_positional_defaults(
-                crate::make_builtin_function_with_signature(
-                    "__init__",
-                    property_descr_init,
-                    crate::gateway::Signature::new(
-                        vec!["self", "fget", "fset", "fdel", "doc"],
-                        None,
-                        None,
-                        0,
-                        1,
+            // wrapper_descriptor `tp_init` text; the type object's
+            // `__text_signature__` carries `fget`/`fset`/`fdel`/`doc`.
+            // `W_Property.init` still binds those four through Signature.
+            crate::gateway::function_set_text_signature(
+                crate::gateway::function_set_null_positional_defaults(
+                    crate::make_builtin_function_with_signature(
+                        "__init__",
+                        property_descr_init,
+                        crate::gateway::Signature::new(
+                            vec!["self", "fget", "fset", "fdel", "doc"],
+                            None,
+                            None,
+                            0,
+                            1,
+                        ),
                     ),
+                    4,
                 ),
-                4,
-            );
-            unsafe {
-                // wrapper_descriptor `tp_init` text; the type object's
-                // `__text_signature__` carries `fget`/`fset`/`fdel`/`doc`.
-                // `W_Property.init` still binds those four through Signature.
-                crate::function::fset_func_text_signature(
-                    descr,
-                    w_str_new("($self, /, *args, **kwargs)"),
-                )
-            };
-            descr
+                Some("($self, /, *args, **kwargs)"),
+            )
         });
         crate::__pyre_put_new!(
             ns_slot,
@@ -26562,9 +26557,9 @@ fn init_object_type(ns: PyObjectRef) {
         let _roots = pyre_object::gc_roots::push_roots();
         let func_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(init_subclass_func);
-        crate::function::fset_func_text_signature(
+        let _ = crate::gateway::function_set_text_signature(
             pyre_object::gc_roots::shadow_stack_get(func_slot),
-            pyre_object::w_str_new("($type, /)"),
+            Some("($type, /)"),
         );
         let init_subclass = pyre_object::function::w_classmethod_new(
             pyre_object::gc_roots::shadow_stack_get(func_slot),

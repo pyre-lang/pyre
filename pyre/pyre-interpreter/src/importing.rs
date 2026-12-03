@@ -5139,9 +5139,23 @@ pub fn appleveldef_install_seeded(
     // compile the app file at translation. The source is linked into this
     // binary; the marshalled image is keyed by the full source bytes
     // (`interp_imp.applevel_cache_load`), not a hash in the pyc mtime word.
+    //
+    // Seed values are interp-level objects bound into the app dict before
+    // the source runs (`gateway.py` `build_applevel_dict`). A nursery
+    // Function (`function_new_impl` / `malloc_fixedsize`) reaches here as a
+    // slice word; the caller's `with_roots!` does not rewrite that copy.
+    // Pin every seed before `applevel_cache_load` / compile /
+    // `w_str_new_managed` (`framework.py` `push_roots`) and reload it at
+    // the store.
     let cache_key = format!("applevel.{modname}.{filename}");
-    let loaded = crate::module::imp::interp_imp::applevel_cache_load(&cache_key, source);
     let _root = pyre_object::gc_roots::push_roots();
+    let seed_base = if seed.is_empty() {
+        0
+    } else {
+        let seed_values: Vec<PyObjectRef> = seed.iter().map(|&(_, value)| value).collect();
+        pyre_object::gc_roots::pin_roots(&seed_values)
+    };
+    let loaded = crate::module::imp::interp_imp::applevel_cache_load(&cache_key, source);
     let code_slot = pyre_object::gc_roots::shadow_stack_len();
     if let Some(w_code) = loaded {
         unsafe { crate::pycode::set_hidden_applevel_unit(w_code) };
@@ -5177,12 +5191,12 @@ pub fn appleveldef_install_seeded(
             pyre_object::gc_roots::shadow_stack_get(name_slot),
         )
     };
-    for &(name, value) in seed {
+    for (index, &(name, _)) in seed.iter().enumerate() {
         unsafe {
             pyre_object::w_dict_setitem_str(
                 pyre_object::gc_roots::shadow_stack_get(globals_slot),
                 name,
-                value,
+                pyre_object::gc_roots::shadow_stack_get(seed_base + index),
             )
         };
     }
