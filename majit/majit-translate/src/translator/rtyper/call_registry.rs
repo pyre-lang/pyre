@@ -82,10 +82,27 @@ use crate::parse::{CallPath, GraphSpecialization};
 /// `specialization` is the `specialize.py default_specialize` cache key
 /// (`description.py FunctionDesc.cachedgraph`); it is not parsed from
 /// the display name.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct FunctionPathKey {
-    segments: Rc<[String]>,
+    /// Segment storage. Only `path.segments` is part of the key;
+    /// `path.specialization` is not read (see `specialization`).
+    path: Rc<CallPath>,
     pub specialization: GraphSpecialization,
+}
+
+impl PartialEq for FunctionPathKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.specialization == other.specialization && self.path.segments == other.path.segments
+    }
+}
+
+impl Eq for FunctionPathKey {}
+
+impl std::hash::Hash for FunctionPathKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.path.segments, state);
+        std::hash::Hash::hash(&self.specialization, state);
+    }
 }
 
 impl FunctionPathKey {
@@ -95,28 +112,33 @@ impl FunctionPathKey {
         S: Into<String>,
     {
         FunctionPathKey {
-            segments: segments
-                .into_iter()
-                .map(Into::into)
-                .collect::<Vec<_>>()
-                .into(),
+            path: Rc::new(CallPath {
+                segments: segments.into_iter().map(Into::into).collect::<Vec<_>>(),
+                specialization: GraphSpecialization::Regular,
+            }),
             specialization: GraphSpecialization::Regular,
         }
     }
 
     pub fn segments(&self) -> &[String] {
-        &self.segments
+        &self.path.segments
+    }
+
+    /// The shared segment storage, for holders that keep the spelling
+    /// alive without copying it.
+    pub(crate) fn shared_path(&self) -> &Rc<CallPath> {
+        &self.path
     }
 
     /// Last segment, or empty string when the path is empty.
     /// Used as the synthetic GraphFunc / FunctionDesc display name.
     pub fn name(&self) -> &str {
-        self.segments.last().map(|s| s.as_str()).unwrap_or("")
+        self.path.segments.last().map(|s| s.as_str()).unwrap_or("")
     }
 
     pub fn to_call_path(&self) -> CallPath {
         CallPath {
-            segments: self.segments.to_vec(),
+            segments: self.path.segments.clone(),
             specialization: self.specialization,
         }
     }
@@ -132,12 +154,16 @@ impl FunctionPathKey {
     /// before lookup. An AccessDirect alias of the origin, when one
     /// exists, names the same FunctionDesc.
     pub fn for_call_registry(path: &CallPath) -> Self {
+        let specialization = match path.specialization {
+            GraphSpecialization::AccessDirect => GraphSpecialization::Regular,
+            other => other,
+        };
         FunctionPathKey {
-            segments: path.segments.clone().into(),
-            specialization: match path.specialization {
-                GraphSpecialization::AccessDirect => GraphSpecialization::Regular,
-                other => other,
-            },
+            path: Rc::new(CallPath {
+                segments: path.segments.clone(),
+                specialization,
+            }),
+            specialization,
         }
     }
 
@@ -147,12 +173,19 @@ impl FunctionPathKey {
         S: Into<String>,
     {
         FunctionPathKey {
-            segments: segments
-                .into_iter()
-                .map(Into::into)
-                .collect::<Vec<_>>()
-                .into(),
+            path: Rc::new(CallPath {
+                segments: segments.into_iter().map(Into::into).collect::<Vec<_>>(),
+                specialization: self.specialization,
+            }),
             specialization: self.specialization,
+        }
+    }
+
+    /// Key of a spelling GraphStore owns, sharing its storage.
+    pub(crate) fn from_shared(path: &Rc<CallPath>) -> Self {
+        FunctionPathKey {
+            path: Rc::clone(path),
+            specialization: path.specialization,
         }
     }
 }
@@ -160,7 +193,10 @@ impl FunctionPathKey {
 impl From<&CallPath> for FunctionPathKey {
     fn from(path: &CallPath) -> Self {
         FunctionPathKey {
-            segments: path.segments.clone().into(),
+            path: Rc::new(CallPath {
+                segments: path.segments.clone(),
+                specialization: path.specialization,
+            }),
             specialization: path.specialization,
         }
     }
@@ -168,9 +204,10 @@ impl From<&CallPath> for FunctionPathKey {
 
 impl From<CallPath> for FunctionPathKey {
     fn from(path: CallPath) -> Self {
+        let specialization = path.specialization;
         FunctionPathKey {
-            segments: path.segments.into(),
-            specialization: path.specialization,
+            path: Rc::new(path),
+            specialization,
         }
     }
 }
@@ -1603,7 +1640,7 @@ impl CallRegistry {
             existing
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.shared_path());
             return existing.clone();
         }
         // `annlowlevel.specialize` / `getfunctionptr` name residual
@@ -1625,7 +1662,7 @@ impl CallRegistry {
             existing
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.shared_path());
             return existing;
         }
         // `bookkeeper.py Bookkeeper.getdesc`: a GraphStore funcobj already
@@ -1649,7 +1686,7 @@ impl CallRegistry {
             entry
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.shared_path());
             return entry;
         }
         let name = key.name().to_string();
@@ -1692,7 +1729,7 @@ impl CallRegistry {
             existing
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.shared_path());
             return existing;
         }
         let host_object = HostObject::new_user_function(graph_func);
@@ -1726,7 +1763,7 @@ impl CallRegistry {
             .insert(host_object.clone(), desc);
         function_desc
             .borrow_mut()
-            .record_funcobj_key(key.segments());
+            .record_funcobj_key(key.shared_path());
         let entry = Rc::new(FunctionEntry {
             host_object,
             function_desc,
@@ -1813,7 +1850,7 @@ impl CallRegistry {
             entry
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(alias_key.segments());
+                .record_funcobj_key(alias_key.shared_path());
         }
         self.aliases
             .borrow_mut()

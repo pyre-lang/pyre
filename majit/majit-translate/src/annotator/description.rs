@@ -41,6 +41,7 @@ use super::signature::ParamType;
 use crate::flowspace::argument::{CallShape, Signature};
 use crate::flowspace::model::{ConstValue, Constant, HostObject, host_getattr};
 use crate::flowspace::pygraph::PyGraph;
+use crate::parse::CallPath;
 use crate::tool::algo::unionfind::SharedUnionFindInfo;
 
 pub type GraphBuilder<'a> = Box<
@@ -1079,6 +1080,22 @@ pub(crate) fn desc_as_host_instance(entry: &DescEntry) -> HostObject {
     }
 }
 
+/// One CallRegistry spelling recorded on a [`FunctionDesc`]:
+/// `segments[skip..]` of a registered key. `skip` is 0 for the key as
+/// registered and 1 for its crate-stripped spelling, so both views share
+/// the key's storage.
+#[derive(Clone, Debug)]
+pub(crate) struct FuncobjKey {
+    segments: Rc<CallPath>,
+    skip: usize,
+}
+
+impl FuncobjKey {
+    pub(crate) fn as_slice(&self) -> &[String] {
+        &self.segments.segments[self.skip..]
+    }
+}
+
 /// RPython `class FunctionDesc(Desc)` (description.py).
 ///
 /// "The 'FunctionDesc' wraps a Python function or method." Fields
@@ -1149,7 +1166,7 @@ pub struct FunctionDesc {
     /// Bookkeeper.getdesc` of the function object). Empty when the
     /// desc was built without a FunDecl (`FunctionDesc::new` fixtures,
     /// pure host-name stubs).
-    pub(crate) funcobj_keys: Vec<Vec<String>>,
+    pub(crate) funcobj_keys: Vec<FuncobjKey>,
 }
 
 /// Upstream `_signature_` tuple (params_s, result_s) attached to
@@ -1219,10 +1236,21 @@ impl FunctionDesc {
     /// [`crate::local_crates::call_registry_funcobj_spellings`] accepts,
     /// the same set `fn_const_registered_host` and
     /// `CallRegistry::lookup` compare through.
-    pub(crate) fn record_funcobj_key(&mut self, segments: &[String]) {
-        for spelling in crate::local_crates::call_registry_funcobj_spellings(segments) {
-            if !self.funcobj_keys.iter().any(|k| k == &spelling) {
-                self.funcobj_keys.push(spelling);
+    pub(crate) fn record_funcobj_key(&mut self, path: &Rc<CallPath>) {
+        let segments = &path.segments;
+        let stripped = crate::local_crates::strip_alias_crate_prefix(segments)
+            .filter(|stripped| stripped.as_slice() != &segments[..]);
+        if let Some(stripped) = &stripped {
+            debug_assert_eq!(stripped.as_slice(), &segments[1..]);
+        }
+        let skips = [Some(0), stripped.map(|_| 1)];
+        for skip in skips.into_iter().flatten() {
+            let spelling = &segments[skip..];
+            if !self.funcobj_keys.iter().any(|k| k.as_slice() == spelling) {
+                self.funcobj_keys.push(FuncobjKey {
+                    segments: Rc::clone(path),
+                    skip,
+                });
             }
         }
     }

@@ -4286,7 +4286,7 @@ impl StoreCore {
     /// from (`bookkeeper.py getdesc`), its graph built at `cachedgraph`.
     /// Same `CallPath.display_name` order as [`Self::iter`].
     /// Aliases of one funcobj share one declaration `Rc`.
-    pub(crate) fn iter_declared(&self) -> Vec<(CallPath, std::rc::Rc<FunctionGraph>)> {
+    pub(crate) fn iter_declared(&self) -> Vec<(std::rc::Rc<CallPath>, std::rc::Rc<FunctionGraph>)> {
         self.register_declared();
         let path_to_key = self.path_to_key.borrow();
         let graphs = self.graphs.borrow();
@@ -4302,7 +4302,7 @@ impl StoreCore {
                     .entry(key)
                     .or_insert_with(|| graphs.get(key).and_then(|slot| self.slot_declaration(slot)))
                     .clone()?;
-                Some((CallPath::clone(path), declared))
+                Some((std::rc::Rc::clone(path), declared))
             })
             .collect();
         entries.sort_by_cached_key(|e| e.0.display_name());

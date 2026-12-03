@@ -112,6 +112,32 @@ pub(crate) fn call_registry_funcobj_spellings(segments: &[String]) -> Vec<Vec<St
     out
 }
 
+/// The path under a leading `crate` / local crate root, borrowed. `None`
+/// when the first segment is not such a root. Same rule as
+/// [`strip_alias_crate_prefix`], without the copy.
+pub(crate) fn crate_alias_tail(segments: &[String]) -> Option<&[String]> {
+    let first = segments.first()?;
+    if is_crate_alias_root(first) {
+        Some(&segments[1..])
+    } else {
+        None
+    }
+}
+
+/// Whether [`call_registry_funcobj_spellings`] of `a` and of `b` share a
+/// spelling, without building either set.
+pub(crate) fn call_registry_funcobj_spellings_eq(a: &[String], b: &[String]) -> bool {
+    if a == b {
+        return true;
+    }
+    match (crate_alias_tail(a), crate_alias_tail(b)) {
+        (Some(sa), Some(sb)) => sa == sb || sa == b || sb == a,
+        (Some(sa), None) => sa == b,
+        (None, Some(sb)) => sb == a,
+        (None, None) => false,
+    }
+}
+
 /// Strip a leading `crate` / local crate, or a harvested foreign callable's
 /// crate root from `callables`. `None` when the path must keep its spelling.
 pub(crate) fn strip_alias_crate_prefix_with(

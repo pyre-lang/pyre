@@ -3009,11 +3009,11 @@ fn install_source_graph(
             return;
         }
     }
-    let func = entry
-        .host_object
-        .user_function()
-        .expect("registered source callable")
-        .clone();
+    assert!(
+        entry.host_object.user_function().is_some(),
+        "registered source callable"
+    );
+    let host_object = entry.host_object.clone();
     let body = body.clone();
     let signature = signature.clone();
     // The registry is the body's global namespace; the entry it owns
@@ -3029,6 +3029,10 @@ fn install_source_graph(
             let source = body
                 .graph()
                 .ok_or_else(|| "the funcobj's graph build produced no graph".to_string())?;
+            let func = host_object
+                .user_function()
+                .expect("registered source callable")
+                .clone();
             lift_callee_to_pygraph_with_func(&source, signature, &registry, func)
                 .map_err(|e| format!("{e}"))
         }));
@@ -3149,7 +3153,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
         if crate::codewriter::call::is_access_directly_path(path) {
             continue;
         }
-        let key = FunctionPathKey::from(path);
+        let key = FunctionPathKey::from_shared(path);
         let entry = if let Some(canonical_key) = by_canonical_path.get(&canonical_strip) {
             if canonical_key != &key {
                 registry.alias(key.clone(), canonical_key);
@@ -3217,7 +3221,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
         let Some(canonical_key) = by_canonical_path.get(&origin_strip) else {
             continue;
         };
-        let alias_key = FunctionPathKey::from(path);
+        let alias_key = FunctionPathKey::from_shared(path);
         if &alias_key != canonical_key {
             registry.alias(alias_key, canonical_key);
         }
@@ -3593,13 +3597,13 @@ fn entry_records_other_callable(
         return true;
     }
     if keys.iter().any(|segs| {
-        let key = FunctionPathKey::from_segments(segs.iter().cloned());
+        let key = FunctionPathKey::from_segments(segs.as_slice().iter().cloned());
         &key != ident_key && identities.contains(&key)
     }) {
         return true;
     }
     keys.iter().any(|segs| {
-        crate::local_crates::call_registry_funcobj_spellings(segs)
+        crate::local_crates::call_registry_funcobj_spellings(segs.as_slice())
             .into_iter()
             .all(|spelling| !claimed.contains(&FunctionPathKey::from_segments(spelling)))
     })
@@ -5316,7 +5320,7 @@ pub(crate) fn register_unsafe_fn_stubs(
             entry
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(ident_key.segments());
+                .record_funcobj_key(ident_key.shared_path());
             if ident_key != key
                 && stub_display_unique(&key, &ident_key)
                 && function_graphs.is_none_or(|store| {
@@ -26692,7 +26696,7 @@ mod tests {
             .expect("host-name occupant")
             .function_desc
             .borrow_mut()
-            .record_funcobj_key(&other.segments);
+            .record_funcobj_key(FunctionPathKey::from(&other).shared_path());
         let local = crate::parse::CallPath::from_segments(["local_mod", "f"]);
         let harvest = vec!["local_mod".to_string(), "f".to_string()];
         alias_fun_decl_identities_onto_registered_display(

@@ -905,11 +905,11 @@ fn fn_const_registered_host(bk: &Bookkeeper, path: &crate::parse::CallPath) -> O
             // both the query and each recorded key so a crate-prefixed
             // identity matches a stripped `funcobj_keys` row (and the
             // reverse) through one function.
-            let query = crate::local_crates::call_registry_funcobj_spellings(&path.segments);
             fd.funcobj_keys.iter().any(|k| {
-                crate::local_crates::call_registry_funcobj_spellings(k)
-                    .iter()
-                    .any(|stored| query.iter().any(|q| q == stored))
+                crate::local_crates::call_registry_funcobj_spellings_eq(
+                    &path.segments,
+                    k.as_slice(),
+                )
             })
         };
         if !matches {

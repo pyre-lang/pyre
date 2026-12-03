@@ -474,6 +474,9 @@ fn peel_list_family_prefix(spelling: &str) -> &str {
 /// [`list_family_bare_vec_spelling`] rewrites a qualified template onto
 /// that existing `Vec<` projector.
 pub(crate) fn is_list_family_spelling(spelling: &str) -> bool {
+    if !spelling.contains("Vec") {
+        return false;
+    }
     if majit_ir::descr::is_shared_u8_slice_spelling(spelling) {
         return false;
     }
@@ -1672,6 +1675,9 @@ fn unique_path_suffix_value<T: Clone + PartialEq>(
     let leaf = lookup.rsplit("::").next().unwrap_or(lookup);
     let mut found: Option<&T> = None;
     for (key, value) in values {
+        if !key.ends_with(leaf) {
+            continue;
+        }
         let key_leaf = key.rsplit("::").next().unwrap_or(key);
         if key_leaf != leaf {
             continue;
