@@ -15756,6 +15756,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // at the portal `jit_merge_point`, past the startblock `ref_copy`s
     // that would read unbound r0. Seed the Int greens
     // `[next_instr=0, is_being_profiled=0]` the merge lists (`gi`).
+    // The `**kwargs` dict build above can minor-collect; read the callee
+    // code back from its shadow slot.
+    w_code = pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const ();
     let inline_merge_pc = crate::state::pyjitcode_for_code(w_code).and_then(|pjc| {
         crate::trace::static_entry_merge_point(body.code, pjc.loop_scan(), 0).map(|op| op.pc)
     });
