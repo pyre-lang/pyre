@@ -1,5 +1,6 @@
-# pyre-check: max-pypy-ratio=3.2
-# macOS dynasm reads 0.9x; the floor, a fourth of the ceiling, sits under it.
+# pyre-check: max-pypy-ratio=2
+# Readings 0.7x-1.3x (dynasm 0.7x, ubuntu cranelift 1.3x). A ceiling of 2
+# keeps the reading in 0.5x..2x.
 # Owner is just over INLINE_EAGER_MAX_BYTES, so the merge waits on
 # 40*owner_bytes bridge entries. N runs past that trip.
 N = 45454546
