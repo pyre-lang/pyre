@@ -5055,7 +5055,21 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
             // `eval_loop_jit_portal`. Fall through to that assembler
             // path. Residual `assembler_call=False` `execute_varargs`s
             // the portal runner and forces the virtualizable.
-        } else if let Some(index) = portal_index {
+            //
+            // `generator.py send_ex` hits `generatorentry_driver.jit_merge_point`
+            // when `should_not_inline`. `warmspot.py rewrite_jit_merge_point`
+            // turns that graph into a stub whose only call is `portal_runner`;
+            // `_opimpl_recursive_call` / `do_recursive_call` then record
+            // `portal_runner_adr` (`assembler_call=True` → `direct_assembler_call`).
+            // Helper-walking `generatorentry_portal_portal` is the same
+            // loop-bearing abort as walking `eval_loop_jit_portal`. FOR_ITER
+            // already takes `descend_generatorentry` (`CALL_ASSEMBLER`); zip
+            // reaches the same opcode through `space.next` → this recursive
+            // call. Skip `perform_call` of that portal copy (`jd_index`
+            // below) and fall through to the assembler / residual runner.
+        } else if jd_index != crate::genentry_state::GENERATORENTRY_JD_INDEX
+            && let Some(index) = portal_index
+        {
             if let Some(body) = sub_jitcode_body_by_index(index) {
                 let int_args: Vec<OpRef> = greens_i
                     .iter()

@@ -345,4 +345,107 @@ zip_one_list_hot()
 zip_one_gen_hot()
 zip_one_user_hot()
 
+
+def zip_tuple_and_list_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for a, b in zip(T_ZIP_ONE, L_ZIP_ONE):
+            s += a + b
+    print("zip_tuple_and_list", s)
+
+
+def zip_range_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for (a,) in zip(range(4)):
+            s += a
+    print("zip_range", s)
+
+
+class ZipUserIter:
+    def __init__(self, n):
+        self.n = n
+        self.i = 0
+        self.calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.i >= self.n:
+            raise StopIteration
+        value = self.i
+        self.i += 1
+        return value
+
+
+def zip_user_iter_hot():
+    s = 0
+    calls = 0
+    for _ in range(N_ZIP_ONE):
+        it = ZipUserIter(4)
+        for (a,) in zip(it):
+            s += a
+        calls += it.calls
+    print("zip_user_iter", s, calls)
+
+
+def zip_strict_mismatch_hot():
+    shorter = 0
+    longer = 0
+    for _ in range(N_ZIP_ONE):
+        try:
+            for a, b in zip((1, 2, 3), (10, 20), strict=True):
+                shorter += a + b
+        except ValueError:
+            shorter += 1
+        try:
+            for a, b in zip((1, 2), (10, 20, 30), strict=True):
+                longer += a + b
+        except ValueError:
+            longer += 1
+    print("zip_strict_mismatch", shorter, longer)
+
+
+class ZipNextBoom:
+    def __init__(self, n, boom_at):
+        self.n = n
+        self.boom_at = boom_at
+        self.i = 0
+        self.calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.i == self.boom_at:
+            raise ValueError("zip-next")
+        if self.i >= self.n:
+            raise StopIteration
+        value = self.i
+        self.i += 1
+        return value
+
+
+def zip_raising_next_hot():
+    boom = ZipNextBoom(4, 2)
+    partner = ZipUserIter(4)
+    errors = 0
+    s = 0
+    try:
+        for a, b in zip(boom, partner):
+            s += a + b
+    except ValueError:
+        errors += 1
+    print("zip_raising_next", s, errors, boom.calls, partner.calls)
+
+
+zip_tuple_and_list_hot()
+zip_range_hot()
+zip_user_iter_hot()
+zip_strict_mismatch_hot()
+zip_raising_next_hot()
+
 print("OK")

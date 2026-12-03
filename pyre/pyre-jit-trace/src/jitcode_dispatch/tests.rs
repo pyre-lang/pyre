@@ -12402,13 +12402,14 @@ fn assembled_struct_quasi_descr_is_the_group_mutate_row(
     )
 }
 
-fn assembled_struct_quasi_descr_is_the_group_mutate_row_keys(
+fn assembled_struct_quasi_descr_is_the_group_mutate_row_keys_named(
     owner_leaf: &str,
     field_leaf: &str,
     mutate_leaf: &str,
     expected_field: DescrRef,
     expected_mutate: DescrRef,
     keys: &[&str],
+    mut names: Option<&mut Vec<String>>,
 ) -> usize {
     let mut seen = 0usize;
     for jc in crate::jitcode_runtime::all_jitcodes() {
@@ -12466,9 +12467,31 @@ fn assembled_struct_quasi_descr_is_the_group_mutate_row_keys(
                 jc.name
             );
             seen += 1;
+            if let Some(names) = names.as_mut() {
+                names.push(jc.name.clone());
+            }
         }
     }
     seen
+}
+
+fn assembled_struct_quasi_descr_is_the_group_mutate_row_keys(
+    owner_leaf: &str,
+    field_leaf: &str,
+    mutate_leaf: &str,
+    expected_field: DescrRef,
+    expected_mutate: DescrRef,
+    keys: &[&str],
+) -> usize {
+    assembled_struct_quasi_descr_is_the_group_mutate_row_keys_named(
+        owner_leaf,
+        field_leaf,
+        mutate_leaf,
+        expected_field,
+        expected_mutate,
+        keys,
+        None,
+    )
 }
 
 #[test]
@@ -15227,6 +15250,11 @@ fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
     );
 }
 
+fn jitcode_is_space_next(name: &str) -> bool {
+    let tail = name.rsplit("::").next().unwrap_or(name);
+    tail == "next" || tail == "shortcut_next"
+}
+
 fn jitcode_named_calls(code: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pc = 0;
@@ -15278,6 +15306,8 @@ fn jitcode_named_calls(code: &[u8]) -> Vec<(String, String)> {
 fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
     // `functional.py` `W_Zip.next_w` length==2 arm, recorded by
     // `specialize.rs ZIP_NEXT_DESCENT`. Inner `space.next` is
+    // `descroperation.py next` (`use_special_method_shortcut` of `__next__`);
+    // exact-type arms record their guards, including
     // `W_FastTupleIterObject.descr_next` over `W_TupleObject`. The product
     // is `w_specialised_tuple_oo_new` (`fuse_boxing_alloc` → `new_with_vtable`).
     let zip = crate::jitcode_runtime::pathed_jitcode(
@@ -15290,8 +15320,21 @@ fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
     let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&zip.code)
         .map(|op| op.opname)
         .collect();
+    let calls = jitcode_named_calls(&zip.code);
     assert_eq!(zip.calldescr().arg_classes, "r", "ops={ops:?}");
     assert_eq!(zip.calldescr().result_type, 'r', "ops={ops:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|(op, name)| { op.starts_with("inline_call") && jitcode_is_space_next(name) }),
+        "length-2 arm must call space.next; calls={calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(op, name)| {
+            op.contains("residual") && name.contains("zip_two_tuple_next_other")
+        }),
+        "length-2 arm must not residualise zip_two_tuple_next_other on the recorded path; calls={calls:?}"
+    );
     // The item load is `tuple_exact_item`: `wrappeditems` is `[*]`, so the
     // read is `getarrayitem_gc_r_pure`, not a residual `w_tuple_getitem`.
     let item =
@@ -15333,7 +15376,7 @@ fn zip_two_tuple_next_jitcode_is_the_tuple_iter_leaf() {
 fn zip_two_tuple_next_jitcode_records_the_length_one_arm() {
     // `functional.py` `W_Zip.next_w` length==1 arm, recorded by the same
     // `specialize.rs ZIP_NEXT_DESCENT` leaf as length==2. Inner `space.next`
-    // is `W_FastTupleIterObject.descr_next`; the product is `w_tuple_new_one`
+    // is `descroperation.py next`; the product is `w_tuple_new_one`
     // (`space.newtuple([w])` → `new_array_clear` / `new_with_vtable`).
     let zip = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::zip_two_tuple_next",
@@ -15351,10 +15394,16 @@ fn zip_two_tuple_next_jitcode_records_the_length_one_arm() {
         "zip_two_tuple_next collapsed to one residual; ops={ops:?} calls={calls:?}"
     );
     assert!(
-        calls.iter().any(|(op, name)| {
-            op.starts_with("inline_call") && name.contains("tuple_iter_descr_next")
+        calls
+            .iter()
+            .any(|(op, name)| { op.starts_with("inline_call") && jitcode_is_space_next(name) }),
+        "length-1 arm must call space.next; calls={calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(op, name)| {
+            op.contains("residual") && name.contains("zip_two_tuple_next_other")
         }),
-        "length-1 arm must reach tuple_iter_descr_next; calls={calls:?}"
+        "length-1 arm must not residualise zip_two_tuple_next_other on the recorded path; calls={calls:?}"
     );
     assert!(
         calls.iter().any(|(op, name)| {
@@ -15604,10 +15653,61 @@ fn zip_root_call_result_numbers_a_helper_section() {
     let zip_index = zip
         .try_index()
         .expect("zip_two_tuple_next must have a jitcode index");
-    let zip_live = crate::jitcode_runtime::decoded_ops(&zip.code)
-        .find(|op| op.opname == "live")
+    // The first `-live-` sits on the length / exact-list prefix, from which
+    // `dont_look_inside` `zip_two_tuple_next_other` is still reachable.
+    // Numbered-helper resume is the recorded `W_Zip.next_w` path: after
+    // `space.next` (`descroperation.py next`) on length 1/2.
+    let zip_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&zip.code).collect();
+    let calls = jitcode_named_calls(&zip.code);
+    let call_ops: Vec<_> = zip_ops
+        .iter()
+        .filter(|op| op.opname.contains("call"))
+        .collect();
+    assert_eq!(
+        call_ops.len(),
+        calls.len(),
+        "named calls must align with decoded call ops; calls={calls:?}"
+    );
+    let next_after = call_ops
+        .iter()
+        .zip(calls.iter())
+        .find(|(_, (kind, name))| kind.starts_with("inline_call") && jitcode_is_space_next(name))
+        .map(|(op, _)| op.next_pc)
+        .expect("zip_two_tuple_next must inline_call space.next");
+    let lives: Vec<usize> = zip_ops
+        .iter()
+        .filter(|op| op.opname == "live")
         .map(|op| op.pc)
-        .expect("zip_two_tuple_next must have a -live-");
+        .collect();
+    let live_dump: Vec<String> = lives
+        .iter()
+        .map(|&pc| {
+            format!(
+                "live@{pc} blocker={}",
+                helper_resume_must_execute_reaches_blocker(zip_index, pc, None)
+            )
+        })
+        .collect();
+    let op_dump: Vec<String> = zip_ops
+        .iter()
+        .map(|op| format!("{}@{}", op.opname, op.pc))
+        .collect();
+    let zip_live = lives
+        .iter()
+        .copied()
+        .filter(|&pc| pc >= next_after)
+        .find(|&pc| !helper_resume_must_execute_reaches_blocker(zip_index, pc, None))
+        .or_else(|| {
+            lives
+                .iter()
+                .copied()
+                .find(|&pc| !helper_resume_must_execute_reaches_blocker(zip_index, pc, None))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no numbered-helper live on the recorded space.next path; next_after={next_after} lives={live_dump:?} calls={calls:?} ops={op_dump:?}"
+            )
+        });
 
     let (code, call_pc, live_pc) = for_iter_residual_then_live();
     assert_eq!(
@@ -15730,16 +15830,27 @@ fn zip_root_call_result_numbers_a_helper_section() {
         "innermost zip resume pc must be a decodable -live-"
     );
     assert!(
-        !helper_resume_reaches_blocker(zip_index, zip_live, None),
+        helper_resume_pc_is_call_live(zip_index, zip_live),
+        "zip helper -live- after space.next is the CALL catch fallthrough"
+    );
+    assert!(
+        !helper_resume_must_execute_reaches_blocker(zip_index, zip_live, None),
         "a guard at the zip helper -live- must stay numbered, not collapse to CALL"
+    );
+    assert!(
+        !helper_resume_carrier_section_reaches_blocker(zip_index, zip_live, None),
+        "carrier numbering at that CALL live uses must-execute, not CFG catch-arm"
+    );
+    assert!(
+        !helper_resume_success_remaining_reaches_blocker(zip_index, zip_live, None),
+        "success-remaining from the zip CALL live must not treat the catch-arm strict residual as a trailing blocker"
     );
 }
 
-/// `if a.is_null()` / `if b.is_null()` after each `tuple_iter_descr_next`
-/// is `goto_if_not_ptr_iszero` in the zip helper. The cursor store itself
-/// is `w_tuple_iter_set_index` inside the inlined `tuple_iter_descr_next`.
-/// Both polarities resume in the helper: the remaining body does not
-/// reach a residual the blackhole cannot finish.
+/// `space.next` (`descroperation.py next`) is an `inline_call` from the
+/// zip helper. StopIteration matching and the builtin descr_next null
+/// check live in that callee; both polarities resume in the helper: the
+/// remaining body does not reach a residual the blackhole cannot finish.
 #[test]
 fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
     let zip = crate::jitcode_runtime::pathed_jitcode(
@@ -15749,19 +15860,29 @@ fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
     let zip_index = zip
         .try_index()
         .expect("zip_two_tuple_next must have a jitcode index");
-    let next = crate::jitcode_runtime::pathed_jitcode(
+    let next = crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::baseobjspace::next")
+        .expect("space.next must be a discovered jitcode");
+    let _next_body = next.try_body().expect("space.next body must be assembled");
+    let tuple_next = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::tuple_iter_descr_next",
     )
     .expect("tuple_iter_descr_next must be a discovered jitcode");
-    let next_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&next.code)
+    let tuple_next_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&tuple_next.code)
         .map(|op| op.opname)
         .collect();
     // `w_tuple_iter_set_index` is `inline_call_ir_v` after `int_add`.
     assert!(
-        next_ops.iter().any(|op| *op == "inline_call_ir_v"),
-        "tuple cursor store is set_index (inline_call_ir_v); ops={next_ops:?}"
+        tuple_next_ops.iter().any(|op| *op == "inline_call_ir_v"),
+        "tuple cursor store is set_index (inline_call_ir_v); ops={tuple_next_ops:?}"
     );
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&zip.code).collect();
+    let calls = jitcode_named_calls(&zip.code);
+    assert!(
+        calls
+            .iter()
+            .any(|(op, name)| { op.starts_with("inline_call") && jitcode_is_space_next(name) }),
+        "zip_two_tuple_next must inline_call space.next; calls={calls:?}"
+    );
     let null_guards: Vec<_> = ops
         .iter()
         .filter(|op| {
@@ -15770,9 +15891,18 @@ fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
                 || op.opname.contains("isnull")
         })
         .collect();
+    let next_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&next.code).collect();
+    let next_null_guards: Vec<_> = next_ops
+        .iter()
+        .filter(|op| {
+            op.opname.contains("ptr_iszero")
+                || op.opname.contains("ptr_nonzero")
+                || op.opname.contains("isnull")
+        })
+        .collect();
     assert!(
-        !null_guards.is_empty(),
-        "zip_two_tuple_next must null-check each iterator next; ops={ops:?}"
+        !null_guards.is_empty() || !next_null_guards.is_empty(),
+        "space.next / zip_two_tuple_next must null-check iterator next; zip_ops={ops:?} next_ops={next_ops:?}"
     );
     for guard in &null_guards {
         let resume_pc = crate::jitcode_runtime::decoded_ops(&zip.code)
@@ -15780,7 +15910,7 @@ fn zip_two_tuple_next_null_guard_stays_inside_the_helper() {
             .map(|op| op.pc)
             .unwrap_or(guard.pc);
         assert!(
-            !helper_resume_reaches_blocker(zip_index, resume_pc, None),
+            !helper_resume_must_execute_reaches_blocker(zip_index, resume_pc, None),
             "GuardIsnull at pc={} must not collapse to the FOR_ITER CALL",
             guard.pc
         );

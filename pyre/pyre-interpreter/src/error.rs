@@ -304,6 +304,12 @@ pub fn exception_from_call_type_error(w_constructor: PyObjectRef, w_inst: PyObje
 /// Floyd cycle-detection over the `__context__` chain, breaking the
 /// loop by writing `None` into the offending link before the new
 /// `w_context` is attached.
+///
+/// `#[inline(never)]` so this loop is its own graph. `look_inside_graph`
+/// residualises it (`policy.py contains_loop`); `chain_exceptions` /
+/// [`chain_context`] stay the loop-free prefix and Call this on the
+/// store path, the `sys_exc_info` / `_get_topmost_exception` split.
+#[inline(never)]
 fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<(), PyError> {
     let mut w_rabbit = w_context;
     let mut w_tortoise = w_context;
@@ -378,10 +384,11 @@ pub(crate) fn system_error_from_cause(message: String, mut cause: PyError) -> Py
 
 /// Whether [`chain_context`] would write `exc.__context__`.
 ///
-/// A residual call that takes `exc` forces a still-virtual exception even
-/// when the body would return without storing.  The in-trace catch
-/// compensation uses this to skip that call on a no-op (self-reraise,
-/// already-stamped context, no active handler).
+/// Inlined into [`chain_context`] so a walked `chain_context` records these
+/// tests as getfield + guard (`error.py chain_exceptions` `space.is_w` /
+/// `w_value.w_context is None`).
+#[majit_macros::always_inline]
+#[inline(always)]
 pub fn chain_context_would_write(exc: PyObjectRef, active: PyObjectRef) -> bool {
     if exc.is_null()
         || active.is_null()
@@ -408,6 +415,60 @@ pub fn chain_context(exc: PyObjectRef, active: PyObjectRef) {
     }
     let _ = _break_context_cycle(exc, active);
     unsafe { pyre_object::interp_exceptions::w_exception_set_context(exc, active) };
+}
+
+/// Residual arm of `executioncontext.py sys_exc_info`: the generator-chain
+/// walk is `ExecutionContext._get_topmost_exception` (a loop).
+/// `#[inline(never)]` so `look_inside_graph` residualises this graph
+/// (`policy.py contains_loop`) and [`record_context_on_exception`] stays
+/// the loop-free prefix, the `sys_exc_info` / `_get_topmost_exception` split.
+///
+/// Pub so catch compensation can residual-call this graph when
+/// `current_gen_or_coroutine` is live (`record_inline_exception_context`).
+#[inline(never)]
+pub fn sys_exc_info_from_generator_chain(ec: *const crate::PyExecutionContext) -> PyObjectRef {
+    if ec.is_null() {
+        return pyre_object::PY_NULL;
+    }
+    unsafe { (*ec)._get_topmost_exception() }
+}
+
+/// `error.py OperationError.record_context` on a normalized exception:
+/// `last = ec.sys_exc_info()` then `chain_exceptions`.
+///
+/// `handle_exception_with_context` runs [`PyError::record_context`]; an
+/// in-trace raise never enters that dispatch, so the catch compensation
+/// walks this body (`pyjitpl.py` helper subwalk). The `sys_exc_info`
+/// prefix is inlined so a null `sys_exc_operror` records `GETFIELD_GC`
+/// plus `GUARD_ISNULL` rather than a residual TLS read; the generator
+/// chain is [`sys_exc_info_from_generator_chain`] (a loop, residual).
+///
+/// `#[inline(never)]` so the walker can resolve this graph by path.
+#[inline(never)]
+pub fn record_context_on_exception(exc: PyObjectRef, ec: *const crate::PyExecutionContext) {
+    if exc.is_null() || ec.is_null() {
+        return;
+    }
+    if !unsafe { pyre_object::is_exception(exc) } {
+        return;
+    }
+    // `executioncontext.py sys_exc_info`:
+    //   operr = self.sys_exc_operror
+    //   if operr is not None: return operr
+    //   if self.current_gen_or_coroutine:
+    //       return self._get_topmost_exception()
+    //   return None
+    let last = unsafe {
+        let operr = (*ec).current_exception();
+        if !operr.is_null() {
+            operr
+        } else if !(*ec).current_gen_or_coroutine().is_null() {
+            sys_exc_info_from_generator_chain(ec)
+        } else {
+            pyre_object::PY_NULL
+        }
+    };
+    chain_context(exc, last);
 }
 
 #[derive(Debug, Clone)]
@@ -1328,57 +1389,114 @@ fn traceback_frame_names_module(co_filename: &str, module_names: &[&str]) -> boo
 }
 
 /// [`PyError::to_exc_object`] behind the residual-call ABI:
-/// one pointer in, one pointer out, and a body the codewriter does not
-/// look inside.
+/// one pointer in, one pointer out.
 ///
 /// The lowered raise path emits this spelling instead of the method
-/// (`front/result_exc.rs`'s callee rule), so materialising the exception
-/// keeps its shadow-stack roots, `w_exception_new_empty_impl`, and the
-/// WTF-8 and allocation machinery under it out of the caller's JitCode.
-/// A jitcode that merely *can* raise otherwise carries all of it, and one
-/// un-lowered call anywhere in that body refuses the whole descent.
+/// (`front/result_exc.rs`'s callee rule). Residual ABI: the argument is
+/// the `PyError` GCREF (`PyErrorObject *`), the same ref-banked word
+/// `error_carrier_edges` `lower_carrier_raises` passes and `jtransform`
+/// retypes onto the parameter. Reconstruct the handle; the word is not a
+/// pointer to a handle.
 ///
-/// The pointer spellings are load-bearing: the call-target trampoline
-/// reads word-sized arguments and cannot see through a reference or the
-/// `PyObjectRef` alias. The word *is* the `PyError` instance (`GcPtr`),
-/// matching `InstanceRepr.rtype_method("to_exc_object")` and
-/// `error.py OperationError.get_w_value(self)`. It is not a pointer to a
-/// stack slot holding that handle: `(*err).to_exc_object()` would read
-/// `ob_type` as the handle and materialise from the type object.
-///
-/// Residual ABI: the argument is the `PyError` GCREF (`PyErrorObject *`),
-/// the same ref-banked word `error_carrier_edges` `lower_carrier_raises`
-/// passes and `jtransform` retypes onto the parameter. Reconstruct the
-/// handle; the word is not a pointer to a handle.
+/// Looked inside for the un-normalized carrier (`error.py
+/// OperationError.setup` with `_w_value is None`): the body is malloc +
+/// setfield of an empty `W_BaseException`, so a same-trace raise→catch
+/// virtualizes both objects. Fused `pyerror_*_to_exc_object` constructors
+/// stay `dont_look_inside`. The pointer spellings are load-bearing: the
+/// call-target trampoline reads word-sized arguments and cannot see
+/// through a reference or the `PyObjectRef` alias. The word *is* the
+/// `PyError` instance (`GcPtr`), matching
+/// `InstanceRepr.rtype_method("to_exc_object")` and
+/// `error.py OperationError.get_w_value(self)`.
 ///
 /// # Safety
 /// `err` must be a live `PyErrorObject` (the [`PyError`] handle word).
 #[majit_macros::getfunctionptr]
-pub unsafe fn pyerror_to_exc_object(err: *mut PyError) -> *mut pyre_object::PyObject {
+pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
     unsafe {
-        PyError(std::ptr::NonNull::new_unchecked(
-            err as *mut PyErrorObject as PyObjectRef,
-        ))
-        .to_exc_object()
+        // Raw field reads, the `pyerror_from_exc_object` shape. A
+        // `PyError` method receiver is `&mut NonNull` (pointer to the
+        // handle slot), which `look_inside_graph` does not treat as the
+        // GCREF; the residual ABI word *is* the instance.
+        let exc_object = (*err).exc_object;
+        if !exc_object.is_null() && pyre_object::is_exception(exc_object) {
+            return exc_object;
+        }
+        // Un-normalized carrier: `error.py OperationError.setup(w_type)`
+        // with `_w_value is None`. `OperationError.get_w_value` does not
+        // instantiate; `OperationError.normalize_exception` does `Class()`
+        // when the value is read. The residual ABI still needs a
+        // `W_BaseException`, so this is `objspace.py allocate_instance` as
+        // malloc + setfield (`w_exception_setup_empty`).
+        if exc_object.is_null()
+            && (*err).message.is_null()
+            && (*err).fmt_valuefmt_len == 0
+            && !(*err).w_type.is_null()
+        {
+            return pyerror_to_exc_object_unnormalized(err);
+        }
+        pyerror_to_exc_object_materialize(err)
     }
 }
 
+/// Empty `W_BaseException` shell for `(Class, None)`.
+///
+/// `#[inline(never)]` so `fuse_boxing_alloc` sees `w_exception_setup_empty`
+/// as `new_with_vtable` + setfield, the `make_pyerror_deferred_t` split.
+#[inline(never)]
+unsafe fn pyerror_to_exc_object_unnormalized(
+    err: *mut PyErrorObject,
+) -> *mut pyre_object::PyObject {
+    unsafe {
+        // `err` is a young `PyErrorObject`. `w_exception_setup_empty` is
+        // `objspace.py allocate_instance` / `malloc_typed_managed` and
+        // can collect; the handle word sits on the shadow stack
+        // (`gc_roots.rs pin_root` / `shadowstack.py expand_pop_roots`)
+        // so the write-back names the forwarded carrier. The bracket is
+        // the `RootBracketPlan` shape the codewriter erases from a
+        // looked-inside body.
+        let roots = pyre_object::gc_roots::push_roots();
+        let err_slot = pyre_object::gc_roots::shadow_stack_len();
+        let err = roots.pin_root(err as pyre_object::PyObjectRef) as *mut PyErrorObject;
+        let kind = (*err).kind;
+        let type_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _w_type = roots.pin_root((*err).w_type);
+        let exc = pyre_object::interp_exceptions::w_exception_setup_empty(
+            kind_to_exc_kind(kind),
+            roots.get(type_slot),
+        );
+        let err = roots.get(err_slot) as *mut PyErrorObject;
+        (*err).exc_object = exc;
+        pyre_object::gc_hook::try_gc_write_barrier(err as pyre_object::gc_hook::GCREF);
+        exc
+    }
+}
+
+/// Message / already-a-value materialisation. Separate from
+/// [`pyerror_to_exc_object_unnormalized`] so `look_inside_graph` can
+/// accept the un-normalized raise without this body's
+/// `w_exception_new_empty` / `normalize_exception` residual.
+#[inline(never)]
+fn pyerror_to_exc_object_materialize(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
+    PyError::from_raw(err as PyObjectRef).to_exc_object_materialize()
+}
+
 /// [`PyError::from_exc_object`] behind the residual-call ABI:
-/// one pointer in, one pointer out, and a body the codewriter does not
-/// look inside.
+/// one pointer in, one pointer out.
 ///
 /// `error_carrier_edges` `land_from_exc_object` rebuilds the carrier from
 /// `last_exc_value` the way `exceptiontransform.py` rewrites
-/// `except OperationError as e`. Interpreting that body residual-calls
-/// `make_pyerror_from_exc_object` (`dont_look_inside`) at a symbolic
-/// fnaddr, so the blackhole's `bhimpl_inline_call_*` must
-/// `cpu.bh_call_*(jitcode.fnaddr)` instead. The pointer spellings are
-/// load-bearing: the call-target trampoline reads word-sized arguments
-/// and cannot see through a reference or the `PyObjectRef` alias.
+/// `except OperationError as e`. Looked inside: `w_exception_get_kind` /
+/// `instance_getclass` are getfields, and `alloc_pyerror_object` is
+/// `malloc_typed_managed`, so a same-trace raise→catch reads the virtual
+/// exception back (`optimizeopt/virtualize`). The display string is
+/// derived lazily from `exc_object` (`message_text`), never here.
+/// The pointer spellings are load-bearing: the call-target trampoline
+/// reads word-sized arguments and cannot see through a reference or the
+/// `PyObjectRef` alias.
 ///
 /// # Safety
 /// `obj` must point to a live `PyErrorObject` or `W_BaseException`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *mut PyErrorObject {
     let mut carrier_traceback = std::ptr::null_mut();
     if is_pyerror_object(obj) {
@@ -1410,26 +1528,44 @@ pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *m
         }
         let obj = roots.get(obj_slot);
         let kind = pyre_object::interp_exceptions::w_exception_get_kind(obj);
-        // The display string is derived lazily from `exc_object`
-        // (`message_text`), never here: conversion runs on every
-        // raise propagation, and stringifying the args eagerly would
-        // execute their `__str__` at raise time instead of at
-        // display time.
-        PyError(std::ptr::NonNull::new_unchecked(
-            make_pyerror_from_exc_object(
-                PyError::kind_from_exc(kind),
-                obj,
-                roots.get(tb_slot),
-                true,
-                false,
-                -1,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                crate::baseobjspace::exception_getclass(obj),
-            ),
-        ))
+        let type_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _w_class = roots.pin_root(pyre_object::mapdict::instance_getclass(obj));
+        alloc_pyerror_object(
+            PyError::kind_from_exc(kind),
+            roots.get(obj_slot),
+            roots.get(tb_slot),
+            true,
+            false,
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            roots.get(type_slot),
+        )
         .raw()
     }
+}
+
+/// Word-ABI trampoline for [`pyerror_to_exc_object`].
+///
+/// `dont_look_inside` used to emit this (`rlib/jit.py dont_look_inside`
+/// plus `lltype.getfunctionptr`). The conversion is now looked inside for
+/// the un-normalized carrier (`error.py OperationError.setup` with
+/// `_w_value is None`); the residual ABI still needs a published fnaddr
+/// (`error_carrier_edges` `lower_carrier_raises`, blackhole
+/// `bhimpl_inline_call_*`). Same one-word shape as
+/// [`from_exc_object_method_jit_abi`].
+#[doc(hidden)]
+pub extern "C" fn __majit_call_target_pyerror_to_exc_object(__majit_arg_0: i64) -> i64 {
+    majit_ir::icf_identity!("error::__majit_call_target_pyerror_to_exc_object");
+    unsafe { pyerror_to_exc_object(__majit_arg_0 as *mut PyErrorObject) as i64 }
+}
+
+/// Word-ABI trampoline for [`pyerror_from_exc_object`]. Twin of
+/// [`__majit_call_target_pyerror_to_exc_object`].
+#[doc(hidden)]
+pub extern "C" fn __majit_call_target_pyerror_from_exc_object(__majit_arg_0: i64) -> i64 {
+    majit_ir::icf_identity!("error::__majit_call_target_pyerror_from_exc_object");
+    unsafe { pyerror_from_exc_object(__majit_arg_0 as *mut pyre_object::PyObject) as i64 }
 }
 
 /// [`PyError::type_error`] and [`PyError::to_exc_object`] fused into one
@@ -2992,6 +3128,10 @@ impl PyError {
     /// materialises it once and memoises it into `self.exc_object` so repeat
     /// calls return the same instance (`get_w_value` write-once, error.py:349).
     ///
+    /// `#[inline(never)]` is load-bearing: rustc otherwise folds this into
+    /// `pyerror_to_exc_object` and the un-normalized empty-malloc arm is
+    /// lost in the materialise graph. Twin of `make_pyerror_deferred_t`.
+    ///
     /// Mirrors `pypy/interpreter/error.py:OperationError.get_w_value`'s
     /// upgrade-to-exception-instance path: when the OperationError
     /// carries a raw message (the `oefmt` shape), the materialised
@@ -3002,7 +3142,27 @@ impl PyError {
     /// so a raw message stamps that one-element array and `str(e)`,
     /// `repr(e)`, and `e.args == (msg,)` follow `descr_str` /
     /// `descr_getargs`.
+    #[inline(never)]
     pub fn to_exc_object(&mut self) -> PyObjectRef {
+        // Residual ABI + walkable body live on [`pyerror_to_exc_object`]:
+        // a method receiver is `&mut NonNull`, not the GCREF word
+        // `error_carrier_edges` `lower_carrier_raises` passes.
+        // `pin_root` is a safepoint (`shadowstack.py expand_pop_roots`);
+        // reload the handle so the GCREF word the body reads is the
+        // forwarded carrier.
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = self.pin(&roots);
+        let result = unsafe { pyerror_to_exc_object(self.raw()) };
+        self.reload(&roots, slot);
+        result
+    }
+
+    /// Message / already-a-value materialisation. Separate from
+    /// [`pyerror_to_exc_object_unnormalized`] so `look_inside_graph` can
+    /// accept the un-normalized raise without this body's
+    /// `w_exception_new_empty` / `normalize_exception` residual.
+    #[inline(never)]
+    fn to_exc_object_materialize(&mut self) -> PyObjectRef {
         if self.has_exception_instance() {
             // `to_exc_object` has no error channel; a failing
             // `__traceback__` setter on a non-`W_BaseException` value is

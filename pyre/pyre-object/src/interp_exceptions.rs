@@ -1750,6 +1750,220 @@ unicode_error_allocator!(
     UnicodeTranslateError
 );
 
+/// `objspace.py allocate_instance` for a builtin exception whose class word
+/// is already known. Twin of `error.py OperationError.setup` /
+/// `make_pyerror_deferred_t`: `#[inline(never)]` so rustc does not fold this
+/// into `to_exc_object`, and `w_class` is a Ptr parameter so
+/// `lower_struct_ptr_writes` sees a Ptr field.
+///
+/// Looked inside: the type word is this realbase constant, so
+/// `fuse_boxing_alloc` lowers to `new_with_vtable` plus one `setfield` per
+/// member (same as `unicode_error_allocator`). `allocate_exception` /
+/// `w_exception_new_empty_impl` pick the type word at runtime and residualise.
+macro_rules! exception_setup_empty_extended {
+    ($(#[$doc:meta])* $name:ident, $pytype:ident, $kind:ident) => {
+        $(#[$doc])*
+        #[inline(never)]
+        pub fn $name(w_class: PyObjectRef) -> PyObjectRef {
+            crate::lltype::malloc_typed_managed(W_ExceptionExtended {
+                base: W_BaseException {
+                    ob_header: PyObject {
+                        ob_type: &$pytype as *const PyType,
+                        w_class,
+                    },
+                    kind: ExcKind::$kind,
+                    args_w: PY_NULL,
+                    w_cause: PY_NULL,
+                    w_context: PY_NULL,
+                    w_traceback: PY_NULL,
+                    suppress_context: false,
+                    w_dict: PY_NULL,
+                },
+                w_object: PY_NULL,
+                w_start: PY_NULL,
+                w_end: PY_NULL,
+                w_reason: PY_NULL,
+                w_encoding: PY_NULL,
+                w_errno: PY_NULL,
+                w_winerror: PY_NULL,
+                w_strerror: PY_NULL,
+                w_filename: PY_NULL,
+                w_filename2: PY_NULL,
+                written: -1,
+                w_code: PY_NULL,
+                w_value: PY_NULL,
+                w_exc_name: PY_NULL,
+                w_attr_obj: PY_NULL,
+                w_import_path: PY_NULL,
+                w_import_name_from: PY_NULL,
+                w_import_msg: PY_NULL,
+                w_syntax_msg: PY_NULL,
+                w_syntax_filename: PY_NULL,
+                w_syntax_lineno: PY_NULL,
+                w_syntax_offset: PY_NULL,
+                w_syntax_text: PY_NULL,
+                w_syntax_end_lineno: PY_NULL,
+                w_syntax_end_offset: PY_NULL,
+                w_syntax_print_file_and_line: PY_NULL,
+                w_syntax_metadata: PY_NULL,
+                w_group_message: PY_NULL,
+                w_group_exceptions: PY_NULL,
+                w_group_exceptions_repr: PY_NULL,
+            }) as PyObjectRef
+        }
+    };
+}
+
+macro_rules! exception_setup_empty_extended_kind {
+    ($(#[$doc:meta])* $name:ident, $pytype:ident) => {
+        $(#[$doc])*
+        #[inline(never)]
+        pub fn $name(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
+            crate::lltype::malloc_typed_managed(W_ExceptionExtended {
+                base: W_BaseException {
+                    ob_header: PyObject {
+                        ob_type: &$pytype as *const PyType,
+                        w_class,
+                    },
+                    kind,
+                    args_w: PY_NULL,
+                    w_cause: PY_NULL,
+                    w_context: PY_NULL,
+                    w_traceback: PY_NULL,
+                    suppress_context: false,
+                    w_dict: PY_NULL,
+                },
+                w_object: PY_NULL,
+                w_start: PY_NULL,
+                w_end: PY_NULL,
+                w_reason: PY_NULL,
+                w_encoding: PY_NULL,
+                w_errno: PY_NULL,
+                w_winerror: PY_NULL,
+                w_strerror: PY_NULL,
+                w_filename: PY_NULL,
+                w_filename2: PY_NULL,
+                written: -1,
+                w_code: PY_NULL,
+                w_value: PY_NULL,
+                w_exc_name: PY_NULL,
+                w_attr_obj: PY_NULL,
+                w_import_path: PY_NULL,
+                w_import_name_from: PY_NULL,
+                w_import_msg: PY_NULL,
+                w_syntax_msg: PY_NULL,
+                w_syntax_filename: PY_NULL,
+                w_syntax_lineno: PY_NULL,
+                w_syntax_offset: PY_NULL,
+                w_syntax_text: PY_NULL,
+                w_syntax_end_lineno: PY_NULL,
+                w_syntax_end_offset: PY_NULL,
+                w_syntax_print_file_and_line: PY_NULL,
+                w_syntax_metadata: PY_NULL,
+                w_group_message: PY_NULL,
+                w_group_exceptions: PY_NULL,
+                w_group_exceptions_repr: PY_NULL,
+            }) as PyObjectRef
+        }
+    };
+}
+
+exception_setup_empty_extended!(
+    /// Empty `W_StopIteration` (`interp_exceptions.py W_StopIteration`).
+    w_stop_iteration_setup_empty,
+    EXC_STOP_ITERATION_TYPE,
+    StopIteration
+);
+exception_setup_empty_extended!(
+    /// Empty `W_AttributeError`.
+    w_attribute_error_setup_empty,
+    EXC_ATTRIBUTE_ERROR_TYPE,
+    AttributeError
+);
+exception_setup_empty_extended!(
+    /// Empty `W_SyntaxError`.
+    w_syntax_error_setup_empty,
+    EXC_SYNTAX_ERROR_TYPE,
+    SyntaxError
+);
+exception_setup_empty_extended!(
+    /// Empty `W_SystemExit`.
+    w_system_exit_setup_empty,
+    EXC_SYSTEM_EXIT_TYPE,
+    SystemExit
+);
+exception_setup_empty_extended!(
+    /// Empty `W_UnicodeEncodeError`.
+    w_unicode_encode_error_setup_empty,
+    EXC_UNICODE_ENCODE_ERROR_TYPE,
+    UnicodeEncodeError
+);
+exception_setup_empty_extended!(
+    /// Empty `W_UnicodeDecodeError`.
+    w_unicode_decode_error_setup_empty,
+    EXC_UNICODE_DECODE_ERROR_TYPE,
+    UnicodeDecodeError
+);
+exception_setup_empty_extended!(
+    /// Empty `W_UnicodeTranslateError`.
+    w_unicode_translate_error_setup_empty,
+    EXC_UNICODE_TRANSLATE_ERROR_TYPE,
+    UnicodeTranslateError
+);
+exception_setup_empty_extended_kind!(
+    /// Empty `W_ImportError` / `ModuleNotFoundError` (shared realbase).
+    w_import_error_setup_empty,
+    EXC_IMPORT_ERROR_TYPE
+);
+exception_setup_empty_extended_kind!(
+    /// Empty `W_OSError` / `FileNotFoundError` (shared realbase).
+    w_os_error_setup_empty,
+    EXC_OS_ERROR_TYPE
+);
+exception_setup_empty_extended_kind!(
+    /// Empty `W_NameError` / `UnboundLocalError` (shared realbase).
+    w_name_error_setup_empty,
+    EXC_NAME_ERROR_TYPE
+);
+
+/// Slim `W_BaseException` empty instance. `ob_type` is the `EXCEPTION_TYPE`
+/// constant (`allocate_exception` for a fieldless `_new_exception` class).
+#[inline(never)]
+pub fn w_base_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(w_exception_base_defaults(kind, &EXCEPTION_TYPE, w_class))
+        as PyObjectRef
+}
+
+/// Empty builtin exception for an un-normalized carrier
+/// (`error.py OperationError.setup` with `_w_value is None`).
+///
+/// Each arm's malloc is a realbase-constant cluster so the walker records
+/// `new_with_vtable` + `setfield`. `error.py OperationError.normalize_exception`
+/// still instantiates `Class()` when the value is read.
+///
+/// `#[inline(never)]` so rustc does not fold this match into
+/// `to_exc_object_unnormalized`; `look_inside_graph` then accepts the
+/// un-normalized raise as a call plus the taken-arm malloc (same split as
+/// `make_pyerror_deferred_t`).
+#[inline(never)]
+pub fn w_exception_setup_empty(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
+    match kind {
+        ExcKind::StopIteration => w_stop_iteration_setup_empty(w_class),
+        ExcKind::AttributeError => w_attribute_error_setup_empty(w_class),
+        ExcKind::SyntaxError => w_syntax_error_setup_empty(w_class),
+        ExcKind::SystemExit => w_system_exit_setup_empty(w_class),
+        ExcKind::UnicodeEncodeError => w_unicode_encode_error_setup_empty(w_class),
+        ExcKind::UnicodeDecodeError => w_unicode_decode_error_setup_empty(w_class),
+        ExcKind::UnicodeTranslateError => w_unicode_translate_error_setup_empty(w_class),
+        ExcKind::ImportError | ExcKind::ModuleNotFoundError => {
+            w_import_error_setup_empty(kind, w_class)
+        }
+        ExcKind::OSError | ExcKind::FileNotFoundError => w_os_error_setup_empty(kind, w_class),
+        ExcKind::NameError | ExcKind::UnboundLocalError => w_name_error_setup_empty(kind, w_class),
+        _ => w_base_exception_setup_empty(kind, w_class),
+    }
+}
+
 /// Group allocation: `kind` stays slim (`Exception` / `BaseException`) while
 /// the bytes are [`W_ExceptionExtended`] or [`W_ExceptionExtendedUser`].
 ///

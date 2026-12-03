@@ -82,6 +82,31 @@ def caught(fn, n):
     return ("no exception", "", None)
 
 
+def context_name(exc):
+    if exc is None or exc.__context__ is None:
+        return None
+    return type(exc.__context__).__name__
+
+
+def hot_raise_catch_loop(n):
+    """A hot raise+catch traced at top level."""
+    last = None
+    for _ in range(n):
+        try:
+            raise TypeError("inner")
+        except TypeError as e:
+            last = e
+    return last
+
+
+def hot_raise_e(raised, to_raise):
+    """`raise e` inside a handler. `to_raise` may or may not be the handled exception."""
+    try:
+        raise raised
+    except Exception:
+        raise to_raise
+
+
 for _ in range(3000):
     # An empty loop body and a non-empty one reach the exhaustion edge with
     # different stack depths, so exercise both.
@@ -94,5 +119,25 @@ for _ in range(3000):
             "fresh",
             "ValueError",
         )
+
+# Trace the raise+catch loop outside any generator: `__context__` is None.
+for _ in range(3000):
+    top_level = hot_raise_catch_loop(8)
+    assert context_name(top_level) is None, context_name(top_level)
+
+# Trace `raise e` while e is the handled exception (no self-context).
+same = IndexError("same")
+for _ in range(3000):
+    try:
+        hot_raise_e(same, same)
+    except IndexError as e:
+        assert context_name(e) is None, context_name(e)
+
+# Enter the compiled `raise e` when e is not the handled exception.
+try:
+    hot_raise_e(IndexError("handled"), TypeError("other"))
+    raise AssertionError("hot_raise_e did not raise")
+except TypeError as e:
+    assert context_name(e) == "IndexError", context_name(e)
 
 print("OK")
