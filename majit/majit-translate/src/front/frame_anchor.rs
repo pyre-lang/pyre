@@ -33,7 +33,8 @@ const FRAME_PATH: &str = "pyre_interpreter::pyframe::PyFrame";
 
 /// Crate-stripped class root [`frame_class_root`] / `adt_node_class_root_with`
 /// yield for [`FRAME_PATH`]. A field of this class is the frame pointer.
-const FRAME_CLASS_ROOT: &str = "pyframe::PyFrame";
+/// Shared with the erased `FrameBox` word (`frame_box::ErasedTyRef`).
+pub(crate) const FRAME_CLASS_ROOT: &str = "pyframe::PyFrame";
 
 const FREE_FNS: &[&str] = &[
     "frame_anchor_push",

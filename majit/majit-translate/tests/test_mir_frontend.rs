@@ -3816,7 +3816,7 @@ fn frame_box_new_unused_cast_ptr_to_int_dies_after_rtype() {
 #[test]
 fn frame_box_owner_root_word_roundtrips() {
     use majit_translate::front::mir::{LowerContext, lower_fun_decl};
-    use majit_translate::model::{FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType};
+    use majit_translate::model::{FunctionGraph, LinkArg, OpKind, SpaceOperation};
 
     let llbc = load_llbc(INTERPRETER_LLBC);
     common::with_shared_lowering(llbc, |context| {
@@ -3874,7 +3874,7 @@ fn frame_box_owner_root_word_roundtrips() {
                 match &op.kind {
                     OpKind::Input {
                         name, class_root, ..
-                    } if name == "self" && class_root.as_deref() == Some("pyframe::FrameBox") => {}
+                    } if name == "self" && class_root.as_deref() == Some("pyframe::PyFrame") => {}
                     OpKind::UnaryOp { op, operand, .. }
                         if matches!(op.as_str(), "same_as" | "int_copy" | "int_same_as") =>
                     {
@@ -4024,23 +4024,25 @@ fn frame_box_owner_root_word_roundtrips() {
             "deref_mut returns: {deref_returns:?}"
         );
         let ret_op = defining_op(&deref_mut, deref_returns[0]);
-        // `frame_ptr` is already `Ref(Some("pyframe::PyFrame"))`; the identity recast
-        // `result_narrow_root` used to emit is gone (`rclass.py`
-        // `getinstancerepr`). The Call dest is the return value.
-        let call_name = match &ret_op.kind {
-            OpKind::Call {
-                target,
-                result_ty: ValueType::Ref(Some(root)),
-                ..
-            } if root == "pyframe::PyFrame" => call_target_text(target),
-            other => panic!(
-                "deref_mut must return frame_ptr as Ref(Some(\"pyframe::PyFrame\")), got {other:?}"
-            ),
-        };
-        assert!(
-            call_name.ends_with("frame_ptr"),
-            "deref_mut must return frame_ptr's word, got {call_name}"
-        );
+        // `deref_mut` is an identity accessor of the erased FrameBox word.
+        match &ret_op.kind {
+            OpKind::Input {
+                name, class_root, ..
+            } if name == "self" && class_root.as_deref() == Some("pyframe::PyFrame") => {}
+            OpKind::UnaryOp { op, .. }
+                if matches!(op.as_str(), "same_as" | "int_copy" | "int_same_as") =>
+            {
+                let mut seen = Vec::new();
+                let mut through_instance = false;
+                traces_to_self_word(
+                    &deref_mut,
+                    deref_returns[0],
+                    &mut seen,
+                    &mut through_instance,
+                );
+            }
+            other => panic!("deref_mut must alias self as the PyFrame instance, got {other:?}"),
+        }
         assert!(
             !calls_cast_int_to_ptr(&deref_mut),
             "deref_mut casts the frame pointer through the integer bank"

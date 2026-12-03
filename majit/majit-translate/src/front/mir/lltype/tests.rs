@@ -8736,23 +8736,297 @@ fn dont_look_inside_return_token_stamps_precise_integer_width() {
     assert_eq!(token(int("I64")).as_deref(), Some("i64"));
 }
 
-/// FrameBox is the PyFrame GCREF word. The stub projectors consult
-/// `erased_tyref_lowering` before classifying, so FUNC.RESULT is `gcref`
-/// and there is no ClassDef — matching a lifted Aggregate Operand.
+/// FrameBox is the PyFrame instance. The stub projectors consult
+/// `erased_tyref_lowering` before classifying, so FUNC.RESULT is `ref`
+/// and the class root is `pyframe::PyFrame` — matching FrameAnchor.
 #[test]
-fn dont_look_inside_frame_box_stamps_gcref_and_no_class_root() {
+fn dont_look_inside_frame_box_stamps_ref_and_pyframe_class_root() {
     let (llbc, ty) = crate::front::mir::frame_box::frame_box_tyref_fixture();
     let gc = std::collections::HashSet::new();
     let raw = std::collections::HashSet::<String>::new();
     let spec = crate::ErrorCarrierSpec::default();
     assert_eq!(
         dont_look_inside_return_token(&ty, &llbc, spec, &gc, &raw, None).as_deref(),
-        Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
+        Some("ref")
     );
     let tomb = no_tombstoned_leaves();
     assert_eq!(
-        super::dont_look_inside_return_class_root(&ty, &llbc, spec, tomb, &gc, &raw, None),
-        None
+        super::dont_look_inside_return_class_root(&ty, &llbc, spec, tomb, &gc, &raw, None)
+            .as_deref(),
+        Some(crate::front::mir::frame_anchor::FRAME_CLASS_ROOT)
+    );
+    assert_eq!(
+        tyref_to_value_type(&ty, &llbc),
+        ValueType::Ref(Some(
+            crate::front::mir::frame_anchor::FRAME_CLASS_ROOT.to_string()
+        ))
+    );
+}
+
+fn inherent_method_fixture(
+    owner_path: &[&str],
+    method: &str,
+    type_id: u64,
+    def_id: u64,
+) -> serde_json::Value {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let owner_adt = serde_json::json!({
+        "Adt": {"id": type_id, "generics": {
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        }, "builtin": null}
+    });
+    let owner_ty = serde_json::json!({"Value": [0, owner_adt]});
+    let self_ty = serde_json::json!({"Ref": [null, owner_ty.clone(), "Mut"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let inherent_impl = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": owner_ty,
+        "kind": "InherentImplBlock"
+    }}});
+    let mut name: Vec<serde_json::Value> = owner_path.iter().copied().map(ident).collect();
+    name.push(inherent_impl);
+    name.push(ident(method));
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": {
+            "name": name,
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [self_ty.clone()],
+            "output": bool_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": bool_ty},
+                {"index": 1, "name": "self", "span": span, "ty": self_ty}
+            ]},
+            "body": [{
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+/// `impl_method_owner` declines Method for an erased FrameBox owner.
+/// PyFrame `&mut self` methods stay Method on the PyFrame classdef.
+#[test]
+fn impl_method_owner_declines_erased_frame_box_keeps_pyframe() {
+    let field_attr = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    let pyframe = crate::front::mir::tests::type_decl_struct(
+        1,
+        &["pyre_interpreter", "pyframe", "PyFrame"],
+        vec![serde_json::json!({
+            "name": "pycode",
+            "ty": {"Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}]},
+            "attr_info": field_attr
+        })],
+    );
+    let frame_box = crate::front::mir::tests::type_decl_struct(
+        0,
+        &["pyre_interpreter", "pyframe", "FrameBox"],
+        Vec::new(),
+    );
+    let box_run =
+        inherent_method_fixture(&["pyre_interpreter", "pyframe", "FrameBox"], "run", 0, 2);
+    let frame_run =
+        inherent_method_fixture(&["pyre_interpreter", "pyframe", "PyFrame"], "run", 1, 3);
+    // FunDecl def_id must match the fun_decls slot. Put methods after the
+    // types' own ids: FrameBox method at 2, PyFrame method at 3, with
+    // placeholders so fn_by_id hits those slots.
+    let llbc = crate::front::mir::tests::llbc_with_types(
+        "fixture",
+        vec![frame_box, pyframe],
+        vec![
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            box_run,
+            frame_run,
+        ],
+    );
+    with_fixture_lowering(&llbc, |lowering| {
+        let box_fd = llbc.fn_by_id(2).expect("FrameBox::run");
+        let frame_fd = llbc.fn_by_id(3).expect("PyFrame::run");
+        assert!(
+            lowering.impl_method_owner(box_fd).is_none(),
+            "erased FrameBox owner has no classdict; Method is declined"
+        );
+        let (owner, leaf, _) = lowering
+            .impl_method_owner(frame_fd)
+            .expect("PyFrame &mut self stays Method");
+        assert_eq!(leaf, "run");
+        assert_eq!(owner, "PyFrame");
+    });
+}
+
+/// `deref_mut` on a FrameBox lowers to an alias of the receiver.
+#[test]
+fn frame_box_deref_mut_aliases_the_receiver() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let box_adt =
+        serde_json::json!({"Adt": {"id": 0, "generics": generics.clone(), "builtin": null}});
+    let frame_adt =
+        serde_json::json!({"Adt": {"id": 1, "generics": generics.clone(), "builtin": null}});
+    let box_ty = serde_json::json!({"Value": [0, box_adt.clone()]});
+    let frame_ty = serde_json::json!({"Value": [0, frame_adt]});
+    let box_ref = serde_json::json!({"Ref": [null, box_ty.clone(), "Mut"]});
+    let frame_ref = serde_json::json!({"Ref": [null, frame_ty, "Mut"]});
+    let inherent_impl = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": box_ty,
+        "kind": "InherentImplBlock"
+    }}});
+    let deref_mut = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                ident("pyre_interpreter"), ident("pyframe"), ident("FrameBox"),
+                inherent_impl, ident("deref_mut")
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [box_ref.clone()],
+            "output": frame_ref.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": frame_ref.clone()},
+                {"index": 1, "name": "self", "span": span, "ty": box_ref.clone()}
+            ]},
+            "body": [{
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let view = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [ident("fixture"), ident("view")],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [box_ref.clone()],
+            "output": frame_ref.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": frame_ref.clone()},
+                {"index": 1, "name": "self", "span": span, "ty": box_ref.clone()}
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {
+                        "span": span,
+                        "kind": {
+                            "Call": {
+                                "call": {
+                                    "func": {
+                                        "Regular": {
+                                            "kind": {"Fun": 1},
+                                            "generics": generics
+                                        }
+                                    },
+                                    "args": [{
+                                        "Read": {
+                                            "kind": {"Local": 1},
+                                            "ty": box_ref
+                                        }
+                                    }]
+                                },
+                                "dest": {
+                                    "kind": {"Local": 0},
+                                    "ty": frame_ref
+                                },
+                                "target": 2,
+                                "on_unwind": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = crate::front::mir::tests::llbc_with_types(
+        "fixture",
+        vec![
+            crate::front::mir::tests::type_decl_struct(
+                0,
+                &["pyre_interpreter", "pyframe", "FrameBox"],
+                Vec::new(),
+            ),
+            crate::front::mir::tests::type_decl_struct(
+                1,
+                &["pyre_interpreter", "pyframe", "PyFrame"],
+                Vec::new(),
+            ),
+        ],
+        vec![view, deref_mut],
+    );
+    let graph = crate::front::mir::lower_function(&llbc, "view")
+        .unwrap_or_else(|err| panic!("lower view: {err}"));
+    let has_call = crate::front::mir::tests::graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::Call { .. }));
+    assert!(
+        !has_call,
+        "deref_mut on FrameBox must alias the receiver, not emit a call; graph: {graph:#?}"
+    );
+    let input = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("FrameBox input");
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.exits.iter())
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first())
+        .expect("return link");
+    assert!(
+        matches!(returned, crate::model::LinkArg::Value(value) if value == input),
+        "deref_mut must alias the FrameBox receiver; graph: {graph:#?}"
     );
 }
 

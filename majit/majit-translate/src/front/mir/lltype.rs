@@ -3598,6 +3598,12 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
             struct_fields,
         );
     }
+    // FrameBox is the PyFrame instance (`createframe` / FrameAnchor).
+    // Paint before the ADT / transparent walk so the handle has no
+    // ClassDef of its own.
+    if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
+        return ValueType::Ref(Some(erased.class_root().to_string()));
+    }
     // The Value arm carries the body inline; primitives
     // typically land here.  The Deduplicated arm carries only an
     // ID; consult the dedup-body index to recover the inline shape
@@ -5765,13 +5771,14 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     }
     // `llmemory.py` `GCREF`. `history.py` `getkind` of `Ptr(GcOpaqueType)`
     // is `'ref'` even when an earlier raw-address arm would see a word.
-    // Erased TyRefs (FrameBox → that same GCREF word) share
-    // `erased_tyref_lowering` with the lifted path, before the ADT
-    // `ref` token would intern a ClassDef.
-    if tyref_is_gcref_spelling(kind_src, llbc)
-        || frame_box::erased_tyref_lowering(kind_src, llbc).is_some()
-    {
+    if tyref_is_gcref_spelling(kind_src, llbc) {
         return Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE.to_string());
+    }
+    // Erased TyRefs (FrameBox → the PyFrame instance) share
+    // `erased_tyref_lowering` with the lifted path. Stamp the ordinary
+    // instance token; the class root projector names PyFrame.
+    if frame_box::erased_tyref_lowering(kind_src, llbc).is_some() {
+        return Some("ref".to_string());
     }
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
@@ -5910,10 +5917,13 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
 ) -> Option<String> {
     let payload = crate::front::result_exc::result_exc_projected_ok(output, llbc, spec);
     let ty = payload.as_ref().unwrap_or(output);
-    // Erased TyRefs (FrameBox → GCREF word) have no ClassDef, matching
-    // `tyref_is_gcref_spelling`. Same decision as the token projector.
-    if tyref_is_gcref_spelling(ty, llbc) || frame_box::erased_tyref_lowering(ty, llbc).is_some() {
+    if tyref_is_gcref_spelling(ty, llbc) {
         return None;
+    }
+    // Erased TyRefs (FrameBox → the PyFrame instance). Same decision as
+    // the token projector and as FrameAnchor's class root.
+    if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
+        return Some(erased.class_root().to_string());
     }
     // Layout-present std cell: intern the cell class
     // (`tyref_std_cell_class_root` / `bookkeeper.py` `getuniqueclassdef`).
@@ -6719,6 +6729,9 @@ pub(in crate::front::mir) fn tyref_class_root_with(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
+    if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
+        return Some(erased.class_root().to_string());
+    }
     let node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
     adt_node_class_root_with(node, llbc, tombstoned)
         .or_else(|| raw_ptr_pointee_class_root_with(node, llbc, tombstoned))
@@ -10665,6 +10678,9 @@ pub(in crate::front::mir) fn adt_node_class_root_with(
     // Ref (`dont_look_inside_return_class_root`).
     if frame_anchor::type_node_is_anchor(node, llbc) {
         return frame_anchor::frame_class_root(llbc, tombstoned);
+    }
+    if frame_box::type_node_is_frame_box(node, llbc) {
+        return Some(frame_anchor::FRAME_CLASS_ROOT.to_string());
     }
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;

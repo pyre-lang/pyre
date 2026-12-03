@@ -294,9 +294,11 @@ pub(in crate::front::mir) fn refuse_inlined_struct_field_writes(
 
 /// Drop `cast_int_to_ptr` of a reference-typed field load, or of an
 /// erased `FrameBox` / `OwnerRootGuard` / `PyError` word. The place type of
-/// the cast is an integer, but the value is the GCREF (`createframe`'s
+/// the cast is an integer, but the value is the instance (`createframe`'s
 /// `W_Root`, or `OperationError` as the instance), so the integer bank
-/// does not hold it.
+/// does not hold it. An erased FrameBox Input paints as
+/// [`frame_anchor::FRAME_CLASS_ROOT`] (`erased_tyref_lowering`); `get().0
+/// as *mut PyFrame` is that word.
 pub(in crate::front::mir) fn fold_int_to_ptr_of_ref_load(
     graph: &mut FunctionGraph,
     guard_words: &std::collections::HashSet<Variable>,
@@ -382,7 +384,12 @@ pub(in crate::front::mir) fn ref_load_root(
             class_root: Some(root),
             ty: ValueType::Ref(_),
             ..
-        } if frame_box::owner_is_frame_box(root) || owner_is_error_carrier(root) => true,
+        } if frame_box::owner_is_frame_box(root)
+            || root == frame_anchor::FRAME_CLASS_ROOT
+            || owner_is_error_carrier(root) =>
+        {
+            true
+        }
         OpKind::UnaryOp { op, operand, .. }
             if matches!(op.as_str(), "same_as" | "int_copy" | "int_same_as") =>
         {

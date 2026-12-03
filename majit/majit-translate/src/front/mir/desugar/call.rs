@@ -1912,6 +1912,28 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // Erased FrameBox identity accessors (`deref` / `deref_mut`
+                // / `frame_ptr`) ARE the word. The list lives on
+                // `erased_tyref_lowering`; alias dest to arg0 once.
+                if args.len() == 1
+                    && let Some(erased) = first_arg_ty.as_ref().and_then(|ty| {
+                        super::super::frame_box::erased_tyref_lowering(ty, self.llbc)
+                    })
+                    && let Some(fd) = deref_callee_fun_decl(&reg, first_arg_ty.as_ref(), self.llbc)
+                    && erased.identity_accessors().contains(
+                        &fd.item_meta
+                            .name_path_str()
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(""),
+                    )
+                {
+                    self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
                 // A bodyless `Deref::deref` / `DerefMut::deref_mut` (`Box<T>`,
                 // and a one-word transparent wrapper) whose `&T` is a
                 // registered struct.  The handle is one pointer word and
@@ -11190,6 +11212,13 @@ impl<'a> Lowering<'a> {
                 // as FunctionPath so the FunDecl graph is a RegularCall
                 // (`call.py` `guess_call_kind` when `graphs_from` is set).
                 let owner_ty = type_decl_adt_tyref(adt_def_id);
+                // An erased owner (FrameBox → the PyFrame instance) has
+                // no classdict. Inherent methods lift as FunctionPath
+                // over the frame; PyFrame `&mut self` methods stay
+                // Method on the PyFrame classdef.
+                if super::super::frame_box::erased_tyref_lowering(&owner_ty, self.llbc).is_some() {
+                    return None;
+                }
                 if transparent_deref_target_class(
                     &owner_ty,
                     self.llbc,

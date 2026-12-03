@@ -5650,7 +5650,14 @@ impl<'a> Lowering<'a> {
                         // `llmemory.cast_ptr_to_adr` / `cast_opaque_ptr(..., GCREF)`
                         // is the same retype; `__cast_instance_intrinsic("GCREF")`
                         // annotates `SomePtr(GCREF)`.
-                        if transparent && let Some(orig) = self.address_cast_pointer(&value) {
+                        // Erasure of FrameBox attaches no class: the `ptr`
+                        // operand is already `*mut PyFrame` (CAST_INSTANCE).
+                        // Recasting that word onto GCREF would union
+                        // `Instance(PyFrame)` with `Ptr(GCREF)`.
+                        if transparent
+                            && frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_none()
+                            && let Some(orig) = self.address_cast_pointer(&value)
+                        {
                             let res = self
                                 .graph
                                 .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -11233,7 +11240,7 @@ impl<'a> Lowering<'a> {
                         }
                         return Ok(self.emit_unit(self.emit_bb(mir_bb)));
                     }
-                    // `ptr` and `owner_root` are the PyFrame GCREF
+                    // `ptr` and `owner_root` are the PyFrame instance
                     // (`createframe`'s `W_Root`). Applying FrameBox field
                     // offsets to that object would read `locals_cells_stack_w`.
                     if frame_box::erased_tyref_lowering(&inner.ty, self.llbc).is_some()
@@ -11242,7 +11249,7 @@ impl<'a> Lowering<'a> {
                         let wrapper_ty = clone_tyref(&inner.ty);
                         let base = self.resolve_place(mir_bb, *inner)?;
                         // `frame_ptr` is `get().0 as *mut PyFrame`. The
-                        // handle is the GCREF; a later `cast_int_to_ptr`
+                        // handle is the instance; a later `cast_int_to_ptr`
                         // of this word would take the integer bank.
                         self.guard_word_vars.insert(base.clone());
                         return Ok(self.cast_off_error_carrier(mir_bb, &wrapper_ty, base));
@@ -12895,12 +12902,12 @@ impl<'a> Lowering<'a> {
                 transparent: true,
             });
         }
-        // `createframe` returns the GC `PyFrame`. The handle around that
-        // GCREF is the same word (`frame_box.rs`).
-        if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some() && n_operands > 0 {
-            let index = frame_box::gcref_operand_index(dest_ty, self.llbc)
+        // `createframe` returns the GC `PyFrame`. Construction takes the
+        // `ptr` operand (`*mut PyFrame`), never `owner_root` (GCREF).
+        if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some()
+            && let Some(index) = frame_box::gcref_operand_index(dest_ty, self.llbc)
                 .filter(|&index| index < n_operands)
-                .unwrap_or(n_operands - 1);
+        {
             return Ok(AggregateShape::Operand {
                 index,
                 transparent: true,

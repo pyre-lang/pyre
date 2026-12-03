@@ -1,16 +1,19 @@
-//! `FrameBox` is the GC `PyFrame` word in a lowered graph.
+//! `FrameBox` is the `PyFrame` instance in a lowered graph.
 //!
-//! `baseobjspace.py createframe` returns the malloc'd `W_Root`. `function.py
-//! Function.funccall` does `return new_frame.run`. There is no wrapper
-//! object. pyre's `FrameBox` is a host RAII handle (`ptr` plus
+//! `baseobjspace.py createframe` returns the malloc'd `W_Root` (`PyFrame`).
+//! `function.py Function.funccall` does `return new_frame.run`. There is no
+//! wrapper object. pyre's `FrameBox` is a host RAII handle (`ptr` plus
 //! `OwnerRootGuard`) so the native build can pin the frame until
-//! `execute_frame` links it. The JIT already erases `OwnerRootGuard` to that
-//! one reference; the handle around it is the same word.
+//! `execute_frame` links it. The JIT already erases `OwnerRootGuard`; the
+//! handle around it is the same `PyFrame` instance [`FrameAnchor`] paints
+//! (`ValueType::Ref` of [`FRAME_CLASS_ROOT`]).
 //!
-//! Construction `FrameBox { ptr, owner_root: Some(OwnerRootGuard::new(r)) }`
-//! is `r`. A field read of `ptr` or `owner_root` is the handle. Drop is
-//! nothing: a GC frame is reclaimed by reachability (`pyframe.py class
-//! PyFrame(W_Root)`; `executioncontext.py leave` frees nothing).
+//! Construction `FrameBox { ptr, owner_root, borrowed }` takes the `ptr`
+//! operand (`*mut PyFrame` → `Instance(PyFrame)`). A field read of `ptr`
+//! or `owner_root` is that instance. `deref` / `deref_mut` / `frame_ptr`
+//! are the word. Drop is nothing: a GC frame is reclaimed by reachability
+//! (`pyframe.py class PyFrame(W_Root)`; `executioncontext.py leave` frees
+//! nothing).
 //!
 //! A callee that still runs as Rust observes the real two-word layout. A
 //! pointer to the handle passed to such a callee declines the graph the
@@ -18,6 +21,8 @@
 
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{TyRef, TypeDeclKind};
+
+use super::frame_anchor::FRAME_CLASS_ROOT;
 
 /// Charon declaration leaf of the handle. Matched with the `pyframe`
 /// parent so a user type of the same leaf stays a struct.
@@ -78,36 +83,55 @@ fn tyref_is_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
 
 /// The erased lowering of a Rust TyRef.
 ///
-/// FrameBox is the PyFrame GCREF word (`createframe` / `llmemory.GCREF`).
+/// FrameBox is the `PyFrame` instance (`createframe` / `SomeInstance(PyFrame)`).
 /// Other types are unchanged (`None`). The lifted path (Aggregate Operand,
 /// field identity, drop) and the residual stub (`dont_look_inside_return_token`
 /// / `dont_look_inside_return_class_root`) both consult this before they
 /// classify the type, so a future erased type cannot diverge between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErasedTyRef {
-    /// PyFrame GCREF word (`llmemory.GCREF`).
-    GcrefWord,
+    /// The `PyFrame` instance. Class root is [`FRAME_CLASS_ROOT`].
+    FrameInstance { class_root: &'static str },
+}
+
+impl ErasedTyRef {
+    /// Accessors that ARE the erased word. Call lowering aliases dest to
+    /// arg0 for these names once; there is no per-callee arm.
+    pub(crate) const IDENTITY_ACCESSORS: &'static [&'static str] =
+        &["deref", "deref_mut", "frame_ptr"];
+
+    pub(crate) fn class_root(self) -> &'static str {
+        match self {
+            Self::FrameInstance { class_root } => class_root,
+        }
+    }
+
+    pub(crate) fn identity_accessors(self) -> &'static [&'static str] {
+        Self::IDENTITY_ACCESSORS
+    }
 }
 
 pub(crate) fn erased_tyref_lowering(ty: &TyRef, llbc: &Llbc) -> Option<ErasedTyRef> {
     if tyref_is_frame_box(ty, llbc) {
-        Some(ErasedTyRef::GcrefWord)
+        Some(ErasedTyRef::FrameInstance {
+            class_root: FRAME_CLASS_ROOT,
+        })
     } else {
         None
     }
 }
 
-/// `ptr` and `owner_root` both store the PyFrame GCREF after the guard
-/// is erased. Either projection is the handle.
+/// `ptr` and `owner_root` both store the `PyFrame` instance after the
+/// handle is erased. Either projection is that word.
 pub(super) fn field_is_frame_gcref(name: &str) -> bool {
     name == "ptr" || name == "owner_root"
 }
 
-/// Operand of the Aggregate that is already the GCREF livevar.
+/// Operand of the Aggregate that is already the `PyFrame` livevar.
 ///
-/// `owner_root` is `Option<OwnerRootGuard>` — the translated livevar
-/// (`frame_ptr` reads that slot). `ptr` is the same address as a raw
-/// field. Prefer `owner_root` so a `None` fallback still has `ptr`.
+/// `ptr` is declared `*mut PyFrame` and annotates `Instance(PyFrame)`.
+/// `owner_root` is `Option<OwnerRootGuard>` (a GCREF word by declaration);
+/// never take it — that union is `Instance(PyFrame) ∪ Ptr(GCREF)`.
 pub(super) fn gcref_operand_index(ty: &TyRef, llbc: &Llbc) -> Option<usize> {
     let node = super::tyref_node(ty, llbc)?;
     let node = super::strip_ty_indirections(node, llbc)?;
@@ -116,12 +140,9 @@ pub(super) fn gcref_operand_index(ty: &TyRef, llbc: &Llbc) -> Option<usize> {
     let TypeDeclKind::Struct(fields) = &td.kind else {
         return None;
     };
-    let named = |want: &str| {
-        fields
-            .iter()
-            .position(|field| field.name.as_deref() == Some(want))
-    };
-    named("owner_root").or_else(|| named("ptr"))
+    fields
+        .iter()
+        .position(|field| field.name.as_deref() == Some("ptr"))
 }
 
 #[cfg(test)]
@@ -142,8 +163,8 @@ fn named_struct_ty(path: &[&str]) -> (Llbc, TyRef) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ErasedTyRef, erased_tyref_lowering, field_is_frame_gcref, is_frame_box_path,
-        named_struct_ty, owner_is_frame_box,
+        ErasedTyRef, FRAME_CLASS_ROOT, erased_tyref_lowering, field_is_frame_gcref,
+        is_frame_box_path, named_struct_ty, owner_is_frame_box,
     };
 
     #[test]
@@ -163,17 +184,19 @@ mod tests {
     }
 
     #[test]
-    fn erased_tyref_lowering_erases_frame_box() {
+    fn erased_tyref_lowering_frame_box_is_pyframe_instance() {
+        let want = Some(ErasedTyRef::FrameInstance {
+            class_root: FRAME_CLASS_ROOT,
+        });
         let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "FrameBox"]);
+        let erased = erased_tyref_lowering(&ty, &llbc);
+        assert_eq!(erased, want);
         assert_eq!(
-            erased_tyref_lowering(&ty, &llbc),
-            Some(ErasedTyRef::GcrefWord)
+            erased.unwrap().identity_accessors(),
+            ErasedTyRef::IDENTITY_ACCESSORS
         );
         let (llbc, ty) = named_struct_ty(&["pyframe", "FrameBox"]);
-        assert_eq!(
-            erased_tyref_lowering(&ty, &llbc),
-            Some(ErasedTyRef::GcrefWord)
-        );
+        assert_eq!(erased_tyref_lowering(&ty, &llbc), want);
         let (llbc, ty) = named_struct_ty(&["other", "FrameBox"]);
         assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
         let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "FrameLocalsRoot"]);
