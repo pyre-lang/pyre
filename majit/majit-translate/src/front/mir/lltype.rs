@@ -1148,6 +1148,7 @@ pub(in crate::front::mir) fn declined_atomic_load_fun_decl(
         result_lltype: tyref_to_external_lltype(&fd.signature.output, llbc, struct_fields),
         has_translatable_body: false,
         decline_reason,
+        identity: Some(registered_path_for_fun_decl(llbc, fd)),
     }
 }
 
@@ -1684,10 +1685,10 @@ pub(in crate::front::mir) fn collect_fn_stubs_from_llbc_if(
 
 /// Identity plus display spellings of every local FunDecl.
 ///
-/// Host-name tables register harvest / `name_path()` / Type-split
-/// keys without the FunDecl identity. Call sites stamp
-/// [`registered_path_for_fun_decl`]. After those tables land, alias
-/// each identity onto the display entry of *this* FunDecl
+/// Host-name tables that describe a FunDecl record
+/// [`registered_path_for_fun_decl`] on the entry (`extfunc.py
+/// register_external` `_about_ = function`). After those tables land,
+/// alias each identity onto the occupant that records it
 /// (`Bookkeeper.getdesc`). Type-split is a claimed spelling: unique
 /// among FunDecls it aliases onto this desc; shared it aliases onto
 /// neither.
@@ -1749,8 +1750,8 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 }
 
 /// Collect, from the lowered MIR, `(path-segments, Signature, result
-/// ValueType)` for every method whose impl-owner is a **foreign opaque**
-/// ADT and whose result type can be modeled faithfully.
+/// ValueType, FunDecl identity)` for every method whose impl-owner is a
+/// **foreign opaque** ADT and whose result type can be modeled faithfully.
 ///
 /// An opaque owner has no extracted body, so the annotator never mints a
 /// `ClassDef` for it; the receiver lands as a classdef-less
@@ -1839,11 +1840,7 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 pub(crate) fn collect_foreign_opaque_method_externals(
     llbc: &Llbc,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
-) -> Vec<(
-    Vec<String>,
-    crate::flowspace::argument::Signature,
-    ValueType,
-)> {
+) -> Vec<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
     use crate::flowspace::argument::Signature;
     let mut out = Vec::new();
     for fd in llbc.iter_local_fns() {
@@ -1887,11 +1884,17 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             // names it by its identity-qualified path. Both spellings
             // register the one callable (`extfunc.py` `register_external`),
             // as `free_function_alias_paths` does for a free function.
-            let identity = spec_segments(llbc, fd, &leaf);
-            if identity != segments {
-                out.push((identity, signature.clone(), result_ty.clone()));
+            let fun_decl_identity = registered_path_for_fun_decl(llbc, fd);
+            let harvest = spec_segments(llbc, fd, &leaf);
+            if harvest != segments {
+                out.push((
+                    harvest,
+                    signature.clone(),
+                    result_ty.clone(),
+                    fun_decl_identity.clone(),
+                ));
             }
-            out.push((segments, signature, result_ty));
+            out.push((segments, signature, result_ty, fun_decl_identity));
             continue;
         }
         if let Some(row) = local_crate_opaque_import_external(llbc, fd, struct_fields) {
@@ -1924,11 +1927,7 @@ pub(in crate::front::mir) fn local_crate_opaque_import_external(
     llbc: &Llbc,
     fd: &FunDecl,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
-) -> Option<(
-    Vec<String>,
-    crate::flowspace::argument::Signature,
-    ValueType,
-)> {
+) -> Option<crate::translator::rtyper::cutover::ForeignOpaqueMethodExternal> {
     use crate::flowspace::argument::Signature;
     if fd.has_unstructured_body() || fd.item_meta.is_local {
         return None;
@@ -1951,6 +1950,7 @@ pub(in crate::front::mir) fn local_crate_opaque_import_external(
         segments,
         Signature::new(fundecl_stub_argnames(fd), None, None),
         result_ty,
+        registered_path_for_fun_decl(llbc, fd),
     ))
 }
 
@@ -12726,97 +12726,47 @@ pub(in crate::front::mir) fn tyref_is_u8_scalar(ty: &TyRef, llbc: &Llbc) -> bool
 
 /// Shared immutable `&[u8]` / `*const [u8]` (Charon `Ref`/`RawPtr` of
 /// `Slice<u8>`). This TyRef is a fat window, not `rstr.py` `STR`.
-/// `&mut [u8]` / `*mut [u8]` stay a list of unsigned.
+/// `&mut [u8]` / `*mut [u8]` stay a list of unsigned for the helper
+/// ABI; a body-local of that type may still carry a length shadow
+/// ([`tyref_is_mut_u8_slice`]).
 pub(in crate::front::mir) fn tyref_is_shared_u8_slice(ty: &TyRef, llbc: &Llbc) -> bool {
-    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
-        return false;
-    };
-    let (pointee, kind) = match (node.get("Ref"), node.get("RawPtr")) {
-        (Some(reference), _) => {
-            let Some(arr) = reference.as_array() else {
-                return false;
-            };
-            let Some(pointee) = arr.get(1) else {
-                return false;
-            };
-            let Some(kind) = arr.get(2).and_then(serde_json::Value::as_str) else {
-                return false;
-            };
-            (pointee, kind)
-        }
-        (None, Some(raw)) => {
-            let Some(arr) = raw.as_array() else {
-                return false;
-            };
-            let Some(pointee) = arr.first() else {
-                return false;
-            };
-            let Some(kind) = arr.get(1).and_then(serde_json::Value::as_str) else {
-                return false;
-            };
-            (pointee, kind)
-        }
-        (None, None) => return false,
-    };
-    if kind == "Mut" {
-        return false;
+    match tyref_u8_slice_ref_kind(ty, llbc) {
+        Some(kind) if kind != "Mut" => true,
+        _ => false,
     }
-    tyref_slice_pointee_is_u8(pointee, llbc)
 }
 
-/// Exclusive `&mut [u8]` / `*mut [u8]`. Body locals of this type take a
-/// length slot ([`pair_len_shadows_of`]); parameters and the return local
-/// stay one-word lists ([`tyref_is_u8_list`]). This is not
-/// [`tyref_is_u8_window`]: a pair is never stored, passed, or returned.
+/// `&mut [u8]` / `*mut [u8]` (Charon `Ref`/`RawPtr` Mut of `Slice<u8>`).
+/// Parameters keep the one-word helper ABI; a body local is the
+/// `{ptr, len}` view `rlist.py` `ll_listsetslice` / `ll_arraycopy`
+/// copies into.
 pub(in crate::front::mir) fn tyref_is_mut_u8_slice(ty: &TyRef, llbc: &Llbc) -> bool {
-    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
-        return false;
-    };
+    tyref_u8_slice_ref_kind(ty, llbc) == Some("Mut")
+}
+
+fn tyref_u8_slice_ref_kind<'a>(ty: &'a TyRef, llbc: &'a Llbc) -> Option<&'a str> {
+    let node = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
     let (pointee, kind) = match (node.get("Ref"), node.get("RawPtr")) {
         (Some(reference), _) => {
-            let Some(arr) = reference.as_array() else {
-                return false;
-            };
-            let Some(pointee) = arr.get(1) else {
-                return false;
-            };
-            let Some(kind) = arr.get(2).and_then(serde_json::Value::as_str) else {
-                return false;
-            };
+            let arr = reference.as_array()?;
+            let pointee = arr.get(1)?;
+            let kind = arr.get(2).and_then(serde_json::Value::as_str)?;
             (pointee, kind)
         }
         (None, Some(raw)) => {
-            let Some(arr) = raw.as_array() else {
-                return false;
-            };
-            let Some(pointee) = arr.first() else {
-                return false;
-            };
-            let Some(kind) = arr.get(1).and_then(serde_json::Value::as_str) else {
-                return false;
-            };
+            let arr = raw.as_array()?;
+            let pointee = arr.first()?;
+            let kind = arr.get(1).and_then(serde_json::Value::as_str)?;
             (pointee, kind)
         }
-        (None, None) => return false,
+        (None, None) => return None,
     };
-    if kind != "Mut" {
-        return false;
-    }
-    tyref_slice_pointee_is_u8(pointee, llbc)
-}
-
-fn tyref_slice_pointee_is_u8(pointee: &serde_json::Value, llbc: &Llbc) -> bool {
-    let Some(pointee) = strip_ty_indirections(pointee, llbc) else {
-        return false;
-    };
-    let Some(item) = pointee
+    let pointee = strip_ty_indirections(pointee, llbc)?;
+    let item = pointee
         .get("Slice")
         .and_then(serde_json::Value::as_array)
-        .and_then(|arr| arr.first())
-    else {
-        return false;
-    };
-    json_ty_scalar_element_spelling(item, llbc).as_deref() == Some("u8")
+        .and_then(|arr| arr.first())?;
+    (json_ty_scalar_element_spelling(item, llbc).as_deref() == Some("u8")).then_some(kind)
 }
 
 /// Bare unsized `[u8]` / Charon `Slice<u8>` (no `Ref`/`RawPtr` wrapper).

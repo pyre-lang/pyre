@@ -87,11 +87,28 @@ use crate::translator::rtyper::rclass::OBJECTPTR;
 ///   index — observationally equivalent to upstream's first-attribute-
 ///   touch failure, matching `simple_call_SomeBuiltin`'s
 ///   bind-then-body sequence.
-pub type BuiltinAnalyzer = fn(
-    bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds_s: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError>;
+///
+/// [`Self::Value`] is an analyser that returns a cell. [`Self::NoResult`]
+/// is an analyser that falls off the end (`ann_raw_memcopy`);
+/// `consider_op` binds `s_ImpossibleValue` when the dispatcher returns
+/// Python `None`.
+#[derive(Clone, Copy)]
+pub enum BuiltinAnalyzer {
+    Value(
+        fn(
+            bk: &Rc<Bookkeeper>,
+            args_s: &[Option<SomeValue>],
+            kwds_s: &HashMap<String, Option<SomeValue>>,
+        ) -> Result<SomeValue, AnnotatorError>,
+    ),
+    NoResult(
+        fn(
+            bk: &Rc<Bookkeeper>,
+            args_s: &[Option<SomeValue>],
+            kwds_s: &HashMap<String, Option<SomeValue>>,
+        ) -> Result<(), AnnotatorError>,
+    ),
+}
 
 /// Per-slot access helper: return `&SomeValue` at index `i`, panicking
 /// on `None` to mirror upstream's `args_s[i].knowntype` AttributeError
@@ -198,7 +215,7 @@ pub(crate) fn call_builtin(
     analyser_name: &str,
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
+) -> Result<Option<SomeValue>, AnnotatorError> {
     let Some(analyser) = lookup(analyser_name) else {
         return Err(AnnotatorError::new(format!(
             "SomeBuiltin.call(): no analyser registered for {analyser_name}"
@@ -212,7 +229,10 @@ pub(crate) fn call_builtin(
             )));
         }
     }
-    analyser(bk, args_s, kwds_s)
+    match analyser {
+        BuiltinAnalyzer::Value(analyser) => analyser(bk, args_s, kwds_s).map(Some),
+        BuiltinAnalyzer::NoResult(analyser) => analyser(bk, args_s, kwds_s).map(|()| None),
+    }
 }
 
 /// Upstream `for name, value in globals().items(): if name.startswith('builtin_')` loop
@@ -223,7 +243,7 @@ pub(crate) fn call_builtin(
 /// assignment (builtin.py:86) places both names into
 /// `BUILTIN_ANALYZERS` via the mass scan.
 fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
-    use super::bookkeeper::analyzer_for;
+    use super::bookkeeper::{analyzer_for, analyzer_for_no_result};
 
     let mut reg: HashMap<String, BuiltinAnalyzer> = HashMap::new();
     // builtin.py — `builtin_range` + `builtin_xrange` alias.
@@ -846,7 +866,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         llmemory_cast_adr_to_int,
     );
     analyzer_for(&mut reg, "llmemory.raw_memmove", llmemory_raw_memmove);
-    analyzer_for(&mut reg, "llmemory.raw_memcopy", llmemory_raw_memcopy);
+    analyzer_for_no_result(&mut reg, "llmemory.raw_memcopy", llmemory_raw_memcopy);
     analyzer_for(
         &mut reg,
         "rpython.rlib.objectmodel.instantiate",
@@ -3509,40 +3529,6 @@ fn llmemory_raw_memmove(
     Ok(s_none())
 }
 
-/// `llmemory.py` `ann_raw_memcopy`.
-fn llmemory_raw_memcopy(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 3 {
-        return Err(AnnotatorError::new(
-            "raw_memcopy expects (source, dest, size)",
-        ));
-    }
-    if !matches!(
-        arg_at(args_s, 0, "llmemory.raw_memcopy"),
-        SomeValue::Address(_)
-    ) {
-        return Err(AnnotatorError::new(
-            "raw_memcopy: source is not SomeAddress",
-        ));
-    }
-    if !matches!(
-        arg_at(args_s, 1, "llmemory.raw_memcopy"),
-        SomeValue::Address(_)
-    ) {
-        return Err(AnnotatorError::new("raw_memcopy: dest is not SomeAddress"));
-    }
-    if !matches!(
-        arg_at(args_s, 2, "llmemory.raw_memcopy"),
-        SomeValue::Integer(_)
-    ) {
-        return Err(AnnotatorError::new("raw_memcopy: size is not SomeInteger"));
-    }
-    Ok(s_none())
-}
-
 /// Upstream `ann_cast_adr_to_int(s, s_mode=None)` (`llmemory.py`).
 ///
 /// ```python
@@ -3564,6 +3550,49 @@ fn llmemory_cast_adr_to_int(
         ));
     }
     Ok(SomeValue::Integer(SomeInteger::default()))
+}
+
+/// Upstream `ann_raw_memcopy(s_addr1, s_addr2, s_int)` (`llmemory.py`).
+///
+/// ```python
+/// @analyzer_for(raw_memcopy)
+/// def ann_raw_memcopy(s_addr1, s_addr2, s_int):
+///     assert isinstance(s_addr1, SomeAddress)
+///     assert isinstance(s_addr2, SomeAddress)
+///     assert isinstance(s_int, SomeInteger)
+/// ```
+///
+/// Upstream falls off the end; `consider_op` binds Impossible so
+/// `rtype_raw_memcopy` may `genop` with `resulttype=None`.
+fn llmemory_raw_memcopy(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<(), AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 3 {
+        return Err(AnnotatorError::new(
+            "raw_memcopy expects (source, dest, size)",
+        ));
+    }
+    for i in 0..2 {
+        match arg_at(args_s, i, "llmemory.raw_memcopy") {
+            SomeValue::Address(_) => {}
+            other => {
+                return Err(AnnotatorError::new(format!(
+                    "raw_memcopy address slot is {other:?}"
+                )));
+            }
+        }
+    }
+    match arg_at(args_s, 2, "llmemory.raw_memcopy") {
+        SomeValue::Integer(_) => {}
+        other => {
+            return Err(AnnotatorError::new(format!(
+                "raw_memcopy size slot is {other:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Upstream `ann_direct_ptradd(s_p, s_n)`
@@ -4555,6 +4584,16 @@ mod tests {
 
     fn bk() -> Rc<Bookkeeper> {
         Rc::new(Bookkeeper::new())
+    }
+
+    fn call_builtin(
+        bk: &Rc<Bookkeeper>,
+        analyser_name: &str,
+        args_s: &[Option<SomeValue>],
+        kwds_s: &HashMap<String, Option<SomeValue>>,
+    ) -> Result<SomeValue, AnnotatorError> {
+        super::call_builtin(bk, analyser_name, args_s, kwds_s)?
+            .ok_or_else(|| AnnotatorError::new("void analyser"))
     }
 
     #[test]
@@ -6002,7 +6041,6 @@ mod tests {
         assert!(is_registered("llmemory.cast_ptr_to_adr"));
         assert!(is_registered("llmemory.cast_adr_to_int"));
         assert!(is_registered("llmemory.raw_memmove"));
-        assert!(is_registered("llmemory.raw_memcopy"));
     }
 
     #[test]
@@ -10331,19 +10369,15 @@ mod tests {
     }
 
     #[test]
-    fn ann_raw_memcopy_returns_s_none_for_two_addresses_and_int() {
+    fn ann_raw_memcopy_accepts_two_addresses_and_int() {
         let s_addr = SomeValue::Address(SomeAddress::new());
         let s_int = SomeValue::Integer(SomeInteger::default());
-        let out = llmemory_raw_memcopy(
+        llmemory_raw_memcopy(
             &bk(),
             &[Some(s_addr.clone()), Some(s_addr), Some(s_int)],
             &no_kwds(),
         )
         .expect("ann_raw_memcopy");
-        assert!(
-            matches!(out, SomeValue::None_(_)),
-            "raw_memcopy annotates s_None, got {out:?}"
-        );
         assert!(is_registered("llmemory.raw_memcopy"));
     }
 
@@ -10365,6 +10399,53 @@ mod tests {
         let err = llmemory_cast_ptr_to_adr(&bk(), &[Some(s_interior)], &no_kwds())
             .expect_err("ann_cast_ptr_to_adr asserts not SomeInteriorPtr");
         assert!(err.to_string().contains("interior pointer"), "got {err}");
+    }
+
+    #[test]
+    fn ann_raw_memcopy_of_address_is_no_result() {
+        let s_addr = SomeValue::Address(SomeAddress::new());
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        llmemory_raw_memcopy(
+            &bk(),
+            &[Some(s_addr.clone()), Some(s_addr), Some(s_int.clone())],
+            &no_kwds(),
+        )
+        .expect("ann_raw_memcopy of Address falls off the end");
+        let out = super::call_builtin(
+            &bk(),
+            "llmemory.raw_memcopy",
+            &[
+                Some(SomeValue::Address(SomeAddress::new())),
+                Some(SomeValue::Address(SomeAddress::new())),
+                Some(s_int),
+            ],
+            &no_kwds(),
+        )
+        .expect("dispatcher of ann_raw_memcopy");
+        assert!(
+            out.is_none(),
+            "llmemory.py ann_raw_memcopy returns no value, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn ann_raw_memcopy_rejects_some_ptr() {
+        use crate::annotator::model::SomePtr;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+
+        let LowLevelType::Ptr(ptr_ty) = (*CCHARP).clone() else {
+            panic!("CCHARP is a pointer");
+        };
+        let s_ptr = SomeValue::Ptr(SomePtr::new(*ptr_ty));
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let err = llmemory_raw_memcopy(
+            &bk(),
+            &[Some(s_ptr.clone()), Some(s_ptr), Some(s_int)],
+            &no_kwds(),
+        )
+        .expect_err("ann_raw_memcopy asserts SomeAddress");
+        assert!(err.to_string().contains("address slot"), "got {err}");
     }
 
     #[test]

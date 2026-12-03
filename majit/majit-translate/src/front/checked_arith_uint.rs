@@ -417,9 +417,18 @@ fn rewire_one_checked_arith_uint_site(
         })
         .ok_or_else(|| format!("{name}: no 2-arg checked_* callee producing {opt:?}"))?;
     if call_idx + 1 != graph.blocks[a].operations.len() {
-        return Err(format!(
-            "{name}: block {a} last op is not the 2-arg checked_* call producing {opt:?}"
-        ));
+        // Try-site (`rewire_option_ok_or_else_try_sites`) installs a
+        // discriminant FieldRead + switch in this block after the
+        // residual `checked_*`. `unsimplify.py split_block` moves the
+        // trailing ops so the call is again the last op; the successor
+        // keeps the switch.
+        let a_id = graph.blocks[a].id;
+        crate::unsimplify::split_block(graph, a_id, call_idx + 1, None);
+        if call_idx + 1 != graph.blocks[a].operations.len() {
+            return Err(format!(
+                "{name}: block {a} last op is not the 2-arg checked_* call producing {opt:?}"
+            ));
+        }
     }
     let (lhs, rhs, arith) = match &graph.blocks[a].operations[call_idx] {
         SpaceOperation {
@@ -1194,6 +1203,60 @@ mod tests {
             })
             .expect("the borrow test must be present");
         assert_eq!(borrow, (x, y));
+    }
+
+    #[test]
+    fn checked_add_splits_trailing_ops_then_rewrites() {
+        let mut g = FunctionGraph::new("test_checked_uint_trailing");
+        let a = g.startblock;
+        let x = g.push_op_var(a, OpKind::ConstInt(3), true).unwrap();
+        let y = g.push_op_var(a, OpKind::ConstInt(8), true).unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: checked_target("checked_add"),
+                    args: crate::model::call_args(vec![x, y]),
+                    result_ty: ValueType::Ref(Some("core::option::Option<usize>".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let _disc = g
+            .push_op_var(
+                a,
+                OpKind::FieldRead {
+                    base: opt.clone(),
+                    field: crate::model::FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::option::Option<usize>".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (cont, _) = g.create_block_with_arg_vars(1);
+        g.set_return(cont, None);
+        g.set_goto(a, cont, vec![opt.clone()]);
+        let rewritten = rewire_checked_arith_uint_sites(&mut g, &[site_for(&opt)]);
+        assert_eq!(
+            rewritten, 1,
+            "trailing FieldRead after checked_add must split then rewrite"
+        );
+        assert_eq!(tail_binops(&g, a.0), vec!["add", "uint_lt", "eq"]);
+        assert!(
+            g.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+                    )
+                })
+            }),
+            "trailing FieldRead must survive on the split successor"
+        );
     }
 
     #[test]

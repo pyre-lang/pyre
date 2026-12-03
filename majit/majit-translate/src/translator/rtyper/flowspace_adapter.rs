@@ -11579,7 +11579,8 @@ mod tests {
             &[Some(s_obj), Some(s_root)],
             &std::collections::HashMap::new(),
         )
-        .expect("string-root cast must accept a PyObject instance");
+        .expect("string-root cast must accept a PyObject instance")
+        .expect("cast analyser returns a cell");
         assert!(
             matches!(s_dest, SomeValue::String(_)),
             "w_str_get_wtf8 dest must annotate SomeString, got {s_dest:?}"
