@@ -4693,6 +4693,115 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// `(base, field)` of a fat `{data, metadata}` field projection for
+    /// the write path ([`Self::emit_fat_pair_field_write`]). The matching
+    /// read ([`Self::dyn_fat_field_parts`]) reuses the ordinary field
+    /// `resolve_place` so a tuple item keeps that item's owner
+    /// (`rtuple.py` `TupleRepr.getitem_internal`) and an enum payload
+    /// narrows first (`rclass.py` `InstanceRepr.getfield`).
+    pub(in crate::front::mir) fn resolve_fat_pair_field(
+        &mut self,
+        mir_bb: usize,
+        inner: Place,
+        elem: ProjectionElem,
+    ) -> Result<(Variable, FieldDescriptor), LowerError> {
+        let ProjectionElem::Tagged(v) = elem else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: fat-pair field through a non-field projection"
+            )));
+        };
+        let field_payload = v.as_object().and_then(|m| m.get("Field")).ok_or_else(|| {
+            LowerError::Unsupported(format!(
+                "bb{mir_bb}: fat-pair field without a Field payload"
+            ))
+        })?;
+        let field_base_ty = clone_tyref(&inner.ty);
+        let base_is_deref = matches!(
+            &inner.kind,
+            PlaceKind::Projection(_, ProjectionElem::Atom(atom)) if atom == "Deref"
+        );
+        let base = self.resolve_place(mir_bb, inner)?;
+        let field = match self.resolve_adt_field(&field_base_ty, field_payload) {
+            Some((owner_root, field_name, _, owner_id, host_index)) => {
+                FieldDescriptor::new(field_name, Some(owner_root))
+                    .with_owner_id(owner_id)
+                    .with_base_is_deref(base_is_deref)
+                    .with_host_index(host_index)
+            }
+            None => {
+                let idx = self.positional_field_index(field_payload).ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "bb{mir_bb}: fat-pair field: unresolved field index"
+                    ))
+                })?;
+                FieldDescriptor::new(format!("__pos_{idx}"), None).with_base_is_deref(base_is_deref)
+            }
+        };
+        Ok((base, field))
+    }
+
+    /// `(ptr, meta)` of a fat `&dyn Trait` field: the ordinary field
+    /// read (`resolve_place`), then `FatData` / `FatMeta` of that same
+    /// descriptor (`pair_field_parts`; `rtuple.py` `TupleRepr`;
+    /// `rclass.py` `InstanceRepr.getfield` / `ClassRepr.getvtable`).
+    pub(in crate::front::mir) fn dyn_fat_field_parts(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        let PlaceKind::Projection(_, elem) = &place.kind else {
+            return Ok(None);
+        };
+        let is_field = matches!(
+            elem,
+            ProjectionElem::Tagged(v) if v.get("Field").is_some()
+        );
+        if !is_field {
+            return Ok(None);
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let ptr = self.resolve_place(mir_bb, place.clone())?;
+        let block = self.graph.block_mut(bb_id);
+        let Some(SpaceOperation {
+            result: Some(result),
+            kind:
+                OpKind::FieldRead {
+                    base,
+                    field,
+                    ty,
+                    pure,
+                },
+        }) = block.operations.last_mut()
+        else {
+            return Ok(None);
+        };
+        if *result != ptr {
+            return Ok(None);
+        }
+        let owner_declared_gc = field.owner_declared_gc;
+        *ty = fat_part_value_type(crate::model::VecFieldPart::FatData, owner_declared_gc);
+        *field = field
+            .clone()
+            .with_vec_part(crate::model::VecFieldPart::FatData);
+        let meta_ty = fat_part_value_type(crate::model::VecFieldPart::FatMeta, owner_declared_gc);
+        let meta_read = OpKind::FieldRead {
+            base: base.clone(),
+            field: field
+                .clone()
+                .with_vec_part(crate::model::VecFieldPart::FatMeta),
+            ty: meta_ty.clone(),
+            pure: *pure,
+        };
+        let meta = self
+            .graph
+            .alloc_value_var_with_type(fat_part_concretetype(&meta_ty));
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(meta.clone()),
+            kind: meta_read,
+        });
+        Ok(Some((ptr, meta)))
+    }
+
     fn emit_fat_pair_field_write(
         &mut self,
         mir_bb: usize,
@@ -4706,43 +4815,12 @@ impl<'a> Lowering<'a> {
         meta_ty: ValueType,
         owner_declared_gc: Option<bool>,
     ) -> Result<(), LowerError> {
-        let ProjectionElem::Tagged(v) = elem else {
-            return Err(LowerError::Unsupported(format!(
-                "bb{mir_bb}: fat-pair field write through a non-field projection"
-            )));
-        };
-        let field_payload = v.as_object().and_then(|m| m.get("Field")).ok_or_else(|| {
-            LowerError::Unsupported(format!(
-                "bb{mir_bb}: fat-pair field write without a Field payload"
-            ))
-        })?;
-        let field_base_ty = clone_tyref(&inner.ty);
-        let base_is_deref = matches!(
-            &inner.kind,
-            PlaceKind::Projection(_, ProjectionElem::Atom(atom)) if atom == "Deref"
-        );
-        let base = self.resolve_place(mir_bb, inner)?;
-        let bb_id = self.emit_bb(mir_bb);
-        let field = match self.resolve_adt_field(&field_base_ty, field_payload) {
-            Some((owner_root, field_name, _, owner_id, host_index)) => {
-                FieldDescriptor::new(field_name, Some(owner_root))
-                    .with_owner_id(owner_id)
-                    .with_base_is_deref(base_is_deref)
-                    .with_host_index(host_index)
-            }
-            None => {
-                let idx = self.positional_field_index(field_payload).ok_or_else(|| {
-                    LowerError::Unsupported(format!(
-                        "bb{mir_bb}: fat-pair field write: unresolved field index"
-                    ))
-                })?;
-                FieldDescriptor::new(format!("__pos_{idx}"), None).with_base_is_deref(base_is_deref)
-            }
-        };
+        let (base, field) = self.resolve_fat_pair_field(mir_bb, inner, elem)?;
         let field = match owner_declared_gc {
             Some(gc) => field.with_owner_declared_gc(Some(gc)),
             None => field,
         };
+        let bb_id = self.emit_bb(mir_bb);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {

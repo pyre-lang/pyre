@@ -715,6 +715,15 @@ impl<'a> Lowering<'a> {
                 }
                 self.pair_field_parts(mir_bb, place)
             }
+            // Fat `&dyn Trait` field: `{data, vtable}` of the same field
+            // the ordinary field read resolves (`dyn_fat_field_parts`;
+            // `rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+            PlaceKind::Projection(_, ProjectionElem::Tagged(v))
+                if v.get("Field").is_some()
+                    && tyref_fat_dyn_takes_pair_abi(&place.ty, self.llbc) =>
+            {
+                self.dyn_fat_field_parts(mir_bb, place)
+            }
             _ if tyref_is_u8_window(&place.ty, self.llbc)
                 && !matches!(place.kind, PlaceKind::Local(_)) =>
             {
@@ -2363,12 +2372,12 @@ impl<'a> Lowering<'a> {
     /// fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait`: an
     /// `Unsize` of a thin instance pointer whose `impl Trait for Src`
     /// vtable key resolves against `dest_ty`, a copy or `RawPtr` of a
-    /// local already bound as that pair, or an `Unsize` of one (a
-    /// `VTableUpcast` keeps the same words). `rclass.py` `OBJECT.typeptr`.
+    /// local already bound as that pair, an `Unsize` of one (a
+    /// `VTableUpcast` keeps the same words), or a field of a registered
+    /// fat-dyn slot (`dyn_fat_field_parts`). `rclass.py` `OBJECT.typeptr`.
     /// Charon records `Unsize(tgt, VTable(impl), extra)`; the assignment
-    /// dest names the trait, not the metadata word. A field copy of a
-    /// dyn-fat slot, or an `Unsize` whose vtable is unregistered, stays
-    /// one word.
+    /// dest names the trait, not the metadata word. An `Unsize` whose
+    /// vtable is unregistered stays one word.
     pub(in crate::front::mir) fn rvalue_is_dyn_fat_pair(
         &self,
         rvalue: &Rvalue,
@@ -2413,6 +2422,9 @@ impl<'a> Lowering<'a> {
     }
 
     fn place_is_dyn_fat_pair(&self, place: &Place) -> bool {
+        if place_is_fat_dyn_pair_field(place, self.llbc) {
+            return true;
+        }
         let (local, ty) = match &place.kind {
             PlaceKind::Local(local) => (*local as usize, &place.ty),
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
@@ -6811,10 +6823,9 @@ pub(in crate::front::mir) fn dyn_unsize_src_trait_names(
 /// Body locals that hold the two-word `{data, vtable}` of a fat dyn
 /// value (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
 /// Formals, the return local, and Call dests of a registered fat-dyn
-/// trait, plus a registered `Unsize` dest (and copies of those) take
-/// the pair ABI. A field copy of a dyn-fat slot stays one word
-/// (`dyn_trait_field_vtable_slot_reads_the_metadata_word`). An
-/// unregistered Unsize or unregistered fat-dyn formal stays one word.
+/// trait, plus a registered `Unsize` dest, a field copy of a pair-ABI
+/// slot (and copies of those) take the pair ABI. An unregistered Unsize
+/// or unregistered fat-dyn formal stays one word.
 fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
     let n = body.locals.locals.len();
     let arg_count = body.locals.arg_count as usize;
@@ -6837,6 +6848,11 @@ fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
                 continue;
             }
             if rvalue_unsize_vtable_resolves(rvalue, &place.ty, llbc) {
+                pair[dest] = true;
+            }
+            if tyref_fat_dyn_takes_pair_abi(&place.ty, llbc)
+                && rvalue_reads_fat_dyn_pair_field(rvalue, llbc)
+            {
                 pair[dest] = true;
             }
         }
@@ -6895,7 +6911,7 @@ fn rvalue_thin_unsize_src<'a>(rvalue: &'a Rvalue, llbc: &Llbc) -> Option<&'a Pla
 
 /// Source type and trait of an unregistered thin `Unsize` that defined
 /// `place` (or a copy of that dest). Field copies of a dyn-fat slot are
-/// not Unsize dests and keep the one-word ABI.
+/// not Unsize dests.
 pub(in crate::front::mir) fn unregistered_dyn_unsize_names(
     body: &Unstructured,
     llbc: &Llbc,
@@ -6992,6 +7008,35 @@ fn place_dyn_fat_src_local(place: &Place) -> Option<usize> {
             }
         }
         _ => None,
+    }
+}
+
+fn place_is_fat_dyn_pair_field(place: &Place, llbc: &Llbc) -> bool {
+    match &place.kind {
+        PlaceKind::Projection(_, ProjectionElem::Tagged(v)) if v.get("Field").is_some() => {
+            tyref_fat_dyn_takes_pair_abi(&place.ty, llbc)
+        }
+        // `&*slot` / `&raw const *slot` of a fat field is the same two
+        // words as a copy of `slot` (`rtuple.py` `TupleRepr`). `&slot`
+        // itself is `&&dyn Trait` and stays one word: the dest type
+        // check in `dyn_fat_pair_locals` refuses it.
+        PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+            place_is_fat_dyn_pair_field(inner, llbc)
+        }
+        _ => false,
+    }
+}
+
+fn rvalue_reads_fat_dyn_pair_field(rvalue: &Rvalue, llbc: &Llbc) -> bool {
+    match rvalue {
+        Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _) | Rvalue::Use(op, _) => match op {
+            Operand::Copy(place) | Operand::Move(place) => place_is_fat_dyn_pair_field(place, llbc),
+            Operand::Const(_) => false,
+        },
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            place_is_fat_dyn_pair_field(place, llbc)
+        }
+        _ => false,
     }
 }
 
@@ -7100,11 +7145,11 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
                 next += 1;
                 return Some(next - 1);
             }
-            // A fat `&dyn Trait` / `*const dyn Trait` formal, return, or
-            // `Unsize` dest of a registered trait is `{data, vtable}`
-            // (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
-            // A field copy of a dyn-fat slot stays one word. An
-            // unregistered trait stays one word.
+            // A fat `&dyn Trait` / `*const dyn Trait` formal, return,
+            // `Unsize` dest, or field copy of a registered trait is
+            // `{data, vtable}` (`rtuple.py` `TupleRepr`;
+            // `rclass.py` `ClassRepr.getvtable`). An unregistered trait
+            // stays one word.
             if tyref_fat_dyn_takes_pair_abi(&local.ty, llbc)
                 && (index <= arg_count || dyn_fat_pair_locals.get(index).copied().unwrap_or(false))
             {

@@ -1,11 +1,13 @@
 //! Keep `{vtable}` `method_*` reads on the metadata word of a one-word
 //! field copy. Call-boundary fat `&dyn` / `Box<dyn>` values use the pair
-//! ABI (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+//! ABI (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`),
+//! including a field copy whose type takes that ABI.
 //!
-//! A field copy of a dyn-fat slot stays one word
-//! (`dyn_trait_field_vtable_slot_reads_the_metadata_word`). This pass
-//! retargets each `method_*` read so its base is the metadata word
-//! (`FatMeta`) of that field. The data word stays the call's receiver.
+//! A remaining one-word field copy
+//! (`dyn_trait_field_vtable_slot_reads_the_metadata_word`) still needs
+//! this pass: it retargets each `method_*` read so its base is the
+//! metadata word (`FatMeta`) of that field. The data word stays the
+//! call's receiver.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,8 +21,8 @@ use crate::model::{
     SpaceOperation, ValueType, VecFieldPart,
 };
 
-/// Point `{vtable}` `method_*` reads at the metadata word of a one-word
-/// field copy. Call-boundary fat dyn values already carry both words.
+/// Point `{vtable}` `method_*` reads at the metadata word of a remaining
+/// one-word field copy. Pair-ABI fat dyn values already carry both words.
 pub(crate) fn retarget_fat_dyn_method_bases(graph: &mut FunctionGraph, llbc: &Llbc) {
     if !graph_has_vtable_method(graph) {
         return;
