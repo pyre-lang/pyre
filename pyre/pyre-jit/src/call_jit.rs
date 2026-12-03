@@ -2698,6 +2698,12 @@ fn jit_blackhole_resume_from_guard(
     // `llmodel.py grab_exc_value`: read `jf_guard_exc`. The slot stays put;
     // `jitframe_trace` is the root across this resume.
     let guard_exc = unsafe { (*deadframe).jf_guard_exc as i64 };
+    // `blackhole.py _prepare_resume_from_failure` takes the exception off
+    // this fail descr. A leftover residual cell from a nested `list(gen)`
+    // that already caught `StopIteration` is not this guard's raise.
+    if guard_exc == 0 {
+        clear_residual_call_exception();
+    }
 
     // compile.py `resume_in_blackhole(descr, deadframe)`:
     // recover the failed descr from `descr_addr` (`history.py
@@ -4333,6 +4339,23 @@ fn bridge_resolution_from_bool(compiled_continue: bool) -> BridgeResolution {
     }
 }
 
+/// `jitexc.py ExitFrameWithExceptionRef` after `abort_trace`.
+///
+/// `abort_trace` / `compile_exit_frame_with_exception` allocate;
+/// `GUARD_EXC_VALUE` is the walked park (`GuardExcRoot` /
+/// `llmodel.py grab_exc_value`). The Copy inside the signal is
+/// from-space (`prepare_resume_from_failure` already re-reads the
+/// cell for the same reason). This is reached only from
+/// `prepare_resume_from_failure` (no except body runs), so the cell
+/// and the carried word name the same object.
+fn finished_exception_after_abort(copied: usize) -> BridgeResolution {
+    let live = majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|cell| cell.get());
+    let word = if live != 0 { live as usize } else { copied };
+    BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
+        word as PyObjectRef,
+    ))
+}
+
 /// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` →
 /// `convert_and_run_from_pyjitpl` on the live framestack. `compile.py
 /// handle_fail`'s `must_compile` arm never falls through to
@@ -4838,9 +4861,7 @@ fn trace_and_compile_from_bridge_body(
         if driver.is_tracing() {
             driver.meta_interp_mut().abort_trace(false);
         }
-        return BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
-            exc.0 as PyObjectRef,
-        ));
+        return finished_exception_after_abort(exc.0);
     }
     // `_prepare_exception_resumption` (pyjitpl.py) +
     // `prepare_resume_from_failure` (pyjitpl.py) parity: for exception
@@ -5190,12 +5211,13 @@ fn trace_and_compile_from_bridge_body(
             return BridgeResolution::ResumeBlackhole;
         }
     }
-    match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_take() {
+    match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_peek() {
         Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Return(cv)) => {
             // `Terminate` is the LIVE frame's function return, about to be
             // popped by its caller with `cv`; any inlined callee the resume
             // reconstructed already returned inside the walk.  No rewind, no
             // blackhole.
+            let _ = pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_take();
             if majit_metainterp::majit_log_enabled() {
                 eprintln!(
                     "[jit][bridge-trace] finish-noreplay at resume_pc={} key={}",
@@ -5206,7 +5228,9 @@ fn trace_and_compile_from_bridge_body(
         }
         Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Raise(cv)) => {
             // jitexc.py:44: hand the walk's uncaught exception to the
-            // guard's portal as ExitFrameWithExceptionRef.
+            // guard's portal as ExitFrameWithExceptionRef. Leave the Raise
+            // in the walked cell until `finish_concrete_raise_error`
+            // (`from_exc_object` allocates).
             return BridgeResolution::FinishedException(cv);
         }
         None => {}
@@ -5852,9 +5876,7 @@ fn trace_bridge_via_interpret(
     };
     if let majit_metainterp::PrepareResumeFromFailure::ExitFrameWithExceptionRef(exc) = resume {
         abort_active_bridge_trace();
-        return BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
-            exc.0 as PyObjectRef,
-        ));
+        return finished_exception_after_abort(exc.0);
     }
 
     let mut sym = pyre_jit_trace::genentry_state::GenEntrySym {
@@ -5919,9 +5941,7 @@ fn trace_tuple_hash_bridge_via_interpret(
     };
     if let majit_metainterp::PrepareResumeFromFailure::ExitFrameWithExceptionRef(exc) = resume {
         abort_active_bridge_trace();
-        return BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
-            exc.0 as PyObjectRef,
-        ));
+        return finished_exception_after_abort(exc.0);
     }
 
     // `pyjitpl.py MetaInterp.reached_loop_header`: a CloseLoop that only

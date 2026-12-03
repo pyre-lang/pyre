@@ -3162,6 +3162,16 @@ where
     fn unwind_to_exception_handler(&mut self, ctx: &mut TraceCtx) -> TraceAction {
         const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
 
+        // `last_exception_box` is this exception (`pyjitpl.py
+        // finishframe_exception` `last_exc_box`). Refresh the machine
+        // field from it before traceback recording, which may collect.
+        if let Some(exc_box) = self.last_exception_box
+            && let Some(Value::Ref(majit_ir::GcRef(ptr))) = ctx.concrete_of_opref(exc_box)
+            && ptr != 0
+        {
+            self.last_exception_value = ptr as i64;
+        }
+
         while !self.frames.is_empty() {
             let mut handled = false;
             {
@@ -3231,19 +3241,28 @@ where
         // shortcuts to Abort for that case, so here the exception slot
         // is guaranteed non-zero).
         if let Some(exc_box) = self.last_exception_box {
-            // `pyjitpl.py excvalue = self.last_exc_value`, snapshotted
-            // next to `last_exc_box` so the consumer can raise it after the
-            // compile (`pyjitpl.py:2558-2562`).
+            // `pyjitpl.py finishframe_exception`: `excvalue = self.last_exc_value`
+            // snapshotted next to `last_exc_box`. The box is this Finish's
+            // payload (`history.py` interned `ConstPtr` / `RefFrontendOp`);
+            // `Op::walk_stamp_ref` forwards it in place, so
+            // `concrete_of_opref` is the live address after traceback
+            // recording. `last_exception_value` is a copy the collector
+            // does not see. Refresh the field from that box so interpret
+            // copy-back publishes a live word into `MetaInterp.last_exc_value`
+            // (`walk_last_exc_refs`). Then close `BH_LAST_EXC_VALUE` so a
+            // later residual-call boundary does not re-raise. During tracing
+            // that cell is the walked residual owner of the same exception
+            // when the machine copied it into the field; do not read it as a
+            // substitute (a leftover residual is a different object) and do
+            // not read `GUARD_EXC_VALUE` (`GuardExcRoot` restores the
+            // previous grab).
+            if let Some(Value::Ref(majit_ir::GcRef(ptr))) = ctx.concrete_of_opref(exc_box)
+                && ptr != 0
+            {
+                self.last_exception_value = ptr as i64;
+            }
+            crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
             let exc_value = self.last_exception_value;
-            // Upstream's `last_exc_value` dies with the MetaInterp the moment
-            // `finishframe_exception` raises out of it.  Pyre's half of that
-            // state is the `BH_LAST_EXC_VALUE` TLS shared with the blackhole,
-            // and every *other* way out of a frame clears it (`clear_exception`
-            // at each `BC_*_RETURN`).  This exit hands the value to the caller
-            // on the action instead, so the channel closes here too — leaving it
-            // set makes the interpreter re-surface the trace's exception at its
-            // next residual-call boundary.
-            self.clear_exception();
             TraceAction::Finish {
                 finish_args: vec![exc_box],
                 finish_arg_types: vec![majit_ir::Type::Ref],
@@ -5389,6 +5408,7 @@ where
     }
     let jitcode_arc = Arc::new(jitcode.clone());
     let mut standalone = StandaloneFrameStack::new();
+    let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(argboxes);
     let mut frame = standalone
         .frames
         .take_frame(jitcode_arc, pc, None, Some(ctx));
@@ -5397,8 +5417,9 @@ where
     // pc on the machine so `run_to_end`'s portal-pc anchor reflects
     // the actual outer pc rather than the post-reset zero.
     let outer_pc = pc;
-    frame.setup_call(argboxes);
-    ctx.stamp_argboxes(argboxes);
+    let argboxes = crate::trace_ctx::TraceCtx::refresh_argbox_ref_bits(argboxes, &pins);
+    frame.setup_call(&argboxes);
+    ctx.stamp_argboxes(&argboxes);
     standalone.frames.push(frame);
     let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
     machine.set_outer_program_pc(outer_pc);

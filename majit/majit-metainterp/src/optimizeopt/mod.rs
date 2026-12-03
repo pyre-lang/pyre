@@ -274,10 +274,7 @@ pub(crate) fn walk_live_op(op: &Op, visitor: &mut dyn FnMut(&mut GcRef)) {
     // `ForwardedSlot::borrow` copies the packed word; `walk_const_ptr_refs`
     // still traces the `SmallWide` index.
     op.forwarded().borrow().walk_const_ptr_refs(visitor);
-    if let Some(Value::Ref(mut gcref)) = op.get_value() {
-        visitor(&mut gcref);
-        op.set_value(Value::Ref(gcref));
-    }
+    op.walk_stamp_ref(visitor);
     // recorder.rs `walk_const_ptr_refs` walks each slot's QuasiImmutDescr
     // (`quasiimmut.py self.struct` / `constantfieldbox`). After
     // `compile_tracing` is taken, this published-op walk is that holder.

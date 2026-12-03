@@ -391,11 +391,11 @@ pub fn drive_single_frame_blackhole(
     bh.virtualizable_ptr = virtualizable_ptr;
     bh.virtualizable_stack_base = virtualizable_stack_base;
 
-    // The blackhole may allocate/collect while executing.  Its Ref bank is the
-    // authoritative live register file and must be forwarded in place.
-    unsafe {
-        majit_gc::shadow_stack::push_resume_ref_roots(bh.registers_r.as_mut_slice());
-    }
+    // `acquire_interp` registered the live Vec
+    // (`register_bh_interp_with_live`). Do not also capture
+    // `registers_r.as_mut_slice()`: `setposition` may grow the bank and
+    // the captured data pointer would dangle.
+    debug_assert!(bh.rooted);
     let current_exc = if raising_exception {
         last_exc_value
     } else {
@@ -5575,25 +5575,17 @@ impl<S: JitState> JitDriver<S> {
                     if let Some(elems) = virt_elems {
                         self.meta.single_pass_virt_array_values = Some(elems);
                     }
-                    // The `raise` half of `pyjitpl.py:2558-2562`.  This arm is the
-                    // consumer for `#[jit_interp]`-generated tracers, which reach
-                    // it through `merge_point` and whose walk carries an escaping
-                    // exception in `BH_LAST_EXC_VALUE` — the only channel a
-                    // macro-front-end client has.  The producer
-                    // (`dispatch.rs unwind_to_exception_handler`) closes that
-                    // channel and hands the value over on the action, so re-open
-                    // it here; dropping it would let the portal finish as if the
-                    // frame had returned normally.
-                    //
-                    // Published *before* the compile: upstream snapshots
-                    // `excvalue` into a local at :2531 and that local keeps the
-                    // ref alive as a GC root across
-                    // `compile_exit_frame_with_exception` (:2558).  A raw `i64`
-                    // is no root, and `compile_finish_from_active_session`
-                    // allocates, so the walked TLS cell has to hold the value
-                    // across it.
-                    if exit_with_exception && exc_value != 0 {
-                        crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_value));
+                    // `pyjitpl.py finishframe_exception` `excvalue =
+                    // self.last_exc_value` across
+                    // `compile_exit_frame_with_exception`. interpret already
+                    // copied the machine field onto this walked MetaInterp
+                    // owner. A `#[jit_interp]` merge_point Finish that never
+                    // ran interpret seeds the field from the action. Do not
+                    // reopen `BH_LAST_EXC_VALUE` during compile (residual-call
+                    // re-raise) and do not read `GUARD_EXC_VALUE`
+                    // (`GuardExcRoot`).
+                    if exit_with_exception && self.meta.last_exc_value == 0 {
+                        self.meta.last_exc_value = exc_value;
                     }
                     // pyjitpl.py:3198-3220 + 3238-3245 parity — upstream's
                     // `compile_done_with_this_frame` and
@@ -5616,6 +5608,17 @@ impl<S: JitState> JitDriver<S> {
                         exit_with_exception,
                     ) {
                         self.meta.aborted_tracing(stb.reason);
+                    } else if exit_with_exception {
+                        // `#[jit_interp]` merge_point Finish: the native
+                        // dispatch loop's next residual call reads
+                        // `BH_LAST_EXC_VALUE` (`executor.rs execute_varargs`;
+                        // `finish_with_exception_republishes_the_escaping_exception`).
+                        // Compile saw the cell closed; publish the forwarded
+                        // MetaInterp field (`walk_last_exc_refs`).
+                        let live = self.meta.last_exc_value;
+                        if live != 0 {
+                            crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(live));
+                        }
                     }
                     self.sym = None;
                 }
@@ -8324,6 +8327,14 @@ impl<S: JitState> JitDriver<S> {
         // `_prepare_resume_from_failure(deadframe)` seeds a pending
         // exception only when the deadframe holds one. A zero cell is
         // not parked: `GuardExcRoot::park` would still touch the TLS.
+        // `AllVirtuals.show` allocates; re-read `jf_guard_exc`
+        // (`llmodel.py grab_exc_value`).
+        let guard_exc = result
+            .deadframe
+            .as_ref()
+            .map(|frame| frame.grab_exc_value().0 as i64)
+            .filter(|&exc| exc != 0)
+            .unwrap_or(guard_exc);
         let _guard_exc_root =
             (guard_exc != 0).then(|| crate::blackhole::GuardExcRoot::park(guard_exc));
 
@@ -10558,6 +10569,13 @@ impl<S: JitState> JitDriver<S> {
         // this portal entry's local (`warmstate.py maybe_compile_and_run`
         // `*args`) and must not outlive the door.
         self.restore_trace_vable_ptr(saved_vable_ptr);
+        // `must_compile` / `raw_exit_slots_from_deadframe` allocate;
+        // re-read `jf_guard_exc` (`llmodel.py grab_exc_value`).
+        let guard_exc = deadframe
+            .as_ref()
+            .map(|frame| frame.grab_exc_value().0 as i64)
+            .filter(|&exc| exc != 0)
+            .unwrap_or(guard_exc);
         DetailedDriverRunOutcome::GuardFailure {
             descr_arc,
             should_bridge,
