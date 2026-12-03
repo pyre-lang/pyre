@@ -8560,6 +8560,78 @@ mod tests {
     }
 
     #[test]
+    fn test_ll_slice_arraycopy_u8_does_not_reuse_prior_raw_dest_byte() {
+        // Residual `ll_slice_arraycopy_u8` is
+        // `#[dont_look_inside_cannot_raise]`. `jtransform.rs`
+        // `handle_residual_call` stamps `OopSpecIndex::None` and
+        // `call.rs` `getcalldescr` / `declares_cannot_raise` set
+        // `ExtraEffect::CannotRaise`. WriteAnalyzer ignores
+        // `copy_nonoverlapping`, so the write/read descr sets stay
+        // empty (`CANNOT_RAISE_NO_HEAP_EFFECT_INFO`:
+        // `can_invalidate=false`, `can_collect=false`, not
+        // `has_random_effects`).
+        //
+        // A CHAR-window byte read is `getarrayitem_raw_i`
+        // (`string_byte_getitem_ccharp_lowers_to_getarrayitem_raw`).
+        // `dispatch_propagate` PassOn's `GetarrayitemRawI` the way
+        // `heap.py` leaves raw traffic uncached; `force_from_effectinfo`
+        // on empty write descrs does not `clean_caches`. Pin that a
+        // later raw-read cache still leaves the post-call dest byte in
+        // place: the residual copies host bytes into dest.
+        let array = byte_array_descr(90);
+        let call_d = call_descr(
+            90,
+            crate::call_descr::CANNOT_RAISE_NO_HEAP_EFFECT_INFO.clone(),
+        );
+        let dest = rooted_inputarg_operand(Type::Int, 100);
+        let src = rooted_inputarg_operand(Type::Int, 101);
+        let idx = Operand::const_from_value(majit_ir::Value::Int(0));
+        let mut ops = vec![
+            Op::with_descr(
+                OpCode::GetarrayitemRawI,
+                &[dest.clone(), idx.clone()],
+                array.clone(),
+            ),
+            Op::with_descr(
+                OpCode::CallN,
+                &[
+                    rooted_inputarg_operand(Type::Ref, 200),
+                    src,
+                    dest.clone(),
+                    Operand::const_from_value(majit_ir::Value::Int(0)),
+                    Operand::const_from_value(majit_ir::Value::Int(0)),
+                    Operand::const_from_value(majit_ir::Value::Int(8)),
+                ],
+                call_d,
+            ),
+            Op::with_descr(OpCode::GetarrayitemRawI, &[dest, idx], array),
+            Op::new(OpCode::Jump, &[]),
+        ];
+        let result = run_heap_opt_typed(&mut ops, &[100, 101]);
+        let call_pos = result
+            .iter()
+            .position(|op| op.opcode == OpCode::CallN)
+            .expect("ll_slice_arraycopy_u8 residual must survive");
+        let raw_reads: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.opcode == OpCode::GetarrayitemRawI)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            raw_reads.len(),
+            2,
+            "post-call dest byte must not reuse the pre-call getarrayitem_raw_i; got {:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        assert!(
+            raw_reads[0] < call_pos && raw_reads[1] > call_pos,
+            "raw dest reads must straddle the residual copy; got {:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn test_call_may_force_random_effects_flushes_lazy_sets_and_drops_field_cache() {
         // heap.py `emit()` calls `emitting_operation` before postponing
         // CALL_MAY_FORCE. `emitting_operation` for is_call +
