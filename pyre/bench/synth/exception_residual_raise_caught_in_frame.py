@@ -57,8 +57,11 @@ def bad_convert(s):
 # the next minor collection and restarts the count under a new key, so
 # guard_failures followed the collection schedule: 600 at a 4096K nursery, 650
 # at 4600K, 746 at 4700K, 874 at 4800K. Allocating past the nursery here ages
-# every code object before the loop runs; the count is then 600 from 1M to 16M.
-list(map(list, [(None,) * 500] * 4000))
+# every code object before the loop runs; the count is then 600 from 1M to 12M.
+# Each tuple is dropped as soon as it is built, so nothing is copied out of the
+# nursery, and a tuple repeat fills its items without a per-item call: building
+# 4000 lists of 500 items instead cost 0.1s on the ubuntu runner.
+all(map((None,).__mul__, [500] * 4000))
 d = {}
 seq = []
 key_shapes = set()

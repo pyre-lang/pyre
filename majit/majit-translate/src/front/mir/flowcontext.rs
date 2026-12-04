@@ -4288,10 +4288,10 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
-            // A fat `&dyn Trait` formal, return, Call dest, or `Unsize`
-            // dest has a metadata shadow so `{data, vtable}` is the pair
-            // ABI (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
-            // A field copy of a dyn-fat slot stays one word.
+            // A fat `&dyn Trait` formal, return, Call dest, `Unsize`
+            // dest, or field copy of a registered slot has a metadata
+            // shadow so `{data, vtable}` is the pair ABI (`rtuple.py`
+            // `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
             if !const_byte_str_unsize
                 && (!tyref_is_fat_dyn(&dest.ty, self.llbc)
                     || self.rvalue_is_dyn_fat_pair(&rvalue, &dest.ty))
