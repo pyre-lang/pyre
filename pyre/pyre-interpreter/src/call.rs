@@ -532,6 +532,22 @@ pub fn genentry_merge_point(
         .and_then(|f| f(w_gen, w_arg, pycode))
 }
 
+/// What `hash_driver`'s merge point hands back to the portal
+/// (`warmspot.py handle_jitexception`).
+pub enum TupleHashJitExit {
+    /// `DoneWithThisFrameInt` / `ExitFrameWithException`: the portal's return value.
+    Done(Result<u64, crate::PyError>),
+    /// `jitexc.py ContinueRunningNormally`: `handle_jitexception` calls
+    /// `portal_ptr(*args)` again with these greens and reds.
+    ContinueRunningNormally {
+        w_type: PyObjectRef,
+        w_tuple: PyObjectRef,
+        len: usize,
+        acc: u64,
+        i: usize,
+    },
+}
+
 /// `tupleobject.py` `hash_driver` (`JitDriver(name='tuple.hash', greens=['w_type'], reds='auto')`).
 /// pyre-interpreter cannot import pyre-jit, so the JIT registers this at boot and
 /// `TupleHashJitDriver::jit_merge_point` calls through it. `w_type` is the green;
@@ -542,7 +558,7 @@ type TupleHashMergeFn = fn(
     len: usize,
     acc: u64,
     i: usize,
-) -> Option<Result<u64, crate::PyError>>;
+) -> Option<Box<TupleHashJitExit>>;
 majit_gc::oncelock_fn_static!(static TUPLE_HASH_MERGE_HOOK: OnceLock<TupleHashMergeFn>);
 
 pub fn register_tuple_hash_merge_hook(f: TupleHashMergeFn) {
@@ -550,8 +566,8 @@ pub fn register_tuple_hash_merge_hook(f: TupleHashMergeFn) {
 }
 
 /// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
-/// returned without raising). `Some` is the portal result: the trace or the
-/// compiled loop ran the remaining iterations and returns the accumulator.
+/// returned without raising). `Some` is `warmspot.py handle_jitexception`:
+/// `Done` is the portal return; `ContinueRunningNormally` restarts the portal.
 ///
 /// `warmspot.py` `rewrite_can_enter_jits` inserts `can_enter_jit` at the
 /// portal start; this hook is that enter and ticks `increment_threshold`.
@@ -562,7 +578,7 @@ pub fn tuple_hash_merge_point(
     len: usize,
     acc: u64,
     i: usize,
-) -> Option<Result<u64, crate::PyError>> {
+) -> Option<Box<TupleHashJitExit>> {
     TUPLE_HASH_MERGE_HOOK
         .get()
         .and_then(|f| f(w_type, w_tuple, len, acc, i))

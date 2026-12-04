@@ -146,6 +146,21 @@ fn prejit_remove_obvious_noops(
     crate::translator::backendopt::removenoops::remove_duplicate_casts(graph, translator);
 }
 
+/// Skip-arm type publish: `rtyper.py specialize` runs
+/// `annotator.simplify` (`transform.py transform_dead_code`) before
+/// specializing blocks (`legacy_resolve::resolve_types`).
+fn skip_arm_tdc_then_resolve(
+    graph: &mut FunctionGraph,
+    followed: &mut crate::translator::rtyper::legacy_annotator::LinksFollowed,
+    bookkeeper: &std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) {
+    crate::translator::rtyper::legacy_annotator::transform_dead_code_after_annotate(
+        graph, followed, bookkeeper,
+    );
+    crate::translator::rtyper::legacy_resolve::resolve_types(graph, raw_alloc_flavor_structs);
+}
+
 impl CodeWriter {
     /// Pair this codewriter with the `CallControl` it drove, for
     /// `MetaInterpStaticData.finish_setup(codewriter)`.
@@ -447,20 +462,24 @@ impl CodeWriter {
     /// `Variable.concretetype` cells. A Match returns the `LegacyToTyped` map
     /// plus hops `specialize_block` rewrote to a Constant, so publication can
     /// replace the surviving FunctionGraph op. A Skip runs the legacy
-    /// annotator and resolver, commits their kinds, and returns `None`.
-    /// `path` identifies either outcome in diagnostics.
+    /// annotator and returns its `LinksFollowed`; the caller cuts unfollowed
+    /// links then `resolve_types` (`rtyper.py specialize` after
+    /// `annotator.simplify`). `path` identifies either outcome in diagnostics.
     pub fn dual_gate_publish_concretetypes(
         &mut self,
         graph: &FunctionGraph,
         callcontrol: &mut CallControl,
         path: &crate::parse::CallPath,
-    ) -> Option<(
-        crate::translator::rtyper::flowspace_adapter::LegacyToTyped,
-        std::collections::HashMap<
-            crate::flowspace::model::Variable,
-            crate::flowspace::model::Constant,
-        >,
-    )> {
+    ) -> (
+        Option<(
+            crate::translator::rtyper::flowspace_adapter::LegacyToTyped,
+            std::collections::HashMap<
+                crate::flowspace::model::Variable,
+                crate::flowspace::model::Constant,
+            >,
+        )>,
+        Option<crate::translator::rtyper::legacy_annotator::LinksFollowed>,
+    ) {
         let diag_label = path.display_name();
         let dual_gate_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let registry = self.dual_gate_registry(callcontrol);
@@ -539,7 +558,7 @@ impl CodeWriter {
                 // `rewrite_store_through_ptr` can read the field name.
                 crate::codewriter::type_state::apply_from_flowspace_variables(&real_value_to_var);
                 crate::codewriter::type_state::apply_from_flowspace_constants(&real_constants);
-                Some((real_value_to_var, const_results))
+                (Some((real_value_to_var, const_results)), None)
             }
             Ok(crate::translator::rtyper::cutover::DualGateOutcome::Skip(reason)) => {
                 // A Skip is a decline: the real rtyper refused this graph
@@ -616,55 +635,17 @@ impl CodeWriter {
                     *var.annotation.borrow_mut() = None;
                 }
                 let bookkeeper = callcontrol.bookkeeper();
-                crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(
-                    graph,
-                    bookkeeper.as_ref(),
-                );
-                // `resolve_types` commits per-Variable concretetype
-                // cells at the resolver boundary.  Skip arm has no
-                // flowspace Variable surface — the legacy walker stays
-                // the only source of types for these graphs.  Reads
-                // annotations off `Variable.annotation` populated by
-                // the preceding `annotate` post-loop publish.
-                crate::translator::rtyper::legacy_resolve::resolve_types(
-                    graph,
-                    &callcontrol.raw_alloc_flavor_structs,
-                );
-                // Skip commits `GcRef` as `rclass.OBJECTPTR`
-                // (`concrete_to_canonical_lltype`). A Call / Input dest
-                // whose name is a registered GC struct is
-                // `getinstancerepr(classdef)` (`rtyper.py`
-                // `setconcretetype`, `rclass.py` `getinstancerepr`); an
-                // items-block name is `getrepr` of that layout `Ptr`.
-                // Later-block inputargs inherit that lltype along links.
-                if let Ok((_, rtyper)) = self.dual_gate_registry(callcontrol).ensure_session() {
-                    crate::translator::rtyper::cutover::stamp_named_ref_call_dests(graph, &rtyper);
-                }
-                // Clear `Variable.annotation` after the Skip-arm
-                // legacy walker has committed each cell's
-                // `Variable.concretetype` via
-                // `FunctionGraph::set_concretetype_of_inline`.
-                // Downstream consumers (jtransform, regalloc, ...)
-                // read `graph.concretetype(v)` — the persisted
-                // `concretetype` cell — so clearing the intermediate
-                // `annotation` is information-preserving.  Restores
-                // the `flowspace_adapter::seed_variable` documented
-                // invariant ("production `addpendingblock` flowin
-                // path leaves `legacy_var.annotation` empty so the
-                // fresh Variable starts unannotated and flowin
-                // populates it via `setbinding`") for subsequent
-                // dual-gate passes on the same graph; without it the
-                // Skip arm's `legacy_annotator::annotate` writes
-                // persist as residue and re-entering
-                // `function_graph_to_flowspace::seed_variable` would
-                // copy a wider legacy lift onto the fresh flowspace
-                // Variable, tripping `bindinputargs::setbinding`
-                // monotonicity when the real path's flowin computes a
-                // narrower binding.
-                for var in graph.iter_variables() {
-                    *var.annotation.borrow_mut() = None;
-                }
-                None
+                let followed =
+                    crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(
+                        graph,
+                        bookkeeper.as_ref(),
+                    );
+                // `rtyper.py specialize` runs `annotator.simplify`
+                // (`transform_dead_code`) before specializing blocks.
+                // Keep the annotation cells and `LinksFollowed` so the
+                // caller can cut unfollowed links on the jtransform
+                // graph, then `resolve_types`.
+                (None, Some(followed))
             }
             Err(diff) => panic!(
                 "MAJIT_RTYPER real-path failure on graph {diag_label:?} ({:?}): {diff}",
@@ -750,11 +731,11 @@ impl CodeWriter {
         // [`Self::dual_gate_type_state`] helper so the parser-level
         // debug snapshot in `make_jitcodes`
         // (in `lib.rs`) can route through the same path.
-        // `dual_gate_publish_concretetypes` commits every resolved
-        // kind to each backing `Variable.concretetype` cell in both
-        // arms, so downstream consumers read kinds via
-        // `FunctionGraph::concretetype_of(&v)` directly.
-        let published = self.dual_gate_publish_concretetypes(graph, callcontrol, path);
+        // `dual_gate_publish_concretetypes` Match commits kinds; Skip
+        // annotates and returns `LinksFollowed` so this clone can cut
+        // unfollowed links then `resolve_types`.
+        let (published, skip_followed) =
+            self.dual_gate_publish_concretetypes(graph, callcontrol, path);
 
         // Indirect calls were lowered in place on the graphs `CallControl`
         // owns (`CallControl::lower_registered_indirect_calls`), before this
@@ -771,6 +752,31 @@ impl CodeWriter {
         } else {
             graph.clone()
         };
+        if let Some(mut followed) = skip_followed {
+            // Skip path: dual-gate already annotated this graph (shared
+            // Variable cells). `rtyper.py specialize` runs
+            // `annotator.simplify` (`transform_dead_code`) then
+            // specializes blocks (`resolve_types`) on the same object
+            // jtransform reads.
+            let bookkeeper = callcontrol.bookkeeper().unwrap_or_else(|| {
+                std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new())
+            });
+            skip_arm_tdc_then_resolve(
+                &mut graph_owned,
+                &mut followed,
+                &bookkeeper,
+                &callcontrol.raw_alloc_flavor_structs,
+            );
+            if let Ok((_, rtyper)) = self.dual_gate_registry(callcontrol).ensure_session() {
+                crate::translator::rtyper::cutover::stamp_named_ref_call_dests(
+                    &graph_owned,
+                    &rtyper,
+                );
+            }
+            for var in graph_owned.iter_variables() {
+                *var.annotation.borrow_mut() = None;
+            }
+        }
         // `rtyper.py specialize_block` rewrote hops to Constants on the
         // PyGraph (`translate_hl_to_ll` `same_as(Constant, op.result)`).
         // Copy that rewrite onto this clone so jtransform sees a `Const*`
@@ -1808,8 +1814,10 @@ fn func_result_kind(graph_name: &str, declared: Option<char>, cfg_kind: char) ->
 /// returns: every path raises or aborts.
 fn returnblock_predecessor_count(graph: &FunctionGraph) -> usize {
     let ret = graph.returnblock;
+    // `flowspace/model.py iterblocks` / `annrpython.py flowin`: a
+    // folded-None Some arm is not a predecessor of the return var.
     graph
-        .blocks
+        .iterblocks()
         .iter()
         .map(|block| block.exits.iter().filter(|link| link.target == ret).count())
         .sum()
@@ -2164,6 +2172,63 @@ mod exception_class_hierarchy_tests {
                 .expect("cached base"),
             &base
         ));
+    }
+}
+
+#[cfg(test)]
+mod skip_arm_tdc_order_tests {
+    use super::skip_arm_tdc_then_resolve;
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::model::{ConcreteType, ExitCase, ExitSwitch, FunctionGraph, Link, OpKind};
+    use crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    #[test]
+    fn skip_arm_tdc_then_resolve_cuts_dead_switch_arm_before_resolve() {
+        // Constant-true boolean switch: the False arm returns Void None
+        // (`set_return(_, None)`). `convert_link` would
+        // `inputconst(signed_repr, None)` if that link still existed
+        // (`legacy_resolve.rs convert_link_mixed_int_value_and_void_none_return`).
+        // `rtyper.py specialize` cuts it in `transform_dead_code` first.
+        let bk = Rc::new(Bookkeeper::new());
+        let mut graph = FunctionGraph::new("skip_arm_tdc_order");
+        let entry = graph.startblock;
+        let int_arm = graph.create_block();
+        let void_arm = graph.create_block();
+        let sw = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .unwrap();
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(sw));
+        let false_link =
+            Link::from_variables(&graph, vec![], void_arm, Some(ExitCase::Bool(false)))
+                .with_llexitcase_from_exitcase();
+        let true_link = Link::from_variables(&graph, vec![], int_arm, Some(ExitCase::Bool(true)))
+            .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![false_link, true_link]);
+        let v = graph
+            .push_op_var(int_arm, OpKind::ConstInt(1), true)
+            .unwrap();
+        graph.set_return(int_arm, Some(v));
+        graph.set_return(void_arm, None);
+
+        let mut followed = annotate_with_bookkeeper(&graph, Some(&bk));
+        skip_arm_tdc_then_resolve(&mut graph, &mut followed, &bk, &HashSet::new());
+
+        assert_eq!(
+            graph.block(entry).exits.len(),
+            1,
+            "unfollowed False arm is cut before resolve"
+        );
+        assert_eq!(graph.block(entry).exits[0].target, int_arm);
+        assert!(
+            graph.block(void_arm).dead || graph.block(void_arm).exits.is_empty(),
+            "dead Void-None arm is not converted"
+        );
+        assert_eq!(
+            FunctionGraph::concretetype_of(&graph.block(graph.returnblock).inputargs[0]),
+            ConcreteType::Signed
+        );
     }
 }
 

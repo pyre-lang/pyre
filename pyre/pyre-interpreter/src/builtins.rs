@@ -22627,7 +22627,8 @@ fn _hash_tuple_xx(items: &[i64]) -> i64 {
 /// `JitDriver(name='tuple.hash', greens=['w_type'], reds='auto')`.
 /// `warmspot.py rewrite_jit_merge_point` makes the marker
 /// `return portal_runner(*args)`: the merge point calls the JIT hook with the
-/// green and the live reds, and a `Some` result is the portal's return value.
+/// green and the live reds. `Some` is `handle_jitexception`: `Done` returns,
+/// `ContinueRunningNormally` restarts this loop.
 struct TupleHashJitDriver;
 
 impl TupleHashJitDriver {
@@ -22642,7 +22643,7 @@ impl TupleHashJitDriver {
         len: usize,
         acc: u64,
         i: usize,
-    ) -> Option<Result<u64, crate::PyError>> {
+    ) -> Option<Box<crate::call::TupleHashJitExit>> {
         crate::call::tuple_hash_merge_point(w_type, w_tuple, len, acc, i)
     }
 }
@@ -22725,17 +22726,37 @@ pub unsafe fn tuple_hash_portal(
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::pin_roots(&[w_tuple, w_type]);
+        let mut len = len;
         let mut acc = acc;
         let mut i = i;
         while i < len {
-            if let Some(result) = hash_driver.jit_merge_point(
+            if let Some(exit) = hash_driver.jit_merge_point(
                 pyre_object::gc_roots::shadow_stack_get(base + 1),
                 pyre_object::gc_roots::shadow_stack_get(base),
                 len,
                 acc,
                 i,
             ) {
-                return result;
+                match *exit {
+                    crate::call::TupleHashJitExit::Done(result) => return result,
+                    crate::call::TupleHashJitExit::ContinueRunningNormally {
+                        w_type: next_type,
+                        w_tuple: next_tuple,
+                        len: next_len,
+                        acc: next_acc,
+                        i: next_i,
+                    } => {
+                        // The portal starts at the merge point (`split_before_jit_merge_point`):
+                        // continuing the loop with the new values is `portal_ptr(*args)`
+                        // after `warmspot.py handle_jitexception` unwound this activation.
+                        pyre_object::gc_roots::shadow_stack_set(base, next_tuple);
+                        pyre_object::gc_roots::shadow_stack_set(base + 1, next_type);
+                        len = next_len;
+                        acc = next_acc;
+                        i = next_i;
+                        continue;
+                    }
+                }
             }
             let mut item = w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(base), i as i64)
                 .expect("tuple index below w_tuple_len is always present");

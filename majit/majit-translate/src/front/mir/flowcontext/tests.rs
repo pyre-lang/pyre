@@ -15885,3 +15885,94 @@ fn bytes_concat_ll_strconcat_args_are_strptr() {
         }
     }
 }
+
+/// `lower_switch` SwitchInt: case arms first, then `'default'` last.
+/// `flowspace/model.py Block.closeblock` keeps that order.
+#[test]
+fn lower_switch_emits_default_exit_last() {
+    use crate::model::ExitCase;
+
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let span = window_span();
+    let ret = serde_json::json!({
+        "statements": [],
+        "kind": "Regular",
+        "terminator": {"span": span, "kind": "Return"}
+    });
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "switch_default_last"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [i64_ty],
+            "output": i64_ty
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    window_local(0, &i64_ty),
+                    window_local(1, &i64_ty)
+                ]
+            },
+            "body": [
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &i64_ty),
+                            {"Use": [
+                                {"Const": [
+                                    {"Integer": {"Signed": ["I64", "0"]}},
+                                    i64_ty
+                                ]},
+                                "No"
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {
+                        "span": span,
+                        "kind": {"Switch": {
+                            "discr": {"Read": window_place(serde_json::json!({"Local": 1}), &i64_ty)},
+                            "targets": {"SwitchInt": [
+                                null,
+                                [[{"Scalar": {"Signed": ["I64", "1"]}}, 1]],
+                                2
+                            ]}
+                        }}
+                    }
+                },
+                ret,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(Vec::new(), vec![fun]);
+    let graph = crate::test_support::lower_function(&llbc, "switch_default_last")
+        .expect("lower switch_default_last");
+    let switch_block = graph
+        .blocks
+        .iter()
+        .find(|b| b.exits.len() >= 2 && b.exitswitch.is_some())
+        .expect("SwitchInt block");
+    let last = switch_block.exits.last().expect("exits");
+    assert!(
+        matches!(
+            &last.exitcase,
+            Some(ExitCase::Const(v)) if v.string_eq("default")
+        ),
+        "lower_switch emits default last, exits={:?}",
+        switch_block.exits
+    );
+    assert!(
+        !matches!(
+            &switch_block.exits[0].exitcase,
+            Some(ExitCase::Const(v)) if v.string_eq("default")
+        ),
+        "first exit is a case arm, exits={:?}",
+        switch_block.exits
+    );
+}

@@ -3997,7 +3997,13 @@ impl<'a> Transformer<'a> {
         // startblock, so a later match block can sit at a lower index.
         // Seed of Void None from incoming links needs the predecessor
         // rewritten first (`_do_renaming_on_link`).
-        for block_id in rewritten.iterblocks_order() {
+        //
+        // The snapshot is the post-`transform_dead_code` reachable
+        // list (`annrpython.py flowin` + `transform.py
+        // transform_dead_code`). A marker `if let Some` arm is already
+        // gone; this loop does not skip.
+        let snapshot = rewritten.iterblocks_order();
+        for block_id in snapshot {
             self.optimize_block(&mut rewritten, block_id.0, &graph_name, exceptblock);
         }
         // `jtransform.py optimize_block` / `_handle_list_call` rewrites
@@ -4014,9 +4020,17 @@ impl<'a> Transformer<'a> {
         // false result paired with `can_enter_jit`'s `loop_header`).  Follow
         // that constant exit after rewriting, matching the block-following
         // half of upstream jtransform, then discard the disconnected arm.
-        if crate::model::fold_constant_exitswitch(&mut rewritten) > 0 {
-            crate::model::clear_unreachable_blocks(&mut rewritten);
-        }
+        //
+        // Rewrites inside `optimize_block` can mint a new constant
+        // exitswitch (`can_enter_jit` → `Constant(False)`). Follow those
+        // after the snapshot walk (`jtransform.py` does this inside the
+        // block). `clear_unreachable_blocks` then empties disconnected
+        // arms. Production already cut unfollowed exits in
+        // `transform_dead_code`; this sweep still runs for unit tests
+        // that call `Transformer::transform` without that cut, and for
+        // constants introduced during rewriting.
+        let _ = crate::model::fold_constant_exitswitch(&mut rewritten);
+        crate::model::clear_unreachable_blocks(&mut rewritten);
         // `backendopt/all.py` `remove_obvious_noops` always runs
         // `simplify.transform_dead_op_vars` after rtyping. A pre-rtype
         // `simple_call(lltype.cast_ptr_to_int)` is not in
@@ -4077,7 +4091,17 @@ impl<'a> Transformer<'a> {
         let mut incoming: Vec<Option<crate::flowspace::model::Constant>> = vec![None; n];
         let mut agree = vec![true; n];
         let mut saw = vec![false; n];
+        // Incoming Constants from `iterblocks()` predecessors
+        // (`_do_renaming_on_link`). After `transform_dead_code` the
+        // unfollowed Some arm is gone; a Transformer unit test that
+        // skipped annotation still has that continue, so skip blocks
+        // that `iterblocks()` does not reach.
+        let reachable: std::collections::HashSet<_> =
+            graph.iterblocks_order().into_iter().collect();
         for pred in &graph.blocks {
+            if !reachable.contains(&pred.id) {
+                continue;
+            }
             for link in &pred.exits {
                 if link.target != target || link.args.len() != n {
                     continue;
@@ -4405,8 +4429,13 @@ impl<'a> Transformer<'a> {
         // Constant; a const-renamed switch Variable is looked up here so the
         // fold still sees it, before `optimize_goto_if_not`.
         let canraise = graph.blocks[block_idx].canraise();
-        let (exitswitch, exits) =
-            follow_constant_exit(exitswitch, exits, &self.renamings_constants, canraise);
+        let (exitswitch, exits) = follow_constant_exit(
+            exitswitch,
+            exits,
+            &self.renamings_constants,
+            canraise,
+            graph_name,
+        );
         {
             let block = &mut graph.blocks[block_idx];
             block.operations = new_ops;
@@ -19447,7 +19476,7 @@ fn none_switch_zero_like_constant(
             let Some(ll) = &link.llexitcase else {
                 continue;
             };
-            if llexitcase_is_zero_like(ll) {
+            if ll.python_eq(&ConstValue::Int(0)) {
                 if let Some(prev) = &found
                     && prev != ll
                 {
@@ -19477,15 +19506,6 @@ fn none_switch_zero_like_constant(
                 .flatten()
         })
         .map(crate::flowspace::model::Constant::new)
-}
-
-fn llexitcase_is_zero_like(ll: &crate::flowspace::model::ConstValue) -> bool {
-    matches!(
-        ll,
-        crate::flowspace::model::ConstValue::Int(0)
-            | crate::flowspace::model::ConstValue::UInt(0)
-            | crate::flowspace::model::ConstValue::Bool(false)
-    )
 }
 
 fn zero_like_of_llexitcase_kind(
@@ -19558,6 +19578,7 @@ fn follow_constant_exit(
         crate::flowspace::model::Constant,
     >,
     canraise: bool,
+    graph_name: &str,
 ) -> (Option<crate::model::ExitSwitch>, Vec<crate::model::Link>) {
     use crate::model::ExitSwitch;
     let Some(ExitSwitch::Value(v)) = &exitswitch else {
@@ -19572,7 +19593,11 @@ fn follow_constant_exit(
     let llvalue = &c.value;
     let mut taken_idx = None;
     for (i, link) in exits.iter().enumerate() {
-        if link.llexitcase.as_ref() == Some(llvalue) {
+        if link
+            .llexitcase
+            .as_ref()
+            .is_some_and(|ll| ll.python_eq(llvalue))
+        {
             taken_idx = Some(i);
             break;
         }
@@ -19585,7 +19610,7 @@ fn follow_constant_exit(
             if link
                 .llexitcase
                 .as_ref()
-                .is_some_and(llexitcase_is_zero_like)
+                .is_some_and(|ll| ll.python_eq(&crate::flowspace::model::ConstValue::Int(0)))
             {
                 taken_idx = Some(i);
                 break;
@@ -19595,17 +19620,26 @@ fn follow_constant_exit(
     let idx = match taken_idx {
         Some(i) => i,
         None => {
-            let last = exits
-                .len()
-                .checked_sub(1)
-                .expect("follow_constant_exit: no exits");
-            let last_link = &exits[last];
-            let is_default = switch_link_is_default(last_link);
-            assert!(
-                is_default,
-                "follow_constant_exit: no matching exit and last is not default"
-            );
-            last
+            // `jtransform.py Transformer.follow_constant_exit` asserts
+            // the last link is `'default'` (`checkgraph`).
+            if exits.last().is_some_and(switch_link_is_default) {
+                exits.len() - 1
+            } else {
+                let dump: Vec<String> = exits
+                    .iter()
+                    .map(|link| {
+                        format!(
+                            "exitcase={:?}/llexitcase={:?}",
+                            link.exitcase, link.llexitcase
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "follow_constant_exit: no matching exit and last is not default \
+                     (graph {graph_name}, llvalue={llvalue:?}, exits=[{}])",
+                    dump.join(", ")
+                );
+            }
         }
     };
     let mut taken = exits.swap_remove(idx);
@@ -35193,6 +35227,33 @@ mod tests {
     }
 
     #[test]
+    fn follow_constant_exit_void_none_takes_bool_false_arm() {
+        use crate::model::{ExitCase, ExitSwitch, Link};
+        use std::collections::HashMap;
+
+        let mut graph = FunctionGraph::new("void_none_niche_bool_switch");
+        let sw = graph.alloc_value_var();
+        let none_arm = graph.create_block();
+        let some_arm = graph.create_block();
+        let none_link = Link::new_mixed(vec![], none_arm, Some(ExitCase::Bool(false)))
+            .with_llexitcase_from_exitcase();
+        let some_link = Link::new_mixed(vec![], some_arm, Some(ExitCase::Bool(true)))
+            .with_llexitcase_from_exitcase();
+        let mut aliases = HashMap::new();
+        aliases.insert(sw.clone(), void_none_constant());
+        let (exitswitch, taken) = follow_constant_exit(
+            Some(ExitSwitch::Value(sw)),
+            vec![none_link, some_link],
+            &aliases,
+            false,
+            "",
+        );
+        assert!(exitswitch.is_none());
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].target, none_arm);
+    }
+
+    #[test]
     fn follow_constant_exit_void_none_takes_zero_like_arm() {
         use crate::flowspace::model::ConstValue;
         use crate::model::{ExitCase, ExitSwitch, Link};
@@ -35215,10 +35276,80 @@ mod tests {
             vec![none_link, some_link],
             &aliases,
             false,
+            "",
         );
         assert!(exitswitch.is_none());
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].target, none_arm);
+    }
+
+    #[test]
+    fn follow_constant_exit_int_zero_takes_bool_false_arm() {
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, Link};
+        use std::collections::HashMap;
+
+        let mut graph = FunctionGraph::new("int_zero_niche_bool_switch");
+        let sw = graph.alloc_value_var();
+        let none_arm = graph.create_block();
+        let some_arm = graph.create_block();
+        let none_link = Link::new_mixed(vec![], none_arm, Some(ExitCase::Bool(false)))
+            .with_llexitcase_from_exitcase();
+        let some_link = Link::new_mixed(vec![], some_arm, Some(ExitCase::Bool(true)))
+            .with_llexitcase_from_exitcase();
+        let mut aliases = HashMap::new();
+        aliases.insert(
+            sw.clone(),
+            crate::flowspace::model::Constant::with_concretetype(
+                ConstValue::Int(0),
+                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+            ),
+        );
+        let (exitswitch, taken) = follow_constant_exit(
+            Some(ExitSwitch::Value(sw)),
+            vec![none_link, some_link],
+            &aliases,
+            false,
+            "",
+        );
+        assert!(exitswitch.is_none());
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].target, none_arm);
+    }
+
+    #[test]
+    fn follow_constant_exit_bool_false_takes_int_zero_arm() {
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, Link};
+        use std::collections::HashMap;
+
+        let mut graph = FunctionGraph::new("bool_false_int_switch");
+        let sw = graph.alloc_value_var();
+        let zero_arm = graph.create_block();
+        let one_arm = graph.create_block();
+        let zero_link =
+            Link::new_mixed(vec![], zero_arm, Some(ExitCase::Const(ConstValue::Int(0))))
+                .with_llexitcase_from_exitcase();
+        let one_link = Link::new_mixed(vec![], one_arm, Some(ExitCase::Const(ConstValue::Int(1))))
+            .with_llexitcase_from_exitcase();
+        let mut aliases = HashMap::new();
+        aliases.insert(
+            sw.clone(),
+            crate::flowspace::model::Constant::with_concretetype(
+                ConstValue::Bool(false),
+                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Bool,
+            ),
+        );
+        let (exitswitch, taken) = follow_constant_exit(
+            Some(ExitSwitch::Value(sw)),
+            vec![zero_link, one_link],
+            &aliases,
+            false,
+            "",
+        );
+        assert!(exitswitch.is_none());
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].target, zero_arm);
     }
 
     #[test]
@@ -35252,6 +35383,7 @@ mod tests {
             vec![false_link, true_link],
             &aliases,
             false,
+            "",
         );
         assert!(exitswitch.is_none());
         assert_eq!(taken.len(), 1);
@@ -35272,6 +35404,7 @@ mod tests {
             vec![missing_ll, default_link],
             &aliases,
             false,
+            "",
         );
         assert!(exitswitch.is_none());
         assert_eq!(taken.len(), 1);
@@ -35306,6 +35439,7 @@ mod tests {
             vec![missing_ll],
             &aliases,
             false,
+            "",
         );
     }
 
@@ -38611,6 +38745,352 @@ mod tests {
         );
     }
 
+    /// Marker `Option<Box<_>>` niche: `push_niche_is_some` then
+    /// `set_branch` (Bool exits, no `"default"`). Folded None must take
+    /// the None arm (`follow_constant_exit` on Bool, not SwitchInt).
+    #[test]
+    fn autoreds_portal_marker_none_folds_niche_bool_option_box_switch() {
+        use crate::codewriter::call::CallControl;
+        use crate::parse::CallPath;
+
+        let mut graph = FunctionGraph::new("autoreds_portal_marker_niche_box");
+        let entry = graph.startblock;
+        let none_body = graph.create_block();
+        let some_arm = graph.create_block();
+        let green = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+        graph.blocks[entry.0].inputargs = vec![green.clone()];
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver, green]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("marker call defines the Option result");
+        let disc = graph.alloc_value_var();
+        graph.push_niche_is_some(entry, opt, None, None, disc.clone());
+        graph.set_branch(entry, disc, some_arm, vec![], none_body, vec![]);
+        graph.set_return(none_body, None);
+        graph.set_return(some_arm, None);
+
+        let mut cc = CallControl::new();
+        cc.setup_jitdriver(
+            CallPath::from_segments(["autoreds_portal_marker_niche_box"]),
+            vec!["greenkey".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            CallPath::from_segments(["autoreds_portal_marker_niche_box"]),
+        );
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .with_portal_jd(Some(0))
+            .transform(&graph);
+        let entry_block = result.graph.block(entry);
+        assert!(
+            entry_block.exitswitch.is_none(),
+            "niche Bool switch must fold, exitswitch={:?}",
+            entry_block.exitswitch
+        );
+        assert_eq!(entry_block.exits.len(), 1);
+        assert_eq!(
+            entry_block.exits[0].target, none_body,
+            "portal continuation must take the None arm, exits={:?}",
+            entry_block.exits
+        );
+    }
+
+    /// Marker `Option<Box<enum>>`: the Some arm `match *exit` is a
+    /// SwitchInt with no 0-like `llexitcase` and no `"default"`. After
+    /// the folded None takes the None arm, that match is unreachable
+    /// (`ExtEnterLeaveMarker.compute_result_annotation` / `annrpython.py`
+    /// `flowin`). Continuing the portal loop lives on the None arm.
+    #[test]
+    fn autoreds_portal_marker_none_drops_boxed_enum_match_continue() {
+        use crate::codewriter::call::CallControl;
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
+        use crate::parse::CallPath;
+
+        let mut graph = FunctionGraph::new("autoreds_portal_marker_boxed_enum");
+        let entry = graph.startblock;
+        let none_body = graph.create_block();
+        let some_arm = graph.create_block();
+        let done_arm = graph.create_block();
+        let crn_arm = graph.create_block();
+        let green = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+        graph.blocks[entry.0].inputargs = vec![green.clone()];
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver, green.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("marker call defines the Option result");
+        let disc = graph.alloc_value_var();
+        graph.push_niche_is_some(entry, opt.clone(), None, None, disc.clone());
+        graph.set_branch(entry, disc, some_arm, vec![], none_body, vec![]);
+        graph.set_return(none_body, None);
+
+        let inner = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: opt,
+                    field: FieldDescriptor::new("__discriminant", Some("TupleHashJitExit".into())),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("inner enum discriminant");
+        graph.block_mut(some_arm).exitswitch = Some(ExitSwitch::Value(inner));
+        let done_link = Link::from_variables(
+            &graph,
+            vec![],
+            done_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        let crn_link = Link::from_variables(
+            &graph,
+            vec![],
+            crn_arm,
+            Some(ExitCase::Const(ConstValue::Int(2))),
+        )
+        .with_llexitcase_from_exitcase();
+        graph.closeblock(some_arm, vec![done_link, crn_link]);
+        graph.set_return(done_arm, None);
+        graph.set_goto(crn_arm, entry, vec![green]);
+        // `annrpython.py complete` then `transform.py transform_dead_code`
+        // before `jtransform.py Transformer.transform`. The Some-arm
+        // SwitchInt is not in `list(graph.iterblocks())`.
+        let mut followed = crate::translator::rtyper::legacy_annotator::annotate(&graph);
+        let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        crate::translator::rtyper::legacy_annotator::transform_dead_code_after_annotate(
+            &mut graph,
+            &mut followed,
+            &bk,
+        );
+
+        let mut cc = CallControl::new();
+        cc.setup_jitdriver(
+            CallPath::from_segments(["autoreds_portal_marker_boxed_enum"]),
+            vec!["greenkey".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            CallPath::from_segments(["autoreds_portal_marker_boxed_enum"]),
+        );
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .with_portal_jd(Some(0))
+            .transform(&graph);
+        let rewritten = &result.graph;
+        let entry_block = rewritten.block(entry);
+        assert!(
+            entry_block.exitswitch.is_none(),
+            "niche Bool switch must fold, exitswitch={:?}",
+            entry_block.exitswitch
+        );
+        assert_eq!(entry_block.exits.len(), 1);
+        // The empty None-arm return may stay, or be jump-threaded so
+        // entry reaches returnblock directly.
+        let mut cursor = rewritten.startblock;
+        let mut seen = std::collections::HashSet::new();
+        let mut reached_none = false;
+        while seen.insert(cursor.0) {
+            let block = rewritten.block(cursor);
+            assert_ne!(
+                cursor, some_arm,
+                "boxed-enum Some arm must be unreachable after the None fold; ops={:?}",
+                block.operations
+            );
+            if cursor == none_body || cursor == rewritten.returnblock {
+                reached_none = true;
+                break;
+            }
+            if block.exits.len() != 1 || block.exitswitch.is_some() {
+                break;
+            }
+            cursor = block.exits[0].target;
+        }
+        assert!(
+            reached_none,
+            "portal continuation must take the None arm, exits={:?}",
+            entry_block.exits
+        );
+    }
+
+    /// Marker `Option<Box<enum>>` Some arm `return result` of a Result
+    /// shell colours the returnblock Ref. After the None fold that arm
+    /// is unreachable (`annrpython.py flowin`); the live `Ok(acc)` kind
+    /// is the portal `FUNC.RESULT`.
+    #[test]
+    fn autoreds_portal_marker_none_drops_boxed_enum_return_kind() {
+        use crate::codewriter::call::CallControl;
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+        let mut graph = FunctionGraph::new("autoreds_portal_marker_boxed_enum_ret");
+        let entry = graph.startblock;
+        let none_body = graph.create_block();
+        let some_arm = graph.create_block();
+        let done_arm = graph.create_block();
+        let crn_arm = graph.create_block();
+        let green = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+        graph.blocks[entry.0].inputargs = vec![green.clone()];
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver, green.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("marker call defines the Option result");
+        let disc = graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: opt.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .expect("SomeNone.bool_behavior is constant False");
+        graph.set_branch(entry, disc, some_arm, vec![], none_body, vec![]);
+
+        let acc = graph
+            .push_op_var(none_body, OpKind::ConstInt(0), true)
+            .unwrap();
+        acc.set_concretetype(Some(LowLevelType::Unsigned));
+        graph.set_return(none_body, Some(acc));
+
+        let inner = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: opt,
+                    field: FieldDescriptor::new("__discriminant", Some("TupleHashJitExit".into())),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("inner enum discriminant");
+        graph.block_mut(some_arm).exitswitch = Some(ExitSwitch::Value(inner));
+        let done_link = Link::from_variables(
+            &graph,
+            vec![],
+            done_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        let crn_link = Link::from_variables(
+            &graph,
+            vec![],
+            crn_arm,
+            Some(ExitCase::Const(ConstValue::Int(2))),
+        )
+        .with_llexitcase_from_exitcase();
+        graph.closeblock(some_arm, vec![done_link, crn_link]);
+        let shell = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.set_return(done_arm, Some(shell));
+        graph.set_goto(crn_arm, entry, vec![green]);
+        let phi = graph.block(graph.returnblock).inputargs[0].clone();
+        FunctionGraph::set_concretetype_of_inline(&phi, ConcreteType::GcRef);
+        // `annrpython.py flowin` does not follow the folded-None Some
+        // arm; `transform.py transform_dead_code` cuts it before rtyping.
+        // `resolve_types` then types FUNC.RESULT off the live `Ok(acc)`
+        // only. jtransform does not restamp that cell.
+        let mut followed = crate::translator::rtyper::legacy_annotator::annotate(&graph);
+        let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        crate::translator::rtyper::legacy_annotator::transform_dead_code_after_annotate(
+            &mut graph,
+            &mut followed,
+            &bk,
+        );
+        crate::translator::rtyper::legacy_resolve::resolve_types(
+            &graph,
+            &std::collections::HashSet::new(),
+        );
+
+        let mut cc = CallControl::new();
+        cc.setup_jitdriver(
+            CallPath::from_segments(["autoreds_portal_marker_boxed_enum_ret"]),
+            vec!["greenkey".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            CallPath::from_segments(["autoreds_portal_marker_boxed_enum_ret"]),
+        );
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .with_portal_jd(Some(0))
+            .transform(&graph);
+        let rewritten = &result.graph;
+        assert!(
+            !rewritten.iterblocks_order().contains(&some_arm),
+            "boxed-enum Some arm must leave iterblocks after the None fold"
+        );
+        assert!(
+            rewritten.block(some_arm).exits.is_empty(),
+            "disconnected Some arm must be emptied"
+        );
+        let phi = rewritten.block(rewritten.returnblock).inputargs[0].clone();
+        assert_eq!(
+            FunctionGraph::concretetype_of(&phi),
+            ConcreteType::Signed,
+            "live Ok(acc) must restamp the returnblock off the dead Result shell"
+        );
+    }
+
     /// `NoneRepr.lowleveltype` is Void (`rnone.py`). A bare
     /// `ConstValue::None` is kind `'r'` (`flatten.py` `getkind` fallback)
     /// and `assembler.py emit_const` has no None r-pool slot.
@@ -39026,6 +39506,161 @@ mod tests {
             jd.red_args_types,
             vec![majit_ir::Type::Ref, majit_ir::Type::Int],
         );
+    }
+
+    /// `ExtEnterLeaveMarker.compute_result_annotation` is `s_None`;
+    /// `specialize_call` still emits `jit_marker`. A Match-path
+    /// `same_as(Constant(None, Void))` hop (`apply_rtyper_const_results`)
+    /// must not eat a marker whose Option payload is a Result/enum —
+    /// `handle_jit_marker__jit_merge_point` / `warmspot.py`
+    /// `_green_args_spec` / `red_args_types` still read the operands.
+    #[test]
+    fn option_result_payload_marker_still_records_operand_kinds() {
+        use crate::codewriter::call::CallControl;
+        use crate::codewriter::type_state::ConcreteType;
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use std::collections::HashMap;
+
+        let mut graph = FunctionGraph::new("option_result_payload_marker");
+        let entry = graph.startblock;
+        let none_body = graph.create_block();
+        let some_arm = graph.create_block();
+        let green = graph.alloc_value_var();
+        let red = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::GcRef);
+        graph.blocks[entry.0].inputargs = vec![green.clone(), red.clone()];
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into())),
+                    args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("marker Call defines the Option<Result> result");
+        let disc = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: opt.clone(),
+                    field: FieldDescriptor::new("__discriminant", Some("Option".into())),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("Option discriminant");
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(disc));
+        let none_link = Link::from_variables(
+            &graph,
+            vec![],
+            none_body,
+            Some(ExitCase::Const(ConstValue::Int(0))),
+        )
+        .with_llexitcase_from_exitcase();
+        let some_link = Link::from_variables(
+            &graph,
+            vec![],
+            some_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![none_link, some_link]);
+        graph.set_return(none_body, None);
+
+        let payload = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: opt.clone(),
+                    field: FieldDescriptor::new("__pos_0", Some("Option".into())),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("Option Some payload is the Result");
+        let inner = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: payload,
+                    field: FieldDescriptor::new("__discriminant", Some("Result".into())),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("Result discriminant");
+        graph.block_mut(some_arm).exitswitch = Some(ExitSwitch::Value(inner));
+        let ok_arm = graph.create_block();
+        let err_arm = graph.create_block();
+        let ok_link = Link::from_variables(
+            &graph,
+            vec![],
+            ok_arm,
+            Some(ExitCase::Const(ConstValue::Int(0))),
+        )
+        .with_llexitcase_from_exitcase();
+        let err_link = Link::from_variables(
+            &graph,
+            vec![],
+            err_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        graph.closeblock(some_arm, vec![ok_link, err_link]);
+        graph.set_return(ok_arm, None);
+        graph.set_return(err_arm, None);
+
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            opt.clone(),
+            crate::flowspace::model::Constant::with_concretetype(
+                ConstValue::None,
+                LowLevelType::Void,
+            ),
+        );
+        crate::translator::rtyper::cutover::apply_rtyper_const_results(&mut graph, &const_results);
+        assert!(
+            graph.blocks.iter().flat_map(|block| &block.operations).any(
+                |op| matches!(&op.kind, OpKind::Call { target, .. } if {
+                    jit_marker_key_from_target(target, &default_jitdriver_receiver_roots())
+                        == Some(JitMarkerKey::JitMergePoint)
+                })
+            ),
+            "specialize_call keeps jit_marker; s_None must not replace the Call"
+        );
+
+        let mut cc = CallControl::new();
+        cc.setup_jitdriver(
+            CallPath::from_segments(["option_result_payload_marker"]),
+            vec!["green".into()],
+            vec!["red".into()],
+            vec![majit_ir::Type::Ref],
+            vec![majit_ir::Type::Ref],
+            false,
+            Vec::new(),
+            Vec::new(),
+            CallPath::from_segments(["option_result_payload_marker"]),
+        );
+        let _ = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .with_portal_jd(Some(0))
+            .transform(&graph);
+        let jd = &cc.jitdrivers_sd()[0];
+        assert_eq!(jd.green_args_spec, vec![majit_ir::Type::Ref]);
+        assert_eq!(jd.red_args_types, vec![majit_ir::Type::Ref]);
     }
 
     #[test]

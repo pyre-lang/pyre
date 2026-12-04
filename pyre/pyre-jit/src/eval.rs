@@ -10260,7 +10260,7 @@ fn tuple_hash_merge_point_jit(
     len: usize,
     acc: u64,
     i: usize,
-) -> Option<Result<u64, pyre_interpreter::error::PyError>> {
+) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
     // `warmstate.py maybe_compile_and_run`: `increment_threshold == 0`
     // returns before hashing greens (`jit_is_off`).
     if jit_is_off() {
@@ -10333,7 +10333,7 @@ fn tuple_hash_function_entry_jit(
     len: usize,
     acc: u64,
     i: usize,
-) -> Option<Result<u64, pyre_interpreter::error::PyError>> {
+) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
     // `warmstate.py maybe_compile_and_run`: `increment_threshold == 0`
     // returns before hashing greens (`jit_is_off`).
     if jit_is_off() {
@@ -10417,7 +10417,7 @@ fn drive_tuple_hash_trace(
     len: usize,
     acc: u64,
     i: usize,
-) -> Option<Result<u64, pyre_interpreter::error::PyError>> {
+) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
     use majit_metainterp::BackEdgeAction;
 
     let _exc_scope =
@@ -10625,7 +10625,7 @@ fn drive_tuple_hash_trace(
         // The walk executed the remaining iterations concretely. An Int
         // FINISH is the accumulator; the portal runner returns it and does
         // not run the body again. An exception FINISH is `Err`.
-        let produced: Option<Result<u64, pyre_interpreter::error::PyError>> = match &drove {
+        let produced: Option<Box<pyre_interpreter::call::TupleHashJitExit>> = match &drove {
             Some(TraceAction::Finish {
                 finish_args,
                 exit_with_exception: false,
@@ -10635,18 +10635,24 @@ fn drive_tuple_hash_trace(
                     .first()
                     .and_then(|op| meta.trace_ctx()?.concrete_of_opref(*op));
                 match value {
-                    Some(majit_ir::Value::Int(v)) => Some(Ok(v as u64)),
+                    Some(majit_ir::Value::Int(v)) => Some(Box::new(
+                        pyre_interpreter::call::TupleHashJitExit::Done(Ok(v as u64)),
+                    )),
                     // A non-int FINISH is a terminal state. `None` would make
                     // the portal hash this item again.
-                    _ => Some(Err(tuple_hash_invalid_finish())),
+                    _ => Some(Box::new(pyre_interpreter::call::TupleHashJitExit::Done(
+                        Err(tuple_hash_invalid_finish()),
+                    ))),
                 }
             }
             Some(TraceAction::Finish {
                 exit_with_exception: true,
                 exc_value,
                 ..
-            }) => Some(Err(portal_error_from_exc_ref(*exc_value)
-                .unwrap_or_else(tuple_hash_exception_exit_without_exception))),
+            }) => Some(Box::new(pyre_interpreter::call::TupleHashJitExit::Done(
+                Err(portal_error_from_exc_ref(*exc_value)
+                    .unwrap_or_else(tuple_hash_exception_exit_without_exception)),
+            ))),
             _ => None,
         };
         let jump_args = match &drove {
@@ -10822,20 +10828,34 @@ fn tuple_hash_exception_exit_without_exception() -> pyre_interpreter::error::PyE
 /// portal greens/reds; a finished hash is `DoneWithThisFrameInt`.
 fn tuple_hash_result_from_blackhole(
     outcome: majit_metainterp::jitexc::JitException,
-) -> Result<u64, pyre_interpreter::error::PyError> {
+) -> Box<pyre_interpreter::call::TupleHashJitExit> {
     use majit_metainterp::jitexc::JitException;
     match outcome {
-        JitException::DoneWithThisFrameInt(value) => Ok(value as u64),
-        JitException::ExitFrameWithExceptionRef(value) => Err(unsafe {
-            pyre_interpreter::error::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
-        }),
+        JitException::DoneWithThisFrameInt(value) => Box::new(
+            pyre_interpreter::call::TupleHashJitExit::Done(Ok(value as u64)),
+        ),
+        JitException::ExitFrameWithExceptionRef(value) => Box::new(
+            pyre_interpreter::call::TupleHashJitExit::Done(Err(unsafe {
+                pyre_interpreter::error::PyError::from_exc_object(
+                    value.0 as pyre_object::PyObjectRef,
+                )
+            })),
+        ),
         JitException::ContinueRunningNormally(args) => {
             let w_type = args.green_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
             let len = args.red_int.first().copied().unwrap_or(0) as usize;
             let acc = args.red_int.get(1).copied().unwrap_or(0) as u64;
             let i = args.red_int.get(2).copied().unwrap_or(0) as usize;
             let w_tuple = args.red_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
-            unsafe { pyre_interpreter::tuple_hash_portal(w_type, w_tuple, len, acc, i) }
+            Box::new(
+                pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
+                    w_type,
+                    w_tuple,
+                    len,
+                    acc,
+                    i,
+                },
+            )
         }
         other => panic!("incomplete tuple.hash blackhole continuation: {other:?}"),
     }
@@ -10909,7 +10929,7 @@ fn handle_tuple_hash_jitexception(
     mut len: usize,
     mut acc: u64,
     mut i: usize,
-) -> Option<Result<u64, pyre_interpreter::error::PyError>> {
+) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_type, w_tuple]);
     loop {
@@ -10931,7 +10951,9 @@ fn handle_tuple_hash_jitexception(
             }
         };
         match outcome {
-            TupleHashRun::Done(result) => return result,
+            TupleHashRun::Done(result) => {
+                return result.map(|r| Box::new(pyre_interpreter::call::TupleHashJitExit::Done(r)));
+            }
             TupleHashRun::ContinueRunningNormally {
                 w_type,
                 w_tuple,
@@ -10947,19 +10969,16 @@ fn handle_tuple_hash_jitexception(
                 acc = next_acc;
                 i = next_i;
                 // warmspot.py handle_jitexception: portal_ptr(*args).
-                // hash_driver's merge point sits inside the portal's
-                // `while`, so this loop cannot run the portal body from
-                // the merge point without an interpreter change.
                 if !same_green {
-                    return Some(unsafe {
-                        pyre_interpreter::tuple_hash_portal(
-                            roots.get(base),
-                            roots.get(base + 1),
+                    return Some(Box::new(
+                        pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
+                            w_type: roots.get(base),
+                            w_tuple: roots.get(base + 1),
                             len,
                             acc,
                             i,
-                        )
-                    });
+                        },
+                    ));
                 }
                 match compiled_procedure_token_on_driver(
                     pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX,
@@ -10970,15 +10989,15 @@ fn handle_tuple_hash_jitexception(
                         continue;
                     }
                     None => {
-                        return Some(unsafe {
-                            pyre_interpreter::tuple_hash_portal(
-                                roots.get(base),
-                                roots.get(base + 1),
+                        return Some(Box::new(
+                            pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
+                                w_type: roots.get(base),
+                                w_tuple: roots.get(base + 1),
                                 len,
                                 acc,
                                 i,
-                            )
-                        });
+                            },
+                        ));
                     }
                 }
             }
@@ -10992,13 +11011,14 @@ fn handle_tuple_hash_jitexception(
 /// `ContinueRunningNormally(live_arg_boxes)`; `warmspot.py
 /// handle_jitexception` then calls `portal_ptr(*args)`, whose merge point
 /// enters the cell under the `maybe_compile_and_run` conditions. Enter
-/// [`handle_tuple_hash_jitexception`] when those hold, else run the portal
-/// on the merge-point reds (the traced iteration is not hashed again).
+/// [`handle_tuple_hash_jitexception`] when those hold, else
+/// `ContinueRunningNormally` on the merge-point reds (the traced
+/// iteration is not hashed again).
 fn run_compiled_tuple_hash(
     green_key: u64,
     live_values: &[majit_ir::Value],
     w_type: pyre_object::PyObjectRef,
-) -> Option<Result<u64, pyre_interpreter::error::PyError>> {
+) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
     let Some((green, len, acc, i, w_tuple)) = tuple_hash_continue_args(live_values) else {
         return None;
     };
@@ -11009,15 +11029,15 @@ fn run_compiled_tuple_hash(
         pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX,
         green_key,
     ) else {
-        return Some(unsafe {
-            pyre_interpreter::tuple_hash_portal(
-                roots.get(base),
-                roots.get(base + 1),
-                len as usize,
-                acc as u64,
-                i as usize,
-            )
-        });
+        return Some(Box::new(
+            pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
+                w_type: roots.get(base),
+                w_tuple: roots.get(base + 1),
+                len: len as usize,
+                acc: acc as u64,
+                i: i as usize,
+            },
+        ));
     };
     handle_tuple_hash_jitexception(
         green_key,
@@ -13170,8 +13190,23 @@ fn tuple_hash_ll_portal_runner(
     w_type = roots.get(base);
     w_tuple = roots.get(base + 1);
 
-    if let Some(result) = tuple_hash_function_entry_jit(w_type, w_tuple, len, acc, i) {
-        return result;
+    if let Some(exit) = tuple_hash_function_entry_jit(w_type, w_tuple, len, acc, i) {
+        match *exit {
+            pyre_interpreter::call::TupleHashJitExit::Done(result) => return result,
+            pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
+                w_type: next_type,
+                w_tuple: next_tuple,
+                len: next_len,
+                acc: next_acc,
+                i: next_i,
+            } => {
+                return unsafe {
+                    pyre_interpreter::tuple_hash_portal(
+                        next_type, next_tuple, next_len, next_acc, next_i,
+                    )
+                };
+            }
+        }
     }
     w_type = roots.get(base);
     w_tuple = roots.get(base + 1);
