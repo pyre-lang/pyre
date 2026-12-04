@@ -398,7 +398,8 @@ impl SomePtr {
         // otherwise report the nested struct as missing that dotted name.
         if let Some(field_t) = named_ptr_field_type(&self.ll_ptrtype, attr) {
             if field_t != lltype::LowLevelType::Void {
-                let _ = lltype_for_ptr_field_store(s_value, Some(&field_t))?;
+                let v_lltype = lltype_for_ptr_field_store(s_value, Some(&field_t))?;
+                setattr_ptr_field_lltype_fits(attr, &v_lltype, &field_t)?;
             }
             return Ok(SomeValue::Impossible);
         }
@@ -497,6 +498,22 @@ fn interior_ptr_field_type(ip: &lltype::InteriorPtr, attr: &str) -> Option<lltyp
             _ => None,
         },
     }
+}
+
+/// `llannotation.py` `SomePtr.setattr` assigns `v_lltype._defl()` onto
+/// the example; `lltype.py` `_struct._setattr` raises when
+/// `typeOf(val) != T`. Exact `LowLevelType` equality, no widening.
+fn setattr_ptr_field_lltype_fits(
+    attr: &str,
+    v_lltype: &lltype::LowLevelType,
+    field_t: &lltype::LowLevelType,
+) -> Result<(), AnnotatorError> {
+    if v_lltype != field_t {
+        return Err(AnnotatorError::new(format!(
+            "setattr {attr}: {v_lltype:?} does not fit field type {field_t:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn named_ptr_field_annotation(ptr: &lltype::Ptr, attr: &str) -> Option<SomeValue> {
@@ -968,15 +985,16 @@ impl SomeInteriorPtr {
                 // `annotation_to_lltype(s_value)`. A `SomeInstance` projected
                 // for a GC class-root field stands for that field's pointer
                 // type; any other instance goes through the plain check.
-                let _ = match s_value {
+                let v_lltype = match s_value {
                     SomeValue::Instance(_)
                         if instance_is_class_root_field_type(&field_t, s_value) =>
                     {
-                        field_t
+                        field_t.clone()
                     }
                     SomeValue::Instance(_) => annotation_to_lltype(s_value, None)?,
                     _ => lltype_for_ptr_field_store(s_value, Some(&field_t))?,
                 };
+                setattr_ptr_field_lltype_fits(attr, &v_lltype, &field_t)?;
             }
             return Ok(SomeValue::Impossible);
         }
@@ -3122,6 +3140,37 @@ mod tests {
         assert!(
             matches!(got, SomeValue::Integer(_)),
             "getattr key.hash is Integer, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn setattr_dotted_leaf_rejects_mismatched_lltype() {
+        let object_key = lltype::Struct::registry_fields(
+            "ObjectKey",
+            vec![
+                ("hash".into(), lltype::LowLevelType::Signed),
+                ("obj".into(), (*lltype::GCREF).clone()),
+            ],
+            lltype::GcKind::Raw,
+        );
+        let entry = SomePtr::new(lltype::Ptr {
+            TO: lltype::PtrTarget::Struct(lltype::Struct::registry_fields(
+                "rordereddict_entries::Entry<ObjectKey,*mut PyObject>",
+                vec![
+                    (
+                        "key".into(),
+                        lltype::LowLevelType::Struct(Box::new(object_key)),
+                    ),
+                    ("value".into(), (*lltype::GCREF).clone()),
+                    ("f_valid".into(), lltype::LowLevelType::Bool),
+                ],
+                lltype::GcKind::Raw,
+            )),
+        });
+        let s_ptr = lltype_to_annotation((*lltype::GCREF).clone());
+        assert!(
+            entry.setattr(&attr_name("key.hash"), &s_ptr).is_err(),
+            "setattr key.hash of GCREF Ptr is rejected"
         );
     }
 
