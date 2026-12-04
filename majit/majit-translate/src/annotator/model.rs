@@ -5323,7 +5323,7 @@ mod tests {
     }
 
     #[test]
-    fn someptr_setattr_accepts_somestring_into_strptr_field() {
+    fn someptr_setattr_requires_pointer_annotation_for_strptr_field() {
         use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget, Struct};
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 
@@ -5332,9 +5332,17 @@ mod tests {
         });
         let mut s_attr = SomeString::new(false, false);
         s_attr.inner.base.const_box = Some(Constant::new(ConstValue::byte_str("key")));
+        let attr = SomeValue::String(s_attr);
+        let error = s_ptr
+            .setattr(&attr, &s_str0())
+            .expect_err("a high-level string must be converted to STRPTR before a low-level store");
+        assert!(error.to_string().contains("low-level type"));
         let result = s_ptr
-            .setattr(&SomeValue::String(s_attr), &s_str0())
-            .expect("SomePtr.setattr of a STR key dummy is STRPTR");
+            .setattr(
+                &attr,
+                &crate::translator::rtyper::llannotation::lltype_to_annotation(STRPTR.clone()),
+            )
+            .expect("SomePtr.setattr accepts the declared STRPTR annotation");
         assert!(matches!(result, SomeValue::Impossible));
     }
 

@@ -1632,7 +1632,7 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
         materialize_whole_value_copies_in_block(
             graph, block_idx, op_idx, &result, &owner, has_vtable,
         );
-        return true;
+        return StructReplace::Rewritten;
     }
 
     let apply_alias = |var: &Variable| -> Variable {

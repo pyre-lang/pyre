@@ -284,7 +284,8 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
         }
         assert!(
             saw_interior && saw_ptr && saw_index,
-            "entries_item_ptr returns Interior(array, 0); interior={saw_interior} ptr={saw_ptr} index={saw_index}"
+            "entries_item_ptr returns Interior(array, 0); interior={saw_interior} ptr={saw_ptr} index={saw_index}; {}",
+            graph.dump()
         );
         assert!(
             !saw_cast,

@@ -4715,24 +4715,6 @@ impl<'a> Lowering<'a> {
                             dest_root.as_deref(),
                         );
                         self.local_var[dest_local] = Some(LocalValue::One(raw));
-                    } else if let Some((base, offset)) =
-                        self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
-                        && let Some(root) =
-                            tyref_class_root_with(&call.dest.ty, self.llbc, self.tombstoned_leaves)
-                    {
-                        // `direct_arrayitems` of a GC array header
-                        // (`addr_of_mut!((*header).items).cast::<Entry>()`).
-                        // Dest is a pointer to the inlined item STRUCT, whose
-                        // declared kind is Raw; the header's `GcType` is what
-                        // makes this `direct_arrayitems`, not dest paint.
-                        let res = self.emit_array_tail_item_ptr(
-                            bb_id,
-                            base,
-                            offset,
-                            &root,
-                            &call.dest.ty,
-                        );
-                        self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else if dest_is_ref
                         && let Some((base, offset)) =
                             self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?

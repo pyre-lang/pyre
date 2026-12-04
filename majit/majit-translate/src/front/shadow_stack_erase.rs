@@ -10947,7 +10947,7 @@ mod tests {
             bb(json!("Return")),
         ];
         match analyze(&body_of(32, blocks), &llbc) {
-            Err("calls-stack-sensitive-fn") => {}
+            Err(reason) if reason == "calls-stack-sensitive-fn" => {}
             Ok(Some(_)) => panic!("expected calls-stack-sensitive-fn, got accepted"),
             Ok(None) => panic!("expected calls-stack-sensitive-fn, got no bracket"),
             Err(reason) => panic!("expected calls-stack-sensitive-fn, got {reason}"),
