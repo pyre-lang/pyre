@@ -12411,8 +12411,7 @@ impl CallControl {
     pub(crate) fn declared_non_void_arg_classes(&self, path: &CallPath) -> Option<String> {
         let graph = self.function_graphs.funcobj_attrs(path)?;
         let mut classes = String::new();
-        let bk = self.bookkeeper();
-        for ty in graph_arg_types(&graph, bk.as_ref()) {
+        for ty in graph_arg_types(&graph) {
             // `descr.py map_type_to_argclass`: `getkind(SingleFloat)=='int'`
             // but the call-descr class is `'S'`.
             let class = match ty {
@@ -12540,8 +12539,7 @@ impl CallControl {
         let Some((_, graph)) = self.target_to_path_and_graph(target) else {
             return args.to_vec();
         };
-        let bk = self.bookkeeper();
-        let declared = graph_arg_types(&graph, bk.as_ref());
+        let declared = graph_arg_types(&graph);
         match drop_void_declared_or_actual(args, &declared) {
             Some(filtered) => filtered,
             // Leave malformed arity untouched so `getcalldescr` reports the
@@ -12578,8 +12576,7 @@ impl CallControl {
         else {
             return drop_void_concretetype();
         };
-        let bk = self.bookkeeper();
-        let declared = graph_arg_types(&graph, bk.as_ref());
+        let declared = graph_arg_types(&graph);
         match drop_void_declared_or_actual(args, &declared) {
             Some(filtered) => filtered,
             None => drop_void_concretetype(),
@@ -12809,19 +12806,12 @@ fn value_type_from_param_concretetype(
     }
 }
 
-/// `rtyper.py` `setconcretetype` / `rpbc.py` `getFrozenPBCRepr`: leftover
-/// single-descriptor FrozenPBC is Void. Declared Input.ty stays the MIR
-/// pointer bank (`*mut T` MixLevel `self`). `call.py` `getcalldescr`
-/// `FUNC.ARGS` is leftover rtyped. Dual-gate leftover_resolve of the
-/// callee may not have committed that Void on this stored graph yet
-/// (`concretetype` still Unknown, `Variable.annotation` already
-/// cleared); a single-descriptor union of the freeze Input is still Void then
-/// (`leftover_input_is_single_frozen_pbc_void`).
+/// `call.py CallControl.getcalldescr` reads the actual FUNC.ARGS.
+/// A committed Void or supplied singleton FrozenPBC can erase a slot;
+/// known prebuilt instances elsewhere do not describe this argument.
 fn leftover_func_arg_ty(
     declared: crate::model::ValueType,
     var: &crate::flowspace::model::Variable,
-    kind: Option<&OpKind>,
-    bookkeeper: Option<&std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>>,
 ) -> crate::model::ValueType {
     if crate::model::FunctionGraph::concretetype_of(var) == crate::model::ConcreteType::Void {
         return crate::model::ValueType::Void;
@@ -12841,13 +12831,6 @@ fn leftover_func_arg_ty(
             declared
         };
     }
-    if let Some(kind) = kind
-        && crate::translator::rtyper::legacy_annotator::leftover_input_is_single_frozen_pbc_void(
-            bookkeeper, kind,
-        )
-    {
-        return crate::model::ValueType::Void;
-    }
     declared
 }
 
@@ -12860,8 +12843,8 @@ fn leftover_func_arg_ty(
 /// `v.concretetype` (`getkind`); that cell is `Unknown` only before
 /// `setconcretetype`, and consumers still refuse that sentinel.
 /// Leftover rtyped Void of a single FrozenPBC wins over declared Input.ty
-/// (`getFrozenPBCRepr`). Only a single-descriptor input union can also
-/// supply Void when leftover rtyped is still Unknown.
+/// (`getFrozenPBCRepr`). A supplied per-argument PBC annotation can also
+/// establish Void before the concrete result has been committed.
 ///
 /// TODO: when `inputargs` is empty we fall back to
 /// scanning leading `OpKind::Input` ops in the startblock.  Unit tests
@@ -12869,10 +12852,7 @@ fn leftover_func_arg_ty(
 /// `FunctionGraph::new` + `push_op` without populating `inputargs`; the
 /// fallback keeps their "all-Input-ops-are-params" convention working
 /// until they are migrated.
-fn graph_arg_types(
-    graph: &FunctionGraph,
-    bookkeeper: Option<&std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>>,
-) -> Vec<crate::model::ValueType> {
+fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
     let start = graph.block(graph.startblock);
     if !start.inputargs.is_empty() {
         return start
@@ -12891,14 +12871,9 @@ fn graph_arg_types(
                             crate::model::OpKind::Input { ty, .. } => ty.clone(),
                             _ => unreachable!(),
                         };
-                        leftover_func_arg_ty(declared, arg, Some(&op.kind), bookkeeper)
+                        leftover_func_arg_ty(declared, arg)
                     }
-                    None => leftover_func_arg_ty(
-                        value_type_from_param_concretetype(arg),
-                        arg,
-                        None,
-                        bookkeeper,
-                    ),
+                    None => leftover_func_arg_ty(value_type_from_param_concretetype(arg), arg),
                 }
             })
             .collect();
@@ -12911,7 +12886,7 @@ fn graph_arg_types(
             crate::model::OpKind::Input { ty, .. } => {
                 let declared = ty.clone();
                 Some(match op.result.as_ref() {
-                    Some(var) => leftover_func_arg_ty(declared, var, Some(&op.kind), bookkeeper),
+                    Some(var) => leftover_func_arg_ty(declared, var),
                     None => declared,
                 })
             }
@@ -12946,9 +12921,8 @@ pub(crate) fn calldescr_abi_string(arg_classes: &str, result: char) -> String {
 fn graph_non_void_arg_types(
     graph: &FunctionGraph,
     raw_alloc_flavor_structs: &HashSet<String>,
-    bookkeeper: Option<&std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>>,
 ) -> Vec<Type> {
-    graph_arg_types(graph, bookkeeper)
+    graph_arg_types(graph)
         .iter()
         .filter_map(|ty| calldescr_type_of_value_type(ty, raw_alloc_flavor_structs))
         .collect()
@@ -15952,12 +15926,8 @@ impl CallControl {
                 // encapsulates the convention so direct-call validation matches
                 // upstream's hard-fail semantics.
                 if let Some((_, graph)) = self.target_to_path_and_graph(target) {
-                    let bk = self.bookkeeper();
-                    let expected_arg_types = graph_non_void_arg_types(
-                        &graph,
-                        &self.raw_alloc_flavor_structs,
-                        bk.as_ref(),
-                    );
+                    let expected_arg_types =
+                        graph_non_void_arg_types(&graph, &self.raw_alloc_flavor_structs);
                     // call.py `getcalldescr`: NON_VOID_ARGS != FUNC.ARGS
                     // (voids dropped) raises. Kinds, not only arity.
                     if arg_types != expected_arg_types {
@@ -16000,12 +15970,8 @@ impl CallControl {
                     .flatten()
                     .find_map(|path| self.function_graphs.get(path).map(|g| (path, g)))
                 {
-                    let bk = self.bookkeeper();
-                    let expected_arg_types = graph_non_void_arg_types(
-                        &witness_graph,
-                        &self.raw_alloc_flavor_structs,
-                        bk.as_ref(),
-                    );
+                    let expected_arg_types =
+                        graph_non_void_arg_types(&witness_graph, &self.raw_alloc_flavor_structs);
                     if arg_types != expected_arg_types {
                         panic!(
                             "indirect_call in family including {witness_path:?}: \
@@ -29664,18 +29630,13 @@ mod tests {
             &flag,
             crate::model::ConcreteType::Signed,
         );
-        let types = graph_non_void_arg_types(&graph, &HashSet::new(), None);
+        let types = graph_non_void_arg_types(&graph, &HashSet::new());
         assert_eq!(types, vec![Type::Int]);
     }
 
     #[test]
-    fn getcalldescr_drops_unique_intern_void_when_leftover_rtyped_unknown() {
-        // MixLevel freeze-class `self` unique-interns FrozenPBC Void
-        // (`annlowlevel.py` `MixLevelHelperAnnotator` / `rpbc.py`
-        // `getFrozenPBCRepr`). leftover_resolve of the callee has not
-        // committed Void on this stored graph (`concretetype` Unknown,
-        // annotation already cleared). `call.py` `getcalldescr`
-        // FUNC.ARGS still drops that unique intern.
+    fn getcalldescr_keeps_runtime_self_with_one_frozen_prebuilt() {
+        // A class-wide singleton is not a value supplied to this call.
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::front::StructFieldRegistry;
         use std::rc::Rc;
@@ -29690,7 +29651,8 @@ mod tests {
         );
         bk.set_struct_fields(Rc::new(reg));
         let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
+        let supplied = bk
+            .intern_prebuilt_instance(0x4000, &classdef)
             .expect("unique intern of freeze class");
 
         let mut graph = FunctionGraph::new("force_all_frames");
@@ -29719,8 +29681,21 @@ mod tests {
             },
             flag.clone(),
         );
-        let types = graph_non_void_arg_types(&graph, &HashSet::new(), Some(&bk));
-        assert_eq!(types, vec![Type::Int]);
+        let types = graph_non_void_arg_types(&graph, &HashSet::new());
+        assert_eq!(types, vec![Type::Ref, Type::Int]);
+        crate::model::FunctionGraph::set_concretetype_of_inline(
+            &self_var,
+            crate::model::ConcreteType::GcRef,
+        );
+        assert_eq!(
+            graph_non_void_arg_types(&graph, &HashSet::new()),
+            vec![Type::Ref, Type::Int]
+        );
+        *self_var.annotation.borrow_mut() = Some(Rc::new(supplied));
+        assert_eq!(
+            graph_non_void_arg_types(&graph, &HashSet::new()),
+            vec![Type::Int]
+        );
     }
 
     #[test]
@@ -29734,34 +29709,16 @@ mod tests {
         let cd = bk.getuniqueclassdef(&class).unwrap();
         let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
         let declared = ValueType::Ref(Some("FrozenArgUnion".into()));
-        let kind = OpKind::Input {
-            name: "self".into(),
-            ty: declared.clone(),
-            class_root: Some("FrozenArgUnion".into()),
-            param: None,
-        };
         let var = crate::flowspace::model::Variable::new();
-        assert_eq!(
-            leftover_func_arg_ty(declared.clone(), &var, Some(&kind), Some(&bk)),
-            ValueType::Void
-        );
-        bk.intern_prebuilt_instance(0x2000, &cd).unwrap();
-        let multiple = bk.interned_prebuilt_union(&cd).unwrap().unwrap();
-        assert_eq!(
-            leftover_func_arg_ty(declared.clone(), &var, Some(&kind), Some(&bk)),
-            declared
-        );
+        assert_eq!(leftover_func_arg_ty(declared.clone(), &var), declared);
+        let second = bk.intern_prebuilt_instance(0x2000, &cd).unwrap();
+        let multiple = crate::annotator::model::unionof([&single, &second]).unwrap();
+        assert_eq!(leftover_func_arg_ty(declared.clone(), &var), declared);
         *var.annotation.borrow_mut() = Some(Rc::new(multiple));
-        assert_eq!(
-            leftover_func_arg_ty(declared.clone(), &var, Some(&kind), Some(&bk)),
-            declared
-        );
+        assert_eq!(leftover_func_arg_ty(declared.clone(), &var), declared);
         // An actual single-descriptor annotation still wins over the class union.
         *var.annotation.borrow_mut() = Some(Rc::new(single));
-        assert_eq!(
-            leftover_func_arg_ty(declared, &var, Some(&kind), Some(&bk)),
-            ValueType::Void
-        );
+        assert_eq!(leftover_func_arg_ty(declared, &var), ValueType::Void);
     }
 
     #[test]
@@ -32831,9 +32788,7 @@ mod tests {
                 if !is_ll_dict_del_trampoline_leaf(name_path) {
                     continue;
                 }
-                let bk = cc.bookkeeper();
-                let arg_types =
-                    graph_non_void_arg_types(graph, &cc.raw_alloc_flavor_structs, bk.as_ref());
+                let arg_types = graph_non_void_arg_types(graph, &cc.raw_alloc_flavor_structs);
                 let result_type = cc
                     .declared_graph_result_type(graph)
                     .unwrap_or(majit_ir::value::Type::Void);

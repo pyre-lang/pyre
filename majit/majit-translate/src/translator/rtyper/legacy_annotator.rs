@@ -225,7 +225,7 @@ fn complete_pending_blocks(
                     }
                     _ => typed_null_raw_incoming(bookkeeper, &op.kind)
                         .or_else(|| typed_null_fn_incoming(bookkeeper, &op.kind))
-                        .or_else(|| freeze_input_incoming(bookkeeper, &op.kind))
+                        .or_else(|| classed_input_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| freeze_fieldread_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| someinstance_fieldread_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| fn_const_incoming(bookkeeper, &op.kind))
@@ -1245,16 +1245,16 @@ fn type_someobject_incoming(kind: &OpKind) -> Option<Incoming> {
     )]))))
 }
 
-/// Startblock `Ref` of a `_freeze_` class binds its interned
-/// prebuilts (`bookkeeper.py` `descs` / `immutablevalue`). Leftover
-/// MixLevel already seeds that PBC (`annlowlevel.py`
-/// `MixLevelHelperAnnotator` / `interned_prebuilt_union`); the dual-gate
-/// legacy walker must bind the same union (`getFrozenPBCRepr` chooses
-/// `SingleFrozenPBCRepr.lowleveltype = Void` only for a single descriptor).
-fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> Option<Incoming> {
+/// Preserve a supplied PBC or seed a live classed receiver. `annlowlevel.py`
+/// MixLevelHelperAnnotator.getgraph binds its supplied args_s; the number of
+/// prebuilt instances elsewhere in Bookkeeper is not an argument value.
+fn classed_input_incoming(
+    bookkeeper: Option<&Rc<Bookkeeper>>,
+    result: &Variable,
+    kind: &OpKind,
+) -> Option<Incoming> {
     let bk = bookkeeper?;
     let OpKind::Input {
-        name,
         ty: ValueType::Ref(ref_root),
         class_root,
         ..
@@ -1262,71 +1262,25 @@ fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> 
     else {
         return None;
     };
+    if let Some(s) = read_binding_some(result)
+        && matches!(s.as_ref(), SomeValue::PBC(_))
+    {
+        return Some(Incoming::Annotation(s));
+    }
     let root = class_root.as_deref().or(ref_root.as_deref())?;
-    // `llannotation.py` `lltype_to_annotation` / `model.py` noneify:
-    // `Option<Box<T>>` is T can_be_None; `Option<String>` is the
-    // payload string, not SomeInstance of the Option ADT.
     if leftover_input_is_payload_noneify_adt(root) {
         return None;
     }
-    // rstr `STR` (`rstr.py`) is SomeString. A harvested Wtf8 / String
-    // ClassDef must not steal MixLevel `self` as SomeInstance
-    // (`shell_for` str-family arm).
     let peeled = peel_one_pointer(root).unwrap_or_else(|| root.to_string());
     if crate::front::mir::is_str_family_class_root(root)
         || crate::front::mir::is_str_family_class_root(&peeled)
     {
         return None;
     }
-    let pointer_word = peel_one_pointer(root).is_some();
-    let can_be_none = pointer_word || peel_ref_instance_root(root).1;
+    let can_be_none = peel_one_pointer(root).is_some() || peel_ref_instance_root(root).1;
     let cd = bk.getuniqueclassdef_for_struct_root(root).ok()?;
-    // MixLevel freeze `self` unique-interns FrozenPBC Void (`annlowlevel.py`
-    // `MixLevelHelperAnnotator` / `rpbc.py` `getFrozenPBCRepr`), even
-    // when MIR spells `*const T` (`force_all_frames`). A live argument
-    // of the same freeze class is SomeInstance (`llannotation.py`
-    // `lltype_to_annotation`). Unique intern of a freeze class must not
-    // stamp that live Input: leftover then unions PBC ∪ Instance.
-    let mixlevel_self = name == "self";
-    if !mixlevel_self {
-        let s = SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
-        return getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)));
-    }
-    // Harvest intern's the freeze class (`cache.py` `Cache`); MixLevel
-    // `self` unique-intern is that ClassDef, not the `*mut T` intern key.
-    let intern_cd = if pointer_word {
-        peel_one_pointer(root)
-            .and_then(|peeled| bk.getuniqueclassdef_for_struct_root(&peeled).ok())
-            .unwrap_or_else(|| cd.clone())
-    } else {
-        cd.clone()
-    };
-    match bk.interned_prebuilt_union(&intern_cd) {
-        Ok(Some(s))
-            if matches!(s, SomeValue::Impossible) || getattr_matches_legacy_kind(&s, kind) =>
-        {
-            Some(Incoming::Annotation(Rc::new(s)))
-        }
-        _ if !bk.classdef_is_freeze(&cd) => {
-            let s =
-                SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
-            getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)))
-        }
-        _ => None,
-    }
-}
-
-/// `call.py` `getcalldescr` FUNC.ARGS: leftover MixLevel `self` unique
-/// intern FrozenPBC is Void only for one descriptor (`getFrozenPBCRepr`), even when
-/// leftover rtyped cells were never committed on this graph object.
-pub(crate) fn leftover_input_is_single_frozen_pbc_void(
-    bookkeeper: Option<&Rc<Bookkeeper>>,
-    kind: &OpKind,
-) -> bool {
-    matches!(
-        freeze_input_incoming(bookkeeper, kind),
-        Some(Incoming::Annotation(sv)) if matches!(sv.as_ref(), SomeValue::PBC(pbc) if pbc.descriptions.len() == 1 && !pbc.can_be_none && pbc.descriptions.values().all(|desc| matches!(desc, DescEntry::Frozen(_))))
-    )
+    let s = SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
+    getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)))
 }
 
 /// `Option<String>` / `Result<T, E>` value ADTs leftover noneifies to
@@ -1368,11 +1322,9 @@ fn leftover_option_value_payload(root: &str) -> Option<&str> {
 
 /// FieldRead of a FrozenPBC SomePBC receiver (`unaryop.py` SomePBC.getattr
 /// / `bookkeeper.py` `pbc_getattr` / `description.py`
-/// `FrozenDesc.s_read_attribute`). Dual-gate leftover MixLevel of leftover
-/// Input unique-interns freeze `self` (`freeze_input_incoming`); FieldRead
-/// of `self.fromcache` must then be `pbc_getattr` so both sides are Void
-/// (`rpbc.py` `getFrozenPBCRepr`), not `infer_op_type` FieldRead.ty GcRef
-/// vs two-phase Void.
+/// `FrozenDesc.s_read_attribute`). The receiver must carry an actual PBC
+/// binding. `self.fromcache` then uses that object's live fields rather
+/// than inferring a receiver from a class-wide census.
 fn freeze_fieldread_incoming(
     bookkeeper: Option<&Rc<Bookkeeper>>,
     result: &Variable,
@@ -3187,55 +3139,6 @@ mod tests {
     }
 
     #[test]
-    fn freeze_input_unique_interned_is_void_some_pbc() {
-        // Dual-gate leftover MixLevel of a freeze-class method
-        // (`annlowlevel.py` `MixLevelHelperAnnotator`) seeds the unique
-        // interned PBC. `getFrozenPBCRepr` → `SingleFrozenPBCRepr`
-        // (`rpbc.py`) is Void.
-        use crate::annotator::model::SomeObjectTrait;
-        use crate::front::StructFieldRegistry;
-        use std::collections::HashMap;
-
-        let bk = Rc::new(Bookkeeper::new());
-        let interned = bk.intern_class_by_qualname("Q2FreezeInputHost");
-        bk.set_freeze_classes(HashMap::from([("Q2FreezeInputHost".to_string(), true)]));
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "Q2FreezeInputHost".to_string(),
-            Vec::<(String, String)>::new(),
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
-            .expect("intern");
-
-        let mut graph = FunctionGraph::new("freeze_input");
-        let entry = graph.startblock;
-        let self_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(Some("Q2FreezeInputHost".into())),
-                    class_root: Some("Q2FreezeInputHost".into()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(self_var.clone()));
-        annotate_with_bookkeeper(&graph, Some(&bk));
-        match read_binding_some(&self_var).as_deref() {
-            Some(SomeValue::PBC(pbc)) => {
-                assert!(pbc.is_constant());
-                assert_eq!(pbc.descriptions.len(), 1);
-            }
-            other => panic!("expected unique interned SomePBC, got {other:?}"),
-        }
-        assert_eq!(read_binding(&self_var), ValueType::Void);
-    }
-
-    #[test]
     fn classed_non_freeze_input_is_instance_not_void() {
         // `*const ExecutionContext` is a classed pointer, not a freeze
         // PBC. Leftover Input must carry the ClassDef so rtype is GcRef
@@ -3380,10 +3283,8 @@ mod tests {
     }
 
     #[test]
-    fn mixlevel_self_pointer_word_unique_intern_is_void() {
-        // MixLevel freeze `self` spelled `*const T` still unique-interns
-        // Void (`rpbc.py` `getFrozenPBCRepr` / `force_all_frames`).
-        use crate::annotator::model::SomeObjectTrait;
+    fn runtime_self_pointer_word_stays_instance_with_frozen_prebuilt() {
+        // One registered prebuilt does not identify a live self argument.
         use crate::front::StructFieldRegistry;
         use std::collections::HashMap;
 
@@ -3418,14 +3319,11 @@ mod tests {
             .unwrap();
         graph.set_return(entry, Some(self_var.clone()));
         annotate_with_bookkeeper(&graph, Some(&bk));
-        match read_binding_some(&self_var).as_deref() {
-            Some(SomeValue::PBC(pbc)) => {
-                assert!(pbc.is_constant());
-                assert_eq!(pbc.descriptions.len(), 1);
-            }
-            other => panic!("expected MixLevel unique interned SomePBC, got {other:?}"),
-        }
-        assert_eq!(read_binding(&self_var), ValueType::Void);
+        assert!(matches!(
+            read_binding_some(&self_var).as_deref(),
+            Some(SomeValue::Instance(_))
+        ));
+        assert_ne!(read_binding(&self_var), ValueType::Void);
     }
 
     #[test]
@@ -3612,7 +3510,7 @@ mod tests {
     }
 
     #[test]
-    fn freeze_fieldread_unique_interned_is_void_some_pbc() {
+    fn supplied_frozen_receiver_fieldread_is_void_some_pbc() {
         // Dual-gate FieldRead of a freeze nested field
         // (`unaryop.py` SomePBC.getattr / `pbc_getattr` /
         // `FrozenDesc.s_read_attribute`). `getFrozenPBCRepr` →
@@ -3641,7 +3539,8 @@ mod tests {
         bk.set_struct_fields(Rc::new(reg));
         bk.note_prebuilt_ptr_field(0x4000, "fromcache", 0x4100);
         let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
+        let supplied = bk
+            .intern_prebuilt_instance(0x4000, &classdef)
             .expect("intern");
 
         let mut graph = FunctionGraph::new("freeze_fieldread");
@@ -3658,6 +3557,7 @@ mod tests {
                 true,
             )
             .unwrap();
+        *self_var.annotation.borrow_mut() = Some(Rc::new(supplied));
         let field_var = graph
             .push_op_var(
                 entry,

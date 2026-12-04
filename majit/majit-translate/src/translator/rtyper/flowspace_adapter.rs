@@ -251,27 +251,56 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
     // `NoneRepr` Void (`fn_null_constant`) and is not a fn-ptr, so this
     // copy is a no-op (`copy_fn_ptr_concretetype`).
     crate::model::FunctionGraph::copy_fn_ptr_concretetype(legacy_var, &var);
-    // `ann_cast_int_to_ptr` returns `SomePtr(PtrT.const)`. A dest
-    // stamped `InteriorPtr` (`InteriorPtrRepr.lowleveltype` nullptr of
-    // a remaining-pointer Option None) is what the flowin overlay reads
-    // (`lltype_to_annotation`) before `setbinding`. The phi is a
-    // different variable and is not an op result, so it is not stamped
-    // here.
+    // The frontend keeps logical InteriorPtr metadata for field paths while
+    // emitting its lowered carrier. The adapter must expose that carrier's
+    // annotation, just as ann_malloc/ann_cast_int_to_ptr do.
     copy_interior_ptr_concretetype(legacy_var, &var);
     var
 }
 
-/// Copy a `LowLevelType::InteriorPtr` stamp onto the flowspace twin.
-/// `ann_cast_int_to_ptr` does not produce `SomeInteriorPtr`; the flowin
-/// overlay does, from this concretetype.
+/// Carry an already-lowered interior reference across the adapter boundary.
+/// `rptr.py InteriorPtrRepr.__init__` / `llannotation.py annotation_to_lltype`
+/// use Ptr(Interior {ptr: Ptr(PARENTTYPE), index: Signed}) for indexed
+/// references, or Ptr(PARENTTYPE) without an index. Preserve the frontend's
+/// logical annotation on the source variable; it still owns field offsets.
 fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
-    let Some(LowLevelType::InteriorPtr(inner)) = src.concretetype() else {
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+
+    let Some(carrier) = src.concretetype() else {
         return;
     };
-    if matches!(dst.concretetype(), Some(LowLevelType::InteriorPtr(_))) {
-        return;
+    let ty = match carrier {
+        LowLevelType::InteriorPtr(interior) => interior
+            .repr_lowleveltype()
+            .expect("lowered interior reference must have an InteriorPtrRepr lowleveltype"),
+        LowLevelType::Ptr(ref ptr)
+            if matches!(&ptr.TO, PtrTarget::Struct(st)
+                if st._hints.get("interior_ptr_type") == Some(&ConstValue::Bool(true))) =>
+        {
+            carrier
+        }
+        LowLevelType::Ptr(_) => {
+            let annotation = src.annotation.borrow();
+            let Some(SomeValue::InteriorPtr(interior)) = annotation.as_deref() else {
+                return;
+            };
+            if interior.ll_ptrtype.repr_lowleveltype().as_ref() != Some(&carrier) {
+                return;
+            }
+            carrier
+        }
+        _ => return,
+    };
+    dst.set_concretetype(Some(ty.clone()));
+    if matches!(
+        src.annotation.borrow().as_deref(),
+        Some(SomeValue::InteriorPtr(_))
+    ) {
+        *dst.annotation.borrow_mut() = Some(Rc::new(
+            crate::translator::rtyper::llannotation::lltype_to_annotation(ty),
+        ));
     }
-    dst.set_concretetype(Some(LowLevelType::InteriorPtr(inner)));
 }
 
 /// Same spelling-shape check [`derive_subject_inputcells`] uses to
@@ -6583,31 +6612,31 @@ pub(crate) fn derive_subject_inputcells(
         })?;
     let mut input_by_result: HashMap<
         crate::flowspace::model::Variable,
-        (&crate::model::ValueType, &Option<String>, &str),
+        (&crate::model::ValueType, &Option<String>),
     > = HashMap::new();
     for op in &startblock.operations {
-        if let (
-            Some(result),
-            OpKind::Input {
-                name,
-                ty,
-                class_root,
-                ..
-            },
-        ) = (op.result.as_ref(), &op.kind)
+        if let (Some(result), OpKind::Input { ty, class_root, .. }) = (op.result.as_ref(), &op.kind)
         {
-            input_by_result.insert(result.clone(), (ty, class_root, name.as_str()));
+            input_by_result.insert(result.clone(), (ty, class_root));
         }
     }
     let mut cells = Vec::with_capacity(startblock.inputargs.len());
     for (idx, var) in startblock.inputargs.iter().enumerate() {
+        // MixLevelHelperAnnotator.getgraph binds supplied argument values.
+        // An actual PBC is evidence; a class-wide singleton census is not.
+        if let Some(s) = var.annotation.borrow().as_ref()
+            && matches!(s.as_ref(), crate::annotator::model::SomeValue::PBC(_))
+        {
+            cells.push(s.as_ref().clone());
+            continue;
+        }
         // 1. Front-end Input op at the startblock.  This is the source-type
         // authority, just as RPython seeds a function from its signature and
         // then lets call propagation widen that cell.  In particular, do not
         // let a classdef-less annotation left on the legacy graph erase a
         // richer `PyObjectRef`/W_Root class_root: that stale slot is an input
         // from the transitional walker, not an RPython annotation source.
-        if let Some(&(ty, class_root, name)) = input_by_result.get(var) {
+        if let Some(&(ty, class_root)) = input_by_result.get(var) {
             // The frontend has already lowered this source reference using
             // rptr.py InteriorPtrRepr. Its per-parent TYPE is authoritative.
             if let Some(LowLevelType::Ptr(ptr)) = var.concretetype()
@@ -6649,33 +6678,6 @@ pub(crate) fn derive_subject_inputcells(
             // (no `class_root`, unknown root, or no bookkeeper) keep the
             // classdef-less shell, narrowed by call-propagation as before
             // (`description.py FunctionDesc.pycall`).
-            // MixLevel freeze `self` binds its prebuilt FrozenPBC union
-            // (`annlowlevel.py` `MixLevelHelperAnnotator`) before
-            // `gc_struct_ptr_annotation` of a declared-Gc class. Leftover
-            // `freeze_input_incoming` is Void (`rpbc.py` `getFrozenPBCRepr`)
-            // for a genuine freeze class (`cache.py` `Cache`). A live
-            // per-thread instance is SomeInstance.
-            if name == "self"
-                && let Some(bk) = bookkeeper
-            {
-                let root = class_root.as_deref().or_else(|| match ty {
-                    crate::model::ValueType::Ref(r) => r.as_deref(),
-                    _ => None,
-                });
-                if let Some(root) = root {
-                    let intern_root = crate::annotator::bookkeeper::peel_one_pointer(root)
-                        .unwrap_or_else(|| root.to_string());
-                    // RPython's `Bookkeeper.getuniqueclassdef` receives a
-                    // real class object here. Do not manufacture one merely
-                    // by probing nonsplit generic template rows.
-                    if let Some(intern_cd) = bk.classdef_for_known_struct_root(&intern_root)
-                        && let Ok(Some(s)) = bk.interned_prebuilt_union(&intern_cd)
-                    {
-                        cells.push(s);
-                        continue;
-                    }
-                }
-            }
             // A `Vec` of one-word items is the raw `{ptr, len, cap}` header
             // `RustVecRepr` lowers; the front end types it `Int` and names it
             // by its spelling.
@@ -6815,21 +6817,9 @@ pub(crate) fn derive_subject_inputcells(
             // a Struct row. gckind follows `lltype.py`
             // `Struct._first_struct`. A peeled `pyobject::PyObject`
             // Input is a non-null instance.
-            // MixLevel freeze `self` binds its prebuilt FrozenPBC union
-            // (`annlowlevel.py` `MixLevelHelperAnnotator` / leftover
-            // `freeze_input_incoming`) even when MIR spells `*mut T`
-            // (`cache.py` `Cache`).
             if let (Some(bk), Some(root)) = (bookkeeper, class_root.as_deref())
                 && bk.raw_ptr_declared_owner_pointee(root).is_some()
             {
-                if name == "self"
-                    && let Some(peeled) = crate::annotator::bookkeeper::peel_one_pointer(root)
-                    && let Some(intern_cd) = bk.classdef_for_known_struct_root(&peeled)
-                    && let Ok(Some(s)) = bk.interned_prebuilt_union(&intern_cd)
-                {
-                    cells.push(s);
-                    continue;
-                }
                 cells.push(bk.project_struct_field_type(root));
                 continue;
             }
@@ -7130,17 +7120,6 @@ pub(crate) fn derive_subject_inputcells(
                                 ))
                             })?,
                         };
-                        // MixLevel freeze `self` binds its prebuilt FrozenPBC union
-                        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A
-                        // live argument of the same freeze class
-                        // (`eval_loop_jit_portal`) stays SomeInstance so
-                        // leftover and intern do not diverge PBC ∪ Instance.
-                        if name == "self"
-                            && let Ok(Some(s)) = bk.interned_prebuilt_union(&cd)
-                        {
-                            cells.push(s);
-                            continue;
-                        }
                         cells.push(crate::annotator::model::SomeValue::Instance(
                             crate::annotator::model::SomeInstance::new(
                                 Some(cd),
@@ -8784,33 +8763,74 @@ mod tests {
     }
 
     #[test]
-    fn seed_variable_copies_interior_ptr_concretetype() {
-        // Remaining-pointer Option None stamps `InteriorPtr` on the
-        // `cast_int_to_ptr` dest (`ann_cast_int_to_ptr` /
-        // `lltype_to_annotation`). The flowspace twin must keep that
-        // stamp or the flowin overlay never sees it.
+    fn seeded_interior_null_joins_its_lowered_allocation() {
+        use crate::annotator::model::{SomeValue, unionof};
+        use crate::translator::rtyper::llannotation::{SomeInteriorPtr, lltype_to_annotation};
         use crate::translator::rtyper::lltypesystem::lltype::{
             Array, InteriorOffset, InteriorPtr, Struct,
         };
-        let interior = InteriorPtr {
-            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(
-                LowLevelType::Struct(Box::new(Struct::new(
-                    "Entry",
-                    vec![("value".into(), LowLevelType::Signed)],
-                ))),
-            )))),
-            TO: Box::new(LowLevelType::Signed),
-            offsets: vec![InteriorOffset::Index(0)],
-        };
-        let legacy = crate::flowspace::model::Variable::new();
-        legacy.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior.clone()))));
-        let twin = seed_variable(&legacy);
-        match twin.concretetype() {
-            Some(LowLevelType::InteriorPtr(got)) => {
-                assert_eq!(got.as_ref(), &interior);
-            }
-            other => panic!("seed_variable must copy InteriorPtr, got {other:?}"),
+
+        let mut carriers = Vec::new();
+        for name in ["EntryA", "EntryB"] {
+            let item = LowLevelType::Struct(Box::new(Struct::new(
+                name,
+                vec![("value".into(), LowLevelType::Signed)],
+            )));
+            let interior = InteriorPtr {
+                PARENTTYPE: Box::new(LowLevelType::Array(Box::new(Array::gc(item)))),
+                TO: Box::new(LowLevelType::Signed),
+                offsets: vec![
+                    InteriorOffset::Index(0),
+                    InteriorOffset::Field("value".into()),
+                ],
+            };
+            let carrier = interior.repr_lowleveltype().unwrap();
+            let null = Variable::new();
+            null.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(interior.clone()))));
+            let null_twin = seed_variable(&null);
+            let s_null = lltype_to_annotation(null_twin.concretetype().unwrap());
+            let s_allocated = lltype_to_annotation(carrier.clone());
+            assert_eq!(unionof([&s_null, &s_allocated]).unwrap(), s_allocated);
+            assert_eq!(null_twin.concretetype(), Some(carrier.clone()));
+            assert!(matches!(
+                null.concretetype(),
+                Some(LowLevelType::InteriorPtr(_))
+            ));
+
+            let allocated = Variable::new();
+            allocated.set_concretetype(Some(carrier.clone()));
+            *allocated.annotation.borrow_mut() = Some(Rc::new(SomeValue::InteriorPtr(
+                SomeInteriorPtr::new(interior),
+            )));
+            let allocated_twin = seed_variable(&allocated);
+            assert_eq!(
+                allocated_twin.annotation.borrow().as_deref(),
+                Some(&s_allocated)
+            );
+            assert!(matches!(
+                allocated.annotation.borrow().as_deref(),
+                Some(SomeValue::InteriorPtr(_))
+            ));
+            carriers.push(carrier);
         }
+        assert_ne!(
+            carriers[0], carriers[1],
+            "the carrier retains its parent array TYPE"
+        );
+
+        let parent = LowLevelType::Struct(Box::new(Struct::new(
+            "Owner",
+            vec![("value".into(), LowLevelType::Signed)],
+        )));
+        let field = InteriorPtr {
+            PARENTTYPE: Box::new(parent),
+            TO: Box::new(LowLevelType::Signed),
+            offsets: vec![InteriorOffset::Field("value".into())],
+        };
+        let expected = field.repr_lowleveltype().unwrap();
+        let source = Variable::new();
+        source.set_concretetype(Some(LowLevelType::InteriorPtr(Box::new(field))));
+        assert_eq!(seed_variable(&source).concretetype(), Some(expected));
     }
 
     #[test]
@@ -9431,11 +9451,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_subject_inputcells_mixlevel_self_ptr_unique_intern_is_pbc() {
-        // MixLevel freeze `self` spelled `*mut T` unique-interns FrozenPBC
-        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A live pointer
-        // argument of the same class stays SomeInstance.
-        use crate::annotator::model::SomeObjectTrait;
+    fn runtime_self_is_not_inferred_from_registered_frozen_instances() {
         use std::collections::HashMap;
 
         let (layouts, _ids) = crate::test_support::gc_layout_table_for(&["Q2ExecCtx"]);
@@ -9445,49 +9461,50 @@ mod tests {
         bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
-            "Q2ExecCtx".to_string(),
-            vec![("topframeref".to_string(), "i64".to_string())],
+            "Q2ExecCtx".into(),
+            vec![("topframeref".into(), "i64".into())],
         );
         bk.set_struct_fields(Rc::new(fields));
-        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
-            .expect("unique intern of freeze class");
-
-        for (name, class_root, expect_pbc) in [
-            ("self", "*mut Q2ExecCtx", true),
-            ("self", "Q2ExecCtx", true),
-            ("execution_context", "*mut Q2ExecCtx", false),
-            ("ec", "Q2ExecCtx", false),
-        ] {
-            let mut graph = LegacyGraph::new("force_all_frames");
-            let entry = graph.startblock;
-            let var = graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.to_string(),
-                        ty: ValueType::Ref(Some(class_root.into())),
-                        class_root: Some(class_root.into()),
-                        param: None,
-                    },
-                    true,
-                )
-                .unwrap();
-            graph.push_inputarg_var(entry, var);
-            let cells = derive_subject_inputcells(&graph, Some(&bk))
-                .expect("harvested-owner pointer Input must seed");
-            if expect_pbc {
-                assert!(
-                    matches!(&cells[0], crate::annotator::model::SomeValue::PBC(pbc) if pbc.is_constant()),
-                    "{name}: MixLevel self unique intern is FrozenPBC, got {:?}",
-                    cells[0]
-                );
-            } else {
+        let classdef = bk.getuniqueclassdef(&interned).unwrap();
+        let mut supplied = None;
+        for count in 0..=2 {
+            if count > 0 {
+                let s = bk
+                    .intern_prebuilt_instance(0x4000 + count * 0x100, &classdef)
+                    .unwrap();
+                supplied.get_or_insert(s);
+            }
+            for (name, root) in [
+                ("self", "*mut Q2ExecCtx"),
+                ("self", "Q2ExecCtx"),
+                ("ec", "Q2ExecCtx"),
+            ] {
+                let mut graph = LegacyGraph::new("force_all_frames");
+                let entry = graph.startblock;
+                let var = graph
+                    .push_op_var(
+                        entry,
+                        OpKind::Input {
+                            name: name.into(),
+                            ty: ValueType::Ref(Some(root.into())),
+                            class_root: Some(root.into()),
+                            param: None,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                graph.push_inputarg_var(entry, var.clone());
+                let cells = derive_subject_inputcells(&graph, Some(&bk)).unwrap();
                 assert!(
                     matches!(&cells[0], crate::annotator::model::SomeValue::Instance(_)),
-                    "{name}: live pointer stays SomeInstance, got {:?}",
+                    "{count} prebuilts, {name}: live argument stays an instance: {:?}",
                     cells[0]
                 );
+                if let Some(s) = &supplied {
+                    *var.annotation.borrow_mut() = Some(Rc::new(s.clone()));
+                    let actual = derive_subject_inputcells(&graph, Some(&bk)).unwrap();
+                    assert_eq!(actual[0], *s, "the supplied PBC remains authoritative");
+                }
             }
         }
     }
