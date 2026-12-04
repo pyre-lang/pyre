@@ -14070,6 +14070,8 @@ fn walker_pin_namespace_version<Sym: WalkSym>(
         Some(&mutate),
     );
     walker_flush_guard_not_invalidated(ctx, op_pc)?;
+    #[cfg(test)]
+    later_collect_hook::run_after_pin();
     Ok(true)
 }
 
@@ -14631,6 +14633,45 @@ fn emit_module_dict_cell_fold<Sym: WalkSym>(
     Ok(false)
 }
 
+/// The version-pinned value half of celldict.py
+/// ModuleDictStrategy.getdictvalue_no_unwrapping, before unwrap_cell.
+fn pin_namespace_cell<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    ns: pyre_object::PyObjectRef,
+    slot: usize,
+    stored: pyre_object::PyObjectRef,
+    guard_frame_globals: bool,
+    pin_version: bool,
+) -> Result<Option<OpRef>, DispatchError> {
+    // celldict.py ModuleDictStrategy.getitem_str carries its cell to
+    // typeobject.py unwrap_cell as a GC reference. Guard/version recording
+    // here can collect through opencoder.py Trace._double_ops; keep the
+    // history.py ConstPtr.value live before comparing the namespace slot.
+    let ns_pin = residual_call::owner_root_if_gc(ns as usize);
+    let stored_box = ctx.trace_ctx.const_ref(stored as i64);
+    let ns = specialize::pinned_obj(&ns_pin, ns);
+    if guard_frame_globals && !guard_current_frame_globals_identity(ctx, op_pc, ns)? {
+        return Ok(None);
+    }
+    // `celldict.py getdictvalue_no_unwrapping` is `@elidable_promote` on
+    // `version?` for every lookup: present cell, raw value, and miss.
+    // `setitem_str` does the same lookup before `write_cell`.  A later
+    // insert or `delitem` (`mutated()`) fails GUARD_NOT_INVALIDATED.
+    if pin_version {
+        let ns = specialize::pinned_obj(&ns_pin, ns);
+        if !walker_pin_namespace_version(ctx, op_pc, ns)? {
+            return Ok(None);
+        }
+        let ns = specialize::pinned_obj(&ns_pin, ns);
+        let stored = ctx.trace_ctx.const_value(stored_box).unwrap() as pyre_object::PyObjectRef;
+        if crate::state::module_dict_cell_value_direct(ns, slot) != Some(stored) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(stored_box))
+}
+
 /// Emit the `QUASIIMMUT_FIELD(ns, slot)` + elidable `jit_namespace_cell_lookup` + (for a mutable cell) live field read that the LOAD_GLOBAL cell fold lowers
 /// to, seeding the dst's concrete with the unwrapped value.  `stored` is the
 /// raw value-or-cell at `slot` of `ns` (a module dict in strategy mode); the
@@ -14649,21 +14690,18 @@ fn emit_namespace_cell_fold<Sym: WalkSym>(
     guard_frame_globals: bool,
     pin_version: bool,
 ) -> Result<bool, DispatchError> {
-    if guard_frame_globals && !guard_current_frame_globals_identity(ctx, op_pc, ns)? {
+    let Some(stored_box) = pin_namespace_cell(
+        ctx,
+        op_pc,
+        ns,
+        slot,
+        stored,
+        guard_frame_globals,
+        pin_version,
+    )?
+    else {
         return Ok(false);
-    }
-    // `celldict.py getdictvalue_no_unwrapping` is `@elidable_promote` on
-    // `version?` for every lookup: present cell, raw value, and miss.
-    // `setitem_str` does the same lookup before `write_cell`.  A later
-    // insert or `delitem` (`mutated()`) fails GUARD_NOT_INVALIDATED.
-    if pin_version {
-        if !walker_pin_namespace_version(ctx, op_pc, ns)? {
-            return Ok(false);
-        }
-        if crate::state::module_dict_cell_value_direct(ns, slot) != Some(stored) {
-            return Ok(false);
-        }
-    }
+    };
     // `pyjitpl.py _interpret` runs `blackhole_if_trace_too_long` after every
     // `run_one_step`. Upstream reaches `unwrap_cell` only through the
     // LOAD_NAME / LOAD_GLOBAL steps recorded above, each its own step, so a
@@ -14673,6 +14711,7 @@ fn emit_namespace_cell_fold<Sym: WalkSym>(
     if ctx.trace_ctx.is_too_long() {
         return Ok(false);
     }
+    let stored = ctx.trace_ctx.const_value(stored_box).unwrap() as pyre_object::PyObjectRef;
     let Some((result_opref, _)) = emit_namespace_cell_value(ctx, op_pc, stored)? else {
         return Ok(false);
     };
