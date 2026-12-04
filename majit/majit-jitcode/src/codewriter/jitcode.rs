@@ -2172,8 +2172,9 @@ impl BhCallDescr {
         // coarser IR type, so derive the backend layout from
         // `result_class()` first; SimpleCallDescr preserves specialised
         // 'L'/'S' classes there even though their IR type is Float/Int.
+        // `RESULT_ERASED` is stored on the interned descr
+        // (`CallDescr::result_erased`); do not re-derive it from the IR type.
         let result_class = cd.result_class();
-        let (_, _, result_erased) = result_type_char_layout_key(result_class);
         let result_signed = cd.is_result_signed();
         let result_size = cd.result_size();
         let arg_classes = cd.arg_classes();
@@ -2183,15 +2184,7 @@ impl BhCallDescr {
             result_type: result_class,
             result_signed,
             result_size,
-            result_erased: if result_class == 'i' || result_class == 'r' || result_class == 'f' {
-                CallResultErasedKey::from_ir_layout(cd.result_type(), result_signed, result_size)
-            } else {
-                // Preserve RPython's RESULT_ERASED key for 'S'/'L'/'v'.
-                // Keep `result_signed`/`result_size` from the concrete
-                // CallDescr above; the layout tuple only supplies the
-                // char-specific erased key.
-                result_erased
-            },
+            result_erased: cd.result_erased(),
             void_word_abi: result_class == 'v' && result_size == 8,
             extra_info: cd.get_extra_info().clone(),
             translated_effect_info_id: None,

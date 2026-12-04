@@ -23,7 +23,9 @@ fn vable_ir_type(field_type: &syn::Ident) -> TokenStream {
 /// `cpu.arraydescrof` on `getattr(VTYPE, name).TO`). Same hash as
 /// `virt_array.rs intern_virt_array_descr` (`array_identity_hash(type_name::<B>())`).
 /// A site with no owner struct (standalone `virtualizable!` offset-only
-/// arrays) has no backing type to name and keeps a layout spelling.
+/// arrays) has no backing type to name and keeps a layout spelling that
+/// includes the length offset (`get_field_arraylen_descr` keys on the
+/// enclosing ARRAY).
 /// Assumes `__gc: &mut GcCache` is in scope.
 pub(crate) fn vable_interned_array_descr_tokens(
     owner: Option<&syn::Path>,
@@ -47,8 +49,9 @@ pub(crate) fn vable_interned_array_descr_tokens(
         quote! {
             majit_ir::descr::array_identity_hash(
                 &::std::format!(
-                    concat!("vable::GcArray<", #item_tag, ">@{}"),
+                    concat!("vable::GcArray<", #item_tag, ">@{},len@{}"),
                     #items_offset,
+                    #length_offset,
                 ),
             )
         }

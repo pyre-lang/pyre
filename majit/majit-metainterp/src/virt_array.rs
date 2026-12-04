@@ -26,6 +26,7 @@
 //! in-bounds and answers "no barrier".
 
 use std::alloc::Layout;
+use std::any::TypeId;
 use std::marker::PhantomData;
 
 use majit_ir::Type;
@@ -150,7 +151,7 @@ pub trait VirtArrayBacking:
 /// Empty is still a real block, so the pointer is never null and item-0
 /// addressing never offsets from null.
 #[repr(C)]
-pub struct VirtArray<T: Copy> {
+pub struct VirtArray<T: Copy + 'static> {
     /// Points past the size slot and header word at the length word.
     block: *mut u8,
     _item: PhantomData<T>,
@@ -159,12 +160,12 @@ pub struct VirtArray<T: Copy> {
 // The block is owned exclusively by this handle: no other handle can reach it,
 // and dropping the handle frees it. So it may cross threads exactly when its
 // items may.
-unsafe impl<T: Copy + Send> Send for VirtArray<T> {}
-unsafe impl<T: Copy + Sync> Sync for VirtArray<T> {}
+unsafe impl<T: Copy + Send + 'static> Send for VirtArray<T> {}
+unsafe impl<T: Copy + Sync + 'static> Sync for VirtArray<T> {}
 
 const _: () = assert!(std::mem::size_of::<VirtArray<i64>>() == std::mem::size_of::<usize>());
 
-impl<T: Copy> VirtArray<T> {
+impl<T: Copy + 'static> VirtArray<T> {
     /// Offset of the length word from the field's pointer value.
     pub const LENGTH_OFFSET: usize = BLOCK_LENGTH_OFFSET;
     /// Offset of item 0 from the field's pointer value.
@@ -282,6 +283,22 @@ impl<T: Copy> VirtArray<T> {
             let block = base.add(Self::BASE_OFFSET);
             *(block.sub(BLOCK_PREFIX) as *mut u64) = layout.size() as u64;
             *(block.add(Self::LENGTH_OFFSET) as *mut usize) = len;
+            // `incminimark.py init_gc_object` writes `tid` into the
+            // header word immediately before the object. GUARD_GC_TYPE
+            // reads `obj - GcHeader::SIZE`. Do not stamp
+            // `UNSET_GC_TYPE_ID`: `GcHeader::new` panics on wasm32
+            // where that value does not fit `TYPE_ID_MASK`.
+            let descr = intern_virt_array_descr::<VirtArray<T>>(
+                virt_array_item_type::<T>(),
+                std::mem::size_of::<T>(),
+            );
+            if let Some(ad) = descr.as_array_descr() {
+                let tid = ad.type_id();
+                if majit_ir::descr::is_collector_array_tid(tid) {
+                    *(block.sub(BLOCK_HEADER) as *mut majit_gc::header::GcHeader) =
+                        majit_gc::header::GcHeader::new(tid);
+                }
+            }
             block
         }
     }
@@ -303,7 +320,7 @@ impl<T: Copy> VirtArray<T> {
     }
 }
 
-impl<T: Copy> Drop for VirtArray<T> {
+impl<T: Copy + 'static> Drop for VirtArray<T> {
     fn drop(&mut self) {
         // The block pointer is not the allocation base — the size slot, the
         // header word and any alignment padding precede it — so the size slot
@@ -321,7 +338,7 @@ impl<T: Copy> Drop for VirtArray<T> {
     }
 }
 
-impl<T: Copy> std::ops::Deref for VirtArray<T> {
+impl<T: Copy + 'static> std::ops::Deref for VirtArray<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
@@ -329,46 +346,46 @@ impl<T: Copy> std::ops::Deref for VirtArray<T> {
     }
 }
 
-impl<T: Copy> std::ops::DerefMut for VirtArray<T> {
+impl<T: Copy + 'static> std::ops::DerefMut for VirtArray<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         unsafe { std::slice::from_raw_parts_mut(self.items_ptr(), self.len()) }
     }
 }
 
-impl<T: Copy> Default for VirtArray<T> {
+impl<T: Copy + 'static> Default for VirtArray<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Copy> Clone for VirtArray<T> {
+impl<T: Copy + 'static> Clone for VirtArray<T> {
     fn clone(&self) -> Self {
         Self::from_slice(self)
     }
 }
 
-impl<T: Copy + std::fmt::Debug> std::fmt::Debug for VirtArray<T> {
+impl<T: Copy + 'static + std::fmt::Debug> std::fmt::Debug for VirtArray<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
 
-impl<T: Copy> From<&[T]> for VirtArray<T> {
+impl<T: Copy + 'static> From<&[T]> for VirtArray<T> {
     fn from(items: &[T]) -> Self {
         Self::from_slice(items)
     }
 }
 
-impl<T: Copy> FromIterator<T> for VirtArray<T> {
+impl<T: Copy + 'static> FromIterator<T> for VirtArray<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let items: Vec<T> = iter.into_iter().collect();
         Self::from_slice(&items)
     }
 }
 
-impl<T: Copy> sealed::PointerShaped for VirtArray<T> {}
+impl<T: Copy + 'static> sealed::PointerShaped for VirtArray<T> {}
 
-impl<T: Copy> VirtArrayBacking for VirtArray<T> {
+impl<T: Copy + 'static> VirtArrayBacking for VirtArray<T> {
     type Item = T;
     const LENGTH_OFFSET: usize = VirtArray::<T>::LENGTH_OFFSET;
     const ITEMS_OFFSET: usize = VirtArray::<T>::ITEMS_OFFSET;
@@ -417,16 +434,23 @@ pub fn register_virt_array_field<S, B: VirtArrayBacking>(
     );
 }
 
+fn virt_array_item_type<T: Copy + 'static>() -> Type {
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        Type::Float
+    } else {
+        Type::Int
+    }
+}
+
 /// `descr.py get_array_descr(gccache, ARRAY)` for a `VirtArray` backing.
 ///
 /// ARRAY identity is `type_name::<B>()` (`cpu.arraydescrof` keys on the
 /// ARRAY type). A GcArray is not `nolength`; `VirtArray<i64>` is Signed.
-/// The block is allocated off-collector (`alloc_block`), so the descr is
-/// not gc-managed (`ArrayPtrInfo::make_guards` must not emit
-/// `GUARD_GC_TYPE`).
+/// `virtualizable.py VirtualizableInfo.__init__` requires a GcArray, so
+/// the descr is gc-managed (`ArrayPtrInfo::make_guards` emits
+/// `GUARD_GC_TYPE`). The block itself stays `alloc_zeroed` + `Drop`.
 fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usize) -> DescrRef {
     let cache_key = majit_ir::descr::array_identity_hash(std::any::type_name::<B>());
-    let key = majit_ir::descr::LLType::Array(cache_key);
     let (flag, concrete_type) = match item_type {
         Type::Int => (majit_ir::descr::ArrayFlag::Signed, '\x00'),
         Type::Float => (majit_ir::descr::ArrayFlag::Float, 'f'),
@@ -434,22 +458,17 @@ fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usiz
         Type::Void => (majit_ir::descr::ArrayFlag::Void, '\x00'),
     };
     let mut gc = majit_ir::descr::gc_cache().lock();
-    let lendescr = gc.get_field_arraylen_descr(key.clone(), B::LENGTH_OFFSET);
-    gc.intern_array_descr_with(key, false, || {
-        let mut ad = majit_ir::descr::SimpleArrayDescr::with_flag(
-            u32::MAX,
-            B::ITEMS_OFFSET,
-            item_size,
-            majit_ir::descr::UNSET_GC_TYPE_ID,
-            item_type,
-            flag,
-        );
-        ad.lendescr = Some(lendescr);
-        ad.concrete_type = concrete_type;
-        ad.set_is_gc_managed(false);
-        ad.set_cache_key(cache_key);
-        std::sync::Arc::new(ad)
-    })
+    gc.get_array_descr(
+        majit_ir::descr::LLType::Array(cache_key),
+        B::ITEMS_OFFSET,
+        item_size,
+        flag,
+        item_type,
+        false,
+        B::LENGTH_OFFSET,
+        false,
+        concrete_type,
+    )
 }
 
 #[cfg(test)]
@@ -478,17 +497,20 @@ mod tests {
         let array = VirtArray::filled(0i64, 1);
         let field = unsafe { *(&array as *const VirtArray<i64> as *const usize) };
         // The word a header-relative probe would land on. In-bounds because the
-        // prefix reserves it, and zero because the block is allocated zeroed.
-        let header = unsafe { *((field - BLOCK_HEADER) as *const u64) };
-        assert_eq!(header, 0);
+        // prefix reserves it. `init_gc_object` flags are 0; a stamped tid
+        // occupies only the type-id half.
+        let word = unsafe { *((field - BLOCK_HEADER) as *const u64) };
+        let header = majit_gc::header::GcHeader {
+            tid_and_flags: word,
+        };
+        assert_eq!(header.flags().bits(), 0);
     }
 
-    /// `incminimark.py init_gc_object` writes the tid only for a collector
-    /// allocation. `VirtArray::alloc_block` is `alloc_zeroed`, so the descr
-    /// is a raw CArray (`is_gc_managed=false`) and `GUARD_GC_TYPE` is not
-    /// emitted.
+    /// `incminimark.py init_gc_object` writes the descr tid into the header.
+    /// `GUARD_GC_TYPE` reads `obj - GcHeader::SIZE`. `UNSET_GC_TYPE_ID` is
+    /// not written (`GcHeader::new` panics on wasm32).
     #[test]
-    fn virt_array_descr_is_not_gc_managed_like_a_raw_carray() {
+    fn a_fresh_block_header_tid_equals_the_descr_type_id() {
         #[repr(C)]
         struct State {
             regs: VirtArray<i64>,
@@ -506,13 +528,21 @@ mod tests {
             .as_array_descr()
             .expect("an array descr");
         assert!(
-            !descr.is_gc_managed(),
-            "off-GC VirtArray block: descr.py init_array_descr only stamps a gc ARRAY"
+            descr.is_gc_managed(),
+            "virtualizable.py VirtualizableInfo.__init__ requires a GcArray"
         );
         let array = VirtArray::filled(0i64, 1);
         let field = unsafe { *(&array as *const VirtArray<i64> as *const usize) };
-        let header = unsafe { *((field - BLOCK_HEADER) as *const u64) };
-        assert_eq!(header, 0, "alloc_block leaves the GcHeader prefix zeroed");
+        let word = unsafe { *((field - BLOCK_HEADER) as *const u64) };
+        let header = majit_gc::header::GcHeader {
+            tid_and_flags: word,
+        };
+        let tid = descr.type_id();
+        if majit_ir::descr::is_collector_array_tid(tid) {
+            assert_eq!(header.type_id(), tid);
+        } else {
+            assert_eq!(word, 0, "UNSET_GC_TYPE_ID is not written into the header");
+        }
     }
 
     #[test]
@@ -659,7 +689,7 @@ mod tests {
             std::any::type_name::<VirtArray<i64>>()
         );
         let cached = majit_ir::descr::gc_cache().lock().get_array_descr(
-            key,
+            key.clone(),
             VirtArray::<i64>::ITEMS_OFFSET,
             8,
             majit_ir::descr::ArrayFlag::Signed,
@@ -681,8 +711,18 @@ mod tests {
             "cpu.arraydescrof of a GcArray carries get_field_arraylen_descr"
         );
         assert!(
-            !descr.is_gc_managed(),
-            "VirtArray::alloc_block is off-collector; ArrayPtrInfo::make_guards must not GUARD_GC_TYPE"
+            descr.is_gc_managed(),
+            "virtualizable.py VirtualizableInfo.__init__ requires a GcArray"
+        );
+        let assembler = {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            gc.intern_array_descr_with(key, false, || {
+                panic!("assembler intern_bh_array_descr must hit the same _cache_array slot")
+            })
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&first.array_descrs[0], &assembler),
+            "intern_virt_array_descr, get_array_descr, and intern_bh share one Arc"
         );
     }
 

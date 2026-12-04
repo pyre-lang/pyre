@@ -12946,6 +12946,13 @@ mod tests {
             !std::sync::Arc::ptr_eq(&u, &a),
             "func_key keeps RESULT_ERASED so Address and Unsigned do not share a CallDescr"
         );
+        let again_bh = BhCallDescr::from_call_descr(a.as_call_descr().unwrap());
+        assert_eq!(again_bh.result_erased, CallResultErasedKey::Address);
+        let a2 = make_call_descr_from_bh(&again_bh);
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &a2),
+            "from_call_descr keeps RESULT_ERASED so re-intern hits the same Arc"
+        );
     }
 
     #[test]
@@ -20872,6 +20879,7 @@ pub fn make_call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> Desc
             bh.result_type,
             bh.result_signed,
             result_size,
+            bh.result_erased,
             translated_id,
         )
     } else {
@@ -20900,6 +20908,7 @@ pub fn make_call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> Desc
                     bh.result_type,
                     bh.result_signed,
                     result_size,
+                    bh.result_erased,
                     effect.clone(),
                 )
             })

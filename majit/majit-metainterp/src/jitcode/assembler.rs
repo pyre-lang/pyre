@@ -6550,9 +6550,10 @@ impl JitCodeBuilder {
         // `cpu.arraydescrof(getattr(VTYPE, name).TO)` — ARRAY identity is
         // the backing type `intern_virt_array_descr` /
         // `vable_interned_array_descr_tokens` hash. Int/float blocks are
-        // `VirtArray<T>` allocated off-GC (`virt_array.rs alloc_block`);
-        // Ref items are `object_array::FixedObjectArray` (`bookkeeper.rs`
-        // `items_root`). A GcArray is not `nolength`.
+        // `VirtArray<T>` (`virt_array.rs alloc_block`); Ref items are
+        // `object_array::FixedObjectArray` (`bookkeeper.rs` `items_root`).
+        // A GcArray is not `nolength`. `virtualizable.py
+        // VirtualizableInfo.__init__` requires a GcArray.
         let (base_size, array_type_id, is_gc_managed) = match item_type {
             majit_ir::value::Type::Ref => (
                 std::mem::size_of::<usize>(),
@@ -6562,12 +6563,12 @@ impl JitCodeBuilder {
             majit_ir::value::Type::Float => (
                 crate::virt_array::VirtArray::<f64>::ITEMS_OFFSET,
                 ::std::any::type_name::<crate::virt_array::VirtArray<f64>>(),
-                false,
+                true,
             ),
             majit_ir::value::Type::Int | majit_ir::value::Type::Void => (
                 crate::virt_array::VirtArray::<i64>::ITEMS_OFFSET,
                 ::std::any::type_name::<crate::virt_array::VirtArray<i64>>(),
-                false,
+                true,
             ),
         };
         self.add_bh_descr(CanonicalBhDescr::Array {

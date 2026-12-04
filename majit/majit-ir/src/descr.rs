@@ -345,7 +345,7 @@ pub enum LLType {
         result_signed: bool,
         /// descr.py:662: result_size = symbolic.get_size(RESULT_ERASED, tsc)
         result_size: usize,
-        /// `descr.py:665` `RESULT_ERASED`. Address and Unsigned share an
+        /// `descr.py get_call_descr` `RESULT_ERASED`. Address and Unsigned share an
         /// IR `Type::Int` unsigned word and stay distinct here.
         result_erased: CallResultErasedKey,
         /// `descr.py:665` stores the canonical `EffectInfo` object in the key.
@@ -3922,13 +3922,15 @@ impl GcCache {
     ) -> DescrRef {
         let effect = crate::effectinfo::intern_effect_info(effect);
         let arg_classes = arg_classes_of(&arg_types);
+        let result_erased =
+            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size);
         let key = LLType::func_key(
             &arg_classes,
             result_type,
             result_class_of(result_type),
             result_signed,
             result_size,
-            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
+            result_erased,
             &effect,
         );
         // descr.py:667-668: cache hit
@@ -3943,6 +3945,7 @@ impl GcCache {
             result_type,
             result_signed,
             result_size,
+            result_erased,
             effect,
         ));
         self._cache_call.insert(key, descr.clone());
@@ -6952,6 +6955,18 @@ pub trait CallDescr: Descr {
         }
     }
 
+    /// `descr.py get_call_descr` `RESULT_ERASED`. The interned CallDescr
+    /// keeps the key it was minted under (`CallDescr.result_type` /
+    /// `result_flag` / stub). A site with no RESULT lltype falls back
+    /// to `from_ir_layout`.
+    fn result_erased(&self) -> CallResultErasedKey {
+        CallResultErasedKey::from_ir_layout(
+            self.result_type(),
+            self.is_result_signed(),
+            self.result_size(),
+        )
+    }
+
     /// Number of arguments.
     fn num_args(&self) -> usize {
         self.arg_types().len()
@@ -9480,6 +9495,9 @@ pub struct SimpleCallDescr {
     /// descr.py: CallDescr.result_flag — computed from result_type +
     /// result_signed in __init__ (descr.py).
     result_flag: ArrayFlag,
+    /// `descr.py get_call_descr` `RESULT_ERASED` — the intern-key value
+    /// this descr was minted under.
+    result_erased: CallResultErasedKey,
     effect: Arc<crate::effectinfo::EffectInfoCell>,
 }
 
@@ -9494,6 +9512,7 @@ impl Clone for SimpleCallDescr {
             result_class: self.result_class,
             result_size: self.result_size,
             result_flag: self.result_flag,
+            result_erased: self.result_erased,
             effect: self.effect.clone(),
         }
     }
@@ -9540,6 +9559,7 @@ impl SimpleCallDescr {
             result_class,
             result_signed,
             result_size,
+            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
             crate::effectinfo::intern_effect_info(effect),
         )
     }
@@ -9562,6 +9582,7 @@ impl SimpleCallDescr {
             result_class,
             result_signed,
             result_size,
+            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
             crate::effectinfo::intern_effect_info(effect),
         )
     }
@@ -9572,6 +9593,7 @@ impl SimpleCallDescr {
         result_type: Type,
         result_signed: bool,
         result_size: usize,
+        result_erased: CallResultErasedKey,
         effect: Arc<crate::effectinfo::EffectInfoCell>,
     ) -> Self {
         let arg_classes = arg_classes_of(&arg_types);
@@ -9583,6 +9605,7 @@ impl SimpleCallDescr {
             result_class_of(result_type),
             result_signed,
             result_size,
+            result_erased,
             effect,
         )
     }
@@ -9595,6 +9618,7 @@ impl SimpleCallDescr {
         result_class: char,
         result_signed: bool,
         result_size: usize,
+        result_erased: CallResultErasedKey,
         effect: Arc<crate::effectinfo::EffectInfoCell>,
     ) -> Self {
         let result_flag = match result_type {
@@ -9618,6 +9642,7 @@ impl SimpleCallDescr {
             result_class,
             result_size,
             result_flag,
+            result_erased,
             effect,
         }
     }
@@ -9693,6 +9718,9 @@ impl CallDescr for SimpleCallDescr {
     }
     fn result_size(&self) -> usize {
         self.result_size
+    }
+    fn result_erased(&self) -> CallResultErasedKey {
+        self.result_erased
     }
     fn get_extra_info(&self) -> &EffectInfo {
         self.effect.get()
@@ -14159,6 +14187,7 @@ pub fn make_call_descr_full_with_classes(
         result_class,
         result_signed,
         result_size,
+        CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
         crate::effectinfo::intern_effect_info(effect),
     )
 }
@@ -14175,6 +14204,7 @@ pub fn make_call_descr_full_with_classes_and_cell(
     result_class: char,
     result_signed: bool,
     result_size: usize,
+    result_erased: CallResultErasedKey,
     effect: Arc<crate::effectinfo::EffectInfoCell>,
 ) -> DescrRef {
     std::sync::Arc::new(SimpleCallDescr::new_with_effect_cell_and_result_class(
@@ -14185,6 +14215,7 @@ pub fn make_call_descr_full_with_classes_and_cell(
         result_class,
         result_signed,
         result_size,
+        result_erased,
         effect,
     ))
 }

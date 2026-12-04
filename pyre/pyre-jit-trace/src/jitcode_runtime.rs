@@ -1984,6 +1984,7 @@ fn rehydrated_call_descr_ref(bh: majit_jitcode::jitcode::BhCallDescr) -> majit_i
         bh.result_type,
         bh.result_signed,
         bh.result_size,
+        bh.result_erased,
         bh.translated_effect_info_id
             .expect("translated BhCallDescr is missing its EffectInfo identity"),
     )

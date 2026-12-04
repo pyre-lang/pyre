@@ -1958,6 +1958,7 @@ impl CallDescriptor {
                     self.result_type,
                     self.result_signed,
                     self.result_size,
+                    self.result_erased,
                     effect.clone(),
                 )
             })
