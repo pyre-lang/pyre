@@ -25449,105 +25449,109 @@ mod tests {
     }
 
     #[test]
-    fn struct_root_pass2_drops_force_shell_of_positional_classed_ptr() {
-        // `ObjectKey` intern is SomePtr (`raw_struct_ptr_annotation`)
-        // while constructor setattr writes SomeInstance (`unaryop.py`
-        // `SomeInstance.setattr`). Filling intern Ptr over FORCE makes
-        // `pairtype(SomePtr, SomeObject).union` fail. Instantiate of a
-        // non-raw_word_owner is Instance, so leave lattice bottom.
+    fn struct_root_pass2_drops_force_shell_of_classed_ptr_payload() {
+        // `ObjectKey` intern is SomePtr; constructor setattr writes
+        // SomeInstance (`unaryop.py SomeInstance.setattr`). Both positional
+        // rows and named rows with the harvested `&` prefix must leave
+        // lattice bottom so that constructor setattr can generalize it.
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
         let inner = "dictkey::ObjectKey";
         let some = "Option<dictkey::ObjectKey>::Some";
-        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
-        let _ids =
-            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
-                (inner.to_string(), Some(inner_id)),
-            ]));
-        let bk = bk();
-        crate::annotator::classdesc::register_struct_fields(
-            some,
-            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
-        );
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            inner.to_string(),
-            vec![
-                ("hash".into(), "i64".into()),
-                ("obj".into(), "*mut pyobject::PyObject".into()),
-            ],
-        );
-        reg.fields.insert(
-            some.to_string(),
-            vec![crate::front::semantic::FieldRow::positional(
-                "__pos_0", inner,
-            )],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let mut cc = crate::call::CallControl::new();
-        cc.set_struct_layout(
-            inner_id,
-            crate::call::StructLayout {
-                size: 16,
-                align: 8,
-                gckind: GcKind::Raw,
-                repr_transparent: false,
-                fields: vec![
-                    crate::call::StructFieldLayout {
-                        name: "hash".into(),
-                        offset: 0,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Signed,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    crate::call::StructFieldLayout {
-                        name: "obj".into(),
-                        offset: 8,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Pointer,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
+        for (case, payload_field) in [
+            (
+                "positional",
+                crate::front::semantic::FieldRow::positional("__pos_0", inner),
+            ),
+            (
+                "named reference",
+                crate::front::semantic::FieldRow::named("__pos_0", format!("&{inner}")),
+            ),
+        ] {
+            let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+            let _ids = crate::test_support::register_struct_ids_serialized(
+                std::collections::HashMap::from([(inner.to_string(), Some(inner_id))]),
+            );
+            let bk = bk();
+            crate::annotator::classdesc::register_struct_fields(
+                some,
+                &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
+            );
+            let mut reg = StructFieldRegistry::default();
+            reg.fields.insert(
+                inner.to_string(),
+                vec![
+                    ("hash".into(), "i64".into()),
+                    ("obj".into(), "*mut pyobject::PyObject".into()),
                 ],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        bk.set_struct_layouts(cc.struct_layouts_handle());
-        assert!(
-            matches!(bk.project_struct_field_type(inner), SomeValue::Ptr(_)),
-            "empty raw_word_owners still intern a Raw layout as SomePtr"
-        );
-        assert!(
-            bk.instantiate_annotation(inner).is_none(),
-            "non-raw_word_owner instantiate is Instance"
-        );
-        let some_cd = bk
-            .getuniqueclassdef_for_struct_root(some)
-            .expect("Option::Some registers");
-        let payload = some_cd
-            .borrow()
-            .attrs
-            .get("__pos_0")
-            .expect("payload attr projected")
-            .s_value
-            .clone();
-        assert!(
-            matches!(payload, SomeValue::Impossible),
-            "positional intern Ptr of a classed payload stays lattice bottom, got {payload:?}"
-        );
-        let host = bk.intern_class_by_qualname(inner);
-        let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
-        let s_inst = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
-            Some(inner_cd),
-            false,
-            std::collections::BTreeMap::new(),
-        ));
-        ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_inst))
-            .expect("setattr Instance must generalize onto lattice bottom");
+            );
+            reg.fields.insert(some.to_string(), vec![payload_field]);
+            bk.set_struct_fields(Rc::new(reg));
+            let mut cc = crate::call::CallControl::new();
+            cc.set_struct_layout(
+                inner_id,
+                crate::call::StructLayout {
+                    size: 16,
+                    align: 8,
+                    gckind: GcKind::Raw,
+                    repr_transparent: false,
+                    fields: vec![
+                        crate::call::StructFieldLayout {
+                            name: "hash".into(),
+                            offset: 0,
+                            size: 8,
+                            flag: majit_ir::descr::ArrayFlag::Signed,
+                            field_type: majit_ir::value::Type::Int,
+                            rank: None,
+                        },
+                        crate::call::StructFieldLayout {
+                            name: "obj".into(),
+                            offset: 8,
+                            size: 8,
+                            flag: majit_ir::descr::ArrayFlag::Pointer,
+                            field_type: majit_ir::value::Type::Int,
+                            rank: None,
+                        },
+                    ],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+                },
+            );
+            bk.set_struct_layouts(cc.struct_layouts_handle());
+            assert!(
+                matches!(bk.project_struct_field_type(inner), SomeValue::Ptr(_)),
+                "empty raw_word_owners still intern a Raw layout as SomePtr"
+            );
+            assert!(
+                bk.instantiate_annotation(inner).is_none(),
+                "non-raw_word_owner instantiate is Instance"
+            );
+            let some_cd = bk
+                .getuniqueclassdef_for_struct_root(some)
+                .expect("Option::Some registers");
+            let payload = some_cd
+                .borrow()
+                .attrs
+                .get("__pos_0")
+                .expect("payload attr projected")
+                .s_value
+                .clone();
+            assert!(
+                matches!(payload, SomeValue::Impossible),
+                "{case}: intern Ptr of a classed payload stays lattice bottom, got {payload:?}"
+            );
+            let host = bk.intern_class_by_qualname(inner);
+            let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
+            let s_inst = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+                Some(inner_cd),
+                false,
+                std::collections::BTreeMap::new(),
+            ));
+            ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_inst))
+                .expect("setattr Instance must generalize onto lattice bottom");
+        }
     }
 
     #[test]
@@ -25653,101 +25657,6 @@ mod tests {
             !matches!(payload, SomeValue::Impossible),
             "established annotation must survive drop_positional reset, got {payload:?}"
         );
-    }
-
-    #[test]
-    fn struct_root_pass2_drops_named_ref_wrapped_classed_ptr() {
-        // Production `register_ref_enum_instantiation_rows` wraps a Ref
-        // payload with `positional_field_type` (`&ObjectKey`) and may
-        // mint `__pos_0` as a named row. Intern of that spelling is
-        // SomePtr; constructor setattr writes SomeInstance. Peel the
-        // harvest prefix and leave lattice bottom.
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-
-        let inner = "dictkey::ObjectKey";
-        let some = "Option<dictkey::ObjectKey>::Some";
-        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
-        let _ids =
-            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
-                (inner.to_string(), Some(inner_id)),
-            ]));
-        let bk = bk();
-        crate::annotator::classdesc::register_struct_fields(
-            some,
-            &[("__pos_0".to_string(), crate::model::ValueType::Ref(None))],
-        );
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            inner.to_string(),
-            vec![
-                ("hash".into(), "i64".into()),
-                ("obj".into(), "*mut pyobject::PyObject".into()),
-            ],
-        );
-        reg.fields.insert(
-            some.to_string(),
-            vec![crate::front::semantic::FieldRow::named(
-                "__pos_0",
-                format!("&{inner}"),
-            )],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let mut cc = crate::call::CallControl::new();
-        cc.set_struct_layout(
-            inner_id,
-            crate::call::StructLayout {
-                size: 16,
-                align: 8,
-                gckind: GcKind::Raw,
-                repr_transparent: false,
-                fields: vec![
-                    crate::call::StructFieldLayout {
-                        name: "hash".into(),
-                        offset: 0,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Signed,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    crate::call::StructFieldLayout {
-                        name: "obj".into(),
-                        offset: 8,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Pointer,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                ],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        bk.set_struct_layouts(cc.struct_layouts_handle());
-        let some_cd = bk
-            .getuniqueclassdef_for_struct_root(some)
-            .expect("Option::Some registers");
-        let payload = some_cd
-            .borrow()
-            .attrs
-            .get("__pos_0")
-            .expect("payload attr projected")
-            .s_value
-            .clone();
-        assert!(
-            matches!(payload, SomeValue::Impossible),
-            "named `&ObjectKey` intern Ptr stays lattice bottom, got {payload:?}"
-        );
-        let host = bk.intern_class_by_qualname(inner);
-        let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
-        let s_inst = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
-            Some(inner_cd),
-            false,
-            std::collections::BTreeMap::new(),
-        ));
-        ClassDef::generalize_attr(&some_cd, "__pos_0", Some(s_inst))
-            .expect("setattr Instance must generalize onto lattice bottom");
     }
 
     #[test]

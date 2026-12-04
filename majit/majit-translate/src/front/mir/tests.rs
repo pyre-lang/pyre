@@ -76535,36 +76535,6 @@ fn fun_decl_is_oparg_arg_get_matches_arg_get_not_try_get() {
     );
 }
 
-/// The FunDecl body of `Arg::get` is identity of the `OpArg` argument
-/// (`identity_unstructured` of input 1). Leftover MixLevel and two-phase
-/// then both type the dest Signed (`tyref_is_oparg` of LoadAttr).
-#[test]
-fn oparg_arg_get_identity_body_copies_the_oparg_argument() {
-    let Some(llbc) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
-    let fd = llbc
-        .iter_fun_decls()
-        .find(|fd| super::fun_decl_is_oparg_arg_get(&llbc, fd))
-        .expect("Arg::get FunDecl");
-    let body = super::maybe_oparg_arg_get_identity_body(
-        &llbc,
-        fd,
-        &fd.signature.inputs,
-        &fd.signature.output,
-    )
-    .expect("Arg::get identity body");
-    assert_eq!(body.locals.arg_count, 2);
-    assert_eq!(body.locals.locals.len(), 3);
-    let kind = body.body()[0].statements[0].kind_value();
-    let src = kind
-        .pointer("/Assign/1/Use/0/Read/kind/Local")
-        .and_then(serde_json::Value::as_u64);
-    assert_eq!(src, Some(2), "copies local 2 (OpArg); kind={kind}");
-}
-
 /// Lowered `Arg::get` has no residual `try_get` / `unwrap` Call: the
 /// body is the identity of the operand, matching `oparg_arg_get_alias`.
 #[test]
