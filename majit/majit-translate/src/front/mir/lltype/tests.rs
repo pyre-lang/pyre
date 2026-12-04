@@ -6257,6 +6257,301 @@ fn decode_context_pos_delta_is_one_ptr_word() {
     }
 }
 
+#[test]
+fn harvest_freeze_classes_skips_raising_freeze_guard() {
+    // `bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`.
+    // `executioncontext.py` `ExecutionContext._freeze_` raises.
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let rlib = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+    );
+    let freeze = match rlib {
+        Some(rlib) => super::harvest_freeze_classes_from_llbcs(&[llbc, rlib]),
+        None => super::harvest_freeze_classes_from_llbcs(&[llbc]),
+    };
+    assert!(
+        freeze.keys().all(|name| !name.contains("ExecutionContext")),
+        "ExecutionContext._freeze_ returns unit / raises; harvest is a const bool: {freeze:?}"
+    );
+    assert!(
+        freeze
+            .iter()
+            .any(|(name, value)| name.contains("ObjSpace") && *value),
+        "ObjSpace._freeze_ returns True: {freeze:?}"
+    );
+    assert!(
+        freeze
+            .iter()
+            .any(|(name, value)| name.ends_with("::SpaceCache") && *value),
+        "SpaceCache._freeze_ forwards Cache._freeze_: {freeze:?}"
+    );
+    assert!(
+        freeze
+            .iter()
+            .any(|(name, value)| name.contains("InternalSpaceCache") && *value),
+        "InternalSpaceCache._freeze_ forwards Cache._freeze_: {freeze:?}"
+    );
+    assert!(
+        freeze.keys().all(|name| name.contains("::")),
+        "harvest inserts the crate-stripped owner path, not a leaf: {freeze:?}"
+    );
+}
+
+fn freeze_method_fun(
+    def_id: u64,
+    crate_mod: &[&str],
+    owner_adt: serde_json::Value,
+    output: serde_json::Value,
+    rvalue: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let span = span_json();
+    let mut name: Vec<serde_json::Value> = crate_mod
+        .iter()
+        .map(|s| serde_json::json!({"Ident": [s, 0]}))
+        .collect();
+    name.push(serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, owner_adt]},
+        "kind": "InherentImplBlock"
+    }}}));
+    name.push(serde_json::json!({"Ident": ["_freeze_", 0]}));
+    let mut statements = vec![serde_json::json!({
+        "span": span,
+        "kind": {"StorageLive": 0}
+    })];
+    if let Some(rv) = rvalue {
+        statements.push(serde_json::json!({
+            "span": span,
+            "kind": {"Assign": [
+                {"kind": {"Local": 0}, "ty": output.clone()},
+                rv
+            ]}
+        }));
+    }
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": {
+            "name": name,
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": output
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 0, "locals": []},
+            "body": [{
+                "statements": statements,
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn freeze_const_bool_rvalue(value: bool) -> serde_json::Value {
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    serde_json::json!({
+        "Use": [{"Const": [{"Bool": value}, bool_ty]}, "Yes"]
+    })
+}
+
+/// `bookkeeper.py` `immutablevalue` records the body's constant, keyed
+/// by the crate-stripped owner (`impl_method_owner_for_fundecl`).
+#[test]
+fn harvest_freeze_classes_const_bool_is_owner_identity() {
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let unit_ty = serde_json::json!({"Tuple": []});
+    let a_adt = named_adt(0, vec![]);
+    let b_adt = named_adt(1, vec![]);
+    let false_adt = named_adt(2, vec![]);
+    let cond_adt = named_adt(3, vec![]);
+    let unit_adt = named_adt(4, vec![]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["crate_a", "mod_a", "Cache"], vec![]),
+            type_decl_struct(1, &["crate_b", "mod_b", "Cache"], vec![]),
+            type_decl_struct(2, &["crate_a", "mod_a", "FalseOwner"], vec![]),
+            type_decl_struct(3, &["crate_a", "mod_a", "CondOwner"], vec![]),
+            type_decl_struct(4, &["crate_a", "mod_a", "UnitOwner"], vec![]),
+        ],
+        vec![
+            freeze_method_fun(
+                0,
+                &["crate_a", "mod_a"],
+                a_adt,
+                bool_ty.clone(),
+                Some(freeze_const_bool_rvalue(true)),
+            ),
+            freeze_method_fun(
+                1,
+                &["crate_b", "mod_b"],
+                b_adt,
+                bool_ty.clone(),
+                Some(freeze_const_bool_rvalue(true)),
+            ),
+            freeze_method_fun(
+                2,
+                &["crate_a", "mod_a"],
+                false_adt,
+                bool_ty.clone(),
+                Some(freeze_const_bool_rvalue(false)),
+            ),
+            freeze_method_fun(
+                3,
+                &["crate_a", "mod_a"],
+                cond_adt,
+                bool_ty,
+                Some(serde_json::json!({
+                    "BinaryOp": [
+                        "Eq",
+                        {"Const": [{"Bool": true}, {"Scalar": "Bool"}]},
+                        {"Const": [{"Bool": false}, {"Scalar": "Bool"}]}
+                    ]
+                })),
+            ),
+            freeze_method_fun(4, &["crate_a", "mod_a"], unit_adt, unit_ty, None),
+        ],
+    );
+    let freeze = super::harvest_freeze_classes_from_llbcs(&[&llbc]);
+    assert_eq!(freeze.get("mod_a::Cache"), Some(&true));
+    assert_eq!(freeze.get("mod_b::Cache"), Some(&true));
+    assert_eq!(freeze.get("mod_a::FalseOwner"), Some(&false));
+    assert!(!freeze.contains_key("mod_a::CondOwner"));
+    assert!(!freeze.contains_key("mod_a::UnitOwner"));
+    assert!(!freeze.contains_key("Cache"));
+    assert!(!freeze.contains_key("FalseOwner"));
+    assert!(!freeze.contains_key("CondOwner"));
+    assert!(!freeze.contains_key("UnitOwner"));
+}
+
+fn freeze_method_forwarding_fun(
+    def_id: u64,
+    crate_mod: &[&str],
+    owner_adt: serde_json::Value,
+    output: serde_json::Value,
+    callee_id: u64,
+) -> serde_json::Value {
+    let span = span_json();
+    let mut name: Vec<serde_json::Value> = crate_mod
+        .iter()
+        .map(|s| serde_json::json!({"Ident": [s, 0]}))
+        .collect();
+    name.push(serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, owner_adt]},
+        "kind": "InherentImplBlock"
+    }}}));
+    name.push(serde_json::json!({"Ident": ["_freeze_", 0]}));
+    let empty_generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": {
+            "name": name,
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": output
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 0, "locals": []},
+            "body": [
+                {
+                    "statements": [{"span": span, "kind": {"StorageLive": 0}}],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": callee_id},
+                                "generics": empty_generics
+                            }},
+                            "args": []
+                        },
+                        "dest": {"kind": {"Local": 0}, "ty": output},
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    })
+}
+
+/// `bookkeeper.py` `immutablevalue` executes `x._freeze_()`, including a
+/// forwarding body that calls another `_freeze_` FunDecl (`Cache._freeze_`).
+#[test]
+fn harvest_freeze_classes_forwarding_callee_const_bool() {
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let base_true_adt = named_adt(0, vec![]);
+    let fwd_true_adt = named_adt(1, vec![]);
+    let base_false_adt = named_adt(2, vec![]);
+    let fwd_false_adt = named_adt(3, vec![]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["crate_a", "mod_a", "BaseTrue"], vec![]),
+            type_decl_struct(1, &["crate_a", "mod_a", "FwdTrue"], vec![]),
+            type_decl_struct(2, &["crate_a", "mod_a", "BaseFalse"], vec![]),
+            type_decl_struct(3, &["crate_a", "mod_a", "FwdFalse"], vec![]),
+        ],
+        vec![
+            freeze_method_fun(
+                0,
+                &["crate_a", "mod_a"],
+                base_true_adt,
+                bool_ty.clone(),
+                Some(freeze_const_bool_rvalue(true)),
+            ),
+            freeze_method_forwarding_fun(
+                1,
+                &["crate_a", "mod_a"],
+                fwd_true_adt,
+                bool_ty.clone(),
+                0,
+            ),
+            freeze_method_fun(
+                2,
+                &["crate_a", "mod_a"],
+                base_false_adt,
+                bool_ty.clone(),
+                Some(freeze_const_bool_rvalue(false)),
+            ),
+            freeze_method_forwarding_fun(3, &["crate_a", "mod_a"], fwd_false_adt, bool_ty, 2),
+        ],
+    );
+    let freeze = super::harvest_freeze_classes_from_llbcs(&[&llbc]);
+    assert_eq!(freeze.get("mod_a::BaseTrue"), Some(&true));
+    assert_eq!(freeze.get("mod_a::FwdTrue"), Some(&true));
+    assert_eq!(freeze.get("mod_a::BaseFalse"), Some(&false));
+    assert_eq!(freeze.get("mod_a::FwdFalse"), Some(&false));
+    assert!(!freeze.contains_key("FwdTrue"));
+    assert!(!freeze.contains_key("FwdFalse"));
+}
+
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
 /// (`engine::Request<Utf8Drive>`). Derive publishes the TypeVar template;
 /// `adt_node_class_root_identity` paints a suffixed ClassDef

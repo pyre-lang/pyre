@@ -1269,14 +1269,22 @@ fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> 
     if leftover_input_is_payload_noneify_adt(root) {
         return None;
     }
+    // rstr `STR` (`rstr.py`) is SomeString. A harvested Wtf8 / String
+    // ClassDef must not steal MixLevel `self` as SomeInstance
+    // (`shell_for` str-family arm).
+    let peeled = peel_one_pointer(root).unwrap_or_else(|| root.to_string());
+    if crate::front::mir::is_str_family_class_root(root)
+        || crate::front::mir::is_str_family_class_root(&peeled)
+    {
+        return None;
+    }
     let pointer_word = peel_one_pointer(root).is_some();
     let can_be_none = pointer_word || peel_ref_instance_root(root).1;
     let cd = bk.getuniqueclassdef_for_struct_root(root).ok()?;
     // MixLevel freeze `self` unique-interns FrozenPBC Void (`annlowlevel.py`
     // `MixLevelHelperAnnotator` / `rpbc.py` `getFrozenPBCRepr`), even
     // when MIR spells `*const T` (`force_all_frames`). A live argument
-    // of the same class (`eval_loop_jit_portal` EC, `dunder_import_slow`
-    // `execution_context`) is SomeInstance (`llannotation.py`
+    // of the same freeze class is SomeInstance (`llannotation.py`
     // `lltype_to_annotation`). Unique intern of a freeze class must not
     // stamp that live Input: leftover then unions PBC ∪ Instance.
     let mixlevel_self = name == "self";
@@ -1284,8 +1292,8 @@ fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> 
         let s = SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
         return getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)));
     }
-    // Harvest intern's the class (`ExecutionContext`); MixLevel `self`
-    // unique-intern is that ClassDef, not the `*mut T` intern key.
+    // Harvest intern's the freeze class (`cache.py` `Cache`); MixLevel
+    // `self` unique-intern is that ClassDef, not the `*mut T` intern key.
     let intern_cd = if pointer_word {
         peel_one_pointer(root)
             .and_then(|peeled| bk.getuniqueclassdef_for_struct_root(&peeled).ok())
@@ -3184,13 +3192,11 @@ mod tests {
         // (`rpbc.py`) is Void.
         use crate::annotator::model::SomeObjectTrait;
         use crate::front::StructFieldRegistry;
-        use std::collections::HashSet;
+        use std::collections::HashMap;
 
         let bk = Rc::new(Bookkeeper::new());
         let interned = bk.intern_class_by_qualname("Q2FreezeInputHost");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeInputHost".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2FreezeInputHost".to_string(), true)]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2FreezeInputHost".to_string(),
@@ -3274,21 +3280,18 @@ mod tests {
 
     #[test]
     fn raw_const_ptr_input_is_instance_not_void() {
-        // `*const ExecutionContext` Input spelling is the intern key
-        // (`dunder_import_slow`). Harvest lists ExecutionContext as
-        // freeze (`_freeze_` raises if an instance is interned);
-        // unique-intern of that PBC is Void. The pointer word is
-        // SomeInstance (`llannotation.py` `lltype_to_annotation`).
+        // `*const T` Input spelling is the intern key. A freeze class
+        // unique-interns Void (`rpbc.py` `getFrozenPBCRepr`); the live
+        // pointer-word argument is SomeInstance (`llannotation.py`
+        // `lltype_to_annotation`).
         use crate::front::StructFieldRegistry;
-        use std::collections::HashSet;
+        use std::collections::HashMap;
 
         let bk = Rc::new(Bookkeeper::new());
-        // Harvest freeze-lists the class (`ExecutionContext`); intern
-        // fill's Input key is the pointer word (`*const ExecutionContext`).
+        // Freeze harvest names the class; intern fill's Input key is
+        // the pointer word (`*const T`).
         let interned = bk.intern_class_by_qualname("*const Q2ExecCtx");
-        let mut names = HashSet::new();
-        names.insert("Q2ExecCtx".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "*const Q2ExecCtx".to_string(),
@@ -3326,18 +3329,16 @@ mod tests {
 
     #[test]
     fn classed_freeze_live_input_is_instance_not_pbc() {
-        // Harvest freeze-lists ExecutionContext; unique intern of that
-        // PBC is MixLevel `self` only. A live class-spelling Input
-        // (`eval_loop_jit_portal`) is SomeInstance so leftover does not
-        // union PBC ∪ Instance (`getFrozenPBCRepr`).
+        // Unique intern of a freeze class is MixLevel `self` only
+        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A live
+        // class-spelling Input is SomeInstance so leftover does not
+        // union PBC ∪ Instance (`rpbc.py` `getFrozenPBCRepr`).
         use crate::front::StructFieldRegistry;
-        use std::collections::HashSet;
+        use std::collections::HashMap;
 
         let bk = Rc::new(Bookkeeper::new());
         let interned = bk.intern_class_by_qualname("Q2ExecCtx");
-        let mut names = HashSet::new();
-        names.insert("Q2ExecCtx".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2ExecCtx".to_string(),
@@ -3382,15 +3383,13 @@ mod tests {
         // Void (`rpbc.py` `getFrozenPBCRepr` / `force_all_frames`).
         use crate::annotator::model::SomeObjectTrait;
         use crate::front::StructFieldRegistry;
-        use std::collections::HashSet;
+        use std::collections::HashMap;
 
         let bk = Rc::new(Bookkeeper::new());
         // Unique intern is the freeze class, not the `*const T` intern key.
         let interned = bk.intern_class_by_qualname("Q2ExecCtx");
         let _ptr = bk.intern_class_by_qualname("*const Q2ExecCtx");
-        let mut names = HashSet::new();
-        names.insert("Q2ExecCtx".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2ExecCtx".to_string(),
@@ -3425,6 +3424,104 @@ mod tests {
             other => panic!("expected MixLevel unique interned SomePBC, got {other:?}"),
         }
         assert_eq!(read_binding(&self_var), ValueType::Void);
+    }
+
+    #[test]
+    fn mixlevel_self_of_raising_freeze_guard_is_instance() {
+        // `executioncontext.py` `ExecutionContext._freeze_` raises.
+        // A UserFunction `_freeze_` without harvest is not FrozenDesc
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+        // Leftover MixLevel `self` is SomeInstance (`llannotation.py`
+        // `lltype_to_annotation`).
+        use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject};
+        use crate::front::StructFieldRegistry;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let interned = bk.intern_class_by_qualname("Q2LiveCtx");
+        let globals = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            indexmap::IndexMap::new(),
+        )));
+        interned.class_set(
+            "_freeze_",
+            ConstValue::HostObject(HostObject::new_user_function(GraphFunc::new(
+                "Q2LiveCtx._freeze_",
+                globals,
+            ))),
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "Q2LiveCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let _ = bk.getuniqueclassdef(&interned).expect("classdef");
+
+        let mut graph = FunctionGraph::new("gettopframe");
+        let entry = graph.startblock;
+        let self_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("Q2LiveCtx".into())),
+                    class_root: Some("Q2LiveCtx".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(self_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&self_var).as_deref() {
+            Some(SomeValue::Instance(inst)) => {
+                assert!(inst.classdef.is_some(), "live MixLevel self keeps ClassDef");
+            }
+            other => panic!("expected SomeInstance, got {other:?}"),
+        }
+        assert_ne!(read_binding(&self_var), ValueType::Void);
+    }
+
+    #[test]
+    fn mixlevel_self_str_family_stays_somestring() {
+        // rstr `STR` (`rstr.py`) leftover MixLevel `self` is SomeString
+        // even when intern has a Wtf8 / String ClassDef.
+        use crate::front::StructFieldRegistry;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let interned = bk.intern_class_by_qualname("string::String");
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "string::String".to_string(),
+            vec![
+                ("cap".to_string(), "usize".to_string()),
+                ("ptr".to_string(), "*mut u8".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let _ = bk.getuniqueclassdef(&interned).expect("string classdef");
+
+        let mut graph = FunctionGraph::new("str_mixlevel_self");
+        let entry = graph.startblock;
+        let self_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(Some("string::String".into())),
+                    class_root: Some("string::String".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(self_var.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&self_var).as_deref() {
+            Some(SomeValue::String(_)) => {}
+            other => panic!("expected leftover str-family SomeString, got {other:?}"),
+        }
+        assert_eq!(read_binding(&self_var), ValueType::Str);
     }
 
     #[test]
@@ -3521,15 +3618,15 @@ mod tests {
         use crate::annotator::model::SomeObjectTrait;
         use crate::front::StructFieldRegistry;
         use crate::model::FieldDescriptor;
-        use std::collections::HashSet;
+        use std::collections::HashMap;
 
         let bk = Rc::new(Bookkeeper::new());
         let interned = bk.intern_class_by_qualname("Q2FreezeFieldHost");
         let _nested = bk.intern_class_by_qualname("Q2FreezeFieldCache");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeFieldHost".to_string());
-        names.insert("Q2FreezeFieldCache".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeFieldHost".to_string(), true),
+            ("Q2FreezeFieldCache".to_string(), true),
+        ]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2FreezeFieldHost".to_string(),

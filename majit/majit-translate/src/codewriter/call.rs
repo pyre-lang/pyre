@@ -5693,11 +5693,11 @@ pub struct CallControl {
     /// `rank` on `StructFieldLayout`).  Rank encoding follows
     /// `rpython/rtyper/rclass.py _parse_field_list`.
     pub immutable_fields_by_struct: HashMap<String, Vec<(String, crate::model::ImmutableRank)>>,
-    /// Classes whose inherent `_freeze_` returns True
-    /// (`bookkeeper.py` `immutablevalue`). Threaded onto the dual-gate
+    /// Classes whose inherent `_freeze_` is a harvested translation-time
+    /// bool (`bookkeeper.py` `immutablevalue`). Threaded onto the dual-gate
     /// bookkeeper so interned classdescs receive NativeCallable
-    /// `_freeze_` returning True.
-    pub freeze_classes: HashSet<String>,
+    /// `_freeze_` returning that harvested value.
+    pub freeze_classes: HashMap<String, bool>,
     /// Structs whose `_alloc_flavor_<Struct>` marker is `"raw"`.
     /// Threaded onto the dual-gate bookkeeper so interned classdescs
     /// receive `class_set("_alloc_flavor_", "raw")` (`rclass.py
@@ -6854,7 +6854,7 @@ impl CallControl {
             array_header_size: crate::layout::target_word_size(),
             struct_layouts: Default::default(),
             immutable_fields_by_struct: HashMap::new(),
-            freeze_classes: HashSet::new(),
+            freeze_classes: HashMap::new(),
             raw_alloc_flavor_structs: HashSet::new(),
             exception_class_hints: Vec::new(),
             field0_parents: HashSet::new(),
@@ -29655,21 +29655,19 @@ mod tests {
 
     #[test]
     fn getcalldescr_drops_unique_intern_void_when_leftover_rtyped_unknown() {
-        // Production MixLevel `force_all_frames` self is class spelling
-        // (`executioncontext::ExecutionContext`). leftover_resolve of the
-        // callee has not committed Void on this stored graph
-        // (`concretetype` Unknown, annotation already cleared).
-        // `call.py` `getcalldescr` FUNC.ARGS still drops unique intern
-        // FrozenPBC (`rpbc.py` `getFrozenPBCRepr`).
+        // MixLevel freeze-class `self` unique-interns FrozenPBC Void
+        // (`annlowlevel.py` `MixLevelHelperAnnotator` / `rpbc.py`
+        // `getFrozenPBCRepr`). leftover_resolve of the callee has not
+        // committed Void on this stored graph (`concretetype` Unknown,
+        // annotation already cleared). `call.py` `getcalldescr`
+        // FUNC.ARGS still drops that unique intern.
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::front::StructFieldRegistry;
         use std::rc::Rc;
 
         let bk = Rc::new(Bookkeeper::new());
         let interned = bk.intern_class_by_qualname("Q2ExecCtx");
-        let mut names = HashSet::new();
-        names.insert("Q2ExecCtx".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2ExecCtx".to_string(),

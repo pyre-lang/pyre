@@ -580,9 +580,9 @@ pub struct Bookkeeper {
     /// `classdesc.py ClassDesc.__init__` reads `cls.__dict__['_immutable_fields_']`;
     /// intern stamps that list onto matching hosts.
     immutable_fields_structs: RefCell<HashMap<String, Vec<(String, crate::model::ImmutableRank)>>>,
-    /// Classes whose inherent `_freeze_` returns True
-    /// (`bookkeeper.py` `immutablevalue` `hasattr(x, '_freeze_')`).
-    freeze_classes: RefCell<HashSet<String>>,
+    /// Classes whose inherent `_freeze_` is a harvested translation-time
+    /// bool (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+    freeze_classes: RefCell<HashMap<String, bool>>,
     /// Prebuilt instances interned by live address and class intern key
     /// (`bookkeeper.py` `descs` keyed by `Constant(pyobj)`). The parent
     /// is inserted before nested fields so a self-typed pointer
@@ -1312,7 +1312,7 @@ fn somevalue_is_object_key_ptr(s: &SomeValue) -> bool {
 /// `Result<Option<*mut PyObject>>::Ok.__pos_0` writes SomePtr
 /// (`llmemory.GCREF`); `unaryop.py` `SomeInstance.setattr` recasts
 /// that word onto this Instance.
-fn somevalue_is_pyobject_instance(s: &SomeValue) -> bool {
+fn somevalue_is_w_root_instance(s: &SomeValue) -> bool {
     let SomeValue::Instance(inst) = s else {
         return false;
     };
@@ -1391,7 +1391,7 @@ pub(crate) fn recast_setattr_to_intern_kind(intern: &SomeValue, s_obj: SomeValue
 }
 
 fn setattr_ptr_matches_intern_instance(intern: &SomeValue, s_obj: &SomeValue) -> bool {
-    if somevalue_is_pyobject_instance(intern) {
+    if somevalue_is_w_root_instance(intern) {
         return somevalue_is_gcref_ptr(s_obj);
     }
     if somevalue_is_owner_root_guard_instance(intern) {
@@ -1431,7 +1431,7 @@ fn somevalue_is_char_array_ptr(s: &SomeValue) -> bool {
 
 fn setattr_instance_matches_intern_ptr(intern: &SomeValue, s_obj: &SomeValue) -> bool {
     if somevalue_is_gcref_ptr(intern) {
-        return somevalue_is_pyobject_instance(s_obj)
+        return somevalue_is_w_root_instance(s_obj)
             || somevalue_is_owner_root_guard_instance(s_obj);
     }
     somevalue_is_object_key_ptr(intern) && somevalue_is_object_key_instance(s_obj)
@@ -2234,28 +2234,35 @@ fn peel_pointer_and_generics(ty: &str) -> &str {
     t.split('<').next().unwrap_or(t).trim()
 }
 
-fn freeze_spelling_matches(set: &HashSet<String>, spelling: &str) -> bool {
-    if set.contains(spelling) {
-        return true;
+fn freeze_spelling_matches(map: &HashMap<String, bool>, spelling: &str) -> Option<bool> {
+    if let Some(&value) = map.get(spelling) {
+        return Some(value);
     }
     let peeled = peel_pointer_and_generics(spelling);
-    if peeled != spelling && set.contains(peeled) {
-        return true;
+    if peeled != spelling {
+        if let Some(&value) = map.get(peeled) {
+            return Some(value);
+        }
     }
     let identity = majit_ir::descr::canonical_struct_name(peeled);
-    if identity != peeled && set.contains(&identity) {
-        return true;
+    if identity != peeled {
+        if let Some(&value) = map.get(&identity) {
+            return Some(value);
+        }
     }
     let stripped = crate::front::mir::strip_crate_prefix(peeled);
-    if stripped != peeled && set.contains(&stripped) {
-        return true;
+    if stripped != peeled && stripped.contains("::") {
+        if let Some(&value) = map.get(&stripped) {
+            return Some(value);
+        }
+        let stripped_identity = majit_ir::descr::canonical_struct_name(&stripped);
+        if stripped_identity != stripped {
+            if let Some(&value) = map.get(&stripped_identity) {
+                return Some(value);
+            }
+        }
     }
-    let stripped_identity = majit_ir::descr::canonical_struct_name(&stripped);
-    if stripped_identity != stripped && set.contains(&stripped_identity) {
-        return true;
-    }
-    let leaf = stripped.rsplit("::").next().unwrap_or(stripped.as_str());
-    leaf != stripped && set.contains(leaf)
+    None
 }
 
 fn somevalue_live_addr(s: &SomeValue) -> Option<i64> {
@@ -2416,7 +2423,7 @@ impl Bookkeeper {
             struct_roots_projected: RefCell::new(std::collections::BTreeSet::new()),
             raw_alloc_flavor_structs: RefCell::new(HashSet::new()),
             immutable_fields_structs: RefCell::new(HashMap::new()),
-            freeze_classes: RefCell::new(HashSet::new()),
+            freeze_classes: RefCell::new(HashMap::new()),
             interned_prebuilts: RefCell::new(IndexMap::new()),
             prebuilt_ptr_fields: RefCell::new(IndexMap::new()),
             exception_class_hierarchies: RefCell::new(Vec::new()),
@@ -2537,8 +2544,8 @@ impl Bookkeeper {
     }
 
     /// Thread harvested `_freeze_` classes and stamp already interned hosts
-    /// (`bookkeeper.py` `immutablevalue` `hasattr(x, '_freeze_')`).
-    pub fn set_freeze_classes(&self, names: HashSet<String>) {
+    /// (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+    pub fn set_freeze_classes(&self, names: HashMap<String, bool>) {
         *self.freeze_classes.borrow_mut() = names;
         let hosts: Vec<(String, HostObject)> = self
             .struct_root_classes
@@ -2551,19 +2558,19 @@ impl Bookkeeper {
         }
     }
 
-    fn freeze_spelling_matches(&self, spelling: &str) -> bool {
+    fn harvested_freeze_value(&self, spelling: &str) -> Option<bool> {
         freeze_spelling_matches(&self.freeze_classes.borrow(), spelling)
     }
 
     fn stamp_freeze_method(&self, host: &HostObject, key: &str) {
-        if !self.freeze_spelling_matches(key) {
+        let Some(value) = self.harvested_freeze_value(key) else {
             return;
-        }
+        };
         // A later FunDecl registration can overwrite the NativeCallable
         // with the user `_freeze_` graph (`UserFunction`). That body
         // cannot run host-side (`HostCallError::RequiresFlowEvaluator`);
         // replace it so `bookkeeper.py` `immutablevalue` `x._freeze_()`
-        // stays host-executable.
+        // stays host-executable with the harvested constant.
         if let Some(ConstValue::HostObject(existing)) = host.class_get("_freeze_")
             && existing.is_host_executable()
         {
@@ -2573,25 +2580,19 @@ impl Bookkeeper {
             "_freeze_",
             ConstValue::HostObject(HostObject::new_native_callable(
                 format!("{key}._freeze_"),
-                Arc::new(|_| Ok(ConstValue::Bool(true))),
+                Arc::new(move |_| Ok(ConstValue::Bool(value))),
             )),
         );
     }
 
     fn host_is_harvested_freeze(&self, obj: &HostObject) -> bool {
         let class = obj.instance_class().unwrap_or(obj);
-        self.freeze_spelling_matches(class.qualname())
-            || self.freeze_spelling_matches(class.simple_name())
+        self.harvested_freeze_value(class.qualname()).is_some()
     }
 
     fn restamp_harvested_freeze(&self, obj: &HostObject) {
         let class = obj.instance_class().cloned().unwrap_or_else(|| obj.clone());
-        for key in [class.qualname(), class.simple_name()] {
-            if self.freeze_spelling_matches(key) {
-                self.stamp_freeze_method(&class, key);
-                return;
-            }
-        }
+        self.stamp_freeze_method(&class, class.qualname());
     }
 
     /// RPython `hasattr(x, '_freeze_'); assert x._freeze_() is True`
@@ -2608,10 +2609,9 @@ impl Bookkeeper {
     /// `NativeCallable` directly and returns
     /// [`crate::flowspace::model::HostCallError::RequiresFlowEvaluator`]
     /// for a `UserFunction` body. Harvested freeze classes
-    /// (`harvest_freeze_classes_from_llbcs`) already proved the inherent
-    /// `_freeze_` returns True (`Cache._freeze_`, `ObjSpace._freeze_`,
-    /// `InternalSpaceCache._freeze_`); that census is the host-side
-    /// substitute for executing the graph.
+    /// (`harvest_freeze_classes_from_llbcs`) recorded the translation-time
+    /// bool constant of the inherent `_freeze_`; restamp installs that
+    /// value so `immutablevalue` observes it host-side.
     fn call_freeze_method(&self, obj: &HostObject) -> Result<bool, AnnotatorError> {
         let method = match lookup_zero_arg_method(obj, "_freeze_")? {
             Some(m) => m,
@@ -2625,7 +2625,30 @@ impl Bookkeeper {
             Err(crate::flowspace::model::HostCallError::RequiresFlowEvaluator(q)) => {
                 if self.host_is_harvested_freeze(obj) {
                     self.restamp_harvested_freeze(obj);
-                    return Ok(true);
+                    let restamped = match lookup_zero_arg_method(obj, "_freeze_")? {
+                        Some(m) => m,
+                        None => {
+                            return Err(AnnotatorError::new(format!(
+                                "_freeze_() on {q:?} requires the host-graph evaluator \
+                                 (user function body cannot be executed host-side yet)"
+                            )));
+                        }
+                    };
+                    return match restamped.call_host(&[]) {
+                        Ok(ConstValue::Bool(true)) => Ok(true),
+                        Ok(other) => Err(AnnotatorError::new(format!(
+                            "_freeze_() must return True, got {other:?}"
+                        ))),
+                        Err(crate::flowspace::model::HostCallError::RequiresFlowEvaluator(q)) => {
+                            Err(AnnotatorError::new(format!(
+                                "_freeze_() on {q:?} requires the host-graph evaluator \
+                                 (user function body cannot be executed host-side yet)"
+                            )))
+                        }
+                        Err(other) => Err(AnnotatorError::new(format!(
+                            "_freeze_() call failed: {other}"
+                        ))),
+                    };
                 }
                 Err(AnnotatorError::new(format!(
                     "_freeze_() on {q:?} requires the host-graph evaluator \
@@ -2640,10 +2663,21 @@ impl Bookkeeper {
 
     pub(crate) fn classdef_is_freeze(&self, classdef: &Rc<RefCell<ClassDef>>) -> bool {
         let cd = classdef.borrow();
-        if cd.classdesc.borrow().pyobj.class_has("_freeze_") {
-            return true;
+        match self.harvested_freeze_value(&cd.name) {
+            Some(true) => return true,
+            Some(false) => return false,
+            None => {}
         }
-        self.freeze_spelling_matches(&cd.name)
+        // `hasattr(x, '_freeze_')` is not freeze. A UserFunction
+        // `_freeze_` on the class host is the raise-guard
+        // (`executioncontext.py` `ExecutionContext._freeze_`). FrozenDesc
+        // is a host-executable `_freeze_` that returns True
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True` /
+        // `rpbc.py` `getFrozenPBCRepr`).
+        match cd.classdesc.borrow().pyobj.class_get("_freeze_") {
+            Some(ConstValue::HostObject(h)) => h.is_host_executable(),
+            _ => false,
+        }
     }
 
     /// True when `dest` and `src` name one freeze class under intern
@@ -11448,10 +11482,10 @@ mod tests {
         use crate::front::StructFieldRegistry;
         let bk = bk();
         let interned = bk.intern_class_by_qualname("Q2FreezeHost");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeHost".to_string());
-        names.insert("Q2FreezeHostLater".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeHost".to_string(), true),
+            ("Q2FreezeHostLater".to_string(), true),
+        ]));
         assert!(interned.class_has("_freeze_"));
         let later = bk.intern_class_by_qualname("Q2FreezeHostLater");
         assert!(later.class_has("_freeze_"));
@@ -11540,9 +11574,7 @@ mod tests {
         let bk = bk();
         let interned = bk.intern_class_by_qualname("Q2FreezeHostAttr");
         let attr_cls = bk.intern_class_by_qualname("Q2SpaceAttr");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeHostAttr".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2FreezeHostAttr".to_string(), true)]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2FreezeHostAttr".to_string(),
@@ -11580,10 +11612,10 @@ mod tests {
         let bk = bk();
         let interned = bk.intern_class_by_qualname("Q2FreezeNest");
         let leaf = bk.intern_class_by_qualname("Q2FreezeLeaf");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeNest".to_string());
-        names.insert("Q2FreezeLeaf".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeNest".to_string(), true),
+            ("Q2FreezeLeaf".to_string(), true),
+        ]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2FreezeNest".to_string(),
@@ -11674,10 +11706,10 @@ mod tests {
         let bk = bk();
         let interned = bk.intern_class_by_qualname("Q2FreezeFnHost");
         let nested = bk.intern_class_by_qualname("Q2FreezeFnCache");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeFnHost".to_string());
-        names.insert("Q2FreezeFnCache".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeFnHost".to_string(), true),
+            ("Q2FreezeFnCache".to_string(), true),
+        ]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2FreezeFnHost".to_string(),
@@ -11730,10 +11762,10 @@ mod tests {
         let bk = bk();
         let parent_cls = bk.intern_class_by_qualname("Q2FreezeSeedParent");
         let child_cls = bk.intern_class_by_qualname("Q2FreezeSeedChild");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeSeedParent".to_string());
-        names.insert("Q2FreezeSeedChild".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([
+            ("Q2FreezeSeedParent".to_string(), true),
+            ("Q2FreezeSeedChild".to_string(), true),
+        ]));
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             "Q2FreezeSeedParent".to_string(),
@@ -11872,9 +11904,7 @@ mod tests {
     fn harvested_freeze_user_function_is_host_true() {
         let bk = bk();
         let class = bk.intern_class_by_qualname("Q2FreezeUserFn");
-        let mut names = HashSet::new();
-        names.insert("Q2FreezeUserFn".to_string());
-        bk.set_freeze_classes(names);
+        bk.set_freeze_classes(HashMap::from([("Q2FreezeUserFn".to_string(), true)]));
         let globals = Constant::new(ConstValue::Dict(std::sync::Arc::new(
             indexmap::IndexMap::new(),
         )));
@@ -11895,6 +11925,80 @@ mod tests {
         assert!(
             method.is_host_executable(),
             "restamp must replace UserFunction with NativeCallable"
+        );
+    }
+
+    #[test]
+    fn harvested_freeze_of_one_cache_owner_does_not_freeze_another() {
+        // `bookkeeper.py` `immutablevalue` tests the object's `_freeze_`,
+        // not a class-name suffix. Harvesting `a::Cache` is not identity
+        // of `b::Cache`.
+        let bk = bk();
+        bk.set_freeze_classes(HashMap::from([("a::Cache".to_string(), true)]));
+        let a = bk.intern_class_by_qualname("a::Cache");
+        let b = bk.intern_class_by_qualname("b::Cache");
+        assert!(a.class_has("_freeze_"));
+        assert!(!b.class_has("_freeze_"));
+        let a_cd = bk.getuniqueclassdef(&a).expect("a classdef");
+        let b_cd = bk.getuniqueclassdef(&b).expect("b classdef");
+        assert!(bk.classdef_is_freeze(&a_cd));
+        assert!(!bk.classdef_is_freeze(&b_cd));
+        let a_inst = HostObject::new_instance(a.clone(), Vec::new());
+        assert!(
+            matches!(
+                bk.immutablevalue(&ConstValue::HostObject(a_inst))
+                    .expect("harvested true"),
+                SomeValue::PBC(_)
+            ),
+            "harvested true owner is FrozenDesc"
+        );
+        let b_inst = HostObject::new_instance(b.clone(), Vec::new());
+        assert!(
+            matches!(
+                bk.immutablevalue(&ConstValue::HostObject(b_inst))
+                    .expect("unrelated same-leaf"),
+                SomeValue::Instance(_)
+            ),
+            "same leaf under a different owner is not FrozenDesc"
+        );
+    }
+
+    #[test]
+    fn harvested_freeze_false_makes_immutablevalue_error() {
+        // `bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`.
+        let bk = bk();
+        bk.set_freeze_classes(HashMap::from([("Q2HarvestedFalse".to_string(), false)]));
+        let class = bk.intern_class_by_qualname("Q2HarvestedFalse");
+        let inst = HostObject::new_instance(class.clone(), Vec::new());
+        let err = bk
+            .immutablevalue(&ConstValue::HostObject(inst))
+            .expect_err("harvested false must fail the True assert");
+        assert!(
+            err.msg
+                .unwrap_or_default()
+                .contains("_freeze_() must return True")
+        );
+    }
+
+    #[test]
+    fn userfunction_freeze_without_harvest_is_not_freeze_class() {
+        // `executioncontext.py` `ExecutionContext._freeze_` raises.
+        // `hasattr` of a UserFunction `_freeze_` is not FrozenDesc
+        // (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
+        let bk = bk();
+        let class = bk.intern_class_by_qualname("Q2LiveCtx");
+        let globals = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            indexmap::IndexMap::new(),
+        )));
+        let gf = GraphFunc::new("Q2LiveCtx._freeze_", globals);
+        class.class_set(
+            "_freeze_",
+            ConstValue::HostObject(HostObject::new_user_function(gf)),
+        );
+        let classdef = bk.getuniqueclassdef(&class).expect("classdef");
+        assert!(
+            !bk.classdef_is_freeze(&classdef),
+            "raise-guard _freeze_ must not classify the class as freeze"
         );
     }
 
@@ -25539,7 +25643,7 @@ mod tests {
     }
 
     #[test]
-    fn struct_root_pass2_result_ok_option_mut_pyobject_interns_instance() {
+    fn struct_root_pass2_result_ok_option_mut_w_root_interns_instance() {
         // `w_dict_lookup` instantiate of
         // `Result<Option<*mut PyObject>, DictKeyError>::Ok` setattr of
         // SomePtr (`llmemory.GCREF`) onto intern Instance(PyObject)
@@ -25571,7 +25675,7 @@ mod tests {
 
         let intern_opt = bk.by_value_payload_annotation(payload_ty);
         assert!(
-            somevalue_is_pyobject_instance(&intern_opt),
+            somevalue_is_w_root_instance(&intern_opt),
             "Option<*mut PyObject> intern is Instance(PyObject), got {intern_opt:?}"
         );
 
@@ -25594,7 +25698,7 @@ mod tests {
             .s_value
             .clone();
         assert!(
-            somevalue_is_pyobject_instance(&payload),
+            somevalue_is_w_root_instance(&payload),
             "Result::Ok.__pos_0 of Option<*mut PyObject> intern is Instance(PyObject), got {payload:?}"
         );
         let s_inst = recast_setattr_to_intern_kind(
@@ -25606,7 +25710,7 @@ mod tests {
     }
 
     #[test]
-    fn recast_setattr_tuple_gcref_item_onto_intern_pyobject_instance() {
+    fn recast_setattr_tuple_gcref_item_onto_intern_w_root_instance() {
         // `RDict::get_slot` newtuple(getattr key, getattr value) setattr
         // onto intern Tuple of (String, Instance). Item-wise
         // `SomeTuple.union` is GCREF ∪ Instance without recast.
@@ -25649,7 +25753,7 @@ mod tests {
         assert!(
             t.items
                 .iter()
-                .any(|item| somevalue_is_pyobject_instance(item)),
+                .any(|item| somevalue_is_w_root_instance(item)),
             "value item intern is Instance(PyObject), got {:?}",
             t.items
         );

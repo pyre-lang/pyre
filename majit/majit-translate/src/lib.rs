@@ -247,7 +247,7 @@ fn build_semantic_program_via_active_frontend(
             let mut hints: std::collections::HashMap<String, Vec<String>> =
                 std::collections::HashMap::new();
             let mut immutable_fields = std::collections::HashMap::new();
-            let mut freeze_classes = std::collections::HashSet::new();
+            let mut freeze_classes = std::collections::HashMap::new();
             let mut unsafe_fn_stubs = Vec::new();
             let mut fun_decl_identity_aliases = Vec::new();
             let mut foreign_opaque_method_externals = Vec::new();
@@ -377,8 +377,9 @@ fn build_semantic_program_via_active_frontend(
                 ) {
                     immutable_fields.entry(k).or_insert(v);
                 }
-                freeze_classes.extend(front::mir::harvest_freeze_classes_from_llbcs(
+                freeze_classes.extend(front::mir::harvest_freeze_classes_from_llbcs_with_known(
                     std::slice::from_ref(&llbc),
+                    &freeze_classes,
                 ));
                 for path in front::mir::discover_eval_hook_graphs(&llbc) {
                     if !eval_hook_graphs.contains(&path) {
@@ -537,7 +538,7 @@ fn build_semantic_program_via_active_frontend(
                 known_trait_names: std::collections::HashSet::new(),
                 struct_fields: front::semantic::StructFieldRegistry::default(),
                 immutable_fields: std::collections::HashMap::new(),
-                freeze_classes: std::collections::HashSet::new(),
+                freeze_classes: std::collections::HashMap::new(),
                 raw_alloc_flavor_structs: std::collections::HashSet::new(),
                 exception_class_hints: Vec::new(),
                 enum_variant_by_discriminant: std::collections::HashMap::new(),

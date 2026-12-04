@@ -382,16 +382,16 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     );
     // Residual `sys_exc_info_code` (`function.py` `_code_of_sys_exc_info`).
     // Signature intern is Instance(PyObject), matching `PyObjectRef`.
-    analyzer_for(&mut reg, "sys_exc_info_code", sys_exc_info_code_pyobject);
+    analyzer_for(&mut reg, "sys_exc_info_code", sys_exc_info_code_w_root);
     analyzer_for(
         &mut reg,
         "pyre_interpreter.function.sys_exc_info_code",
-        sys_exc_info_code_pyobject,
+        sys_exc_info_code_w_root,
     );
     analyzer_for(
         &mut reg,
         "pyre_interpreter::function::sys_exc_info_code",
-        sys_exc_info_code_pyobject,
+        sys_exc_info_code_w_root,
     );
     // Residual `sys_exc_info_direct_fn` (`function.py` `funccall_valuestack`
     // JIT-direct helper). Looking inside lifts `OnceLock::get`. Result is
@@ -4084,7 +4084,7 @@ fn is_possibly_shadowing_bool(
 /// Residual `sys_exc_info_code() -> PyObjectRef` (`function.py`
 /// `space._code_of_sys_exc_info`). Result is the PyObject instance
 /// (`signature.py` `annotationoftype`), not GCREF SomePtr.
-fn sys_exc_info_code_pyobject(
+fn sys_exc_info_code_w_root(
     bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
@@ -4094,7 +4094,15 @@ fn sys_exc_info_code_pyobject(
             "sys_exc_info_code() expects no arguments",
         ));
     }
-    Ok(bk.project_struct_field_type("PyObjectRef"))
+    // `signature.py` `annotationoftype` asks the bookkeeper for the concrete
+    // W_Root class; it does not infer a return annotation from harvested
+    // field rows. PyObjectRef is pyre's pointer spelling of that same root.
+    let classdef = bk.getuniqueclassdef_for_struct_root("pyobject::PyObject")?;
+    Ok(SomeValue::Instance(SomeInstance::new(
+        Some(classdef),
+        false,
+        std::collections::BTreeMap::new(),
+    )))
 }
 
 /// Residual `sys_exc_info_direct_fn() -> Option<fn(&mut PyFrame) -> PyObjectRef>`
@@ -9470,7 +9478,7 @@ mod tests {
     }
 
     #[test]
-    fn sys_exc_info_code_returns_pyobject_instance() {
+    fn sys_exc_info_code_returns_w_root_instance() {
         let bk = bk();
         let result = call_builtin(&bk, "sys_exc_info_code", &[], &no_kwds())
             .expect("sys_exc_info_code annotates");

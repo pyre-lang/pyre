@@ -822,7 +822,7 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
             known_trait_names: std::collections::HashSet::new(),
             struct_fields: crate::front::semantic::StructFieldRegistry::default(),
             immutable_fields: std::collections::HashMap::new(),
-            freeze_classes: std::collections::HashSet::new(),
+            freeze_classes: std::collections::HashMap::new(),
             raw_alloc_flavor_structs: std::collections::HashSet::new(),
             exception_class_hints: Vec::new(),
             enum_variant_by_discriminant: std::collections::HashMap::new(),
@@ -5076,7 +5076,7 @@ impl CrateLoweringState {
             // (the `attributes` array carries DocComment / Outer but not our
             // proc-macro hints).
             immutable_fields: std::collections::HashMap::new(),
-            freeze_classes: std::collections::HashSet::new(),
+            freeze_classes: std::collections::HashMap::new(),
             raw_alloc_flavor_structs: self.raw_alloc_flavor_structs.clone(),
             exception_class_hints: self.exception_class_hints.clone(),
             enum_variant_by_discriminant,
@@ -10692,13 +10692,15 @@ pub use self::gcroot::{
     harvest_root_stack_touching_paths, harvest_scope_owning_identities, mark_foreign_scope_owners,
     scope_owner_identity,
 };
+#[cfg(test)]
+pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
 pub(crate) use self::lltype::{
     RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS, ThreadLocalRefLlop,
     adt_head_instantiation_suffix, cached_global_marker_str, charon_array_len_to_string,
     charon_literal_to_ast_string, charon_type_value_to_ast_string,
     collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
     fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
-    gcarray_item_struct_ptr_lltype, harvest_freeze_classes_from_llbcs, host_rthread_threadlocalref_llop,
+    gcarray_item_struct_ptr_lltype, harvest_freeze_classes_from_llbcs_with_known, host_rthread_threadlocalref_llop,
     impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind,
     is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name,
     is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,

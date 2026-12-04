@@ -125,20 +125,43 @@ pub(crate) fn impl_method_owner_for_fundecl(llbc: &Llbc, fd: &FunDecl) -> Option
     Some((owner_qualified, leaf))
 }
 
-/// Classes whose inherent `_freeze_` returns True
-/// (`bookkeeper.py` `immutablevalue` `hasattr(x, '_freeze_')`).
+/// Classes whose inherent `_freeze_` is a translation-time bool constant
+/// (`bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`).
 ///
 /// The owner is [`impl_method_owner_for_fundecl`] of each FunDecl whose
-/// impl leaf is `_freeze_` (`Cache._freeze_`, `ObjSpace._freeze_`,
-/// `InternalSpaceCache._freeze_`). Both the crate-stripped owner path
-/// and its leaf are inserted so intern-key lookup matches either
-/// spelling (`lookup_immutable_fields_entries`).
+/// impl leaf is `_freeze_` and whose LLBC body assigns `_0` a translation-time
+/// boolean on every return path: a literal, or the result of a direct call
+/// to another `_freeze_` FunDecl already resolved by this evaluation
+/// (`Cache._freeze_`, and `SpaceCache._freeze_` / `InternalSpaceCache._freeze_`
+/// forwarding `self.base._freeze_()`). A `_freeze_` that returns `()` is
+/// the translation-time guard (`executioncontext.py`
+/// `ExecutionContext._freeze_` raises); that class is an ordinary instance
+/// (`llannotation.py` `lltype_to_annotation`), not FrozenDesc (`rpbc.py`
+/// `getFrozenPBCRepr`). Only the crate-stripped owner path is inserted;
+/// a leaf spelling is not identity (`bookkeeper.py` tests the object).
+#[cfg(test)]
 pub(crate) fn harvest_freeze_classes_from_llbcs<L: std::borrow::Borrow<Llbc>>(
     llbcs: &[L],
-) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    for llbc in llbcs {
-        let llbc = llbc.borrow();
+) -> std::collections::HashMap<String, bool> {
+    harvest_freeze_classes_from_llbcs_with_known(llbcs, &std::collections::HashMap::new())
+}
+
+/// [`harvest_freeze_classes_from_llbcs`] seeded with owners already resolved
+/// from an earlier artefact (`Cache._freeze_` in `majit-rlib` before
+/// `SpaceCache._freeze_` in the interpreter crate).
+pub(crate) fn harvest_freeze_classes_from_llbcs_with_known<L: std::borrow::Borrow<Llbc>>(
+    llbcs: &[L],
+    known: &std::collections::HashMap<String, bool>,
+) -> std::collections::HashMap<String, bool> {
+    struct Cand<'a> {
+        llbc_idx: usize,
+        llbc: &'a Llbc,
+        fd: &'a FunDecl,
+        owner: String,
+    }
+    let borrowed: Vec<&Llbc> = llbcs.iter().map(std::borrow::Borrow::borrow).collect();
+    let mut cands: Vec<Cand<'_>> = Vec::new();
+    for (llbc_idx, llbc) in borrowed.iter().copied().enumerate() {
         for fd in llbc.iter_local_fns() {
             let Some((owner, leaf)) = impl_method_owner_for_fundecl(llbc, fd) else {
                 continue;
@@ -146,13 +169,292 @@ pub(crate) fn harvest_freeze_classes_from_llbcs<L: std::borrow::Borrow<Llbc>>(
             if leaf != "_freeze_" || owner.is_empty() {
                 continue;
             }
-            if let Some((_, ty_leaf)) = owner.rsplit_once("::") {
-                out.insert(ty_leaf.to_string());
+            if !freeze_method_returns_bool(llbc, fd) {
+                continue;
             }
-            out.insert(owner);
+            cands.push(Cand {
+                llbc_idx,
+                llbc,
+                fd,
+                owner,
+            });
+        }
+    }
+    let mut known_owners = known.clone();
+    let mut known_funs: std::collections::HashMap<(usize, u64), bool> =
+        std::collections::HashMap::new();
+    let mut resolved: Vec<Option<bool>> = vec![None; cands.len()];
+    let mut failed = vec![false; cands.len()];
+    for (i, cand) in cands.iter().enumerate() {
+        if let Some(&value) = known_owners.get(&cand.owner) {
+            resolved[i] = Some(value);
+            known_funs.insert((cand.llbc_idx, cand.fd.def_id), value);
+        }
+    }
+    let bind_owner = |known_owners: &mut std::collections::HashMap<String, bool>,
+                      known_funs: &mut std::collections::HashMap<(usize, u64), bool>,
+                      resolved: &mut [Option<bool>],
+                      cands: &[Cand<'_>],
+                      owner: &str,
+                      value: bool| {
+        match known_owners.get(owner) {
+            Some(&prev) if prev != value => return,
+            Some(_) => {}
+            None => {
+                known_owners.insert(owner.to_string(), value);
+            }
+        }
+        for (j, other) in cands.iter().enumerate() {
+            if other.owner != owner {
+                continue;
+            }
+            if resolved[j].is_none() {
+                resolved[j] = Some(value);
+            }
+            known_funs.insert((other.llbc_idx, other.fd.def_id), value);
+        }
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..cands.len() {
+            if resolved[i].is_some() || failed[i] {
+                continue;
+            }
+            let cand = &cands[i];
+            let llbc_idx = cand.llbc_idx;
+            let def_id = cand.fd.def_id;
+            let owner = cand.owner.clone();
+            let llbc = cand.llbc;
+            let fd = cand.fd;
+            let value = match freeze_method_const_bool(llbc, fd, |callee_id| {
+                if let Some(&value) = known_funs.get(&(llbc_idx, callee_id)) {
+                    return Some(value);
+                }
+                let callee = llbc.fn_by_id(callee_id)?;
+                let (callee_owner, leaf) = impl_method_owner_for_fundecl(llbc, callee)?;
+                if leaf != "_freeze_" {
+                    return None;
+                }
+                known_owners.get(&callee_owner).copied()
+            }) {
+                FreezeEval::Const(value) => value,
+                FreezeEval::Pending => continue,
+                FreezeEval::NonConst => {
+                    failed[i] = true;
+                    continue;
+                }
+            };
+            changed = true;
+            resolved[i] = Some(value);
+            known_funs.insert((llbc_idx, def_id), value);
+            bind_owner(
+                &mut known_owners,
+                &mut known_funs,
+                &mut resolved,
+                &cands,
+                &owner,
+                value,
+            );
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    let verbose = std::env::var_os("MAJIT_RTYPER_VERBOSE").is_some_and(|v| v == "1");
+    for (i, cand) in cands.iter().enumerate() {
+        match resolved[i] {
+            Some(value) => {
+                out.insert(cand.owner.clone(), value);
+            }
+            None => {
+                if verbose {
+                    eprintln!(
+                        "[PREPASS] _freeze_ on {} is not a translation-time bool constant",
+                        cand.owner
+                    );
+                }
+            }
         }
     }
     out
+}
+
+/// `bookkeeper.py` `immutablevalue` `assert x._freeze_() is True`:
+/// only a `bool` result is FrozenDesc. Unit is the raise-guard shape.
+fn freeze_method_returns_bool(llbc: &Llbc, fd: &FunDecl) -> bool {
+    let Some(node) =
+        tyref_node(&fd.signature.output, llbc).and_then(|n| strip_ty_indirections(n, llbc))
+    else {
+        return false;
+    };
+    match node.get("Scalar") {
+        Some(serde_json::Value::String(s)) => s == "Bool",
+        Some(serde_json::Value::Object(map)) => map.contains_key("Bool"),
+        _ => false,
+    }
+}
+
+enum FreezeEval {
+    Const(bool),
+    Pending,
+    NonConst,
+}
+
+#[derive(Clone, Copy)]
+enum FreezeAssigned {
+    None,
+    Pending,
+    Value(bool),
+}
+
+/// Translation-time constant of a bool `_freeze_` body: every return path
+/// assigns `_0` the same literal boolean, or the result of one direct call
+/// to a FunDecl already known constant (`callee_const`, keyed by FunDeclId).
+/// Allowed before the return: storage live/dead, gotos, and side-effect-free
+/// place reads (borrows / field projections / derefs) that form that call's
+/// arguments. Another call, an assert, a panic, or a write to a non-temporary
+/// place is not constant. An Opaque body is pending until the same owner
+/// resolves from another FunDecl.
+fn freeze_method_const_bool(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    mut callee_const: impl FnMut(u64) -> Option<bool>,
+) -> FreezeEval {
+    let Some(body) = fd.unstructured_transient() else {
+        return FreezeEval::Pending;
+    };
+    let blocks = body.body();
+    if blocks.is_empty() {
+        return FreezeEval::NonConst;
+    }
+    let arg_count = body.locals.arg_count;
+    let mut agreed: Option<bool> = None;
+    let mut pending = false;
+    let mut stack = vec![(0usize, FreezeAssigned::None, false)];
+    let mut seen: Vec<(usize, u8)> = Vec::new();
+    while let Some((idx, mut assigned, mut used_call)) = stack.pop() {
+        if idx >= blocks.len() {
+            return FreezeEval::NonConst;
+        }
+        let tag = match (assigned, used_call) {
+            (FreezeAssigned::None, false) => 0,
+            (FreezeAssigned::None, true) => 1,
+            (FreezeAssigned::Pending, false) => 2,
+            (FreezeAssigned::Pending, true) => 3,
+            (FreezeAssigned::Value(false), false) => 4,
+            (FreezeAssigned::Value(false), true) => 5,
+            (FreezeAssigned::Value(true), false) => 6,
+            (FreezeAssigned::Value(true), true) => 7,
+        };
+        if seen.iter().any(|&row| row == (idx, tag)) {
+            continue;
+        }
+        seen.push((idx, tag));
+        let bb = &blocks[idx];
+        if bb.is_cleanup {
+            return FreezeEval::NonConst;
+        }
+        for st in &bb.statements {
+            match st.stmt_kind_ref() {
+                Ok(
+                    StmtKind::StorageLive(_)
+                    | StmtKind::StorageDead(_)
+                    | StmtKind::Borrowck(_)
+                    | StmtKind::PlaceMention(_),
+                ) => {}
+                Ok(StmtKind::Assign(_, _)) if used_call => {
+                    return FreezeEval::NonConst;
+                }
+                Ok(StmtKind::Assign(place, rv)) if matches!(place.kind, PlaceKind::Local(0)) => {
+                    let Some(value) = rvalue_const_bool(llbc, rv) else {
+                        return FreezeEval::NonConst;
+                    };
+                    assigned = FreezeAssigned::Value(value);
+                }
+                Ok(StmtKind::Assign(place, rv))
+                    if freeze_place_is_temporary(place, arg_count)
+                        && freeze_rvalue_is_place_read(rv) => {}
+                _ => return FreezeEval::NonConst,
+            }
+        }
+        match bb.term_ref(llbc) {
+            Ok(TermKind::Return) => match assigned {
+                FreezeAssigned::Value(value) => match agreed {
+                    None => agreed = Some(value),
+                    Some(prev) if prev == value => {}
+                    Some(_) => return FreezeEval::NonConst,
+                },
+                FreezeAssigned::Pending => pending = true,
+                FreezeAssigned::None => return FreezeEval::NonConst,
+            },
+            Ok(TermKind::Goto { target }) => {
+                stack.push((*target as usize, assigned, used_call));
+            }
+            Ok(TermKind::Call { call, target, .. }) => {
+                if used_call {
+                    return FreezeEval::NonConst;
+                }
+                if !matches!(call.dest.kind, PlaceKind::Local(0)) {
+                    return FreezeEval::NonConst;
+                }
+                let Some(callee_id) = freeze_call_fun_decl_id(&call.func) else {
+                    return FreezeEval::NonConst;
+                };
+                used_call = true;
+                assigned = match callee_const(callee_id) {
+                    Some(value) => FreezeAssigned::Value(value),
+                    None => FreezeAssigned::Pending,
+                };
+                stack.push((*target as usize, assigned, used_call));
+            }
+            _ => return FreezeEval::NonConst,
+        }
+    }
+    if pending {
+        FreezeEval::Pending
+    } else {
+        match agreed {
+            Some(value) => FreezeEval::Const(value),
+            None => FreezeEval::NonConst,
+        }
+    }
+}
+
+fn freeze_call_fun_decl_id(func: &CallFunc) -> Option<u64> {
+    match func {
+        CallFunc::Regular(reg) => match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn freeze_place_is_temporary(place: &Place, arg_count: u64) -> bool {
+    matches!(place.kind, PlaceKind::Local(n) if n > arg_count)
+}
+
+fn freeze_rvalue_is_place_read(rv: &Rvalue) -> bool {
+    matches!(
+        rv,
+        Rvalue::Ref { .. } | Rvalue::Use(Operand::Copy(_) | Operand::Move(_), _)
+    )
+}
+
+fn rvalue_const_bool(llbc: &Llbc, rv: &Rvalue) -> Option<bool> {
+    let Rvalue::Use(Operand::Const(expr), _) = rv else {
+        return None;
+    };
+    const_operand_bool(llbc, expr.as_ref())
+}
+
+fn const_operand_bool(llbc: &Llbc, expr: &Value) -> Option<bool> {
+    let kind = llbc.const_expr_kind(expr)?;
+    if let Some(b) = kind.get("Bool").and_then(Value::as_bool) {
+        return Some(b);
+    }
+    kind.get("Literal")
+        .and_then(|lit| lit.get("Bool"))
+        .and_then(Value::as_bool)
 }
 
 /// The call path of a provided trait method (`src: {"TraitDefault": ..}`)
