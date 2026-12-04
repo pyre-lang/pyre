@@ -5787,68 +5787,6 @@ impl<'a> Lowering<'a> {
         Ok((base, field))
     }
 
-    /// `(ptr, meta)` of a fat `&dyn Trait` field: the ordinary field
-    /// read (`resolve_place`), then `FatData` / `FatMeta` of that same
-    /// descriptor (`pair_field_parts`; `rtuple.py` `TupleRepr`;
-    /// `rclass.py` `InstanceRepr.getfield` / `ClassRepr.getvtable`).
-    pub(in crate::front::mir) fn dyn_fat_field_parts(
-        &mut self,
-        mir_bb: usize,
-        place: &Place,
-    ) -> Result<Option<(Variable, Variable)>, LowerError> {
-        let PlaceKind::Projection(_, elem) = &place.kind else {
-            return Ok(None);
-        };
-        let is_field = matches!(
-            elem,
-            ProjectionElem::Tagged(v) if v.get("Field").is_some()
-        );
-        if !is_field {
-            return Ok(None);
-        }
-        let bb_id = self.emit_bb(mir_bb);
-        let ptr = self.resolve_place(mir_bb, place.clone())?;
-        let block = self.graph.block_mut(bb_id);
-        let Some(SpaceOperation {
-            result: Some(result),
-            kind:
-                OpKind::FieldRead {
-                    base,
-                    field,
-                    ty,
-                    pure,
-                },
-        }) = block.operations.last_mut()
-        else {
-            return Ok(None);
-        };
-        if *result != ptr {
-            return Ok(None);
-        }
-        let owner_declared_gc = field.owner_declared_gc;
-        *ty = fat_part_value_type(crate::model::VecFieldPart::FatData, owner_declared_gc);
-        *field = field
-            .clone()
-            .with_vec_part(crate::model::VecFieldPart::FatData);
-        let meta_ty = fat_part_value_type(crate::model::VecFieldPart::FatMeta, owner_declared_gc);
-        let meta_read = OpKind::FieldRead {
-            base: base.clone(),
-            field: field
-                .clone()
-                .with_vec_part(crate::model::VecFieldPart::FatMeta),
-            ty: meta_ty.clone(),
-            pure: *pure,
-        };
-        let meta = self
-            .graph
-            .alloc_value_var_with_type(fat_part_concretetype(&meta_ty));
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(meta.clone()),
-            kind: meta_read,
-        });
-        Ok(Some((ptr, meta)))
-    }
-
     fn emit_fat_pair_field_write(
         &mut self,
         mir_bb: usize,
