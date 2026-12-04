@@ -899,6 +899,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    generic_rust_args: Vec::new(),
                 },
                 args: crate::model::call_args(vec![index]),
                 result_ty: ValueType::Ref(None),
@@ -8416,6 +8417,7 @@ pub(in crate::front::mir) fn objectptr_pair_view_locals(
         };
         if tyref_rust_vec_item_kind(first_ty, llbc).is_some()
             && object_mut_slice(&call.dest.ty)
+            // `ll_vec_reverse` consumes the header alias without a pair shadow.
             && !rust_vec_deref_feeds_only_reverse(body, llbc, dest)
         {
             // A Range / RangeFrom / RangeTo subslice stays the aliasing view.

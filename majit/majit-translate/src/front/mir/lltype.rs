@@ -6861,7 +6861,8 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
-    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut f64`.
+    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut u8`
+    // (`rffi.CCHARP`) and `*mut f64`.
     // `return_type_string_to_value_type` reads the `i64` token as that int.
     if raw_scalar_address_value_type(kind_src, llbc).is_some() {
         return Some("i64".to_string());
