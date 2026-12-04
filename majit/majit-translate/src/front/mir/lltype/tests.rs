@@ -11098,7 +11098,7 @@ fn window_block_u8_local_has_no_length_shadow() {
 /// `BytesBlock` chars sit at `LOWLEVEL_STRING_CHARS_OFFSET` (hash, then
 /// length, then chars), the same two-word offset `pair_of_str_view` uses.
 #[test]
-fn pair_of_bytes_block_view_chars_offset_is_two_words() {
+fn bytes_block_view_keeps_owner_at_one_word_call_boundary() {
     use crate::model::OpKind;
 
     let offset = super::lowlevel_string_chars_byte_offset();
@@ -11146,14 +11146,33 @@ fn pair_of_bytes_block_view_chars_offset_is_two_words() {
     let llbc = window_llbc(vec![], vec![caller, take]);
     let graph = super::lower_function(&llbc, "pass_mut_slice")
         .expect("lower pair_of_bytes_block_view site");
+    let input = graph.block(graph.startblock).inputargs[0].clone();
+    let call_args = window_graph_ops(&graph)
+        .into_iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("take_mut_slice") => Some(args),
+            _ => None,
+        })
+        .expect("one-word callee call");
+    assert_eq!(
+        call_args.len(),
+        1,
+        "a mutable bytes owner is not a chars/length pair"
+    );
+    assert_eq!(
+        call_args[0].as_variable(),
+        Some(&input),
+        "callee receives the original owner"
+    );
     assert!(
-        window_graph_ops(&graph).iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Abort { kind: crate::model::UnknownKind::UnsupportedExpr { variant } }
-                if *variant == crate::model::UnsupportedExprKind::RawAddr
-        )),
-        "GC BytesBlock/STR interior chars is rewrite_op_getsubstruct raise; graph={}",
-        graph.dump()
+        !window_graph_ops(&graph)
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Abort { .. })),
+        "passing the owner does not take its interior chars address"
     );
 }
 

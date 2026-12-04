@@ -11898,10 +11898,10 @@ impl<'a> Transformer<'a> {
     /// host ADT is already `'int'` (`rclass.py getgcflavor` /
     /// `history.getkind`), so the field is `getfield_raw_i` /
     /// `setfield_raw_i` with no tagged-pointer cast. A leftover Ref on an
-    /// Int base is the same word: the front typed a host/raw pointer as
-    /// Ref, and `history.getkind` of that `Ptr` is `'int'`. True GC-in-raw
-    /// never reaches here (`rewrite_op_getfield` keeps those in the ref
-    /// bank via `gc_pointer_field_stays_ref`). `cast_ptr_to_int` /
+    /// Int base can be that word when its lltype or allocation flavor
+    /// proves the stored pointer is raw. The base's kind alone does not
+    /// prove it: true GC values retain their Ref kind and reach the
+    /// `rewrite_op_setfield` rejection. `cast_ptr_to_int` /
     /// `cast_int_to_ptr` stay tagged-immediate identity
     /// (`blackhole.py bhimpl_cast_ptr_to_int`).
     fn split_raw_ref_field_access(
@@ -11946,12 +11946,19 @@ impl<'a> Transformer<'a> {
                 base,
                 field,
                 value: crate::model::LinkArg::Value(value),
-                ..
+                ty,
             } => {
                 if field.vec_part.is_some() {
                     return None;
                 }
                 if self.get_value_kind_var(base) != 'i' || self.get_value_kind_var(value) != 'r' {
+                    return None;
+                }
+                // `jtransform.py rewrite_op_setfield` checks getkind(RESULT),
+                // independently of the raw owner. An Int base alone does not
+                // prove the stored value is raw: a real GC reference must reach
+                // the setfield_raw_r rejection below.
+                if !result_lltype_is_raw_ptr(value) && !self.flavor_raw_ref_is_int_banked(ty) {
                     return None;
                 }
                 self.stamp_int_banked_cast_int_to_ptr_result(graph, Some(value.clone()));
@@ -46115,6 +46122,14 @@ mod tests {
         let mut graph = FunctionGraph::new("raw_store_host");
         let base = graph.alloc_value_var_with_type(ConcreteType::Signed);
         let value = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        // The rtyper supplies the raw pointee's lowleveltype. Canonical
+        // GcRef means a real GC value, which setfield_raw_r must reject.
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        value.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new("parking_lot::Mutex", vec![])),
+        }))));
         let op = SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -51599,6 +51614,54 @@ mod tests {
                     .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. }))
             }),
             "setfield_raw_r must not stay a FieldWrite for the assembler"
+        );
+    }
+
+    /// `history.getkind` of a raw-flavored pointee is Int, independently
+    /// of the STRUCT that contains it (`jtransform.py rewrite_op_setfield`).
+    #[test]
+    fn rewrite_op_setfield_raw_flavored_pointer_is_int() {
+        let mut cc = crate::call::CallControl::new();
+        cc.raw_alloc_flavor_structs.insert("RawHandle".into());
+        let mut graph = FunctionGraph::new("raw_handle_store");
+        let bb = graph.startblock;
+        let base = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let value = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        graph
+            .block_mut(bb)
+            .inputargs
+            .extend([base.clone(), value.clone()]);
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("handle", Some("RawStorage".into()))
+                    .with_owner_declared_gc(Some(false)),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(Some("RawHandle".into())),
+            },
+            false,
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops: Vec<_> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        assert!(!ops.iter().any(|op| matches!(op.kind, OpKind::Abort { .. })));
+        assert!(
+            ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::FieldWrite {
+                    ty: ValueType::Int,
+                    ..
+                }
+            )),
+            "a proven raw pointer stays an integer field: {}",
+            transformed.graph.dump()
         );
     }
 

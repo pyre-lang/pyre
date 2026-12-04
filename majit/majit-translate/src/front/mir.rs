@@ -5508,7 +5508,8 @@ impl SemanticFunctionHeader {
                 error_carrier,
             )
             .is_none();
-        let mut return_is_str = dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
+        let mut return_is_str =
+            dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
         let return_container_root = dont_look_inside_return_container_root(
             &signature.output,
             llbc,

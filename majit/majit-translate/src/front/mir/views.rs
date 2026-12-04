@@ -4990,7 +4990,17 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .map(|fd| fd.signature.inputs.iter().map(clone_tyref).collect())
             .unwrap_or_default();
+        let pair_inputs = regular_call_fun_decl_id(&reg.kind)
+            .and_then(|id| self.llbc.fn_by_id(id))
+            .map(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).0)
+            .unwrap_or_default();
         for (index, ty) in inputs.iter().enumerate() {
+            // `rlist.py ll_items` / `ll_length`: an owner stays one word
+            // at a one-word callee boundary. Only an explicit pair formal
+            // asks us to expose its items and length here.
+            if !pair_inputs.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             let is_window = tyref_is_u8_window(ty, self.llbc);
             if self.pair_slice_kind(ty).is_none() && !is_window {
                 continue;

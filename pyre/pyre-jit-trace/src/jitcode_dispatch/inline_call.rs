@@ -15,7 +15,6 @@
 //! opname arms stay in `handle` (mod.rs) and call into these.
 
 use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
-use majit_jitcode::tool::algo::unionfind::{UnionFind, UnionFindInfo};
 use pyre_interpreter::locals_w;
 use rustpython_wtf8::Wtf8;
 
@@ -3016,119 +3015,6 @@ impl DependencyTracker {
         } else {
             self.result[r]
         }
-    }
-
-    /// `enter(graph)` (`graphanalyze.py`).
-    ///
-    /// `true` when the caller must walk `index`.  `false` when this analysis
-    /// already has a result, or `index` is on the stack (a cycle): union every
-    /// stack entry from that position to the top with it.
-    fn enter(&mut self, index: usize, fact_free: bool) -> bool {
-        if self.union_if_cycle(index) {
-            return false;
-        }
-        if fact_free && self.fact_free.contains(&index) {
-            return false;
-        }
-        self.current_stack.push(index);
-        if fact_free {
-            let _ = self.analyzed.find(index);
-            self.fact_free.push(index);
-        }
-        true
-    }
-
-    /// `leave_with(result)` (`graphanalyze.py`).
-    ///
-    /// When the stack pops below the first member of a set, returns that set's
-    /// fact-free members and their joint result so the caller can store each
-    /// `descent_blocker_summary` OnceLock.
-    fn leave_with(
-        &mut self,
-        result: DescentBlockerSummary,
-        fact_free: bool,
-    ) -> Option<(Vec<usize>, DescentBlockerSummary)> {
-        let popped = self.current_stack.pop().expect("leave_with: stack empty");
-        if fact_free {
-            if let Some(dep) = self.analyzed.get_mut(&popped) {
-                dep.merge_with_result(result);
-            }
-        }
-        self.flush_if_set_complete(popped)
-    }
-
-    /// `get_cached_result(graph)` (`graphanalyze.py`), joined with
-    /// [`in_progress_cycle_answer`] when `index` is still on the stack.
-    fn get_cached_result(&mut self, index: usize) -> DescentBlockerSummary {
-        let partial = self
-            .analyzed
-            .get(&index)
-            .map(|d| d.result)
-            .unwrap_or_default();
-        if self.current_stack.contains(&index) {
-            partial.join(in_progress_cycle_answer())
-        } else {
-            partial
-        }
-    }
-
-    fn union_if_cycle(&mut self, index: usize) -> bool {
-        if self.analyzed.contains(&index) {
-            let graph_rep = self.analyzed.find_rep(index);
-            for j in 0..self.current_stack.len() {
-                let other = self.current_stack[j];
-                if !self.analyzed.contains(&other) {
-                    continue;
-                }
-                let other_rep = self.analyzed.find_rep(other);
-                if graph_rep == other_rep {
-                    for i in j..self.current_stack.len() {
-                        self.analyzed.union(self.current_stack[i], index);
-                    }
-                    return true;
-                }
-            }
-            false
-        } else if let Some(j) = self.current_stack.iter().position(|&k| k == index) {
-            for i in j..self.current_stack.len() {
-                self.analyzed.union(self.current_stack[i], index);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    fn flush_if_set_complete(
-        &mut self,
-        popped: usize,
-    ) -> Option<(Vec<usize>, DescentBlockerSummary)> {
-        if !self.analyzed.contains(&popped) {
-            return None;
-        }
-        let rep = self.analyzed.find_rep(popped);
-        let stack = self.current_stack.clone();
-        for k in stack {
-            if self.analyzed.contains(&k) && self.analyzed.find_rep(k) == rep {
-                return None;
-            }
-        }
-        let joint = self
-            .analyzed
-            .get(&popped)
-            .map(|d| d.result)
-            .unwrap_or_default();
-        let keys: Vec<usize> = self.analyzed.keys().cloned().collect();
-        let mut members = Vec::new();
-        for key in keys {
-            if self.analyzed.find_rep(key) != rep {
-                continue;
-            }
-            if self.fact_free.contains(&key) {
-                members.push(key);
-            }
-        }
-        Some((members, joint))
     }
 }
 

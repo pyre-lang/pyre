@@ -3553,6 +3553,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     // callee of `COND_CALL_VALUE_R`; without a row, the codewriter
     // bakes `SYMBOLIC_FNADDR_BASE | hash` and `patch_constants_i_fnaddrs`
     // cannot rebind it.
+    // `rstr.py LLHelpers._ll_strhash` / `jit.py conditional_call_elidable`:
+    // the cache-miss operand is a residual function pointer (getfunctionptr).
+    upa1!(
+        &mut entries,
+        "pyre_object::unicodeobject::w_str_compute_hash",
+        "pyre_object::w_str_compute_hash",
+        pyre_object::unicodeobject::w_str_compute_hash,
+    );
     upa1!(
         &mut entries,
         "pyre_object::unicodeobject::w_str_compute_index_storage",
@@ -7196,6 +7204,18 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
+    // IdentityDictStorage uses this hasher (`identitydict.py` identity hash),
+    // so its residual instantiations must match the storage's actual S.
+    register_rdict_key_by_address_inst::<
+        pyre_object::identitydict::IdentityKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::identitydict::IdentityKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
     // `gc_alloc_young_storage_box` is the same Generic+DLI residual
     // (`specialize:argtype(0)`), but the inst suffix is the payload `T`
     // rather than `K,V,S`. Bind each storage shape the dict strategies
@@ -9095,6 +9115,21 @@ mod tests {
             list_append
         );
         assert_eq!(bindings["pyre_object::jit_list_append"], list_append);
+
+        let compute_hash: unsafe fn(pyre_object::PyObjectRef) -> i64 =
+            pyre_object::unicodeobject::w_str_compute_hash;
+        let compute_hash_addr = occupied_published_addr(
+            "pyre_object::unicodeobject::w_str_compute_hash",
+            compute_hash as *const () as usize as i64,
+        );
+        assert_eq!(
+            bindings["pyre_object::unicodeobject::w_str_compute_hash"],
+            compute_hash_addr
+        );
+        assert_eq!(
+            bindings["pyre_object::w_str_compute_hash"],
+            compute_hash_addr
+        );
 
         let compute_index: unsafe fn(
             pyre_object::PyObjectRef,

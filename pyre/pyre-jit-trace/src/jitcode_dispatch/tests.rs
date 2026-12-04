@@ -2210,9 +2210,62 @@ fn a_handler_abort_is_not_a_later_resume_blocker() {
     assert_eq!(resume_at_catch.blocker_after_effect, Some(0));
 }
 
+/// Exercise the production `graphanalyze.py` dependency tracker on a small
+/// callee graph without installing process-global JitCode tables.
+fn summarize_call_graph_with_tracker(
+    n: usize,
+    root: usize,
+    mut body: impl FnMut(
+        usize,
+    ) -> (
+        majit_jitcode::codewriter::jitcode::DescentBlockerSummary,
+        Vec<usize>,
+    ),
+) -> (
+    majit_jitcode::codewriter::jitcode::DescentBlockerSummary,
+    Vec<Option<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>>,
+    usize,
+) {
+    use super::inline_call::DependencyTracker;
+    use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
+    fn walk(
+        id: usize,
+        tracker: &mut DependencyTracker,
+        stored: &mut [Option<DescentBlockerSummary>],
+        walks: &mut usize,
+        body: &mut impl FnMut(usize) -> (DescentBlockerSummary, Vec<usize>),
+    ) -> DescentBlockerSummary {
+        if let Some(cached) = stored[id] {
+            return cached;
+        }
+        if !tracker.enter(id) {
+            return tracker.get_cached_result(id);
+        }
+        *walks += 1;
+        let (mut summary, callees) = body(id);
+        for callee in callees {
+            summary = summary.join(walk(callee, tracker, stored, walks, body));
+        }
+        if let Some(rep) = tracker.leave_with(summary) {
+            let joint = tracker.get_cached_result(rep);
+            for &member in &tracker.members[rep] {
+                stored[member] = Some(joint);
+            }
+            joint
+        } else {
+            summary
+        }
+    }
+    let mut tracker = DependencyTracker::with_len(n);
+    let mut stored = vec![None; n];
+    let mut walks = 0;
+    let summary = walk(root, &mut tracker, &mut stored, &mut walks, &mut body);
+    (summary, stored, walks)
+}
+
 /// A→B→A with a blocker in B: both stored summaries name it (the SCC joint).
 /// The harness cannot install a multi-jitcode table, so this drives
-/// [`super::inline_call::summarize_call_graph_with_tracker`].
+/// [`summarize_call_graph_with_tracker`].
 #[test]
 fn a_cycle_summary_names_the_blocker_on_every_member() {
     let blocker = 0x1234i64;
@@ -2220,15 +2273,14 @@ fn a_cycle_summary_names_the_blocker_on_every_member() {
         blocker_effect_free: Some(blocker),
         ..Default::default()
     };
-    let (root, stored, walks) =
-        super::inline_call::summarize_call_graph_with_tracker(0, |id| match id {
-            0 => (
-                majit_jitcode::codewriter::jitcode::DescentBlockerSummary::default(),
-                vec![1],
-            ),
-            1 => (b_local, vec![0]),
-            _ => unreachable!(),
-        });
+    let (root, stored, walks) = summarize_call_graph_with_tracker(2, 0, |id| match id {
+        0 => (
+            majit_jitcode::codewriter::jitcode::DescentBlockerSummary::default(),
+            vec![1],
+        ),
+        1 => (b_local, vec![0]),
+        _ => unreachable!(),
+    });
     assert_eq!(walks, 2);
     assert_eq!(root.blocker_effect_free, Some(blocker));
     assert_eq!(
@@ -2246,12 +2298,12 @@ fn a_cycle_summary_names_the_blocker_on_every_member() {
 /// Diamond branching plus a chain of 2-cycles: each body is walked once.
 /// Without the tracker this enumerates simple paths (exponential in the
 /// double edges). The harness cannot install a multi-jitcode table, so this
-/// drives [`super::inline_call::summarize_call_graph_with_tracker`].
+/// drives [`summarize_call_graph_with_tracker`].
 #[test]
 fn a_chain_of_cycles_summary_walk_is_linear() {
     const N: usize = 16;
     let blocker = 7i64;
-    let (summary, stored, walks) = super::inline_call::summarize_call_graph_with_tracker(0, |id| {
+    let (summary, stored, walks) = summarize_call_graph_with_tracker(N, 0, |id| {
         let partner = id ^ 1;
         let mut callees = vec![partner, partner];
         if id % 2 == 0 && id + 2 < N {
