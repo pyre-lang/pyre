@@ -4737,7 +4737,7 @@ fn init_someinstance_overrides(
                         ));
                     }
                 }
-                if attr == "as_ref" || attr == "as_mut" || attr == "deref" || attr == "deref_mut" {
+                if attr == "as_ref" || attr == "as_mut" {
                     let class_defines_attr = inst.classdef.as_ref().is_some_and(|cd| {
                         let classdesc = cd.borrow().classdesc.clone();
                         super::classdesc::ClassDesc::lookup(&classdesc, &attr).is_some()
