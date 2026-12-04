@@ -90,7 +90,11 @@ pub fn compile_eci(eci: &ExternalCompilationInfo, libname: &str) -> Result<(), c
     let mut build = cc::Build::new();
     for file in &e.separate_module_files {
         let path = resolve_against(&manifest, file);
-        println!("cargo:rerun-if-changed={}", path.display());
+        // Sources `convert_sources_to_files` just wrote into `cache` are
+        // outputs of this run; only files that existed before it are inputs.
+        if !path.starts_with(&out_dir) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
         build.file(&path);
     }
     for dir in &e.include_dirs {
@@ -1977,7 +1981,9 @@ fn walk_included_file(
     mod_path: &[String],
     out: &mut CrateItems,
 ) {
-    println!("cargo:rerun-if-changed={}", file_path.display());
+    // `file_path` sits under OUT_DIR: the running build script wrote it, so it
+    // is an output, not a rerun trigger. Registering it would leave the
+    // package dirty on every build, its mtime being newer than the run.
     let src = std::fs::read_to_string(file_path).unwrap_or_else(|err| {
         panic!("{}: {err}", file_path.display());
     });
