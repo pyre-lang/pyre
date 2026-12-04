@@ -4103,32 +4103,64 @@ fn init_someiterator_overrides(
     );
 }
 
-/// RPython `SomeIterator.next(self)` (unaryop.py). Extracted
-/// into a free function so `list_method_extend` (unaryop.py)
+/// RPython `SomeIterator.next(self)` (`unaryop.py`). Extracted
+/// into a free function so `list_method_extend` (`unaryop.py`)
 /// can call `s_iterable.iter().next()` directly without going through
 /// the HLOperation dispatch framework — upstream also calls it as a
 /// plain method invocation on a SomeIterator value.
 fn someiterator_next(ann: &RPythonAnnotator, it: &SomeIterator) -> SomeValue {
-    let position = ann.bookkeeper.current_position_key();
-    // upstream: `if s_None.contains(self.s_container): return s_ImpossibleValue`.
+    someiterator_next_at(it, ann.bookkeeper.current_position_key())
+}
+
+/// RPython `SomeIterator.next` (`unaryop.py`). Shared by
+/// [`someiterator_next`] and builtin.py `s_iterable.iter().next()`
+/// (`builtin_list` / `builtin_zip` / `builtin_min` / `builtin_max`).
+///
+/// When `s_container` is itself a `SomeIterator`, the item is that
+/// inner iterator's `next()` so the inner variant is honored. The
+/// outer variant then applies to that item: `enumerate` wraps
+/// `(nonneg int, inner_item)`; no variant or `("reversed",)` is the
+/// inner item; any other outer variant over an iterator container is
+/// an `AnnotatorError`.
+pub(crate) fn someiterator_next_at(
+    it: &SomeIterator,
+    position: Option<super::bookkeeper::PositionKey>,
+) -> SomeValue {
+    // `SomeIterator.next`: `if s_None.contains(self.s_container): return s_ImpossibleValue`.
     if matches!(&*it.s_container, SomeValue::None_(_)) {
         return s_impossible_value();
     }
-    // upstream: `if self.variant and self.variant[0] == "enumerate": ...`.
+    if let SomeValue::Iterator(inner) = &*it.s_container {
+        let inner_item = someiterator_next_at(inner, position);
+        if it.variant.first().map(String::as_str) == Some("enumerate") {
+            return SomeValue::Tuple(SomeTuple::new(vec![
+                SomeValue::Integer(SomeInteger::new(true, false)),
+                inner_item,
+            ]));
+        }
+        if it.variant.is_empty() || (it.variant.len() == 1 && it.variant[0] == "reversed") {
+            return inner_item;
+        }
+        std::panic::panic_any(AnnotatorError::new(format!(
+            "SomeIterator.next: unsupported variant {:?} over an iterator container",
+            it.variant
+        )));
+    }
+    // `SomeIterator.next`: `if self.variant and self.variant[0] == "enumerate"`.
     if it.variant.first().map(String::as_str) == Some("enumerate") {
-        let s_item = container_getanyitem(&it.s_container, None, position.clone());
+        let s_item = container_getanyitem(&it.s_container, None, position);
         return SomeValue::Tuple(SomeTuple::new(vec![
             SomeValue::Integer(SomeInteger::new(true, false)),
             s_item,
         ]));
     }
     // `Utf8StringIterator.next` (`rutf8.py`) returns a nonneg int code
-    // point.  Must run before `container_getanyitem`, which would give
+    // point. Must run before `container_getanyitem`, which would give
     // SomeChar for a SomeString container.
     if it.variant.first().map(String::as_str) == Some("utf8") {
         return SomeValue::Integer(SomeInteger::new(true, false));
     }
-    // upstream: `if variant == ("reversed",): variant = ()`.
+    // `SomeIterator.next`: `if variant == ("reversed",): variant = ()`.
     let variant: Option<&str> = if it.variant.len() == 1 && it.variant[0] == "reversed" {
         None
     } else {
@@ -5037,6 +5069,11 @@ fn init_someinstance_overrides(
                     });
                     attrdef.s_value.clone()
                 };
+                // Recast onto intern's kind only (`unaryop.py`
+                // `SomeInstance.setattr`): the assigned SomePtr carries
+                // no nullness or constant, so the recast is the general
+                // value of that kind.
+                let s_obj = super::bookkeeper::recast_setattr_to_intern_kind(&s_value, s_obj);
                 let already_contains = s_value.contains(&s_obj);
                 if !already_contains {
                     // unaryop.py — `clsdef.generalize_attr(attr, s_obj)`.
@@ -5819,6 +5856,85 @@ mod tests {
             matches!(cls, SomeValue::Ptr(_)),
             "overlay payload is GCREF SomePtr, got {cls:?}"
         );
+    }
+
+    #[test]
+    fn consider_getattr_dictentry_value_gcref_is_pyobject_instance() {
+        // Overlay of `*mut PyObject` is GCREF (`field_row_lltype`).
+        // Leftover FieldRead dest Ref is Instance(PyObject).
+        // `SomePtr.getattr` of `value` must match that Instance so
+        // `RDict::get_slot` newtuple setattr unions with intern.
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GCREF, GcKind, LowLevelType, Ptr, SomePtr, Struct,
+        };
+
+        let ann = mk_ann();
+        ann.install_tls_bookkeeper();
+        let pyobj = "pyobject::PyObject";
+        let entry = "rordereddict_entries::Entry<StrKey,*mut pyobject::PyObject>";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(pyobj.to_string(), vec![("header".into(), "i64".into())]);
+        reg.note_declared_gc_name(pyobj);
+        reg.fields.insert(
+            "rordereddict_entries::Entry".to_string(),
+            vec![
+                ("key".to_string(), "??TypeVar#0".to_string()),
+                ("value".to_string(), "??TypeVar#1".to_string()),
+            ],
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(reg));
+
+        let item = Struct::registry_fields(
+            entry,
+            vec![
+                ("key".into(), LowLevelType::Signed),
+                ("value".into(), (*GCREF).clone()),
+            ],
+            GcKind::Raw,
+        );
+        let ptr_ty = Ptr::from_container_type(LowLevelType::Struct(Box::new(item)))
+            .expect("DICTENTRY struct yields Ptr");
+        let mut v = Variable::named("entry");
+        ann.setbinding(&mut v, SomeValue::Ptr(SomePtr::new(ptr_ty)));
+        let hl = HLOperation::new(
+            OpKind::GetAttr,
+            vec![
+                Hlvalue::Variable(v.clone()),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str("value"))),
+            ],
+        );
+        let s = hl.consider(&ann).expect("DICTENTRY.value getattr").unwrap();
+        let SomeValue::Instance(inst) = s else {
+            panic!("DICTENTRY.value getattr is Instance(PyObject), got {s:?}");
+        };
+        let name = inst
+            .classdef
+            .as_ref()
+            .expect("classed PyObject")
+            .borrow()
+            .name
+            .clone();
+        let leaf = name.rsplit("::").next().unwrap_or(&name);
+        assert_eq!(leaf, "PyObject", "got {name}");
+
+        // `RDict::mark_deleted` / `set_slot_value` setattr of that
+        // Instance onto the GCREF overlay field. `annotation_to_lltype`
+        // has no SomeInstance case; the store is the pointer word
+        // (`carray_item_struct_field_accepts` / `SomePtr.call`).
+        let mut val = Variable::named("val");
+        ann.setbinding(&mut val, SomeValue::Instance(inst));
+        let set = HLOperation::new(
+            OpKind::SetAttr,
+            vec![
+                Hlvalue::Variable(v),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str("value"))),
+                Hlvalue::Variable(val),
+            ],
+        );
+        set.consider(&ann)
+            .expect("DICTENTRY.value setattr of Instance(PyObject)");
     }
 
     #[test]
@@ -6954,7 +7070,7 @@ mod tests {
 
     #[test]
     fn consider_someiterator_next_enumerate_returns_tuple_int_item() {
-        // upstream unaryop.py:822-824 — enumerate variant yields
+        // `SomeIterator.next` (`unaryop.py`) — enumerate variant yields
         // SomeTuple((SomeInteger(nonneg=True), getanyitem(container))).
         let ann = mk_ann();
         let it = SomeIterator::new(
@@ -6973,6 +7089,102 @@ mod tests {
         assert_eq!(t.items.len(), 2);
         assert!(matches!(t.items[0], SomeValue::Integer(_)));
         assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_enumerate_of_nested_iterator_wraps_inner_item() {
+        // `SomeIterator.next` (`unaryop.py`): an enumerate iterator whose
+        // container is itself an iterator yields `(nonneg int, inner.next())`.
+        let ann = mk_ann();
+        let inner = SomeIterator::new(
+            SomeValue::Tuple(SomeTuple::new(vec![SomeValue::Integer(
+                SomeInteger::default(),
+            )])),
+            vec![],
+        );
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec!["enumerate".to_string()]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_plain_over_enumerate_of_list_returns_tuple() {
+        // A plain iterator over an enumerate iterator over a list of ints
+        // yields the inner enumerate item: Tuple(int, int).
+        let ann = mk_ann();
+        let s_list = SomeValue::List(mk_list_of(SomeValue::Integer(SomeInteger::default())));
+        let inner = SomeIterator::new(s_list, vec!["enumerate".to_string()]);
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec![]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::Integer(_)));
+    }
+
+    #[test]
+    fn consider_someiterator_next_enumerate_of_utf8_returns_tuple_int_nonneg() {
+        // enumerate over a utf8 iterator yields Tuple(int, nonneg int).
+        use super::super::model::SomeString;
+        let ann = mk_ann();
+        let utf8 = SomeIterator::new(
+            SomeValue::String(SomeString::new(false, true)),
+            vec!["utf8".to_string()],
+        );
+        let it = SomeIterator::new(SomeValue::Iterator(utf8), vec!["enumerate".to_string()]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        match &t.items[1] {
+            SomeValue::Integer(i) => assert!(i.nonneg, "utf8 next is a nonneg code point"),
+            other => panic!("expected SomeInteger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consider_someiterator_next_plain_over_dict_items_returns_key_value_tuple() {
+        // A plain iterator over a dict items iterator yields the key/value tuple.
+        let ann = mk_ann();
+        let dictdef = super::super::dictdef::DictDef::new(
+            Some(Rc::clone(&ann.bookkeeper)),
+            SomeValue::Integer(SomeInteger::default()),
+            SomeValue::String(SomeString::new(false, false)),
+            false,
+            false,
+            false,
+        );
+        let s_dict = super::super::model::SomeDict::new(dictdef);
+        let inner = SomeIterator::new(SomeValue::Dict(s_dict), vec!["items".to_string()]);
+        let it = SomeIterator::new(SomeValue::Iterator(inner), vec![]);
+        let mut v = Variable::named("it");
+        ann.setbinding(&mut v, SomeValue::Iterator(it));
+        let hl = HLOperation::new(OpKind::Next, vec![Hlvalue::Variable(v)]);
+        let r = hl.consider(&ann).unwrap().unwrap();
+        let SomeValue::Tuple(t) = r else {
+            panic!("expected SomeTuple, got {r:?}");
+        };
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(t.items[0], SomeValue::Integer(_)));
+        assert!(matches!(t.items[1], SomeValue::String(_)));
     }
 
     #[test]

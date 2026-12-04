@@ -673,6 +673,29 @@ fn lookup_typer_by_qualname(qualname: &str) -> Option<BuiltinTyperFn> {
         | "majit_gc::gc_alloc_failed_pending"
         | "gc_hook::gc_alloc_failed_pending"
         | "pyre_object::gc_hook::gc_alloc_failed_pending" => Some(rtype_gc_alloc_failed_pending),
+        "Box.into_raw" | "boxed.Box.into_raw" => Some(rtype_box_into_raw),
+        "is_possibly_shadowing"
+        | "pyre_interpreter.importing.is_possibly_shadowing"
+        | "pyre_interpreter::importing::is_possibly_shadowing" => Some(rtype_is_possibly_shadowing),
+        "sys_exc_info_code"
+        | "pyre_interpreter.function.sys_exc_info_code"
+        | "pyre_interpreter::function::sys_exc_info_code" => Some(rtype_sys_exc_info_code),
+        "sys_exc_info_direct_fn"
+        | "pyre_interpreter.function.sys_exc_info_direct_fn"
+        | "pyre_interpreter::function::sys_exc_info_direct_fn" => {
+            Some(rtype_sys_exc_info_direct_fn)
+        }
+        "dummy_family"
+        | "pyre_object.nestedscope.dummy_family"
+        | "pyre_object::nestedscope::dummy_family" => Some(rtype_dummy_family),
+        "register_w_globals_stamped_code"
+        | "pyre_interpreter.pycode.register_w_globals_stamped_code"
+        | "pyre_interpreter::pycode::register_w_globals_stamped_code" => {
+            Some(rtype_register_w_globals_stamped_code)
+        }
+        "error.pin" | "pyre_interpreter.error.pin" | "pyre_interpreter::error::<Impl>::pin" => {
+            Some(rtype_error_pin)
+        }
         _ => None,
     }
 }
@@ -1665,6 +1688,204 @@ pub(super) fn rtype_gc_alloc_failed_pending(
     )?)))
 }
 
+/// Residual `is_possibly_shadowing(origin) -> bool` (`importing.py`
+/// `_PyModule_IsPossiblyShadowing`). Body reads a process-global
+/// `SYS_PATH_0` static; looking inside lifts that path as a
+/// FunctionPath with no CallRegistry entry. `dont_look_inside`.
+pub fn rtype_is_possibly_shadowing(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        self, FuncType, functionptr_with_external_name,
+    };
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_arg = arg_repr(hop, 0)?;
+    let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
+        TyperError::message("rtype_is_possibly_shadowing: r_result missing".to_string())
+    })?;
+    let funcptr = functionptr_with_external_name(
+        FuncType {
+            args: vec![r_arg.lowleveltype().clone()],
+            result: r_result.lowleveltype().clone(),
+        },
+        "is_possibly_shadowing",
+        Some("is_possibly_shadowing".to_string()),
+    );
+    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
+    hop.exception_cannot_occur()?;
+    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
+    let mut vlist = vec![Hlvalue::Constant(v_func)];
+    vlist.extend(hop.inputargs(vec![ConvertedTo::Repr(r_arg.as_ref())])?);
+    Ok(hop.genop("direct_call", vlist, GenopResult::Repr(r_result)))
+}
+
+/// Residual `sys_exc_info_code() -> PyObjectRef` (`function.py`
+/// `space._code_of_sys_exc_info`). Signature intern is the PyObject
+/// instance (`signature.py` `annotationoftype`), not GCREF SomePtr.
+pub fn rtype_sys_exc_info_code(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        self, FuncType, functionptr_with_external_name,
+    };
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
+        TyperError::message("rtype_sys_exc_info_code: r_result missing".to_string())
+    })?;
+    let funcptr = functionptr_with_external_name(
+        FuncType {
+            args: vec![],
+            result: r_result.lowleveltype().clone(),
+        },
+        "sys_exc_info_code",
+        Some("sys_exc_info_code".to_string()),
+    );
+    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
+    hop.exception_cannot_occur()?;
+    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
+    Ok(hop.genop(
+        "direct_call",
+        vec![Hlvalue::Constant(v_func)],
+        GenopResult::Repr(r_result),
+    ))
+}
+
+/// Residual `sys_exc_info_direct_fn() -> Option<fn(&mut PyFrame) -> PyObjectRef>`
+/// (`function.py` `funccall_valuestack`). Body reads `OnceLock::get`.
+/// `dont_look_inside`.
+pub fn rtype_sys_exc_info_direct_fn(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        self, FuncType, functionptr_with_external_name,
+    };
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
+        TyperError::message("rtype_sys_exc_info_direct_fn: r_result missing".to_string())
+    })?;
+    let funcptr = functionptr_with_external_name(
+        FuncType {
+            args: vec![],
+            result: r_result.lowleveltype().clone(),
+        },
+        "sys_exc_info_direct_fn",
+        Some("sys_exc_info_direct_fn".to_string()),
+    );
+    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
+    hop.exception_cannot_occur()?;
+    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
+    Ok(hop.genop(
+        "direct_call",
+        vec![Hlvalue::Constant(v_func)],
+        GenopResult::Repr(r_result),
+    ))
+}
+
+/// Residual `dummy_family() -> *const CellFamily` (`nestedscope.py`
+/// `CellFamily` dummy). Body reads `DUMMY_FAMILY` OnceLock.
+/// `dont_look_inside`.
+pub fn rtype_dummy_family(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        self, FuncType, functionptr_with_external_name,
+    };
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_result =
+        hop.r_result.borrow().clone().ok_or_else(|| {
+            TyperError::message("rtype_dummy_family: r_result missing".to_string())
+        })?;
+    let funcptr = functionptr_with_external_name(
+        FuncType {
+            args: vec![],
+            result: r_result.lowleveltype().clone(),
+        },
+        "dummy_family",
+        Some("dummy_family".to_string()),
+    );
+    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
+    hop.exception_cannot_occur()?;
+    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
+    Ok(hop.genop(
+        "direct_call",
+        vec![Hlvalue::Constant(v_func)],
+        GenopResult::Repr(r_result),
+    ))
+}
+
+/// Residual `register_w_globals_stamped_code(obj)` (`pycode.py`
+/// `frame_stores_global`). Body reads `W_GLOBALS_STAMPED_CODES`.
+/// `dont_look_inside`. Result is Void.
+pub fn rtype_register_w_globals_stamped_code(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        self, FuncType, functionptr_with_external_name,
+    };
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_arg = arg_repr(hop, 0)?;
+    let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
+        TyperError::message("rtype_register_w_globals_stamped_code: r_result missing".to_string())
+    })?;
+    let funcptr = functionptr_with_external_name(
+        FuncType {
+            args: vec![r_arg.lowleveltype().clone()],
+            result: r_result.lowleveltype().clone(),
+        },
+        "register_w_globals_stamped_code",
+        Some("register_w_globals_stamped_code".to_string()),
+    );
+    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
+    hop.exception_cannot_occur()?;
+    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
+    let mut vlist = vec![Hlvalue::Constant(v_func)];
+    vlist.extend(hop.inputargs(vec![ConvertedTo::Repr(r_arg.as_ref())])?);
+    Ok(hop.genop("direct_call", vlist, GenopResult::Repr(r_result)))
+}
+
+/// Residual `PyError::pin(&mut self, roots) -> usize` (`error.py`
+/// / `shadowstack.py` `push_roots`). Looking inside unions intern
+/// `MutRef<PyError>` with intern `PyErrorObject` (`binaryop.py`
+/// `commonbase`). `dont_look_inside`.
+pub fn rtype_error_pin(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        self, FuncType, functionptr_with_external_name,
+    };
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let r_self = arg_repr(hop, 0)?;
+    let r_roots = arg_repr(hop, 1)?;
+    let r_result = hop
+        .r_result
+        .borrow()
+        .clone()
+        .ok_or_else(|| TyperError::message("rtype_error_pin: r_result missing".to_string()))?;
+    let funcptr = functionptr_with_external_name(
+        FuncType {
+            args: vec![
+                r_self.lowleveltype().clone(),
+                r_roots.lowleveltype().clone(),
+            ],
+            result: r_result.lowleveltype().clone(),
+        },
+        "error.pin",
+        Some("error.pin".to_string()),
+    );
+    let funcptr_lltype = LowLevelType::Ptr(Box::new(lltype::typeOf(&funcptr)));
+    hop.exception_cannot_occur()?;
+    let v_func = HighLevelOp::inputconst(&funcptr_lltype, &ConstValue::LLPtr(Box::new(funcptr)))?;
+    let mut vlist = vec![Hlvalue::Constant(v_func)];
+    vlist.extend(hop.inputargs(vec![
+        ConvertedTo::Repr(r_self.as_ref()),
+        ConvertedTo::Repr(r_roots.as_ref()),
+    ])?);
+    Ok(hop.genop("direct_call", vlist, GenopResult::Repr(r_result)))
+}
+
 /// RPython `rlib/nonconst.py specialize_call`
 /// `EntryNonConstant.specialize_call(self, hop)`:
 ///
@@ -2263,6 +2484,19 @@ pub(super) fn rtype_add_memory_pressure(
         args,
         GenopResult::LLType(LowLevelType::Void),
     ))
+}
+
+/// `Box::into_raw(b: Box<T>) -> *mut T`. The annotator already returned
+/// the payload instance (`box_into_raw`); rtype is identity of that
+/// instance (`lltype.malloc` flavor='raw' of a classed T).
+pub fn rtype_box_into_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    let r_result =
+        hop.r_result.borrow().clone().ok_or_else(|| {
+            TyperError::message("rtype_box_into_raw: r_result missing".to_string())
+        })?;
+    hop.exception_cannot_occur()?;
+    let vlist = hop.inputargs(vec![ConvertedTo::Repr(r_result.as_ref())])?;
+    Ok(vlist.into_iter().next())
 }
 
 /// `@typer_for(pyre_object.lltype.malloc_raw)` — residual external
@@ -6040,6 +6274,18 @@ mod tests {
     fn gc_alloc_failed_pending_rtypes_to_constant_false() {
         assert!(lookup_typer_by_qualname("gc_alloc_failed_pending").is_some());
         assert!(lookup_typer_by_qualname("pyre_object.gc_hook.gc_alloc_failed_pending").is_some());
+    }
+
+    #[test]
+    fn lookup_typer_by_qualname_resolves_box_into_raw() {
+        assert!(lookup_typer_by_qualname("Box.into_raw").is_some());
+        assert!(lookup_typer_by_qualname("boxed.Box.into_raw").is_some());
+        assert!(lookup_typer_by_qualname("is_possibly_shadowing").is_some());
+        assert!(lookup_typer_by_qualname("sys_exc_info_code").is_some());
+        assert!(lookup_typer_by_qualname("sys_exc_info_direct_fn").is_some());
+        assert!(lookup_typer_by_qualname("dummy_family").is_some());
+        assert!(lookup_typer_by_qualname("register_w_globals_stamped_code").is_some());
+        assert!(lookup_typer_by_qualname("error.pin").is_some());
     }
 
     fn dummy_hop() -> HighLevelOp {

@@ -698,17 +698,26 @@ fn slice_index_segments_match(segments: &[String]) -> bool {
     // A trait-impl identity segment is stripped so
     // `["vec","Vec","<impl Index<…>>","index"]` is the same owner/leaf
     // (`rlist.py` `AbstractBaseListRepr.rtype_getslice`).
-    if vec_inherent_index_from_leafs(&segs, "index") {
+    if vec_inherent_index_from_leafs(&segs, "index")
+        || vec_inherent_index_from_leafs(&segs, "index_mut")
+    {
         return true;
     }
     let n = segs.len();
-    if n < 4 || segs.first() != Some(&"core") {
+    let leaf_ok = segs.last() == Some(&"index") || segs.last() == Some(&"index_mut");
+    if !leaf_ok || n < 3 {
         return false;
     }
-    let slice_impl =
-        n >= 5 && segs[n - 4] == "slice" && segs[n - 3] == "index" && segs[n - 2] == "<Impl>";
+    // `core::slice::index::<Impl>::index` (n >= 5 with the `core` prefix).
+    let slice_trait_impl =
+        n >= 4 && segs[n - 4] == "slice" && segs[n - 3] == "index" && segs[n - 2] == "<Impl>";
+    // Inherent `[T]::index` / `index_mut`, with or without `core`
+    // (`core_array_index_segments` / `translate_op` VecIndex). A
+    // RangeFrom consumer of `index_mut` (`debugdata[k..]`) is
+    // `rtype_getslice` (`rlist.py` `AbstractBaseListRepr.rtype_getslice`).
+    let slice_inherent = segs[n - 3] == "slice" && segs[n - 2] == "<Impl>";
     let array_impl = segs[n - 3] == "array" && segs[n - 2] == "<Impl>";
-    segs[n - 1] == "index" && (slice_impl || array_impl)
+    slice_trait_impl || slice_inherent || array_impl
 }
 
 /// Inherent `Vec::index` (not `index_mut`). Accepts the impl-owner residual
@@ -2252,6 +2261,103 @@ mod tests {
         };
         let rewritten = rewire_slice_index_rangefrom_sites(&mut g, &[site]);
         assert_eq!(rewritten, 1, "the slice::index RangeFrom site is rewritten");
+
+        // The residual `slice::index` call, the RangeFrom ctor, and the
+        // `start` FieldWrite are all gone.
+        let has_index = g
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.operations)
+            .any(|op| is_slice_range_index_call(&op.kind));
+        assert!(!has_index, "residual slice::index call removed");
+        let has_ctor = g.blocks.iter().flat_map(|blk| &blk.operations).any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { .. },
+                    ..
+                }
+            )
+        });
+        assert!(!has_ctor, "RangeFrom ctor removed");
+        let has_start_write = g.blocks.iter().flat_map(|blk| &blk.operations).any(
+            |op| matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "start"),
+        );
+        assert!(!has_start_write, "start FieldWrite removed");
+
+        // A single marker with (slice, k) is emitted. The adapter adds the
+        // constant None only after annotation, so an unrelated phaseA failure
+        // cannot leak an unwired getslice into the legacy walker.
+        let marker_ops: Vec<_> = g
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments == &["__getslice_rangefrom".to_string()]
+                )
+            })
+            .collect();
+        assert_eq!(marker_ops.len(), 1, "exactly one RangeFrom marker");
+        let OpKind::Call { args, .. } = &marker_ops[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(args.len(), 2, "marker has [slice, start]");
+        assert_eq!(args[0], slice, "arg0 = slice receiver");
+        assert_eq!(args[1], k, "arg1 = const start k");
+    }
+
+    #[test]
+    fn rewrite_lifts_rangefrom_array_index_mut_to_getslice() {
+        let mut g = FunctionGraph::new("test_array_index_mut");
+        let a = g.startblock;
+        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let k = g.push_op_var(a, OpKind::ConstInt(8), true).unwrap();
+        let range = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: rangefrom_ctor_target(),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("core::ops::range::RangeFrom".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(a).operations.push(SpaceOperation {
+            result: None,
+            kind: start_field_write(&range, &k),
+        });
+        let sub = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec!["array".into(), "<Impl>".into(), "index_mut".into()],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: crate::model::call_args(vec![slice.clone(), range.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![sub.clone()]);
+
+        let site = SliceIndexRangeFromSite {
+            range_result: range.clone(),
+            start: k.clone(),
+        };
+        let rewritten = rewire_slice_index_rangefrom_sites(&mut g, &[site]);
+        assert_eq!(rewritten, 1, "array index_mut RangeFrom site is rewritten");
 
         // The residual `slice::index` call, the RangeFrom ctor, and the
         // `start` FieldWrite are all gone.

@@ -1446,9 +1446,15 @@ impl<'a> Lowering<'a> {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        // `size_of` / `align_of` return `usize`. Fold as
+                        // `ConstUInt` so `SomePtr.call` of
+                        // `try_gc_alloc_collecting_rooted` sees Unsigned
+                        // (`lltype.py` `_func` arg equality /
+                        // `bookkeeper.py` `immutablevalue` of `r_uint`).
+                        let size_u = u64::try_from(size).unwrap_or(size as u64);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
-                            kind: OpKind::ConstUInt(size),
+                            kind: OpKind::ConstUInt(size_u),
                         });
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                         let target_bb = self.block_id[target];
@@ -10754,7 +10760,8 @@ impl<'a> Lowering<'a> {
         // and the impl-path split), so `FunctionDesc.cachedgraph` is its
         // specialized graph.
         if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
-            && impl_method_owner_for_fundecl(self.llbc, fd).is_none()
+            && (impl_method_owner_for_fundecl(self.llbc, fd).is_none()
+                || fun_decl_is_translator_residual(self.llbc, fd))
         {
             return None;
         }

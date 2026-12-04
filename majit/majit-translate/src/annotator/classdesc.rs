@@ -1028,6 +1028,10 @@ pub struct Attribute {
     /// identity.  `IndexSet`: these positions drive `reflowfromposition`
     /// order during the fixpoint; upstream is a Python dict/set.
     pub(crate) read_locations: IndexSet<PositionKey>,
+    /// Exact `SomeValue` `FORCE_ATTRIBUTES_INTO_CLASSES` wrote
+    /// (`classdesc.py` `_init_classdef`). `s_value` later diverges
+    /// through `ClassDef.generalize_attr` / `add_source_for_attribute`.
+    pub(crate) force_shell: Option<SomeValue>,
 }
 
 impl Attribute {
@@ -1044,7 +1048,15 @@ impl Attribute {
             readonly: true,
             attr_allowed: true,
             read_locations: IndexSet::new(),
+            force_shell: None,
         }
+    }
+
+    /// True when `s_value` is still the shell FORCE wrote
+    /// (`classdesc.py` `_init_classdef`). An integer annotation alone
+    /// is not that shell.
+    pub(crate) fn holds_force_shell(&self) -> bool {
+        self.force_shell.as_ref() == Some(&self.s_value)
     }
 
     /// RPython `Attribute.add_constant_source(self, classdef, source)`
@@ -1830,6 +1842,7 @@ impl ClassDesc {
                     ))
                 })?;
                 attr.modified(Some(&classdef))?;
+                attr.force_shell = Some(s_value.clone());
             }
         }
 

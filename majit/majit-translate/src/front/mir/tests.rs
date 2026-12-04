@@ -48624,7 +48624,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     ann.bookkeeper.note_prebuilt_ptr_field(CACHE, "base", CACHE);
     ann.bookkeeper
         .note_prebuilt_ptr_field(INSTANCE, "holder", HOLDER);
-    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &registry)
+    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
         .expect("populate CallRegistry");
     let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
     let DualGateOutcome::Match {
@@ -76122,7 +76122,7 @@ fn oparg_arg_get_identity_body_copies_the_oparg_argument() {
     .expect("Arg::get identity body");
     assert_eq!(body.locals.arg_count, 2);
     assert_eq!(body.locals.locals.len(), 3);
-    let kind = body.body[0].statements[0].kind_value();
+    let kind = body.body()[0].statements[0].kind_value();
     let src = kind
         .pointer("/Assign/1/Use/0/Read/kind/Local")
         .and_then(serde_json::Value::as_u64);
