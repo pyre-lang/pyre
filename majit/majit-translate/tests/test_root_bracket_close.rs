@@ -33,7 +33,7 @@
 mod common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, interpreter_llbc, load_llbc, module_llbc,
+    INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, interpreter_llbc, load_llbc, module_llbc,
     object_llbc, object_root_stack_touching_paths, shared_context, with_llbc_link_read,
     with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
 };
@@ -275,10 +275,6 @@ fn close_takes_the_guard_word_as_int() {
 /// identity can fire (`tyref_transparent_inner_value_type`).
 #[test]
 fn published_wrapper_on_jit_artefact_keeps_scalar_word_field() {
-    const JIT_LLBC: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../build/llbc/pyre-jit.ullbc"
-    );
     if !std::path::Path::new(OBJECT_LLBC).is_file() || !std::path::Path::new(JIT_LLBC).is_file() {
         return;
     }
@@ -323,15 +319,25 @@ fn published_wrapper_on_jit_artefact_keeps_scalar_word_field() {
         td.is_repr_transparent(),
         "jit wrapper keeps repr(transparent); fields={fields:?}"
     );
-    let marker = fields
+    // The importer can already name PhantomData, in which case publishing
+    // remaps the portable Path onto its local def id. Re-harvest to check
+    // the resolved identity rather than requiring one particular encoding.
+    let published = harvest_published_structs(&jit);
+    let wrapper = published
         .iter()
-        .find(|(name, _)| name.as_deref() == Some("_not_send"));
-    let Some((_, ty)) = marker else {
+        .find(|row| row.path.ends_with("::RootScope"))
+        .expect("published wrapper remains a struct");
+    let marker = wrapper
+        .fields
+        .iter()
+        .find(|field| field.name.as_deref() == Some("_not_send"));
+    let Some(marker) = marker else {
         panic!("published wrapper has no marker field; fields={fields:?}");
     };
+    let ty = marker.ty.to_string();
     assert!(
         ty.contains("PhantomData") && ty.contains("Path"),
-        "jit published marker stays Path-form PhantomData; fields={fields:?}"
+        "jit published marker resolves to PhantomData; marker={ty}, fields={fields:?}"
     );
 }
 
