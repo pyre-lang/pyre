@@ -689,7 +689,7 @@ pub unsafe fn map_is_devolved(map: MapRef) -> bool {
 /// terminator is `DevolvedDictTerminator` (its dict probe is
 /// `space.finditem_str` and can run `__eq__`), or the slot is unboxed
 /// (`PlainAttribute._direct_read` would box a new object). `Some` null is
-/// `_find_map_attr` missing the name. `Some` other is the boxed slot from
+/// `find_map_attr` missing the name. `Some` other is the boxed slot from
 /// `_prim_direct_read`, with no migrate-to-boxed write.
 ///
 /// # Safety
@@ -710,7 +710,7 @@ pub unsafe fn mapdict_boxed_dict_attr(obj: PyObjectRef, name: &Wtf8) -> Option<P
     if map.is_null() || unsafe { map_is_devolved(map) } {
         return None;
     }
-    let Some(attr) = (unsafe { find_map_attr_chain(map, name, DICT) }) else {
+    let Some(attr) = (unsafe { find_map_attr(map, name, DICT) }) else {
         return Some(pyre_object::PY_NULL);
     };
     let plain = unsafe { (*attr).as_plain() };
@@ -1315,40 +1315,15 @@ pub fn clear_map_attr_cache() {
     MAP_ATTR_CACHE.lock().clear();
 }
 
-/// `objectmodel.compute_hash(name)` for a (utf8-encoded) str (mapdict.py).
-///
-/// This ports the `fnv` mode of `compute_hash` — `objectmodel._hash_string`,
-/// the modified-FNV string hash (`rpython/rlib/objectmodel.py`). `compute_hash`
-/// is specialized through an overridable ll hash function
-/// (`get_ll_hash_function`), and the production default selected by
-/// `ChoiceOption("hash", ["fnv", "siphash24"], default="siphash24")`
-/// (`pypy/config/pypyoption.py:186`) is siphash24, not this — so this is a
-/// PRE-EXISTING-ADAPTATION choosing the deterministic `fnv` mode. It only
-/// affects `MapAttrCache` bucket distribution — `find_map_attr` always rechecks
-/// name+attrkind, so a divergent hash causes at most a cache miss, never a
-/// wrong result.
-fn compute_name_hash(name: &Wtf8) -> i64 {
-    let s = name.as_bytes();
-    let length = s.len();
-    if length == 0 {
-        return -1;
-    }
-    let mut x: i64 = (s[0] as i64) << 7;
-    for &b in s {
-        x = 1000003i64.wrapping_mul(x) ^ (b as i64);
-    }
-    x ^= length as i64;
-    x
-}
-
-/// mapdict.py `AbstractAttribute.find_map_attr` with the method cache
-/// always enabled — fuses the dispatcher (mapdict.py) and
-/// `_find_map_attr_cache` (mapdict.py, `@jit.dont_look_inside`). The
-/// uncached walk is `find_map_attr_chain` (`_find_map_attr`); the JIT calls
-/// that directly rather than tracing this cache path.
+/// mapdict.py `AbstractAttribute.find_map_attr` (`@jit.elidable`): the
+/// `MapAttrCache` probe in front of the uncached chain walk
+/// `find_map_attr_chain` (`_find_map_attr`). The answer depends only on
+/// `(self, name, attrkind)` because a map's `back` chain never changes, so a
+/// call with constant arguments folds.
 ///
 /// # Safety
 /// `self_node` and its `back` chain must point to live map nodes.
+#[majit_macros::elidable]
 pub unsafe fn find_map_attr(self_node: MapRef, name: &Wtf8, attrkind: u16) -> Option<MapRef> {
     const SHIFT2: u32 = u64::BITS - METHODCACHESIZEEXP;
     const SHIFT1: u32 = SHIFT2 - 5;
@@ -1358,10 +1333,12 @@ pub unsafe fn find_map_attr(self_node: MapRef, name: &Wtf8, attrkind: u16) -> Op
     // (`typeobject.py _pure_lookup_where_with_method_cache` note);
     // `walk_map_attr_cache` keeps the stored slots forwarded.
     let attrs_as_int = self_node as usize as i64;
-    // unrolled hash computation for the 2-tuple (name, attrkind) (mapdict.py:90-95)
+    // unrolled hash computation for the 2-tuple (name, attrkind)
     let c1: i64 = 0x34_5678;
     let c2: i64 = 1_000_003;
-    let hash_name = compute_name_hash(name);
+    // `objectmodel.compute_hash(name)`: the rstr `_ll_strhash` digest, built
+    // in this translation's `fnv` hash mode like every other rstr hash.
+    let hash_name = pyre_object::lowlevel_string::ll_strhash_bytes(name.as_bytes()) as i64;
     let hash_selector = c2.wrapping_mul(c2.wrapping_mul(c1) ^ hash_name) ^ (attrkind as i64);
     let product = attrs_as_int.wrapping_mul(hash_selector) as u64;
     let attr_hash = ((product ^ (product << SHIFT1)) >> SHIFT2) as usize;
@@ -1380,10 +1357,8 @@ pub unsafe fn find_map_attr(self_node: MapRef, name: &Wtf8, attrkind: u16) -> Op
     }
     let attr = unsafe { find_map_attr_chain(self_node, name, attrkind) };
     // Populate the cache, gated on `space._side_effects_ok()`
-    // (mapdict.py:110). `_side_effects_ok` returns True except under reverse
-    // debugging (not ported); the JIT does not trace this write because the
-    // cache path is `@jit.dont_look_inside` and the JIT calls
-    // `find_map_attr_chain` directly.
+    // (`find_map_attr`). `_side_effects_ok` returns True except under reverse
+    // debugging (not ported).
     if crate::baseobjspace::side_effects_ok() {
         cache.attrs[attr_hash] = self_node;
         if !name_matches {
@@ -5728,10 +5703,13 @@ unsafe fn holder_pick_attr(
     pyre_object::gc_roots::shadow_stack_get(new_attr_slot) as MapRef
 }
 
-/// mapdict.py `AbstractAttribute._get_new_attr`.
+/// mapdict.py `AbstractAttribute._get_new_attr` (`@jit.elidable`): the
+/// holder for `(name, attrkind)` is created once per map node and then
+/// always returned, so a call with constant arguments folds.
 ///
 /// # Safety
 /// `self_node` must point to a live map node.
+#[majit_macros::elidable]
 unsafe fn get_new_attr(
     self_node: MapRef,
     name: &Wtf8,
@@ -5780,10 +5758,12 @@ unsafe fn get_new_attr(
     holder
 }
 
-/// mapdict.py `AbstractAttribute._find_branch_to_move_into`.
+/// mapdict.py `AbstractAttribute._find_branch_to_move_into`
+/// (`@jit.elidable`).
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
+#[majit_macros::elidable]
 unsafe fn find_branch_to_move_into(
     self_node: MapRef,
     name: &Wtf8,

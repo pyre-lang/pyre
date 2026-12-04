@@ -32,7 +32,7 @@
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::celldict::StrKey;
-use crate::lowlevel_string::{hash_string_bytes, ll_strhash};
+use crate::lowlevel_string::{ll_strhash, ll_strhash_bytes};
 use crate::rdict::{self, RDict, RDictProbe};
 use crate::unicodeobject::Utf8Str;
 use crate::weakref::Weakref;
@@ -267,16 +267,6 @@ fn dead_wref() -> *mut Weakref {
         Ok(_) => created,
         Err(winner) => winner,
     }
-}
-
-/// `_ll_strhash` digest of `chars` without a STR: zero becomes the rstr
-/// sentinel so it matches a stored `STR.hash`.
-fn hash_chars(bytes: &[u8]) -> isize {
-    let mut x = hash_string_bytes(bytes);
-    if x == 0 {
-        x = 29872897;
-    }
-    x
 }
 
 /// `ll_streq` of a stored STR key against borrowed `chars`.
@@ -613,7 +603,7 @@ impl WeakDict<StrKey> {
     /// `ll_get` whose key is borrowed `chars` rather than a STR probe.
     #[majit_macros::dont_look_inside]
     pub fn ll_get_chars(&self, bytes: &[u8]) -> Option<crate::pyobject::PyObjectRef> {
-        let hash = hash_chars(bytes);
+        let hash = ll_strhash_bytes(bytes);
         let i = ll_dict_lookup_chars(self, bytes, hash) & (HIGHEST_BIT - 1);
         self.ll_get_at(i)
     }
@@ -621,7 +611,7 @@ impl WeakDict<StrKey> {
     /// Convert_const intern lookup keyed by borrowed `chars`.
     #[majit_macros::dont_look_inside]
     pub fn ll_get_chars_prebuilt(&self, bytes: &[u8]) -> Option<crate::pyobject::PyObjectRef> {
-        let hash = hash_chars(bytes);
+        let hash = ll_strhash_bytes(bytes);
         let i = ll_dict_lookup_chars(self, bytes, hash) & (HIGHEST_BIT - 1);
         if !valueref_is_prebuilt(unsafe { (*entry(self.entries, i)).value }) {
             return None;
@@ -786,6 +776,7 @@ impl<K: WeakDictKey> WeakDict<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lowlevel_string::hash_string_bytes;
     use crate::rdict::ll_dict_lookup;
 
     fn str_key(bytes: &[u8]) -> StrKey {

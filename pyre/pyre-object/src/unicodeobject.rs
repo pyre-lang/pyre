@@ -1484,6 +1484,24 @@ pub unsafe fn w_str_set_hash(obj: PyObjectRef, hash: i64) {
     unsafe { hash_slot(obj) }.store(hash, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `LLHelpers._ll_strhash` (`rstr.py`) for a `W_UnicodeObject`: digest the
+/// value and store it in the memo. Answers zero, and stores nothing, when no
+/// str-hash hook is installed.
+///
+/// No JIT decorator: [`w_str_hash_memoized`] residualizes this as the miss
+/// operand of `jit.conditional_call_elidable`, and that op does not look
+/// inside its function argument.
+///
+/// # Safety
+/// `obj` must be a `W_UnicodeObject`.
+unsafe fn w_str_compute_hash(obj: PyObjectRef) -> i64 {
+    let Some(hash) = crate::dict_eq_hook::try_hash_str(unsafe { w_str_storage(obj) }) else {
+        return 0;
+    };
+    unsafe { w_str_set_hash(obj, hash) };
+    hash
+}
+
 /// Read the memo, and compute the digest only while the slot still reads
 /// zero.  `rstr.py`'s `ll_strhash` is the same shape:
 ///
@@ -1496,11 +1514,8 @@ pub unsafe fn w_str_set_hash(obj: PyObjectRef, hash: i64) {
 ///         return 0
 /// ```
 ///
-/// The branch here is an ordinary one; upstream spells it as
-/// `jit.conditional_call_elidable`, which pyre has no equivalent of yet, so
-/// the JIT sees a plain memo read and call rather than the elidable
-/// conditional.  See [`w_str_set_hash`] for why the value written differs
-/// from `_ll_strhash`'s.
+/// A miss residualizes [`w_str_compute_hash`]. See [`w_str_set_hash`] for why
+/// the value written differs from `_ll_strhash`'s.
 ///
 /// The digest is the one [`crate::dict_eq_hook::try_hash_str`] produces, so a
 /// key hashed here lands in the bucket an rstr `STR` probe would have
@@ -1511,14 +1526,7 @@ pub unsafe fn w_str_set_hash(obj: PyObjectRef, hash: i64) {
 /// `obj` must be a `W_UnicodeObject`.
 pub unsafe fn w_str_hash_memoized(obj: PyObjectRef) -> i64 {
     let cached = unsafe { w_str_get_hash(obj) };
-    if cached != 0 {
-        return cached;
-    }
-    let Some(hash) = crate::dict_eq_hook::try_hash_str(unsafe { w_str_storage(obj) }) else {
-        return 0;
-    };
-    unsafe { w_str_set_hash(obj, hash) };
-    hash
+    majit_rlib::jit::conditional_call_elidable1(cached, w_str_compute_hash, obj)
 }
 
 /// Borrow a known W_UnicodeObject as `&str`, or `None` when it carries a lone

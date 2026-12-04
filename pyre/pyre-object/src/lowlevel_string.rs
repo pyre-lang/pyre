@@ -929,34 +929,34 @@ fn str_hash_slot<'a>(s: *mut crate::unicodeobject::Utf8Str) -> &'a std::sync::at
     unsafe { std::sync::atomic::AtomicIsize::from_ptr(std::ptr::addr_of_mut!((*s).hash)) }
 }
 
+/// `_ll_strhash` digest of a byte string that has no STR: `_hash_string`,
+/// then the zero substitute, so it equals `objectmodel.compute_hash` of an
+/// rstr holding the same bytes.
+pub fn ll_strhash_bytes(bytes: &[u8]) -> isize {
+    let x = hash_string_bytes(bytes);
+    if x == 0 { 29872897 } else { x }
+}
+
 /// `LLHelpers._ll_strhash` (`rstr.py`). Zero is the uncomputed memo, so a
 /// real zero digest becomes `29872897` and is stored in `STR.hash`.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
 fn _ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
     let bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
-    let mut x = hash_string_bytes(bytes);
-    if x == 0 {
-        x = 29872897;
-    }
+    let x = ll_strhash_bytes(bytes);
     str_hash_slot(s).store(x, std::sync::atomic::Ordering::Relaxed);
     x
 }
 
 /// `LLHelpers.ll_strhash` (`rstr.py`). Null STR hashes as 0; a live STR
-/// answers `s.hash` while it is already memoized.
-///
-/// Upstream is `jit.conditional_call_elidable(s.hash, _ll_strhash, s)`.
-/// This crate has no equivalent annotation on ordinary helpers.
+/// answers `s.hash` through `jit.conditional_call_elidable(s.hash,
+/// _ll_strhash, s)`, which calls `_ll_strhash` only while the memo reads 0.
 pub fn ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
     if s.is_null() {
         return 0;
     }
     let cached = str_hash_slot(s).load(std::sync::atomic::Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-    _ll_strhash(s)
+    majit_rlib::jit::conditional_call_elidable1(cached, _ll_strhash, s)
 }
 
 /// `Repr.rtype_str` for a rust-heap `String` (`{cap, ptr, len}`).
