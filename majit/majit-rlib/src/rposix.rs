@@ -4217,8 +4217,20 @@ mod tests {
         );
         assert!(unsafe { c_kill(pid, -1) } < 0);
         assert_eq!(get_saved_errno(), libc::EINVAL);
+        // `rposix.py getgroups` propagates a failing size query. Compare
+        // with the same libc entry point: Darwin's unlimited variant can
+        // fail even when its legacy `getgroups` symbol succeeds.
+        unsafe extern "C" {
+            #[cfg_attr(target_vendor = "apple", link_name = "getgroups$DARWIN_EXTSN")]
+            fn getgroups(size: libc::c_int, groups: *mut GID_T) -> libc::c_int;
+        }
+        let expected = unsafe { getgroups(0, std::ptr::null_mut()) };
+        let expected_errno = unsafe { _get_errno() };
         let n = unsafe { c_getgroups(0, std::ptr::null_mut()) };
-        assert!(n >= 0, "c_getgroups errno {}", get_saved_errno());
+        assert_eq!(n, expected);
+        if n < 0 {
+            assert_eq!(get_saved_errno(), expected_errno);
+        }
         assert!(unsafe { c_setgroups(usize::MAX, std::ptr::null()) } < 0);
         let saved = get_saved_errno();
         assert!(
