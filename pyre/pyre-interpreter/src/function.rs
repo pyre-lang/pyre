@@ -4071,12 +4071,13 @@ pub unsafe fn descr_method_hash(obj: PyObjectRef) -> Result<i64, crate::PyError>
     let function = unsafe { pyre_object::w_method_get_func(obj) };
     let instance = unsafe { pyre_object::w_method_get_self(obj) };
     let _roots = pyre_object::gc_roots::push_roots();
-    let function_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(function);
-    let x = pyre_object::gc_hook::gc_id(instance as usize) as i64;
-    let y =
-        crate::baseobjspace::hash_w_strict(pyre_object::gc_roots::shadow_stack_get(function_slot))?;
-    let value = x ^ y;
+    let pair = pyre_object::gc_roots::pin_roots(&[function, instance]);
+    let function_hash =
+        crate::baseobjspace::hash_w_strict(pyre_object::gc_roots::shadow_stack_get(pair))?;
+    let instance_id =
+        pyre_object::gc_hook::gc_id(pyre_object::gc_roots::shadow_stack_get(pair + 1) as usize)
+            as i64;
+    let value = function_hash ^ instance_id;
     Ok(if value == -1 { -2 } else { value })
 }
 
