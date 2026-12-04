@@ -1985,6 +1985,7 @@ fn blackhole_level_starts(
     in_flight_callee_may_raise: bool,
 ) -> Option<Vec<usize>> {
     let code = &frame.jitcode.code;
+    let jitcode = frame.jitcode.as_ref();
     blackhole_scan_root_pcs(frame)
         .into_iter()
         .map(|start| {
@@ -3060,12 +3061,11 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
     );
     {
         let session = ctx.session.borrow();
-        for (index, parent) in session
-            .framestack
-            .iter()
-            .flat_map(|inline| inline.parents.iter())
-            .enumerate()
-        {
+        // `capture_resumedata` numbers each framestack `MIFrame` once.
+        // Flattening every `InlineFrame.parents` lists a parked helper twice
+        // (`framestack_resume_parent_frames`).
+        let parents = super::resume_snapshot::framestack_resume_parent_frames(&session.framestack);
+        for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 latchdbg!("origin={origin} enclosing index={index}");
                 return None;
@@ -3263,12 +3263,10 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
     let mut banks = Vec::new();
     {
         let session = ctx.session.borrow();
-        for (index, parent) in session
-            .framestack
-            .iter()
-            .flat_map(|inline| inline.parents.iter())
-            .enumerate()
-        {
+        // Same numbering as `build_multi_frame_miframe`: one `MIFrame` per
+        // live `WalkFrameState`, not one per stored parent list.
+        let parents = super::resume_snapshot::framestack_resume_parent_frames(&session.framestack);
+        for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 latchdbg!("origin={origin} enclosing index={index}");
                 return false;
@@ -3551,12 +3549,13 @@ fn build_multi_frame_miframe<Sym: WalkSym>(
         frames.push(portal.miframe);
         banks.push(portal.banks);
     } else {
-        for (index, parent) in session
-            .framestack
-            .iter()
-            .flat_map(|inline| inline.parents.iter())
-            .enumerate()
-        {
+        // `opencoder.py` `capture_resumedata` / `_ensure_parent_resumedata`
+        // numbers each `MIFrame` once. Helper levels store the immediate
+        // caller, and a helper-reached portal stores that chain again
+        // (`recursive_portal_inline_parents`). Identity is the live
+        // `WalkFrameState` Rc (`framestack_resume_parent_frames`).
+        let parents = super::resume_snapshot::framestack_resume_parent_frames(&session.framestack);
+        for (index, parent) in parents.iter().enumerate() {
             let Some(handoff) = build_parent_miframe(ctx, parent, origin, index) else {
                 return None;
             };

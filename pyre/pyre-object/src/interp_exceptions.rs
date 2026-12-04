@@ -1461,6 +1461,8 @@ fn allocate_exception(
     }
 }
 
+/// Residual `ExcKind` is the tag word (`tyref_to_value_type`).
+/// `FieldlessEnumArg` rebuilds it in the trampoline.
 #[majit_macros::dont_look_inside(word_enums(ExcKind))]
 fn w_exception_new_empty_impl(kind: ExcKind, immortal: bool) -> PyObjectRef {
     allocate_exception(kind, canonical_exc_class(kind), immortal, false, None)
@@ -1596,6 +1598,12 @@ pub fn is_canonical_exc_class(cls: PyObjectRef) -> bool {
 /// graph (`rpython/annotator/builtin.py` `builtin_range`).  The exclusive
 /// `0..MAX + 1` is `range(MAX + 1)`; an inclusive `..=` has no `range()`
 /// counterpart and leaves `RangeInclusive::next` unregistered.
+// `policy.py JitPolicy.look_inside_graph` requires unroll_safe for a
+// helper with a loop. This bounded scan of builtin class discriminants must
+// remain visible when OperationError.setup's carrier is constructed; otherwise
+// its unbound residual blocks the entire int.__new__ descent, even when the
+// MemoryError arm is not taken.
+#[majit_macros::unroll_safe]
 pub fn kind_of_canonical_exc_class(cls: PyObjectRef) -> Option<ExcKind> {
     if cls.is_null() {
         return None;
@@ -1836,45 +1844,6 @@ pub fn rlist_new(items: Vec<PyObjectRef>) -> PyObjectRef {
     // Fill from the pinned slots, not a Vec snapshot — the block malloc
     // can collect.
     unsafe { crate::object_array::alloc_tuple_items_block_gc(items_base, n) as PyObjectRef }
-}
-
-/// [`rlist_new`] for the residual-call ABI: the vec is one Int word, the
-/// address of its `{ptr, len, cap}` header (`rrustvec.rs` `RustVecRepr`).
-/// Arguments and the result are descr words (`'r'`/`'i'` → i64;
-/// `descr.py` `CallDescr.create_call_stub`, `callbuilder.py` `emit_raw_call`).
-/// Conversion matches `helper_arg_from_i64` / `helper_return_to_i64` on the
-/// macro trampoline (`emit_helper_fnaddr_registration`). The graph moves that
-/// header into the residual (`w_exception_args_new`: `int_copy`,
-/// `residual_call_ir_r`, `live`, `ref_return` — no drop), so `ptr::read`
-/// takes ownership once.
-pub extern "C" fn rlist_new_jit_abi(items_header: i64) -> i64 {
-    let items = unsafe { std::ptr::read(items_header as usize as *const Vec<PyObjectRef>) };
-    rlist_new(items) as i64
-}
-
-// The traced call names `rlist_new`. `Vec<PyObjectRef>` is not a residual
-// argument word, so publish the word-returning entry under that path.
-#[cfg(not(target_arch = "wasm32"))]
-#[majit_ir::linkme::distributed_slice(majit_ir::helper_fnaddr::HELPER_FNADDRS)]
-#[linkme(crate = majit_ir::linkme)]
-#[allow(non_upper_case_globals)]
-static RLIST_NEW_JIT_ABI: majit_ir::helper_fnaddr::HelperFnAddr =
-    majit_ir::helper_fnaddr::HelperFnAddr::new(
-        "pyre_object::interp_exceptions::rlist_new",
-        rlist_new_jit_abi as *const (),
-        1,
-        "w>w",
-    );
-
-#[cfg(target_arch = "wasm32")]
-#[ctor::ctor(unsafe)]
-fn register_rlist_new_jit_abi() {
-    majit_ir::helper_fnaddr::register(
-        "pyre_object::interp_exceptions::rlist_new",
-        rlist_new_jit_abi as *const (),
-        1,
-        "w>w",
-    );
 }
 
 /// `ll_fixed_length` — `len` of the item array.
@@ -3792,17 +3761,17 @@ mod tests {
     #[test]
     fn residual_exception_and_rlist_entries_are_published() {
         let mut impl_row = None;
-        let mut rlist_row = None;
+        let mut rlist_rows = Vec::new();
         majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
             if desc.path == "pyre_object::interp_exceptions::w_exception_new_empty_impl" {
                 impl_row = Some((desc.get() != 0, desc.arity, desc.abi));
             }
             if desc.path == "pyre_object::interp_exceptions::rlist_new" {
-                rlist_row = Some((desc.get() != 0, desc.arity, desc.abi));
+                rlist_rows.push((desc.get() != 0, desc.arity, desc.abi));
             }
         });
         assert_eq!(impl_row, Some((true, 2, "ww>w")));
-        assert_eq!(rlist_row, Some((true, 1, "w>w")));
+        assert_eq!(rlist_rows, vec![(true, 1, "w>w")]);
     }
 
     #[test]

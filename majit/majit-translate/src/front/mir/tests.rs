@@ -3659,10 +3659,11 @@ fn vec_extend_retargets_only_concrete_vec_sources() {
 /// `callable_w` — `lookup_in_type(t, "__call__").is_some()`.  The
 /// receiver is an owned `Option<PyObjectRef>` that Rust auto-refs to
 /// `&Option` at the call, so the receiver type arrives as `Ref(Option)`;
-/// the `_ref` guard + `tyref_ref_adt_def_id` peel it (the by-value
-/// `tyref_is_option` would see the `Ref` and miss).  After the fold no
-/// residual `is_some` Method call survives and a `__discriminant` read is
-/// present.  Ignored by default (loads the real LLBC).
+/// `tyref_shared_borrow_option_pointee` peels it.  After the fold no
+/// residual `is_some` call survives.  `Option<*mut PyObject>` is the
+/// one-word instance niche, so the predicate is `rnone.py`
+/// `rtype_is_None` (`is_(p, None)` / `bool(self)`), not a tagged
+/// `__discriminant` field.  Ignored by default (loads the real LLBC).
 #[test]
 #[ignore]
 fn is_some_fold_real_callable_w() {
@@ -3672,34 +3673,45 @@ fn is_some_fold_real_callable_w() {
     let llbc = crate::test_support::load_ullbc(path);
     let graph = crate::test_support::lower_function(llbc, "callable_w").expect("lower callable_w");
 
-    let method_calls = |leaf: &str| {
-        graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call { target: CallTarget::Method { name, .. }, .. }
-                        if name == leaf
-                )
-            })
-            .count()
-    };
+    let is_some_calls = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } if name == "is_some" => true,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(|s| s.as_str()) == Some("is_some") => true,
+            _ => false,
+        })
+        .count();
     assert_eq!(
-        method_calls("is_some"),
-        0,
-        "residual &Option::is_some Method call removed by the fold"
+        is_some_calls, 0,
+        "residual Option::is_some call removed by the fold"
     );
-    let disc_reads = graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter(|op| {
-                matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__discriminant")
-            })
-            .count();
-    assert!(disc_reads >= 1, "the fold reads the Option __discriminant");
+    let null_tests = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::BinOp { op, .. } if op == "is_"
+            ) || matches!(
+                &op.kind,
+                OpKind::UnaryOp { op, .. } if op == "bool"
+            ) || matches!(&op.kind, OpKind::ConstNone)
+        })
+        .count();
+    assert!(
+        null_tests >= 1,
+        "the fold is rnone.py rtype_is_None (is_/bool/ConstNone); graph={}",
+        graph.dump()
+    );
 }
 
 /// Anchor `Option::or_else` to the real lowered IR of `space_int` —
@@ -22879,36 +22891,31 @@ fn harvested_entry_strptr_field_load_emits_hlstr_and_annotates_somestring() {
         graph.dump()
     );
 
-    let input_root = ops
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::Input {
-                class_root: Some(root),
-                ..
-            } => Some(root.as_str()),
-            _ => None,
-        })
-        .unwrap_or("*mut fixture::Entry");
     let ann = RPythonAnnotator::new(None, None, None, false);
     ann.bookkeeper
         .set_struct_fields(Rc::new(program.struct_fields.clone()));
-    // Harvested `GcArray` ITEM (`rordereddict.py` `DICTENTRY`) annotates
-    // as `SomePtr` (`llannotation.py` `lltype_to_annotation` of
-    // `lltype.Ptr`). `derive_subject_inputcells` of a `*mut Entry` Input
-    // without layouts seeds a classdef-less instance
-    // (`undeclared_raw_ptr_nullable_annotation`); getattr then is
-    // `SomeInstance.getattr`. The live seed is the harvested SomePtr.
-    let s_entry = ann.bookkeeper.project_struct_field_type(input_root);
+    // `*mut Entry` of a `GcArray` ITEM is `InteriorPtrRepr` (`rptr.py`).
+    // The parameter concretetype is `Ptr._interior_ptr_type_with_index`
+    // (`lltype.py`, hint `interior_ptr_type`). `derive_subject_inputcells`
+    // seeds that `SomePtr` ahead of `project_struct_field_type` of the
+    // ITEM. The load is `getinteriorfield` then `hlstr`
+    // (`annlowlevel.py` `HLStrEntry`).
+    let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+        &graph,
+        Some(&ann.bookkeeper),
+    )
+    .expect("seed harvested Entry input");
     assert!(
-        matches!(s_entry, SomeValue::Ptr(_)),
-        "harvested Entry input is SomePtr, got {s_entry:?}; class_root={input_root}"
+        matches!(cells.as_slice(), [SomeValue::Ptr(_)]),
+        "harvested Entry input is SomePtr(Interior), got {cells:?}"
     );
     let registry = CallRegistry::new(ann.bookkeeper.clone());
     let lifted =
         function_graph_to_flowspace(&graph, &registry).expect("lift harvested Entry key load");
     crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
     let start = lifted.graph.borrow().startblock.clone();
-    ann.addpendingblock(&lifted.graph, &start, &[Some(s_entry)]);
+    let pending: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+    ann.addpendingblock(&lifted.graph, &start, &pending);
     ann.complete_pending_blocks()
         .expect("harvested STRPTR load must annotate");
     let ret = lifted.graph.borrow().getreturnvar();
@@ -50089,6 +50096,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             owner_root: None,
             cell_address: false,
             peeled_shared_primitive: false,
+            by_value_struct: None,
         }],
     })
 }
@@ -50144,6 +50152,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             owner_root: None,
             cell_address: false,
             peeled_shared_primitive: false,
+            by_value_struct: None,
         }],
     })
 }
@@ -50916,6 +50925,29 @@ fn interior_fun(
     })
 }
 
+fn interior_fun_at(
+    def_id: u64,
+    path: &[&str],
+    arg_count: u64,
+    inputs: Vec<serde_json::Value>,
+    output: serde_json::Value,
+    locals: Vec<serde_json::Value>,
+    body: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": interior_meta(path, true),
+        "signature": {"is_unsafe": true, "inputs": inputs, "output": output},
+        "body": {
+            "Unstructured": {
+                "span": interior_span(),
+                "locals": {"arg_count": arg_count, "locals": locals},
+                "body": body
+            }
+        }
+    })
+}
+
 fn interior_point() -> serde_json::Value {
     let i64_ty = interior_i64();
     interior_struct(
@@ -51153,8 +51185,11 @@ fn interior_field_read_of_ptr_add() {
     assert_eq!(field.base_is_deref, Some(true));
     assert_eq!(item_ty, &ValueType::Int);
     assert_eq!(array_type_id.as_deref(), Some("GcArray<Point>"));
-    assert_eq!(base, &block.inputargs[0]);
-    assert_eq!(index, &block.inputargs[1]);
+    assert!(
+        resolved_interior_input_pair(block, base, index).is_some(),
+        "header and index stay live; inputargs={:?} base={base:?} index={index:?}",
+        block.inputargs
+    );
     assert!(
         ops.iter()
             .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
@@ -52134,9 +52169,20 @@ fn interior_field_write_of_ptr_add() {
     assert_eq!(field.base_is_deref, Some(true));
     assert_eq!(item_ty, &ValueType::Int);
     assert_eq!(array_type_id.as_deref(), Some("GcArray<Point>"));
-    assert_eq!(base, &block.inputargs[0]);
-    assert_eq!(index, &block.inputargs[1]);
-    assert_eq!(value, &block.inputargs[2]);
+    assert!(
+        resolved_interior_input_pair(block, base, index).is_some(),
+        "header and index stay live; inputargs={:?} base={base:?} index={index:?}",
+        block.inputargs
+    );
+    let LinkArg::Value(value_var) = value else {
+        panic!("stored value is a variable, got {value:?}");
+    };
+    let value_var = resolve_same_as_in_block(&block.operations, value_var);
+    assert!(
+        block.inputargs.iter().any(|arg| arg == value_var),
+        "stored value stays a block input; inputargs={:?}",
+        block.inputargs
+    );
     assert!(
         !ops.iter().any(|op| is_lltype_direct_ptradd(op)),
         "ops={ops:?}"
@@ -52519,8 +52565,7 @@ fn interior_field_write_of_ptr_write_arg_copies_every_field() {
                 field.base_is_deref == Some(true)
                     && array_type_id.as_deref() == Some("GcArray<Point>")
                     && base != index
-                    && block.inputargs.contains(base)
-                    && block.inputargs.contains(index)
+                    && resolved_interior_input_pair(block, base, index).is_some()
             }
             _ => false,
         }),
@@ -52650,7 +52695,7 @@ fn interior_field_write_of_ptr_write_call_result_copies_every_field() {
     assert!(
         writes.iter().all(|op| match &op.kind {
             OpKind::InteriorFieldWrite { base, index, .. } => {
-                base != index && block.inputargs.contains(base) && block.inputargs.contains(index)
+                base != index && resolved_interior_input_pair(block, base, index).is_some()
             }
             _ => false,
         }),
@@ -54992,6 +55037,213 @@ fn closure_env_cell_address_field_descr_is_int_kinded() {
     }
 }
 
+/// Captured `&usize` / `&u8` / `&bool` in a closure env intern as the
+/// scalar. `descr.py` `get_type_flag` of `&usize` is FLAG_POINTER; the
+/// read is already `getfield_gc_i` (`adt_field_read_value_type`). The
+/// row must be the scalar so `do_setfield_gc` writes the int. An
+/// ordinary struct's `&usize` stays a pointer. `&mut u8` stays the
+/// cell-address `*const u8` row.
+#[test]
+fn closure_env_shared_usize_capture_field_descr_is_unsigned() {
+    use majit_ir::descr::ArrayFlag;
+    use majit_ir::value::Type;
+    let usize_ty = interior_usize();
+    let u8_ty = interior_u8();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let shared_usize = interior_shared(usize_ty.clone());
+    let shared_u8 = interior_shared(u8_ty.clone());
+    let shared_bool = interior_shared(bool_ty);
+    let mut_u8 = serde_json::json!({"Ref": [null, u8_ty.clone(), "Mut"]});
+    let env_usize_ty = interior_adt(0);
+    let n_place = interior_place(1, &usize_ty);
+    let borrow_place = interior_place(2, &shared_usize);
+    let env_place = interior_place(0, &env_usize_ty);
+    let caller = interior_caller(
+        "capture_base",
+        0,
+        vec![],
+        env_usize_ty.clone(),
+        vec![
+            interior_local(0, None, &env_usize_ty),
+            interior_local(1, Some("n"), &usize_ty),
+            interior_local(2, Some("borrow"), &shared_usize),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    n_place.clone(),
+                    serde_json::json!({
+                        "Use": [interior_const_usize("62", &usize_ty), "No"]
+                    }),
+                ),
+                interior_assign(
+                    borrow_place.clone(),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": n_place,
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    env_place,
+                    serde_json::json!({
+                        "Aggregate": [
+                            {"Adt": [0, null, null]},
+                            [{"Move": borrow_place}]
+                        ]
+                    }),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let env_usize = interior_closure_env(0, "EnvUsize", &[("base", shared_usize.clone())], 1);
+    let env_u8 = interior_closure_env(1, "EnvU8", &[("base", shared_u8.clone())], 2);
+    let env_bool = interior_closure_env(2, "EnvBool", &[("base", shared_bool.clone())], 3);
+    let env_mut = interior_closure_env(3, "EnvMut", &[("flag", mut_u8.clone())], 4);
+    let ordinary = interior_struct(
+        4,
+        &["fixture", "Ordinary"],
+        &[("base", shared_usize), ("byte", shared_u8)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![env_usize, env_u8, env_bool, env_mut, ordinary],
+        vec![caller],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "capture_base")
+        .expect("lower parent that captures &usize into a closure env");
+    let ops = graph_ops(&graph);
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawMalloc { owner, .. } if owner == super::RAW_SCALAR_CELL_OWNER
+        )),
+        "a shared &usize capture is not a cell; ops={ops:?}"
+    );
+    let scalar = ops.iter().find_map(|op| match &op.kind {
+        OpKind::ConstUInt(62) | OpKind::ConstInt(62) => op.result.clone(),
+        _ => None,
+    });
+    let scalar = scalar.unwrap_or_else(|| panic!("parent must materialise the usize; ops={ops:?}"));
+    let stored = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            field,
+            value: LinkArg::Value(v),
+            ty,
+            ..
+        } if field.owner_root.as_deref() == Some("fixture::EnvUsize") && field.name == "base" => {
+            Some((v.clone(), ty.clone()))
+        }
+        _ => None,
+    });
+    let (stored, _stored_ty) =
+        stored.unwrap_or_else(|| panic!("closure env must store the capture; ops={ops:?}"));
+    assert_eq!(
+        stored, scalar,
+        "captured &usize must store the scalar, not a pointer; ops={ops:?}"
+    );
+    // The write's `ty` is the positional fallback. `fielddescrof` publishes
+    // the layout row (`get_type_flag`), and the assembler's `setfield_gc_*`
+    // bank is the stored value's kind. Those two are what `do_setfield_gc`
+    // compares.
+    let empty_ids = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let empty_names = std::collections::HashSet::<String>::new();
+    let expect = [
+        (0_u64, true, "usize", Type::Int, ArrayFlag::Unsigned, None),
+        (
+            1_u64,
+            true,
+            "u8",
+            Type::Int,
+            ArrayFlag::Unsigned,
+            Some(1_usize),
+        ),
+        (
+            2_u64,
+            true,
+            "bool",
+            Type::Int,
+            ArrayFlag::Unsigned,
+            Some(1_usize),
+        ),
+        (
+            3_u64,
+            true,
+            "*const u8",
+            Type::Int,
+            ArrayFlag::Unsigned,
+            None,
+        ),
+        (4_u64, false, "&usize", Type::Ref, ArrayFlag::Pointer, None),
+    ];
+    for (type_id, is_env, want_layout, want_ty, want_flag, want_size) in expect {
+        let td = llbc
+            .type_by_id(type_id)
+            .unwrap_or_else(|| panic!("type {type_id}"));
+        assert_eq!(
+            super::type_decl_is_closure_env(td),
+            is_env,
+            "type {type_id} closure-env bit"
+        );
+        let fields = super::type_decl_struct_fields(td, &llbc)
+            .unwrap_or_else(|| panic!("struct fields of type {type_id}"));
+        let field = fields
+            .first()
+            .unwrap_or_else(|| panic!("field of type {type_id}"));
+        let name = field.name.clone().unwrap_or_else(|| "base".to_string());
+        let layout = super::published_struct_field_layout(
+            td.item_meta.name_path_str(),
+            &name,
+            &field.ty,
+            is_env,
+            &llbc,
+            &empty_ids,
+            &empty_names,
+            &empty_names,
+            None,
+        );
+        assert_eq!(layout, want_layout, "type {type_id} layout");
+        let (flag, intern_ty, size) = crate::codewriter::call::get_type_flag(&layout, &empty_names);
+        assert_eq!(intern_ty, want_ty, "type {type_id} layout {layout}");
+        assert_eq!(flag, want_flag, "type {type_id} layout {layout}");
+        if let Some(want) = want_size {
+            assert_eq!(size, want, "type {type_id} layout {layout} size");
+        } else if want_ty == Type::Int && want_flag == ArrayFlag::Unsigned && want_layout == "usize"
+        {
+            assert_eq!(
+                size,
+                crate::layout::target_word_size(),
+                "usize capture is one machine word"
+            );
+        }
+    }
+    let ordinary_td = llbc.type_by_id(4).expect("ordinary struct");
+    let ordinary_fields = super::type_decl_struct_fields(ordinary_td, &llbc).expect("fields");
+    let byte = ordinary_fields.get(1).expect("byte field");
+    let byte_layout = super::published_struct_field_layout(
+        ordinary_td.item_meta.name_path_str(),
+        byte.name.as_deref().unwrap_or("byte"),
+        &byte.ty,
+        false,
+        &llbc,
+        &empty_ids,
+        &empty_names,
+        &empty_names,
+        None,
+    );
+    assert_eq!(byte_layout, "&u8");
+    let (byte_flag, byte_ty, _) =
+        crate::codewriter::call::get_type_flag(&byte_layout, &empty_names);
+    assert_eq!(byte_ty, Type::Ref);
+    assert_eq!(byte_flag, ArrayFlag::Pointer);
+}
+
 /// Nested closure capturing `&mut *(*outer_env).flag`. The reborrow is
 /// the outer field value (`reborrow_cell_param` of a cell-address field);
 /// the inner env stores that address.
@@ -56361,6 +56613,86 @@ fn raw_mut_deref_reborrow_of_transparent_wrapper_ptr_is_address() {
         &wrap_ptr_reborrow_graph(true, true),
         "*q after &raw mut *p of *mut Wrap(i64)",
     );
+}
+
+/// `lltype.direct_fieldptr`: a raw pointer to a transparent field names
+/// its slot, even when the slot's current scalar/pointer word is zero.
+#[test]
+fn raw_borrow_of_transparent_field_is_slot_address() {
+    for opaque_atomic in [false, true] {
+        let word = interior_i64();
+        let wrap = if opaque_atomic {
+            named_adt(0, vec![word.clone()])
+        } else {
+            interior_adt(0)
+        };
+        let owner = interior_adt(1);
+        let owner_ptr = interior_raw_mut(owner.clone());
+        let slot_ptr = interior_raw_mut(wrap.clone());
+        let slot = interior_field(1, &owner_ptr, &owner, &wrap, 1);
+        let caller = interior_caller(
+            "borrow_slot",
+            1,
+            vec![owner_ptr.clone()],
+            slot_ptr.clone(),
+            vec![
+                interior_local(0, None, &slot_ptr),
+                interior_local(1, Some("p"), &owner_ptr),
+            ],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &slot_ptr),
+                    serde_json::json!({"RawPtr": {
+                        "place": slot, "kind": "Mut", "ptr_metadata": null
+                    }}),
+                )],
+                interior_return(),
+            )],
+        );
+        let wrap_decl = if opaque_atomic {
+            let mut decl =
+                interior_struct(0, &["core", "sync", "atomic", "Atomic"], &[], 8, &[], false);
+            decl["kind"] = serde_json::json!("Opaque");
+            decl
+        } else {
+            interior_struct(
+                0,
+                &["fixture", "Wrap"],
+                &[("inner", word.clone())],
+                8,
+                &[0],
+                true,
+            )
+        };
+        let llbc = llbc_with_types(
+            "fixture",
+            vec![
+                wrap_decl,
+                interior_struct(
+                    1,
+                    &["fixture", "Owner"],
+                    &[("pad", word), ("slot", wrap)],
+                    16,
+                    &[0, 8],
+                    false,
+                ),
+            ],
+            vec![caller],
+        );
+        let graph =
+            crate::test_support::lower_function(&llbc, "borrow_slot").expect("raw field borrow");
+        let returned = returned_word(&graph).expect("slot address returned");
+        let ops = graph_ops(&graph);
+        assert!(
+            ops.iter().any(|op| op.result.as_ref() == Some(returned)
+                && matches!(&op.kind,
+                OpKind::FieldRead { field, ty, .. }
+                if field.name == "slot" && field.taken_by_address
+                    && field.owner_declared_gc == Some(false) && *ty == ValueType::Int)),
+            "the result is the field's address, not its word; graph={}",
+            graph.dump()
+        );
+    }
 }
 
 /// `&mut *p` of `p: *mut Wrap(i64)` is a ScalarAddress binding; a
@@ -62499,8 +62831,11 @@ fn interior_field_two_reads_of_one_add() {
                 array: _,
                 ..
             } => {
-                assert_eq!(base, &block.inputargs[0]);
-                assert_eq!(index, &block.inputargs[1]);
+                assert!(
+                    resolved_interior_input_pair(block, base, index).is_some(),
+                    "header and index stay live; inputargs={:?} base={base:?} index={index:?}",
+                    block.inputargs
+                );
                 assert_eq!(array_type_id.as_deref(), Some("GcArray<Point>"));
                 Some(field.name.as_str())
             }
@@ -62510,11 +62845,11 @@ fn interior_field_two_reads_of_one_add() {
     assert_eq!(names, ["x", "y"]);
 }
 
-/// `entry_ptr(&dict).add(i)` recovers the `entries` header.
-/// `getinteriorfield` adds `array_items_base`, so the interior
-/// base is that `FieldRead`, not the item pointer the call returns.
-/// `prune_dead_phis` drops an unread item-pointer phi; the lock is that
-/// the interior base is the field-read result and not an inputarg.
+/// `entry_ptr(&dict).add(i)` recovers the `entries` header
+/// (`InteriorPtrRepr.rtype_getitem`). `LLTypeMallocRemover._try_inline_malloc`
+/// moves that header into the field block's ptr input. The lock is one
+/// `entries` FieldRead and an interior read of that inlined input, not a
+/// residual `entry_ptr`.
 #[test]
 fn interior_field_entry_ptr_reads_entries_header() {
     let i64_ty = interior_i64();
@@ -62604,29 +62939,22 @@ fn interior_field_entry_ptr_reads_entries_header() {
     );
     let graph = lower_interior(&llbc, "read_entry_at");
     let ops = graph_ops(&graph);
-    let block = interior_read_block(&graph);
-    let field_ops: Vec<_> = block
-        .operations
+    let entries_reads: Vec<_> = ops
         .iter()
-        .filter(|op| matches!(op.kind, OpKind::FieldRead { .. }))
+        .filter(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "entries"))
+        .copied()
         .collect();
-    assert_eq!(field_ops.len(), 1, "ops={ops:?}");
-    let OpKind::FieldRead {
-        base: field_base,
-        field: entries,
-        ..
-    } = &field_ops[0].kind
-    else {
+    assert_eq!(entries_reads.len(), 1, "ops={ops:?}");
+    let OpKind::FieldRead { field: entries, .. } = &entries_reads[0].kind else {
         unreachable!()
     };
-    assert_eq!(entries.name, "entries");
     assert_eq!(entries.base_is_deref, Some(true));
+    let block = interior_read_block(&graph);
     assert!(
         block.inputargs.len() >= 2,
         "inputargs={:?}",
         block.inputargs
     );
-    assert_eq!(field_base, &block.inputargs[0]);
     let OpKind::InteriorFieldRead {
         base,
         index,
@@ -62647,11 +62975,9 @@ fn interior_field_entry_ptr_reads_entries_header() {
     };
     assert_eq!(field.name, "value");
     assert_eq!(array_type_id.as_deref(), Some("GcArray<Entry>"));
-    assert_eq!(index, &block.inputargs[1]);
-    assert_eq!(base, field_ops[0].result.as_ref().unwrap());
     assert!(
-        block.inputargs.iter().all(|arg| arg != base),
-        "interior base must be the entries FieldRead, not the item pointer; inputargs={:?}",
+        resolved_interior_input_pair(block, base, index).is_some(),
+        "inlined header/index; inputargs={:?} base={base:?} index={index:?}",
         block.inputargs
     );
     assert!(
@@ -62770,17 +63096,12 @@ fn interior_field_read_follows_the_receiver_reborrow_temporary() {
     );
     let graph = lower_interior(&llbc, "read_hash_at");
     let ops = graph_ops(&graph);
-    let block = interior_read_block(&graph);
-    let field_ops: Vec<_> = block
-        .operations
+    let entries_reads = ops
         .iter()
-        .filter(|op| matches!(op.kind, OpKind::FieldRead { .. }))
-        .collect();
-    assert_eq!(field_ops.len(), 1, "ops={ops:?}");
-    let OpKind::FieldRead { field: entries, .. } = &field_ops[0].kind else {
-        unreachable!()
-    };
-    assert_eq!(entries.name, "entries");
+        .filter(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "entries"))
+        .count();
+    assert_eq!(entries_reads, 1, "ops={ops:?}");
+    let block = interior_read_block(&graph);
     let OpKind::InteriorFieldRead { field, .. } = block
         .operations
         .iter()
@@ -62809,6 +63130,852 @@ fn interior_field_read_follows_the_receiver_reborrow_temporary() {
 
 /// `entries_item_ptr(header).add(i)` uses `header` itself. The address-only
 /// producer disappears; its result is not given a second length word.
+struct DictEntryLayout {
+    i64_ty: serde_json::Value,
+    usize_ty: serde_json::Value,
+    entry: serde_json::Value,
+    dict_ref: serde_json::Value,
+    entry_ref: serde_json::Value,
+    entry_mut: serde_json::Value,
+    dict_decl: serde_json::Value,
+    entry_decl: serde_json::Value,
+}
+
+fn dictentry_layout() -> DictEntryLayout {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let dict = interior_adt(0);
+    let entry = interior_adt(1);
+    let entry_ptr = interior_raw_mut(entry.clone());
+    let dict_decl = interior_struct(
+        0,
+        &["fixture", "Dict"],
+        &[("pad", i64_ty.clone()), ("entries", entry_ptr)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let entry_decl = interior_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("key", i64_ty.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    DictEntryLayout {
+        dict_ref: interior_shared(dict),
+        entry_ref: interior_shared(entry.clone()),
+        entry_mut: interior_mut_ref(entry.clone()),
+        entry,
+        i64_ty,
+        usize_ty,
+        dict_decl,
+        entry_decl,
+    }
+}
+
+fn dictentry_entry_at_fn(
+    leaf: &str,
+    dest_ty: &serde_json::Value,
+    lay: &DictEntryLayout,
+) -> serde_json::Value {
+    interior_opaque(
+        1,
+        &["pyre_object", "rordereddict", "<Impl>", leaf],
+        vec![lay.dict_ref.clone(), lay.usize_ty.clone()],
+        dest_ty.clone(),
+    )
+}
+
+fn assert_entry_owner(owner: Option<&str>) {
+    assert_eq!(
+        owner.and_then(|s| s.rsplit("::").next()),
+        Some("Entry"),
+        "item field owner is the ITEM struct, got {owner:?}"
+    );
+}
+
+/// `entry_at(slot).key` and `entry_at(slot).value` stay the call.
+/// The field uses are `getfield` on the returned `Ptr(ITEM)`
+/// (`PtrRepr.rtype_getattr`), not `getinteriorfield`.
+#[test]
+fn dictentry_entry_at_field_read_is_getfield() {
+    let lay = dictentry_layout();
+    let key_ref = interior_shared(lay.i64_ty.clone());
+    let caller = interior_caller(
+        "read_entry_fields",
+        2,
+        vec![lay.dict_ref.clone(), lay.usize_ty.clone()],
+        lay.i64_ty.clone(),
+        vec![
+            interior_local(0, None, &lay.i64_ty),
+            interior_local(1, Some("d"), &lay.dict_ref),
+            interior_local(2, Some("i"), &lay.usize_ty),
+            interior_local(3, Some("e"), &lay.entry_ref),
+            interior_local(4, Some("key_ref"), &key_ref),
+            interior_local(5, Some("value"), &lay.i64_ty),
+            interior_local(6, Some("key"), &key_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &lay.dict_ref)),
+                        interior_copy(interior_place(2, &lay.usize_ty)),
+                    ],
+                    interior_place(3, &lay.entry_ref),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(4, &key_ref),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_field(
+                                    3, &lay.entry_ref, &lay.entry, &lay.i64_ty, 0
+                                ),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(6, &key_ref),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_deref(4, &key_ref, &lay.i64_ty),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(5, &lay.i64_ty),
+                        interior_use(interior_field(
+                            3,
+                            &lay.entry_ref,
+                            &lay.entry,
+                            &lay.i64_ty,
+                            1,
+                        )),
+                    ),
+                    interior_assign(
+                        interior_place(0, &lay.i64_ty),
+                        serde_json::json!({"BinaryOp": [
+                            "Add",
+                            interior_copy(interior_deref(6, &key_ref, &lay.i64_ty)),
+                            interior_copy(interior_place(5, &lay.i64_ty))
+                        ]}),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_at = dictentry_entry_at_fn("entry_at", &lay.entry_ref, &lay);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![lay.dict_decl, lay.entry_decl],
+        vec![caller, entry_at],
+    );
+    let graph = lower_interior(&llbc, "read_entry_fields");
+    let ops = graph_ops(&graph);
+    let reads: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some(field),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = reads.iter().map(|field| field.name.as_str()).collect();
+    assert!(names.contains(&"key"), "ops={ops:?}");
+    assert!(names.contains(&"value"), "ops={ops:?}");
+    assert!(!names.contains(&"entries"), "ops={ops:?}");
+    for field in &reads {
+        if field.name == "key" || field.name == "value" {
+            assert_entry_owner(field.owner_root.as_deref());
+        }
+    }
+    assert!(
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::InteriorFieldRead { .. } | OpKind::InteriorFieldWrite { .. }
+        )),
+        "ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_at"),
+        "ops={ops:?}"
+    );
+}
+
+/// `entry_at(slot).key` of a by-value struct key is the leaf copy
+/// (`heaptracker.py` `all_interiorfielddescrs` refuses
+/// `array(struct(struct))`). The call returns `InteriorPtrRepr`
+/// (`rptr.py`): the caller unpacks `ptr`/`index` and each leaf is
+/// `getinteriorfield` (`jtransform.py` `rewrite_op_getinteriorfield`).
+/// `rewrite_op_direct_ptradd` does not run (raw-only).
+#[test]
+fn dictentry_entry_at_by_value_key_copies_indexed_item() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let raw_u8 = interior_raw_mut(interior_u8());
+    let key = interior_c_struct(
+        0,
+        &["fixture", "TwoFieldKey"],
+        &[("hash", i64_ty.clone()), ("obj", raw_u8)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let key_ty = interior_adt(0);
+    let entry = interior_c_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("key", key_ty.clone()), ("value", i64_ty.clone())],
+        24,
+        &[0, 16],
+        false,
+    );
+    let entry_ty = interior_adt(1);
+    let items_ty = interior_array_zero(entry_ty.clone());
+    let header = interior_c_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[("length", usize_ty.clone()), ("items", items_ty)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let header_ty = interior_adt(2);
+    let header_ptr = interior_raw_mut(header_ty);
+    let dict = interior_c_struct(
+        3,
+        &["fixture", "Dict"],
+        &[("entries", header_ptr.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let dict_ty = interior_adt(3);
+    let dict_ref = interior_shared(dict_ty);
+    let entry_ref = interior_shared(entry_ty.clone());
+    let caller = interior_caller(
+        "read_entry_key",
+        2,
+        vec![dict_ref.clone(), usize_ty.clone()],
+        key_ty.clone(),
+        vec![
+            interior_local(0, None, &key_ty),
+            interior_local(1, Some("d"), &dict_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("e"), &entry_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &dict_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ref),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &key_ty),
+                    interior_use(interior_field(3, &entry_ref, &entry_ty, &key_ty, 0)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_at = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_at"],
+        vec![dict_ref.clone(), usize_ty.clone()],
+        entry_ref.clone(),
+    );
+    // GcEntries is the declared-GC `{length, [Entry; 0]}` wrapper.
+    // Entry is the ITEM (`lltype.py` Struct in `GcArray`).
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![key, entry, header, dict],
+        vec![caller, entry_at],
+        &[2],
+    );
+    let graph = lower_interior(&llbc, "read_entry_key");
+    let ops = graph_ops(&graph);
+    let names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let interior_names: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::InteriorFieldRead { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !names.iter().any(|name| *name == "entries"),
+        "the caller does not reload the entries header; reads={names:?} ops={ops:?}"
+    );
+    assert!(
+        names.iter().any(|name| *name == "ptr") && names.iter().any(|name| *name == "index"),
+        "the returned word is Interior(ptr, index); reads={names:?} ops={ops:?}"
+    );
+    assert!(
+        interior_names.iter().any(|name| *name == "key.hash"),
+        "the key copy reads key.hash with getinteriorfield; interior={interior_names:?} ops={ops:?}"
+    );
+    assert!(
+        interior_names.iter().any(|name| *name == "key.obj"),
+        "the key copy reads key.obj with getinteriorfield; interior={interior_names:?} ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| op_boxes_interior_address(op)),
+        "the item address is not boxed as Ref; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::New { owner, .. } if owner == "TwoFieldKey" || owner.ends_with("::TwoFieldKey")
+        )),
+        "the key is rebuilt by value; ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_at"),
+        "ops={ops:?}"
+    );
+}
+
+/// `entry_at_mut(slot).value = v` stays a call. The store is `setfield`
+/// (`PtrRepr.rtype_setattr`). `gct_setfield` is the gc write.
+#[test]
+fn dictentry_entry_at_mut_field_write_is_setfield() {
+    let lay = dictentry_layout();
+    let caller = interior_caller(
+        "write_entry_field",
+        3,
+        vec![
+            lay.dict_ref.clone(),
+            lay.usize_ty.clone(),
+            lay.i64_ty.clone(),
+        ],
+        lay.i64_ty.clone(),
+        vec![
+            interior_local(0, None, &lay.i64_ty),
+            interior_local(1, Some("d"), &lay.dict_ref),
+            interior_local(2, Some("i"), &lay.usize_ty),
+            interior_local(3, Some("v"), &lay.i64_ty),
+            interior_local(4, Some("e"), &lay.entry_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &lay.dict_ref)),
+                        interior_copy(interior_place(2, &lay.usize_ty)),
+                    ],
+                    interior_place(4, &lay.entry_mut),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_field(4, &lay.entry_mut, &lay.entry, &lay.i64_ty, 1),
+                        interior_use(interior_place(3, &lay.i64_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &lay.i64_ty),
+                        interior_use(interior_place(3, &lay.i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_at = dictentry_entry_at_fn("entry_at_mut", &lay.entry_mut, &lay);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![lay.dict_decl, lay.entry_decl],
+        vec![caller, entry_at],
+    );
+    let graph = lower_interior(&llbc, "write_entry_field");
+    let ops = graph_ops(&graph);
+    let writes: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => Some(field),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes.iter().any(|field| field.name == "value"),
+        "ops={ops:?}"
+    );
+    for field in &writes {
+        if field.name == "value" {
+            assert_entry_owner(field.owner_root.as_deref());
+        }
+    }
+    assert!(
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::InteriorFieldRead { .. } | OpKind::InteriorFieldWrite { .. }
+        )),
+        "ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "entries"
+        )),
+        "ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_at_mut"),
+        "ops={ops:?}"
+    );
+}
+
+/// `replace_value(&mut entry_at_mut(slot).value, v)` keeps both calls.
+/// The address of `value` is not rewritten to `getinteriorfield`.
+/// `replace_value` stays residual (`dont_look_inside`).
+#[test]
+fn dictentry_entry_at_mut_replace_value_keeps_call() {
+    let lay = dictentry_layout();
+    let value_mut = interior_mut_ref(lay.i64_ty.clone());
+    let caller = interior_caller(
+        "replace_entry_value",
+        3,
+        vec![
+            lay.dict_ref.clone(),
+            lay.usize_ty.clone(),
+            lay.i64_ty.clone(),
+        ],
+        lay.i64_ty.clone(),
+        vec![
+            interior_local(0, None, &lay.i64_ty),
+            interior_local(1, Some("d"), &lay.dict_ref),
+            interior_local(2, Some("i"), &lay.usize_ty),
+            interior_local(3, Some("v"), &lay.i64_ty),
+            interior_local(4, Some("e"), &lay.entry_mut),
+            interior_local(5, Some("slot"), &value_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &lay.dict_ref)),
+                        interior_copy(interior_place(2, &lay.usize_ty)),
+                    ],
+                    interior_place(4, &lay.entry_mut),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_span(),
+                    "kind": {"Switch": {
+                        "discr": {"Read": interior_place(3, &lay.i64_ty)},
+                        "targets": {"SwitchInt": [
+                            lay.i64_ty,
+                            [[{"Scalar": {"Signed": ["I64", "0"]}}, 3]],
+                            4
+                        ]}
+                    }}
+                }),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &lay.i64_ty),
+                    interior_use(interior_place(3, &lay.i64_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(5, &value_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(
+                                4, &lay.entry_mut, &lay.entry, &lay.i64_ty, 1
+                            ),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(5, &value_mut)),
+                        interior_copy(interior_place(3, &lay.i64_ty)),
+                    ],
+                    interior_place(0, &lay.i64_ty),
+                    5,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let entry_at = dictentry_entry_at_fn("entry_at_mut", &lay.entry_mut, &lay);
+    let replace = interior_opaque(
+        2,
+        &["pyre_object", "rordereddict", "replace_value"],
+        vec![value_mut, lay.i64_ty.clone()],
+        lay.i64_ty.clone(),
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![lay.dict_decl, lay.entry_decl],
+        vec![caller, entry_at, replace],
+    );
+    let graph = lower_interior(&llbc, "replace_entry_value");
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_at_mut"),
+        "ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "replace_value"),
+        "ops={ops:?}"
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::InteriorFieldRead { .. } | OpKind::InteriorFieldWrite { .. }
+        )),
+        "ops={ops:?}"
+    );
+}
+
+/// A copied `&Entry` escapes. `entry_at` stays a call.
+#[test]
+fn dictentry_entry_at_copied_ref_stays_residual() {
+    let lay = dictentry_layout();
+    let caller = interior_caller(
+        "copy_entry",
+        2,
+        vec![lay.dict_ref.clone(), lay.usize_ty.clone()],
+        lay.entry_ref.clone(),
+        vec![
+            interior_local(0, None, &lay.entry_ref),
+            interior_local(1, Some("d"), &lay.dict_ref),
+            interior_local(2, Some("i"), &lay.usize_ty),
+            interior_local(3, Some("e"), &lay.entry_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &lay.dict_ref)),
+                        interior_copy(interior_place(2, &lay.usize_ty)),
+                    ],
+                    interior_place(3, &lay.entry_ref),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &lay.entry_ref),
+                    interior_use(interior_place(3, &lay.entry_ref)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_at = dictentry_entry_at_fn("entry_at", &lay.entry_ref, &lay);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![lay.dict_decl, lay.entry_decl],
+        vec![caller, entry_at],
+    );
+    let graph = lower_interior(&llbc, "copy_entry");
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_at"),
+        "ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op.kind, OpKind::InteriorFieldRead { .. })),
+        "ops={ops:?}"
+    );
+}
+
+fn op_call_leaf(op: &SpaceOperation) -> Option<&str> {
+    match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str),
+        _ => None,
+    }
+}
+
+/// `entry_at` is `&*entry_ptr().add(slot)`. The add dest is returned, so
+/// `try_lower_struct_field_ptr_add` declines and the add is
+/// `direct_ptradd` (`rewrite_op_direct_ptradd`). This body returns the
+/// pointer.
+#[test]
+fn dictentry_entry_at_body_is_direct_ptradd() {
+    let lay = dictentry_layout();
+    let entry_ptr_ty = interior_raw_mut(lay.entry.clone());
+    let entry_at = interior_fun_at(
+        0,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_at"],
+        2,
+        vec![lay.dict_ref.clone(), lay.usize_ty.clone()],
+        lay.entry_ref.clone(),
+        vec![
+            interior_local(0, None, &lay.entry_ref),
+            interior_local(1, Some("self"), &lay.dict_ref),
+            interior_local(2, Some("slot"), &lay.usize_ty),
+            interior_local(3, Some("ptr"), &entry_ptr_ty),
+            interior_local(4, Some("added"), &entry_ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &lay.dict_ref))],
+                    interior_place(3, &entry_ptr_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(3, &entry_ptr_ty)),
+                        interior_copy(interior_place(2, &lay.usize_ty)),
+                    ],
+                    interior_place(4, &entry_ptr_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &lay.entry_ref),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_deref(4, &entry_ptr_ty, &lay.entry),
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_ptr_fn = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_ptr"],
+        vec![lay.dict_ref.clone()],
+        entry_ptr_ty.clone(),
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr_ty.clone(), lay.usize_ty.clone()],
+        entry_ptr_ty,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![lay.dict_decl, lay.entry_decl],
+        vec![entry_at, entry_ptr_fn, add],
+    );
+    let graph = lower_interior(&llbc, "entry_at");
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_ptr"),
+        "ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "direct_ptradd")
+        )),
+        "ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| leaf == "add"),
+        "ops={ops:?}"
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::InteriorFieldRead { .. } | OpKind::InteriorFieldWrite { .. }
+        )),
+        "ops={ops:?}"
+    );
+}
+
+/// `entry_at_mut` calls `barrier_entries` before
+/// `&mut *entry_ptr().add(slot)`. The barrier stays a call. The add
+/// dest is returned, so it is `direct_ptradd` (`rewrite_op_direct_ptradd`).
+#[test]
+fn dictentry_entry_at_mut_body_keeps_barrier_entries() {
+    let lay = dictentry_layout();
+    let entry_ptr_ty = interior_raw_mut(lay.entry.clone());
+    let unit = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": []}}
+    });
+    let entry_at_mut = interior_fun_at(
+        0,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_at_mut"],
+        2,
+        vec![lay.dict_ref.clone(), lay.usize_ty.clone()],
+        lay.entry_mut.clone(),
+        vec![
+            interior_local(0, None, &lay.entry_mut),
+            interior_local(1, Some("self"), &lay.dict_ref),
+            interior_local(2, Some("slot"), &lay.usize_ty),
+            interior_local(3, Some("barrier"), &unit),
+            interior_local(4, Some("ptr"), &entry_ptr_ty),
+            interior_local(5, Some("added"), &entry_ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &lay.dict_ref))],
+                    interior_place(3, &unit),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(1, &lay.dict_ref))],
+                    interior_place(4, &entry_ptr_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(
+                    3,
+                    vec![
+                        interior_copy(interior_place(4, &entry_ptr_ty)),
+                        interior_copy(interior_place(2, &lay.usize_ty)),
+                    ],
+                    interior_place(5, &entry_ptr_ty),
+                    4,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &lay.entry_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_deref(5, &entry_ptr_ty, &lay.entry),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let barrier = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict", "<Impl>", "barrier_entries"],
+        vec![lay.dict_ref.clone()],
+        unit,
+    );
+    let entry_ptr_fn = interior_opaque(
+        2,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_ptr"],
+        vec![lay.dict_ref.clone()],
+        entry_ptr_ty.clone(),
+    );
+    let add = interior_opaque(
+        3,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr_ty.clone(), lay.usize_ty.clone()],
+        entry_ptr_ty,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![lay.dict_decl, lay.entry_decl],
+        vec![entry_at_mut, barrier, entry_ptr_fn, add],
+    );
+    let graph = lower_interior(&llbc, "entry_at_mut");
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "barrier_entries"),
+        "ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| leaf == "entry_ptr"),
+        "ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "direct_ptradd")
+        )),
+        "ops={ops:?}"
+    );
+}
+
+/// `entries_item_ptr(header).add(i)` uses `header` itself. The call
+/// stays residual; its result is not given a second length word.
 #[test]
 fn interior_field_entries_item_ptr_reuses_header_arg() {
     let i64_ty = interior_i64();
@@ -62912,8 +64079,11 @@ fn interior_field_entries_item_ptr_reuses_header_arg() {
     };
     assert_eq!(field.name, "value");
     assert_eq!(array_type_id.as_deref(), Some("GcArray<Entry>"));
-    assert_eq!(base, &block.inputargs[0]);
-    assert_eq!(index, &block.inputargs[1]);
+    assert!(
+        resolved_interior_input_pair(block, base, index).is_some(),
+        "header and index stay live; inputargs={:?} base={base:?} index={index:?}",
+        block.inputargs
+    );
     assert!(
         ops.iter()
             .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
@@ -62933,6 +64103,10 @@ fn interior_field_entries_item_ptr_reuses_header_arg() {
         !ops.iter().any(|op| is_lltype_direct_ptradd(op)),
         "ops={ops:?}"
     );
+    // The callee stays residual (`interior_opaque`). The 2-arg
+    // `cast_int_to_ptr(Ptr(FixedSizeArray(ITEM, 1)), …)` is asserted
+    // on the substituted body
+    // (`entries_item_ptr_gcentries_i64_gcref_items_offset_is_8`).
     assert!(
         !call_leafs(&ops)
             .iter()
@@ -63748,9 +64922,8 @@ fn register_gcarray_item_entry_layouts(
 }
 
 /// `q = p.add(3); (*q).key` of a registered GcArray ITEM (`DICTENTRY`).
-/// A const index declines `getinteriorfield` (`struct_field_ptr_add_trace`
-/// needs `index_local`); `*q` is `getitem(q, 0)` (`_ptr.__getitem__`)
-/// and `.key` is `getattr` of that `Ptr(Struct)`. The wrapper is a
+/// `p` is `InteriorPtrRepr` (`rptr.py`), so the add is index arithmetic and
+/// `.key` is `getinteriorfield` (`rtype_getattr`). The wrapper is a
 /// declared-GC `{length, [Entry; 0]}` beside a dummy classed owner so
 /// harvest treats `Entry` as the inlined ITEM (`collect_gcarray_item_keys`).
 /// The Entry `llmemory.sizeof` row is the same `from_canonical_spelling`
@@ -63891,57 +65064,50 @@ fn deref_of_a_struct_item_ptradd_is_getitem_zero() {
         .graph();
     let ops = graph_ops(graph);
     let dump = graph.dump();
-    assert_no_interior(&ops);
-    assert_direct_ptradd_not_residual_add(&ops);
-
-    let ptradd = ops
-        .iter()
-        .find(|op| is_lltype_direct_ptradd(op))
-        .and_then(|op| op.result.as_ref())
-        .expect("direct_ptradd result");
-    let getitem = ops.iter().find(|op| match &op.kind {
-        OpKind::ArrayRead {
-            index,
-            item_ty,
-            nolength,
-            gckind,
-            ..
-        } => {
-            let index_is_zero = ops.iter().any(|idx_op| {
-                matches!(&idx_op.kind, OpKind::ConstInt(0)) && idx_op.result.as_ref() == Some(index)
-            });
-            index_is_zero
-                && *item_ty == ValueType::Int
-                && *nolength
-                && *gckind == crate::model::ArrayGcKind::Raw
-        }
-        _ => false,
-    });
-    let Some(getitem) = getitem else {
-        panic!("(*q).key must emit getitem(q, 0); ops={ops:?}\n{dump}");
+    // `p` is `rptr.py` `InteriorPtrRepr`: `GcStruct('Interior', ('ptr',
+    // ARRAY), ('index', Signed))`. `p.add(3)` is index arithmetic on that
+    // word and `(*q).key` is `getinteriorfield(ptr, index + 3, 'key')`
+    // (`rtype_getattr`). A raw `direct_ptradd` of a GC array item address
+    // is not emitted (`rewrite_op_direct_ptradd` is raw-only).
+    assert!(
+        !ops.iter().any(|op| is_lltype_direct_ptradd(op)),
+        "a GC array item pointer is not direct_ptradd; ops={ops:?}\n{dump}"
+    );
+    let interior_word_reads = |name: &str| {
+        ops.iter()
+            .filter(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } => {
+                    field.owner_root.as_deref() == Some("Interior") && field.name == name
+                }
+                _ => false,
+            })
+            .count()
     };
-    let loaded = getitem
-        .result
-        .as_ref()
-        .expect("getitem(q, 0) produces Ptr(Struct)");
+    assert_eq!(interior_word_reads("ptr"), 1, "ops={ops:?}\n{dump}");
+    assert_eq!(interior_word_reads("index"), 1, "ops={ops:?}\n{dump}");
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add")),
+        "index + 3; ops={ops:?}\n{dump}"
+    );
     let key_reads: Vec<_> = ops
         .iter()
         .filter(|op| match &op.kind {
-            OpKind::FieldRead { field, base, .. } => field.name == "key" && base == loaded,
+            OpKind::InteriorFieldRead { field, .. } => field.name == "key",
             _ => false,
         })
         .collect();
     assert_eq!(
         key_reads.len(),
         1,
-        "(*q).key is getattr of getitem(q, 0), not of the ARRAY pointer; ops={ops:?}\n{dump}"
+        "(*q).key is getinteriorfield of the ARRAY at index + 3; ops={ops:?}\n{dump}"
     );
     assert!(
         !ops.iter().any(|op| match &op.kind {
-            OpKind::FieldRead { field, base, .. } => field.name == "key" && base == ptradd,
+            OpKind::FieldRead { field, .. } => field.name == "key",
             _ => false,
         }),
-        "no getattr on the ARRAY pointer; ops={ops:?}\n{dump}"
+        "no getattr of key on a raw item address; ops={ops:?}\n{dump}"
     );
 }
 
@@ -64031,8 +65197,11 @@ fn interior_field_address_of_copy_scalar_is_interior_read() {
     assert_eq!(field.taken_by_address, false);
     assert_eq!(item_ty, &ValueType::Int);
     assert_eq!(array_type_id.as_deref(), Some("GcArray<Point>"));
-    assert_eq!(base, &block.inputargs[0]);
-    assert_eq!(index, &block.inputargs[1]);
+    assert!(
+        resolved_interior_input_pair(block, base, index).is_some(),
+        "header and index stay live; inputargs={:?} base={base:?} index={index:?}",
+        block.inputargs
+    );
     assert!(
         !ops.iter().any(|op| is_lltype_direct_ptradd(op)),
         "ops={ops:?}"
@@ -66879,6 +68048,171 @@ fn one_word_handle_by_value_struct_decl_is_none() {
     );
 }
 
+/// A `#[repr(transparent)]` struct whose unique non-ZST field is a
+/// `RawPtr` of a str-family pointee is one word. `gc_ref_pointer` is
+/// false (`ValueType::Str`, `rstr.STRPTR`). `heaptracker.py`
+/// `all_fielddescrs` recurses only into `lltype.Struct`.
+/// `rordereddict.py` `_ll_dict_del_entry` stores `entry.key` as one
+/// field. A two-field struct stays an inlined STRUCT.
+#[test]
+fn transparent_rawptr_by_value_struct_decl_is_none() {
+    let utf8 = interior_struct(1, &["Utf8Str"], &[("hash", interior_i64())], 8, &[0], false);
+    let key = transparent_unique_field_decl(
+        0,
+        &["fixture", "StrPtrKey"],
+        interior_raw_mut(interior_adt(1)),
+    );
+    let pair = interior_struct(
+        2,
+        &["fixture", "Pair"],
+        &[("a", interior_i64()), ("b", interior_i64())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let key_ty = TyRef::Other(interior_adt(0).into());
+    let pair_ty = TyRef::Other(interior_adt(2).into());
+    let llbc = llbc_with_types("fixture", vec![key, utf8, pair], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    assert_eq!(super::tyref_to_value_type(&key_ty, &llbc), ValueType::Str);
+    assert!(
+        !super::gc_ref_pointer(&key_ty, &llbc, tomb, &gc, 0, &raw, None),
+        "a str pointer is not ValueType::Ref"
+    );
+    assert_eq!(
+        {
+            let decl = llbc.type_by_id(0).expect("StrPtrKey");
+            let node = super::tyref_node(&key_ty, &llbc)
+                .and_then(|node| super::strip_ty_indirections(node, &llbc))
+                .expect("StrPtrKey node");
+            super::transparent_rawptr_field_spelling(decl, node, &llbc)
+        }
+        .as_deref(),
+        Some("*mut Utf8Str"),
+        "a thin RawPtr wrapper is one lltype.Ptr field"
+    );
+    assert!(
+        super::tyref_by_value_struct_decl(&key_ty, &llbc, tomb, &gc, &raw, None).is_none(),
+        "a transparent single RawPtr is one field, not an inlined STRUCT"
+    );
+    let pair_decl = super::tyref_by_value_struct_decl(&pair_ty, &llbc, tomb, &gc, &raw, None)
+        .expect("a two-field struct stays an inlined STRUCT");
+    assert_eq!(pair_decl.item_meta.name_path_str(), "fixture::Pair");
+}
+
+/// A `#[repr(transparent)]` wrapper of a fat `RawPtr` is not one
+/// `lltype.py` `Ptr` word. `*mut str` and `*mut [u8]` stay inlined
+/// structs: `heaptracker.py` `all_fielddescrs` walks `value`.
+/// `u8` is not a pair-slice item (`vec_item_kind_for_spelling`), so
+/// the slice wrapper has no `value.len` shadow. A thin
+/// `*mut Utf8Str` wrapper still spells one field. The entry row uses
+/// the same gate (`entry_substituted_field_type`).
+#[test]
+fn transparent_fat_rawptr_keeps_aggregate_copy() {
+    let str_ptr = interior_raw_mut(serde_json::json!({
+        "Adt": {
+            "builtin": "Str",
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }));
+    let slice_ptr = interior_raw_mut(serde_json::json!({
+        "Slice": [
+            {"Scalar": {"Integer": {"Unsigned": "U8"}}},
+            null
+        ]
+    }));
+    let thin_ptr = interior_raw_mut(interior_adt(3));
+    let str_key = transparent_unique_field_decl(0, &["fixture", "StrFatKey"], str_ptr.clone());
+    let slice_key =
+        transparent_unique_field_decl(1, &["fixture", "SliceFatKey"], slice_ptr.clone());
+    let thin_key = transparent_unique_field_decl(2, &["fixture", "ThinKey"], thin_ptr);
+    let utf8 = interior_struct(3, &["Utf8Str"], &[("hash", interior_i64())], 8, &[0], false);
+    let llbc = llbc_with_types("fixture", vec![str_key, slice_key, thin_key, utf8], vec![]);
+    assert_eq!(
+        super::charon_type_value_to_ast_string(&str_ptr, &llbc, 0),
+        "*mut str"
+    );
+    assert_eq!(
+        super::charon_type_value_to_ast_string(&slice_ptr, &llbc, 0),
+        "*mut [u8]"
+    );
+    let tomb = no_tombstoned_leaves();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let str_ty = TyRef::Other(interior_adt(0).into());
+    let slice_ty = TyRef::Other(interior_adt(1).into());
+    let thin_ty = TyRef::Other(interior_adt(2).into());
+    let spelling = |ty: &TyRef, id: u64| {
+        let decl = llbc.type_by_id(id).expect("wrapper decl");
+        let node = super::tyref_node(ty, &llbc)
+            .and_then(|node| super::strip_ty_indirections(node, &llbc))
+            .expect("wrapper node");
+        super::transparent_rawptr_field_spelling(decl, node, &llbc)
+    };
+    assert_eq!(spelling(&str_ty, 0), None);
+    assert_eq!(spelling(&slice_ty, 1), None);
+    assert_eq!(spelling(&thin_ty, 2).as_deref(), Some("*mut Utf8Str"));
+    let copied_field = |ty: &TyRef, path: &str| {
+        let decl = super::tyref_by_value_struct_decl(ty, &llbc, tomb, &gc, &raw, None)
+            .expect("fat wrapper stays an inlined struct");
+        assert_eq!(decl.item_meta.name_path_str(), path);
+        super::collect_by_value_struct_leaves(decl, ty, &llbc, tomb, &gc, &raw, None)
+            .into_iter()
+            .map(|leaf| leaf.field.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        copied_field(&str_ty, "fixture::StrFatKey"),
+        vec!["value".to_string()]
+    );
+    assert_eq!(
+        copied_field(&slice_ty, "fixture::SliceFatKey"),
+        vec!["value".to_string()]
+    );
+    assert!(
+        super::tyref_by_value_struct_decl(&thin_ty, &llbc, tomb, &gc, &raw, None).is_none(),
+        "a thin RawPtr wrapper is still one field"
+    );
+    let key_field = TyRef::Other(serde_json::json!({"TypeVar": {"Bound": [0, 0]}}).into());
+    assert_eq!(
+        super::entry_substituted_field_type(
+            &key_field,
+            &["StrFatKey".to_string()],
+            &[interior_adt(0)],
+            &llbc,
+            &gc,
+        ),
+        "StrFatKey"
+    );
+    assert_eq!(
+        super::entry_substituted_field_type(
+            &key_field,
+            &["SliceFatKey".to_string()],
+            &[interior_adt(1)],
+            &llbc,
+            &gc,
+        ),
+        "SliceFatKey"
+    );
+    assert_eq!(
+        super::entry_substituted_field_type(
+            &key_field,
+            &["ThinKey".to_string()],
+            &[interior_adt(2)],
+            &llbc,
+            &gc,
+        ),
+        "*mut Utf8Str"
+    );
+}
+
 /// An outer struct whose field is a `repr(transparent)` generic wrapper
 /// instantiated at a two-word struct. The wrapper's unique non-ZST
 /// field is itself that struct (`heaptracker.all_fielddescrs` walks the
@@ -67087,6 +68421,337 @@ fn register_ordereddict_entry_rows_walks_nested_adt_fields() {
         .expect("exact layout for instantiated Entry");
     assert_eq!(layout.field_offsets.get("f_valid"), Some(&16));
     assert_eq!(layout.size, Some(40));
+}
+
+/// `Entry<K, V>` (`rordereddict.py` `DICTENTRY`): a `#[repr(transparent)]`
+/// key whose unique non-ZST field is a `RawPtr` keeps that pointer as
+/// the row spelling. A declared-GC class-root pointee's field lltype is
+/// `rclass.OBJECTPTR` (`rmodel.py` `externalvsinternal`, `gcref=False`).
+/// A str-family pointee is
+/// `rstr.STRPTR`. A two-field key stays one inline `lltype.Struct`.
+/// The item name keeps [`render_adt_type_args`]. The unsuffixed template
+/// is `??TypeVar`; `intern_field_rows` reads the monomorph
+/// `register_ordereddict_entry_rows` published (`get_ll_dict` mints one
+/// `DICTENTRY` per key/value pair).
+#[test]
+fn dictentry_transparent_rawptr_key_row_is_inner_pointer() {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+
+    let tv0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let tv1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let u64_ty = scalar_ty("U64");
+    let raw_u8 = serde_json::json!({"RawPtr": [
+        {"Scalar": {"Integer": {"Unsigned": "U8"}}},
+        "Mut"
+    ]});
+    let ptr_key = transparent_unique_field_decl(0, &["host", "PtrKey"], named_adt(1, vec![]));
+    let obj_ref = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["host", "ObjRef"], true),
+        "kind": {"Alias": {"aliased_ty": interior_raw_mut(interior_adt(2))}},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 8,
+                "align": 8,
+                "variant_layouts": [],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }]
+    });
+    let gc_class = interior_struct(
+        2,
+        &["owner", "GcClass"],
+        &[("w_class", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let str_ptr_key =
+        transparent_unique_field_decl(3, &["host", "StrPtrKey"], interior_raw_mut(interior_adt(4)));
+    let utf8 = interior_struct(4, &["Utf8Str"], &[("hash", interior_i64())], 8, &[0], false);
+    let wide_key = interior_struct(
+        5,
+        &["host", "WideKey"],
+        &[
+            (
+                "hash",
+                serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}),
+            ),
+            ("obj", raw_u8.clone()),
+        ],
+        16,
+        &[0, 8],
+        false,
+    );
+    let entry = serde_json::json!({
+        "def_id": 6,
+        "item_meta": interior_meta(&["host", "rordereddict_entries", "Entry"], true),
+        "kind": {"Struct": [
+            {"name": "key", "ty": tv0, "attr_info": null},
+            {"name": "f_valid", "ty": bool_ty, "attr_info": null},
+            {"name": "value", "ty": tv1, "attr_info": null},
+            {"name": "f_hash", "ty": u64_ty, "attr_info": null}
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "repr": {"repr_algo": "C", "align_modif": null, "transparent": false},
+                "variant_layouts": []
+            }
+        }]
+    });
+    let entry_of = |key_id: u64| named_adt(6, vec![named_adt(key_id, vec![]), raw_u8.clone()]);
+    let holder = type_decl_struct(
+        7,
+        &["host", "Holder"],
+        vec![
+            serde_json::json!({"name": "ptr", "ty": entry_of(0), "attr_info": null}),
+            serde_json::json!({"name": "text", "ty": entry_of(3), "attr_info": null}),
+            serde_json::json!({"name": "wide", "ty": entry_of(5), "attr_info": null}),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "host",
+        vec![
+            ptr_key,
+            obj_ref,
+            gc_class,
+            str_ptr_key,
+            utf8,
+            wide_key,
+            entry,
+            holder,
+        ],
+        vec![],
+    );
+    let mut known = std::collections::HashSet::new();
+    let mut fields = crate::front::semantic::StructFieldRegistry::default();
+    let mut ids = std::collections::HashMap::new();
+    let mut layouts = std::collections::HashMap::new();
+    let gc = std::collections::HashSet::new();
+    super::register_ordereddict_entry_rows(
+        &llbc,
+        &mut known,
+        &mut fields,
+        &mut ids,
+        &mut layouts,
+        &gc,
+        &std::collections::HashSet::new(),
+    );
+
+    let ptr_item = "rordereddict_entries::Entry<PtrKey,*mut u8>";
+    let str_item = "rordereddict_entries::Entry<StrPtrKey,*mut u8>";
+    let wide_item = "rordereddict_entries::Entry<WideKey,*mut u8>";
+    {
+        let row_ty = |item: &str, name: &str| -> String {
+            fields
+                .fields
+                .get(item)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {item}; keys={:?}",
+                        fields.fields.keys().collect::<Vec<_>>()
+                    )
+                })
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("{item} missing {name}"))
+                .ty
+                .clone()
+        };
+        assert_eq!(row_ty(ptr_item, "key"), "*mut GcClass");
+        assert_eq!(row_ty(str_item, "key"), "*mut Utf8Str");
+        assert_eq!(row_ty(wide_item, "key"), "WideKey");
+        for item in [ptr_item, str_item, wide_item] {
+            assert_eq!(row_ty(item, "value"), "*mut u8");
+            assert_eq!(row_ty(item, "f_valid"), "bool");
+            assert_eq!(row_ty(item, "f_hash"), "u64");
+        }
+    }
+
+    fields.fields.insert(
+        "rordereddict_entries::Entry".to_string(),
+        vec![
+            ("key".to_string(), "??TypeVar#0".to_string()),
+            ("f_valid".to_string(), "bool".to_string()),
+            ("value".to_string(), "??TypeVar#1".to_string()),
+            ("f_hash".to_string(), "u64".to_string()),
+        ],
+    );
+    let root = "owner::GcClass";
+    for key in ["GcClass", root] {
+        fields.class_identity.insert(
+            key.to_string(),
+            Some(crate::front::semantic::ClassIdentity {
+                id: majit_ir::descr::StructId::from_canonical(root),
+                spelling: root.to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::ObjectHeaded,
+            }),
+        );
+    }
+    fields.note_declared_gc_name(root);
+    fields.fields.insert(
+        root.to_string(),
+        vec![("w_class".to_string(), format!("*mut {root}"))],
+    );
+    fields.fields.insert(
+        "WideKey".to_string(),
+        vec![
+            ("hash".to_string(), "i64".to_string()),
+            ("obj".to_string(), "*mut u8".to_string()),
+        ],
+    );
+
+    let item_struct = |item: &str| {
+        let ptr = super::gcarray_item_struct_ptr_lltype(&fields, item).unwrap_or_else(|| {
+            panic!("item lltype {item}");
+        });
+        let LowLevelType::Ptr(p) = ptr else {
+            panic!("{item} pointer is Ptr, got {ptr:?}");
+        };
+        let PtrTarget::Struct(st) = p.TO else {
+            panic!("{item} targets a Struct, got {:?}", p.TO);
+        };
+        assert_eq!(st._name, item);
+        assert_eq!(st._gckind, GcKind::Raw);
+        st
+    };
+    let ptr_st = item_struct(ptr_item);
+    assert_eq!(
+        ptr_st.getattr_field_type("key"),
+        Some(OBJECTPTR.clone()),
+        "class-root key keeps the instance base pointer"
+    );
+
+    let str_st = item_struct(str_item);
+    assert_eq!(str_st.getattr_field_type("key"), Some(STRPTR.clone()));
+
+    let wide_st = item_struct(wide_item);
+    let wide_key = wide_st.getattr_field_type("key").expect("wide key");
+    let LowLevelType::Struct(wide) = &wide_key else {
+        panic!("two-field key stays an inline Struct, got {wide_key:?}");
+    };
+    assert_eq!(wide._name, "WideKey");
+    assert_eq!(wide._gckind, GcKind::Raw);
+    assert!(wide.getattr_field_type("hash").is_some());
+    assert!(wide.getattr_field_type("obj").is_some());
+}
+
+/// `(*entry).key = move key` of `Entry<TwoFieldKey, *mut u8>`.
+///
+/// `TwoFieldKey` is a two-field by-value struct. The generic `Entry`
+/// decl records no field offset. `repr(C)` makes
+/// `struct_field_offset_from_payload` `Some(0)`, so
+/// `emit_inlined_struct_leaf_copy` / `nest_inline_leaf` keep the
+/// inner leaf names (`hash`, `obj`) and the key's owner. A decl that
+/// is not `repr(C)` still spells `key.hash` / `key.obj`.
+#[test]
+fn dictentry_repr_c_by_value_key_store_keeps_inline_leaves() {
+    fn lower_key_store(repr_algo: &str) -> FunctionGraph {
+        let i64_ty = interior_i64();
+        let raw_u8 = interior_raw_mut(interior_u8());
+        // `type_by_id` indexes `type_decls` by position, so these
+        // `def_id`s are the vector slots.
+        let key = interior_struct(
+            0,
+            &["fixture", "TwoFieldKey"],
+            &[("hash", i64_ty), ("obj", raw_u8.clone())],
+            16,
+            &[0, 8],
+            false,
+        );
+        let tv0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+        let tv1 = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+        let entry = serde_json::json!({
+            "def_id": 1,
+            "item_meta": interior_meta(&["fixture", "Entry"], true),
+            "kind": {"Struct": [
+                {"name": "key", "ty": tv0, "attr_info": null},
+                {"name": "value", "ty": tv1, "attr_info": null}
+            ]},
+            "layout": [{
+                "key": "fixture-target",
+                "value": {
+                    "repr": {
+                        "repr_algo": repr_algo,
+                        "align_modif": null,
+                        "transparent": false
+                    },
+                    "variant_layouts": []
+                }
+            }]
+        });
+        let key_ty = interior_adt(0);
+        let entry_ty = named_adt(1, vec![key_ty.clone(), raw_u8]);
+        let entry_ref = serde_json::json!({"Ref": [null, entry_ty.clone(), "Mut"]});
+        let unit = serde_json::json!({
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": {"types": []}}
+        });
+        let caller = interior_caller(
+            "store_key",
+            2,
+            vec![entry_ref.clone(), key_ty.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("entry"), &entry_ref),
+                interior_local(2, Some("key"), &key_ty),
+            ],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_field(1, &entry_ref, &entry_ty, &key_ty, 0),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(2, &key_ty)}, "No"]
+                    }),
+                )],
+                interior_return(),
+            )],
+        );
+        let llbc = llbc_with_types("fixture", vec![key, entry], vec![caller]);
+        lower_interior(&llbc, "store_key")
+    }
+
+    let writes = |graph: &FunctionGraph| -> Vec<(String, Option<String>)> {
+        graph_ops(graph)
+            .into_iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } => {
+                    Some((field.name.clone(), field.owner_root.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let c_graph = lower_key_store("C");
+    let c_writes = writes(&c_graph);
+    let c_names: Vec<&str> = c_writes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        c_names,
+        ["hash", "obj"],
+        "offset 0 keeps the inner leaf names; writes={c_writes:?}"
+    );
+    for (name, owner) in &c_writes {
+        assert!(
+            owner
+                .as_deref()
+                .is_some_and(|owner| owner.ends_with("TwoFieldKey")),
+            "{name} owner must be the key, got {owner:?}"
+        );
+    }
+
+    let rust_graph = lower_key_store("Rust");
+    let rust_writes = writes(&rust_graph);
+    let rust_names: Vec<&str> = rust_writes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        rust_names,
+        ["key.hash", "key.obj"],
+        "unknown layout still dots the container field; writes={rust_writes:?}"
+    );
 }
 
 /// Generic `{u64, u64, T}` `repr(C)` whose layout offsets are unresolved.
@@ -69072,6 +70737,2681 @@ fn typed_items_block_header_write_is_unsupported() {
         }
         other => panic!("expected Unsupported, got {other:?}"),
     }
+}
+
+fn gcarray_item_fn_ptr(input: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [input],
+                "output": {"Tuple": []},
+                "is_unsafe": false
+            }
+        }
+    })
+}
+
+fn gcarray_item_fn_def_use(fun_id: u64, fn_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "Use": [{
+            "Const": [{
+                "FnDef": {
+                    "kind": {"Fun": fun_id},
+                    "generics": empty_generics()
+                }
+            }, fn_ty]
+        }, "No"]
+    })
+}
+
+fn gcarray_item_with_def_id(mut fun: serde_json::Value, def_id: u64) -> serde_json::Value {
+    fun["def_id"] = serde_json::json!(def_id);
+    fun
+}
+
+fn gcarray_item_read_fn(
+    name: &str,
+    def_id: u64,
+    owner_ptr: &serde_json::Value,
+    owner_ty: &serde_json::Value,
+    field_ty: &serde_json::Value,
+    field_idx: u64,
+) -> serde_json::Value {
+    gcarray_item_with_def_id(
+        interior_caller(
+            name,
+            1,
+            vec![owner_ptr.clone()],
+            field_ty.clone(),
+            vec![
+                interior_local(0, None, field_ty),
+                interior_local(1, Some("p"), owner_ptr),
+            ],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_place(0, field_ty),
+                    interior_use(interior_field(1, owner_ptr, owner_ty, field_ty, field_idx)),
+                )],
+                interior_return(),
+            )],
+        ),
+        def_id,
+    )
+}
+
+fn gcarray_item_write_fn(
+    name: &str,
+    def_id: u64,
+    owner_ptr: &serde_json::Value,
+    owner_ty: &serde_json::Value,
+    field_ty: &serde_json::Value,
+    field_idx: u64,
+) -> serde_json::Value {
+    let unit = interior_unit_ty();
+    gcarray_item_with_def_id(
+        interior_caller(
+            name,
+            2,
+            vec![owner_ptr.clone(), field_ty.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("p"), owner_ptr),
+                interior_local(2, Some("v"), field_ty),
+            ],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_field(1, owner_ptr, owner_ty, field_ty, field_idx),
+                    interior_use(interior_place(2, field_ty)),
+                )],
+                interior_return(),
+            )],
+        ),
+        def_id,
+    )
+}
+
+fn gcarray_item_borrow_fn(
+    name: &str,
+    def_id: u64,
+    owner_ptr: &serde_json::Value,
+    owner_ty: &serde_json::Value,
+    field_ty: &serde_json::Value,
+    field_idx: u64,
+    borrow_kind: &str,
+) -> serde_json::Value {
+    let field_ref = serde_json::json!({"Ref": [null, field_ty.clone(), borrow_kind]});
+    let field = interior_field(1, owner_ptr, owner_ty, field_ty, field_idx);
+    gcarray_item_with_def_id(
+        interior_caller(
+            name,
+            1,
+            vec![owner_ptr.clone()],
+            field_ref.clone(),
+            vec![
+                interior_local(0, None, &field_ref),
+                interior_local(1, Some("p"), owner_ptr),
+            ],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &field_ref),
+                    serde_json::json!({
+                        "Ref": {"place": field, "kind": borrow_kind, "ptr_metadata": null}
+                    }),
+                )],
+                interior_return(),
+            )],
+        ),
+        def_id,
+    )
+}
+
+fn gcarray_item_unit_fn(name: &str, def_id: u64, arg: &serde_json::Value) -> serde_json::Value {
+    let unit = interior_unit_ty();
+    gcarray_item_with_def_id(
+        interior_caller(
+            name,
+            1,
+            vec![arg.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("p"), arg),
+            ],
+            vec![interior_bb(vec![], interior_return())],
+        ),
+        def_id,
+    )
+}
+
+fn gcarray_item_install_fn(
+    name: &str,
+    def_id: u64,
+    hook_ptr: &serde_json::Value,
+    hook_ty: &serde_json::Value,
+    fn_ty: &serde_json::Value,
+    callee_id: u64,
+) -> serde_json::Value {
+    let unit = interior_unit_ty();
+    gcarray_item_with_def_id(
+        interior_caller(
+            name,
+            1,
+            vec![hook_ptr.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("hook"), hook_ptr),
+            ],
+            vec![interior_bb(
+                vec![interior_assign(
+                    interior_field(1, hook_ptr, hook_ty, fn_ty, 0),
+                    gcarray_item_fn_def_use(callee_id, fn_ty),
+                )],
+                interior_return(),
+            )],
+        ),
+        def_id,
+    )
+}
+
+fn gcarray_item_call_fn(
+    name: &str,
+    def_id: u64,
+    hook_ptr: &serde_json::Value,
+    hook_ty: &serde_json::Value,
+    fn_ty: &serde_json::Value,
+    arg_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let unit = interior_unit_ty();
+    gcarray_item_with_def_id(
+        interior_caller(
+            name,
+            2,
+            vec![hook_ptr.clone(), arg_ty.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("hook"), hook_ptr),
+                interior_local(2, Some("arg"), arg_ty),
+                interior_local(3, Some("cb"), fn_ty),
+            ],
+            vec![
+                interior_bb(
+                    vec![interior_assign(
+                        interior_place(3, fn_ty),
+                        interior_use(interior_field(1, hook_ptr, hook_ty, fn_ty, 0)),
+                    )],
+                    serde_json::json!({
+                        "span": interior_span(),
+                        "kind": {"Call": {
+                            "call": {
+                                "func": {"Dynamic": [
+                                    {"Read": interior_place(3, fn_ty)},
+                                    {"regions": []}
+                                ]},
+                                "args": [{"Read": interior_place(2, arg_ty)}]
+                            },
+                            "dest": interior_place(0, &unit),
+                            "target": 1,
+                            "on_unwind": 2
+                        }}
+                    }),
+                ),
+                interior_bb(vec![], interior_return()),
+                interior_bb(vec![], interior_unwind()),
+            ],
+        ),
+        def_id,
+    )
+}
+
+/// `{usize, [Item; 0]}` GcArray whose ITEM has a declared-GC pointer, a
+/// class-identity pointer, and an integer. `Holder` is declared GC and is
+/// not that ITEM. The three `Hook*` structs store one `fn` each so a
+/// Dynamic call is `discover_fnptr_field_families`, not a name lookup.
+fn gcarray_item_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let obj = interior_adt(0);
+    let plain = interior_adt(1);
+    let item = interior_adt(2);
+    let obj_ptr = interior_raw_mut(obj.clone());
+    let plain_ptr = interior_raw_mut(plain.clone());
+    let item_ptr = interior_raw_mut(item.clone());
+    let holder = interior_adt(4);
+    let holder_ptr = interior_raw_mut(holder.clone());
+    let gcref = interior_adt(5);
+    let gcref_ptr = interior_raw_mut(gcref.clone());
+    let hook_plain = interior_adt(6);
+    let hook_obj = interior_adt(7);
+    let hook_gcref = interior_adt(8);
+    let hook_plain_ptr = interior_raw_mut(hook_plain.clone());
+    let hook_obj_ptr = interior_raw_mut(hook_obj.clone());
+    let hook_gcref_ptr = interior_raw_mut(hook_gcref.clone());
+    let plain_fn = gcarray_item_fn_ptr(plain_ptr.clone());
+    let obj_fn = gcarray_item_fn_ptr(obj_ptr.clone());
+    let gcref_fn = gcarray_item_fn_ptr(gcref_ptr.clone());
+    let id_key = interior_adt(9);
+    let plain_key = interior_adt(10);
+    let utf8 = interior_adt(11);
+    let utf8_ptr = interior_raw_mut(utf8.clone());
+    let str_key = interior_adt(12);
+    let pair_key = interior_adt(13);
+    let id_item = interior_adt(14);
+    let id_item_ptr = interior_raw_mut(id_item.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Obj"],
+            &[("n", i64_ty.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Plain"],
+            &[("n", i64_ty.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Item"],
+            &[
+                ("value", obj_ptr.clone()),
+                ("plain", plain_ptr.clone()),
+                ("count", i64_ty.clone()),
+            ],
+            24,
+            &[0, 8, 16],
+            false,
+        ),
+        interior_struct(
+            3,
+            &["fixture", "Wrap"],
+            &[
+                ("length", usize_ty.clone()),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            4,
+            &["fixture", "Holder"],
+            &[("value", obj_ptr.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            5,
+            &["majit_gc", "header", "GCREFOpaque"],
+            &[("n", i64_ty.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            6,
+            &["fixture", "HookPlain"],
+            &[("cb", plain_fn.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            7,
+            &["fixture", "HookObj"],
+            &[("cb", obj_fn.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            8,
+            &["fixture", "HookGcref"],
+            &[("cb", gcref_fn.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        // `#[repr(transparent)]` newtype over a declared-GC pointer.
+        // `DICTENTRY` stores the inner `RawPtr` (`externalvsinternal`).
+        interior_struct(
+            9,
+            &["fixture", "IdKey"],
+            &[("obj", obj_ptr.clone())],
+            8,
+            &[0],
+            true,
+        ),
+        interior_struct(
+            10,
+            &["fixture", "PlainKey"],
+            &[("obj", plain_ptr.clone())],
+            8,
+            &[0],
+            true,
+        ),
+        // Leaf spelling is the rstr `STR` layout (`STR_LAYOUT_LEAVES`).
+        interior_struct(11, &["Utf8Str"], &[("n", i64_ty.clone())], 8, &[0], false),
+        interior_struct(
+            12,
+            &["fixture", "StrKey"],
+            &[("ptr", utf8_ptr.clone())],
+            8,
+            &[0],
+            true,
+        ),
+        // Two non-ZST fields: not a transparent pointer word. A read is
+        // the sub-struct pointer plus its leaves (`PtrRepr.rtype_getattr`
+        // / `getsubstruct`), not one scalar field.
+        interior_struct(
+            13,
+            &["fixture", "PairKey"],
+            &[("hash", i64_ty.clone()), ("obj", plain_ptr.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            14,
+            &["fixture", "IdItem"],
+            &[
+                ("key", id_key.clone()),
+                ("plain", plain_key.clone()),
+                ("text", str_key.clone()),
+                ("pair", pair_key.clone()),
+            ],
+            40,
+            &[0, 8, 16, 24],
+            false,
+        ),
+        interior_struct(
+            15,
+            &["fixture", "IdWrap"],
+            &[
+                ("length", usize_ty),
+                ("items", interior_array_zero(id_item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let funs = vec![
+        gcarray_item_read_fn("read_item_value", 20, &item_ptr, &item, &obj_ptr, 0),
+        gcarray_item_write_fn("write_item_value", 21, &item_ptr, &item, &obj_ptr, 0),
+        gcarray_item_read_fn("read_item_plain", 22, &item_ptr, &item, &plain_ptr, 1),
+        gcarray_item_write_fn("write_item_plain", 23, &item_ptr, &item, &plain_ptr, 1),
+        gcarray_item_read_fn("read_item_count", 24, &item_ptr, &item, &interior_i64(), 2),
+        gcarray_item_read_fn("read_holder_value", 25, &holder_ptr, &holder, &obj_ptr, 0),
+        gcarray_item_unit_fn("on_plain", 10, &plain_ptr),
+        gcarray_item_unit_fn("on_obj", 11, &obj_ptr),
+        gcarray_item_unit_fn("on_gcref", 12, &gcref_ptr),
+        gcarray_item_install_fn(
+            "install_plain",
+            13,
+            &hook_plain_ptr,
+            &hook_plain,
+            &plain_fn,
+            10,
+        ),
+        gcarray_item_install_fn("install_obj", 14, &hook_obj_ptr, &hook_obj, &obj_fn, 11),
+        gcarray_item_install_fn(
+            "install_gcref",
+            15,
+            &hook_gcref_ptr,
+            &hook_gcref,
+            &gcref_fn,
+            12,
+        ),
+        gcarray_item_call_fn(
+            "call_plain",
+            30,
+            &hook_plain_ptr,
+            &hook_plain,
+            &plain_fn,
+            &plain_ptr,
+        ),
+        gcarray_item_call_fn("call_obj", 31, &hook_obj_ptr, &hook_obj, &obj_fn, &obj_ptr),
+        gcarray_item_call_fn(
+            "call_gcref",
+            32,
+            &hook_gcref_ptr,
+            &hook_gcref,
+            &gcref_fn,
+            &gcref_ptr,
+        ),
+        gcarray_item_read_fn("read_id_key", 40, &id_item_ptr, &id_item, &id_key, 0),
+        gcarray_item_write_fn("write_id_key", 41, &id_item_ptr, &id_item, &id_key, 0),
+        gcarray_item_read_fn("read_plain_key", 42, &id_item_ptr, &id_item, &plain_key, 1),
+        gcarray_item_write_fn("write_plain_key", 43, &id_item_ptr, &id_item, &plain_key, 1),
+        gcarray_item_read_fn("read_str_key", 46, &id_item_ptr, &id_item, &str_key, 2),
+        gcarray_item_write_fn("write_str_key", 47, &id_item_ptr, &id_item, &str_key, 2),
+        gcarray_item_read_fn("read_pair_key", 44, &id_item_ptr, &id_item, &pair_key, 3),
+        gcarray_item_write_fn("write_pair_key", 45, &id_item_ptr, &id_item, &pair_key, 3),
+        gcarray_item_borrow_fn(
+            "borrow_pair_key_shared",
+            48,
+            &id_item_ptr,
+            &id_item,
+            &pair_key,
+            3,
+            "Shared",
+        ),
+        gcarray_item_borrow_fn(
+            "borrow_pair_key_mut",
+            49,
+            &id_item_ptr,
+            &id_item,
+            &pair_key,
+            3,
+            "Mut",
+        ),
+    ];
+    // Obj, Wrap, Holder, and IdWrap implement GcType. Item and IdItem
+    // do not: each is the non-GC struct inlined in `GcArray` (`lltype.py`).
+    llbc_with_declared_gc("fixture", types, funs, &[0, 3, 4, 15])
+}
+
+fn gcarray_item_ops(name: &str) -> Vec<SpaceOperation> {
+    let llbc = gcarray_item_llbc();
+    let graph = lower_interior(&llbc, name);
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter().cloned())
+        .collect()
+}
+
+fn gcarray_item_producing<'a>(ops: &'a [SpaceOperation], var: &Variable) -> &'a OpKind {
+    ops.iter()
+        .find_map(|op| (op.result.as_ref() == Some(var)).then_some(&op.kind))
+        .unwrap_or_else(|| panic!("missing producer of {var:?}\nops={ops:?}"))
+}
+
+fn gcarray_item_field_result<'a>(ops: &'a [SpaceOperation], field: &str) -> &'a Variable {
+    ops.iter()
+        .find_map(|op| match (&op.result, &op.kind) {
+            (Some(result), OpKind::InteriorFieldRead { field: desc, .. }) if desc.name == field => {
+                Some(result)
+            }
+            (Some(result), OpKind::FieldRead { field: desc, .. }) if desc.name == field => {
+                Some(result)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing field read {field}; ops={ops:?}"))
+}
+
+fn gcarray_item_cast_root_of_field_read(ops: &[SpaceOperation], field: &str) -> Option<String> {
+    let read = gcarray_item_field_result(ops, field);
+    ops.iter()
+        .find_map(|op| crate::model::cast_instance_of(&op.kind, read).map(str::to_string))
+}
+
+/// Stored word of `field`. A `GcArray` item pointer writes
+/// `setinteriorfield` (`InteriorFieldWrite.value`). A non-item owner
+/// still `setfield`s (`FieldWrite` `LinkArg::Value`).
+fn gcarray_item_stored_var<'a>(ops: &'a [SpaceOperation], field: &str) -> &'a Variable {
+    ops.iter()
+        .find_map(|op| match &op.kind {
+            OpKind::InteriorFieldWrite {
+                field: desc, value, ..
+            } if desc.name == field => value.as_variable(),
+            OpKind::FieldWrite {
+                field: desc, value, ..
+            } if desc.name == field => value.as_variable(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing field store {field}; ops={ops:?}"))
+}
+
+fn gcarray_item_is_base_ptr(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.as_slice()
+            == ["rpython", "rtyper", "annlowlevel", "cast_instance_to_base_ptr"]
+    )
+}
+
+fn gcarray_item_is_llstr(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.as_slice() == ["rpython", "rtyper", "annlowlevel", "llstr"]
+    )
+}
+
+fn gcarray_item_class_leaf(root: &str) -> &str {
+    root.rsplit("::").next().unwrap_or(root)
+}
+
+/// `(*item).value` where `value` is a classed declared-GC pointer stored
+/// as OBJECTPTR (`field_row_lltype`). Read is getfield then
+/// `cast_base_ptr_to_instance` (`annlowlevel.py` `cast_instance`).
+#[test]
+fn gcarray_item_gcref_field_read_is_getfield_then_cast_instance() {
+    let ops = gcarray_item_ops("read_item_value");
+    let root = gcarray_item_cast_root_of_field_read(&ops, "value")
+        .unwrap_or_else(|| panic!("GCREF item read must cast the getfield; ops={ops:?}"));
+    assert_eq!(
+        gcarray_item_class_leaf(&root),
+        "Obj",
+        "cast_gcref_to_instance names the class; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
+        "a GCREF read is cast_instance, not cast_instance_to_base_ptr; ops={ops:?}"
+    );
+}
+
+/// A classed declared-GC field uses OBJECTPTR in the generic field row.
+/// Store the `cast_instance_to_base_ptr` result (`annlowlevel.py`).
+#[test]
+fn gcarray_item_declared_gc_field_store_is_cast_to_base_ptr() {
+    let ops = gcarray_item_ops("write_item_value");
+    let var = gcarray_item_stored_var(&ops, "value");
+    let kind = gcarray_item_producing(&ops, var);
+    assert!(
+        gcarray_item_is_base_ptr(kind),
+        "setfield value matches the classed OBJECTPTR field; got {kind:?}; ops={ops:?}"
+    );
+}
+
+/// Class-identity pointer that is not declared GC is `rclass.OBJECTPTR`.
+/// Read is getfield then `cast_base_ptr_to_instance` (`cast_instance`).
+#[test]
+fn gcarray_item_objectptr_field_read_is_cast_instance() {
+    let ops = gcarray_item_ops("read_item_plain");
+    let root = gcarray_item_cast_root_of_field_read(&ops, "plain")
+        .unwrap_or_else(|| panic!("OBJECTPTR item read must cast the getfield; ops={ops:?}"));
+    assert_eq!(
+        gcarray_item_class_leaf(&root),
+        "Plain",
+        "cast_base_ptr_to_instance names the class; ops={ops:?}"
+    );
+}
+
+/// OBJECTPTR store is `cast_instance_to_base_ptr` then setfield.
+#[test]
+fn gcarray_item_objectptr_field_store_is_cast_to_base_ptr() {
+    let ops = gcarray_item_ops("write_item_plain");
+    let var = gcarray_item_stored_var(&ops, "plain");
+    let kind = gcarray_item_producing(&ops, var);
+    assert!(
+        gcarray_item_is_base_ptr(kind),
+        "setfield value is cast_instance_to_base_ptr; got {kind:?}\nops={ops:?}"
+    );
+}
+
+/// An integer ITEM field is not a pointer word. No cast.
+#[test]
+fn gcarray_item_scalar_field_read_has_no_cast() {
+    let ops = gcarray_item_ops("read_item_count");
+    assert!(
+        gcarray_item_cast_root_of_field_read(&ops, "count").is_none(),
+        "integer item field stays the getfield; ops={ops:?}"
+    );
+}
+
+/// A declared-GC owner that is not a `GcArray` ITEM keeps the raw GCREF
+/// word. The cast is only the ITEM external/internal boundary.
+#[test]
+fn gcarray_item_non_item_owner_gcref_field_read_has_no_cast() {
+    let ops = gcarray_item_ops("read_holder_value");
+    assert!(
+        gcarray_item_cast_root_of_field_read(&ops, "value").is_none(),
+        "non-item GC owner does not recast; ops={ops:?}"
+    );
+}
+
+fn gcarray_item_indirect_arg0(ops: &[SpaceOperation]) -> &Variable {
+    ops.iter()
+        .find_map(|op| match &op.kind {
+            OpKind::IndirectCall {
+                args, family_key, ..
+            } => {
+                assert!(
+                    family_key
+                        .as_ref()
+                        .is_some_and(crate::model::IndirectFamilyKey::is_fnptr_field),
+                    "stored fn-ptr call is the harvested field family; op={op:?}"
+                );
+                args.first()
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing IndirectCall; ops={ops:?}"))
+}
+
+/// Harvested field families are SomePBC. FunctionReprBase.call keeps the
+/// source argument annotation until rtyping, even if FuncType uses OBJECTPTR.
+#[test]
+fn gcarray_item_fnptr_field_family_keeps_classed_arg() {
+    for name in ["call_plain", "call_obj", "call_gcref"] {
+        let ops = gcarray_item_ops(name);
+        let arg = gcarray_item_indirect_arg0(&ops);
+        assert!(
+            matches!(gcarray_item_producing(&ops, arg), OpKind::Input { .. }),
+            "a closed family receives the source argument, not an erased pointer: {name}, {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
+            "OBJECTPTR is selected by FunctionReprBase.call after annotation: {name}, {ops:?}"
+        );
+    }
+}
+
+fn gcarray_item_ops_have_no_instance_cast(ops: &[SpaceOperation]) {
+    assert!(
+        ops.iter().all(|op| {
+            crate::model::cast_instance_root(&op.kind).is_none()
+                && !gcarray_item_is_base_ptr(&op.kind)
+        }),
+        "field is not an item pointer word; ops={ops:?}"
+    );
+}
+
+/// Transparent newtype over a declared-GC pointer. The `DICTENTRY` row
+/// is that `RawPtr` (`rmodel.py` `externalvsinternal`). Read is getfield
+/// then `cast_instance` of the pointee (`cast_gcref_to_instance`).
+#[test]
+fn gcarray_item_transparent_gcref_newtype_read_is_cast_instance() {
+    let ops = gcarray_item_ops("read_id_key");
+    let root = gcarray_item_cast_root_of_field_read(&ops, "key")
+        .unwrap_or_else(|| panic!("transparent GCREF newtype read must cast; ops={ops:?}"));
+    assert_eq!(
+        gcarray_item_class_leaf(&root),
+        "Obj",
+        "cast names the inner class; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
+        "declared-GC inner word is cast_instance, not cast_instance_to_base_ptr; ops={ops:?}"
+    );
+}
+
+/// The classed pointer newtype stores `cast_instance_to_base_ptr` then setfield.
+#[test]
+fn gcarray_item_transparent_declared_gc_newtype_store_is_cast_to_base_ptr() {
+    let ops = gcarray_item_ops("write_id_key");
+    let var = gcarray_item_stored_var(&ops, "key");
+    let kind = gcarray_item_producing(&ops, var);
+    assert!(
+        gcarray_item_is_base_ptr(kind),
+        "setfield value matches the classed OBJECTPTR field; got {kind:?}; ops={ops:?}"
+    );
+}
+
+/// Transparent newtype over a class-identity pointer that is not
+/// declared GC. The row is `OBJECTPTR`. Read is `cast_instance` of
+/// that class (`cast_base_ptr_to_instance`).
+#[test]
+fn gcarray_item_transparent_objectptr_newtype_read_is_cast_instance() {
+    let ops = gcarray_item_ops("read_plain_key");
+    let root = gcarray_item_cast_root_of_field_read(&ops, "plain")
+        .unwrap_or_else(|| panic!("transparent OBJECTPTR newtype read must cast; ops={ops:?}"));
+    assert_eq!(
+        gcarray_item_class_leaf(&root),
+        "Plain",
+        "cast names the inner class; ops={ops:?}"
+    );
+}
+
+/// OBJECTPTR newtype store is `cast_instance_to_base_ptr` then setfield.
+#[test]
+fn gcarray_item_transparent_objectptr_newtype_store_is_cast_to_base_ptr() {
+    let ops = gcarray_item_ops("write_plain_key");
+    let var = gcarray_item_stored_var(&ops, "plain");
+    let kind = gcarray_item_producing(&ops, var);
+    assert!(
+        gcarray_item_is_base_ptr(kind),
+        "setfield value is cast_instance_to_base_ptr; got {kind:?}\nops={ops:?}"
+    );
+}
+
+/// Transparent newtype over an rstr `STR` pointer. The row is
+/// `STRPTR`. The read is the getfield then one `hlstr`
+/// (`annlowlevel.py` `HLStrEntry`). Not `llstr`, and not
+/// `cast_instance`.
+#[test]
+fn gcarray_item_transparent_strptr_newtype_read_emits_one_hlstr() {
+    let ops = gcarray_item_ops("read_str_key");
+    let hl: Vec<_> = ops.iter().filter(|op| is_hlstr(&op.kind)).collect();
+    assert_eq!(
+        hl.len(),
+        1,
+        "STRPTR newtype read emits one hlstr; ops={ops:?}"
+    );
+    let read = gcarray_item_field_result(&ops, "text");
+    let OpKind::Call { args, .. } = &hl[0].kind else {
+        unreachable!("is_hlstr");
+    };
+    assert_eq!(
+        args.first().and_then(LinkArg::as_variable),
+        Some(read),
+        "hlstr argument is the getfield of text; ops={ops:?}"
+    );
+    gcarray_item_ops_have_no_instance_cast(&ops);
+    assert!(
+        !ops.iter().any(|op| gcarray_item_is_llstr(&op.kind)),
+        "STRPTR read does not emit llstr; ops={ops:?}"
+    );
+}
+
+/// Store of the newtype is `llstr` then setfield (`LLStrEntry`).
+#[test]
+fn gcarray_item_transparent_strptr_newtype_store_is_llstr_then_setfield() {
+    let ops = gcarray_item_ops("write_str_key");
+    let var = gcarray_item_stored_var(&ops, "text");
+    let kind = gcarray_item_producing(&ops, var);
+    assert!(
+        gcarray_item_is_llstr(kind),
+        "setfield value is llstr; got {kind:?}\nops={ops:?}"
+    );
+    assert!(
+        crate::model::cast_instance_root(kind).is_none() && !gcarray_item_is_base_ptr(kind),
+        "STRPTR store is llstr, not cast_instance; got {kind:?}\nops={ops:?}"
+    );
+}
+
+/// Two-field by-value key is not a pointer word. Its pointer leaf is
+/// `cast_base_ptr_to_instance` (`annlowlevel.py`) because the container
+/// is the `GcArray` ITEM (`rordereddict.py` `DICTENTRY`). The integer
+/// leaf is not cast. The item pointer is `(array, index)`
+/// (`rptr.py` `InteriorPtrRepr`); each leaf is `getinteriorfield`
+/// (`jtransform.py` `rewrite_op_getinteriorfield`), then the by-value
+/// constructor. A store into the item is `setinteriorfield` of the path
+/// `pair.hash` / `pair.obj` (`InteriorPtr.offsets` plus the leaf;
+/// `rewrite_op_setinteriorfield`), not a byte address. The store's
+/// pointer-leaf cast is
+/// [`gcarray_item_by_value_key_store_recasts_pointer_leaf`].
+#[test]
+fn gcarray_item_by_value_struct_pointer_leaf_is_item_cast() {
+    fn rows(ops: &[SpaceOperation], write: bool) -> Vec<(String, Option<String>)> {
+        ops.iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InteriorFieldRead { field, .. } if !write => {
+                    Some((field.name.clone(), field.owner_root.clone()))
+                }
+                OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. }
+                    if write =>
+                {
+                    Some((field.name.clone(), field.owner_root.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn is_item_address_cast(op: &SpaceOperation) -> bool {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "cast_ptr_to_int"
+                || leaf == "cast_int_to_ptr"
+                || leaf == "direct_ptradd")
+        ) || matches!(op.kind, OpKind::ConstInt(24))
+    }
+
+    let read = gcarray_item_ops("read_pair_key");
+    let read_fields = rows(&read, false);
+    let read_names: Vec<&str> = read_fields.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        !read_names.iter().any(|name| *name == "pair"),
+        "by-value key is not one scalar field; reads={read_fields:?}\nops={read:?}"
+    );
+    assert_eq!(
+        read_names,
+        ["pair.hash", "pair.obj"],
+        "known offset reads the inner leaves; reads={read_fields:?}\nops={read:?}"
+    );
+    for (name, owner) in &read_fields {
+        assert!(
+            owner
+                .as_deref()
+                .is_some_and(|owner| owner.ends_with("PairKey")),
+            "{name} owner must be the key, got {owner:?}"
+        );
+    }
+    let obj_root = gcarray_item_cast_root_of_field_read(&read, "pair.obj")
+        .unwrap_or_else(|| panic!("pointer leaf must cast the getfield; ops={read:?}"));
+    assert_eq!(
+        gcarray_item_class_leaf(&obj_root),
+        "Plain",
+        "cast_base_ptr_to_instance names the class; ops={read:?}"
+    );
+    assert!(
+        gcarray_item_cast_root_of_field_read(&read, "pair.hash").is_none(),
+        "integer leaf stays the getfield; ops={read:?}"
+    );
+    let stored_obj = gcarray_item_stored_var(&read, "obj");
+    let stored_kind = gcarray_item_producing(&read, stored_obj);
+    assert_eq!(
+        gcarray_item_class_leaf(crate::model::cast_instance_root(stored_kind).unwrap_or("")),
+        "Plain",
+        "aggregate stores the cast, not the raw getfield; got {stored_kind:?}\nops={read:?}"
+    );
+    assert!(
+        !read.iter().any(is_item_address_cast),
+        "item pointer is not a byte address; ops={read:?}"
+    );
+    // `emit_span_aggregate` emits the empty struct ctor. The returned
+    // value escapes, so `scalar_replace_named_struct_aggregates` leaves
+    // `New` plus the leaf stores (`rewrite_op_malloc`).
+    assert!(
+        read.iter().any(
+            |op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "PairKey" || owner.ends_with("::PairKey"))
+        ),
+        "by-value key is the aggregate New; ops={read:?}"
+    );
+    let read_writes = rows(&read, true);
+    let write_names: Vec<&str> = read_writes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        write_names,
+        ["hash", "obj"],
+        "the rebuilt value stores the inner leaves; writes={read_writes:?}"
+    );
+    for (name, owner) in &read_writes {
+        assert!(
+            owner
+                .as_deref()
+                .is_some_and(|owner| owner.ends_with("PairKey")),
+            "{name} store owner must be the key, got {owner:?}"
+        );
+    }
+
+    let write = gcarray_item_ops("write_pair_key");
+    let stored = rows(&write, true);
+    let stored_names: Vec<&str> = stored.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        !stored_names.iter().any(|name| *name == "pair"),
+        "the store is not one scalar field; writes={stored:?}\nops={write:?}"
+    );
+    assert_eq!(
+        stored_names,
+        ["pair.hash", "pair.obj"],
+        "setinteriorfield names the leaf path; writes={stored:?}\nops={write:?}"
+    );
+    assert!(
+        !write.iter().any(is_item_address_cast),
+        "item store is not a byte address; ops={write:?}"
+    );
+}
+
+/// By-value `(*item).key` where `Item` is `{ hash, key: Key }` and `Key`
+/// is `{ key, hash }`. `getinteriorfield` / `setinteriorfield` spell both
+/// segments (`InteriorPtrRepr.rtype_getattr` / `rtype_setattr`).
+#[test]
+fn gcarray_item_by_value_same_named_nested_field_is_full_path() {
+    fn interior_names(ops: &[SpaceOperation], write: bool) -> Vec<String> {
+        ops.iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InteriorFieldRead { field, .. } if !write => Some(field.name.clone()),
+                OpKind::InteriorFieldWrite { field, .. } if write => Some(field.name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let usize_ty = interior_usize();
+    let key = interior_adt(0);
+    let item = interior_adt(1);
+    let item_ptr = interior_raw_mut(item.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Key"],
+            &[("key", usize_ty.clone()), ("hash", usize_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Item"],
+            &[("hash", usize_ty.clone()), ("key", key.clone())],
+            24,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Wrap"],
+            &[
+                ("length", usize_ty),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let funs = vec![
+        gcarray_item_read_fn("read_same_named_key", 60, &item_ptr, &item, &key, 1),
+        gcarray_item_write_fn("write_same_named_key", 61, &item_ptr, &item, &key, 1),
+    ];
+    let llbc = llbc_with_declared_gc("fixture", types, funs, &[2]);
+
+    let read = lower_interior(&llbc, "read_same_named_key");
+    let read_ops: Vec<SpaceOperation> = read
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter().cloned())
+        .collect();
+    let read_names = interior_names(&read_ops, false);
+    assert_eq!(
+        read_names,
+        ["key.key", "key.hash"],
+        "by-value read keeps both segments; reads={read_names:?}\nops={read_ops:?}"
+    );
+
+    let write = lower_interior(&llbc, "write_same_named_key");
+    let write_ops: Vec<SpaceOperation> = write
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter().cloned())
+        .collect();
+    let write_names = interior_names(&write_ops, true);
+    assert_eq!(
+        write_names,
+        ["key.key", "key.hash"],
+        "by-value store keeps both segments; writes={write_names:?}\nops={write_ops:?}"
+    );
+}
+
+/// By-value store into an ITEM key recasts the pointer leaf before
+/// `setinteriorfield` of `pair.obj` (`rdict.py` `recast_key`,
+/// `llops.convertvar`; `jtransform.py` `rewrite_op_setinteriorfield`).
+/// `Plain` is not declared GC, so the cast is `cast_instance_to_base_ptr`
+/// (`annlowlevel.py`). The `hash` leaf is the integer word and stays the
+/// `FieldRead` of the source struct.
+#[test]
+fn gcarray_item_by_value_key_store_recasts_pointer_leaf() {
+    let ops = gcarray_item_ops("write_pair_key");
+    let refs: Vec<&SpaceOperation> = ops.iter().collect();
+    let hash_read = field_read_of(&refs, "hash");
+    let obj_read = field_read_of(&refs, "obj");
+
+    let hash_var = gcarray_item_stored_var(&ops, "pair.hash");
+    assert_eq!(
+        hash_var, hash_read,
+        "hash leaf is the FieldRead, unchanged; ops={ops:?}"
+    );
+    let hash_kind = gcarray_item_producing(&ops, hash_var);
+    assert!(
+        matches!(hash_kind, OpKind::FieldRead { field, .. } if field.name == "hash"),
+        "hash producer is the FieldRead; got {hash_kind:?}\nops={ops:?}"
+    );
+    assert!(
+        crate::model::cast_instance_root(hash_kind).is_none()
+            && !gcarray_item_is_base_ptr(hash_kind),
+        "hash leaf is not recast; got {hash_kind:?}\nops={ops:?}"
+    );
+
+    let obj_var = gcarray_item_stored_var(&ops, "pair.obj");
+    let obj_kind = gcarray_item_producing(&ops, obj_var);
+    assert!(
+        gcarray_item_is_base_ptr(obj_kind),
+        "obj FieldWrite is cast_instance_to_base_ptr; got {obj_kind:?}\nops={ops:?}"
+    );
+    assert!(
+        crate::model::cast_instance_root(obj_kind).is_none(),
+        "store cast is cast_instance_to_base_ptr, not cast_instance; got {obj_kind:?}\nops={ops:?}"
+    );
+    let OpKind::Call { args, .. } = obj_kind else {
+        unreachable!("base-ptr cast is a call");
+    };
+    assert_eq!(
+        args.first().and_then(LinkArg::as_variable),
+        Some(obj_read),
+        "cast operand is the obj FieldRead; ops={ops:?}"
+    );
+    let cast_idx = ops
+        .iter()
+        .position(|op| op.result.as_ref() == Some(obj_var) && gcarray_item_is_base_ptr(&op.kind))
+        .expect("cast op");
+    let write_idx = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "pair.obj"
+            )
+        })
+        .expect("obj InteriorFieldWrite");
+    let obj_read_idx = ops
+        .iter()
+        .position(|op| {
+            matches!(
+                (&op.result, &op.kind),
+                (Some(result), OpKind::FieldRead { field, .. })
+                    if result == obj_read && field.name == "obj"
+            )
+        })
+        .expect("obj FieldRead");
+    assert!(
+        obj_read_idx < cast_idx && cast_idx < write_idx,
+        "FieldRead, then cast_instance_to_base_ptr, then setinteriorfield; ops={ops:?}"
+    );
+}
+
+/// Shared `&(*item).pair` is the same leaf copy as the value read
+/// (`ll_dict_lookup` reads the key as a value): `getinteriorfield` of
+/// each leaf (`rptr.py` `InteriorPtrRepr.rtype_getattr`). `&mut (*item).pair`
+/// is that same interior word (`rtype_getattr` of a container), not a
+/// byte address (`jtransform.py` `rewrite_op_direct_ptradd` is raw-only).
+/// A copy would drop a write through the referent.
+#[test]
+fn gcarray_item_shared_borrow_of_by_value_key_is_leaf_copy() {
+    fn read_names(ops: &[SpaceOperation]) -> Vec<String> {
+        ops.iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InteriorFieldRead { field, .. } => Some(field.name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn has_pair_new(ops: &[SpaceOperation]) -> bool {
+        ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::New { owner, .. } if owner == "PairKey" || owner.ends_with("::PairKey")
+            )
+        })
+    }
+
+    let shared = gcarray_item_ops("borrow_pair_key_shared");
+    let shared_names = read_names(&shared);
+    assert_eq!(
+        shared_names,
+        ["pair.hash", "pair.obj"],
+        "shared borrow reads the inner leaves; ops={shared:?}"
+    );
+    assert!(
+        has_pair_new(&shared),
+        "shared borrow rebuilds the key; ops={shared:?}"
+    );
+    assert!(
+        !shared_names.iter().any(|name| name == "pair"),
+        "shared borrow is not one getfield of pair; ops={shared:?}"
+    );
+
+    let mutable = gcarray_item_ops("borrow_pair_key_mut");
+    assert!(
+        !has_pair_new(&mutable),
+        "mutable borrow does not copy the key; ops={mutable:?}"
+    );
+    let mut_names = read_names(&mutable);
+    assert!(
+        !mut_names
+            .iter()
+            .any(|name| name == "hash" || name == "obj" || name.contains('.')),
+        "mutable borrow does not read the key leaves; reads={mut_names:?} ops={mutable:?}"
+    );
+    assert!(
+        !mutable.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| {
+                leaf == "cast_ptr_to_int" || leaf == "cast_int_to_ptr" || leaf == "direct_ptradd"
+            })
+        )),
+        "mutable borrow of a nested item field is the interior word; ops={mutable:?}"
+    );
+}
+
+/// Integer `GcArray` item with one container field. `Wrap` is the
+/// declared-GC `{usize, [Item; 0]}` wrapper; `Item` is the inlined struct.
+fn container_borrow_item_types() -> (
+    Vec<serde_json::Value>,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+) {
+    let i64_ty = interior_i64();
+    let pair = interior_adt(0);
+    let item = interior_adt(1);
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Pair"],
+            &[("hash", i64_ty.clone()), ("obj", i64_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Item"],
+            &[("pair", pair.clone()), ("n", i64_ty)],
+            24,
+            &[0, 16],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Wrap"],
+            &[
+                ("length", interior_usize()),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let item_ptr = interior_raw_mut(item.clone());
+    let pair_mut = interior_mut_ref(pair.clone());
+    (types, item_ptr, item, pair, pair_mut)
+}
+
+fn op_producer<'g>(graph: &'g FunctionGraph, var: &Variable) -> Option<&'g OpKind> {
+    graph.blocks.iter().find_map(|block| {
+        block
+            .operations
+            .iter()
+            .find_map(|op| (op.result.as_ref() == Some(var)).then_some(&op.kind))
+    })
+}
+
+fn same_as_operand<'g>(graph: &'g FunctionGraph, var: &Variable) -> Option<&'g Variable> {
+    match op_producer(graph, var)? {
+        OpKind::UnaryOp { op, operand, .. } if op == "same_as" => Some(operand),
+        _ => None,
+    }
+}
+
+/// `operand` is `p`, or a block input fed only by `p`.
+fn variable_is_original_parent(
+    graph: &FunctionGraph,
+    operand: &Variable,
+    parent: &Variable,
+) -> bool {
+    if operand == parent {
+        return true;
+    }
+    let Some(block) = graph
+        .blocks
+        .iter()
+        .find(|block| block.inputargs.iter().any(|arg| arg == operand))
+    else {
+        return false;
+    };
+    let idx = block
+        .inputargs
+        .iter()
+        .position(|arg| arg == operand)
+        .expect("inputarg index");
+    let mut saw = false;
+    for pred in &graph.blocks {
+        for link in &pred.exits {
+            if link.target != block.id {
+                continue;
+            }
+            saw = true;
+            if link.args.get(idx).and_then(LinkArg::as_variable) != Some(parent) {
+                return false;
+            }
+        }
+    }
+    saw
+}
+
+/// `(*b).hash = v` after `&mut (*item).pair` stores through the captured
+/// word: `InteriorFieldWrite` `"pair.hash"` whose `ptr` is a `same_as`
+/// of the original item, or a phi of those words.
+fn assert_store_targets_original_parent(graph: &FunctionGraph, parent: &Variable) {
+    let write = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "pair.hash"
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "store is setinteriorfield pair.hash; graph={}",
+                graph.dump()
+            )
+        });
+    let OpKind::InteriorFieldWrite { base, .. } = &write.kind else {
+        unreachable!("matched InteriorFieldWrite");
+    };
+    let ptr_read = op_producer(graph, base)
+        .unwrap_or_else(|| panic!("write base has a producer; graph={}", graph.dump()));
+    let OpKind::FieldRead {
+        base: word, field, ..
+    } = ptr_read
+    else {
+        panic!(
+            "write base is FieldRead ptr; got {ptr_read:?}\ngraph={}",
+            graph.dump()
+        );
+    };
+    assert_eq!(
+        field.name,
+        "ptr",
+        "interior ptr field; graph={}",
+        graph.dump()
+    );
+    assert!(
+        word != parent,
+        "the store must not unpack the item pointer after it was rebound; graph={}",
+        graph.dump()
+    );
+    let operands: Vec<&Variable> = if let Some(operand) = same_as_operand(graph, word) {
+        vec![operand]
+    } else {
+        let join = graph
+            .blocks
+            .iter()
+            .find(|block| block.inputargs.iter().any(|arg| arg == word))
+            .unwrap_or_else(|| panic!("borrow word is a join input; graph={}", graph.dump()));
+        let idx = join
+            .inputargs
+            .iter()
+            .position(|arg| arg == word)
+            .expect("join input index");
+        let mut preds = Vec::new();
+        for pred in &graph.blocks {
+            for link in &pred.exits {
+                if link.target != join.id {
+                    continue;
+                }
+                let arg = link
+                    .args
+                    .get(idx)
+                    .and_then(LinkArg::as_variable)
+                    .unwrap_or_else(|| panic!("join link arg; graph={}", graph.dump()));
+                let operand = same_as_operand(graph, arg).unwrap_or_else(|| {
+                    panic!("predecessor is same_as of the item; graph={}", graph.dump())
+                });
+                preds.push(operand);
+            }
+        }
+        assert!(
+            preds.len() >= 2,
+            "both arms must reach the join; graph={}",
+            graph.dump()
+        );
+        preds
+    };
+    for operand in operands {
+        assert!(
+            variable_is_original_parent(graph, operand, parent),
+            "same_as operand must be the original item word; graph={}",
+            graph.dump()
+        );
+    }
+    let bare_hash = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } | OpKind::InteriorFieldWrite { field, .. } => {
+                field.name == "hash"
+            }
+            _ => false,
+        });
+    assert!(
+        !bare_hash,
+        "the store names the container path; graph={}",
+        graph.dump()
+    );
+}
+
+/// Borrowed word: `PARENTTYPE` is the `GcArray` and `TO` is the lltype
+/// reached by walking `fields` from `Array.OF`
+/// (`_interior_ptr._expose`, `InteriorPtr.TO`).
+fn assert_borrowed_word_targets_field(graph: &FunctionGraph, word: &Variable, fields: &[&str]) {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+    let borrowed = super::operation::annotated_interior(word)
+        .unwrap_or_else(|| panic!("borrow word is SomeInteriorPtr; graph={}", graph.dump()));
+    let parent = borrowed.ll_ptrtype.PARENTTYPE.as_ref();
+    let LowLevelType::Array(array) = parent else {
+        panic!(
+            "PARENTTYPE is the array, got {parent:?}; graph={}",
+            graph.dump()
+        );
+    };
+    assert_eq!(array._gckind, GcKind::Gc);
+    let item = array.OF.clone();
+    let mut current = item.clone();
+    for name in fields {
+        let LowLevelType::Struct(st) = &current else {
+            panic!("container before {name} is a struct, got {current:?}");
+        };
+        current = st
+            .getattr_field_type(name)
+            .unwrap_or_else(|| panic!("field {name} on {:?}", st._name));
+    }
+    assert!(current.is_container_type());
+    assert_eq!(borrowed.ll_ptrtype.TO.as_ref(), &current);
+    assert_ne!(borrowed.ll_ptrtype.TO.as_ref(), &item);
+}
+
+/// `&mut (*p).pair`, then `p = q`, then `(*b).hash = v`. The store keeps
+/// the word captured at the borrow (`InteriorPtrRepr.rtype_getattr`).
+#[test]
+fn container_borrow_store_ignores_later_item_reassign() {
+    let (types, item_ptr, item, pair, pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let unit = interior_unit_ty();
+    let caller = interior_caller(
+        "reassign_item_after_borrow",
+        3,
+        vec![item_ptr.clone(), item_ptr.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("q"), &item_ptr),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("b"), &pair_mut),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(4, &pair_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    interior_place(1, &item_ptr),
+                    interior_use(interior_place(2, &item_ptr)),
+                ),
+                interior_assign(
+                    interior_field(4, &pair_mut, &pair, &i64_ty, 0),
+                    interior_use(interior_place(3, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[2]);
+    let graph = lower_interior(&llbc, "reassign_item_after_borrow");
+    let start = &graph.block(graph.startblock).inputargs;
+    assert_store_targets_original_parent(&graph, &start[0]);
+    let q = &start[1];
+    let write_base = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::InteriorFieldWrite { base, field, .. } if field.name == "pair.hash" => {
+                Some(base)
+            }
+            _ => None,
+        })
+        .expect("pair.hash write");
+    let OpKind::FieldRead { base: word, .. } = op_producer(&graph, write_base).expect("ptr read")
+    else {
+        panic!("ptr read");
+    };
+    let operand = same_as_operand(&graph, word).expect("same_as");
+    assert!(
+        operand != q,
+        "reassigning p must not retarget the borrow; graph={}",
+        graph.dump()
+    );
+    assert_borrowed_word_targets_field(&graph, word, &["pair"]);
+}
+
+/// `let b2 = b` shares the interior word (`Rvalue::Use` reuses the
+/// Variable). A store through the copy keeps the captured path.
+#[test]
+fn container_borrow_copy_stores_through_same_path() {
+    let (types, item_ptr, item, pair, pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let unit = interior_unit_ty();
+    let caller = interior_caller(
+        "copy_container_borrow",
+        2,
+        vec![item_ptr.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("b"), &pair_mut),
+            interior_local(4, Some("b2"), &pair_mut),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &pair_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    interior_place(4, &pair_mut),
+                    interior_use(interior_place(3, &pair_mut)),
+                ),
+                interior_assign(
+                    interior_field(4, &pair_mut, &pair, &i64_ty, 0),
+                    interior_use(interior_place(2, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[2]);
+    let graph = lower_interior(&llbc, "copy_container_borrow");
+    let parent = &graph.block(graph.startblock).inputargs[0];
+    assert_store_targets_original_parent(&graph, parent);
+}
+
+/// Both arms borrow `&mut (*p).pair`. The join store uses the phi of
+/// those words (`FrameState.union` of equal `SomeInteriorPtr`).
+#[test]
+fn container_borrow_phi_stores_through_agreed_path() {
+    let (types, item_ptr, item, pair, pair_mut) = container_borrow_item_types();
+    let i64_ty = interior_i64();
+    let bool_ty = interior_bool();
+    let unit = interior_unit_ty();
+    let borrow = serde_json::json!({
+        "Ref": {
+            "place": interior_field(1, &item_ptr, &item, &pair, 0),
+            "kind": "Mut",
+            "ptr_metadata": null
+        }
+    });
+    let caller = interior_caller(
+        "phi_container_borrow",
+        3,
+        vec![item_ptr.clone(), bool_ty.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("cond"), &bool_ty),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("b"), &pair_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 1, 2),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &pair_mut),
+                    borrow.clone(),
+                )],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![interior_assign(interior_place(4, &pair_mut), borrow)],
+                interior_goto(3),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_field(4, &pair_mut, &pair, &i64_ty, 0),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                    // The return slot must be written before the edge into
+                    // the trailing Return. An uninitialised `()` is live
+                    // across the switch and the edge is refused.
+                    interior_assign(
+                        interior_place(0, &unit),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                ],
+                interior_goto(4),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[2]);
+    let graph = lower_interior(&llbc, "phi_container_borrow");
+    let parent = &graph.block(graph.startblock).inputargs[0];
+    assert_store_targets_original_parent(&graph, parent);
+}
+
+/// `&mut (*p).outer` then `&mut (*b).inner`, then `(*c).leaf = v`.
+/// The leaf store names the whole path. The inner word's `TO` is
+/// `Inner` (`_interior_ptr._expose`) and `PARENTTYPE` stays the array.
+#[test]
+fn container_borrow_two_level_leaf_store() {
+    let i64_ty = interior_i64();
+    let inner = interior_adt(0);
+    let outer = interior_adt(1);
+    let item = interior_adt(2);
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Inner"],
+            &[("leaf", i64_ty.clone()), ("extra", i64_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Outer"],
+            &[("inner", inner.clone())],
+            16,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Item"],
+            &[("outer", outer.clone()), ("n", i64_ty.clone())],
+            24,
+            &[0, 16],
+            false,
+        ),
+        interior_struct(
+            3,
+            &["fixture", "Wrap"],
+            &[
+                ("length", interior_usize()),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let item_ptr = interior_raw_mut(item.clone());
+    let outer_mut = interior_mut_ref(outer.clone());
+    let inner_mut = interior_mut_ref(inner.clone());
+    let unit = interior_unit_ty();
+    let caller = interior_caller(
+        "two_level_container_borrow",
+        2,
+        vec![item_ptr.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &item_ptr),
+            interior_local(2, Some("v"), &i64_ty),
+            interior_local(3, Some("b"), &outer_mut),
+            interior_local(4, Some("c"), &inner_mut),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &outer_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(1, &item_ptr, &item, &outer, 0),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    interior_place(4, &inner_mut),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_field(3, &outer_mut, &outer, &inner, 0),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                ),
+                interior_assign(
+                    interior_field(4, &inner_mut, &inner, &i64_ty, 0),
+                    interior_use(interior_place(2, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[3]);
+    let graph = lower_interior(&llbc, "two_level_container_borrow");
+    let write_base = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::InteriorFieldWrite { base, field, .. } if field.name == "outer.inner.leaf" => {
+                Some(base)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("outer.inner.leaf write; graph={}", graph.dump()));
+    let OpKind::FieldRead { base: word, .. } = op_producer(&graph, write_base).expect("ptr read")
+    else {
+        panic!("ptr read; graph={}", graph.dump());
+    };
+    assert_borrowed_word_targets_field(&graph, word, &["outer", "inner"]);
+}
+
+/// `ptr::add` into one local, then a read or store of one ITEM word.
+/// The add dest is an `interior_field_alias`, so the field op is
+/// [`OpKind::InteriorFieldRead`] / [`OpKind::InteriorFieldWrite`] on the
+/// array input. `harvested_ll_objectptr_field` casts an OBJECTPTR word
+/// (`maybe_cast_harvested_objectptr_field_load` /
+/// `emit_cast_instance_to_base_ptr_store`). `ItemFieldWord::GcRef`
+/// adds `cast_instance` (`cast_gcref_to_instance` /
+/// `cast_instance_to_gcref`). `ItemFieldWord::Str` adds one `hlstr`
+/// on a read (`annlowlevel.py` `HLStrEntry`) and one `llstr` on a
+/// store (`LLStrEntry`). One cast per word.
+fn alias_item_word_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let plain = interior_adt(0);
+    let text = interior_adt(1);
+    let item = interior_adt(2);
+    let wrap = interior_adt(3);
+    let plain_ptr = interior_raw_mut(plain.clone());
+    let text_ptr = interior_raw_mut(text.clone());
+    let item_ptr = interior_raw_mut(item.clone());
+    let wrap_ptr = interior_raw_mut(wrap.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Plain"],
+            &[("n", i64_ty.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(1, &["Utf8Str"], &[("n", i64_ty.clone())], 8, &[0], false),
+        interior_struct(
+            2,
+            &["fixture", "Item"],
+            &[
+                ("plain", plain_ptr.clone()),
+                ("text", text_ptr.clone()),
+                ("slot", wrap_ptr.clone()),
+            ],
+            24,
+            &[0, 8, 16],
+            false,
+        ),
+        interior_struct(
+            3,
+            &["fixture", "Wrap"],
+            &[
+                ("length", usize_ty.clone()),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let read = |name: &str, def_id: u64, field_ty: &serde_json::Value, field_idx: u64| {
+        interior_fun(
+            def_id,
+            name,
+            2,
+            vec![item_ptr.clone(), usize_ty.clone()],
+            field_ty.clone(),
+            vec![
+                interior_local(0, None, field_ty),
+                interior_local(1, Some("p"), &item_ptr),
+                interior_local(2, Some("i"), &usize_ty),
+                interior_local(3, Some("slot"), &item_ptr),
+            ],
+            vec![
+                interior_bb(
+                    vec![],
+                    interior_call(
+                        1,
+                        vec![
+                            interior_copy(interior_place(1, &item_ptr)),
+                            interior_copy(interior_place(2, &usize_ty)),
+                        ],
+                        interior_place(3, &item_ptr),
+                        2,
+                        1,
+                    ),
+                ),
+                interior_bb(vec![], interior_unwind()),
+                interior_bb(
+                    vec![interior_assign(
+                        interior_place(0, field_ty),
+                        interior_use(interior_field(3, &item_ptr, &item, field_ty, field_idx)),
+                    )],
+                    interior_return(),
+                ),
+            ],
+        )
+    };
+    let write = |name: &str, def_id: u64, field_ty: &serde_json::Value, field_idx: u64| {
+        let unit = interior_unit_ty();
+        interior_fun(
+            def_id,
+            name,
+            3,
+            vec![item_ptr.clone(), usize_ty.clone(), field_ty.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("p"), &item_ptr),
+                interior_local(2, Some("i"), &usize_ty),
+                interior_local(3, Some("v"), field_ty),
+                interior_local(4, Some("slot"), &item_ptr),
+            ],
+            vec![
+                interior_bb(
+                    vec![],
+                    interior_call(
+                        1,
+                        vec![
+                            interior_copy(interior_place(1, &item_ptr)),
+                            interior_copy(interior_place(2, &usize_ty)),
+                        ],
+                        interior_place(4, &item_ptr),
+                        2,
+                        1,
+                    ),
+                ),
+                interior_bb(vec![], interior_unwind()),
+                interior_bb(
+                    vec![
+                        interior_assign(
+                            interior_field(4, &item_ptr, &item, field_ty, field_idx),
+                            interior_use(interior_place(3, field_ty)),
+                        ),
+                        // Return reads `_0`. A `()` result is assigned in
+                        // this block, so the call edge does not carry it.
+                        interior_assign(
+                            interior_place(0, &unit),
+                            serde_json::json!({"Aggregate": ["Tuple", []]}),
+                        ),
+                    ],
+                    interior_return(),
+                ),
+            ],
+        )
+    };
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![item_ptr.clone(), usize_ty.clone()],
+        item_ptr.clone(),
+    );
+    // Wrap implements GcType and is the `{length, [Item; 0]}` body.
+    // Item does not: it is the non-GC struct inlined in `GcArray`
+    // (`lltype.py`). Plain is a classed pointer (`OBJECTPTR`).
+    // `Utf8Str` is `STRPTR`. Wrap has no ClassDef
+    // (`struct_root_refuses_classdef_new`), so `*mut Wrap` is `GCREF`.
+    // `fun_decls` is indexed by def_id (`Llbc::fn_by_id`). The call names
+    // id 1, so the `ptr::add` opaque occupies that slot.
+    let mut funs = vec![serde_json::Value::Null; 8];
+    funs[1] = add;
+    funs[2] = read("read_plain", 2, &plain_ptr, 0);
+    funs[3] = read("read_text", 3, &text_ptr, 1);
+    funs[4] = read("read_slot", 4, &wrap_ptr, 2);
+    funs[5] = write("write_plain", 5, &plain_ptr, 0);
+    funs[6] = write("write_text", 6, &text_ptr, 1);
+    funs[7] = write("write_slot", 7, &wrap_ptr, 2);
+    llbc_with_declared_gc("fixture", types, funs, &[3])
+}
+
+fn alias_word_cast_counts(ops: &[&SpaceOperation]) -> (usize, usize, usize, usize) {
+    let mut instance = 0usize;
+    let mut gcref = 0usize;
+    let mut base_ptr = 0usize;
+    let mut llstr = 0usize;
+    for op in ops {
+        if let Some(root) = crate::model::cast_instance_root(&op.kind) {
+            if root == "GCREF" {
+                gcref += 1;
+            } else {
+                instance += 1;
+            }
+        } else if gcarray_item_is_base_ptr(&op.kind) {
+            base_ptr += 1;
+        } else if gcarray_item_is_llstr(&op.kind) {
+            llstr += 1;
+        }
+    }
+    (instance, gcref, base_ptr, llstr)
+}
+
+fn op_tag(op: &SpaceOperation) -> String {
+    let rid = op
+        .result
+        .as_ref()
+        .map(|var| var.id().to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let body = match &op.kind {
+        OpKind::Input { name, .. } => format!("Input({name})"),
+        OpKind::Call { .. } => format!("Call({})", op_call_leaf(op).unwrap_or("?")),
+        OpKind::FieldRead { field, base, .. } => format!(
+            "FieldRead({}.{})<{}",
+            field.owner_root.as_deref().unwrap_or(""),
+            field.name,
+            base.id()
+        ),
+        OpKind::FieldWrite { field, base, .. } => format!(
+            "FieldWrite({}.{})<{}",
+            field.owner_root.as_deref().unwrap_or(""),
+            field.name,
+            base.id()
+        ),
+        OpKind::ArrayRead {
+            array_type_id,
+            base,
+            index,
+            ..
+        } => format!(
+            "ArrayRead({})<{}[{}]",
+            array_type_id.as_deref().unwrap_or(""),
+            base.id(),
+            index.id()
+        ),
+        OpKind::InteriorFieldRead {
+            field,
+            array_type_id,
+            base,
+            index,
+            ..
+        } => format!(
+            "IRead({},{})<{}[{}]",
+            field.name,
+            array_type_id.as_deref().unwrap_or(""),
+            base.id(),
+            index.id()
+        ),
+        OpKind::InteriorFieldWrite {
+            field,
+            array_type_id,
+            base,
+            index,
+            ..
+        } => format!(
+            "IWrite({},{})<{}[{}]",
+            field.name,
+            array_type_id.as_deref().unwrap_or(""),
+            base.id(),
+            index.id()
+        ),
+        OpKind::InteriorPtrExpose { field, base, .. } => format!(
+            "Expose({}.{})<{}",
+            field.owner_root.as_deref().unwrap_or(""),
+            field.name,
+            base.id()
+        ),
+        OpKind::New { owner, .. } => format!("New({owner})"),
+        OpKind::BinOp { op, .. } => format!("BinOp({op})"),
+        OpKind::UnaryOp { op, .. } => format!("Unary({op})"),
+        OpKind::ConstNone => "ConstNone".to_string(),
+        other => {
+            let raw = format!("{other:?}");
+            raw.split([' ', '{', '('])
+                .next()
+                .unwrap_or("op")
+                .to_string()
+        }
+    };
+    format!("{body}#{rid}")
+}
+
+fn compact_graph(graph: &FunctionGraph) -> String {
+    let mut out = String::new();
+    for (idx, block) in graph.blocks.iter().enumerate() {
+        let inputs: Vec<_> = block
+            .inputargs
+            .iter()
+            .map(|var| format!("{}:{}", var.id(), var.name()))
+            .collect();
+        let tags: Vec<_> = block.operations.iter().map(op_tag).collect();
+        out.push_str(&format!("bb{idx} in={inputs:?} {tags:?}\n"));
+    }
+    out
+}
+
+/// `LLTypeMallocRemover._try_inline_malloc` rewrites `getfield` of
+/// `Interior.ptr` / `Interior.index` to `same_as` of the block inputargs.
+/// The pair replaces that one input in place, so it is consecutive.
+fn resolved_interior_input_pair<'a>(
+    block: &'a crate::model::Block,
+    base: &'a Variable,
+    index: &'a Variable,
+) -> Option<(&'a Variable, &'a Variable)> {
+    let base = resolve_same_as_in_block(&block.operations, base);
+    let index = resolve_same_as_in_block(&block.operations, index);
+    block
+        .inputargs
+        .windows(2)
+        .find(|pair| base == &pair[0] && index == &pair[1])
+        .map(|pair| (&pair[0], &pair[1]))
+}
+
+/// Follow `Unary(same_as)` definitions in this block back to the source.
+fn resolve_same_as_in_block<'a>(ops: &'a [SpaceOperation], start: &'a Variable) -> &'a Variable {
+    let mut cur = start;
+    for _ in 0..8 {
+        let Some(next) = ops.iter().find_map(|op| match (&op.result, &op.kind) {
+            (
+                Some(result),
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                },
+            ) if result == cur && name == "same_as" => Some(operand),
+            _ => None,
+        }) else {
+            break;
+        };
+        cur = next;
+    }
+    cur
+}
+
+fn assert_alias_interior_field(graph: &FunctionGraph, field: &str, write: bool) {
+    let ops = graph_ops(graph);
+    let hits: Vec<&OpKind> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::InteriorFieldRead { field: desc, .. } if !write && desc.name == field => {
+                Some(&op.kind)
+            }
+            OpKind::InteriorFieldWrite { field: desc, .. } if write && desc.name == field => {
+                Some(&op.kind)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "one alias field op {field}\n{}",
+        compact_graph(graph)
+    );
+    let (base, index, array_type_id) = match hits[0] {
+        OpKind::InteriorFieldRead {
+            base,
+            index,
+            array_type_id,
+            ..
+        }
+        | OpKind::InteriorFieldWrite {
+            base,
+            index,
+            array_type_id,
+            ..
+        } => (base, index, array_type_id),
+        _ => unreachable!("filtered to the field op"),
+    };
+    assert_eq!(
+        array_type_id.as_deref(),
+        Some("GcArray<Item>"),
+        "{}",
+        compact_graph(graph)
+    );
+    assert!(
+        !ops.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { field: desc, .. } | OpKind::FieldWrite { field: desc, .. } => {
+                desc.name == field
+            }
+            _ => false,
+        }),
+        "alias local is not a plain field op\n{}",
+        compact_graph(graph)
+    );
+    let block = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::InteriorFieldRead { field: desc, .. } if desc.name == field
+                ) || matches!(
+                    &op.kind,
+                    OpKind::InteriorFieldWrite { field: desc, .. } if desc.name == field
+                )
+            })
+        })
+        .expect("alias field block");
+    // Fusion keeps the header and the index live (`interior_field_read_of_ptr_add`).
+    // An element `ptr::add` is `emit_interior_getitem`: the field op names
+    // that `ArrayRead`'s base and index. A renamed header keeps the `p` name.
+    // `remove_nonescaping_interior_mallocs` rewrites `getfield` of
+    // `Interior.ptr` / `Interior.index` to `same_as` of the block inputarg
+    // when `forward_identity` cannot retarget an input.
+    let base = resolve_same_as_in_block(&block.operations, base);
+    let index = resolve_same_as_in_block(&block.operations, index);
+    // `LLTypeMallocRemover._try_inline_malloc` replaces one interior
+    // input with the `ptr` then `index` inputargs in place. A value
+    // input that already preceded that pointer stays in front, so the
+    // pair is consecutive inputargs rather than always slots 0 and 1.
+    let fusion = block
+        .inputargs
+        .windows(2)
+        .any(|pair| base == &pair[0] && index == &pair[1]);
+    let getitem = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::ArrayRead {
+                base: array,
+                index: at,
+                array_type_id: Some(id),
+                ..
+            } if id == "GcArray<Item>" && array == base && at == index
+        )
+    });
+    let header_name = base.name();
+    let index_name = index.name();
+    let named = matches!(header_name.as_str(), "p" | "p_")
+        && (matches!(index_name.as_str(), "i" | "i_")
+            || ops.iter().any(|op| {
+                op_call_leaf(op) == Some("intmask") && op.result.as_ref() == Some(index)
+            }));
+    assert!(
+        fusion || getitem || named,
+        "alias header/index for {field}\nbase={}:{} index={}:{}\n{}",
+        base.id(),
+        header_name,
+        index.id(),
+        index_name,
+        compact_graph(graph)
+    );
+}
+
+/// Alias-local read and store of each ITEM pointer word. The harvested
+/// OBJECTPTR cast is main's. `GCREF` is `cast_instance` once.
+/// `STRPTR` is one `hlstr` on a read (`HLStrEntry`) and one `llstr`
+/// on a store (`LLStrEntry`), never on top of that cast
+/// (`annlowlevel.py`).
+#[test]
+fn alias_local_item_word_read_and_store_casts_once() {
+    let llbc = alias_item_word_llbc();
+    // (name, field, write, cast_instance class, cast_instance GCREF, base_ptr, llstr)
+    let cases = [
+        ("read_plain", "plain", false, 1, 0, 0, 0),
+        ("read_text", "text", false, 0, 0, 0, 0),
+        ("read_slot", "slot", false, 1, 0, 0, 0),
+        ("write_plain", "plain", true, 0, 0, 1, 0),
+        ("write_text", "text", true, 0, 0, 0, 1),
+        ("write_slot", "slot", true, 0, 1, 0, 0),
+    ];
+    for (name, field, write, instance, gcref, base_ptr, llstr) in cases {
+        let graph = lower_interior(&llbc, name);
+        assert_alias_interior_field(&graph, field, write);
+        let ops = graph_ops(&graph);
+        let got = alias_word_cast_counts(&ops);
+        assert_eq!(
+            got,
+            (instance, gcref, base_ptr, llstr),
+            "{name} cast counts (cast_instance, GCREF, base_ptr, llstr)\n{}",
+            compact_graph(&graph)
+        );
+        let owned: Vec<SpaceOperation> = ops.iter().copied().cloned().collect();
+        if name == "read_plain" {
+            let root = gcarray_item_cast_root_of_field_read(&owned, "plain")
+                .unwrap_or_else(|| panic!("OBJECTPTR read casts once; ops={ops:?}"));
+            assert_eq!(gcarray_item_class_leaf(&root), "Plain", "ops={ops:?}");
+        }
+        if name == "read_text" {
+            let hl = ops.iter().filter(|op| is_hlstr(&op.kind)).count();
+            assert_eq!(
+                hl,
+                1,
+                "STRPTR read emits one hlstr\n{}",
+                compact_graph(&graph)
+            );
+        }
+        if name == "read_slot" {
+            let root = gcarray_item_cast_root_of_field_read(&owned, "slot")
+                .unwrap_or_else(|| panic!("GCREF read casts once; ops={ops:?}"));
+            assert_eq!(gcarray_item_class_leaf(&root), "Wrap", "ops={ops:?}");
+            assert_ne!(
+                root, "GCREF",
+                "a read is cast_gcref_to_instance; ops={ops:?}"
+            );
+        }
+    }
+}
+
+fn gcarray_returned_item_pointer_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let entry = interior_adt(0);
+    let entry_ptr = interior_raw_mut(entry.clone());
+    let entry_ref = interior_shared(entry.clone());
+    let entry_decl = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("value", i64_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let slots = interior_struct(
+        1,
+        &["fixture", "SlotArray"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(entry.clone())),
+        ],
+        16,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "read_slot_value",
+        2,
+        vec![entry_ptr.clone(), usize_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("ptr"), &entry_ptr),
+            interior_local(2, Some("slot"), &usize_ty),
+            interior_local(3, Some("item"), &entry_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(1, &entry_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ref),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_field(3, &entry_ref, &entry, &i64_ty, 0)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr.clone(), usize_ty.clone()],
+        entry_ptr.clone(),
+    );
+    let slot_ref = interior_fun_at(
+        2,
+        &["fixture", "slot_ref"],
+        2,
+        vec![entry_ptr.clone(), usize_ty.clone()],
+        entry_ref.clone(),
+        vec![
+            interior_local(0, None, &entry_ref),
+            interior_local(1, Some("ptr"), &entry_ptr),
+            interior_local(2, Some("slot"), &usize_ty),
+            interior_local(3, Some("added"), &entry_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &entry_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &entry_ref),
+                    serde_json::json!({
+                        "Ref": {
+                            "place": interior_deref(3, &entry_ptr, &entry),
+                            "kind": "Shared",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![entry_decl, slots],
+        vec![caller, add, slot_ref],
+        &[1],
+    )
+}
+
+fn op_boxes_interior_address(op: &SpaceOperation) -> bool {
+    matches!(
+        &op.kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().is_some_and(|leaf| {
+            leaf == "cast_int_to_ptr" || leaf == "cast_ptr_to_int" || leaf == "direct_ptradd"
+        })
+    )
+}
+
+/// A helper returns `&*ptr.add(slot)` where `ptr` is a `GcArray` item
+/// pointer. The caller reads `.value`. Both graphs carry `(array, index)`
+/// (`rptr.py` `InteriorPtrRepr`, `lltype.py` `Ptr._interior_ptr_type_with_index`).
+/// The field is `getinteriorfield` (`jtransform.py` `rewrite_op_getinteriorfield`).
+/// `rewrite_op_direct_ptradd` stays raw-only, so the address is not a `Ref`.
+#[test]
+fn gcarray_item_pointer_returned_from_helper_is_getinteriorfield() {
+    let llbc = gcarray_returned_item_pointer_llbc();
+    let helper = lower_interior(&llbc, "slot_ref");
+    let hops = graph_ops(&helper);
+    assert!(
+        hops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::New { owner, .. } if owner == "Interior"
+        )),
+        "ptr::add mallocs Interior; ops={hops:?}"
+    );
+    assert!(
+        hops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. }
+                if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
+        )),
+        "Interior.ptr is the array; ops={hops:?}"
+    );
+    assert!(
+        hops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. }
+                if field.name == "index" && field.owner_root.as_deref() == Some("Interior")
+        )),
+        "Interior.index is the item index; ops={hops:?}"
+    );
+    assert!(
+        hops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add")),
+        "the index moves by the item count; ops={hops:?}"
+    );
+    assert!(
+        !hops.iter().any(|op| op_boxes_interior_address(op)),
+        "the item pointer is not an address; ops={hops:?}"
+    );
+    assert!(
+        !call_leafs(&hops).iter().any(|leaf| leaf == "add"),
+        "ptr::add is not residualised; ops={hops:?}"
+    );
+
+    let caller = lower_interior(&llbc, "read_slot_value");
+    let cops = graph_ops(&caller);
+    assert!(
+        cops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::InteriorFieldRead { field, .. } if field.name == "value"
+        )),
+        "caller .value is getinteriorfield; ops={cops:?}"
+    );
+    assert!(
+        !cops.iter().any(|op| op_boxes_interior_address(op)),
+        "caller does not box the item address; ops={cops:?}"
+    );
+}
+
+fn mut_container_ref_assign(
+    dest: u64,
+    dest_ty: &serde_json::Value,
+    src_local: u64,
+    src_ptr: &serde_json::Value,
+    src_pointee: &serde_json::Value,
+    field_ty: &serde_json::Value,
+    field_idx: u64,
+) -> serde_json::Value {
+    interior_assign(
+        interior_place(dest, dest_ty),
+        serde_json::json!({
+            "Ref": {
+                "place": interior_field(src_local, src_ptr, src_pointee, field_ty, field_idx),
+                "kind": "Mut",
+                "ptr_metadata": null
+            }
+        }),
+    )
+}
+
+fn assert_gcarray_item_read(ops: &[&SpaceOperation]) {
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::ArrayRead { array_type_id: Some(id), .. } if id == "GcArray<Item>"
+        )),
+        "element ptr::add is getitem of GcArray<Item>; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")),
+        "getitem does not malloc Interior; ops={ops:?}"
+    );
+}
+
+fn sole_expose<'a>(ops: &[&'a SpaceOperation], field: &str, owner: &str) -> &'a SpaceOperation {
+    let hits: Vec<_> = ops
+        .iter()
+        .copied()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::InteriorPtrExpose { field: desc, .. }
+                    if desc.name == field && desc.owner_root.as_deref() == Some(owner)
+            )
+        })
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "one InteriorPtrExpose {owner}.{field}; ops={ops:?}"
+    );
+    hits[0]
+}
+
+/// `&mut (*item).sub` then `(*sub).n = v`.
+///
+/// The `ptr::add` is an element (`struct_elem_ptr_add_trace`,
+/// `emit_interior_getitem`). The exclusive borrow is
+/// `try_emit_interior_ptr_expose` of `sub`, then `FieldWrite` of `n`.
+fn gcarray_mut_sub_write_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let sub = interior_adt(0);
+    let item = interior_adt(1);
+    let item_ptr = interior_raw_mut(item.clone());
+    let sub_ref = interior_mut_ref(sub.clone());
+    let sub_decl = interior_struct(
+        0,
+        &["fixture", "Sub"],
+        &[("n", i64_ty.clone()), ("tag", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let item_decl = interior_struct(
+        1,
+        &["fixture", "Item"],
+        &[("sub", sub.clone())],
+        16,
+        &[0],
+        false,
+    );
+    let wrap = interior_struct(
+        2,
+        &["fixture", "Wrap"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(item.clone())),
+        ],
+        16,
+        &[0, 8],
+        false,
+    );
+    let unit = interior_unit_ty();
+    let writer = interior_fun_at(
+        1,
+        &["fixture", "write_through_mut_sub"],
+        3,
+        vec![item_ptr.clone(), usize_ty.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("ptr"), &item_ptr),
+            interior_local(2, Some("slot"), &usize_ty),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("added"), &item_ptr),
+            interior_local(5, Some("sub"), &sub_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &item_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &item_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    mut_container_ref_assign(5, &sub_ref, 4, &item_ptr, &item, &sub, 0),
+                    interior_assign(
+                        interior_field(5, &sub_ref, &sub, &i64_ty, 0),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        0,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![item_ptr.clone(), usize_ty],
+        item_ptr,
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![sub_decl, item_decl, wrap],
+        vec![add, writer],
+        &[2],
+    )
+}
+
+#[test]
+fn gcarray_mut_sub_field_write_is_setinteriorfield() {
+    let llbc = gcarray_mut_sub_write_llbc();
+    let graph = lower_interior(&llbc, "write_through_mut_sub");
+    let ops = graph_ops(&graph);
+    assert_gcarray_item_read(&ops);
+    let expose = sole_expose(&ops, "sub", "Item");
+    let exposed = expose.result.as_ref().expect("expose result");
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { base, field, .. }
+                if field.name == "n"
+                    && field.owner_root.as_deref() == Some("Sub")
+                    && base == exposed
+        )),
+        "n is FieldWrite on the exposed sub; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::InteriorFieldWrite { field, .. } if field.name == "sub.n"
+        )),
+        "exposed sub is not setinteriorfield sub.n; ops={ops:?}"
+    );
+}
+
+/// `&mut (*item).sub` then `&mut (*sub).inner` then `(*inner).n = v`.
+///
+/// `try_emit_interior_ptr_expose` of `sub`, then `FieldRead` of `inner`
+/// (`taken_by_address`), then `FieldWrite` of `n`.
+fn gcarray_mut_nested_write_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let inner = interior_adt(0);
+    let sub = interior_adt(1);
+    let item = interior_adt(2);
+    let item_ptr = interior_raw_mut(item.clone());
+    let sub_ref = interior_mut_ref(sub.clone());
+    let inner_ref = interior_mut_ref(inner.clone());
+    let inner_decl = interior_struct(
+        0,
+        &["fixture", "Inner"],
+        &[("n", i64_ty.clone()), ("tag", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let sub_decl = interior_struct(
+        1,
+        &["fixture", "Sub"],
+        &[("inner", inner.clone()), ("tag", i64_ty.clone())],
+        24,
+        &[0, 16],
+        false,
+    );
+    let item_decl = interior_struct(
+        2,
+        &["fixture", "Item"],
+        &[("sub", sub.clone())],
+        24,
+        &[0],
+        false,
+    );
+    let wrap = interior_struct(
+        3,
+        &["fixture", "Wrap"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(item.clone())),
+        ],
+        16,
+        &[0, 8],
+        false,
+    );
+    let unit = interior_unit_ty();
+    let writer = interior_fun_at(
+        1,
+        &["fixture", "write_through_mut_inner"],
+        3,
+        vec![item_ptr.clone(), usize_ty.clone(), i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("ptr"), &item_ptr),
+            interior_local(2, Some("slot"), &usize_ty),
+            interior_local(3, Some("v"), &i64_ty),
+            interior_local(4, Some("added"), &item_ptr),
+            interior_local(5, Some("sub"), &sub_ref),
+            interior_local(6, Some("inner"), &inner_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &unit),
+                    serde_json::json!({"Aggregate": ["Tuple", []]}),
+                )],
+                interior_call(
+                    0,
+                    vec![
+                        interior_copy(interior_place(1, &item_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &item_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    mut_container_ref_assign(5, &sub_ref, 4, &item_ptr, &item, &sub, 0),
+                    mut_container_ref_assign(6, &inner_ref, 5, &sub_ref, &sub, &inner, 0),
+                    interior_assign(
+                        interior_field(6, &inner_ref, &inner, &i64_ty, 0),
+                        interior_use(interior_place(3, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let add = interior_opaque(
+        0,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![item_ptr.clone(), usize_ty],
+        item_ptr,
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![inner_decl, sub_decl, item_decl, wrap],
+        vec![add, writer],
+        &[3],
+    )
+}
+
+#[test]
+fn gcarray_mut_nested_field_write_is_setinteriorfield() {
+    let llbc = gcarray_mut_nested_write_llbc();
+    let graph = lower_interior(&llbc, "write_through_mut_inner");
+    let ops = graph_ops(&graph);
+    assert_gcarray_item_read(&ops);
+    let expose = sole_expose(&ops, "sub", "Item");
+    let exposed = expose.result.as_ref().expect("expose result");
+    let inner = ops.iter().copied().find(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldRead { base, field, .. }
+                if field.name == "inner"
+                    && field.owner_root.as_deref() == Some("Sub")
+                    && field.taken_by_address
+                    && base == exposed
+        )
+    });
+    let Some(inner) = inner else {
+        panic!("inner is FieldRead of the exposed sub; ops={ops:?}");
+    };
+    let inner_var = inner.result.as_ref().expect("inner result");
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { base, field, .. }
+                if field.name == "n"
+                    && field.owner_root.as_deref() == Some("Inner")
+                    && base == inner_var
+        )),
+        "n is FieldWrite on inner; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::InteriorFieldWrite { field, .. } if field.name == "sub.inner.n"
+        )),
+        "nested expose is not setinteriorfield sub.inner.n; ops={ops:?}"
+    );
 }
 
 /// `{hash, length, chars:[u8;0]}` — a GcStruct with `_arrayfld`, not
@@ -71077,5 +75417,137 @@ fn dyn_strategy_ref_imp_copy_reads_both_fat_words() {
         3,
         "take_storage startblock is data + vtable + obj; graph={}",
         callee.dump()
+    );
+}
+
+/// Regression: erasing obj before this PBC call joined Ptr(OBJECTPTR) with
+/// SomeInstance in every MapdictMixinAccess.get_storage source graph.
+#[test]
+fn mapdict_storage_slot_family_keeps_object_instance_argument() {
+    let Some(object) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[object], crate::HostStaticAddrs::default(), &["mapdict"],
+        &["mapdict_typed_load_storage"],
+    ).expect("lower mapdict_typed_load_storage");
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "mapdict_typed_load_storage")
+        .expect("mapdict_typed_load_storage")
+        .graph();
+    let ops = graph_ops(graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::IndirectCall {
+                family_key: Some(crate::model::IndirectFamilyKey::FnPtrField { .. }),
+                ..
+            }
+        )),
+        "the storage slot is a harvested PBC family: {}",
+        graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
+        "the PBC family's argument stays an instance: {}",
+        graph.dump()
+    );
+}
+
+/// An opaque fn input is still Ptr(FuncType), so SomePtr.call requires
+/// annlowlevel's instance-to-OBJECTPTR conversion before annotation.
+#[test]
+fn opaque_fnptr_call_still_erases_classed_argument() {
+    // The unknown-fnptr path is opt-in. Use a child harness so changing
+    // its environment cannot race the rest of this process's tests.
+    if !super::fnptr_indirect_enabled() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "front::mir::tests::opaque_fnptr_call_still_erases_classed_argument",
+            ])
+            .env("MAJIT_FNPTR_INDIRECT", "1")
+            .output()
+            .expect("run opaque-fnptr mode");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let obj = interior_adt(0);
+    let obj_ptr = interior_raw_mut(obj);
+    let fn_ty = gcarray_item_fn_ptr(obj_ptr.clone());
+    let unit = interior_unit_ty();
+    let caller = interior_caller(
+        "call_opaque",
+        2,
+        vec![fn_ty.clone(), obj_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("callback"), &fn_ty),
+            interior_local(2, Some("obj"), &obj_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_span(), "kind": {"Call": {
+                        "call": {"func": {"Dynamic": [
+                            {"Read": interior_place(1, &fn_ty)}, {"regions": []}
+                        ]}, "args": [{"Read": interior_place(2, &obj_ptr)}]},
+                        "dest": interior_place(0, &unit), "target": 1, "on_unwind": 2
+                    }}
+                }),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![interior_struct(
+            0,
+            &["fixture", "Obj"],
+            &[("pad", interior_i64())],
+            8,
+            &[0],
+            false,
+        )],
+        vec![caller],
+        &[0],
+    );
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower opaque fn pointer");
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "call_opaque")
+        .unwrap()
+        .graph();
+    let ops = graph_ops(graph);
+    let arg = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::IndirectCall {
+                args,
+                family_key: None,
+                ..
+            } => args.first(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("opaque call has no closed family: {}", graph.dump()));
+    assert!(
+        ops.iter()
+            .any(|op| op.result.as_ref() == Some(arg) && gcarray_item_is_base_ptr(&op.kind)),
+        "the opaque call still consumes OBJECTPTR: {}",
+        graph.dump()
     );
 }

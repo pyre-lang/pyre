@@ -47,6 +47,13 @@ pub(in crate::front::mir) fn scalar_replace_named_struct_aggregates(
         }
         rewritten += 1;
     }
+    // `GcStruct('Interior', ('ptr', parent), ('index', Signed))`
+    // (`lltype.py` `Ptr._interior_ptr_type_with_index`,
+    // `rptr.py` `InteriorPtrRepr.rtype_getitem`) is a malloc between
+    // rtyping and `LLTypeMallocRemover`. `flatten` turns `ptr` and
+    // `index` into variables; `flowin_op` rewrites `getfield` /
+    // `setfield`. An escape keeps the `New`.
+    remove_nonescaping_interior_mallocs(graph);
     rewritten
 }
 
@@ -109,15 +116,8 @@ pub(in crate::front::mir) fn next_struct_aggregate_ctor(
             if owner.is_empty() {
                 continue;
             }
-            let layout_empty = struct_field_attrs
-                .get(owner)
-                .or_else(|| {
-                    owner
-                        .rsplit("::")
-                        .next()
-                        .and_then(|leaf| struct_field_attrs.get(leaf))
-                })
-                .is_some_and(|rows| rows.is_empty());
+            let layout_empty =
+                struct_field_rows(struct_field_attrs, owner).is_some_and(|rows| rows.is_empty());
             let discovered = struct_ctor_discovered_fields(graph, result);
             if discovered.is_empty() {
                 continue;
@@ -383,19 +383,377 @@ pub(in crate::front::mir) fn try_inline_malloc_lifetime(
     true
 }
 
+/// Field names, bank `ValueType`s, and exact FIELDTYPEs of a
+/// `Ptr._interior_ptr_type_with_index` result. The recognizer is the
+/// `interior_ptr_type` hint on that struct, not the `New` owner string.
+/// `LLTypeMallocRemover.flatten` records FIELDTYPE;
+/// `layout_from_concretetype` is that list. A missing field type is not
+/// a partial layout.
+fn interior_malloc_fields(
+    var: &Variable,
+) -> Option<
+    Vec<(
+        String,
+        ValueType,
+        crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    )>,
+> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    let LowLevelType::Ptr(ptr) = var.concretetype()? else {
+        return None;
+    };
+    let PtrTarget::Struct(struct_t) = &ptr.TO else {
+        return None;
+    };
+    if !matches!(
+        struct_t._hints.get("interior_ptr_type"),
+        Some(ConstValue::Bool(true))
+    ) {
+        return None;
+    }
+    if struct_t._names.is_empty() {
+        return None;
+    }
+    let layout = crate::translator::backendopt::malloc::layout_from_concretetype(var, false)?;
+    if layout.names.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(layout.names.len());
+    for name in &layout.names {
+        let ll = layout.field_lltype.get(name)?.clone();
+        let ty = layout.field_ty.get(name)?.clone();
+        fields.push((name.clone(), ty, ll));
+    }
+    Some(fields)
+}
+
+fn op_is_interior_malloc(op: &SpaceOperation) -> bool {
+    let OpKind::New { .. } = &op.kind else {
+        return false;
+    };
+    let Some(result) = op.result.as_ref() else {
+        return false;
+    };
+    interior_malloc_fields(result).is_some()
+}
+
+struct InteriorMallocSite {
+    block_idx: usize,
+    result: Variable,
+}
+
+/// Next interior `New` whose result is not in `skipped`.
+///
+/// The result `concretetype` is `Ptr` of the struct
+/// `Ptr._interior_ptr_type_with_index` builds (`interior_ptr_type`).
+/// Not a struct ctor: `next_struct_aggregate_ctor` only sees
+/// `SyntheticTransparentCtor`. Folding this `New` into that scan would
+/// restore it via `malloc_opkind` when removal fails.
+fn next_interior_malloc(graph: &FunctionGraph, skipped: &[Variable]) -> Option<InteriorMallocSite> {
+    for (block_idx, block) in graph.blocks.iter().enumerate() {
+        for op in &block.operations {
+            if !op_is_interior_malloc(op) {
+                continue;
+            }
+            let Some(result) = op.result.as_ref() else {
+                continue;
+            };
+            if skipped.iter().any(|seen| seen == result) {
+                continue;
+            }
+            return Some(InteriorMallocSite {
+                block_idx,
+                result: result.clone(),
+            });
+        }
+    }
+    None
+}
+
+fn interior_malloc_remains(graph: &FunctionGraph, result: &Variable) -> bool {
+    graph.blocks.iter().any(|block| {
+        block
+            .operations
+            .iter()
+            .any(|op| op_is_interior_malloc(op) && op.result.as_ref() == Some(result))
+    })
+}
+
+/// `LLTypeMallocRemover` for an interior malloc: every creation is a
+/// `New` whose result carries `interior_ptr_type`, and every use is
+/// `getfield` / `setfield` of a field of that struct (`flowin_op`).
+/// A returned pointer, a store of the word, or a residual argument is
+/// `MallocUse::Other` or a non-field op and is not removable. Checked
+/// before any rewrite.
+fn interior_lifetime_is_removable(
+    graph: &FunctionGraph,
+    info: &MallocLifeTime,
+    flatnames: &[(
+        String,
+        ValueType,
+        crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    )],
+) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if info.creations.is_empty() {
+        return false;
+    }
+    // `malloc.py` `BaseMallocRemover._try_inline_malloc`: every creation
+    // point contributes `op.result.concretetype`, and removal stops unless
+    // that set has one element (`len(lltypes) != 1`).
+    let mut creation_type: Option<LowLevelType> = None;
+    for creation in &info.creations {
+        let MallocCreation::Op { block, op_idx } = creation else {
+            return false;
+        };
+        let Some(op) = graph
+            .blocks
+            .get(*block)
+            .and_then(|block| block.operations.get(*op_idx))
+        else {
+            return false;
+        };
+        if !op_is_interior_malloc(op) {
+            return false;
+        }
+        let Some(ct) = op.result.as_ref().and_then(|result| result.concretetype()) else {
+            return false;
+        };
+        if let Some(seen) = &creation_type {
+            if seen != &ct {
+                return false;
+            }
+        } else {
+            creation_type = Some(ct);
+        }
+    }
+    for use_point in &info.uses {
+        let MallocUse::Op {
+            block,
+            op_idx,
+            index,
+        } = use_point
+        else {
+            return false;
+        };
+        if *index != 0 {
+            return false;
+        }
+        let Some(op) = graph
+            .blocks
+            .get(*block)
+            .and_then(|block| block.operations.get(*op_idx))
+        else {
+            return false;
+        };
+        let field_name = match &op.kind {
+            OpKind::FieldRead { field, .. } => field.name.as_str(),
+            OpKind::FieldWrite {
+                field, value, ty, ..
+            } => {
+                if !field_value_aliasable(value, ty) {
+                    return false;
+                }
+                field.name.as_str()
+            }
+            _ => return false,
+        };
+        if !flatnames.iter().any(|(name, _, _)| name == field_name) {
+            return false;
+        }
+    }
+    let mut by_block: Vec<(usize, Vec<Variable>)> = Vec::new();
+    for (block, var) in &info.variables {
+        if let Some((_, vars)) = by_block.iter_mut().find(|(seen, _)| seen == block) {
+            if !vars.iter().any(|existing| existing == var) {
+                vars.push(var.clone());
+            }
+        } else {
+            by_block.push((*block, vec![var.clone()]));
+        }
+    }
+    for (block, mut vars) in by_block {
+        let mut ready = graph.blocks[block]
+            .inputargs
+            .iter()
+            .any(|var| vars.iter().any(|candidate| candidate == var));
+        for op in &graph.blocks[block].operations {
+            if let OpKind::UnaryOp {
+                op: name, operand, ..
+            } = &op.kind
+                && name == "same_as"
+                && vars.iter().any(|candidate| candidate == operand)
+                && let Some(produced) = &op.result
+            {
+                vars.push(produced.clone());
+                continue;
+            }
+            let refs = crate::inline::op_variable_refs(&op.kind);
+            let base_in = refs
+                .first()
+                .is_some_and(|var| vars.iter().any(|candidate| candidate == var));
+            let result_in = op
+                .result
+                .as_ref()
+                .is_some_and(|var| vars.iter().any(|candidate| candidate == var));
+            if base_in {
+                if !ready {
+                    return false;
+                }
+            } else if result_in {
+                ready = true;
+            }
+        }
+    }
+    true
+}
+
+/// `malloc.py` `_try_inline_malloc` for one `Interior` lifetime.
+///
+/// `false` leaves the graph untouched. A `true` result may still leave
+/// the `New` when `flowin` made no progress; the caller skips that
+/// variable instead of selecting it again.
+fn try_inline_interior_lifetime(
+    graph: &mut FunctionGraph,
+    block_idx: usize,
+    result: &Variable,
+) -> bool {
+    let Some(flatnames) = interior_malloc_fields(result) else {
+        return false;
+    };
+    let lifetimes = compute_lifetimes(graph);
+    let Some(info_idx) = lifetimes.index.get(&(block_idx, result.clone())).copied() else {
+        return false;
+    };
+    let info_idx = lifetimes.root_of(info_idx);
+    let info = &lifetimes.nodes[info_idx];
+    if !interior_lifetime_is_removable(graph, info, &flatnames) {
+        return false;
+    }
+    let mut by_block: Vec<(usize, Vec<Variable>)> = Vec::new();
+    for (block, var) in &info.variables {
+        if let Some((_, vars)) = by_block.iter_mut().find(|(seen, _)| seen == block) {
+            if !vars.iter().any(|existing| existing == var) {
+                vars.push(var.clone());
+            }
+        } else {
+            by_block.push((*block, vec![var.clone()]));
+        }
+    }
+    // `malloc.py` `LLTypeMallocRemover.flatten`: `constant.concretetype = FIELDTYPE`.
+    let zeros: Vec<FieldCur> = flatnames
+        .iter()
+        .map(|(_, _, ll)| {
+            FieldCur::Arg(crate::translator::backendopt::malloc::zero_linkarg_from_lltype(ll))
+        })
+        .collect();
+    // Op fields stay bank `ValueType`s. The variable concretetype is FIELDTYPE.
+    let value_fields: Vec<(String, ValueType)> = flatnames
+        .iter()
+        .map(|(name, ty, _)| (name.clone(), ty.clone()))
+        .collect();
+    for (block, vars) in by_block {
+        let mut new_map: Option<Vec<FieldCur>> = None;
+        let mut new_inputargs: Vec<Variable> = Vec::new();
+        let mut inputvars: Vec<Variable> = Vec::new();
+        for var in graph.blocks[block].inputargs.clone() {
+            if vars.iter().any(|candidate| candidate == &var) {
+                inputvars.push(var);
+                if new_map.is_none() {
+                    let mut map = Vec::with_capacity(flatnames.len());
+                    for (_, _, ll) in &flatnames {
+                        // `malloc.py` `_try_inline_malloc`: `newvar.concretetype = FIELDTYPE`.
+                        let fresh =
+                            crate::translator::backendopt::malloc::alloc_field_var_ll(graph, ll);
+                        map.push(FieldCur::Arg(LinkArg::Value(fresh.clone())));
+                        new_inputargs.push(fresh);
+                    }
+                    new_map = Some(map);
+                }
+            } else {
+                new_inputargs.push(var);
+            }
+        }
+        graph.blocks[block].inputargs = new_inputargs;
+        if !inputvars.is_empty() {
+            flowin_malloc_block(graph, block, inputvars, new_map, &value_fields, &zeros);
+        }
+        let created: Vec<Variable> = graph.blocks[block]
+            .operations
+            .iter()
+            .filter_map(|op| {
+                let produced = op.result.as_ref()?;
+                let still_malloc = op_is_interior_malloc(op);
+                if still_malloc && vars.iter().any(|candidate| candidate == produced) {
+                    Some(produced.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for var in created {
+            flowin_malloc_block(graph, block, vec![var], None, &value_fields, &zeros);
+        }
+    }
+    true
+}
+
+/// Remove every non-escaping interior malloc (`LLTypeMallocRemover`).
+///
+/// A lifetime that fails the check is left as `New` — not rewritten to
+/// `malloc_opkind`, and not given the escaping-aggregate copies. A
+/// variable whose `New` is still present after the attempt is skipped,
+/// so the scan cannot select it again. A `New` whose result has no
+/// `interior_ptr_type` concretetype is not selected.
+fn remove_nonescaping_interior_mallocs(graph: &mut FunctionGraph) {
+    let mut skipped: Vec<Variable> = Vec::new();
+    loop {
+        let Some(site) = next_interior_malloc(graph, &skipped) else {
+            break;
+        };
+        if !try_inline_interior_lifetime(graph, site.block_idx, &site.result)
+            || interior_malloc_remains(graph, &site.result)
+        {
+            skipped.push(site.result);
+        }
+    }
+}
+
 pub(in crate::front::mir) fn struct_flatnames(
     owner: &str,
     struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
 ) -> Option<Vec<(String, ValueType)>> {
-    struct_field_attrs
-        .get(owner)
-        .or_else(|| {
-            owner
-                .rsplit("::")
-                .next()
-                .and_then(|leaf| struct_field_attrs.get(leaf))
-        })
-        .cloned()
+    struct_field_rows(struct_field_attrs, owner).map(<[_]>::to_vec)
+}
+
+/// `malloc.py` `flatten` keys `(S, name)` by the lltype object.
+/// Exact `struct_field_attrs` key first, then the one `StructId`
+/// (`struct_id_for_name`). Two keys for that id is not one struct.
+fn struct_field_rows<'a>(
+    struct_field_attrs: &'a std::collections::HashMap<String, Vec<(String, ValueType)>>,
+    owner: &str,
+) -> Option<&'a [(String, ValueType)]> {
+    if let Some(rows) = struct_field_attrs.get(owner) {
+        return Some(rows.as_slice());
+    }
+    let sid = majit_ir::descr::struct_id_for_name(owner)?;
+    let mut hit: Option<&[(String, ValueType)]> = None;
+    for (key, rows) in struct_field_attrs {
+        if key == owner {
+            continue;
+        }
+        let Some(key_sid) = majit_ir::descr::struct_id_for_name(key) else {
+            continue;
+        };
+        if key_sid != sid {
+            continue;
+        }
+        if hit.is_some() {
+            return None;
+        }
+        hit = Some(rows.as_slice());
+    }
+    hit
 }
 
 pub(in crate::front::mir) fn concretetype_for_field(ty: &ValueType) -> crate::model::ConcreteType {
@@ -512,15 +870,8 @@ pub(in crate::front::mir) fn aggregate_ctor_owner(
     if owner.is_empty() {
         return None;
     }
-    let layout_empty = struct_field_attrs
-        .get(owner)
-        .or_else(|| {
-            owner
-                .rsplit("::")
-                .next()
-                .and_then(|leaf| struct_field_attrs.get(leaf))
-        })
-        .is_some_and(|rows| rows.is_empty());
+    let layout_empty =
+        struct_field_rows(struct_field_attrs, owner).is_some_and(|rows| rows.is_empty());
     let discovered = struct_ctor_discovered_fields(graph, result);
     if discovered.is_empty() {
         return None;
@@ -893,14 +1244,31 @@ pub(in crate::front::mir) fn flowin_malloc_block(
                         newops.push(op);
                         continue;
                     };
-                    let Some(kind) = alias_op_for_field(&map[index], ty) else {
-                        newops.push(op);
+                    if let Some(kind) = alias_op_for_field(&map[index], ty) {
+                        newops.push(SpaceOperation {
+                            result: op.result.clone(),
+                            kind,
+                        });
                         continue;
-                    };
-                    newops.push(SpaceOperation {
-                        result: op.result.clone(),
-                        kind,
-                    });
+                    }
+                    // `FIELDTYPE._defl()` of a Gc pointer is an `LLPtr` null.
+                    // `link_arg_as_alias_op` has no arm for it. `flatten` stores
+                    // that Constant, and `flowin_op` emits the read onto
+                    // `op.result` without replacing its concretetype.
+                    if let FieldCur::Arg(LinkArg::Const(constant)) = &map[index]
+                        && constant.concretetype.is_some()
+                        && let Some(result) = op.result.clone()
+                    {
+                        let prior = result.concretetype();
+                        let emitted = crate::codewriter::jtransform::materialize_const_result(
+                            result.clone(),
+                            constant,
+                        );
+                        result.set_concretetype(prior);
+                        newops.push(emitted);
+                        continue;
+                    }
+                    newops.push(op);
                 }
                 OpKind::FieldWrite { field, value, .. } => {
                     let Some(map) = newvarsmap.as_mut() else {
@@ -1021,6 +1389,10 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
     }
 
     let has_vtable = crate::codewriter::heaptracker::attrs_have_vtable(&owner, struct_field_attrs);
+    // Rolled back when a field read of `result` cannot be retargeted.
+    // Dropping the malloc and leaving that read is a use with no def
+    // (`rtyper.py` `setconcretetype` / `bindingrepr`).
+    let original_ops = graph.blocks[block_idx].operations.clone();
     let ops = std::mem::take(&mut graph.blocks[block_idx].operations);
     let mut out: Vec<crate::model::SpaceOperation> = Vec::new();
     let mut fields: Vec<(
@@ -1069,6 +1441,20 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
                         });
                         continue;
                     }
+                } else if let Some(kind) = project_inlined_substruct_field_read(
+                    graph,
+                    block_idx,
+                    &out,
+                    &owner,
+                    &fields,
+                    &op,
+                    struct_field_attrs,
+                ) {
+                    out.push(crate::model::SpaceOperation {
+                        result: op.result.clone(),
+                        kind,
+                    });
+                    continue;
                 }
             }
             _ => {}
@@ -1084,6 +1470,23 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
         } else {
             out.push(op);
         }
+    }
+
+    let ctor_still_used = out.iter().any(|op| {
+        crate::inline::op_variable_refs(&op.kind)
+            .iter()
+            .any(|var| var == &result)
+    });
+    if ctor_still_used {
+        // The leaf is still a read of this aggregate. Keep the malloc
+        // (`rewrite_op_malloc`) so `setconcretetype` has a defining op.
+        graph.blocks[block_idx].operations = original_ops;
+        graph.blocks[block_idx].operations[op_idx].kind =
+            crate::model::malloc_opkind(owner.clone(), has_vtable, owner_id);
+        materialize_whole_value_copies_in_block(
+            graph, block_idx, op_idx, &result, &owner, has_vtable,
+        );
+        return true;
     }
 
     let apply_alias = |var: &Variable| -> Variable {
@@ -1320,6 +1723,331 @@ fn struct_field_slot_eq(
     b: &crate::model::FieldDescriptor,
 ) -> bool {
     a.name == b.name && a.vec_part == b.vec_part
+}
+
+/// Read of an inlined by-value substructure (`malloc.py`
+/// `LLTypeMallocRemover` `getsubstruct` arm, `jtransform.py`
+/// `rewrite_op_getsubstruct`).
+///
+/// A dotted `prefix.rest` is the leaf of the value stored in `prefix`.
+/// The nested STRUCT is the operand concretetype (`flowin_op`:
+/// `op.args[0].concretetype.TO`) or `FIELDTYPE = S._flds[name]`
+/// (`flatten`). An offset-0 hop keeps the inner descr
+/// (`nest_inline_leaf`, `Transformer.zero_contents`); that descr's
+/// owner is the nested struct, so the read moves onto the stored value
+/// whose concretetype is that struct.
+fn project_inlined_substruct_field_read(
+    graph: &FunctionGraph,
+    block_idx: usize,
+    emitted: &[SpaceOperation],
+    aggregate_owner: &str,
+    fields: &[(FieldDescriptor, LinkArg, ValueType)],
+    op: &SpaceOperation,
+    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
+) -> Option<OpKind> {
+    let OpKind::FieldRead {
+        field, ty, pure, ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if let Some((prefix, rest)) = field.name.split_once('.')
+        && !prefix.is_empty()
+        && !rest.is_empty()
+    {
+        let (_, value, stored_ty) = fields
+            .iter()
+            .find(|(seen, _, _)| seen.name == prefix && seen.vec_part.is_none())?;
+        let LinkArg::Value(src) = value else {
+            return None;
+        };
+        // `flowin_op` reads `op.args[0].concretetype.TO`. The stored
+        // field's `Ref(S)`, or the defining `New` / ctor, is that
+        // STRUCT. With neither, `flatten` takes
+        // `FIELDTYPE = S._flds[name]` from the owner. A missing type
+        // is `flowin_op`'s missing `key_for_field_access` key
+        // (`handle_unreachable`): the malloc stays.
+        let owner = stored_struct_concretetype(graph, block_idx, emitted, src, stored_ty)
+            .or_else(|| declared_nested_struct(struct_field_attrs, aggregate_owner, prefix))?;
+        let mut projected = field.clone();
+        projected.name = rest.to_string();
+        projected.owner_root = Some(owner);
+        // The container's StructId is not the nested value's.
+        projected.owner_id = None;
+        projected.owner_declared_gc = None;
+        return Some(OpKind::FieldRead {
+            base: src.clone(),
+            field: projected,
+            ty: ty.clone(),
+            pure: *pure,
+        });
+    }
+    let nested = field.owner_root.as_deref()?;
+    if struct_ids_equal(nested, aggregate_owner) {
+        return None;
+    }
+    let mut found: Option<&Variable> = None;
+    for (_, value, _) in fields {
+        let LinkArg::Value(src) = value else {
+            continue;
+        };
+        let Some(owner) = struct_value_owner(graph, block_idx, emitted, src) else {
+            continue;
+        };
+        if !struct_ids_equal(&owner, nested) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(src);
+    }
+    let src = match found {
+        Some(src) => src.clone(),
+        // The inner descr already names the nested STRUCT
+        // (`nest_inline_leaf`, `Transformer.zero_contents`). The stored
+        // value is that substructure only when its concretetype is the
+        // same STRUCT (`flowin_op`). Several matches, or none, are a
+        // missing `key_for_field_access` key (`handle_unreachable`):
+        // the malloc stays.
+        None => stored_value_of_concretetype(fields, nested)?.clone(),
+    };
+    Some(OpKind::FieldRead {
+        base: src,
+        field: field.clone(),
+        ty: ty.clone(),
+        pure: *pure,
+    })
+}
+
+/// Operand concretetype of a stored substructure (`flowin_op`:
+/// `op.args[0].concretetype.TO`).
+fn stored_struct_concretetype(
+    graph: &FunctionGraph,
+    block_idx: usize,
+    emitted: &[SpaceOperation],
+    src: &Variable,
+    stored_ty: &ValueType,
+) -> Option<String> {
+    if let ValueType::Ref(Some(stored)) = stored_ty
+        && !stored.is_empty()
+    {
+        return Some(stored.clone());
+    }
+    struct_value_owner(graph, block_idx, emitted, src)
+}
+
+/// `malloc.py` `flatten`: `FIELDTYPE = S._flds[name]`.
+///
+/// The owner's registered row for `field_name` is the nested STRUCT
+/// when that spelling is a registered struct. Anything else is not a
+/// type (`flowin_op` missing `key_for_field_access` key /
+/// `handle_unreachable`).
+fn declared_nested_struct(
+    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
+    owner: &str,
+    field_name: &str,
+) -> Option<String> {
+    let rows = struct_field_rows(struct_field_attrs, owner)?;
+    let (_, ty) = rows.iter().find(|(name, _)| name == field_name)?;
+    let ValueType::Ref(Some(nested)) = ty else {
+        return None;
+    };
+    if nested.is_empty() {
+        return None;
+    }
+    registered_struct_spelling(struct_field_attrs, nested)
+}
+
+/// `nested` is a registered struct when it is a `struct_field_attrs`
+/// key, or when its `StructId` (`struct_id_for_name`) is one of those
+/// keys. The declared spelling is the name. This is identity, not a
+/// search over field lists.
+fn registered_struct_spelling(
+    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
+    nested: &str,
+) -> Option<String> {
+    if struct_field_attrs.contains_key(nested) {
+        return Some(nested.to_string());
+    }
+    let sid = majit_ir::descr::struct_id_for_name(nested)?;
+    let registered = struct_field_attrs
+        .keys()
+        .any(|key| majit_ir::descr::struct_id_for_name(key) == Some(sid));
+    registered.then(|| nested.to_string())
+}
+
+/// Stored `LinkArg::Value` whose field type is `nested`
+/// (`flowin_op` `concretetype.TO`). Zero or several is not one value.
+fn stored_value_of_concretetype<'a>(
+    fields: &'a [(FieldDescriptor, LinkArg, ValueType)],
+    nested: &str,
+) -> Option<&'a Variable> {
+    let mut found: Option<&Variable> = None;
+    for (_, value, stored_ty) in fields {
+        let LinkArg::Value(src) = value else {
+            continue;
+        };
+        let ValueType::Ref(Some(name)) = stored_ty else {
+            continue;
+        };
+        if name.is_empty() || !struct_ids_equal(name, nested) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(src);
+    }
+    found
+}
+
+/// How `var` is defined, for an inlined-substructure retarget.
+enum StructValueDef {
+    /// `malloc` of a named struct (`rewrite_op_malloc` / `New`).
+    Struct(String),
+    /// `same_as` of another value.
+    Alias(Variable),
+    /// Defined, and not a struct value.
+    Other,
+}
+
+/// `New` / struct-ctor owner of `var`.
+///
+/// A block input is the phi of its incoming link args (`malloc.py`
+/// `compute_lifetimes` flows one flattened value across the edge).
+/// Every incoming struct owner must agree. A `same_as` is not a
+/// second object (`remove_same_as`).
+fn struct_value_owner(
+    graph: &FunctionGraph,
+    block_idx: usize,
+    emitted: &[SpaceOperation],
+    var: &Variable,
+) -> Option<String> {
+    struct_value_owner_rec(graph, block_idx, emitted, var, &mut Vec::new())
+}
+
+fn struct_value_owner_rec(
+    graph: &FunctionGraph,
+    block_idx: usize,
+    emitted: &[SpaceOperation],
+    var: &Variable,
+    seen: &mut Vec<Variable>,
+) -> Option<String> {
+    if seen.iter().any(|item| item == var) {
+        return None;
+    }
+    seen.push(var.clone());
+    if let Some(def) = struct_value_def(emitted, var) {
+        return struct_def_owner(graph, block_idx, emitted, def, seen);
+    }
+    for (idx, block) in graph.blocks.iter().enumerate() {
+        if idx == block_idx {
+            continue;
+        }
+        if let Some(def) = struct_value_def(&block.operations, var) {
+            return struct_def_owner(graph, block_idx, emitted, def, seen);
+        }
+    }
+    phi_struct_owner(graph, block_idx, emitted, var, seen)
+}
+
+fn struct_def_owner(
+    graph: &FunctionGraph,
+    block_idx: usize,
+    emitted: &[SpaceOperation],
+    def: StructValueDef,
+    seen: &mut Vec<Variable>,
+) -> Option<String> {
+    match def {
+        StructValueDef::Struct(owner) => Some(owner),
+        StructValueDef::Alias(next) => {
+            struct_value_owner_rec(graph, block_idx, emitted, &next, seen)
+        }
+        StructValueDef::Other => None,
+    }
+}
+
+fn phi_struct_owner(
+    graph: &FunctionGraph,
+    block_idx: usize,
+    emitted: &[SpaceOperation],
+    var: &Variable,
+    seen: &mut Vec<Variable>,
+) -> Option<String> {
+    let mut incoming: Vec<Variable> = Vec::new();
+    for block in &graph.blocks {
+        let Some(slot) = block.inputargs.iter().position(|arg| arg == var) else {
+            continue;
+        };
+        let target = block.id;
+        for pred in &graph.blocks {
+            for link in &pred.exits {
+                if link.target != target {
+                    continue;
+                }
+                match link.args.get(slot) {
+                    Some(LinkArg::Value(src)) => incoming.push(src.clone()),
+                    _ => return None,
+                }
+            }
+        }
+    }
+    let mut agreed: Option<String> = None;
+    for src in &incoming {
+        if seen.iter().any(|item| item == src) {
+            continue;
+        }
+        let owner = struct_value_owner_rec(graph, block_idx, emitted, src, seen)?;
+        match &agreed {
+            None => agreed = Some(owner),
+            Some(prev) if struct_ids_equal(prev, &owner) => {}
+            Some(_) => return None,
+        }
+    }
+    agreed
+}
+
+fn struct_value_def(ops: &[SpaceOperation], var: &Variable) -> Option<StructValueDef> {
+    for op in ops {
+        if op.result.as_ref() != Some(var) {
+            continue;
+        }
+        return Some(match &op.kind {
+            OpKind::New { owner, .. } | OpKind::NewWithVtable { owner, .. } => {
+                StructValueDef::Struct(owner.clone())
+            }
+            OpKind::Call {
+                target:
+                    CallTarget::SyntheticTransparentCtor {
+                        is_struct: true, ..
+                    },
+                result_ty: ValueType::Ref(Some(owner)),
+                ..
+            } => StructValueDef::Struct(owner.clone()),
+            OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                StructValueDef::Alias(operand.clone())
+            }
+            _ => StructValueDef::Other,
+        });
+    }
+    None
+}
+
+/// `malloc.py` `flatten` keys `(S, name)` by the lltype object.
+/// Unregistered spellings are equal only to themselves: two `None`
+/// lookups are not one struct.
+fn struct_ids_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        majit_ir::descr::struct_id_for_name(a),
+        majit_ir::descr::struct_id_for_name(b),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 pub(in crate::front::mir) fn link_arg_as_alias_op(
@@ -1666,4 +2394,153 @@ pub(in crate::front::mir) fn boxing_cluster_ctor_results(
         }
     }
     cluster
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scalar_replace_named_struct_aggregates;
+    use crate::flowspace::model::Variable;
+    use crate::model::{CallTarget, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
+
+    fn shared_leaf_attrs(
+        inner_ty: ValueType,
+    ) -> std::collections::HashMap<String, Vec<(String, ValueType)>> {
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert("A".to_string(), vec![("x".to_string(), ValueType::Int)]);
+        attrs.insert(
+            "B".to_string(),
+            vec![
+                ("pad".to_string(), ValueType::Int),
+                ("x".to_string(), ValueType::Int),
+            ],
+        );
+        attrs.insert("Outer".to_string(), vec![("inner".to_string(), inner_ty)]);
+        attrs
+    }
+
+    /// Untyped store of `inner`, then a read of `inner.x`. The operand
+    /// has no concretetype, so the nested STRUCT can only come from
+    /// `Outer`'s registered row.
+    fn outer_reads_inner_x() -> (FunctionGraph, Variable, Variable) {
+        let mut graph = FunctionGraph::new("malloc_declared_nested");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        graph.block_mut(entry).inputargs = vec![payload.clone()];
+        let aggregate = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_struct_ctor(
+                        vec!["outer".to_string()],
+                        "Outer",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("Outer".to_string())),
+                },
+                true,
+            )
+            .expect("outer ctor");
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: aggregate.clone(),
+                field: FieldDescriptor::new("inner", Some("Outer".to_string())),
+                value: LinkArg::Value(payload.clone()),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let read = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: aggregate.clone(),
+                    field: FieldDescriptor::new("inner.x", Some("Outer".to_string())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("inner.x");
+        graph.set_return(entry, Some(read));
+        (graph, payload, aggregate)
+    }
+
+    fn has_new(graph: &FunctionGraph, owner: &str) -> bool {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(&op.kind, OpKind::New { owner: got, .. } if got == owner))
+    }
+
+    fn has_struct_ctor(graph: &FunctionGraph) -> bool {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor {
+                            is_struct: true,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+    }
+
+    fn field_reads(graph: &FunctionGraph) -> Vec<(Variable, String, Option<String>)> {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { base, field, .. } => {
+                    Some((base.clone(), field.name.clone(), field.owner_root.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `flatten` `FIELDTYPE = S._flds[name]` is `B`. The accessed leaf
+    /// `x` is `B.x` even though `A { x }` is a shorter field list.
+    #[test]
+    fn malloc_removal_declared_nested_type_picks_owner_field() {
+        let inner = ValueType::Ref(Some("B".to_string()));
+        let (mut graph, payload, _) = outer_reads_inner_x();
+        scalar_replace_named_struct_aggregates(&mut graph, &shared_leaf_attrs(inner));
+        assert!(!has_new(&graph, "Outer"));
+        assert!(!has_new(&graph, "A"));
+        assert!(!has_struct_ctor(&graph));
+        let reads = field_reads(&graph);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(reads[0].0, payload);
+        assert_eq!(reads[0].1, "x");
+        assert_eq!(reads[0].2.as_deref(), Some("B"));
+    }
+
+    /// No operand concretetype and no struct `S._flds` type. `flowin_op`
+    /// missing `key_for_field_access` (`handle_unreachable`) leaves the
+    /// malloc. `A { x }` is not selected from the accessed leaf.
+    #[test]
+    fn malloc_removal_missing_nested_type_keeps_malloc() {
+        let (mut graph, _, aggregate) = outer_reads_inner_x();
+        scalar_replace_named_struct_aggregates(
+            &mut graph,
+            &shared_leaf_attrs(ValueType::Ref(None)),
+        );
+        assert!(has_new(&graph, "Outer"));
+        assert!(!has_new(&graph, "A"));
+        assert!(!has_struct_ctor(&graph));
+        let reads = field_reads(&graph);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(reads[0].0, aggregate);
+        assert_eq!(reads[0].1, "inner.x");
+        assert_eq!(reads[0].2.as_deref(), Some("Outer"));
+    }
 }

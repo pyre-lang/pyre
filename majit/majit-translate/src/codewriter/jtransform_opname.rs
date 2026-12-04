@@ -1404,7 +1404,9 @@ fn transduce_op(
         // `llmemory.sizeof(TO.OF)` then `int_add`.
         "direct_ptradd" => emit_direct_ptradd(out, block, op),
         // `jtransform.py Transformer.rewrite_op_getarraysubstruct`:
-        // assert raw + nolength, then `rewrite_op_direct_ptradd`.
+        // `ARRAY._gckind == 'raw'` and `nolength`, then
+        // `rewrite_op_direct_ptradd`. `PtrRepr.rtype_getitem` emits this
+        // when `ARRAY.OF` is a container (`op_getarraysubstruct`).
         "getarraysubstruct" => emit_getarraysubstruct(out, block, op),
         // `jtransform.py Transformer.rewrite_op_indirect_call`: emit
         // the same `OpKind::IndirectCall` the shared Transformer

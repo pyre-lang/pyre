@@ -1082,26 +1082,47 @@ impl StructFieldRegistry {
             || self.template_holds_split_entry_family(stripped)
     }
 
-    /// Template field rows name the split entry family (`get_ll_dict`'s
-    /// `DICTENTRY` / `DICTENTRYARRAY`) with this struct's own type
-    /// variables. That struct is one class per instantiation
+    /// Template field rows name the split entry family (`rordereddict.py`
+    /// `get_ll_dict`'s `DICTENTRY` / `DICTENTRYARRAY`) with this struct's
+    /// own type variables, or a by-value / pointer field whose resolved
+    /// head's template does. That struct is one class per instantiation
     /// (`bookkeeper.py` `getuniqueclassdef`), the same rule as
     /// `entry_family_holder_struct_instantiation_suffix`. Rows stay on
-    /// the bare template; `??TypeVar` is substituted later.
+    /// the bare template; `??TypeVar` is substituted later. A resolved
+    /// key already on the path is not another class (`bookkeeper.py`
+    /// `getdesc`).
     pub(crate) fn template_holds_split_entry_family(&self, root: &str) -> bool {
+        self.template_holds_split_entry_family_along(root, &mut HashSet::new())
+    }
+
+    fn template_holds_split_entry_family_along(
+        &self,
+        root: &str,
+        visited: &mut HashSet<String>,
+    ) -> bool {
         let template = majit_ir::descr::strip_instantiation_suffix(root);
+        if !visited.insert(template.to_string()) {
+            return false;
+        }
         let spellings: Vec<String> = {
             let Some(rows) = self.lookup_fields(template) else {
+                visited.remove(template);
                 return false;
             };
             rows.iter().map(|row| row.ty.clone()).collect()
         };
-        spellings
+        let holds = spellings
             .iter()
-            .any(|spelling| self.row_spelling_holds_split_entry_family(spelling))
+            .any(|spelling| self.row_spelling_holds_split_entry_family(spelling, visited));
+        visited.remove(template);
+        holds
     }
 
-    fn row_spelling_holds_split_entry_family(&self, spelling: &str) -> bool {
+    fn row_spelling_holds_split_entry_family(
+        &self,
+        spelling: &str,
+        visited: &mut HashSet<String>,
+    ) -> bool {
         let peeled = peel_row_pointer_indirections(spelling);
         if peeled.starts_with('[') || peeled.starts_with('(') {
             return false;
@@ -1119,17 +1140,46 @@ impl StructFieldRegistry {
         if head.is_empty() || head.contains('[') || head.contains('(') {
             return false;
         }
-        if entry_family_path_spelling(head) {
+        // `Bookkeeper.getdesc` keys one descriptor per class object. The
+        // row head resolves to that one registered identity; another type
+        // that shares the last segment is not this head. A bare head
+        // resolves only when its bare key is registered with one identity
+        // (`harden_duplicate_leaf_metadata` withdraws an ambiguous leaf).
+        // An unresolvable head is not the entry family.
+        let Some(path) = self.resolved_row_head_path(head) else {
+            return false;
+        };
+        if entry_family_path_spelling(&path) {
             return true;
         }
-        let leaf = head.rsplit("::").next().unwrap_or(head);
-        self.with_keys_by_last_segment(leaf, |keys| {
-            keys.iter().any(|key| {
-                let bare = majit_ir::descr::strip_instantiation_suffix(key);
-                let bare = majit_ir::descr::strip_generic_args(bare);
-                entry_family_path_spelling(bare.as_ref())
-            })
-        })
+        // Nested holder: `PtrW<K,V> { inner: *mut H<K,V> }` where `H`
+        // holds `Ptr(DICTENTRYARRAY)` (`rordereddict.py` `get_ll_dict`).
+        // The arguments above name this struct's type variables, the
+        // registry-side analog of `adt_node_type_subst` mentioning a
+        // type variable. Arrays and slices were declined above.
+        self.template_holds_split_entry_family_along(&path, visited)
+    }
+
+    /// Qualified path of `head`'s one registered class identity.
+    ///
+    /// Exact key, then the same resolution as [`Self::resolved_owner_key`].
+    /// `class_identity` supplies the declaration spelling when harvest
+    /// wrote one (`Bookkeeper.getdesc`). `Some(None)` is two declarations
+    /// sharing the spelling and does not resolve. A bare head with no
+    /// registered bare key does not resolve, even when one qualified key
+    /// ends in that leaf.
+    fn resolved_row_head_path(&self, head: &str) -> Option<String> {
+        let bare = !head.contains("::");
+        if bare && !self.fields.contains_key(head) {
+            return None;
+        }
+        let key = self.resolved_owner_key(head)?;
+        match self.class_identity.get(&key) {
+            Some(Some(identity)) => Some(identity.spelling.clone()),
+            Some(None) => None,
+            None if bare => None,
+            None => Some(key),
+        }
     }
 
     fn owner_set_contains(set: &std::collections::HashSet<String>, root: &str) -> bool {
@@ -1696,21 +1746,77 @@ fn unique_path_suffix_value<T: Clone + PartialEq>(
     found.cloned()
 }
 
+/// Field name → byte offset, plus the declared type's own byte size
+/// when the layout table recorded it.
+///
+/// `symbolic.get_field_token` returns `(offset, size)` for the field
+/// lltype. `descr.py` `get_field_descr` passes that size to
+/// `get_type_flag`. The size is the type's, not the distance to the next
+/// field. A missing size is unknown.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExactFieldMap {
+    offsets: HashMap<String, u64>,
+    /// Absent when the declared type has no known size.
+    #[serde(default)]
+    type_sizes: HashMap<String, u64>,
+}
+
+impl ExactFieldMap {
+    pub fn from_offsets(offsets: HashMap<String, u64>) -> Self {
+        Self {
+            offsets,
+            type_sizes: HashMap::new(),
+        }
+    }
+
+    pub fn set_type_size(&mut self, name: &str, size: u64) {
+        self.type_sizes.insert(name.to_string(), size);
+    }
+
+    pub fn type_size(&self, name: &str) -> Option<u64> {
+        self.type_sizes.get(name).copied()
+    }
+}
+
+impl std::ops::Deref for ExactFieldMap {
+    type Target = HashMap<String, u64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.offsets
+    }
+}
+
+impl std::ops::DerefMut for ExactFieldMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.offsets
+    }
+}
+
+impl<'a> IntoIterator for &'a ExactFieldMap {
+    type Item = (&'a String, &'a u64);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.offsets.iter()
+    }
+}
+
 /// Exact memory layout of a type, resolved from Charon's per-target
 /// `variant_layouts.field_offsets` in the LLBC (not the `#[repr(C)]`-
 /// approximating heuristic).  Keyed in [`SemanticProgram::exact_layouts`]
 /// by owner root: a struct leaf / qualified name, or — for an enum
-/// variant — `{leaf}::{variant}`.  `field_offsets` carries the field's
-/// byte offset within the type; the heuristic provider is used only for
-/// roots without an entry here.
+/// variant — `{leaf}::{variant}`.  `field_offsets` carries each field's
+/// byte offset and, when known, the declared type's own size; the
+/// heuristic provider is used only for roots without an entry here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExactLayout {
     /// Total byte size when Charon resolved it.
     pub size: Option<u64>,
     /// Byte alignment when Charon resolved it.
     pub align: Option<u64>,
-    /// `field_name → byte offset within the type`.
-    pub field_offsets: HashMap<String, u64>,
+    /// `field_name → byte offset within the type`, plus the field type's
+    /// own size when the layout table recorded it.
+    pub field_offsets: ExactFieldMap,
     /// Host Rust layout. Absent on a heuristic-only record. Skipped by
     /// serde: it is rebuilt from Charon whenever metadata is derived.
     #[serde(skip)]
@@ -2218,6 +2324,26 @@ mod tests {
     #[test]
     fn entry_family_holder_suffixed_root_is_known() {
         let mut reg = StructFieldRegistry::default();
+        let gc_rows = vec![(
+            "items".to_string(),
+            "[rordereddict_entries::Entry<??TypeVar#0,??TypeVar#1>;0]".to_string(),
+        )];
+        // Row head is one registered identity (`Bookkeeper.getdesc`).
+        // The bare leaf qualifies only with that key and one
+        // `class_identity` spelling of the family.
+        reg.fields.insert(
+            "pyre_object::rordereddict_entries::GcEntries".to_string(),
+            gc_rows.clone(),
+        );
+        reg.fields.insert("GcEntries".to_string(), gc_rows);
+        reg.class_identity.insert(
+            "GcEntries".to_string(),
+            Some(ClassIdentity {
+                id: majit_ir::descr::StructId::from_canonical("rordereddict_entries::GcEntries"),
+                spelling: "rordereddict_entries::GcEntries".to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::ObjectHeaded,
+            }),
+        );
         reg.fields.insert(
             "fixture::QualTable".to_string(),
             vec![(
@@ -2229,13 +2355,6 @@ mod tests {
         assert!(
             reg.struct_root_rows_known("fixture::QualTable<u64,i64>"),
             "a qualified entry-family field splits the holder"
-        );
-        reg.fields.insert(
-            "pyre_object::rordereddict_entries::GcEntries".to_string(),
-            vec![(
-                "items".to_string(),
-                "[rordereddict_entries::Entry<??TypeVar#0,??TypeVar#1>;0]".to_string(),
-            )],
         );
         reg.fields.insert(
             "pyre_object::rordereddict_entries::Entry".to_string(),
@@ -2322,6 +2441,62 @@ mod tests {
             "a leaf that only shares the entry family's last segment is not that family"
         );
         assert!(!other.struct_root_rows_known("counter::Entry<i64>"));
+    }
+
+    /// `Bookkeeper.getdesc`: a row head is one registered class, not every
+    /// key that shares its last segment. `other::GcEntries` is not the
+    /// entry family when `rordereddict_entries::GcEntries` is also
+    /// registered. A bare `GcEntries` whose key was withdrawn is not either.
+    #[test]
+    fn entry_family_row_head_is_one_registered_identity() {
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            "other::GcEntries".to_string(),
+            vec![("n".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            "rordereddict_entries::GcEntries".to_string(),
+            vec![(
+                "items".to_string(),
+                "[rordereddict_entries::Entry<??TypeVar#0,??TypeVar#1>;0]".to_string(),
+            )],
+        );
+        reg.fields.insert(
+            "fixture::OtherHolder".to_string(),
+            vec![(
+                "entries".to_string(),
+                "*mut other::GcEntries<??TypeVar#0>".to_string(),
+            )],
+        );
+        reg.fields.insert(
+            "fixture::FamilyHolder".to_string(),
+            vec![(
+                "entries".to_string(),
+                "*mut rordereddict_entries::GcEntries<??TypeVar#0,??TypeVar#1>".to_string(),
+            )],
+        );
+        reg.fields.insert(
+            "fixture::BareHolder".to_string(),
+            vec![(
+                "entries".to_string(),
+                "GcEntries<??TypeVar#0,??TypeVar#1>".to_string(),
+            )],
+        );
+        assert!(
+            !reg.struct_root_rows_known("fixture::OtherHolder<i64>"),
+            "a qualified non-family head does not split its holder"
+        );
+        assert!(
+            reg.struct_root_rows_known("fixture::FamilyHolder<u64,i64>"),
+            "the registered family path splits its holder"
+        );
+        assert!(
+            !reg.struct_root_rows_known("fixture::BareHolder<u64,i64>"),
+            "an ambiguous bare head with the bare key withdrawn does not qualify"
+        );
+        assert!(!reg.template_holds_split_entry_family("fixture::OtherHolder"));
+        assert!(reg.template_holds_split_entry_family("fixture::FamilyHolder"));
+        assert!(!reg.template_holds_split_entry_family("fixture::BareHolder"));
     }
 
     fn free_fn(name: &str) -> SemanticFunction {

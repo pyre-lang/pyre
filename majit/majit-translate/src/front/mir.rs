@@ -1583,6 +1583,60 @@ fn substitute_field_type(
     tyref_to_ast_string(ty, llbc)
 }
 
+/// Entry-row spelling of one `DICTENTRY` field.
+///
+/// [`substitute_field_type`] renders the type argument. When that
+/// argument's `TypeDecl` is `#[repr(transparent)]` and its unique
+/// non-ZST field is a thin `RawPtr`, the field is that pointer
+/// ([`transparent_rawptr_field_spelling`]). `lltype.py` `Ptr` is one
+/// word. A `str` / `[T]` / `dyn` pointee stays the wrapper spelling.
+/// The struct's own name keeps [`render_adt_type_args`]. `rmodel.py`
+/// `externalvsinternal` (`gcref=False`): an instance key's internal
+/// repr is its object pointer. `rordereddict.py` `DICTENTRY` stores
+/// `key` as `DICTKEY`, one field.
+fn entry_substituted_field_type(
+    ty: &TyRef,
+    args: &[String],
+    subst: &[serde_json::Value],
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> String {
+    if let Some(spelling) = entry_typevar_transparent_rawptr_spelling(ty, subst, llbc) {
+        return spelling;
+    }
+    substitute_field_type(
+        ty,
+        args,
+        llbc,
+        gc_struct_ids,
+        &std::collections::HashSet::<String>::new(),
+    )
+}
+
+/// `*mut` / `*const` spelling of a type-variable field whose argument is
+/// a transparent thin-`RawPtr` wrapper (`lltype.py` `Ptr`, one word).
+/// A fat pointee (`str`, `[T]`, `dyn`) stays with
+/// [`substitute_field_type`]. A type argument that is already a `RawPtr`
+/// (or an alias of one) stays there too.
+fn entry_typevar_transparent_rawptr_spelling(
+    ty: &TyRef,
+    subst: &[serde_json::Value],
+    llbc: &Llbc,
+) -> Option<String> {
+    let node = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
+    let (prefixes, inner) = pointer_wrapper_spelling_prefixes(node, llbc);
+    let idx = typevar_bound_index(inner)? as usize;
+    let arg = subst.get(idx)?;
+    let arg = strip_ty_indirections(arg, llbc)?;
+    let arg = type_node_peel_aliases(arg, llbc)?;
+    let decl = llbc.type_by_id(adt_node_def_id(arg)?)?;
+    let mut spelling = transparent_rawptr_field_spelling(decl, arg, llbc)?;
+    for prefix in prefixes.iter().rev() {
+        spelling = format!("{prefix}{spelling}");
+    }
+    Some(spelling)
+}
+
 /// Whether a rendered payload type is an unboxed scalar rather than a
 /// one-GC-word heap reference.  The textual descr path resolves a scalar's
 /// bank/width from the row type string via `type_flag_from_str`
@@ -2364,8 +2418,8 @@ fn enum_variant_instance_field_offsets(
     enum_layout: Option<&TypeLayout>,
     explicit_sum_shell: bool,
     llbc: &Llbc,
-) -> std::collections::HashMap<String, u64> {
-    let mut field_offsets = std::collections::HashMap::new();
+) -> crate::front::semantic::ExactFieldMap {
+    let mut field_offsets = crate::front::semantic::ExactFieldMap::default();
     let tag_off = if explicit_sum_shell {
         0
     } else {
@@ -2427,6 +2481,7 @@ fn enum_variant_instance_field_offsets(
             }
         };
         if let Some(off) = field_offset {
+            record_declared_field_size(&mut field_offsets, &fname, &field.ty, llbc);
             field_offsets.insert(fname, off);
         }
     }
@@ -2589,7 +2644,7 @@ fn ensure_enum_variant_instance_layout(
             .unwrap_or(0)
     };
     let field_offsets = if occupying.is_empty() {
-        let mut offsets = std::collections::HashMap::new();
+        let mut offsets = crate::front::semantic::ExactFieldMap::default();
         offsets.insert("__discriminant".to_string(), tag_off);
         offsets
     } else {
@@ -3093,13 +3148,8 @@ fn register_ordereddict_entry_rows(
         let mut concrete = true;
         for (index, field) in fields.iter().enumerate() {
             let fname = field_decl_name(index, field);
-            let concrete_ty = substitute_field_type(
-                &field.ty,
-                &args,
-                llbc,
-                gc_struct_ids,
-                &std::collections::HashSet::<String>::new(),
-            );
+            let concrete_ty =
+                entry_substituted_field_type(&field.ty, &args, &subst, llbc, gc_struct_ids);
             if concrete_ty.contains("??") {
                 concrete = false;
                 break;
@@ -3151,10 +3201,15 @@ fn register_ordereddict_entry_rows(
         if subst.is_empty() {
             continue;
         }
-        let mut field_offsets = std::collections::HashMap::new();
+        let mut field_offsets = crate::front::semantic::ExactFieldMap::default();
         for (index, field) in fields.iter().enumerate() {
             let fname = field_decl_name(index, field);
             if let Some(off) = repr_c_struct_field_offset(llbc, td, &subst, index) {
+                if let Some((size, _)) =
+                    instantiated_field_size_align(llbc, &tyref_json(&field.ty), &subst, &[], 0)
+                {
+                    field_offsets.set_type_size(&fname, size);
+                }
                 field_offsets.insert(fname, off);
             }
         }
@@ -5266,6 +5321,7 @@ pub(crate) struct SemanticFunctionHeader {
     residual_return_type: Option<String>,
     return_class_root: Option<String>,
     return_is_str: bool,
+    return_interior_type: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     return_container_root: Option<String>,
     return_can_be_none: bool,
     self_ty_root: Option<String>,
@@ -5478,6 +5534,18 @@ impl SemanticFunctionHeader {
             raw_alloc_flavor_structs,
             struct_fields,
         );
+        let return_payload = crate::front::result_exc::result_exc_projected_ok(
+            &signature.output,
+            llbc,
+            error_carrier,
+        );
+        let return_interior_type = gcarray_item_pointer_concretetype(
+            return_payload.as_ref().unwrap_or(&signature.output),
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            struct_fields,
+        );
         let return_can_be_none = dont_look_inside_return_can_be_none(
             &signature.output,
             llbc,
@@ -5511,6 +5579,7 @@ impl SemanticFunctionHeader {
             residual_return_type,
             return_class_root,
             return_is_str,
+            return_interior_type,
             return_container_root,
             return_can_be_none,
             self_ty_root,
@@ -5575,6 +5644,7 @@ impl SemanticFunctionHeader {
             residual_return_type: self.residual_return_type.clone(),
             return_class_root: self.return_class_root.clone(),
             return_is_str: self.return_is_str,
+            return_interior_type: self.return_interior_type.clone(),
             return_container_root: self.return_container_root.clone(),
             return_can_be_none: self.return_can_be_none,
         }
@@ -5666,6 +5736,7 @@ pub(crate) struct GraphStamp {
     residual_return_type: Option<String>,
     return_class_root: Option<String>,
     return_is_str: bool,
+    return_interior_type: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     return_container_root: Option<String>,
     return_can_be_none: bool,
 }
@@ -5696,6 +5767,11 @@ impl GraphStamp {
         graph.residual_return_type = self.residual_return_type.clone();
         graph.return_class_root = self.return_class_root.clone();
         graph.return_is_str = self.return_is_str;
+        if let Some(ty) = &self.return_interior_type
+            && let Some(var) = graph.block(graph.returnblock).inputargs.first()
+        {
+            var.set_concretetype(Some(ty.clone()));
+        }
         graph.return_container_root = self.return_container_root.clone();
         graph.return_can_be_none = self.return_can_be_none;
         graph
@@ -6192,17 +6268,12 @@ fn published_struct_field_layout(
         // `*mut u8` stays on the Ref fallback for GCREF / STR producers
         // (`raw_thin_pointer_spelling`).
         "*const u8".to_string()
-    } else if owner_is_closure_env
-        && let Some(pointee) = tyref_shared_borrow_primitive_pointee(field_ty, llbc)
-        && let Some(spelling) = json_ty_scalar_element_spelling(&pointee, llbc)
+    } else if let Some(spelling) =
+        closure_env_shared_primitive_layout_spelling(owner_is_closure_env, field_ty, llbc)
     {
-        // Shared `&P` capture aliases the local (`Rvalue::Ref`).
-        // `tyref_to_attr_value_type_for_struct_field` already peels to
-        // the primitive so the getfield is Int-banked; the layout row
-        // must match. `&usize` would intern FLAG_POINTER
-        // (`get_type_flag` `s.starts_with('&')`) and `do_setfield_gc`
-        // would refuse the Int store, leaving the New() field zero
-        // after RandomEffects `clean_caches`.
+        // Shared `&P` capture. Same scalar [`adt_field_read_value_type`]
+        // reads (`getfield_gc_i`). `get_type_flag` of `&P` is FLAG_POINTER,
+        // which makes `do_setfield_gc` refuse the int store.
         spelling
     } else {
         // `FloatArray.block` / `IntArray.block` stay `*mut TypedItemsBlock`.
@@ -6399,12 +6470,23 @@ fn record_struct_id(
         });
 }
 
+fn record_declared_field_size(
+    offsets: &mut crate::front::semantic::ExactFieldMap,
+    name: &str,
+    ty: &TyRef,
+    llbc: &Llbc,
+) {
+    if let Some(size) = field_declared_type_size(ty, llbc) {
+        offsets.set_type_size(name, size);
+    }
+}
+
 fn exact_layout_from_charon(
     fields: &[majit_charon_reader::ullbc::FieldDecl],
     layout: &majit_charon_reader::ullbc::TypeLayout,
     llbc: &Llbc,
 ) -> crate::front::semantic::ExactLayout {
-    let mut field_offsets = std::collections::HashMap::new();
+    let mut field_offsets = crate::front::semantic::ExactFieldMap::default();
     for (i, f) in fields.iter().enumerate() {
         let fname = f
             .name
@@ -6418,6 +6500,7 @@ fn exact_layout_from_charon(
             field_offsets.insert(pair_len_field_name(&fname), off + words.len_offset as u64);
             field_offsets.insert(fname, off + words.ptr_offset as u64);
         } else {
+            record_declared_field_size(&mut field_offsets, &fname, &f.ty, llbc);
             field_offsets.insert(fname, off);
         }
     }
@@ -6775,7 +6858,7 @@ fn register_ambiguous_opaque_or_union_identity(
             crate::front::semantic::ExactLayout {
                 size: layout.size,
                 align: layout.align,
-                field_offsets,
+                field_offsets: crate::front::semantic::ExactFieldMap::from_offsets(field_offsets),
                 host: Some(crate::front::host_layout::host_layout_from_type(&layout)),
             },
         );
@@ -8334,7 +8417,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                     .map(crate::front::host_layout::host_layout_from_type);
                 if !fieldless && !marked {
                     if explicit_sum_shell {
-                        let mut base_offsets = std::collections::HashMap::new();
+                        let mut base_offsets = crate::front::semantic::ExactFieldMap::default();
                         base_offsets.insert("__discriminant".to_string(), 0);
                         exact_layouts.insert(
                             base_sid,
@@ -8346,7 +8429,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                             },
                         );
                     } else if let Some(l) = enum_layout.as_ref() {
-                        let mut base_offsets = std::collections::HashMap::new();
+                        let mut base_offsets = crate::front::semantic::ExactFieldMap::default();
                         base_offsets.insert(
                             "__discriminant".to_string(),
                             l.discriminant_offset().unwrap_or(0),
@@ -8372,8 +8455,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                         let variant_canon = format!("{canon_base}::{}", v.name);
                         let mut vrows: Vec<crate::front::semantic::FieldRow> =
                             Vec::with_capacity(v.fields.len());
-                        let mut voffsets: std::collections::HashMap<String, u64> =
-                            std::collections::HashMap::new();
+                        let mut voffsets = crate::front::semantic::ExactFieldMap::default();
                         // `rclass.InstanceRepr._setup_repr` declares a subclass as
                         // `MkStruct(name, ('super', rbase.object_type), *llfields)`, so
                         // `heaptracker.all_fielddescrs` walks the embedded base FIRST and
@@ -8477,6 +8559,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 enum_layout.as_ref().and_then(|l| l.field_offset(vidx, i))
                             };
                             if let Some(off) = field_offset {
+                                record_declared_field_size(&mut voffsets, &fname, &f.ty, llbc);
                                 voffsets.insert(fname.clone(), off);
                             }
                             // `rtuple.py TupleRepr` / `rclass.py InstanceRepr`
@@ -8802,7 +8885,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
             );
         }
         let word = crate::layout::target_word_size() as u64;
-        let mut field_offsets = std::collections::HashMap::new();
+        let mut field_offsets = crate::front::semantic::ExactFieldMap::default();
         field_offsets.insert("buf".to_string(), 0);
         field_offsets.insert("len".to_string(), 0);
         exact_layouts.insert(
@@ -8844,7 +8927,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
             );
         }
         let word = crate::layout::target_word_size() as u64;
-        let mut field_offsets = std::collections::HashMap::new();
+        let mut field_offsets = crate::front::semantic::ExactFieldMap::default();
         field_offsets.insert("__pos_0".to_string(), 0);
         field_offsets.insert("__pos_1".to_string(), word);
         exact_layouts.insert(
@@ -10069,6 +10152,18 @@ pub struct LowerContext<'a> {
     /// Structs and enums declared Gc across this one artefact.
     /// Absence is Raw (`DeclaredGcFacts::gc_struct_ids`).
     gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId>,
+    /// `record_struct_id` class objects. `StructFieldRegistry` keeps
+    /// `RefCell` query caches, so it is not `Sync`; the field rows live
+    /// in [`Self::struct_fields`] and this map is copied onto the
+    /// registry [`lower_fun_decl`] rebuilds. `spelling_has_class_identity`
+    /// and `struct_root_template_is_gcarray_item` read it (`lltype.py`
+    /// `GcArray` ITEM, `rclass.OBJECTPTR`).
+    class_identity:
+        std::collections::HashMap<String, Option<crate::front::semantic::ClassIdentity>>,
+    /// Declared-GC spellings after `note_declared_gc_owner` (harvest
+    /// seeds plus each declaration path). Same registry copy as
+    /// [`Self::class_identity`].
+    registry_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId>,
     /// Harvested `_alloc_flavor_ = raw` structs. `get_type_flag` banks a
     /// pointer to one as an unsigned int word (`descr.py get_type_flag`).
     raw_alloc_flavor_structs: std::collections::HashSet<String>,
@@ -10127,6 +10222,8 @@ impl<'a> LowerContext<'a> {
             crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
         let dont_look_inside = dont_look_inside_from_hints(&func_hints);
         let specialize_memo = specialize_memo_from_hints(&func_hints);
+        let class_identity = struct_fields.class_identity.clone();
+        let registry_gc_struct_ids = struct_fields.gc_struct_ids.clone();
         Self {
             llbc,
             struct_field_attrs,
@@ -10137,6 +10234,8 @@ impl<'a> LowerContext<'a> {
             func_hints,
             tombstoned_leaves,
             gc_struct_ids,
+            class_identity,
+            registry_gc_struct_ids,
             raw_alloc_flavor_structs,
             immutable_fields,
             gc_root_effects: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -10167,10 +10266,7 @@ impl<'a> LowerContext<'a> {
     /// `CallControl` so `fielddescrof` can `getattr` the names the
     /// lowering emitted (`descr.py get_field_descr`).
     pub fn struct_field_registry(&self) -> crate::front::semantic::StructFieldRegistry {
-        let mut registry =
-            struct_field_registry_from_rows(&self.struct_fields, &self.foreign_callables);
-        registry.gc_struct_ids = self.gc_struct_ids.clone();
-        registry
+        lowering_struct_field_registry(self)
     }
 
     /// Record body-carrying FunDecls from another loaded crate so an
@@ -10198,6 +10294,20 @@ fn struct_field_registry_from_rows(
         foreign_callables: foreign_callables.to_vec(),
         ..Default::default()
     }
+}
+
+/// Field rows plus the class-identity and declared-GC maps
+/// [`LowerContext`] kept off the `RefCell` registry. One copy per
+/// lowering, not per field (`struct_root_template_is_gcarray_item`,
+/// `spelling_has_class_identity`).
+fn lowering_struct_field_registry(
+    context: &LowerContext<'_>,
+) -> crate::front::semantic::StructFieldRegistry {
+    let mut registry =
+        struct_field_registry_from_rows(&context.struct_fields, &context.foreign_callables);
+    registry.class_identity = context.class_identity.clone();
+    registry.gc_struct_ids = context.registry_gc_struct_ids.clone();
+    registry
 }
 
 pub fn lower_fun_decl_with_static_addrs(
@@ -10234,8 +10344,7 @@ fn lower_fun_decl_with_static_addrs_and_root_stack(
     root_stack_state: &RootStackState,
 ) -> Result<FunctionGraph, LowerError> {
     let llbc = context.llbc;
-    let struct_fields =
-        struct_field_registry_from_rows(&context.struct_fields, &context.foreign_callables);
+    let struct_fields = lowering_struct_field_registry(context);
     crate::local_crates::with_local_crate_root(llbc.crate_name(), || {
         let jitdriver_receiver_roots =
             crate::codewriter::jtransform::default_jitdriver_receiver_roots();
@@ -10522,17 +10631,18 @@ pub(crate) use self::lltype::{
     charon_literal_to_ast_string, charon_type_value_to_ast_string,
     collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
     fixed_array_index_identity, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
-    host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
-    int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
-    is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
-    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
-    is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root,
-    is_str_length_field_class_root, is_str_oopspec_class_root,
-    items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
-    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
-    seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_decl_ref_adt_id, type_decl_ref_builtin,
-    type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+    gcarray_item_struct_ptr_lltype, host_rthread_threadlocalref_llop,
+    impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind,
+    is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name,
+    is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,
+    is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling, is_rstr_str_layout_declaration,
+    is_rustc_pointer_niche_spelling, is_str_family_class_root, is_str_length_field_class_root,
+    is_str_oopspec_class_root, items_block_accessor_returns_its_block, llbc_exception_class_hints,
+    nonzero_option_zero, output_type_is_objectptr, push_unichr,
+    raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt, seed_program_exception_class_hints,
+    stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
+    type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics,
+    tyref_is_fat_dyn, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -10812,6 +10922,21 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             raw_alloc_flavor_structs,
             Some(struct_fields),
         );
+        let return_payload = crate::front::result_exc::result_exc_projected_ok(
+            output,
+            llbc,
+            static_addrs.error_carrier,
+        );
+        if let Some(ty) = gcarray_item_pointer_concretetype(
+            return_payload.as_ref().unwrap_or(output),
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            Some(struct_fields),
+        ) && let Some(var) = lo.graph.block(lo.graph.returnblock).inputargs.first()
+        {
+            var.set_concretetype(Some(ty));
+        }
         lo.graph.return_can_be_none = dont_look_inside_return_can_be_none(
             output,
             llbc,

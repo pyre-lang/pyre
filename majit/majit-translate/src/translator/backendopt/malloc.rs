@@ -57,8 +57,8 @@ pub(crate) struct MallocStructLayout {
     pub names: Vec<String>,
     pub field_ty: HashMap<String, ValueType>,
     /// Exact FIELDTYPE for a concretetype layout (`malloc.py`
-    /// `LLTypeMallocRemover.flatten`). Empty on the provider / Interior
-    /// `ValueType` path.
+    /// `LLTypeMallocRemover.flatten`). Empty when the layout is only a
+    /// provider `ValueType` row (`MallocStructLayout::from_fields`).
     pub field_lltype: HashMap<String, LowLevelType>,
     pub has_destructor: bool,
 }
@@ -770,9 +770,10 @@ pub(crate) fn remove_simple_mallocs(
     LLTypeMallocRemover::new(layout, is_raw_flavor).remove_simple_mallocs(graph)
 }
 
-/// `Ptr._interior_ptr_type_with_index` Interior `{ptr, index}` when the
-/// layout provider has no row. Owner `"Interior"` alone is not enough:
-/// the concretetype must carry `interior_ptr_type`.
+/// `Ptr._interior_ptr_type_with_index` `{ptr, index}` when the layout
+/// provider has no row. The `interior_ptr_type` hint is the recognizer;
+/// the `New` owner string is not. FIELDTYPE is
+/// `LLTypeMallocRemover.flatten` via [`layout_from_concretetype`].
 fn interior_struct_layout(var: &Variable) -> Option<MallocStructLayout> {
     let Some(LowLevelType::Ptr(ptr)) = var.concretetype() else {
         return None;
@@ -780,26 +781,22 @@ fn interior_struct_layout(var: &Variable) -> Option<MallocStructLayout> {
     let PtrTarget::Struct(struct_t) = &ptr.TO else {
         return None;
     };
-    if struct_t._name != "Interior" {
-        return None;
-    }
     if !matches!(
         struct_t._hints.get("interior_ptr_type"),
         Some(ConstValue::Bool(true))
     ) {
         return None;
     }
-    let fields = struct_t._names.iter().filter_map(|name| {
-        let ty = struct_t.getattr_field_type(name)?;
-        Some((name.clone(), value_type_from_lltype(&ty)))
-    });
-    Some(MallocStructLayout::from_fields(fields, false))
+    layout_from_concretetype(var, false)
 }
 
 /// Fields of the malloc result's rtyped STRUCT (`malloc.py
 /// LLTypeMallocRemover.flatten` over `STRUCT._names`). `has_destructor`
 /// is the provider flag or `LLTypeMallocRemover.RTTI_dtor` of this STRUCT.
-fn layout_from_concretetype(var: &Variable, has_destructor: bool) -> Option<MallocStructLayout> {
+pub(crate) fn layout_from_concretetype(
+    var: &Variable,
+    has_destructor: bool,
+) -> Option<MallocStructLayout> {
     let st = struct_of_concretetype(&var.concretetype()?)?;
     let mut names = Vec::new();
     let mut field_ty = HashMap::new();
@@ -1027,7 +1024,7 @@ fn value_type_faithfully_carries_lltype(value_ty: &ValueType, ty: &LowLevelType)
 /// `history.getkind` collapses `SignedLongLongLong` as unsupported;
 /// `flatten` still records FIELDTYPE, so the exploded default must keep
 /// `Int128` / `UInt128`.
-fn value_type_from_lltype(ty: &LowLevelType) -> ValueType {
+pub(crate) fn value_type_from_lltype(ty: &LowLevelType) -> ValueType {
     match resolved_lltype(ty.clone()) {
         LowLevelType::Void => ValueType::Void,
         LowLevelType::Signed | LowLevelType::SignedLongLong => ValueType::Int,
@@ -1099,7 +1096,7 @@ fn alloc_field_var(graph: &mut FunctionGraph, ty: &ValueType) -> Variable {
     var
 }
 
-fn alloc_field_var_ll(graph: &mut FunctionGraph, ll: &LowLevelType) -> Variable {
+pub(crate) fn alloc_field_var_ll(graph: &mut FunctionGraph, ll: &LowLevelType) -> Variable {
     let kind = crate::model::try_getkind(ll, true, true, true)
         .expect("flatten already rejected a FIELDTYPE history.getkind does not support");
     let var = graph.alloc_value_var_with_type(kind);
@@ -1107,7 +1104,7 @@ fn alloc_field_var_ll(graph: &mut FunctionGraph, ll: &LowLevelType) -> Variable 
     var
 }
 
-fn zero_linkarg_from_lltype(ll: &LowLevelType) -> LinkArg {
+pub(crate) fn zero_linkarg_from_lltype(ll: &LowLevelType) -> LinkArg {
     LinkArg::Const(Constant::with_concretetype(
         const_value_from_defl(ll),
         ll.clone(),

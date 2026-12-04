@@ -1772,12 +1772,16 @@ fn descent_decline(
 /// `ResumeDataDirectReader.consume_one_section` and is not a blocker.
 /// A helper section has no Python coordinate the interpreter could continue
 /// from, so a guard whose helper sections can reach a blocker cannot be
-/// numbered. The scan runs from the body's entry with the facts the descent
-/// scan proves there (`entry_array_len`, the length of a gateway's argument
-/// array), so an arm those facts exclude on every path to `pc` is not
-/// counted. Callees named by `inline_call_*` past `pc` count with their
-/// whole-body summary. An inline callee with a callable `fnaddr` contributes
-/// no body blockers: the blackhole calls it natively (`bhimpl_inline_call_*`).
+/// numbered. The scan serves `blackhole.py` `_resume_mainloop`
+/// executability: whether resuming this helper at `pc` can run a section
+/// the blackhole cannot finish. It runs from the body's entry with the
+/// facts the descent scan proves there (`entry_array_len`, the length of a
+/// gateway's argument array), so an arm those facts exclude on every path
+/// to `pc` is not counted. Callees named by `inline_call_*` past `pc` count
+/// with their whole-body summary. An inline callee with a callable `fnaddr`
+/// contributes no body blockers: the blackhole calls it natively
+/// (`bhimpl_inline_call_*`). Repeated `(jitcode, pc, entry_array_len)`
+/// inputs read [`PyJitCodePayload::helper_resume_blocker`].
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
@@ -1846,20 +1850,9 @@ pub(crate) fn helper_resume_reaches_blocker(
         // is a blocker even when entry facts excluded its arm.
         blocked || abort_reachable_from(jitcode.code.as_slice(), pc)
     };
-    // Only the entry without argument-array facts is memoized per pc; a
-    // gateway's answer depends on the call site's argument count.
-    if entry_array_len.is_some() {
-        return scan();
-    }
-    let memo = pjc.helper_resume_blockers.get_or_init(|| {
-        (0..pjc.jitcode.code.len())
-            .map(|_| std::cell::OnceCell::new())
-            .collect()
-    });
-    match memo.get(pc) {
-        Some(slot) => *slot.get_or_init(scan),
-        None => true,
-    }
+    // `scan` holds `payload`. The memo lives on the same allocation through
+    // `pjc`, so the closure is not borrowing the receiver it is passed to.
+    pjc.helper_resume_blocker(pc, entry_array_len, scan)
 }
 
 /// Whether a blackhole seated at `pc` can reach an `abort` opcode in this
@@ -11635,8 +11628,24 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // `inline_code_slot` is reused for the later globals / `const_ref`
     // bake; do not pin `w_code` again.
     let _inline_const_roots = pyre_object::gc_roots::push_roots();
-    let inline_base =
-        _inline_const_roots.pin_roots(&[callable, w_code as pyre_object::PyObjectRef]);
+    // MIFrame's argument boxes and expected class remain live across
+    // generate_guard / setup_call. Publish these copies with the other
+    // inline constants: argument binding and guard snapshots can collect.
+    let (class_arg, expected_class) = arg_class_guard.map_or(
+        (pyre_object::PY_NULL, pyre_object::PY_NULL),
+        |(arg, concrete, expected)| {
+            (
+                super::specialize::live_box_ref(ctx, arg, concrete),
+                expected,
+            )
+        },
+    );
+    let inline_base = _inline_const_roots.pin_roots(&[
+        callable,
+        w_code as pyre_object::PyObjectRef,
+        class_arg,
+        expected_class,
+    ]);
     let callable = pyre_object::gc_roots::shadow_stack_get(inline_base);
     let inline_code_slot = inline_base + 1;
     let callable_pin = residual_call::owner_root_if_gc(callable as usize);
@@ -12747,13 +12756,14 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         guards_the_callee_function =
             !callable_guard_op.is_constant() && pinned_object_is_the_callee;
     }
-    if let Some((arg, concrete_arg, w_type)) = arg_class_guard {
+    if let Some((arg, _, _)) = arg_class_guard {
         // `GuardClass` compares the object's physical `ob_type`, not its Python
         // `W_TypeObject`.  Pin the physical type: a boxed builtin whose
         // `ob_type` the optimizer already knows would make a `GuardClass`
         // against the heap type object provably fail, discarding the loop
         // (`InvalidLoop`).  `walker_guard_class` also emits the tagged-int
         // low-bit test, needed when `arg` may arrive as a tagged int.
+        let concrete_arg = pyre_object::gc_roots::shadow_stack_get(inline_base + 2);
         let physical_type = unsafe { (*concrete_arg).ob_type } as i64;
         walker_guard_class(ctx, op.pc, arg, physical_type)?;
         // GuardClass can minor-collect. `concrete_arg` is a copy.
@@ -12767,6 +12777,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         let getclass =
             unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(concrete_arg) };
         if !getclass.is_null() {
+            let w_type = pyre_object::gc_roots::shadow_stack_get(inline_base + 3);
             walker_guard_exact_w_class(ctx, op.pc, arg, w_type)?;
         }
     }

@@ -829,6 +829,16 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     {
         let name = local.name.clone().unwrap_or_else(|| format!("arg{i}"));
         let var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        if let Some(ty) = gcarray_item_pointer_concretetype(
+            &local.ty,
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            struct_fields,
+        ) {
+            var.set_concretetype(Some(ty));
+        }
+
         // Register a stable name so canonical comparison can spot
         // arg-renames.  Names live on the value via `name_value_var`
         // (mirrors the `parse.rs` arg-binding path).
@@ -1125,6 +1135,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
 /// A merge phi inherits `concretetype` only when both predecessors agree
 /// (`unionof` of equal lowleveltypes). Disagreement leaves it unset.
 fn copy_agreed_concretetypes(prev: &FrameState, ex: &FrameState, merged: &FrameState) {
+    // `SomeInteriorPtr` agrees independently of `concretetype`
+    // (`unionof` of equal annotations). A disagreeing path stays unset.
+    copy_agreed_interior_annotation(prev, ex, merged);
     let n = merged
         .entries
         .len()
@@ -1776,6 +1789,16 @@ impl<'a> Lowering<'a> {
         {
             let name = local.name.clone().unwrap_or_else(|| format!("arg{i}"));
             let var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            if let Some(ty) = gcarray_item_pointer_concretetype(
+                &local.ty,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            ) {
+                var.set_concretetype(Some(ty));
+            }
+
             // `_handle_list_call` reads `args[0].concretetype`
             // (`jtransform.py` `LIST = deref(args[0].concretetype)`).
             // A one-word `Vec` parameter is `RustVecRepr.lowleveltype`.
@@ -2908,10 +2931,13 @@ impl<'a> Lowering<'a> {
             if src.id() != dst.id() {
                 self.input_copied_from.insert(dst.id(), src.id());
                 // `Variable.copy` (`flowspace/model.py`) keeps `concretetype`.
+                // `FrameState.copy` leaves `annotation` unset; a
+                // `SomeInteriorPtr` is the path on the value.
                 copy_concretetype(src, dst);
                 if let Some(&impl_id) = self.unsize_vtable_impl.get(&src.id()) {
                     self.unsize_vtable_impl.insert(dst.id(), impl_id);
                 }
+                copy_interior_annotation(src, dst);
             }
             if self.var_is_object_vec_header(src) {
                 self.object_vec_headers.insert(dst.id());
@@ -4026,6 +4052,16 @@ impl<'a> Lowering<'a> {
                 Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place,
                 _ => return Ok(false),
             };
+            // A callee with no body returns the pointer as a word
+            // (`PtrRepr`). `&field` is `getsubstruct`
+            // (`taken_by_address`), not `InteriorPtrRepr`
+            // (`numitemoffsets == 0`) of a GC instance this graph
+            // holds. A parameter, and a callee with an unstructured
+            // body, still stamp that Repr. Residual `&mut` of it is
+            // `direct_fieldptr` (`refuse_residual_interior_scalar_ptr`).
+            if self.field_ref_base_is_opaque_call_result(place) {
+                return Ok(false);
+            }
             let (inner, _) = self.scalar_gc_field_interior_parts(place).ok_or_else(|| {
                 LowerError::Unsupported(format!(
                     "bb{mir_bb}: field-interior local {dest} lost its owner"
@@ -4068,6 +4104,38 @@ impl<'a> Lowering<'a> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// `(*p).field` where `p` is the single destination of a callee with
+    /// no body (`FunDecl` opaque). That word is `PtrRepr`, not an
+    /// instance this graph holds.
+    fn field_ref_base_is_opaque_call_result(&self, place: &Place) -> bool {
+        let PlaceKind::Projection(inner, _) = &place.kind else {
+            return false;
+        };
+        let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(label)) = &inner.kind else {
+            return false;
+        };
+        if label != "Deref" {
+            return false;
+        }
+        let PlaceKind::Local(local) = ptr_place.kind else {
+            return false;
+        };
+        let Some(call) =
+            super::desugar::callee::defining_call(self.llbc, self.body, local as usize)
+        else {
+            return false;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            return false;
+        };
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc
+            .fn_by_id(*id)
+            .is_some_and(|fd| !fd.has_unstructured_body())
     }
 
     /// Stamp `cast_ptr_to_adr` / exposed interior on the dest binding
@@ -4928,14 +4996,21 @@ impl<'a> Lowering<'a> {
                     self.graph.set_return(bb_id, Some(ptr));
                     return Ok(());
                 }
-                let ret = self.local_var[0]
-                    .as_ref()
-                    .ok_or_else(|| {
-                        LowerError::Unsupported(format!(
-                            "bb{mir_bb}: Return without any Assign to MIR local 0"
-                        ))
-                    })?
-                    .one()?;
+                // Shared `&K` of a container field: the borrow bound the
+                // interior word (`InteriorPtrRepr.rtype_getattr`). The
+                // leaf copy is this return (`emit_inlined_struct_value_read`).
+                let ret = if let Some(copied) = self.materialize_returned_shared_borrow(mir_bb)? {
+                    copied
+                } else {
+                    self.local_var[0]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: Return without any Assign to MIR local 0"
+                            ))
+                        })?
+                        .one()?
+                };
                 self.graph.set_return(bb_id, Some(ret));
                 Ok(())
             }

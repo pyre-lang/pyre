@@ -1111,10 +1111,9 @@ pub struct Array {
     pub _gckind: GcKind,
 }
 
-/// RPython `FixedSizeArray` (`lltype.py`) — structurally a
-/// `Struct` with fields `item0..itemN-1`. The Rust port keeps `OF` and
-/// `length` direct so lookups match array-indexing semantics without
-/// walking a `Struct._flds` list.
+/// RPython `FixedSizeArray` (`lltype.py`) — a `Struct` whose fields are
+/// `item0..itemN-1` (`FixedSizeArray.__init__`). The port stores `OF`
+/// and `length`; `itemN` is that field.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FixedSizeArray {
     pub OF: ConcretetypePlaceholder,
@@ -3791,6 +3790,29 @@ impl _ptr {
     }
 
     pub fn getattr(&self, field_name: &str) -> Result<LowLevelValue, String> {
+        // `FixedSizeArray` is a `Struct` whose `_flds` are `itemN`
+        // (`FixedSizeArray.__init__`). The port stores the items in an
+        // `_array`, so the field read is `getitem` then `_expose`
+        // (`_ptr.__getattr__`). `FixedSizeArray._first_struct` is
+        // `(None, None)`.
+        if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
+            let obj = self._obj().map_err(|_| {
+                format!(
+                    "delayed pointer {:?} has no field {:?}",
+                    self._TYPE, field_name
+                )
+            })?;
+            if let Some((start, stop)) = obj.container_getbounds() {
+                let i = index as i64;
+                if !(start <= i && i < stop) {
+                    return Err(self._TYPE._nofield(field_name));
+                }
+            }
+            if let Some(value) = obj.container_getitem(index) {
+                return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
+            }
+            return Err(self._TYPE._nofield(field_name));
+        }
         if (matches!(&self._TYPE.TO, PtrTarget::Struct(_))
             || matches!(
                 &self._TYPE.TO,
@@ -3855,6 +3877,11 @@ impl _ptr {
     }
 
     pub fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
+        // `itemN` is a field of `FixedSizeArray` (`FixedSizeArray.__init__`,
+        // `_ptr.__setattr__`). The port's items live in the `_array`.
+        if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
+            return self.setitem(index, val);
+        }
         let struct_t = match &self._TYPE.TO {
             PtrTarget::Struct(struct_t) => Some(struct_t.clone()),
             PtrTarget::ForwardReference(forward_ref) => match forward_ref.resolved() {
@@ -4937,6 +4964,26 @@ impl FixedSizeArray {
     pub fn _is_atomic(&self) -> bool {
         self.OF._is_atomic()
     }
+
+    /// Field type of `itemN` (`FixedSizeArray.__init__`: `('item%d' % i, OF)`).
+    pub fn item_field_type(&self, name: &str) -> Option<ConcretetypePlaceholder> {
+        let index = fixed_size_array_item_index(name)?;
+        (index < self.length).then(|| self.OF.clone())
+    }
+}
+
+/// Index of `('item%d' % i, OF)` (`FixedSizeArray.__init__`).
+/// `item0` is index 0. A longer numeral with a leading zero is not
+/// that spelling.
+fn fixed_size_array_item_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("item")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rest.len() > 1 && rest.as_bytes()[0] == b'0' {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 impl OpaqueType {
@@ -7123,6 +7170,30 @@ impl PtrTarget {
             PtrTarget::Opaque(t) => t._gckind,
             PtrTarget::ForwardReference(t) => t._gckind,
         }
+    }
+
+    fn fixed_size_array(&self) -> Option<FixedSizeArray> {
+        match self {
+            PtrTarget::FixedSizeArray(array) => Some(array.clone()),
+            PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
+                Some(LowLevelType::FixedSizeArray(array)) => Some(*array),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Index of `itemN` when `self` is a `FixedSizeArray`
+    /// (`FixedSizeArray.__init__`), including a resolved forward ref.
+    pub fn fixed_size_item_index(&self, name: &str) -> Option<usize> {
+        let array = self.fixed_size_array()?;
+        let index = fixed_size_array_item_index(name)?;
+        (index < array.length).then_some(index)
+    }
+
+    /// `OF` of `itemN` (`FixedSizeArray.__init__`).
+    pub fn fixed_size_item_field_type(&self, name: &str) -> Option<LowLevelType> {
+        self.fixed_size_array()?.item_field_type(name)
     }
 }
 

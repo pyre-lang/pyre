@@ -22,7 +22,7 @@ use crate::model::{
 use crate::translator::rtyper::flowspace_adapter::LegacyToTyped;
 use crate::translator::rtyper::llannotation::SomeInteriorPtr;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    GcKind, InteriorOffset, LowLevelType, Ptr, PtrTarget, Struct,
+    GcKind, InteriorOffset, InteriorPtr, LowLevelType, Ptr, PtrTarget, Struct,
 };
 use crate::translator::rtyper::rmodel::ptr_from_container_lowleveltype;
 
@@ -170,6 +170,11 @@ fn item_ty_of(value: &Variable, ip: &SomeInteriorPtr) -> ValueType {
     }
 }
 
+/// Array ITEM for `rtype_getitem` (`ARRAY.OF`).
+///
+/// Index-only `TO` is that item. A `Field` offset means `TO` is the
+/// exposed subcontainer (`_interior_ptr._expose`), so the item is read
+/// from `PARENTTYPE` (`Array.OF` / `FixedSizeArray.OF`).
 fn interior_getitem_item_type(ip: &SomeInteriorPtr) -> Option<LowLevelType> {
     if !ip
         .ll_ptrtype
@@ -179,7 +184,12 @@ fn interior_getitem_item_type(ip: &SomeInteriorPtr) -> Option<LowLevelType> {
     {
         return None;
     }
-    if ip.ll_ptrtype.TO.is_container_type() {
+    let has_field = ip
+        .ll_ptrtype
+        .offsets
+        .iter()
+        .any(|offset| matches!(offset, InteriorOffset::Field(_)));
+    if !has_field && ip.ll_ptrtype.TO.is_container_type() {
         return Some((*ip.ll_ptrtype.TO).clone());
     }
     match ip.ll_ptrtype.PARENTTYPE.as_ref() {
@@ -221,6 +231,32 @@ fn signed_interior_index(
     )
 }
 
+/// Item-word `SomeInteriorPtr` on the expanded malloc result
+/// (`InteriorPtrRepr`: `PARENTTYPE` the ARRAY, `TO` the item,
+/// offsets `[Index(0)]`). A longer offset list is the field path
+/// `rewrite_op_setinteriorfield` reads; replacing it would change the
+/// store. A parent that is not an ARRAY is left unstamped.
+fn stamp_expanded_malloc_result(result: &Variable, parent: &LowLevelType) {
+    let Some(array) = parent_array(parent) else {
+        return;
+    };
+    let replace = match result.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
+        None => true,
+        Some(SomeValue::InteriorPtr(ip)) => ip.ll_ptrtype.offsets == [InteriorOffset::Index(0)],
+        Some(_) => false,
+    };
+    if !replace {
+        return;
+    }
+    *result.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::InteriorPtr(
+        SomeInteriorPtr::new(InteriorPtr {
+            PARENTTYPE: Box::new(LowLevelType::Array(Box::new(array.clone()))),
+            TO: Box::new(array.OF.clone()),
+            offsets: vec![InteriorOffset::Index(0)],
+        }),
+    )));
+}
+
 /// `rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem`.
 fn interior_getitem_malloc_ops(
     graph: &mut FunctionGraph,
@@ -235,6 +271,7 @@ fn interior_getitem_malloc_ops(
     result.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
         TO: PtrTarget::Struct(interior_struct),
     }))));
+    stamp_expanded_malloc_result(&result, &ip.ll_ptrtype.PARENTTYPE);
     let (cast, index) = signed_interior_index(graph, index);
     let mut ops = Vec::with_capacity(3 + usize::from(cast.is_some()));
     if let Some(cast) = cast {

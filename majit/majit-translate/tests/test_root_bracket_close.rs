@@ -2649,6 +2649,50 @@ fn isinstance_bracket_is_scalar_replaced() {
     });
 }
 
+/// `dunder_import_inner` pins the import arguments and reads them back
+/// through closures over those slots. The closures are slot getters, so
+/// `push_roots` / `pop_roots` (`ShadowStackFrameworkGCTransformer`, after
+/// `make_jitcodes`) must not remain in the lowered graph.
+#[test]
+fn dunder_import_inner_bracket_is_scalar_replaced() {
+    if !std::path::Path::new(OBJECT_LLBC).is_file()
+        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
+    {
+        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+        return;
+    }
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    with_llbc_link_state(interpreter, || {
+        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
+        let context = context_with_extras(interpreter, &[object]);
+        let outcome = majit_translate::front::mir::shadow_stack_erase_named(
+            interpreter,
+            "::importing::dunder_import_inner",
+        );
+        assert_eq!(
+            outcome, "erased",
+            "dunder_import_inner bracket must scalar-replace"
+        );
+        let graph = lower_fun(interpreter, &context, "importing::dunder_import_inner");
+        for leaf in [
+            "push_roots",
+            "pin_roots",
+            "pin_root",
+            "shadow_stack_get",
+            "shadow_stack_len",
+            "root_scope_close_word",
+        ] {
+            assert_eq!(
+                calls_to(&graph, leaf),
+                0,
+                "dunder_import_inner still calls {leaf} after the bracket was scalar-replaced"
+            );
+        }
+    });
+}
+
 /// `_check_not_duplicate_kwargs` copies the published existing-names
 /// slice into `existing_now`, a separately allocated buffer.
 /// `pop_roots` / `expand_pop_roots` (`gc_restore_root`) reloads
@@ -2677,4 +2721,91 @@ fn check_not_duplicate_kwargs_keeps_copy_into_existing_now() {
             "existing_now is a distinct buffer, erase={erase}"
         );
     });
+}
+
+/// Traced `notify_w_class_mutated_then` is `rclass.py`
+/// `InstanceRepr.hook_setfield`: `jit_force_quasi_immutable`, then the
+/// store. The JIT front folds `we_are_jitted()` to true, so the
+/// interpreter arm `publish_quasi_immut_ptr` (addresses of the mutate
+/// word and the value slot) is absent. What remains is the owner-bound
+/// residual `notify_w_class_mutated` (`quasiimmut.py`
+/// `make_invalidation_function` `_invalidate_now`, no field address) and
+/// an ordinary `setfield` of `w_class`.
+#[test]
+fn quasi_immutable_traced_store_is_residual_invalidation_and_setfield() {
+    use majit_translate::model::ValueType;
+    let graph = lower_named(object_llbc(), "notify_w_class_mutated_then");
+    assert_eq!(
+        calls_to(&graph, "publish_quasi_immut_ptr"),
+        0,
+        "interpreter publication must not be in the traced graph: {}",
+        graph.dump()
+    );
+    let invalidations: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments
+                .last()
+                .is_some_and(|s| s == "notify_w_class_mutated") =>
+            {
+                Some(args.len())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        invalidations,
+        vec![0],
+        "owner-bound invalidation is one residual call with no field address: {}",
+        graph.dump()
+    );
+    let writes: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. } if field.name == "w_class" => {
+                Some((field.taken_by_address, ty.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writes.len(),
+        1,
+        "one ordinary setfield of w_class: {}",
+        graph.dump()
+    );
+    assert!(
+        writes
+            .iter()
+            .all(|(address, ty)| !*address && matches!(ty, ValueType::Ref(_))),
+        "w_class store is the value, not a slot address: {}",
+        graph.dump()
+    );
+    let address_reads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. }
+                if field.taken_by_address
+                    && (field.name == "w_class" || field.name == "w_class_watchers") =>
+            {
+                Some(field.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        address_reads.is_empty(),
+        "no interior pointer of the watcher or the class slot: {address_reads:?}\n{}",
+        graph.dump()
+    );
 }

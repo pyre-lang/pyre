@@ -6414,8 +6414,27 @@ impl StructLayout {
     /// (typeptr / padding, or a row whose exact offset was unknown then)
     /// are re-synthesised from `rows` at their exact offsets, so every
     /// field resolves through `fielddescrof`'s struct-layout lookup rather
-    /// than a tag-unaware recompute. Per-field type/size/immutability
-    /// classification stays as computed from the type strings.
+    /// than a tag-unaware recompute.
+    ///
+    /// `descr.py` `get_field_descr` takes the field's offset and size from
+    /// `symbolic.get_field_token`, then `get_type_flag` classifies the
+    /// field lltype. Padding between fields is not part of that type.
+    /// Per-field flag, type, and immutability stay as `get_type_flag`
+    /// computed them, with one correction: a spelling that misses every
+    /// arm (`get_type_flag_known` is `None`, the unknown-name word-sized
+    /// `FLAG_POINTER`) is re-banked `FLAG_STRUCT` only when the declared
+    /// type's own size is known and greater than a word
+    /// (`lltype.Struct`). An unknown size, or a size of one word, stays
+    /// the fallback pointer. A known by-value struct already carries
+    /// `FLAG_STRUCT` from `field_metadata` and keeps its declared size.
+    /// A spelling the match already classified keeps that flag and size:
+    /// a wider gap is padding, and an offset-0 `FLAG_STRUCT` wider than a
+    /// word aliases the parent pointer (`GcStruct._first_struct`).
+    /// `llinterp.py` `op_getfield` asserts the field is not a
+    /// `ContainerType`; `rptr.py` `PtrRepr.rtype_getattr` emits
+    /// `getsubstruct`; `jtransform.py` `rewrite_op_getsubstruct` raises
+    /// unless `_gckind == 'raw'`. Loading that container's first word and
+    /// using the word as the container address is the refused `getfield`.
     ///
     /// `heaptracker.py all_fielddescrs`: this re-synthesis keeps each
     /// `rows` entry as one leaf — the offset-by-name layout consumed by
@@ -6432,7 +6451,7 @@ impl StructLayout {
     pub fn apply_exact_layout(
         &mut self,
         rows: &[(String, String)],
-        exact_offsets: &std::collections::HashMap<String, u64>,
+        exact_offsets: &crate::front::semantic::ExactFieldMap,
         exact_size: Option<u64>,
         known_structs: &std::collections::HashSet<String>,
         known_struct_sizes: &std::collections::HashMap<String, usize>,
@@ -6483,13 +6502,41 @@ impl StructLayout {
         if let Some(size) = exact_size {
             self.size = size as usize;
         }
-        restamp_unlowered_aggregate_fields(
-            &mut self.fields,
-            rows,
-            exact_offsets,
-            exact_size,
-            raw_alloc_flavor_structs,
-        );
+        // `get_type_flag`'s unknown-name arm is a word-sized Ref
+        // (`get_type_flag_known` is `None`). `get_field_descr` sizes that
+        // field from `symbolic.get_field_token` of its lltype: the
+        // recorded own size of the field TYPE. An Opaque by-value
+        // aggregate has no recorded TYPE size; its size is then the span
+        // to the next listed offset (`field_spans_from_exact`). A size
+        // wider than a word is `lltype.Struct` / `FLAG_STRUCT`
+        // (`unknown_type_flag`). A word-sized type stays the fallback
+        // pointer.
+        let spans = field_spans_from_exact(exact_offsets, exact_size);
+        for fl in &mut self.fields {
+            if fl.flag != majit_ir::descr::ArrayFlag::Pointer {
+                continue;
+            }
+            let Some(type_str) = rows
+                .iter()
+                .find(|(name, _)| name == &fl.name)
+                .map(|(_, ty)| ty.as_str())
+            else {
+                continue;
+            };
+            if get_type_flag_known(type_str, raw_alloc_flavor_structs).is_some() {
+                continue;
+            }
+            let layout_size = exact_offsets
+                .type_size(&fl.name)
+                .map(|own| own as usize)
+                .or_else(|| spans.get(fl.name.as_str()).copied());
+            let (flag, field_type, field_size) = unknown_type_flag(type_str, layout_size);
+            if flag == majit_ir::descr::ArrayFlag::Struct {
+                fl.flag = flag;
+                fl.field_type = field_type;
+                fl.size = field_size;
+            }
+        }
     }
 }
 
@@ -6519,44 +6566,6 @@ fn field_spans_from_exact(
         }
     }
     spans
-}
-
-/// Restamp a FLAG_POINTER unknown-type fallback that is actually a
-/// by-value aggregate (`descr.py get_type_flag` `FLAG_STRUCT`).
-///
-/// `get_type_flag_with_size` only consumes the span for an unknown
-/// non-pointer spelling, so a pointer field followed by alignment
-/// padding keeps `FLAG_POINTER` / word.
-fn restamp_unlowered_aggregate_fields(
-    fields: &mut [StructFieldLayout],
-    rows: &[(String, String)],
-    exact_offsets: &std::collections::HashMap<String, u64>,
-    exact_size: Option<u64>,
-    raw_alloc_flavor_structs: &HashSet<String>,
-) {
-    let spans = field_spans_from_exact(exact_offsets, exact_size);
-    let row_ty: std::collections::HashMap<&str, &str> = rows
-        .iter()
-        .map(|(name, ty)| (name.as_str(), ty.as_str()))
-        .collect();
-    for fl in fields {
-        if fl.flag != majit_ir::descr::ArrayFlag::Pointer {
-            continue;
-        }
-        let Some(ty) = row_ty.get(fl.name.as_str()).copied() else {
-            continue;
-        };
-        let Some(&span) = spans.get(fl.name.as_str()) else {
-            continue;
-        };
-        let (flag, field_type, field_size) =
-            get_type_flag_with_size(ty, raw_alloc_flavor_structs, Some(span));
-        fl.flag = flag;
-        fl.field_type = field_type;
-        if field_size > 0 {
-            fl.size = field_size;
-        }
-    }
 }
 
 /// Sequential descriptor index assignment — majit equivalent of
@@ -7286,6 +7295,65 @@ impl CallControl {
             .is_some_and(crate::codewriter::heaptracker::is_immutable_struct)
     }
 
+    /// `lltype.py` `Ptr._interior_ptr_type_with_index`:
+    /// `GcStruct("Interior", ('ptr', parentptr), ('index', Signed))`.
+    ///
+    /// One layout for that GcStruct. The array a particular pointer
+    /// addresses is the `ptr` field's concretetype, not a second
+    /// struct (`rptr.py` `InteriorPtrRepr`). A registered struct whose
+    /// canonical name is `Interior`, or a harvested field row that
+    /// `lookup_fields` suffix-matches, is that struct — this does not
+    /// overlay it.
+    fn synthesize_interior_ptr_layout(
+        &self,
+        sid: majit_ir::descr::StructId,
+        name: &str,
+    ) -> Option<std::rc::Rc<StructLayout>> {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        if majit_ir::descr::canonical_struct_name(name) != "Interior" {
+            return None;
+        }
+        if majit_ir::descr::struct_id_for_name(name).is_some() {
+            return None;
+        }
+        if self.struct_field_entries(name).is_some() {
+            return None;
+        }
+        if sid != majit_ir::descr::StructId::from_canonical(name) {
+            return None;
+        }
+        let word = crate::layout::target_word_size();
+        let layout = std::rc::Rc::new(StructLayout {
+            size: word * 2,
+            align: word,
+            gckind: GcKind::Gc,
+            repr_transparent: false,
+            fields: vec![
+                StructFieldLayout {
+                    name: "ptr".to_string(),
+                    offset: 0,
+                    size: word,
+                    flag: majit_ir::descr::ArrayFlag::Pointer,
+                    field_type: Type::Ref,
+                    rank: None,
+                },
+                StructFieldLayout {
+                    name: "index".to_string(),
+                    offset: word,
+                    size: word,
+                    flag: majit_ir::descr::ArrayFlag::Signed,
+                    field_type: Type::Int,
+                    rank: None,
+                },
+            ],
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        });
+        self.struct_layouts.borrow_mut().insert(sid, layout.clone());
+        Some(layout)
+    }
+
     /// The layout stored under `sid`, whose spelling is `name`. A
     /// positional aggregate (`Tuple<A,B>` / `Array<T;N>`) and an rtyper
     /// tuple (`tuple{n}<s0,s1,…>`, `rtuple.py` `TUPLE_TYPE`) have no
@@ -7302,6 +7370,9 @@ impl CallControl {
     ) -> Option<std::rc::Rc<StructLayout>> {
         if let Some(layout) = self.struct_layouts.borrow().get(&sid) {
             return Some(layout.clone());
+        }
+        if let Some(layout) = self.synthesize_interior_ptr_layout(sid, name) {
+            return Some(layout);
         }
         let mut_ref = name.starts_with("MutRef<");
         let ll_tuple = ll_tuple_shape_rows(name);
@@ -7419,10 +7490,9 @@ impl CallControl {
     /// suffix and the census cannot number `__pos_0`.
     ///
     /// [`StructFieldRegistry::lookup_fields`] (canonical leaf, then
-    /// crate-prefix suffix) is the fallback: FieldWrite `owner_root`
-    /// `pyobject::PyObject` still finds harvest
-    /// `pyre_object::pyobject::PyObject`. Same resolution
-    /// `field_type` / `field_name_at` use after the exact key.
+    /// crate-prefix suffix) is the fallback: a short FieldWrite
+    /// `owner_root` still finds the crate-prefixed harvest key. Same
+    /// resolution `field_type` / `field_name_at` use after the exact key.
     pub fn struct_field_entries(&self, owner: &str) -> Option<&[crate::front::semantic::FieldRow]> {
         if let Some(rows) = crate::front::mir::mut_ref_shape_rows(owner) {
             return Some(rows.as_slice());
@@ -8148,6 +8218,88 @@ impl CallControl {
     ///      analyzer-only path; runtime convergence skipped for
     ///      this `(STRUCT, fieldname)` pair (logged absence of a
     ///      runtime `build_object_descr_group` publish).
+    /// `fielddescrof` of `GcStruct("Interior")` (`lltype.py`
+    /// `Ptr._interior_ptr_type_with_index`). The struct is not a harvested
+    /// `FieldRow`. `ptr` is index 0 at offset 0; `index` is index 1 at one
+    /// word (`rptr.py` `InteriorPtrRepr`). `heaptracker.get_fielddescr_index_in`
+    /// is not asked: it numbers harvested fields only.
+    fn interior_ptr_fielddescrof(
+        &self,
+        owner_root: &str,
+        field_name: &str,
+    ) -> Option<(
+        majit_ir::descr::DescrRef,
+        majit_ir::effectinfo::DescrSetMember,
+    )> {
+        use majit_ir::descr::LLType;
+        let canonical = majit_ir::descr::canonical_struct_name(owner_root);
+        if canonical != "Interior" {
+            return None;
+        }
+        if majit_ir::descr::struct_id_for_name(owner_root).is_some()
+            || majit_ir::descr::struct_id_for_name(&canonical).is_some()
+        {
+            return None;
+        }
+        if self.struct_field_entries(owner_root).is_some()
+            || self.struct_field_entries(&canonical).is_some()
+        {
+            return None;
+        }
+        let word = crate::layout::target_word_size();
+        let (offset, index_in_parent, flag, ir_type) = match field_name {
+            "ptr" => (0, 0usize, majit_ir::descr::ArrayFlag::Pointer, Type::Ref),
+            "index" => (word, 1usize, majit_ir::descr::ArrayFlag::Signed, Type::Int),
+            _ => return None,
+        };
+        let sid = majit_ir::descr::StructId::from_canonical(&canonical);
+        let (struct_size, struct_size_path) = compute_struct_size_with_path(self, &canonical);
+        let struct_key = LLType::Struct(sid.as_u64());
+        let member = majit_ir::effectinfo::DescrSetMember::Field {
+            struct_id: sid.as_u64(),
+            field_name: field_name.to_string(),
+        };
+        let _parent = {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            gc.get_size_descr(struct_key.clone(), struct_size, 0, false)
+        };
+        let descr = majit_ir::descr::gc_cache().lock().get_field_descr(
+            struct_key,
+            field_name,
+            None,
+            offset,
+            word,
+            ir_type,
+            false,
+            false,
+            flag,
+            u32::MAX,
+            false,
+            Some(index_in_parent),
+            false,
+            false,
+        );
+        trace_field_ei_descr_mint("interior_ptr", owner_root, false, None, struct_size_path);
+        let spec = majit_ir::effectinfo::DescrMintSpec::Field {
+            struct_size,
+            offset,
+            field_size: word,
+            field_type: ir_type,
+            flag,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent,
+        };
+        self.field_footprint.borrow_mut().offset_source =
+            Some(majit_ir::descr::FieldOffsetSource::ConcreteHit);
+        majit_ir::descr::record_field_offset_source(
+            majit_ir::descr::FieldOffsetSource::ConcreteHit,
+        );
+        self.field_footprint.borrow_mut().mint = Some((member.clone(), spec.clone()));
+        majit_ir::descr::record_ei_descr_mint(member.clone(), spec);
+        Some((descr as majit_ir::descr::DescrRef, member))
+    }
+
     fn fielddescrof_concrete(
         &self,
         _idx: u32,
@@ -8159,6 +8311,9 @@ impl CallControl {
         majit_ir::effectinfo::DescrSetMember,
     )> {
         use majit_ir::descr::{LLType, path_hash};
+        if let Some(hit) = self.interior_ptr_fielddescrof(owner_root, field_name) {
+            return Some(hit);
+        }
         let fields = self.struct_fields.fields.get(owner_root).or_else(|| {
             // `Entry<K,V>` reuses the template rows. Other `<…>` owners
             // keep their own registration; falling back there numbers a
@@ -8918,6 +9073,21 @@ impl CallControl {
                 offset = offset.saturating_add(field_size);
             }
         }
+        // No direct field of `ARRAY.OF`. `get_interiorfield_descr` takes
+        // one direct field; `jtransform.py` `rewrite_op_getinteriorfield`
+        // asserts 3 arguments, so a deeper llinterp path is that one descr.
+        // An explicit dotted name is walked by `nested_struct_leaf`
+        // (`heaptracker.py` `get_fielddescr_index_in`). A bare name that
+        // is not a direct field is not a path. `all_interiorfielddescrs`
+        // still refuses to enumerate `array(struct(struct))`; minting one
+        // known path does not weaken that.
+        let found_leaf = found_leaf.or_else(|| {
+            if !field_name.contains('.') {
+                return None;
+            }
+            self.nested_struct_leaf(&elem_name, field_name)
+                .map(|(flag, ir_type, field_size, offset)| (offset, field_size, flag, ir_type))
+        });
         let (offset, field_size, flag, ir_type) = found_leaf?;
         let mut found: Option<std::sync::Arc<dyn majit_ir::descr::FieldDescr>> = None;
         let rank = self.field_immutability(Some(&elem_name), field_name);
@@ -13242,8 +13412,8 @@ impl CallControl {
             }
         };
 
-        // A `__majit_wrap_*` wrapper takes `&[PyObjectRef]` (two words) and
-        // returns `Result<PyObjectRef, PyError>` (sret), neither of which the
+        // A `__majit_wrap_*` wrapper takes a two-word shared slice and
+        // returns an sret `Result`, neither of which the
         // one-register-per-slot residual-call ABI can carry. The codewriter
         // gives every wrapper its own jitcode and inlines it, so refusing the
         // address here costs nothing and prevents a wrong-ABI call if inlining
@@ -18183,9 +18353,10 @@ pub(crate) fn type_str_leaf_is_void_zst(type_str: &str) -> bool {
 /// `*const ` / `*mut ` pointer, `GCREF`, or a scalar name (`isize` `usize`
 /// `i64` `u64` `i32` `u32` `i16` `u16` `i8` `u8` `f64` `f32` `bool`
 /// `char`). After one `*mut ` prefix the same remainder is raw, except
-/// `*mut u8` stays on the Ref fallback because it is ambiguous between
-/// CCHARP / Ptr(STR) / GCREF; resolving that is a separate `*u8` spelling
-/// PR. Slices (`*const [u8]`) and `[T; N]` do not match.
+/// `*mut u8` is not this arm: it is ambiguous between CCHARP / Ptr(STR) /
+/// GCREF, and resolving that is a separate `*u8` spelling. The
+/// thin-pointer arm banks it as the Ref word. Slices (`*const [u8]`) and
+/// `[T; N]` do not match.
 fn raw_thin_pointer_spelling(s: &str) -> bool {
     const SCALARS: &[&str] = &[
         "isize", "usize", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "f64", "f32",
@@ -18204,6 +18375,37 @@ fn raw_thin_pointer_spelling(s: &str) -> bool {
     } else {
         false
     }
+}
+
+/// A thin raw pointer: `*mut T` / `*const T` whose pointee is sized.
+///
+/// A thin pointer is one word whatever its pointee (`lltype.Ptr` size).
+/// `descr.py get_type_flag` returns FLAG_POINTER for a gc pointee, so a
+/// wider Charon slot is padding. `fat_ptr_layout::spelling_is_fat_ptr`
+/// is the unsized pointee (`dyn …`, `[T]`, `str`); those stay off this
+/// arm. `pointer_pointee` also peels `&` / `Box` / `Arc` / `Rc` /
+/// `NonNull` / `AtomicPtr`, which are not raw spellings.
+/// `spelling_is_dyn_fat_ptr` is a different predicate: it rejects every
+/// `*mut` / `*const`, so the raw `dyn` arm stays
+/// [`raw_dyn_fat_pointer_spelling`].
+fn thin_raw_pointer_spelling(s: &str) -> bool {
+    let s = s.trim();
+    if !(s.starts_with("*const ") || s.starts_with("*mut ")) {
+        return false;
+    }
+    crate::fat_ptr_layout::pointer_pointee(s).is_some()
+        && !crate::fat_ptr_layout::spelling_is_fat_ptr(s)
+}
+
+/// `*mut dyn Trait` / `*const dyn Trait`: the two-word raw fat pointer.
+fn raw_dyn_fat_pointer_spelling(s: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix("*mut ")
+        .or_else(|| s.strip_prefix("*const "))
+    else {
+        return false;
+    };
+    rest.starts_with("dyn ")
 }
 
 pub(crate) fn get_type_flag(
@@ -18225,13 +18427,25 @@ pub(crate) fn get_type_flag_with_size(
     raw_alloc_flavor_structs: &HashSet<String>,
     layout_size: Option<usize>,
 ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+    get_type_flag_known(type_str, raw_alloc_flavor_structs)
+        .unwrap_or_else(|| unknown_type_flag(type_str, layout_size))
+}
+
+/// `get_type_flag` except the unknown-name arm.
+///
+/// `None` is that arm; [`unknown_type_flag`] fills it. Every other arm
+/// is the same match.
+pub(crate) fn get_type_flag_known(
+    type_str: &str,
+    raw_alloc_flavor_structs: &HashSet<String>,
+) -> Option<(majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize)> {
     use majit_ir::descr::ArrayFlag;
-    match type_str {
+    Some(match type_str {
         // descr.py get_type_flag: Ptr whose pointee has `_gckind == 'raw'` is an
         // unsigned, int-banked word.  Pyre's mapdict shape pointers are erased
         // to `*const u8`; they are immortal raw identities, not GC references.
-        // Keep `*mut PyObject` and other erased managed pointers on the
-        // conservative Ref fallback below.
+        // A thin raw pointer that is not this raw word is the Ref arm at
+        // the end of the match.
         "*const u8" => (
             ArrayFlag::Unsigned,
             majit_ir::value::Type::Int,
@@ -18256,12 +18470,23 @@ pub(crate) fn get_type_flag_with_size(
         }
         // descr.py get_type_flag: a Ptr whose TO._gckind == 'raw' is
         // FLAG_UNSIGNED. A thin `*const`/`*mut` spelling whose pointee is
-        // a scalar, a pointer word, or GCREF is raw. `*mut u8` stays on
-        // the Ref fallback.
+        // a scalar, a pointer word, or GCREF is raw. `*mut u8` is not raw;
+        // the thin-pointer arm banks it as the Ref word.
         s if raw_thin_pointer_spelling(s) => (
             ArrayFlag::Unsigned,
             majit_ir::value::Type::Int,
             crate::layout::target_word_size(),
+        ),
+        // descr.py get_type_flag: a fat raw pointer is `lltype.Struct`
+        // (`two_word_fat_struct`: data Address + metadata Signed,
+        // GcKind::Raw), so the flag is FLAG_STRUCT and the width is two
+        // words. `spelling_is_dyn_fat_ptr` keeps `*mut dyn` / `*const dyn`
+        // off the FLAG_POINTER fat arm. Parent tail after
+        // `AsyncAction.actionflag` stays outside this two-word struct.
+        s if raw_dyn_fat_pointer_spelling(s) => (
+            ArrayFlag::Struct,
+            majit_ir::value::Type::Ref,
+            2 * crate::layout::target_word_size(),
         ),
         // descr.py get_type_flag: a Ptr whose pointee has `_gckind == 'raw'`
         // is FLAG_UNSIGNED. A one-word-item Vec is
@@ -18394,10 +18619,21 @@ pub(crate) fn get_type_flag_with_size(
         s if let Some(flag) = crate::front::mir::type_flag_for_external_transparent_scalar(s) => {
             flag
         }
-        // Unknown type — treat as GC pointer (conservative), unless the
-        // caller threaded a by-value aggregate's recorded size.
-        _ => unknown_type_flag(type_str, layout_size),
-    }
+        // A thin `*mut T` / `*const T` that missed every earlier arm.
+        // A thin pointer is one word whatever its pointee (`lltype.Ptr`
+        // size). `descr.py get_type_flag` returns FLAG_POINTER for a gc
+        // pointee, so a wider Charon slot is padding. The triple is the
+        // unknown-name fallback; classifying the spelling keeps that
+        // word. `raw_thin_pointer_spelling`, a raw alloc-flavor pointee,
+        // a one-word `Vec` header, and the fat-pointer arms stay first.
+        s if thin_raw_pointer_spelling(s) => (
+            ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+            crate::layout::target_word_size(),
+        ),
+        // Unknown name. `get_type_flag` supplies the word-sized Ref.
+        _ => return None,
+    })
 }
 
 fn unknown_type_flag(
@@ -21371,10 +21607,9 @@ mod tests {
                 ("value".into(), "Inner".into()),
                 ("_not_send".into(), "PhantomData<*const ()>".into()),
             ],
-            &std::collections::HashMap::from([
-                ("value".to_string(), 0u64),
-                ("_not_send".to_string(), 8u64),
-            ]),
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [("value".to_string(), 0u64), ("_not_send".to_string(), 8u64)],
+            )),
             Some(8),
             &known,
             &std::collections::HashMap::from([("Inner".to_string(), 8)]),
@@ -21418,11 +21653,13 @@ mod tests {
                 ("lock".into(), "Mutex<VecDeque<u8>>".into()),
                 ("wide".into(), "i64".into()),
             ],
-            &std::collections::HashMap::from([
-                ("head".to_string(), 8u64),
-                ("lock".to_string(), 16u64),
-                ("wide".to_string(), 48u64),
-            ]),
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [
+                    ("head".to_string(), 8u64),
+                    ("lock".to_string(), 16u64),
+                    ("wide".to_string(), 48u64),
+                ],
+            )),
             Some(56),
             &HashSet::new(),
             &std::collections::HashMap::new(),
@@ -21451,6 +21688,259 @@ mod tests {
             .expect("wide");
         assert_eq!(wide.flag, ArrayFlag::Signed);
         assert_eq!(wide.size, 8);
+    }
+
+    /// A by-value opaque aggregate misses every `get_type_flag` arm.
+    /// `get_field_descr` sizes it from `symbolic.get_field_token` of the
+    /// field lltype (`FLAG_STRUCT` when that size is wider than a word:
+    /// here 40 and 48). `op_getfield` refuses a `ContainerType`. Padding
+    /// after the field is not that size: `queue` owns 40 bytes inside a
+    /// 56-byte gap, and `seen` owns 48 inside a 64-byte gap. A spelling
+    /// the match already classifies (`Option`, `String`) stays that one
+    /// word. A known one-word struct keeps its declared size. A thin raw
+    /// pointer is classified, so `*mut Foo` keeps one word when the next
+    /// field sits further out (`lltype.Ptr`). An `fn` and a qualified
+    /// `Box` are one word by their type kind, so a wider gap stays the
+    /// fallback pointer.
+    #[test]
+    fn apply_exact_layout_banks_a_wide_opaque_aggregate_as_struct() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let mutex = "lock_api::mutex::Mutex<parking_lot::raw_mutex::RawMutex, alloc::collections::vec_deque::VecDeque<ObjectRef>>";
+        let rows = [
+            ("header".into(), "Inner".into()),
+            ("raw_ptr".into(), "*mut Foo".into()),
+            ("names".into(), "Option<Vec<ObjectRef>>".into()),
+            ("storage".into(), "*mut ItemsBlock".into()),
+            ("queue".into(), mutex.into()),
+            ("label".into(), "String".into()),
+            ("callback".into(), "fn(usize) -> usize".into()),
+            (
+                "seen".into(),
+                "std::collections::hash::set::HashSet<usize>".into(),
+            ),
+            ("boxed".into(), "alloc::boxed::Box<u8, Global>".into()),
+            ("tail".into(), "u64".into()),
+        ];
+        let mut known = std::collections::HashSet::new();
+        known.insert("Inner".to_string());
+        let mut sizes = std::collections::HashMap::new();
+        sizes.insert("Inner".to_string(), word);
+        let mut layout = StructLayout::from_type_strings(
+            &rows,
+            &known,
+            &sizes,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let queue_before = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "queue")
+            .expect("queue row");
+        assert_eq!(queue_before.flag, ArrayFlag::Pointer);
+        assert_eq!(queue_before.size, word);
+        assert_eq!(queue_before.field_type, majit_ir::value::Type::Ref);
+
+        let mut exact =
+            crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from([
+                ("header".to_string(), 0u64),
+                ("raw_ptr".to_string(), 16),
+                ("names".to_string(), 32),
+                ("storage".to_string(), 56),
+                ("queue".to_string(), 64),
+                ("label".to_string(), 120),
+                ("callback".to_string(), 136),
+                ("seen".to_string(), 152),
+                ("boxed".to_string(), 216),
+                ("tail".to_string(), 232),
+            ]));
+        exact.set_type_size("queue", 40);
+        exact.set_type_size("seen", 48);
+        exact.set_type_size("callback", word as u64);
+        exact.set_type_size("boxed", word as u64);
+        layout.apply_exact_layout(
+            &rows,
+            &exact,
+            Some(240),
+            &known,
+            &sizes,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+
+        let field = |name: &str| {
+            layout
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let empty = HashSet::new();
+        assert!(get_type_flag_known(mutex, &empty).is_none());
+        assert!(
+            get_type_flag_known("std::collections::hash::set::HashSet<usize>", &empty).is_none()
+        );
+        assert!(get_type_flag_known("Option<Vec<ObjectRef>>", &empty).is_some());
+        assert!(get_type_flag_known("String", &empty).is_some());
+        let pointer = (ArrayFlag::Pointer, majit_ir::value::Type::Ref, word);
+        assert_eq!(get_type_flag_known("*mut Foo", &empty), Some(pointer));
+        assert_eq!(
+            get_type_flag_known("*mut ItemsBlock", &empty),
+            Some(pointer)
+        );
+        assert!(get_type_flag_known("fn(usize) -> usize", &empty).is_none());
+        assert!(get_type_flag_known("alloc::boxed::Box<u8, Global>", &empty).is_none());
+
+        let header = field("header");
+        assert_eq!(header.offset, 0);
+        assert_eq!(header.flag, ArrayFlag::Struct);
+        assert_eq!(header.size, word);
+        // `*mut Foo` is a thin raw pointer. The gap to `names` is padding.
+        let raw_ptr = field("raw_ptr");
+        assert_eq!(raw_ptr.offset, 16);
+        assert_eq!(raw_ptr.flag, ArrayFlag::Pointer);
+        assert_eq!(raw_ptr.size, word);
+        assert_eq!(raw_ptr.field_type, majit_ir::value::Type::Ref);
+        let names = field("names");
+        assert_eq!(names.flag, ArrayFlag::Pointer);
+        assert_eq!(names.size, word);
+        // The gap to `queue` is one word, so the fallback pointer stays.
+        let storage = field("storage");
+        assert_eq!(storage.flag, ArrayFlag::Pointer);
+        assert_eq!(storage.size, word);
+        let queue = field("queue");
+        assert_eq!(queue.offset, 64);
+        assert_eq!(queue.flag, ArrayFlag::Struct);
+        assert_eq!(queue.size, 40);
+        assert_eq!(queue.field_type, majit_ir::value::Type::Int);
+        let label = field("label");
+        assert_eq!(label.offset, 120);
+        assert_eq!(label.flag, ArrayFlag::Pointer);
+        assert_eq!(label.size, word);
+        let callback = field("callback");
+        assert_eq!(callback.offset, 136);
+        assert_eq!(callback.flag, ArrayFlag::Pointer);
+        assert_eq!(callback.size, word);
+        assert_eq!(callback.field_type, majit_ir::value::Type::Ref);
+        let seen = field("seen");
+        assert_eq!(seen.offset, 152);
+        assert_eq!(seen.flag, ArrayFlag::Struct);
+        assert_eq!(seen.size, 48);
+        assert_eq!(seen.field_type, majit_ir::value::Type::Int);
+        let boxed = field("boxed");
+        assert_eq!(boxed.offset, 216);
+        assert_eq!(boxed.flag, ArrayFlag::Pointer);
+        assert_eq!(boxed.size, word);
+        assert_eq!(boxed.field_type, majit_ir::value::Type::Ref);
+        let tail = field("tail");
+        assert_eq!(tail.flag, ArrayFlag::Unsigned);
+        assert_eq!(tail.size, 8);
+        assert_eq!(layout.size, 240);
+    }
+
+    /// Classified pointers keep the `get_type_flag` width when the next
+    /// field sits further out. A thin raw pointer is one word
+    /// (`lltype.Ptr`; `descr.py` `get_type_flag` FLAG_POINTER for a gc
+    /// pointee), so the gap is padding. `*mut dyn Trait` is the two-word
+    /// raw struct (`two_word_fat_struct`). `Vec` records `buf` and `len`
+    /// both at 0; `*mut u8` stays the classified pointer word.
+    #[test]
+    fn apply_exact_layout_keeps_classified_pointers_at_their_type_width() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let rows = [
+            ("w_obj".into(), "*mut pyobject::PyObject".into()),
+            ("actionflag".into(), "*mut dyn ActionFlagOps".into()),
+            ("tail".into(), "u64".into()),
+        ];
+        let empty_known = std::collections::HashSet::new();
+        let empty_sizes = std::collections::HashMap::new();
+        let mut layout = StructLayout::from_type_strings(
+            &rows,
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        layout.apply_exact_layout(
+            &rows,
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [
+                    ("w_obj".to_string(), 8u64),
+                    ("actionflag".to_string(), 40),
+                    ("tail".to_string(), 80),
+                ],
+            )),
+            Some(88),
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        let field = |name: &str| {
+            layout
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let w_obj = field("w_obj");
+        assert_eq!(w_obj.flag, ArrayFlag::Pointer);
+        assert_eq!(w_obj.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(w_obj.size, word);
+        let actionflag = field("actionflag");
+        assert_eq!(actionflag.flag, ArrayFlag::Struct);
+        assert_eq!(actionflag.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(actionflag.size, 2 * word);
+        let tail = field("tail");
+        assert_eq!(tail.flag, ArrayFlag::Unsigned);
+        assert_eq!(tail.size, 8);
+
+        let shared = [
+            ("buf".into(), "*mut u8".into()),
+            ("len".into(), "usize".into()),
+        ];
+        let mut vec_layout = StructLayout::from_type_strings(
+            &shared,
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        vec_layout.apply_exact_layout(
+            &shared,
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [("buf".to_string(), 0u64), ("len".to_string(), 0)],
+            )),
+            Some(3 * word as u64),
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        let buf = vec_layout
+            .fields
+            .iter()
+            .find(|field| field.name == "buf")
+            .expect("buf");
+        assert_eq!(buf.flag, ArrayFlag::Pointer);
+        assert_eq!(buf.size, word);
+        let len = vec_layout
+            .fields
+            .iter()
+            .find(|field| field.name == "len")
+            .expect("len");
+        assert_eq!(len.flag, ArrayFlag::Unsigned);
+        assert_eq!(len.size, word);
     }
 
     /// `char` is `lltype.UniChar`: unsigned, int-banked, 4 bytes.
@@ -22448,8 +22938,10 @@ mod tests {
     }
 
     /// `descr.py get_type_flag`: a Ptr whose TO._gckind == 'raw' is
-    /// FLAG_UNSIGNED, int-banked, one word. `*mut u8` and a named struct
-    /// pointee stay on the Ref fallback.
+    /// FLAG_UNSIGNED, int-banked, one word. Any other thin raw pointer
+    /// is the one-word Ref (`lltype.Ptr`), and the match classifies it
+    /// so a wider Charon slot stays padding. A fat pointee (`dyn`,
+    /// `[T]`, `str`) is not that word.
     #[test]
     fn raw_thin_pointer_is_int_banked() {
         use majit_ir::descr::ArrayFlag;
@@ -22464,9 +22956,35 @@ mod tests {
         assert_eq!(get_type_flag("*mut f64", &empty), expected);
         assert_eq!(get_type_flag("*mut isize", &empty), expected);
         assert_eq!(get_type_flag("*mut *mut PyObject", &empty), expected);
+        assert_eq!(get_type_flag("*mut Vec<usize>", &empty), expected);
         assert_eq!(get_type_flag("*mut u8", &empty), fallback);
+        assert_eq!(get_type_flag_known("*mut u8", &empty), Some(fallback));
         assert_eq!(get_type_flag("*const PyObject", &empty), fallback);
         assert_eq!(get_type_flag("*mut PyObject", &empty), fallback);
+        assert_eq!(get_type_flag_known("*mut PyObject", &empty), Some(fallback));
+        assert_eq!(
+            get_type_flag_known("*mut pyobject::PyObject", &empty),
+            Some(fallback)
+        );
+        assert_eq!(get_type_flag_known("*mut Foo", &empty), Some(fallback));
+        assert_eq!(
+            get_type_flag_known("*const path::Foo", &empty),
+            Some(fallback)
+        );
+        assert!(get_type_flag_known("*const str", &empty).is_none());
+        assert!(get_type_flag_known("*mut [u8]", &empty).is_none());
+        assert_eq!(
+            get_type_flag("*const [u8]", &empty),
+            (ArrayFlag::Struct, Type::Int, 2 * word)
+        );
+        let fat = (ArrayFlag::Struct, Type::Ref, 2 * word);
+        assert_eq!(get_type_flag("*mut dyn ActionFlagOps", &empty), fat);
+        assert_eq!(get_type_flag("*const dyn ActionFlagOps", &empty), fat);
+        assert!(get_type_flag_known("*mut dyn ActionFlagOps", &empty).is_some());
+        assert_ne!(
+            get_type_flag_known("*mut dyn ActionFlagOps", &empty),
+            Some(fallback)
+        );
     }
 
     /// A linked `repr(transparent)` wrapper uses the same table the
@@ -27449,7 +27967,7 @@ mod tests {
         cc.set_struct_layout(elem_sid, inst_layout);
 
         let (descr, _) = cc
-            .interiorfielddescrof_keyed(1, &Some(atid), &None, "f_valid", None, None)
+            .interiorfielddescrof_keyed(1, &Some(atid.clone()), &None, "f_valid", None, None)
             .expect("dump interior field descr");
         let offset = descr
             .as_interior_field_descr()
@@ -27458,6 +27976,13 @@ mod tests {
             .offset();
         assert_eq!(offset, inst_valid);
         assert_ne!(offset, template_valid);
+        // Nested struct inside the array item: `all_interiorfielddescrs`
+        // refuses `array(struct(struct))`, so the containing name has no
+        // interior descr. The scalar `f_valid` above still resolves.
+        assert!(
+            cc.interiorfielddescrof_keyed(1, &Some(atid), &None, "key", None, None)
+                .is_none()
+        );
     }
 
     /// `get_ll_dict` one DICTENTRYARRAY per DICTKEY: interned ARRAY.OF
@@ -28110,25 +28635,26 @@ mod tests {
             .is_none(),
             "whole nested key field is array(struct(struct))"
         );
-        for (name, want) in [("hash", 0usize), ("obj", 1)] {
-            if let Some((descr, _)) = cc.interiorfielddescrof_keyed(
-                1,
-                &Some(atid.clone()),
-                &Some(arr.clone()),
-                name,
-                None,
-                None,
-            ) {
-                assert_eq!(
-                    descr
-                        .as_interior_field_descr()
-                        .expect("InteriorFieldDescr")
-                        .field_descr()
-                        .index_in_parent(),
-                    want,
-                    "{name}"
-                );
-            }
+        for (name, want) in [("key.hash", 0usize), ("key.obj", 1)] {
+            let (descr, _) = cc
+                .interiorfielddescrof_keyed(
+                    1,
+                    &Some(atid.clone()),
+                    &Some(arr.clone()),
+                    name,
+                    None,
+                    None,
+                )
+                .expect(name);
+            assert_eq!(
+                descr
+                    .as_interior_field_descr()
+                    .expect("InteriorFieldDescr")
+                    .field_descr()
+                    .index_in_parent(),
+                want,
+                "{name}"
+            );
         }
     }
 
@@ -35216,9 +35742,12 @@ mod tests {
 
         assert_eq!(get_fielddescr_index_in(&cc, "Inner", "y", 0), 1);
         // Outer: hdr→{x,y} takes 0 and 1, a=2, `&Inner` pointer=3, b=4.
+        // `x` is the first leaf; `hdr` itself is not a slot.
+        assert_eq!(get_fielddescr_index_in(&cc, "Outer", "x", 0), 0);
         assert_eq!(get_fielddescr_index_in(&cc, "Outer", "a", 0), 2);
         assert_eq!(get_fielddescr_index_in(&cc, "Outer", "p", 0), 3);
         assert_eq!(get_fielddescr_index_in(&cc, "Outer", "b", 0), 4);
+        assert_eq!(get_fielddescr_index_in(&cc, "Outer", "hdr", 0), -6);
         // `heaptracker.py` `-cur_index - 1` over the 5 leaves above.
         assert_eq!(get_fielddescr_index_in(&cc, "Outer", "missing", 0), -6);
         // The dotted spelling names one flattened leaf of `hdr`.

@@ -9,9 +9,7 @@
 //! a wasm32-wasip1 measurement of the same compiler-core revision and is
 //! used only then.
 
-use std::collections::HashMap;
-
-use crate::front::semantic::ExactLayout;
+use crate::front::semantic::{ExactFieldMap, ExactLayout};
 
 pub fn exact_layout_for(canonical_name: &str) -> Option<ExactLayout> {
     if canonical_name != "bytecode::CodeObject" {
@@ -108,7 +106,7 @@ fn wasm32_layout() -> Option<ExactLayout> {
 }
 
 fn layout_from(size: u64, align: u64, fields: &[(&str, u64)]) -> ExactLayout {
-    let mut field_offsets = HashMap::with_capacity(fields.len());
+    let mut field_offsets = ExactFieldMap::default();
     for (name, offset) in fields {
         field_offsets.insert((*name).to_string(), *offset);
     }

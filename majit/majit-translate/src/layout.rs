@@ -175,7 +175,7 @@ pub trait LayoutProvider {
     fn get_struct_layout_exact(
         &self,
         struct_name: &str,
-        exact_offsets: &HashMap<String, u64>,
+        exact_offsets: &crate::front::semantic::ExactFieldMap,
         exact_size: Option<u64>,
     ) -> Option<StructLayout>;
 }
@@ -303,7 +303,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
     fn get_struct_layout_exact(
         &self,
         struct_name: &str,
-        exact_offsets: &HashMap<String, u64>,
+        exact_offsets: &crate::front::semantic::ExactFieldMap,
         exact_size: Option<u64>,
     ) -> Option<StructLayout> {
         let rows = self.fields_by_struct.get(struct_name)?;
@@ -330,7 +330,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
 /// [`program_struct_layouts`] uses through [`HeuristicLayoutProvider::get_struct_layout_exact`].
 pub(crate) fn struct_layout_from_rows_and_exact(
     rows: &[(String, String)],
-    exact_offsets: &HashMap<String, u64>,
+    exact_offsets: &crate::front::semantic::ExactFieldMap,
     exact_size: Option<u64>,
     known_struct_names: &HashSet<String>,
     known_struct_sizes: &HashMap<String, usize>,
@@ -699,6 +699,7 @@ mod tests {
             "__discriminant".to_string(),
             niche.discriminant_offset().unwrap_or(0),
         );
+        let base_offsets = crate::front::semantic::ExactFieldMap::from_offsets(base_offsets);
         let exact = provider
             .get_struct_layout_exact("module::Enum", &base_offsets, niche.size)
             .unwrap();
@@ -714,6 +715,7 @@ mod tests {
         // heuristic exactly.
         let mut zero_offsets = HashMap::new();
         zero_offsets.insert("__discriminant".to_string(), 0u64);
+        let zero_offsets = crate::front::semantic::ExactFieldMap::from_offsets(zero_offsets);
         let exact0 = provider
             .get_struct_layout_exact("module::Enum", &zero_offsets, Some(8))
             .unwrap();
@@ -766,7 +768,7 @@ mod tests {
             ExactLayout {
                 size: Some(16),
                 align: Some(8),
-                field_offsets,
+                field_offsets: crate::front::semantic::ExactFieldMap::from_offsets(field_offsets),
                 host: None,
             },
         );

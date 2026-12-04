@@ -177,7 +177,13 @@ pub(crate) fn ptr_target_func(target: &lltype::PtrTarget) -> Option<lltype::Func
 }
 
 fn ptr_target_field_type(target: &lltype::PtrTarget, attr: &str) -> Option<LowLevelType> {
-    ptr_target_struct(target).and_then(|struct_t| struct_t.getattr_field_type(attr))
+    if let Some(field) =
+        ptr_target_struct(target).and_then(|struct_t| struct_t.getattr_field_type(attr))
+    {
+        return Some(field);
+    }
+    // `FixedSizeArray.__init__` fields are `item0..itemN-1`.
+    target.fixed_size_item_field_type(attr)
 }
 
 fn field_on_first_struct_chain(ptr: &lltype::Ptr, attr: &str) -> bool {
@@ -4321,6 +4327,146 @@ mod tests {
         let ops = hop.llops.borrow();
         assert_eq!(ops.ops.len(), 1);
         assert_eq!(ops.ops[0].opname, "setarrayitem");
+    }
+
+    /// `PtrRepr.rtype_getattr` / `rtype_setattr` (`rptr.py`) require
+    /// `attr in TO._flds`. `FixedSizeArray.__init__` names those fields
+    /// `item0..itemN-1`. An item-struct field is `TyperError`
+    /// (`Ptr._nofield`). `item0` of a primitive `OF` is `getfield` /
+    /// `setfield` (`PtrRepr.rtype_getattr` non-container arm).
+    fn fixed_size_ptr_field_ops(
+        ptr: crate::translator::rtyper::lltypesystem::lltype::Ptr,
+        opname: &str,
+        attr: &str,
+        store: bool,
+    ) -> Result<Vec<SpaceOperation>, TyperError> {
+        let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
+        let r_ptr_dyn: Arc<dyn Repr> = r_ptr.clone();
+        let (_ann, rtyper) = live_rtyper_for_hop();
+        let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
+        let r_void: Arc<dyn Repr> = Arc::new(VoidRepr::new());
+        let hop = empty_hop(&rtyper, opname);
+        let v_array = Variable::new();
+        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let mut args_v = vec![Hlvalue::Variable(v_array), void_field_const(attr)];
+        let mut args_s = vec![
+            SomeValue::Ptr(SomePtr::new(ptr)),
+            const_string_annotation(attr),
+        ];
+        let mut args_r: Vec<Option<Arc<dyn Repr>>> = vec![Some(r_ptr_dyn), Some(r_void)];
+        if store {
+            args_v.push(Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Int(9),
+                LowLevelType::Signed,
+            )));
+            args_s.push(SomeValue::Integer(SomeInteger::new(false, false)));
+            args_r.push(Some(r_signed.clone()));
+        } else {
+            *hop.r_result.borrow_mut() = Some(r_signed);
+        }
+        hop.args_v.borrow_mut().extend(args_v);
+        hop.args_s.borrow_mut().extend(args_s);
+        hop.args_r.borrow_mut().extend(args_r);
+        let outcome = if store {
+            r_ptr.rtype_setattr(&hop)?
+        } else {
+            r_ptr.rtype_getattr(&hop)?
+        };
+        if store {
+            assert!(outcome.is_none());
+        } else {
+            assert!(matches!(outcome, Some(Hlvalue::Variable(_))));
+        }
+        Ok(hop.llops.borrow().ops.clone())
+    }
+
+    fn assert_fixed_size_field_rejected(msg: &str, field: &str) {
+        assert!(
+            msg.contains("no field") && msg.contains(field),
+            "item field on Ptr(FixedSizeArray) is TyperError (`Ptr._nofield`), got {msg}"
+        );
+    }
+
+    fn assert_item0_field_op(ops: &[SpaceOperation], opname: &str) {
+        assert_eq!(ops.len(), 1, "ops={ops:?}");
+        assert_eq!(ops[0].opname, opname);
+        let Hlvalue::Constant(field) = &ops[0].args[1] else {
+            panic!(
+                "{opname} field name is a Constant, got {:?}",
+                ops[0].args[1]
+            );
+        };
+        assert_eq!(field.value.as_text(), Some("item0"));
+    }
+
+    #[test]
+    fn ptrrepr_getattr_fixed_size_array_struct_item_emits_getarraysubstruct() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FixedSizeArray, Ptr, PtrTarget, Struct,
+        };
+
+        let item = Struct::new("Item", vec![("x".into(), LowLevelType::Signed)]);
+        let struct_items = Ptr {
+            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
+                LowLevelType::Struct(Box::new(item)),
+                1,
+            )),
+        };
+        let err = fixed_size_ptr_field_ops(struct_items, "getattr", "x", false).unwrap_err();
+        assert_fixed_size_field_rejected(&err.to_string(), "x");
+
+        let signed_items = Ptr {
+            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(LowLevelType::Signed, 1)),
+        };
+        let ops = fixed_size_ptr_field_ops(signed_items, "getattr", "item0", false).unwrap();
+        assert_item0_field_op(&ops, "getfield");
+    }
+
+    #[test]
+    fn ptrrepr_setattr_fixed_size_array_struct_item_emits_getarraysubstruct() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FixedSizeArray, Ptr, PtrTarget, Struct,
+        };
+
+        let item = Struct::new("Item", vec![("x".into(), LowLevelType::Signed)]);
+        let struct_items = Ptr {
+            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
+                LowLevelType::Struct(Box::new(item)),
+                1,
+            )),
+        };
+        let err = fixed_size_ptr_field_ops(struct_items, "setattr", "x", true).unwrap_err();
+        assert_fixed_size_field_rejected(&err.to_string(), "x");
+
+        let signed_items = Ptr {
+            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(LowLevelType::Signed, 1)),
+        };
+        let ops = fixed_size_ptr_field_ops(signed_items, "setattr", "item0", true).unwrap();
+        assert_item0_field_op(&ops, "setfield");
+    }
+
+    /// `hash` is a field of the inlined struct (`Struct._first_struct`
+    /// is `(None, None)` on `FixedSizeArray`). `PtrRepr.rtype_setattr`
+    /// (`rptr.py`) rejects it (`Ptr._nofield`).
+    #[test]
+    fn ptrrepr_setattr_fixed_size_array_first_struct_field_casts_item() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FixedSizeArray, Ptr, PtrTarget, Struct,
+        };
+
+        let key = Struct::new("Key", vec![("hash".into(), LowLevelType::Signed)]);
+        let item = Struct::new(
+            "Item",
+            vec![("key".into(), LowLevelType::Struct(Box::new(key)))],
+        );
+        let ptr = Ptr {
+            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
+                LowLevelType::Struct(Box::new(item)),
+                1,
+            )),
+        };
+        let err = fixed_size_ptr_field_ops(ptr, "setattr", "hash", true).unwrap_err();
+        assert_fixed_size_field_rejected(&err.to_string(), "hash");
     }
 
     #[test]

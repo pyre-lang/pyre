@@ -9,6 +9,10 @@ use super::{
 };
 
 fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&Lowering<'_>)) {
+    with_fixture_lowering_mut(llbc, |lowering| f(lowering));
+}
+
+fn with_fixture_lowering_mut(llbc: &Llbc, f: impl FnOnce(&mut Lowering<'_>)) {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20,7 +24,7 @@ fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&Lowering<'_>)) {
     let accum = AccumulatorFacts::build(llbc, &body);
     let tombstoned = std::collections::HashSet::new();
     let gc_struct_ids_llbc = harvest_declared_gc_facts(llbc).gc_struct_ids();
-    let lowering = Lowering::new(
+    let mut lowering = Lowering::new(
         llbc,
         "fixture".into(),
         &body,
@@ -39,7 +43,7 @@ fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&Lowering<'_>)) {
         false,
     )
     .unwrap();
-    f(&lowering);
+    f(&mut lowering);
 }
 
 fn deref_impl_fixture(owner_path: &[&str]) -> (Llbc, RegularCall) {
@@ -123,6 +127,79 @@ fn deref_impl_fixture(owner_path: &[&str]) -> (Llbc, RegularCall) {
     }))
     .expect("TraitImpl deref call parses");
     (llbc, call)
+}
+
+/// `emit_item_interior` stamps `InteriorPtrRepr`'s item word when the
+/// parent ARRAY is already on the pointer: `PARENTTYPE` that ARRAY,
+/// `TO` the item, offsets `[Index(0)]`, and `concretetype` is `Ptr` of
+/// `Ptr._interior_ptr_type_with_index`.
+#[test]
+fn emit_item_interior_stamps_annotation_when_parent_array_is_known() {
+    use crate::annotator::model::SomeValue;
+    use crate::flowspace::model::ConstValue;
+    use crate::model::OpKind;
+    use crate::translator::rtyper::llannotation::SomeInteriorPtr;
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        Array, InteriorOffset, LowLevelType, Ptr, PtrTarget, Struct,
+    };
+
+    let item = LowLevelType::Struct(Box::new(Struct::new(
+        "Entry",
+        vec![("n".to_string(), LowLevelType::Signed)],
+    )));
+    let array = Array::gc(item.clone());
+    let parent = LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Array(array.clone()),
+    }));
+    let item_ty =
+        TyRef::Other(serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}).into());
+    let (llbc, _) = deref_impl_fixture(&["fixture", "Item"]);
+    with_fixture_lowering_mut(&llbc, |lo| {
+        let array_ptr = lo.graph.alloc_value_var();
+        array_ptr.set_concretetype(Some(parent));
+        let index = lo.graph.alloc_value_var();
+        let res = lo.emit_item_interior(lo.graph.startblock, array_ptr, index, &item_ty);
+
+        let annotation = res.annotation.borrow();
+        let Some(SomeValue::InteriorPtr(SomeInteriorPtr { ll_ptrtype, .. })) =
+            annotation.as_ref().map(|rc| rc.as_ref())
+        else {
+            panic!("expected SomeInteriorPtr, got {annotation:?}");
+        };
+        assert_eq!(
+            ll_ptrtype.PARENTTYPE.as_ref(),
+            &LowLevelType::Array(Box::new(array.clone()))
+        );
+        assert_eq!(ll_ptrtype.TO.as_ref(), &item);
+        assert_eq!(ll_ptrtype.offsets, vec![InteriorOffset::Index(0)]);
+        drop(annotation);
+
+        let concretetype = res.concretetype().expect("interior concretetype");
+        let LowLevelType::Ptr(ptr) = &concretetype else {
+            panic!("concretetype {concretetype:?}");
+        };
+        let PtrTarget::Struct(struct_t) = &ptr.TO else {
+            panic!("concretetype {concretetype:?}");
+        };
+        assert_eq!(struct_t._name, "Interior");
+        assert!(matches!(
+            struct_t._hints.get("interior_ptr_type"),
+            Some(ConstValue::Bool(true))
+        ));
+        assert_eq!(
+            struct_t._names,
+            vec!["ptr".to_string(), "index".to_string()]
+        );
+        assert!(
+            lo.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")
+                        && op.result.as_ref() == Some(&res)
+                })
+            }),
+            "item pointer producer still emits New"
+        );
+    });
 }
 
 /// A user `foo::Vec` Deref impl is not identity. The leaf `Vec` would

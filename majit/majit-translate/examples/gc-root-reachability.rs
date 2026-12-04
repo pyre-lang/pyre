@@ -539,6 +539,16 @@ fn main() {
                 cg.names.get(id).map_or("?", String::as_str)
             );
         }
+        if let Ok(path) = std::env::var("GC_UNJUSTIFIED_BRACKETS_JSON") {
+            let rows = unjustified
+                .iter()
+                .map(|id| serde_json::json!({"func": cg.names.get(id)}).to_string() + "\n")
+                .collect::<String>();
+            if let Err(e) = write_rows(&path, &rows, &mut opened) {
+                println!("       FAILED to write {path}: {e}");
+                write_failed = true;
+            }
+        }
         if unjustified.len() > 40 {
             println!("           … and {} more", unjustified.len() - 40);
         }

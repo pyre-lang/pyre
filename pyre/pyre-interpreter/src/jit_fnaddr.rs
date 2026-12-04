@@ -2721,9 +2721,9 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     // The drain's prologue (`w_list_new_object_with_sizehint`) wraps opaque
     // host plumbing and has a one-word return, so publish it as a
     // residual-call target. Keep `w_list_new_empty` registered for its other
-    // residual sites.
-    // `w_list_new_object` is residualized (`#[dont_look_inside]`) but was
-    // unregistered; bind it too so any direct residual site resolves.
+    // residual sites. `w_list_new_object`'s by-value `Vec` is one header word
+    // (`RustVecRepr`); `helper_arg_from_i64` publishes that trampoline, so
+    // the raw `fn(Vec) -> PyObjectRef` is not registered.
     pa0!(
         &mut entries,
         "pyre_object::listobject::w_list_new_empty",
@@ -2773,16 +2773,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::noneobject::w_none",
         "pyre_object::w_none",
         pyre_object::noneobject::w_none,
-    );
-    let w_list_new_object: fn(Vec<pyre_object::PyObjectRef>) -> pyre_object::PyObjectRef =
-        pyre_object::listobject::w_list_new_object;
-    // ABI-UNSOUND: `Vec<PyObjectRef>` is three words by value; a residual argument slot is one.
-    push_abi_unsound_argument_alias_pair(
-        &mut entries,
-        &mut abi_unsound_arguments,
-        "pyre_object::listobject::w_list_new_object",
-        "pyre_object::w_list_new_object",
-        w_list_new_object as *const (),
     );
     // `drain_collect_items` deliberately remains unpublished: its multiword
     // `Vec<PyObjectRef>` return has no one-word residual-call ABI.
@@ -3101,6 +3091,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::shadow_stack_len",
         pyre_object::gc_roots::shadow_stack_len,
     );
+    // `push_roots` stays unpublished. A jitcode that still contains the
+    // bracket keeps `direct_funcptr_value`'s symbolic hash, and the walk
+    // declines that helper before any effect. The bracket is erased when
+    // `shadow_stack_erase` can prove it; publishing the word ABI walks
+    // past the opener into later effects.
     pa1!(
         &mut entries,
         "pyre_object::gc_roots::shadow_stack_get",

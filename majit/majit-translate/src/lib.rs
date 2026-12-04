@@ -3332,8 +3332,12 @@ fn analyze_pipeline_from_module_paths(
     // the heuristic's `#[repr(C)]` approximation can disagree with the real
     // allocation. For enum-variant keys the exact offsets are tag-inclusive,
     // so the variant payload resolves at its real position. Per-field type
-    // classification, immutability rank, and size stay as the provider
-    // computed them; only the byte offsets and the struct size are corrected.
+    // classification stays as `get_type_flag` computed it. An unknown
+    // spelling is `FLAG_STRUCT` only when the declared type's own size is
+    // known and wider than a word (`descr.py` `get_type_flag` /
+    // `get_field_descr`); padding is not that size. Immutability rank stays
+    // as the provider computed it. Byte offsets and the struct size come
+    // from the Charon layout.
     prof.mark("  call_control setup");
     // `descr.py` `get_field_descr(STRUCT, fieldname)` keys on the lltype
     // STRUCT object. Exact Charon layouts are installed by that identity

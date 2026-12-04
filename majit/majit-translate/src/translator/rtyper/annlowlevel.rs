@@ -33,10 +33,17 @@
 //!
 //! The items whose callable bodies are still scheduled as follow-ups:
 //!
-//! * The `hlstr` / `llstr` / `hlunicode` / `llunicode` and pointer-cast
-//!   helper surfaces are present below, but their bodies still return
-//!   structured pending errors until the corresponding `rstr`, `llmemory`,
-//!   and cast specialization paths land.
+//! * `LLStrEntry.compute_result_annotation` for `str` (`llstr`,
+//!   `annlowlevel.py`) is ported. `LLStrEntry.specialize_call` is
+//!   `rtype_llstr`. The interpreter-level `llstr` body
+//!   (`StringEntryHelper::call`, `mallocstr`) and the unicode pair
+//!   (`llunicode` / `hlunicode`) still return the pending error.
+//!   A `STRPTR` field `getattr` stays `SomePtr` (`lltype.py`
+//!   `SomePtr.getattr`); the mix-level load is `hlstr` (`HLStrEntry`).
+//! * The pointer-cast helper surfaces are present below, but their
+//!   interpreter-level bodies still return structured pending errors
+//!   until the corresponding `llmemory` and cast specialization paths
+//!   land.
 //! * `ADTInterface.__call__` (annlowlevel.py) — the type
 //!   surface is present; installing `_annenforceargs_` still lacks a
 //!   `ConstValue` carrier for method attributes.
@@ -1894,6 +1901,22 @@ pub struct HLStrEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LLStrEntry {
     pub helper: StringEntryHelper,
+}
+
+impl LLStrEntry {
+    /// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`).
+    ///
+    /// `str` returns `lltype_to_annotation(Ptr(STR))`, `unicode`
+    /// returns `lltype_to_annotation(Ptr(UNICODE))`.
+    /// `specialize_call` is `rtype_llstr`.
+    pub fn compute_result_annotation(&self, _s_str: &SomeValue) -> SomeValue {
+        use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, UNICODEPTR};
+        let ptr = match self.helper.strtype {
+            StringEntryType::Str => STRPTR.clone(),
+            StringEntryType::Unicode => UNICODEPTR.clone(),
+        };
+        lltype_to_annotation(ptr)
+    }
 }
 
 pub fn make_string_entries(strtype: StringEntryType) -> (StringEntryHelper, StringEntryHelper) {

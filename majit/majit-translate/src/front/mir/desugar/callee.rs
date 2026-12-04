@@ -7557,6 +7557,95 @@ pub(in crate::front::mir) fn trace_struct_ptr_add_header(
     None
 }
 
+/// Whether `dest` is MIR return place `_0`, or reaches `_0` through
+/// whole-local `Copy` / `Move` and pure `&*p` / `&mut *p`.
+///
+/// `rptr.py` `InteriorPtrRepr` is one `{ptr, index}` word on both sides
+/// of the call (`rtype_getitem` builds it, `rtype_getattr` reads it).
+/// A field projection does not carry that word to `_0`, so
+/// `emit_interior_getitem` still owns a same-function field use.
+pub(in crate::front::mir) fn ptr_add_item_flows_to_return(
+    llbc: &Llbc,
+    body: &Unstructured,
+    dest: usize,
+) -> bool {
+    let n = body.locals.locals.len();
+    if dest >= n {
+        return false;
+    }
+    if dest == 0 {
+        return true;
+    }
+    // Reachability of this one pointer through the body. Not stored on
+    // the lowering.
+    let mut flows = vec![false; n];
+    flows[dest] = true;
+    let forward = forward_reachable_mask(llbc, body);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dst) = place.kind else {
+                    continue;
+                };
+                let dst = dst as usize;
+                if dst >= n || flows[dst] {
+                    continue;
+                }
+                let Some(src) =
+                    whole_local_copy_source(rvalue).or_else(|| plain_ref_reborrow_source(rvalue))
+                else {
+                    continue;
+                };
+                if src < n && flows[src] {
+                    flows[dst] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    flows[0]
+}
+
+/// `&*local` / `&mut *local`. `BorrowKind::Shared` and `Mut` only: a
+/// field projection and `&raw` stay off this chain.
+fn plain_ref_reborrow_source(rvalue: &Rvalue) -> Option<usize> {
+    let Rvalue::Ref { place, kind, .. } = rvalue else {
+        return None;
+    };
+    if !borrow_kind_is_plain_ref(kind) {
+        return None;
+    }
+    let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
+        return None;
+    };
+    if name != "Deref" {
+        return None;
+    }
+    match inner.kind {
+        PlaceKind::Local(src) => Some(src as usize),
+        _ => None,
+    }
+}
+
+/// Charon spells `BorrowKind` as an atom or a one-key object.
+fn borrow_kind_is_plain_ref(kind: &serde_json::Value) -> bool {
+    match kind.as_str() {
+        Some("Shared" | "Mut") => true,
+        Some(_) => false,
+        None => kind
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("Shared") || obj.contains_key("Mut")),
+    }
+}
+
 /// Shared gate for the extra-live pass and the `ptr::add` intercept.
 ///
 /// Requires `ptr::add` (not `sub`), a MIR-local index, a named
@@ -7998,7 +8087,8 @@ pub(in crate::front::mir) fn struct_field_vec_index_trace(
     })
 }
 
-/// Locals `d` for which this block has a `(*d).field` value use.
+/// Locals `d` for which this block has a `(*d).field` value use,
+/// including identity-word `&(*d).field` / `&raw (*d).field`.
 pub(in crate::front::mir) fn struct_field_value_dests_in_block(
     llbc: &Llbc,
     bb: &BasicBlock,
@@ -8108,10 +8198,12 @@ pub(in crate::front::mir) fn collect_struct_field_dests_from_rvalue(
                 collect_struct_field_dest_from_operand(op, dests);
             }
         }
+        // Identity-word `&(*d).field` is `ll_getitem_fast` (`scan_rvalue_struct_field`).
+        // Length and discriminant are not field uses, even when the place
+        // is exactly `(*d).field`.
         Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
             collect_struct_field_dest_from_place(place, dests);
         }
-        // Length and discriminant are not value field uses.
         Rvalue::Len(_) | Rvalue::Discriminant(_) | Rvalue::NullaryOp(_, _) | Rvalue::Unknown => {}
     }
 }

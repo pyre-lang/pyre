@@ -1,6 +1,26 @@
 //! Statement / rvalue / place → SpaceOperation (`rpython/flowspace/operation.py`).
 
+use super::desugar::std_call::ItemInteriorWords;
 use super::*;
+
+/// Low-level word of one `GcArray` ITEM field (`rordereddict.py`
+/// `DICTENTRY`; `lltype.py` `Struct` inlined in `GcArray`).
+///
+/// `field_row_lltype` stores the internal word. `rdict.py` `recast_key`
+/// / `recast_value` (`llops.convertvar`) is written at the read or the
+/// store (`annlowlevel.py`).
+pub(in crate::front::mir) enum ItemFieldWord {
+    /// `rstr.STRPTR`. A read is `getfield` then `hlstr` (`HLStrEntry`):
+    /// `SomePtr.getattr` (`lltype.py`) of the field stays `SomePtr`.
+    /// A store is `llstr` then `setfield` (`LLStrEntry`).
+    Str,
+    /// `llmemory.GCREF`. Read is `cast_gcref_to_instance` through
+    /// `cast_instance`; store is `cast_instance_to_gcref`.
+    GcRef { class_root: String },
+    /// `rclass.OBJECTPTR`. Read is `cast_base_ptr_to_instance`; store
+    /// is `cast_instance_to_base_ptr`.
+    ObjectPtr { class_root: String },
+}
 
 /// Whether `&place` / `&raw place` is the field's address, and whether
 /// the FieldRead must restamp as a raw-enum address (`Int`).
@@ -363,6 +383,148 @@ fn interior_inner_object_is_full_move(
         && !graph_uses_aggregate_besides_field_stores(graph, inner, Some((outer, container_field)))
 }
 
+/// ARRAY stored on an interior word's concretetype.
+///
+/// `Ptr(Array)` is that array. `Ptr(Struct)` from
+/// `Ptr._interior_ptr_type_with_index` stores it as the `ptr` field.
+fn array_carried_by_concretetype(
+    ct: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    let ct = ct?;
+    match ct {
+        LowLevelType::Ptr(p) => match &p.TO {
+            PtrTarget::Array(array) => Some(array.clone()),
+            PtrTarget::Struct(st) => {
+                let LowLevelType::Ptr(inner) = st.getattr_field_type("ptr")? else {
+                    return None;
+                };
+                match &inner.TO {
+                    PtrTarget::Array(array) => Some(array.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        LowLevelType::Array(array) => Some(array.as_ref().clone()),
+        _ => None,
+    }
+}
+
+/// Container lltype of field `field_name` on `previous`.
+///
+/// `_interior_ptr._expose` builds `_interior_ptr(T, parent, offsets + [name])`
+/// where `T = typeOf(val)` is the newly exposed subcontainer.
+/// `InteriorPtr.TO` is that `T`. `None` when `previous` is not a `Struct`,
+/// the field is missing, or the field type is not a container
+/// (`LowLevelType.is_container_type`).
+fn exposed_container_field_lltype(
+    previous: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    field_name: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    let LowLevelType::Struct(struct_t) = previous else {
+        return None;
+    };
+    let field_t = struct_t.getattr_field_type(field_name)?;
+    field_t.is_container_type().then_some(field_t)
+}
+
+/// `Variable.annotation` when it is `SomeInteriorPtr`
+/// (`llannotation.py` `SomeInteriorPtr`). A concretetype hint alone is
+/// not this word: item-pointer parameters are stamped
+/// `Ptr(Struct(_interior_ptr_type_with_index))` with an empty annotation.
+pub(in crate::front::mir) fn annotated_interior(
+    var: &Variable,
+) -> Option<crate::translator::rtyper::llannotation::SomeInteriorPtr> {
+    let cell = var.annotation.borrow();
+    match cell.as_deref() {
+        Some(crate::annotator::model::SomeValue::InteriorPtr(interior)) => Some(interior.clone()),
+        _ => None,
+    }
+}
+
+/// `InteriorPtr.offsets` contains a `Field` (`InteriorPtrRepr.rtype_getattr`
+/// of a `ContainerType`). An index-only word is the item itself.
+pub(in crate::front::mir) fn interior_annotation_has_field(var: &Variable) -> bool {
+    annotated_interior(var).is_some_and(|interior| {
+        interior.ll_ptrtype.offsets.iter().any(|offset| {
+            matches!(
+                offset,
+                crate::translator::rtyper::lltypesystem::lltype::InteriorOffset::Field(_)
+            )
+        })
+    })
+}
+
+/// Field names in `InteriorPtr.offsets`, outermost first. `None` when the
+/// annotation is missing or names only `Index` offsets.
+pub(in crate::front::mir) fn interior_field_offset_names(var: &Variable) -> Option<Vec<String>> {
+    let interior = annotated_interior(var)?;
+    let mut names = Vec::new();
+    for offset in &interior.ll_ptrtype.offsets {
+        if let crate::translator::rtyper::lltypesystem::lltype::InteriorOffset::Field(name) = offset
+        {
+            names.push(name.clone());
+        }
+    }
+    if names.is_empty() { None } else { Some(names) }
+}
+
+/// `FrameState.copy` mints a fresh id and leaves `annotation` unset
+/// (`Variable(v)`). A `SomeInteriorPtr` is copied into a new `Rc` so a
+/// later longer path does not mutate the predecessor's handle.
+pub(in crate::front::mir) fn copy_interior_annotation(from: &Variable, to: &Variable) {
+    let Some(ann) = from.annotation.borrow().clone() else {
+        return;
+    };
+    if !matches!(
+        ann.as_ref(),
+        crate::annotator::model::SomeValue::InteriorPtr(_)
+    ) {
+        return;
+    }
+    *to.annotation.borrow_mut() = Some(std::rc::Rc::new(ann.as_ref().clone()));
+}
+
+/// A merge phi inherits `SomeInteriorPtr` when both predecessors agree
+/// (`unionof` of equal annotations). Disagreement leaves it unset.
+/// Independent of `concretetype`: the path lives on the annotation.
+pub(in crate::front::mir) fn copy_agreed_interior_annotation(
+    prev: &crate::model::FrameState,
+    ex: &crate::model::FrameState,
+    merged: &crate::model::FrameState,
+) {
+    let n = merged
+        .entries
+        .len()
+        .min(prev.entries.len())
+        .min(ex.entries.len());
+    for i in 0..n {
+        let (Some(dst), Some(a), Some(b)) = (&merged.entries[i], &prev.entries[i], &ex.entries[i])
+        else {
+            continue;
+        };
+        if dst.id() == a.id() || dst.id() == b.id() {
+            continue;
+        }
+        let (Some(ann_a), Some(ann_b)) =
+            (a.annotation.borrow().clone(), b.annotation.borrow().clone())
+        else {
+            continue;
+        };
+        if !matches!(
+            ann_a.as_ref(),
+            crate::annotator::model::SomeValue::InteriorPtr(_)
+        ) {
+            continue;
+        }
+        if ann_a.as_ref() == ann_b.as_ref() {
+            *dst.annotation.borrow_mut() = Some(std::rc::Rc::new(ann_a.as_ref().clone()));
+        }
+    }
+}
+
 impl<'a> Lowering<'a> {
     /// `ptr::add` of a named struct pointee.
     ///
@@ -378,7 +540,10 @@ impl<'a> Lowering<'a> {
     /// reborrow temporary `tmp = &*self` that Charon `StorageDead`s before
     /// `ptr::add` is followed to `self`. Whole-entry aliases of the add dest
     /// (`e = &*dest`) get the same [`InteriorFieldAlias`] so `e.f_valid` is
-    /// `getinteriorfield`.
+    /// `getinteriorfield`. A pointer that reaches return place `_0`
+    /// through whole-local copies and pure `&*p` / `&mut *p` is not
+    /// claimed: both sides of the call keep `InteriorPtrRepr`
+    /// (`rtype_getitem`, `rtype_getattr`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::front::mir) fn try_lower_struct_field_ptr_add(
         &mut self,
@@ -419,20 +584,37 @@ impl<'a> Lowering<'a> {
         let Some(traced) = fusion.as_ref().or(elem.as_ref()) else {
             return Ok(false);
         };
+        // Returned item pointer: `InteriorPtrRepr` on the callee and the
+        // caller (`rtype_getitem` / `rtype_getattr`). `emit_interior_getitem`
+        // would publish `SomeInteriorPtr`, which has no `ptr` field.
+        if ptr_add_item_flows_to_return(self.llbc, self.body, dest_local) {
+            return Ok(false);
+        }
         let Some(alias) = self.struct_ptr_add_alias(mir_bb, args, traced, target)? else {
             return Ok(false);
         };
         if fusion.is_some() {
-            let base = args.first().cloned().ok_or_else(|| {
-                LowerError::Unsupported(format!(
-                    "bb{mir_bb}: struct-field ptr::add lost its pointer operand"
-                ))
-            })?;
-            self.interior_field_alias.insert(dest_local, alias.clone());
-            for local in &traced.alias_locals {
-                self.interior_field_alias.insert(*local, alias.clone());
-            }
-            self.alias_dest_to_arg0_inherit(dest_local, base, arg_locals);
+            // Known parent ARRAY: the result is the Interior word
+            // (`InteriorPtrRepr.rtype_getitem` / `emit_item_interior`).
+            // Header and index are captured here. A later `(*dest).field`
+            // unpacks that word. The registry ARRAY is
+            // `gcarray_of_bound_struct_item` (`interior_alias_array`, or
+            // `gcarray_item_array_binding` of the dest). No registered
+            // ARRAY declines; the local-keyed alias was unused on the
+            // real artefacts.
+            let dest_ty = self.mir_local_ty(dest_local);
+            let array = self.interior_alias_array(&alias).or_else(|| {
+                dest_ty
+                    .as_ref()
+                    .and_then(|ty| self.gcarray_item_array_binding(ty).1)
+            });
+            let Some((array, item_ty)) = array.zip(dest_ty.as_ref()) else {
+                return Ok(false);
+            };
+            let bb_id = self.emit_bb(mir_bb);
+            let header = self.interior_header_base(bb_id, &alias, Some(&array))?;
+            let res = self.emit_item_interior(bb_id, header, alias.index_var.clone(), item_ty);
+            self.local_var[dest_local] = Some(LocalValue::One(res));
         } else {
             let bb_id = self.emit_bb(mir_bb);
             let array = self.interior_alias_array(&alias);
@@ -573,6 +755,44 @@ impl<'a> Lowering<'a> {
             .cloned()
             .flatten()
             .and_then(|value| value.one().ok())
+    }
+
+    /// `&*local` / `&mut *local` when `local` already holds a
+    /// `SomeInteriorPtr`. The reborrow is that word
+    /// (`InteriorPtrRepr.rtype_getattr` returns `hop.inputarg`).
+    /// A parameter with only the interior concretetype hint is not.
+    fn interior_word_reborrow(&self, place: &Place) -> Option<Variable> {
+        let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind else {
+            return None;
+        };
+        if name != "Deref" {
+            return None;
+        }
+        let PlaceKind::Local(local) = inner.kind else {
+            return None;
+        };
+        let var = self.bound_local_var(local as usize)?;
+        annotated_interior(&var)?;
+        Some(var)
+    }
+
+    /// The one word currently bound to `local`, if any.
+    pub(in crate::front::mir) fn bound_local_var(&self, local: usize) -> Option<Variable> {
+        self.local_var
+            .get(local)
+            .and_then(Clone::clone)
+            .and_then(|value| value.one().ok())
+    }
+
+    /// `SomeInteriorPtr` whose offsets are only `Index`
+    /// (`emit_item_interior` / a known-ARRAY `ptr::add`).
+    pub(in crate::front::mir) fn index_only_interior_word(&self, local: usize) -> Option<Variable> {
+        let var = self.bound_local_var(local)?;
+        if interior_annotation_has_field(&var) {
+            return None;
+        }
+        annotated_interior(&var)?;
+        Some(var)
     }
 
     /// `*q` of a raw nolength ARRAY of STRUCT (`lltype.py` `_ptr.__getitem__`
@@ -1119,7 +1339,7 @@ impl<'a> Lowering<'a> {
 
     /// Concrete `GcArray(DICTENTRY)` for `alias.array_type_id`
     /// (`get_ll_dict` one DICTENTRYARRAY per instantiation).
-    fn interior_alias_array(
+    pub(in crate::front::mir) fn interior_alias_array(
         &self,
         alias: &InteriorFieldAlias,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
@@ -1235,6 +1455,49 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Item pointer a struct-field `ptr::add` names.
+    ///
+    /// The intercept aliases the destination to the unindexed pointer
+    /// (`alias_dest_to_arg0_inherit`). The indexed item is `(array, index)`
+    /// (`rptr.py` `InteriorPtrRepr.rtype_getitem`). `getinteriorfield`
+    /// adds `array_items_base` (`jtransform.py` `rewrite_op_getinteriorfield`).
+    /// The word is that `GcStruct`, not the interior address: a Ref register
+    /// holding `array + offset` is not an object header.
+    fn interior_alias_item_ptr(
+        &mut self,
+        mir_bb: usize,
+        inner: &Place,
+    ) -> Result<Option<Variable>, LowerError> {
+        let PlaceKind::Projection(pre, ProjectionElem::Atom(atom)) = &inner.kind else {
+            return Ok(None);
+        };
+        if atom != "Deref" {
+            return Ok(None);
+        }
+        let PlaceKind::Local(local) = pre.kind else {
+            return Ok(None);
+        };
+        let local = local as usize;
+        // The dest is already the Interior word (`emit_item_interior`).
+        // Building another one would publish a second `{ptr, index}`.
+        if let Some(var) = self.bound_local_var(local)
+            && annotated_interior(&var).is_some()
+        {
+            return Ok(Some(var));
+        }
+        let Some(alias) = self.interior_field_alias.get(&local).cloned() else {
+            return Ok(None);
+        };
+        let item_ty = clone_tyref(&inner.ty);
+        let bb_id = self.emit_bb(mir_bb);
+        let array = self.interior_alias_array(&alias);
+        let header = self.interior_header_base(bb_id, &alias, array.as_ref())?;
+        let index = self.realias_operand(Some(alias.index_local), alias.index_var.clone());
+        Ok(Some(
+            self.emit_item_interior(bb_id, header, index, &item_ty),
+        ))
+    }
+
     /// `(*add).field` when `add` is a recorded struct-field `ptr::add`.
     ///
     /// Returns `Ok(None)` when `inner` is not exactly `*Local` of such a
@@ -1264,9 +1527,20 @@ impl<'a> Lowering<'a> {
         let PlaceKind::Local(local) = pre.kind else {
             return Ok(None);
         };
-        let Some(alias) = self.interior_field_alias.get(&(local as usize)).cloned() else {
-            return Ok(None);
+        let local = local as usize;
+        let alias = self.interior_field_alias.get(&local).cloned();
+        // A container borrow's annotation already names `Field` offsets.
+        // The dotted path is `container_alias_access`. An index-only word
+        // is the item (`emit_item_interior`); the leaf name stays bare.
+        // A hint-only parameter is not this arm.
+        let index_only_word = if alias.is_none() {
+            self.index_only_interior_word(local)
+        } else {
+            None
         };
+        if alias.is_none() && index_only_word.is_none() {
+            return Ok(None);
+        }
         // Void fields occupy no storage (`Struct._names_without_voids`).
         // `rewrite_op_getinteriorfield` is not emitted; the value is
         // `Constant(None, Void)` (`VoidRepr`) and the array header is
@@ -1275,9 +1549,22 @@ impl<'a> Lowering<'a> {
             return Ok(Some(self.emit_unit(self.emit_bb(mir_bb))));
         }
         let bb_id = self.emit_bb(mir_bb);
-        let array = self.interior_alias_array(&alias);
-        let base = self.interior_header_base(bb_id, &alias, array.as_ref())?;
-        let index = self.realias_operand(Some(alias.index_local), alias.index_var);
+        let (base, index, array_type_id, array) = if let Some(alias) = alias {
+            let array = self.interior_alias_array(&alias);
+            let base = self.interior_header_base(bb_id, &alias, array.as_ref())?;
+            let array_type_id = Some(alias.array_type_id.clone());
+            let index = self.realias_operand(Some(alias.index_local), alias.index_var);
+            (base, index, array_type_id, array)
+        } else {
+            let word = index_only_word.expect("index-only interior word");
+            let words = self.unpack_item_interior(bb_id, word, &inner.ty);
+            (
+                words.array_ptr,
+                words.index,
+                words.array_type_id,
+                words.array,
+            )
+        };
         let owner_declared_gc = container_declared_gc(
             &inner.ty,
             self.llbc,
@@ -1295,9 +1582,8 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
-        let enum_tag_unsigned = enum_ty
-            .and_then(|ty| fieldless_enum_field_layout_spelling(ty, self.llbc))
-            .is_some_and(|spelling| spelling.starts_with('u'));
+        let enum_tag_unsigned =
+            enum_ty.is_some_and(|ty| fieldless_enum_tag_is_unsigned(ty, self.llbc));
         let item_ty = if enum_tag_unsigned {
             ValueType::Unsigned
         } else {
@@ -1336,7 +1622,7 @@ impl<'a> Lowering<'a> {
                 index,
                 field,
                 item_ty,
-                array_type_id: Some(alias.array_type_id.clone()),
+                array_type_id,
                 array,
             },
         });
@@ -1358,16 +1644,55 @@ impl<'a> Lowering<'a> {
         ) {
             return Ok(Some(converted));
         }
+        // `harvested_ll_objectptr_field` already cast an OBJECTPTR word it
+        // accepts (`cast_base_ptr_to_instance`). A `GCREF` word is
+        // `cast_gcref_to_instance`. An OBJECTPTR word that test misses is
+        // the same `cast_instance` (`annlowlevel.py`). A harvested `STRPTR`
+        // word returned above (`hlstr`). One cast. An exclusive / raw-mut
+        // address-taking borrow passes `convert_harvested_mix_level` false
+        // (`direct_fieldptr`): the InteriorFieldRead stays the address.
+        if convert_harvested_mix_level
+            && let Some(casted) = self.cast_gcarray_item_field_read(
+                bb_id,
+                owner_root,
+                &[place_ty, field_ty],
+                res.clone(),
+            )
+        {
+            return Ok(Some(casted));
+        }
         Ok(Some(res))
     }
 
-    /// `(*interior).field` of a recorded struct-field `ptr::add`.
+    /// `(*interior).field` of a recorded struct-field `ptr::add`, or of a
+    /// `SomeInteriorPtr` word.
+    ///
+    /// An alias-map local and an index-only word answer for every field
+    /// (`getinteriorfield`, bare name). A word that already has a `Field`
+    /// offset answers only for a non-container field; a nested container
+    /// field extends the path (`lower_inline_substruct_address`). A
+    /// parameter whose concretetype is the interior struct and whose
+    /// annotation is empty is not this word.
     fn place_is_interior_struct_field(&self, place: &Place) -> bool {
         let PlaceKind::Projection(inner, elem) = &place.kind else {
             return false;
         };
-        struct_field_deref_local(inner, elem)
-            .is_some_and(|local| self.interior_field_alias.contains_key(&local))
+        let Some(local) = struct_field_deref_local(inner, elem) else {
+            return false;
+        };
+        if self.interior_field_alias.contains_key(&local) {
+            return true;
+        }
+        let Some(var) = self.bound_local_var(local) else {
+            return false;
+        };
+        if annotated_interior(&var).is_none() {
+            return false;
+        }
+        if !interior_annotation_has_field(&var) {
+            return true;
+        }
+        !self.inline_substruct_field_is_address(&place.ty)
     }
 
     /// Shared `&(*elem).field` is `getinteriorfield` (`InteriorPtrRepr.rtype_getattr`).
@@ -1440,6 +1765,95 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         }
         self.try_emit_interior_ptr_expose(mir_bb, &recorded)
+    }
+
+    /// `getinteriorfield` of one scalar field through an unpacked item
+    /// pointer (`rptr.py` `InteriorPtrRepr.rtype_getattr`,
+    /// `jtransform.py` `rewrite_op_getinteriorfield`).
+    ///
+    /// `convert_harvested_mix_level` is false for an exclusive / raw-mut
+    /// address-taking borrow (`rbuiltin.py` `rtype_direct_fieldptr`):
+    /// the InteriorFieldRead is the address, and
+    /// [`Self::mark_place_address_of`] stamps `taken_by_address`. A value
+    /// read still converts (`annlowlevel.py` `hlstr` /
+    /// `cast_base_ptr_to_instance`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the field read already resolved owner, type, and enum-tag inputs; folding them would hide the getinteriorfield arguments"
+    )]
+    fn emit_unpacked_item_field_read(
+        &mut self,
+        mir_bb: usize,
+        words: &ItemInteriorWords,
+        owner_root: &str,
+        field_name: &str,
+        owner_id: Option<majit_ir::descr::StructId>,
+        host_index: Option<(u32, u32)>,
+        field_ty: &TyRef,
+        place_ty: &TyRef,
+        container_ty: &TyRef,
+        container_is_enum: bool,
+        owner_is_closure_env: bool,
+        convert_harvested_mix_level: bool,
+    ) -> Variable {
+        let bb_id = self.emit_bb(mir_bb);
+        let owner_declared_gc = container_declared_gc(
+            container_ty,
+            self.llbc,
+            self.gc_struct_ids,
+            self.immutable_fields,
+            &self.raw_alloc_flavor_structs,
+        );
+        let enum_ty = if tyref_is_fieldless_enum_free(field_ty, self.llbc) {
+            Some(field_ty)
+        } else if tyref_is_fieldless_enum_free(place_ty, self.llbc) {
+            Some(place_ty)
+        } else {
+            None
+        };
+        let enum_tag_unsigned =
+            enum_ty.is_some_and(|ty| fieldless_enum_tag_is_unsigned(ty, self.llbc));
+        let item_ty = if enum_tag_unsigned {
+            ValueType::Unsigned
+        } else {
+            adt_field_read_value_type(
+                place_ty,
+                field_ty,
+                container_is_enum,
+                owner_is_closure_env,
+                owner_declared_gc,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+        };
+        let field = FieldDescriptor::new(field_name, Some(owner_root.to_string()))
+            .with_owner_id(owner_id)
+            .with_base_is_deref(true)
+            .with_host_index(host_index)
+            .with_owner_declared_gc(owner_declared_gc)
+            .with_inline_vec(
+                field_ty_is_inline_vec(field_ty, self.llbc)
+                    || field_ty_is_inline_vec(place_ty, self.llbc),
+            );
+        let res = self.push_item_interior_field_read(bb_id, words, field, item_ty);
+        let res = if enum_tag_unsigned {
+            let (kind, signed) = signedness_retype_op(&mut self.graph, res, true);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(signed.clone()),
+                kind,
+            });
+            signed
+        } else {
+            res
+        };
+        if !convert_harvested_mix_level {
+            return res;
+        }
+        self.cast_gcarray_item_field_read(bb_id, owner_root, &[place_ty, field_ty], res.clone())
+            .unwrap_or(res)
     }
 
     /// `(*add).field = value` for a recorded struct-field `ptr::add`.
@@ -1601,15 +2015,72 @@ impl<'a> Lowering<'a> {
         Ok(leaves)
     }
 
-    /// `ptr::write(dest, T)` of a recorded struct-field `ptr::add`.
+    /// Item interior word that `ptr::write` stores through, when the
+    /// destination is not an `interior_field_alias`.
+    ///
+    /// Known-ARRAY `ptr::add` binds `SomeInteriorPtr` and does not record
+    /// the alias (`try_lower_struct_field_ptr_add` / `emit_item_interior`).
+    /// A `*mut ITEM` / `&mut ITEM` is the same word
+    /// (`ty_is_item_pointer`, `InteriorPtrRepr`).
+    fn interior_ptr_write_word(
+        &self,
+        ptr_local: Option<usize>,
+        arg: &Variable,
+        ptr_ty: Option<&TyRef>,
+    ) -> Option<Variable> {
+        if annotated_interior(arg).is_some() {
+            return Some(arg.clone());
+        }
+        if let Some(local) = ptr_local
+            && let Some(var) = self.bound_local_var(local)
+            && annotated_interior(&var).is_some()
+        {
+            return Some(var);
+        }
+        let declared = ptr_ty.is_some_and(|ty| self.ty_is_item_pointer(ty))
+            || ptr_local
+                .and_then(|local| self.mir_local_ty(local))
+                .is_some_and(|ty| self.ty_is_item_pointer(&ty));
+        declared.then(|| arg.clone())
+    }
+
+    /// One `setinteriorfield` leaf of an aggregate `ptr::write`.
+    /// `words` is the unpacked item (`InteriorPtrRepr`). An alias-map
+    /// destination still reads the header from `interior_field_alias`
+    /// (`emit_interior_field_write`).
+    fn emit_aggregate_interior_leaf(
+        &mut self,
+        mir_bb: usize,
+        bb_id: BlockId,
+        ptr_local: Option<usize>,
+        words: Option<&ItemInteriorWords>,
+        field: FieldDescriptor,
+        value: LinkArg,
+        item_ty: ValueType,
+    ) -> Result<(), LowerError> {
+        let field = field.with_base_is_deref(true);
+        if let Some(words) = words {
+            self.push_item_interior_field_write(bb_id, words, field, value, item_ty);
+            return Ok(());
+        }
+        let Some(ptr_local) = ptr_local else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: interior aggregate ptr::write lost its pointer local"
+            )));
+        };
+        self.emit_interior_field_write(mir_bb, bb_id, ptr_local, field, value, item_ty)
+    }
+
+    /// `ptr::write(dest, T)` into a `GcArray` item.
     ///
     /// Every ITEM *leaf* is `setinteriorfield`
     /// (`jtransform.py rewrite_op_setinteriorfield` /
-    /// `rptr.py InteriorPtrRepr.rtype_setattr`). A fused dest never
-    /// residualizes: the `ptr::add` index lives only in
-    /// `interior_field_alias`. An embedded container is copied through
+    /// `rptr.py InteriorPtrRepr.rtype_setattr`). The destination is
+    /// either a recorded `interior_field_alias` (element arm, `Vec`
+    /// index) or the interior word itself (`SomeInteriorPtr` /
+    /// `ty_is_item_pointer`). An embedded container is copied through
     /// its leaves (`lower_struct_ptr_writes_with` /
-    /// `copy_field_write_leaves`).
+    /// `copy_field_write_leaves`). A scalar store is not this write.
     ///
     /// The constructor already wrapped harvested `STRPTR` / `OBJECTPTR`
     /// fields (`annlowlevel.py` `LLStrEntry` / `CastObjectToPtrEntry`).
@@ -1626,6 +2097,10 @@ impl<'a> Lowering<'a> {
     /// `FieldWrite`s leave the graph. Any other lifetime is a
     /// `FieldRead` of each leaf (`lower_struct_ptr_writes_with`
     /// `FieldInit::Copy`); a partial move is not allowed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ptr::write of an interior aggregate keeps the call, both operands, and the pointer and value types"
+    )]
     pub(in crate::front::mir) fn try_lower_interior_aggregate_ptr_write(
         &mut self,
         mir_bb: usize,
@@ -1634,36 +2109,48 @@ impl<'a> Lowering<'a> {
         arg_locals: &[Option<usize>],
         dest_local: usize,
         target: usize,
+        ptr_ty: Option<&TyRef>,
+        value_ty: Option<&TyRef>,
     ) -> Result<bool, LowerError> {
         if args.len() != 2 || !regular_call_is_ptr_write(reg, self.llbc) {
             return Ok(false);
         }
-        let Some(ptr_local) = arg_locals.first().copied().flatten() else {
-            return Ok(false);
+        let ptr_local = arg_locals.first().copied().flatten();
+        let alias_dest =
+            ptr_local.is_some_and(|local| self.interior_field_alias.contains_key(&local));
+        let word_src = if alias_dest {
+            None
+        } else {
+            self.interior_ptr_write_word(ptr_local, &args[0], ptr_ty)
         };
-        if !self.interior_field_alias.contains_key(&ptr_local) {
+        if !alias_dest && word_src.is_none() {
             return Ok(false);
         }
-        let Some(agg_local) = arg_locals.get(1).copied().flatten() else {
-            return Err(LowerError::Unsupported(format!(
-                "bb{mir_bb}: interior aggregate ptr::write lost its value local"
-            )));
-        };
-        let Some(agg_ty) = self
-            .body
-            .locals
-            .locals
-            .get(agg_local)
-            .map(|loc| clone_tyref(&loc.ty))
-        else {
-            return Err(LowerError::Unsupported(format!(
-                "bb{mir_bb}: interior aggregate ptr::write value local {agg_local} has no type"
-            )));
+        let agg_local = arg_locals.get(1).copied().flatten();
+        let agg_ty = agg_local
+            .and_then(|local| {
+                self.body
+                    .locals
+                    .locals
+                    .get(local)
+                    .map(|loc| clone_tyref(&loc.ty))
+            })
+            .or_else(|| value_ty.cloned());
+        let Some(agg_ty) = agg_ty else {
+            if alias_dest {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: interior aggregate ptr::write lost its value local"
+                )));
+            }
+            return Ok(false);
         };
         let Some(layout) = self.interior_item_struct_fields(&agg_ty) else {
-            return Err(LowerError::Unsupported(format!(
-                "bb{mir_bb}: interior aggregate ptr::write has no registered struct field list"
-            )));
+            if alias_dest {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: interior aggregate ptr::write has no registered struct field list"
+                )));
+            }
+            return Ok(false);
         };
         let leaves = self.interior_item_leaf_fields(&layout)?;
         let aggregate = args[1].clone();
@@ -1698,13 +2185,30 @@ impl<'a> Lowering<'a> {
             }
             _ => None,
         };
+        // Unpack after the full-move proof. The proof reads FieldWrites
+        // already in this block; `getfield` of `Interior.ptr` / `index`
+        // is not one of them (`InteriorPtrRepr`).
+        let words = if let Some(src) = word_src {
+            let item_ty = ptr_ty
+                .cloned()
+                .or_else(|| ptr_local.and_then(|local| self.mir_local_ty(local)))
+                .ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "bb{mir_bb}: interior aggregate ptr::write lost its item pointer type"
+                    ))
+                })?;
+            Some(self.unpack_item_interior(bb_id, src, &item_ty))
+        } else {
+            None
+        };
         if let Some((stores, _)) = move_stores.as_ref() {
             for (field, value, ty) in stores {
-                self.emit_interior_field_write(
+                self.emit_aggregate_interior_leaf(
                     mir_bb,
                     bb_id,
                     ptr_local,
-                    field.clone().with_base_is_deref(true),
+                    words.as_ref(),
+                    field.clone(),
                     value.clone(),
                     ty.clone(),
                 )?;
@@ -1723,11 +2227,12 @@ impl<'a> Lowering<'a> {
                         pure: false,
                     },
                 });
-                self.emit_interior_field_write(
+                self.emit_aggregate_interior_leaf(
                     mir_bb,
                     bb_id,
                     ptr_local,
-                    field.clone().with_base_is_deref(true),
+                    words.as_ref(),
+                    field.clone(),
                     LinkArg::Value(read),
                     ty.clone(),
                 )?;
@@ -2090,6 +2595,53 @@ impl<'a> Lowering<'a> {
                 _ => return None,
             }
         }
+    }
+
+    /// `(*item).field` whose container is a `GcArray` ITEM and whose
+    /// value is an inlined `lltype.Struct`.
+    ///
+    /// This is the only decision for the leaf copy. The copy arm in
+    /// [`Self::resolve_place_as`] and a shared [`Rvalue::Ref`] both call
+    /// it. `heaptracker.py` `all_interiorfielddescrs` raises
+    /// `UnsupportedFieldExc` for `array(struct(struct))`, so the value
+    /// is the leaves ([`Self::emit_inlined_struct_value_read`],
+    /// `rordereddict.py` `DICTENTRY`). Every other container is a field
+    /// read. An exclusive borrow and `Rvalue::RawPtr` do not call it:
+    /// `&mut` / `&raw` stay the address
+    /// ([`Self::lower_inline_substruct_address`]).
+    fn place_is_gcarray_item_inlined_struct(&self, place: &Place) -> bool {
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return false;
+        };
+        if !inner.is_deref_projection() {
+            return false;
+        }
+        let Some(field_payload) = elem.field_payload() else {
+            return false;
+        };
+        if indexed_field_parts(field_payload).is_some_and(|(variant_idx, _)| variant_idx.is_some())
+        {
+            return false;
+        }
+        if tyref_is_enum_free(&inner.ty, self.llbc) {
+            return false;
+        }
+        // Registry (`struct_root_template_is_gcarray_item`) or the scanned
+        // two-field `GcArray` wrapper (`lltype.py` `GcArray` of `Struct`).
+        // Either one copies the inlined struct as leaves.
+        if !self.container_ty_is_gcarray_item(&inner.ty) && !self.ty_scan_is_item(&inner.ty) {
+            return false;
+        }
+        let place_ty = tyref_subst_bound_typevar(&place.ty, &inner.ty, self.llbc);
+        tyref_by_value_struct_decl(
+            &place_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_some()
     }
 
     /// The GC pointer a `p as usize` chain produced, if `var` is that
@@ -2731,9 +3283,9 @@ impl<'a> Lowering<'a> {
                                 "bb{mir_bb}: by-value store of an inlined struct field needs a variable"
                             ))
                         })?;
-                        let at_offset_zero = self
-                            .struct_field_offset_from_payload(&field_base_ty, field_payload)
-                            == Some(0);
+                        let field_offset =
+                            self.struct_field_offset_from_payload(&field_base_ty, field_payload);
+                        let at_offset_zero = field_offset == Some(0);
                         let container_field = match self
                             .resolve_adt_field(&field_base_ty, field_payload)
                         {
@@ -2755,6 +3307,59 @@ impl<'a> Lowering<'a> {
                                     .with_base_is_deref(base_is_deref)
                             }
                         };
+                        // Scanned item: leaves are `setinteriorfield`, not
+                        // `setfield` of a byte address
+                        // (`rptr.py` `InteriorPtrRepr.rtype_setattr`).
+                        // A by-value local of the same struct has no item
+                        // pointer and keeps the leaf copy.
+                        if self.ty_scan_is_item(&field_base_ty)
+                            && let Some(slot) = write_field_inner.as_ref()
+                        {
+                            // Path from the ITEM down to the struct being
+                            // copied (`rtype_setattr`). `container_alias_access`
+                            // already includes the word's `Field` offsets.
+                            // The index-only arm adds those offsets only
+                            // when that access did not, then the fields
+                            // still on the slot and this field.
+                            let slot_fields = self.container_deref_fields(slot);
+                            if let Some((path, words)) =
+                                self.container_alias_access(mir_bb, slot, &container_field.name)?
+                            {
+                                self.store_by_value_into_item(
+                                    bb_id,
+                                    &words,
+                                    &src,
+                                    nested,
+                                    dest_ty,
+                                    container_field.owner_root.as_deref(),
+                                    &path,
+                                );
+                                return Ok(());
+                            }
+                            if let Some(words) = self.item_interior_words(mir_bb, slot)? {
+                                let word = slot_fields
+                                    .as_ref()
+                                    .and_then(|(local, _, _)| self.bound_local_var(*local));
+                                let mut path = word
+                                    .as_ref()
+                                    .and_then(interior_field_offset_names)
+                                    .unwrap_or_default();
+                                if let Some((_, _, extra)) = slot_fields {
+                                    path.extend(extra);
+                                }
+                                path.push(container_field.name.clone());
+                                self.store_by_value_into_item(
+                                    bb_id,
+                                    &words,
+                                    &src,
+                                    nested,
+                                    dest_ty,
+                                    container_field.owner_root.as_deref(),
+                                    &path,
+                                );
+                                return Ok(());
+                            }
+                        }
                         self.emit_inlined_struct_leaf_copy(
                             mir_bb,
                             &base,
@@ -2763,6 +3368,7 @@ impl<'a> Lowering<'a> {
                             dest_ty,
                             &container_field,
                             at_offset_zero,
+                            field_offset.is_some(),
                         );
                         return Ok(());
                     }
@@ -3776,6 +4382,208 @@ impl<'a> Lowering<'a> {
                 ..
             } if !crate::annotator::bookkeeper::is_gcref_type_spelling(root) => Some(root.clone()),
             _ => None,
+        }
+    }
+
+    /// `GcArray` ITEM field word (`field_row_lltype`), keyed on the
+    /// place type and then the declared field type. `None` when
+    /// `owner_root` is not an ITEM template
+    /// (`struct_root_template_is_gcarray_item`), the type is not a
+    /// one-level pointer (a by-value inlined struct stays the struct;
+    /// a `#[repr(transparent)]` thin `RawPtr` newtype is that pointer,
+    /// `transparent_rawptr_field_ty`), or a bare `GCREF` word has no
+    /// class to name.
+    pub(in crate::front::mir) fn gcarray_item_field_word(
+        &self,
+        owner_root: &str,
+        tys: &[&TyRef],
+    ) -> Option<ItemFieldWord> {
+        let is_item = self.struct_fields.is_some_and(|reg| {
+            crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, owner_root)
+        });
+        if !is_item {
+            return None;
+        }
+        tys.iter().find_map(|ty| self.item_pointer_word(ty))
+    }
+
+    /// One candidate type of [`Self::gcarray_item_field_word`].
+    ///
+    /// Order matches `field_row_lltype`: `rstr.STRPTR`, a class-identity
+    /// pointer (`rclass.OBJECTPTR`), then an unclassed declared-GC
+    /// pointer (`llmemory.GCREF`). A by-value struct is not a
+    /// pointer. A `#[repr(transparent)]` newtype whose unique non-ZST
+    /// field is a thin `RawPtr` is that pointer
+    /// ([`transparent_rawptr_field_ty`], `lltype.py` `Ptr`, one word;
+    /// `rmodel.py` `externalvsinternal`): the place type is the newtype
+    /// and the `DICTENTRY` row is the inner word. A fat pointee stays
+    /// the newtype. A raw-storage pointee stays
+    /// `Ptr` of that struct (`raw_word_owner_contains` before the
+    /// class-identity arm).
+    fn item_pointer_word(&self, ty: &TyRef) -> Option<ItemFieldWord> {
+        let peeled = transparent_rawptr_field_ty(ty, self.llbc);
+        let ty = peeled.as_ref().unwrap_or(ty);
+        let node = tyref_node(ty, self.llbc).and_then(|n| type_node_peel_aliases(n, self.llbc))?;
+        let Some(pointee) = one_level_pointer_pointee(node, self.llbc)
+            .and_then(|pointee| type_node_peel_aliases(pointee, self.llbc))
+        else {
+            return self
+                .ty_node_is_str_layout(node)
+                .then_some(ItemFieldWord::Str);
+        };
+        if self.ty_node_is_str_layout(pointee) {
+            return Some(ItemFieldWord::Str);
+        }
+        if tyref_is_gcref_spelling(ty, self.llbc) {
+            return None;
+        }
+        let reg = self.struct_fields?;
+        let registered_root = registered_gc_ptr_class_root_with(
+            ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+        );
+        let is_registered_gc = registered_root.is_some();
+        let root = registered_root
+            .or_else(|| adt_node_class_root_with(pointee, self.llbc, self.tombstoned_leaves))?;
+        if crate::annotator::bookkeeper::is_gcref_type_spelling(&root)
+            || reg.raw_word_owner_contains(&root)
+        {
+            return None;
+        }
+        // Match the harvested field's representation. `externalvsinternal`
+        // selects OBJECTPTR for an InstanceRepr; the value-only gcref=True
+        // selection in DictRepr._setup_repr is not a generic field policy.
+        if spelling_has_class_identity(reg, &root)
+            && crate::annotator::bookkeeper::struct_root_has_no_classdef(&root, Some(reg)).is_none()
+        {
+            return Some(ItemFieldWord::ObjectPtr { class_root: root });
+        }
+        (is_registered_gc || self.pointee_declared_gc(reg, pointee, &root))
+            .then_some(ItemFieldWord::GcRef { class_root: root })
+    }
+
+    /// `field_row_lltype`'s str-family / rstr-layout test on a type node.
+    fn ty_node_is_str_layout(&self, node: &serde_json::Value) -> bool {
+        if node_is_string_value(node, self.llbc) {
+            return true;
+        }
+        if let Some(root) = adt_node_class_root_with(node, self.llbc, self.tombstoned_leaves)
+            && (is_str_family_class_root(&root) || is_rstr_str_layout_declaration(&root))
+        {
+            return true;
+        }
+        adt_node_def_id(node)
+            .and_then(|id| self.llbc.type_by_id(id))
+            .is_some_and(|td| {
+                let path = td.item_meta.name_path_str();
+                is_str_family_class_root(&path) || is_rstr_str_layout_declaration(&path)
+            })
+    }
+
+    /// `field_row_lltype`'s declared-GC test (`spelling_is_declared_gc`)
+    /// on the class root and on the declaration path.
+    fn pointee_declared_gc(
+        &self,
+        reg: &crate::front::StructFieldRegistry,
+        pointee: &serde_json::Value,
+        root: &str,
+    ) -> bool {
+        if spelling_is_declared_gc(&reg.gc_struct_ids, root) {
+            return true;
+        }
+        adt_node_def_id(pointee)
+            .and_then(|id| self.llbc.type_by_id(id))
+            .is_some_and(|td| {
+                let path = td.item_meta.name_path_str();
+                spelling_is_declared_gc(&reg.gc_struct_ids, &path)
+                    || spelling_path_is_declared_gc(&reg.gc_struct_ids, &path)
+            })
+    }
+
+    /// Read of a `GcArray` ITEM pointer field: `getfield` /
+    /// `getinteriorfield`, then `cast_gcref_to_instance` or
+    /// `cast_base_ptr_to_instance` (`annlowlevel.py`). Both are
+    /// `cast_instance` and annotate `SomeInstance(C)`.
+    ///
+    /// `STRPTR` is `hlstr` (`HLStrEntry`). `None` is not an ITEM
+    /// pointer word.
+    pub(in crate::front::mir) fn cast_gcarray_item_field_read(
+        &mut self,
+        bb_id: BlockId,
+        owner_root: &str,
+        tys: &[&TyRef],
+        value: Variable,
+    ) -> Option<Variable> {
+        let class_root = match self.gcarray_item_field_word(owner_root, tys)? {
+            ItemFieldWord::Str => {
+                return Some(
+                    self.graph
+                        .push_op_var(bb_id, crate::model::hlstr_call(value), true)
+                        .expect("hlstr defines a result"),
+                );
+            }
+            ItemFieldWord::GcRef { class_root } | ItemFieldWord::ObjectPtr { class_root } => {
+                class_root
+            }
+        };
+        let narrowed = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(narrowed.clone()),
+            kind: crate::model::cast_instance_call(class_root, value),
+        });
+        Some(narrowed)
+    }
+
+    /// Store into a `GcArray` ITEM pointer field.
+    /// `GCREF` is `cast_instance_to_gcref` then `setfield`.
+    /// `OBJECTPTR` is `cast_instance_to_base_ptr` then `setfield`.
+    /// `STRPTR` is `llstr` then `setfield` (`annlowlevel.py`
+    /// `LLStrEntry`). A constant stays inline.
+    pub(in crate::front::mir) fn recast_gcarray_item_field_store(
+        &mut self,
+        bb_id: BlockId,
+        owner_root: &str,
+        tys: &[&TyRef],
+        value: LinkArg,
+    ) -> LinkArg {
+        let Some(word) = self.gcarray_item_field_word(owner_root, tys) else {
+            return value;
+        };
+        let LinkArg::Value(var) = &value else {
+            return value;
+        };
+        match word {
+            ItemFieldWord::Str => {
+                let res = self
+                    .graph
+                    .push_op_var(bb_id, crate::model::llstr_call(var.clone()), true)
+                    .expect("llstr defines a result");
+                LinkArg::Value(res)
+            }
+            ItemFieldWord::GcRef { .. } => {
+                let (kind, res) = self.recast_instance_to_gcref(var);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(res.clone()),
+                    kind,
+                });
+                LinkArg::Value(res)
+            }
+            ItemFieldWord::ObjectPtr { .. } => {
+                let res = self
+                    .graph
+                    .push_op_var(
+                        bb_id,
+                        crate::model::cast_instance_to_base_ptr_call(var.clone()),
+                        true,
+                    )
+                    .expect("cast_instance_to_base_ptr defines a result");
+                LinkArg::Value(res)
+            }
         }
     }
 
@@ -4961,6 +5769,11 @@ impl<'a> Lowering<'a> {
                 if let Some(v) = self.whole_entry_interior_alias_var(dest_local, &place) {
                     return Ok((None, v));
                 }
+                // `&*word` of a `SomeInteriorPtr` is that word
+                // (`InteriorPtrRepr.rtype_getattr` returns `hop.inputarg`).
+                if let Some(v) = self.interior_word_reborrow(&place) {
+                    return Ok((None, v));
+                }
                 if let Some(v) = self.emit_void_interior_field_borrow(mir_bb, &place) {
                     return Ok((None, v));
                 }
@@ -5073,14 +5886,37 @@ impl<'a> Lowering<'a> {
                 if let Some(v) = self.try_emit_interior_ptr_expose(mir_bb, &place)? {
                     return Ok((None, v));
                 }
-                // `getsubstruct` of a GcArray struct element is
-                // getinteriorfield (`InteriorPtrRepr.rtype_getattr`), not
-                // `int_add` of the Interior object. Offset-zero key would
-                // otherwise alias `{ptr, index}` as the field.
-                if !self.place_is_interior_struct_field(&place)
+                // A shared borrow of an inlined struct field of a `GcArray`
+                // ITEM is the value, not a sub-struct pointer.
+                // `ll_dict_lookup` reads `entries[index - VALID_OFFSET].key`
+                // as a value (`rordereddict.py`). The decision is
+                // [`Self::place_is_gcarray_item_inlined_struct`]. An exclusive
+                // borrow stays the address. A recorded `ptr::add` still
+                // declines ([`Self::place_is_interior_struct_field`]):
+                // `getinteriorfield`, not `int_add` of the Interior object.
+                // Offset-zero key would otherwise alias `{ptr, index}` as
+                // the field.
+                let shared_struct = borrow_kind_is_shared(&kind)
+                    && self.place_is_gcarray_item_inlined_struct(&place);
+                // A shared `&K` assigned to the return local copies the
+                // leaves at the Return (`emit_inlined_struct_value_read`).
+                // The borrow is the interior word
+                // (`InteriorPtrRepr.rtype_getattr`). Any other shared
+                // borrow still copies here. Exclusive binds that word.
+                let defer_shared_return = shared_struct
+                    && dest_local == Some(0)
+                    && self.output_is_shared_by_value_struct()
+                    && !self.place_is_interior_struct_field(&place);
+                if (defer_shared_return || !shared_struct)
+                    && !self.place_is_interior_struct_field(&place)
                     && let Some(address) = self.lower_inline_substruct_address(mir_bb, &place)?
                 {
-                    return Ok((None, address));
+                    if defer_shared_return && interior_annotation_has_field(&address) {
+                        return Ok((None, address));
+                    }
+                    if !shared_struct {
+                        return Ok((None, address));
+                    }
                 }
                 // Field-only `InteriorPtrRepr`: `PtrRepr.rtype_getattr` of an
                 // interior result returns the parent (`hop.inputarg(self, 0)`).
@@ -5098,18 +5934,27 @@ impl<'a> Lowering<'a> {
                 // `&mut self._s` is the `getfield` of that reference, not the
                 // address of an inline substructure. A transparent scalar
                 // (`CodeFlags`) borrow is the word, not an address.
-                let address = self.place_borrow_takes_address(&place, dest_ty);
+                let address = if shared_struct {
+                    BorrowAddress::None
+                } else {
+                    self.place_borrow_takes_address(&place, dest_ty)
+                };
                 let address = if !tyref_is_string_builder(&place.ty, self.llbc) {
                     address
                 } else {
                     BorrowAddress::None
                 };
                 // A Deref reborrow of an existing `&[u8]` keeps the identity.
+                // Not a by-value copy: the borrow aliases the field
+                // (`PtrRepr.rtype_getattr` `getsubstruct`). The shared
+                // inlined-struct case above is the exception: it is the
+                // leaf copy, and `taken_by_address` stays unset.
                 let v = self.resolve_borrowed_place(
                     mir_bb,
                     place,
                     address,
                     borrow_kind_is_exclusive(&kind),
+                    shared_struct,
                 )?;
                 // Remaining-pointer `&mut owner.gc_field` keeps the
                 // `taken_by_address` FieldRead (`InteriorPtrRepr`
@@ -5126,6 +5971,9 @@ impl<'a> Lowering<'a> {
             // would `RawLoad` the pointee (`rewrite_op_raw_load`).
             Rvalue::RawPtr { place, kind, .. } => {
                 if let Some(v) = self.whole_entry_interior_alias_var(dest_local, &place) {
+                    return Ok((None, v));
+                }
+                if let Some(v) = self.interior_word_reborrow(&place) {
                     return Ok((None, v));
                 }
                 if let Some(v) = self.emit_void_interior_field_borrow(mir_bb, &place) {
@@ -5169,12 +6017,42 @@ impl<'a> Lowering<'a> {
                 // (`apply_field_interior_rvalue`); this arm is raw memory
                 // (`cast_ptr_to_adr` / `rewrite_op_getsubstruct`).
                 // `ann_direct_fieldptr` is not a jitcode address.
-                let address = self.place_borrow_takes_address(&place, dest_ty);
+                // Raw borrows of pointer and transparent scalar fields
+                // are `lltype.direct_fieldptr`, a raw slot address.
+                // In particular, &raw of an AtomicPtr
+                // field must not pass its current (possibly null) payload
+                // to a residual expecting a pointer to that atomic cell.
+                let address = if Self::place_ref_is_address_of(&place)
+                    && (tyref_is_raw_pointer(&place.ty, self.llbc)
+                        || tyref_transparent_inner_value_type(
+                            &place.ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                        .or_else(|| {
+                            super::lltype::tyref_atomic_inner_value_type(
+                                &place.ty,
+                                self.llbc,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                            )
+                        })
+                        .is_some())
+                {
+                    BorrowAddress::RawEnumField
+                } else {
+                    self.place_borrow_takes_address(&place, dest_ty)
+                };
+                // Same as `Rvalue::Ref`: the raw borrow aliases the field.
                 let v = self.resolve_borrowed_place(
                     mir_bb,
                     place,
                     address,
                     borrow_kind_is_exclusive(&kind),
+                    false,
                 )?;
                 Ok((None, v))
             }
@@ -8782,7 +9660,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// Data or length word of a fat `Box<[T]>` field read. `None` when
-    /// `var` is not one of those reads (or a one-hop copy of one).
+    /// `var` is not one of those reads (or a copy of one).
     pub(in crate::front::mir) fn fat_component(
         &mut self,
         bb_id: BlockId,
@@ -9322,12 +10200,373 @@ impl<'a> Lowering<'a> {
             .is_some_and(|td| td.is_repr_transparent())
     }
 
+    /// `(*alias).field` is an identity-word field of a recorded interior
+    /// alias (`add_dest_used_only_as_struct_field`).
+    ///
+    /// That borrow is `rewrite_op_getinteriorfield`, not
+    /// `rewrite_op_getsubstruct`. Offset zero would return the pointer
+    /// `alias_dest_to_arg0_inherit` bound, which is the array header.
+    fn interior_alias_field_place(&self, place: &Place) -> bool {
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return false;
+        };
+        if elem.field_payload().is_none() {
+            return false;
+        }
+        let PlaceKind::Projection(pre, ProjectionElem::Atom(name)) = &inner.kind else {
+            return false;
+        };
+        if name != "Deref" {
+            return false;
+        }
+        let PlaceKind::Local(local) = pre.kind else {
+            return false;
+        };
+        self.interior_field_alias.contains_key(&(local as usize))
+    }
+
+    /// Function output is a shared reference of a by-value struct.
+    ///
+    /// `tyref_peel_ref_to_pointee` peels both shared and exclusive refs.
+    /// This stops at one `Ref` and requires `BorrowKind::Shared`.
+    fn output_is_shared_by_value_struct(&self) -> bool {
+        let Some(local) = self.body.locals.locals.first() else {
+            return false;
+        };
+        let Some(pointee) = self.shared_ref_pointee(&local.ty) else {
+            return false;
+        };
+        tyref_by_value_struct_decl(
+            &pointee,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_some()
+    }
+
+    /// One shared `Ref` peeled to its pointee. Exclusive and raw pointers
+    /// are not this shape.
+    fn shared_ref_pointee(&self, ty: &TyRef) -> Option<TyRef> {
+        let mut node: &serde_json::Value = match ty {
+            TyRef::Inline { value: (_, v) } => v.as_ref(),
+            TyRef::Other(v) => v.as_ref(),
+            TyRef::Dedup { id } => self.llbc.dedup_body(*id)?,
+        };
+        for _ in 0..24 {
+            let obj = node.as_object()?;
+            if let Some(id) = obj.get("Deduplicated").and_then(|v| v.as_u64()) {
+                node = self.llbc.dedup_body(id)?;
+                continue;
+            }
+            if let Some(arr) = obj.get("Value").and_then(|v| v.as_array())
+                && arr.len() == 2
+            {
+                node = arr.get(1)?;
+                continue;
+            }
+            let arr = obj.get("Ref")?.as_array()?;
+            if !borrow_kind_is_shared(arr.get(2)?) {
+                return None;
+            }
+            return Some(TyRef::Other(arr.get(1)?.clone().into()));
+        }
+        None
+    }
+
+    /// Leaf copy of a shared `&K` whose borrow bound an interior word.
+    ///
+    /// The copy is `emit_inlined_struct_value_read` at the Return.
+    /// `Ok(None)` leaves the bound return word in place.
+    pub(in crate::front::mir) fn materialize_returned_shared_borrow(
+        &mut self,
+        mir_bb: usize,
+    ) -> Result<Option<Variable>, LowerError> {
+        let Some(var) = self.bound_local_var(0) else {
+            return Ok(None);
+        };
+        if !interior_annotation_has_field(&var) {
+            return Ok(None);
+        }
+        let Some(ty) = self.mir_local_ty(0) else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.shared_ref_pointee(&ty) else {
+            return Ok(None);
+        };
+        let Some(nested) = tyref_by_value_struct_decl(
+            &pointee,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        ) else {
+            return Ok(None);
+        };
+        let owner = nested.item_meta.name_path_str();
+        // `InteriorPtr.offsets` already names the field
+        // (`bind_extended_interior_word`). This descriptor only carries
+        // the owner for `recast_key` / `recast_value`. No further field
+        // is peeled between that word and the struct being copied.
+        let container_field =
+            FieldDescriptor::new("", Some(owner.to_string())).with_base_is_deref(true);
+        let container_path = interior_field_offset_names(&var).unwrap_or_default();
+        let copied = self.emit_inlined_struct_value_read(
+            mir_bb,
+            &var,
+            nested,
+            &pointee,
+            &pointee,
+            &serde_json::Value::Null,
+            &container_field,
+            &container_path,
+        );
+        Ok(Some(copied))
+    }
+
+    /// ARRAY carried by an interior word's concretetype.
+    ///
+    /// A `Ptr(Array)` is that array. A `Ptr(Struct(_interior_ptr_type_with_index))`
+    /// carries it on the `ptr` field (`Ptr._interior_ptr_type_with_index`).
+    /// Cloning that ARRAY keeps two diamond arms `PartialEq`.
+    fn known_container_array(
+        &self,
+        parent: &Variable,
+        item_ty: &TyRef,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
+        if let Some(array) = array_carried_by_concretetype(parent.concretetype().as_ref()) {
+            return Some(array);
+        }
+        self.gcarray_item_array_binding(item_ty).1
+    }
+
+    /// `&(*item).nested` is a new word: `same_as` of `parent`, with a new
+    /// `SomeInteriorPtr` whose offsets are the parent's plus this field
+    /// (`InteriorPtrRepr.rtype_getattr` of a `ContainerType`).
+    ///
+    /// `TO` is the lltype of `field_name` on the previous target
+    /// (`_interior_ptr._expose`, `InteriorPtr.TO`). A previous target that
+    /// is not a `Struct`, a missing field, or a non-container field type
+    /// returns `None`. The parent's `Rc<SomeValue>` is not mutated. An
+    /// unknown parent ARRAY returns `None` before any op.
+    fn bind_extended_interior_word(
+        &mut self,
+        mir_bb: usize,
+        parent: Variable,
+        field_name: &str,
+        item_ty: &TyRef,
+    ) -> Option<Variable> {
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::llannotation::SomeInteriorPtr;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GcKind, InteriorOffset, InteriorPtr, LowLevelType, Ptr, PtrTarget,
+        };
+
+        let existing = annotated_interior(&parent);
+        let ll = if let Some(interior) = existing {
+            let field_t =
+                exposed_container_field_lltype(interior.ll_ptrtype.TO.as_ref(), field_name)?;
+            let mut offsets = interior.ll_ptrtype.offsets.clone();
+            offsets.push(InteriorOffset::Field(field_name.to_string()));
+            InteriorPtr {
+                PARENTTYPE: interior.ll_ptrtype.PARENTTYPE.clone(),
+                TO: Box::new(field_t),
+                offsets,
+            }
+        } else {
+            let Some(array) = self.known_container_array(&parent, item_ty) else {
+                return None;
+            };
+            if array._gckind != GcKind::Gc {
+                return None;
+            }
+            let field_t = exposed_container_field_lltype(&array.OF, field_name)?;
+            InteriorPtr {
+                PARENTTYPE: Box::new(LowLevelType::Array(Box::new(array.clone()))),
+                TO: Box::new(field_t),
+                offsets: vec![
+                    InteriorOffset::Index(0),
+                    InteriorOffset::Field(field_name.to_string()),
+                ],
+            }
+        };
+        let parent_has_struct = matches!(
+            parent.concretetype(),
+            Some(LowLevelType::Ptr(ref p)) if matches!(&p.TO, PtrTarget::Struct(_))
+        );
+        let stamp = if parent_has_struct {
+            None
+        } else {
+            match ll.PARENTTYPE.as_ref() {
+                LowLevelType::Array(array) if array._gckind == GcKind::Gc => {
+                    let parent_ptr = Ptr {
+                        TO: PtrTarget::Array(array.as_ref().clone()),
+                    };
+                    Some(parent_ptr._interior_ptr_type_with_index(&array.OF))
+                }
+                _ => return None,
+            }
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        copy_concretetype(&parent, &res);
+        if let Some(interior) = stamp {
+            res.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Struct(interior),
+            }))));
+        }
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::UnaryOp {
+                op: "same_as".to_string(),
+                operand: parent,
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        *res.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::InteriorPtr(
+            SomeInteriorPtr::new(ll),
+        )));
+        Some(res)
+    }
+
+    /// `Field*` then `Deref` of one local. Field names are outermost
+    /// first (`InteriorPtr.offsets`). The pointer type is the deref
+    /// local's type (`*mut ITEM` / `&mut SUB`).
+    fn container_deref_fields(&self, place: &Place) -> Option<(usize, TyRef, Vec<String>)> {
+        let mut names_outside_in = Vec::new();
+        let mut owned = clone_place(place);
+        loop {
+            let PlaceKind::Projection(pre, elem) = owned.kind else {
+                return None;
+            };
+            if let Some(payload) = elem.field_payload() {
+                let name = self
+                    .resolve_adt_field(&pre.ty, payload)
+                    .map(|(_, name, _, _, _)| name)
+                    .unwrap_or_else(|| field_label_from_payload(payload));
+                names_outside_in.push(name);
+                owned = *pre;
+                continue;
+            }
+            let is_deref = matches!(elem, ProjectionElem::Atom(ref atom) if atom == "Deref");
+            if !is_deref {
+                return None;
+            }
+            let PlaceKind::Local(local) = pre.kind else {
+                return None;
+            };
+            names_outside_in.reverse();
+            return Some((local as usize, clone_tyref(&pre.ty), names_outside_in));
+        }
+    }
+
+    /// Path relative to the array ITEM for one access through an
+    /// exclusive container borrow (`InteriorPtrRepr.rtype_setattr`).
+    ///
+    /// The names are `InteriorPtr.offsets` on the bound word, then any
+    /// fields still on `slot` (`container_deref_fields`), then `leaf`.
+    /// That sequence already starts at the ITEM. The caller does not
+    /// add the word's offsets again. A direct `*item` has no field
+    /// offsets and stays on `item_interior_words`.
+    fn container_alias_access(
+        &mut self,
+        mir_bb: usize,
+        slot: &Place,
+        leaf: &str,
+    ) -> Result<Option<(Vec<String>, ItemInteriorWords)>, LowerError> {
+        let Some((local, ptr_ty, extra)) = self.container_deref_fields(slot) else {
+            return Ok(None);
+        };
+        let Some(var) = self.bound_local_var(local) else {
+            return Ok(None);
+        };
+        let Some(names) = interior_field_offset_names(&var) else {
+            return Ok(None);
+        };
+        let mut parts = names;
+        parts.extend(extra);
+        parts.push(leaf.to_string());
+        let bb_id = self.emit_bb(mir_bb);
+        let words = self.unpack_item_interior(bb_id, var, &ptr_ty);
+        Ok(Some((parts, words)))
+    }
+
+    /// `&(*item).nested` / `&mut (*sub).inner` is the item word.
+    ///
+    /// `InteriorPtrRepr.rtype_getattr` of a `ContainerType` returns that
+    /// word at every nesting depth. `rewrite_op_direct_ptradd` is
+    /// raw-only, so a missing layout offset does not decline. A scalar
+    /// field is not a container address and stays on `getinteriorfield`.
+    fn interior_container_borrow_word(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<Variable>, LowerError> {
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return Ok(None);
+        };
+        let Some(payload) = elem.field_payload() else {
+            return Ok(None);
+        };
+        if !self.inline_substruct_field_is_address(&place.ty) {
+            return Ok(None);
+        }
+        let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(name)) = &inner.kind else {
+            return Ok(None);
+        };
+        if name != "Deref" {
+            return Ok(None);
+        }
+        let PlaceKind::Local(local) = ptr_place.kind else {
+            return Ok(None);
+        };
+        let local = local as usize;
+        let field_name = self
+            .resolve_adt_field(&inner.ty, payload)
+            .map(|(_, name, _, _, _)| name)
+            .unwrap_or_else(|| field_label_from_payload(payload));
+        // Nested `&mut (*sub).inner` extends the borrow already bound
+        // to this local. The captured word is not re-resolved.
+        if let Some(var) = self.bound_local_var(local)
+            && annotated_interior(&var).is_some()
+        {
+            let item_ty = clone_tyref(&ptr_place.ty);
+            if let Some(extended) =
+                self.bind_extended_interior_word(mir_bb, var.clone(), &field_name, &item_ty)
+            {
+                return Ok(Some(extended));
+            }
+            return Ok(Some(var));
+        }
+        if self.ty_is_item_pointer(&ptr_place.ty) {
+            let parent = self.resolve_place(mir_bb, clone_place(ptr_place))?;
+            let item_ty = clone_tyref(&ptr_place.ty);
+            if let Some(extended) =
+                self.bind_extended_interior_word(mir_bb, parent.clone(), &field_name, &item_ty)
+            {
+                return Ok(Some(extended));
+            }
+            // Unknown ARRAY: the item word is still the address
+            // (`InteriorPtrRepr.rtype_getattr` of a container).
+            return Ok(Some(parent));
+        }
+        Ok(None)
+    }
+
     /// Lower `&(*p).f` / `&raw (*p).f` for an inline struct field as
-    /// `jtransform.py rewrite_op_getsubstruct` does. Offset zero is `p`
-    /// itself. A nonzero offset on a classdef-less `repr(C)` pointee is
+    /// `rewrite_op_getsubstruct` does. Offset zero is `p` itself. A
+    /// nonzero offset on a classdef-less `repr(C)` pointee is
     /// `int_add(p, offsetof)` (`_gckind == 'raw'`). A GC interior address
     /// still takes the deferred `RawAddr` refusal: it cannot enter the
-    /// Ref bank.
+    /// Ref bank. A container field of a `GcArray` item is the interior
+    /// word (`InteriorPtrRepr.rtype_getattr`). A scalar field of a
+    /// recorded `ptr::add` alias declines: the generic arm emits
+    /// `rewrite_op_getinteriorfield`.
     pub(in crate::front::mir) fn lower_inline_substruct_address(
         &mut self,
         mir_bb: usize,
@@ -9339,12 +10578,33 @@ impl<'a> Lowering<'a> {
         if self.place_is_raw_owned_exception_field(place) {
             return Ok(None);
         }
+        // Before the layout offset. A `[null, i]` field of a classed
+        // item has no `rewrite_op_getsubstruct` offset, and the word
+        // is still the item (`InteriorPtrRepr.rtype_getattr`).
+        if let Some(word) = self.interior_container_borrow_word(mir_bb, place)? {
+            return Ok(Some(word));
+        }
+        // Identity-word `&(*alias).field` is the field value
+        // (`rewrite_op_getinteriorfield`). `rewrite_op_getsubstruct` at
+        // offset zero returns the header pointer.
+        if self.interior_alias_field_place(place) {
+            return Ok(None);
+        }
         let Some(offset) = self.inline_substruct_field_offset(place) else {
             return Ok(None);
         };
         let PlaceKind::Projection(inner, _) = &place.kind else {
             unreachable!("inline_substruct_field_offset matched a projection");
         };
+        // `&(*item).nested` of a `GcArray` item is the same interior word
+        // (`rptr.py` `InteriorPtrRepr.rtype_getattr` of a container).
+        // `jtransform.py` `rewrite_op_direct_ptradd` is raw-only.
+        if let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(name)) = &inner.kind
+            && name == "Deref"
+            && self.ty_is_item_pointer(&ptr_place.ty)
+        {
+            return Ok(Some(self.resolve_place(mir_bb, clone_place(ptr_place))?));
+        }
         let base = self.resolve_place(mir_bb, clone_place(inner))?;
         if offset == 0 {
             return Ok(Some(base));
@@ -9378,8 +10638,9 @@ impl<'a> Lowering<'a> {
     /// `cast_int_to_ptr` + `cast_instance` sequence
     /// [`Self::emit_array_tail_item_ptr`] emits for a class living at a
     /// byte offset. An inlined `GcArray` item (`lltype.py`
-    /// `direct_arrayitems`, `rordereddict.py` `DICTENTRY`) is that
-    /// function's 2-arg `ann_cast_int_to_ptr` of `Ptr(ITEM)`. A
+    /// `direct_arrayitems`, `_subarray._makeptr`) is that function's
+    /// 2-arg `ann_cast_int_to_ptr`. Index 0 is `_ptr._expose`:
+    /// `Ptr(ITEM)`. A
     /// classdef-less field stays in the int bank
     /// (`rewrite_raw_substruct_address`,
     /// [`Self::items_block_item_address`]).
@@ -9479,11 +10740,16 @@ impl<'a> Lowering<'a> {
         // `e = &*ptr.add(i)` reborrows the item as `&Entry`. `e.field` is
         // still array-item `InteriorPtrRepr` (`numitemoffsets != 0` /
         // `rewrite_op_getinteriorfield`), not a GC-object field address
-        // (`ann_direct_fieldptr`).
-        if let PlaceKind::Local(local) = ptr_place.kind
-            && self.interior_field_alias.contains_key(&(local as usize))
-        {
-            return None;
+        // (`ann_direct_fieldptr`). The recorded alias and an index-only
+        // `SomeInteriorPtr` (`emit_item_interior`) are that item.
+        if let PlaceKind::Local(local) = ptr_place.kind {
+            let local = local as usize;
+            if self.interior_field_alias.contains_key(&local) {
+                return None;
+            }
+            if self.index_only_interior_word(local).is_some() {
+                return None;
+            }
         }
         let gc_ref_field = tyref_peel_one_raw_ptr_node(&place.ty, self.llbc).is_some()
             && self.registered_gc_ptr_field_root(&place.ty).is_some();
@@ -9653,6 +10919,80 @@ impl<'a> Lowering<'a> {
         place_ty: &TyRef,
         convert_harvested_mix_level: bool,
     ) -> Result<Variable, LowerError> {
+        // rptr.py InteriorPtrRepr.rtype_getattr: an element reference is
+        // the parent/index pair even when a reborrow bypasses the alias arm.
+        // A multi-field by-value field is the leaf copy
+        // (`all_interiorfielddescrs` refuses `array(struct(struct))`).
+        // Every other field of a recorded `ptr::add` is
+        // [`Self::try_emit_interior_field_read`]. An item pointer that
+        // is not that alias unpacks (`emit_unpacked_item_field_read`).
+        if self.ty_scan_is_item(&inner.ty)
+            && let Some((owner, name, field_ty, owner_id, host_index)) =
+                self.resolve_adt_field(&inner.ty, field_payload)
+        {
+            let field_ty = tyref_subst_bound_typevar(&field_ty, &inner.ty, self.llbc);
+            let place_ty = tyref_subst_bound_typevar(place_ty, &inner.ty, self.llbc);
+            if let Some(nested) = tyref_by_value_struct_decl(
+                &place_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            ) {
+                if let Some(words) = self.item_interior_words(mir_bb, inner)? {
+                    let bb_id = self.emit_bb(mir_bb);
+                    let base =
+                        self.emit_item_interior(bb_id, words.array_ptr, words.index, &inner.ty);
+                    // `emit_item_interior` stamps only `Index`. This read
+                    // peels `name` between that word and the struct.
+                    let mut container_path = interior_field_offset_names(&base).unwrap_or_default();
+                    container_path.push(name.clone());
+                    let field = FieldDescriptor::new(name, Some(owner))
+                        .with_owner_id(owner_id)
+                        .with_base_is_deref(true)
+                        .with_host_index(host_index);
+                    return Ok(self.emit_inlined_struct_value_read(
+                        mir_bb,
+                        &base,
+                        nested,
+                        &place_ty,
+                        &inner.ty,
+                        field_payload,
+                        &field,
+                        &container_path,
+                    ));
+                }
+            } else if let Some(res) = self.try_emit_interior_field_read(
+                mir_bb,
+                inner,
+                &owner,
+                &name,
+                &owner_id,
+                &field_ty,
+                &place_ty,
+                tyref_is_enum_free(&inner.ty, self.llbc),
+                tyref_is_closure_env(&inner.ty, self.llbc),
+                convert_harvested_mix_level,
+            )? {
+                return Ok(res);
+            } else if let Some(words) = self.item_interior_words(mir_bb, inner)? {
+                return Ok(self.emit_unpacked_item_field_read(
+                    mir_bb,
+                    &words,
+                    &owner,
+                    &name,
+                    owner_id,
+                    host_index,
+                    &field_ty,
+                    &place_ty,
+                    &inner.ty,
+                    false,
+                    false,
+                    convert_harvested_mix_level,
+                ));
+            }
+        }
         // Length header of a declared two-field `GcArray`
         // wrapper (`lltype.py`): offset-0 integer immediately
         // before the `[T; 0]` tail. That word is `getarraysize`
@@ -10012,6 +11352,9 @@ impl<'a> Lowering<'a> {
                 || owner_root.ends_with("::DictStrategyRef"))
             && (tyref_is_dyn_pointer(&field_ty, self.llbc)
                 || tyref_is_dyn_pointer(&place_ty, self.llbc));
+        // The ITEM recast and the general harvested-field recast use
+        // the same declared owner (`rdict.py recast_key/recast_value`).
+        let item_owner = owner_root.clone();
         let mut field = FieldDescriptor::new(field_name, Some(owner_root.clone()))
             .with_owner_id(owner_id)
             .with_owner_declared_gc(owner_declared_gc)
@@ -10143,6 +11486,21 @@ impl<'a> Lowering<'a> {
             }
             return Ok(res);
         }
+        // `GcArray` ITEM pointer field (`rordereddict.py` `DICTENTRY`,
+        // `lltype.py` Struct in `GcArray`). `rdict.py` `recast_key` /
+        // `recast_value` is this op: `cast_gcref_to_instance` or
+        // `cast_base_ptr_to_instance` (`annlowlevel.py`, both
+        // `cast_instance`). `STRPTR` is `hlstr` (`HLStrEntry`); the
+        // harvested load and the raw-owner recast below must not run as
+        // well.
+        if let Some(out) = self.cast_gcarray_item_field_read(
+            bb_id,
+            &item_owner,
+            &[&place_ty, &field_ty],
+            res.clone(),
+        ) {
+            return Ok(out);
+        }
         // Mix-level load: harvested `OBJECTPTR` field stays
         // SomePtr (`lltype.py` `SomePtr.getattr`); recast onto
         // the dest instance (`annlowlevel.py`
@@ -10249,8 +11607,8 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 &self.raw_alloc_flavor_structs,
             );
-        let (field, ty) = match self.resolve_adt_field(&field_base_ty, field_payload) {
-            Some((owner_root, field_name, _field_ty, owner_id, host_index)) => {
+        let (mut field, ty) = match self.resolve_adt_field(&field_base_ty, field_payload) {
+            Some((owner_root, field_name, field_ty, owner_id, host_index)) => {
                 // Rust type-checks every assignment against the
                 // projected place's substituted field type.  A
                 // reference or raw pointer to a named ADT is
@@ -10271,7 +11629,22 @@ impl<'a> Lowering<'a> {
                 // (`lltype.py`) has no SomeInstance case, so mix-level
                 // code writes `cast_instance_to_base_ptr` first
                 // (`annlowlevel.py`; `rclass.py` `ll_cast_to_object`).
-                if let Some(kind) = self.harvested_llptr_kind(&owner_root, dest_ty) {
+                // An ITEM `STRPTR` / `GCREF` word is `llstr` /
+                // `cast_instance_to_gcref` (`rdict.py` `recast_key` /
+                // `recast_value`), not that OBJECTPTR cast. An OBJECTPTR
+                // word `harvested_ll_objectptr_field` does not accept
+                // stays on the ITEM recast. One cast per store.
+                let item_word = self.gcarray_item_field_word(&owner_root, &[dest_ty, &field_ty]);
+                let harvested_kind =
+                    self.harvested_llptr_kind(&owner_root, dest_ty)
+                        .filter(|kind| {
+                            !(matches!(kind, HarvestedLlptrKind::ObjectPtr)
+                                && matches!(
+                                    item_word,
+                                    Some(ItemFieldWord::Str) | Some(ItemFieldWord::GcRef { .. })
+                                ))
+                        });
+                if let Some(kind) = harvested_kind {
                     value = emit_harvested_llptr_store_operand(
                         &mut self.graph,
                         bb_id,
@@ -10279,7 +11652,7 @@ impl<'a> Lowering<'a> {
                         &field_name,
                         kind,
                     )?;
-                } else {
+                } else if item_word.is_none() {
                     value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
                 }
                 // `PyError.0 = pin_root(...)`: the declared field
@@ -10290,6 +11663,24 @@ impl<'a> Lowering<'a> {
                 // on that same inner class, or setattr unions
                 // `PyObject ∪ PyErrorObject`.
                 value = self.recast_error_carrier_field_store(bb_id, &field_base_ty, value);
+                // `GcArray` ITEM store (`rordereddict.py` `DICTENTRY`).
+                // `rdict.py` `recast_key` / `recast_value`
+                // (`llops.convertvar`): `cast_instance_to_gcref`,
+                // `cast_instance_to_base_ptr`, or `llstr` (`annlowlevel.py`
+                // `LLStrEntry`) before `setfield` / `setinteriorfield`. Runs
+                // before the interior-write return so both stores see the
+                // cast.
+                // The harvested OBJECTPTR / STRPTR conversion above already
+                // cast. Running `recast_key` / `recast_value` as well would
+                // convert the same operand twice.
+                if harvested_kind.is_none() {
+                    value = self.recast_gcarray_item_field_store(
+                        bb_id,
+                        &owner_root,
+                        &[dest_ty, &field_ty],
+                        value,
+                    );
+                }
                 let owner_declared_gc = container_declared_gc(
                     &field_base_ty,
                     self.llbc,
@@ -10350,6 +11741,31 @@ impl<'a> Lowering<'a> {
                     )?;
                     return Ok(());
                 }
+                // `(*item).field = value` when the pointer is an interior
+                // word rather than a same-function alias
+                // (`rptr.py` `InteriorPtrRepr.rtype_setattr`,
+                // `jtransform.py` `rewrite_op_setinteriorfield`).
+                // A by-value struct store is the leaf copy above this
+                // function.
+                if tyref_by_value_struct_decl(
+                    dest_ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+                .is_none()
+                    && let Some(words) = self.item_interior_words(mir_bb, inner)?
+                {
+                    let field = FieldDescriptor::new(field_name, Some(owner_root))
+                        .with_owner_id(owner_id)
+                        .with_owner_declared_gc(owner_declared_gc)
+                        .with_base_is_deref(true)
+                        .with_host_index(host_index);
+                    self.push_item_interior_field_write(bb_id, &words, field, value, ty);
+                    return Ok(());
+                }
                 (
                     FieldDescriptor::new(field_name, Some(owner_root))
                         .with_owner_id(owner_id)
@@ -10384,6 +11800,29 @@ impl<'a> Lowering<'a> {
             stamp_cell_pointer(var, dest_ty, self.llbc);
         }
         value = self.coerce_signed_int_store(bb_id, &ty, Some(field.name.as_str()), value);
+
+        // `(*sub).field = value` through an exclusive container borrow.
+        // The word is still the item pointer
+        // (`InteriorPtrRepr.rtype_getattr`); the store is
+        // `setinteriorfield` on the parent array
+        // (`InteriorPtrRepr.rtype_setattr`), with `InteriorPtr.offsets`
+        // in the field name.
+        if tyref_by_value_struct_decl(
+            dest_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_none()
+            && let Some((path, words)) = self.container_alias_access(mir_bb, inner, &field.name)?
+        {
+            field.name = path.join(".");
+            field.base_is_deref = Some(true);
+            self.push_item_interior_field_write(bb_id, &words, field, value, ty);
+            return Ok(());
+        }
 
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
@@ -10707,10 +12146,17 @@ impl<'a> Lowering<'a> {
         place: Place,
         address: BorrowAddress,
         exclusive: bool,
+        copy_inlined_struct: bool,
     ) -> Result<Variable, LowerError> {
         let convert_harvested_mix_level = matches!(address, BorrowAddress::None) || !exclusive;
         let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
-        let v = self.resolve_place_as(mir_bb, place, false, convert_harvested_mix_level)?;
+        let v = self.resolve_place_as(
+            mir_bb,
+            place,
+            false,
+            convert_harvested_mix_level,
+            copy_inlined_struct,
+        )?;
         self.mark_place_address_of(mir_bb, address, before, &v);
         Ok(v)
     }
@@ -10763,23 +12209,41 @@ impl<'a> Lowering<'a> {
         if block.operations.len() <= before {
             return;
         }
-        if let Some(op) = block.operations.last_mut()
-            && op.result.as_ref() == Some(v)
-            && let OpKind::FieldRead { field, ty, .. } = &mut op.kind
-        {
-            field.taken_by_address = true;
-            // Annotator copies `FieldRead.ty` (`legacy_annotator` FieldRead
-            // arm). A value read of a tagged enum intern's `Ref`; the
-            // borrow's result `&Enum` is `Int`. Stamping the address
-            // kind here joins that borrow with a recursive `&Enum` Call
-            // dest. `owner_declared_gc = Some(false)` is the same raw
-            // owner `container_owner_declared_gc` records for an
-            // int-bank field off a raw-address Deref, so
-            // `jtransform.rewrite_op_getfield` emits `int_add`.
-            if matches!(address, BorrowAddress::RawEnumField) {
-                field.owner_declared_gc = Some(false);
-                *ty = ValueType::Int;
+        let Some(op) = block.operations.last_mut() else {
+            return;
+        };
+        if op.result.as_ref() != Some(v) {
+            return;
+        }
+        match &mut op.kind {
+            OpKind::FieldRead { field, ty, .. } => {
+                field.taken_by_address = true;
+                // Annotator copies `FieldRead.ty` (`legacy_annotator` FieldRead
+                // arm). A value read of a tagged enum intern's `Ref`; the
+                // borrow's result `&Enum` is `Int`. Stamping the address
+                // kind here joins that borrow with a recursive `&Enum` Call
+                // dest. `owner_declared_gc = Some(false)` is the same raw
+                // owner `container_owner_declared_gc` records for an
+                // int-bank field off a raw-address Deref, so
+                // `jtransform.rewrite_op_getfield` emits `int_add`.
+                if matches!(address, BorrowAddress::RawEnumField) {
+                    field.owner_declared_gc = Some(false);
+                    *ty = ValueType::Int;
+                }
             }
+            // Item pointer: `(*entry).key` is `getinteriorfield`
+            // (`InteriorPtrRepr.rtype_getattr`), not `getfield` of the
+            // `{ptr, index}` word. `rtype_direct_fieldptr` is defined for
+            // `PtrRepr`; the address-taking borrow still stamps
+            // `taken_by_address` on this read.
+            OpKind::InteriorFieldRead { field, item_ty, .. } => {
+                field.taken_by_address = true;
+                if matches!(address, BorrowAddress::RawEnumField) {
+                    field.owner_declared_gc = Some(false);
+                    *item_ty = ValueType::Int;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -10862,7 +12326,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         place: Place,
     ) -> Result<Variable, LowerError> {
-        self.resolve_place_as(mir_bb, place, false, true)
+        self.resolve_place_as(mir_bb, place, false, true, true)
     }
 
     /// [`Self::resolve_place`].  A projection whose value is a pair slice
@@ -10872,14 +12336,30 @@ impl<'a> Lowering<'a> {
     /// (`annlowlevel.py` `hlstr` / `cast_base_ptr_to_instance`); an
     /// exclusive / raw-mut address-taking borrow passes false so the
     /// FieldRead stays the last op [`Self::mark_place_address_of`] stamps.
+    ///
+    /// `copy_inlined_struct` asks for the leaf copy of an inlined struct
+    /// field. The copy runs only when the container is a `GcArray` ITEM
+    /// ([`Self::place_is_gcarray_item_inlined_struct`]): `heaptracker.py`
+    /// `all_interiorfielddescrs` refuses `array(struct(struct))`. A value
+    /// use and a shared `Rvalue::Ref` of that item field both pass it.
+    /// An exclusive borrow and `Rvalue::RawPtr` pass `false`: `&mut` /
+    /// `&raw` stay the address (`PtrRepr.rtype_getattr` `getsubstruct`,
+    /// [`Self::lower_inline_substruct_address`]). Copying an exclusive
+    /// borrow would drop a write through the referent.
     pub(in crate::front::mir) fn resolve_place_as(
         &mut self,
         mir_bb: usize,
         place: Place,
         pair_field: bool,
         convert_harvested_mix_level: bool,
+        copy_inlined_struct: bool,
     ) -> Result<Variable, LowerError> {
         let place_ty = clone_tyref(&place.ty);
+        // Decided once, before `place` is moved. The copy arm below and
+        // a shared `Rvalue::Ref` both use
+        // [`Self::place_is_gcarray_item_inlined_struct`].
+        let copy_item_struct =
+            copy_inlined_struct && self.place_is_gcarray_item_inlined_struct(&place);
         // A pair slice's `PtrMetadata` is its length word. A window's is
         // the same length word (`FatLen`). A fat `&dyn Trait` pair's is
         // the vtable word (`FatMeta`).
@@ -11203,7 +12683,7 @@ impl<'a> Lowering<'a> {
                 }
                 if let ProjectionElem::Tagged(v) = &elem
                     && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
-                    && let Some((owner_root, field_name, field_ty, owner_id, _host_index)) =
+                    && let Some((owner_root, field_name, field_ty, owner_id, host_index)) =
                         self.resolve_adt_field(&inner.ty, field_payload)
                 {
                     // Decl field / Charon Field `place.ty` stay the binder
@@ -11212,11 +12692,86 @@ impl<'a> Lowering<'a> {
                     // payload is `rffi.py` `CCHARP`, not `Ref(None)`.
                     let field_ty = tyref_subst_bound_typevar(&field_ty, &inner.ty, self.llbc);
                     let place_ty = tyref_subst_bound_typevar(&place_ty, &inner.ty, self.llbc);
+                    // Whether this read projects an enum variant's payload,
+                    // read off the container before a base resolve consumes
+                    // a clone of `inner`.
+                    let container_is_enum = tyref_is_enum_free(&inner.ty, self.llbc);
+                    // A closure env is identified from the type decl's
+                    // `src: Closure` origin, not from the `closure` name
+                    // leaf.
+                    let owner_is_closure_env = tyref_is_closure_env(&inner.ty, self.llbc);
+                    // `(*entry).key` copied out of the `GcArray` ITEM. The
+                    // value is the leaves (`heaptracker.py`
+                    // `all_interiorfielddescrs` refuses
+                    // `array(struct(struct))`), not one `getfield` of
+                    // `key`. [`Self::place_is_gcarray_item_inlined_struct`]
+                    // is that decision; a shared borrow passes
+                    // `copy_inlined_struct` only when it is true. A
+                    // further `.hash` does not take this arm: its field
+                    // is the leaf. A `ptr::add` interior alias bound the
+                    // dest to the unindexed pointer
+                    // (`alias_dest_to_arg0_inherit`); the leaves are
+                    // `getinteriorfield` of `(array, index)`
+                    // (`rptr.py` `InteriorPtrRepr.rtype_getitem`). A base
+                    // that is already that interior word resolves it.
+                    // This wins over [`Self::try_emit_interior_field_read`]:
+                    // one `getinteriorfield` of a multi-field struct is
+                    // `array(struct(struct))`.
+                    if copy_item_struct
+                        && let Some(nested) = tyref_by_value_struct_decl(
+                            &place_ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                    {
+                        let base =
+                            if let Some(item) = self.interior_alias_item_ptr(mir_bb, &inner)? {
+                                item
+                            } else {
+                                self.resolve_place(mir_bb, clone_place(&inner))?
+                            };
+                        let container_field =
+                            FieldDescriptor::new(field_name.clone(), Some(owner_root.clone()))
+                                .with_owner_id(owner_id)
+                                .with_owner_declared_gc(container_declared_gc(
+                                    &inner.ty,
+                                    self.llbc,
+                                    self.gc_struct_ids,
+                                    self.immutable_fields,
+                                    &self.raw_alloc_flavor_structs,
+                                ))
+                                .with_base_is_deref(true)
+                                .with_host_index(host_index);
+                        let container_ty = clone_tyref(&inner.ty);
+                        let instantiated = clone_tyref(&place_ty);
+                        // `base` contributes its `Field` offsets. This
+                        // projection peels `field_name` after that word.
+                        let mut container_path =
+                            interior_field_offset_names(&base).unwrap_or_default();
+                        container_path.push(field_name.clone());
+                        return Ok(self.emit_inlined_struct_value_read(
+                            mir_bb,
+                            &base,
+                            nested,
+                            &instantiated,
+                            &container_ty,
+                            field_payload,
+                            &container_field,
+                            &container_path,
+                        ));
+                    }
                     // InteriorPtr getattr is getinteriorfield
                     // (`InteriorPtrRepr.rtype_getattr`) before the
                     // transparent / Void folds below. Those folds alias a
                     // wrapper word or drop a ZST; they must not swallow
                     // `(*entries[i]).key` of a GcArray struct element.
+                    // Pointer-word casts live in
+                    // [`Self::try_emit_interior_field_read`]: harvested
+                    // OBJECTPTR first, then a `GCREF` / missed OBJECTPTR
+                    // word. One cast.
                     if let Some(res) = self.try_emit_interior_field_read(
                         mir_bb,
                         &inner,
@@ -11225,11 +12780,63 @@ impl<'a> Lowering<'a> {
                         &owner_id,
                         &field_ty,
                         &place_ty,
-                        tyref_is_enum_free(&inner.ty, self.llbc),
-                        tyref_is_closure_env(&inner.ty, self.llbc),
+                        container_is_enum,
+                        owner_is_closure_env,
                         convert_harvested_mix_level,
                     )? {
                         return Ok(res);
+                    }
+                    // Scalar `(*item).field` of a `GcArray` item pointer
+                    // that was not a same-function `ptr::add` alias.
+                    // `rptr.py` `InteriorPtrRepr.rtype_getattr` emits
+                    // `getinteriorfield`. A by-value struct field is the
+                    // leaf copy above (`all_interiorfielddescrs` refuses
+                    // `array(struct(struct))`).
+                    if tyref_by_value_struct_decl(
+                        &place_ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_none()
+                    {
+                        if let Some((path, words)) =
+                            self.container_alias_access(mir_bb, &inner, &field_name)?
+                        {
+                            let name = path.join(".");
+                            return Ok(self.emit_unpacked_item_field_read(
+                                mir_bb,
+                                &words,
+                                &owner_root,
+                                &name,
+                                owner_id,
+                                host_index,
+                                &field_ty,
+                                &place_ty,
+                                &inner.ty,
+                                container_is_enum,
+                                owner_is_closure_env,
+                                convert_harvested_mix_level,
+                            ));
+                        }
+                        if let Some(words) = self.item_interior_words(mir_bb, &inner)? {
+                            return Ok(self.emit_unpacked_item_field_read(
+                                mir_bb,
+                                &words,
+                                &owner_root,
+                                &field_name,
+                                owner_id,
+                                host_index,
+                                &field_ty,
+                                &place_ty,
+                                &inner.ty,
+                                container_is_enum,
+                                owner_is_closure_env,
+                                convert_harvested_mix_level,
+                            ));
+                        }
                     }
                     // `Option<&mut T>` of a GC handle is already the MutRef
                     // cell (`gc_mut_ref_input_stamp`). Some.`__pos_0` / `_0`
@@ -11512,7 +13119,19 @@ impl<'a> Lowering<'a> {
                         return Ok(res);
                     }
                     let inner_place = clone_place(&inner);
-                    let base = self.resolve_place(mir_bb, *inner)?;
+                    // A further projection is `getfield` of this leaf
+                    // (`PtrRepr.rtype_getattr`), not a by-value copy of
+                    // the container field and not the address of that
+                    // field. A `GcArray` ITEM is `(array, index)`
+                    // (`rptr.py` `InteriorPtrRepr.rtype_getattr`).
+                    // `getarraysubstruct` plus `direct_ptradd` is
+                    // `jtransform.py` `rewrite_op_direct_ptradd`, raw-only;
+                    // the interior address is not a Ref. Copying the
+                    // container (`emit_inlined_struct_value_read`) would
+                    // rebuild it, and
+                    // `scalar_replace_named_struct_aggregates` would
+                    // forward this leaf onto that fresh value.
+                    let base = self.resolve_place_as(mir_bb, *inner, false, true, false)?;
                     return self.emit_resolved_adt_field_read(
                         mir_bb,
                         base,
@@ -13234,6 +14853,21 @@ impl<'a> Lowering<'a> {
                                 self.struct_fields,
                             )
                             .is_some()
+                    }),
+                    // `FIELDTYPE = S._flds[name]` (`LLTypeMallocRemover.flatten`).
+                    // A by-value struct keeps its class identity on the
+                    // `setfield` so `flowin_op` `getsubstruct` can retarget
+                    // `prefix.rest` onto that stored value.
+                    by_value_struct: declared_ty.and_then(|ty| {
+                        tyref_by_value_struct_decl(
+                            ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                        .map(|nested| struct_copy_owner_keys(nested, self.tombstoned_leaves).0)
                     }),
                 }
             })
@@ -15291,6 +16925,48 @@ pub(in crate::front::mir) fn tyref_exact_layout_size(ty: &TyRef, llbc: &Llbc) ->
     None
 }
 
+/// Own byte size of a field's declared type.
+///
+/// `descr.py` `get_field_descr` takes `(offset, size)` from
+/// `symbolic.get_field_token` of the field lltype, then `get_type_flag`
+/// classifies that lltype. Padding between fields is not the size. A
+/// `fn` pointer, a thin `Box<T>`, or a thin reference or raw pointer to
+/// a sized `T` is one word by the Charon type kind. A nominal ADT uses
+/// the target layout size, including `TypeDecl::size_align_for_target`
+/// when field offsets are still unresolved. `None` is unknown.
+pub(in crate::front::mir) fn field_declared_type_size(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let word = crate::layout::target_word_size() as u64;
+    if type_node_is_fn_ptr(node, llbc) || type_node_is_thin_box(node, llbc) {
+        return Some(word);
+    }
+    // A fat `Box<T>` is not the generic `Box` template's layout, and it
+    // is not one word. Unknown fat boxes stay the fallback pointer.
+    if type_node_box_pointee(node, llbc).is_some() {
+        return None;
+    }
+    if let Some(size) = tyref_exact_layout_size(ty, llbc) {
+        return Some(size);
+    }
+    recorded_adt_size_when_offsets_unresolved(node, llbc)
+}
+
+/// Layout-table size of a nominal ADT whose field offsets did not
+/// resolve. `layout_for_target` refuses that decl; `size_align_for_target`
+/// still answers the two words. References, raw pointers, and `fn`
+/// pointers are not the pointee's size.
+fn recorded_adt_size_when_offsets_unresolved(node: &serde_json::Value, llbc: &Llbc) -> Option<u64> {
+    let obj = node.as_object()?;
+    if obj.contains_key("Ref") || obj.contains_key("RawPtr") || obj.contains_key("FnPtr") {
+        return None;
+    }
+    let def_id = obj.get("Adt")?.as_object()?.get("id")?.as_u64()?;
+    let target = std::env::var("TARGET").unwrap_or_default();
+    llbc.type_by_id(def_id)?
+        .size_align_for_target(llbc, &target)
+        .and_then(|(size, _)| size)
+}
+
 /// The fully-qualified host-callable path for a bank-crossing cast, or
 /// `None` when `src` and `dst` share a bank (a JIT no-op aliased to the
 /// operand) or the bank pair has no host cast callable.  A bank crossing
@@ -16153,13 +17829,22 @@ fn raw_nolength_array_struct_item(
 }
 
 /// `CArrayPtr(item)`, or `CCHARP` when the item is a byte (`lltype.Char`).
-/// An existing `Ptr(Array)` is already that shape and is kept.
+/// An existing `Ptr(Array)` whose `OF` is `item` is already that shape
+/// and is kept. An existing `Ptr(FixedSizeArray)` is `direct_arrayitems`
+/// (`_subarray._makeptr`). `ann_direct_ptradd` returns that pointer, and
+/// `rewrite_op_direct_ptradd` sizes `concretetype.TO.OF`.
 pub(crate) fn lltype_for_direct_ptradd_pointer(
     existing: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     item: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
     use crate::translator::rtyper::lltypesystem::rffi::{CArrayPtr, CCHARP};
+    if let Some(existing) = existing.as_ref()
+        && let LowLevelType::Ptr(ptr) = existing
+        && matches!(ptr.TO, PtrTarget::FixedSizeArray(_))
+    {
+        return existing.clone();
+    }
     if let Some(existing) = existing.as_ref()
         && is_raw_array_ptr(existing)
         && raw_array_ptr_item(existing).is_some_and(|of| of == item)

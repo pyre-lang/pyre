@@ -14139,29 +14139,25 @@ fn handler_debug_fatalerror(
         .collect();
     panic!("{}", String::from_utf8_lossy(&bytes));
 }
-/// blackhole.py `bhimpl_cast_ptr_to_int(a)`. The cast is identity
-/// (the tagging arithmetic lives at the erase site, never here).
-/// `ll_assert((i & 1) == 1)` is `rtyper/debug.py` `ll_assert` → genop
-/// `debug_assert` → `RPyAssert`. `warmspot.py` `prejit_optimizations`
-/// translates the JIT with `remove_asserts=True` /
-/// `really_remove_asserts=True`, and `translator/c/src/support.h`
-/// compiles `RPyAssert` out unless `RPY_ASSERT`. `jtransform.py`
-/// `rewrite_op_cast_ptr_to_int` keeps the opcode for GC pointers;
-/// `rtagged.py` `ll_unboxed_getclass` does `cast_ptr_to_int(instance) & 1`
-/// on even boxed objects. Nested `interpret_unresolved_inline_call`
-/// stands in for `bhimpl_inline_call_*`'s `cpu.bh_call_*` (native
-/// `_genop_same_as`); `ll_stringslice_startstop` and the tag test both
-/// CAST even GC pointers. `debug_assert!` is the `ll_assert` port.
+/// blackhole.py `bhimpl_cast_ptr_to_int(a)`:
+/// `i = lltype.cast_ptr_to_int(a)` then `ll_assert((i & 1) == 1)`.
+/// After translation that `lltype` call is a C cast (`funcgen.py`
+/// `OP_CAST_PTR_TO_INT`) and `ll_assert` is `debug_assert`
+/// (`rtyper/debug.py`). `warmspot.py` `prejit_optimizations` translates
+/// the JIT with `really_remove_asserts=True`, so
+/// `removenoops.remove_debug_assert` drops the check. The compiled
+/// opcode is `_genop_same_as` (`assembler.py` `genop_cast_ptr_to_int`).
+/// The result is identity on the pointer word, including an even GCREF
+/// (`direct_arrayitems` as `cast_ptr_to_int` + add).
 fn bhimpl_cast_ptr_to_int(a: i64) -> i64 {
-    debug_assert!((a & 1) == 1, "bhimpl_cast_ptr_to_int: not an odd int");
     a
 }
 
-/// blackhole.py `bhimpl_cast_int_to_ptr(i)`. Identity cast.
-/// Same `ll_assert` → `debug_assert` / `RPyAssert` as
-/// `bhimpl_cast_ptr_to_int`; the product profile compiles it out.
+/// blackhole.py `bhimpl_cast_int_to_ptr(i)`: `ll_assert` then
+/// `lltype.cast_int_to_ptr(llmemory.GCREF, i)`. Same
+/// `really_remove_asserts` / `_genop_same_as` identity as
+/// `bhimpl_cast_ptr_to_int`.
 fn bhimpl_cast_int_to_ptr(i: i64) -> i64 {
-    debug_assert!((i & 1) == 1, "bhimpl_cast_int_to_ptr: not an odd int");
     i
 }
 
