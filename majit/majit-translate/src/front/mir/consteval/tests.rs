@@ -1943,6 +1943,281 @@ fn trait_assoc_const_opaque_init_stays_residual() {
     );
 }
 
+fn usize_slice_ty() -> serde_json::Value {
+    serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]})
+}
+
+fn array_unsize_init_body(items: &[i64]) -> serde_json::Value {
+    let n = items.len();
+    let elem = usize_ty();
+    let array_ty = serde_json::json!({"Array": [elem.clone(), n, null]});
+    let array_ref_ty = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
+    let slice_ty = usize_slice_ty();
+    let consts: Vec<serde_json::Value> = items
+        .iter()
+        .map(|v| {
+            serde_json::json!({"Const": [
+                {"Integer": {"Unsigned": ["Usize", v.to_string()]}},
+                elem.clone()
+            ]})
+        })
+        .collect();
+    let local = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": null,
+            "span": span_json(),
+            "ty": ty
+        })
+    };
+    let assign = |dest: u64, dest_ty: &serde_json::Value, rvalue: serde_json::Value| {
+        serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [
+                {"kind": {"Local": dest}, "ty": dest_ty},
+                rvalue
+            ]}
+        })
+    };
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            local(0, &slice_ty),
+            local(1, &array_ref_ty),
+            local(2, &array_ref_ty),
+            local(3, &array_ref_ty),
+            local(6, &array_ty)
+        ]},
+        "body": [{
+            "statements": [
+                assign(6, &array_ty, serde_json::json!({
+                    "Aggregate": [{"Array": [elem, n, null]}, consts]
+                })),
+                assign(3, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {"kind": {"Local": 6}, "ty": array_ty},
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(2, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 3}, "ty": array_ref_ty},
+                                "Deref"
+                            ]},
+                            "ty": array_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(1, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 2}, "ty": array_ref_ty},
+                                "Deref"
+                            ]},
+                            "ty": array_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(0, &slice_ty, serde_json::json!({
+                    "UnaryOp": [
+                        {"Cast": {"Unsize": [slice_ty, {"Length": n}, []]}},
+                        {"Move": {"kind": {"Local": 1}, "ty": array_ref_ty}}
+                    ]
+                }))
+            ],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }})
+}
+
+fn eval_named_const_int_array_fixture(items: &[i64]) -> Option<Vec<i64>> {
+    let path = ["fixture", "<Impl>", "OFFSETS"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null, init_fun(1, &path, array_unsize_init_body(items))]),
+        serde_json::json!([
+            null,
+            named_const_global(1, &path, "", true, "NamedConst", 1)
+        ]),
+    );
+    let body = llbc
+        .fn_by_id(1)
+        .expect("init fun")
+        .unstructured()
+        .expect("init body");
+    super::eval_const_int_array(&llbc, &body, 0)
+}
+
+#[test]
+fn eval_const_int_array_unsize_of_array_aggregate_is_the_items() {
+    assert_eq!(
+        eval_named_const_int_array_fixture(&[0]),
+        Some(vec![0]),
+        "Aggregate Array [0] then Unsize through Deref reborrows is [0]"
+    );
+}
+
+#[test]
+fn eval_const_int_array_empty_array_unsize_is_empty() {
+    assert_eq!(
+        eval_named_const_int_array_fixture(&[]),
+        Some(Vec::<i64>::new()),
+        "Aggregate Array N=0 then Unsize is the empty item list"
+    );
+}
+
+fn trait_assoc_slice_is_empty_artifact(items: &[i64]) -> Llbc {
+    let slice_ty = usize_slice_ty();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let path = ["fixture", "<Impl>", "OFFSETS"];
+    let tref = serde_json::json!({
+        "kind": {
+            "TraitImpl": {
+                "id": 0,
+                "generics": empty_generics()
+            }
+        }
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_is_empty"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": bool_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": bool_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 1}, "ty": slice_ty},
+                            {"Use": [{"Const": [
+                                {"TraitConst": [tref, 0]},
+                                slice_ty
+                            ]}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": empty_generics()
+                            }},
+                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
+                        },
+                        "dest": {"kind": {"Local": 0}, "ty": bool_ty},
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let mut init = init_fun(1, &path, array_unsize_init_body(items));
+    init["signature"]["output"] = slice_ty.clone();
+    let is_empty = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["core", "slice", "<Impl>", "is_empty"], "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [slice_ty],
+            "output": bool_ty
+        },
+        "body": "Opaque"
+    });
+    let mut global = named_const_global(1, &path, "", true, "NamedConst", 1);
+    global["ty"] = slice_ty.clone();
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [reader, init, is_empty],
+            "global_decls": [null, global],
+            "trait_decls": [],
+            "trait_impls": [{
+                "def_id": 0,
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [slice_ty],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                },
+                "consts": [{"id": 1}]
+            }]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes())
+        .expect("trait-assoc slice is_empty fixture parses")
+}
+
+fn graph_calls_slice_is_empty(graph: &crate::model::FunctionGraph) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.iter().any(|s| s == "is_empty")
+            )
+        })
+    })
+}
+
+#[test]
+fn trait_assoc_const_usize_slice_is_empty_lowers() {
+    let llbc = trait_assoc_slice_is_empty_artifact(&[0]);
+    let graph = crate::test_support::lower_function(&llbc, "offsets_is_empty")
+        .expect("TraitConst &[usize] is_empty lowers");
+    assert!(
+        folded_uints(&graph).contains(&1),
+        "selected impl slice length is 1, got {graph:?}"
+    );
+    assert!(
+        !graph_calls_slice_is_empty(&graph),
+        "is_empty must use the pair length, got {graph:?}"
+    );
+}
+
+#[test]
+fn trait_assoc_const_empty_usize_slice_is_empty_lowers() {
+    let llbc = trait_assoc_slice_is_empty_artifact(&[]);
+    let graph = crate::test_support::lower_function(&llbc, "offsets_is_empty")
+        .expect("empty TraitConst &[usize] is_empty lowers");
+    assert!(
+        !graph_calls_slice_is_empty(&graph),
+        "empty associated slice is_empty must not residualize, got {graph:?}"
+    );
+}
+
 #[test]
 fn primitive_float_const_folds_infinity_and_f64_named_consts() {
     match primitive_float_const(&[

@@ -2752,14 +2752,15 @@ fn add_dest_struct_field_guard_classifies_uses() {
     };
     let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
     let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let body_of = |extra: Vec<serde_json::Value>| -> Unstructured {
+    let body_with = |n_locals: u64, extra: Vec<serde_json::Value>| -> Unstructured {
         let mut statements = vec![stmt(serde_json::json!({
             "Assign": [place_local(1), {"Use": [{"Const": null}, "No"]}]
         }))];
         statements.extend(extra);
+        let locals: Vec<_> = (0..n_locals).map(local).collect();
         let body_json = serde_json::json!({
             "span": span(),
-            "locals": {"arg_count": 0, "locals": [local(0), local(1), local(2)]},
+            "locals": {"arg_count": 0, "locals": locals},
             "body": [{
                 "statements": statements,
                 "terminator": {"kind": "Return"}
@@ -2767,6 +2768,7 @@ fn add_dest_struct_field_guard_classifies_uses() {
         });
         serde_json::from_value(body_json).expect("fixture Unstructured parses")
     };
+    let body_of = |extra: Vec<serde_json::Value>| -> Unstructured { body_with(3, extra) };
     let llbc = fixture_llbc();
     let accepts =
         |body: &Unstructured| super::struct_field_whole_entry_aliases(&llbc, body, 1).is_some();
@@ -2837,6 +2839,48 @@ fn add_dest_struct_field_guard_classifies_uses() {
     assert!(
         accepts(&address_word),
         "&(*dest).field of a copy scalar is a value read"
+    );
+
+    let reborrow = body_with(
+        4,
+        vec![
+            stmt(serde_json::json!({
+                "Assign": [place_local(2), {
+                    "Ref": {"place": deref_place(1), "kind": "Mut", "ptr_metadata": null}
+                }]
+            })),
+            stmt(serde_json::json!({
+                "Assign": [place_local(3), {
+                    "Ref": {
+                        "place": field_place_ty(2, 0, scalar_ty("Usize")),
+                        "kind": "Shared",
+                        "ptr_metadata": null
+                    }
+                }]
+            })),
+        ],
+    );
+    assert!(
+        accepts(&reborrow),
+        "whole-struct reborrow then identity-word field of reborrow dest"
+    );
+
+    let reborrow_escape = body_with(
+        4,
+        vec![
+            stmt(serde_json::json!({
+                "Assign": [place_local(2), {
+                    "Ref": {"place": deref_place(1), "kind": "Mut", "ptr_metadata": null}
+                }]
+            })),
+            stmt(serde_json::json!({
+                "Assign": [place_local(3), {"Use": [{"Read": place_local(2)}, "No"]}]
+            })),
+        ],
+    );
+    assert!(
+        !accepts(&reborrow_escape),
+        "whole-struct reborrow that then copies the pointer stays residual"
     );
 
     let address_typevar = body_of(vec![stmt(serde_json::json!({

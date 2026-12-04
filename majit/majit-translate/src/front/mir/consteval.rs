@@ -368,6 +368,23 @@ impl<'a> Lowering<'a> {
         const_fn_int_array_op(self.llbc, def_id)
     }
 
+    /// Integer items of a `NamedConst` whose init is `&[integer]`.
+    ///
+    /// `rgc.py copy_struct_item` reads that associated slice's `is_empty`
+    /// as the length; empty is a real value (`Some([])`), unlike
+    /// [`const_fn_int_array_op`] which drops empty arrays.
+    pub(in crate::front::mir) fn eval_named_const_int_array(
+        &self,
+        def_id: u64,
+    ) -> Option<Vec<i64>> {
+        let gd = self.llbc.global_by_id(def_id)?;
+        if gd.global_kind_str() != Some("NamedConst") {
+            return None;
+        }
+        let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
+        eval_const_int_array(self.llbc, &self.llbc.fn_by_id(init_id)?.unstructured()?, 0)
+    }
+
     pub(in crate::front::mir) fn static_addr_op(&self, segments: &[String]) -> Option<OpKind> {
         let full = segments.join("::");
         let stripped = strip_crate_prefix(&full);
@@ -2290,10 +2307,7 @@ pub(in crate::front::mir) fn eval_const_int_array(
         }
         match block.term_ref(llbc).ok()? {
             TermKind::Return => {
-                return match locals.get(&0)? {
-                    ArrVal::Arr(items) => Some(items.clone()),
-                    _ => None,
-                };
+                return arr_items_of(&locals, locals.get(&0)?).map(|items| items.to_vec());
             }
             TermKind::Goto { target } => bb = *target as usize,
             TermKind::Assert { assert, target, .. } => {
@@ -2390,15 +2404,28 @@ pub(in crate::front::mir) fn eval_arr_rvalue(
             }
             Some(ArrVal::Arr(vec![fill; n]))
         }
-        Rvalue::Ref { place, .. } => {
-            let PlaceKind::Local(n) = place.kind else {
+        Rvalue::Aggregate(kind, operands) if kind.get("Array").is_some() => {
+            if operands.len() > 4096 {
                 return None;
-            };
-            if matches!(locals.get(&n), Some(ArrVal::Arr(_))) {
-                Some(ArrVal::RefOf(n))
-            } else {
-                None
             }
+            let mut items = Vec::with_capacity(operands.len());
+            for op in operands {
+                items.push(arr_as_i64(&eval_arr_operand(llbc, locals, op)?)?);
+            }
+            Some(ArrVal::Arr(items))
+        }
+        Rvalue::Ref { place, .. } => {
+            let local = match &place.kind {
+                PlaceKind::Local(n) => *n,
+                PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                    let PlaceKind::Local(n) = inner.kind else {
+                        return None;
+                    };
+                    n
+                }
+                _ => return None,
+            };
+            Some(ArrVal::RefOf(arr_backing_local(locals, local)?))
         }
         Rvalue::UnaryOp(kind, op) => {
             if operator_name(kind) == Some("Cast")
@@ -2444,6 +2471,16 @@ pub(in crate::front::mir) fn eval_arr_operand(
         )),
         Operand::Copy(place) | Operand::Move(place) => match &place.kind {
             PlaceKind::Local(n) => locals.get(n).cloned(),
+            PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                let PlaceKind::Local(n) = inner.kind else {
+                    return None;
+                };
+                match locals.get(&n) {
+                    Some(ArrVal::RefOf(m) | ArrVal::SliceOf(m)) => locals.get(m).cloned(),
+                    Some(other) => Some(other.clone()),
+                    None => None,
+                }
+            }
             PlaceKind::Projection(inner, elem) => {
                 let PlaceKind::Local(n) = inner.kind else {
                     return None;
@@ -2505,6 +2542,28 @@ pub(in crate::front::mir) fn arr_as_i64(val: &ArrVal) -> Option<i64> {
     match val {
         ArrVal::Lit(ConstLit::Int(n)) => Some(*n),
         ArrVal::Lit(ConstLit::UInt(n)) => i64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn arr_backing_local(locals: &std::collections::HashMap<u64, ArrVal>, local: u64) -> Option<u64> {
+    match locals.get(&local)? {
+        ArrVal::Arr(_) => Some(local),
+        ArrVal::RefOf(n) | ArrVal::SliceOf(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn arr_items_of<'a>(
+    locals: &'a std::collections::HashMap<u64, ArrVal>,
+    val: &'a ArrVal,
+) -> Option<&'a [i64]> {
+    match val {
+        ArrVal::Arr(items) => Some(items),
+        ArrVal::SliceOf(n) | ArrVal::RefOf(n) => match locals.get(n)? {
+            ArrVal::Arr(items) => Some(items),
+            _ => None,
+        },
         _ => None,
     }
 }

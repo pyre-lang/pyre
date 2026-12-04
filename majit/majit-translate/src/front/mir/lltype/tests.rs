@@ -1542,6 +1542,33 @@ fn str_family_dict_key_newtype_constructs_as_str() {
         matches!(tyref_to_value_type(&wrapper, &bytes_llbc), ValueType::Str),
         "BytesKey(ptr) is the inner STR, not a nominal instance"
     );
+    let str_gc = super::harvest_declared_gc_facts(&str_llbc).gc_struct_ids();
+    let bytes_gc = super::harvest_declared_gc_facts(&bytes_llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    assert!(
+        super::tyref_by_value_struct_decl(
+            &wrapper,
+            &str_llbc,
+            no_tombstoned_leaves(),
+            &str_gc,
+            &raw_alloc,
+            None
+        )
+        .is_none(),
+        "StrKey(ptr) is Ptr(STR), not an inlined STRUCT"
+    );
+    assert!(
+        super::tyref_by_value_struct_decl(
+            &wrapper,
+            &bytes_llbc,
+            no_tombstoned_leaves(),
+            &bytes_gc,
+            &raw_alloc,
+            None
+        )
+        .is_none(),
+        "BytesKey(ptr) is Ptr(STR), not an inlined STRUCT"
+    );
 
     let wrap_str =
         crate::test_support::lower_function(&str_llbc, "wrap_str_key").expect("lower StrKey wrap");
@@ -22637,8 +22664,8 @@ fn option_gc_mut_ref_none_is_mut_ref_cell_null() {
     }
 }
 
-/// `Option<&mut *mut Payload>` is a remaining-pointer slot address
-/// (`rdict.py` `ll_get` / `llmemory.py` `GCREF`). An early `?`
+/// `Option<&mut *mut Payload>` is a remaining-pointer interior
+/// (`rdict.py` `ll_get` / `rptr.py` `InteriorPtrRepr`). An early `?`
 /// (`from_residual` Aggregate `None`) and a later `Some(&mut field)`
 /// share one nullable SomePtr (`annrpython.py`
 /// `RPythonAnnotator.mergeinputargs` / `unionof` of `s_None` with the
@@ -22907,11 +22934,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
     with_fixture_lowering(&llbc, |lowering| {
         let cast = lowering.option_niche_null_cast(&option_ty);
         assert!(
-            matches!(
-                &cast,
-                Some((root, ValueType::Ref(Some(r)))) if root == "GCREF" && r == "GCREF"
-            ),
-            "None of Option<&mut *mut Payload> is GCREF, got {cast:?}"
+            cast.is_none(),
+            "None of Option<&mut *mut Payload> is classdef-less null_mut, got {cast:?}"
         );
     });
     let residual_root = super::dont_look_inside_return_class_root(
@@ -22925,8 +22949,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
     );
     assert_eq!(
         residual_root.as_deref(),
-        Some("GCREF"),
-        "residual intern of remaining-pointer Mut Option is the GCREF slot, got {residual_root:?}"
+        None,
+        "residual intern of remaining-pointer Mut Option is InteriorPtr parent, got {residual_root:?}"
     );
     assert_eq!(
         super::dont_look_inside_return_token(
@@ -22938,8 +22962,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
             None,
         )
         .as_deref(),
-        Some("gcref"),
-        "residual token of remaining-pointer Mut Option is gcref"
+        Some("ref"),
+        "residual token of remaining-pointer Mut Option is ref"
     );
     assert!(
         super::dont_look_inside_return_can_be_none(
@@ -22988,36 +23012,19 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
     };
     let (_from_graph, from_dump, from_nulls, from_null_muts, from_roots) =
         graph_ops("from_residual");
-    let (slot_graph, slot_dump, slot_nulls, _slot_null_muts, slot_roots) = graph_ops("get_slot");
+    let (_slot_graph, slot_dump, slot_nulls, _slot_null_muts, slot_roots) = graph_ops("get_slot");
     assert_eq!(
         slot_nulls, 0,
         "get_slot must not emit ConstRefNull; roots={slot_roots:?} dump={slot_dump}"
     );
     assert!(
-        slot_roots.iter().any(|root| root == "GCREF"),
-        "get_slot None/Some share GCREF, got {slot_roots:?} dump={slot_dump}"
+        slot_roots.iter().all(|root| root != "GCREF"),
+        "get_slot must not recast onto GCREF, got {slot_roots:?} dump={slot_dump}"
     );
     assert!(
         slot_roots.iter().all(|root| !root.starts_with("MutRef<")),
         "get_slot must not recast onto MutRef, got {slot_roots:?} dump={slot_dump}"
     );
-    let taken = slot_graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. }
-                    if field.name == "value" && field.taken_by_address
-            )
-        })
-        .count();
-    assert!(
-        taken >= 1,
-        "get_slot Some is taken_by_address FieldRead of value; dump={slot_dump}"
-    );
-
     let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
         .unwrap_or_else(|e| panic!("semantic program: {e:?}"));
     let (owner_key, owner_fields) = program
@@ -23053,8 +23060,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
         .unwrap_or_else(|| panic!("specialized from_residual missing; names={names:?}"));
     assert_eq!(
         spec_fn.return_class_root.as_deref(),
-        Some("GCREF"),
-        "specialized from_residual residual intern is GCREF, got {:?}",
+        None,
+        "specialized from_residual residual intern is InteriorPtr parent, got {:?}",
         spec_fn.return_class_root
     );
     let spec_graph = spec_fn.graph();
@@ -23088,8 +23095,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
         spec_fn.return_type, spec_fn.return_class_root
     );
     assert!(
-        spec_null_muts >= 1 && spec_roots.iter().any(|root| root == "GCREF"),
-        "specialized from_residual None is null_mut + GCREF; roots={spec_roots:?} return_type={:?} return_class_root={:?} template_nulls={from_nulls} template_roots={from_roots:?} spec={spec_dump} template={from_dump}",
+        spec_null_muts >= 1 && spec_roots.iter().all(|root| root != "GCREF"),
+        "specialized from_residual None is classdef-less null_mut; roots={spec_roots:?} return_type={:?} return_class_root={:?} template_nulls={from_nulls} template_roots={from_roots:?} spec={spec_dump} template={from_dump}",
         spec_fn.return_type,
         spec_fn.return_class_root
     );
@@ -23130,12 +23137,21 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
         .and_then(|block| block.inputargs.first())
         .cloned()
         .expect("get_slot return block has its result variable");
-    assert!(
+    let slot_intern = |s: Option<&SomeValue>| {
         matches!(
-            getter_return.annotation.borrow().as_deref(),
+            s,
             Some(SomeValue::Ptr(_))
-        ),
-        "legacy get_slot return is one SomePtr slot, got {:?}; dump={slot_dump}",
+                | Some(SomeValue::InteriorPtr(_))
+                | Some(SomeValue::Instance(_))
+        ) && !matches!(
+            s,
+            Some(SomeValue::Instance(inst))
+                if inst.classdef.as_ref().is_some_and(|cd| cd.borrow().name.contains("MutRef"))
+        )
+    };
+    assert!(
+        slot_intern(getter_return.annotation.borrow().as_deref()),
+        "legacy get_slot return is SomePtr/SomeInteriorPtr/SomeInstance of the parent, got {:?}; dump={slot_dump}",
         getter_return.annotation.borrow()
     );
     let registry = CallRegistry::new(ann.bookkeeper.clone());
@@ -23174,8 +23190,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
     let ret_var = lifted.graph.borrow().getreturnvar();
     let ret_s = ann.binding(&ret_var);
     assert!(
-        matches!(&ret_s, SomeValue::Ptr(_)),
-        "return is one SomePtr slot, got {ret_s:?}; residual_root={residual_root:?} spec_roots={spec_roots:?} dump={slot_dump} spec={spec_dump}"
+        slot_intern(Some(&ret_s)),
+        "return is SomePtr/SomeInteriorPtr/SomeInstance of the parent, got {ret_s:?}; residual_root={residual_root:?} spec_roots={spec_roots:?} dump={slot_dump} spec={spec_dump}"
     );
 }
 
@@ -23259,12 +23275,603 @@ fn remaining_pointer_slot_intern_is_mut_raw_ptr_only() {
     );
 }
 
-/// A residual `&mut *mut T` argument is the slot address. Both a field
-/// borrow (`&mut owner.value`) and the remaining-pointer `get_slot`
-/// result intern `SomePtr` (`annrpython.py` `RPythonAnnotator.mergeinputargs`
+/// Array leftover of remaining-pointer `Option<&mut *mut Payload>`
+/// (`entries[i].value`): None is `lltype.nullptr` of
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
+/// `InteriorPtr` so both arms are `SomeInteriorPtr`. Instance leftover
+/// (`Owner.value`) stays classdef-less `null_mut`
+/// (`option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell`).
+#[test]
+fn option_remaining_pointer_array_leftover_none_is_interior_ptr() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let span = window_span();
+    let payload_adt = adt_node(0);
+    let entry_adt = adt_node(1);
+    let payload_raw = serde_json::json!({"RawPtr": [payload_adt.clone(), "Mut"]});
+    let mut_payload = serde_json::json!({"Ref": ["Erased", payload_raw.clone(), "Mut"]});
+    let option_ty = option_adt_node(2, mut_payload.clone());
+    let entry_mut = serde_json::json!({"Ref": ["Erased", entry_adt.clone(), "Mut"]});
+    let flag_ty = interior_i64();
+    let (_unwind, ret) = window_unwind_and_return_blocks();
+    let layout = |size: u64| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"transparent": false}
+            }
+        }])
+    };
+    let mut payload_decl = type_decl_struct(0, &["fixture", "Payload"], vec![]);
+    payload_decl["layout"] = layout(0);
+    payload_decl["item_meta"]["is_local"] = serde_json::json!(true);
+    let mut entry_decl = type_decl_struct(
+        1,
+        &["Entry"],
+        vec![serde_json::json!({
+            "name": "value",
+            "ty": payload_raw.clone(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    entry_decl["layout"] = layout(8);
+    entry_decl["item_meta"]["is_local"] = serde_json::json!(true);
+
+    let option_place = window_place(serde_json::json!({"Local": 0}), &option_ty);
+    let flag_place = window_place(serde_json::json!({"Local": 1}), &flag_ty);
+    let field_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                window_place(serde_json::json!({"Local": 2}), &entry_mut),
+                "Deref"
+            ]}, "ty": entry_adt},
+            {"Field": [null, 0]}
+        ]},
+        "ty": payload_raw
+    });
+    let field_ref_place = window_place(serde_json::json!({"Local": 3}), &mut_payload);
+    let none_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_payload.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            0,
+            null
+        ]},
+        []
+    ]});
+    let some_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_payload.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            1,
+            null
+        ]},
+        [{"Read": field_ref_place.clone()}]
+    ]});
+    let get_slot = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "get_slot"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [flag_ty.clone(), entry_mut.clone()],
+            "output": option_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &option_ty),
+                window_local(1, &flag_ty),
+                window_local(2, &entry_mut),
+                window_local(3, &mut_payload)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": flag_place.clone()},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [
+                                [{"Scalar": {"Signed": ["I64", "0"]}}, 1],
+                                [{"Scalar": {"Signed": ["I64", "1"]}}, 2]
+                            ],
+                            2
+                        ]}
+                    }}}
+                },
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [option_place.clone(), none_aggregate]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+                },
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                field_ref_place,
+                                {"Ref": {
+                                    "place": field_place,
+                                    "kind": "Mut",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [option_place, some_aggregate]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [payload_decl, entry_decl, option_enum(2)],
+            "fun_decls": [get_slot],
+            "global_decls": [],
+            "trait_decls": handle_trait_decls(),
+            "trait_impls": [gctype_impl_for_adt(0)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+    let option_ty: TyRef = serde_json::from_value(option_ty.clone()).unwrap();
+    assert!(
+        super::tyref_option_remaining_pointer_slot(&option_ty, &llbc),
+        "Option<&mut *mut Payload> is a remaining-pointer slot"
+    );
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .unwrap_or_else(|e| panic!("semantic program: {e:?}"));
+    let stamped = program
+        .functions
+        .iter()
+        .find(|f| f.name == "get_slot")
+        .expect("get_slot is present");
+    let getter_graph = stamped.graph().clone();
+    let dump = getter_graph.dump();
+    let null_muts = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target, .. } if target.to_string() == "core::ptr::null_mut"
+            )
+        })
+        .count();
+    let cast_int_to_ptr = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if {
+                let s = target.to_string();
+                s.contains("cast_int_to_ptr")
+            })
+        })
+        .count();
+    assert_eq!(
+        null_muts, 0,
+        "array leftover None is not classdef-less null_mut; cast_int_to_ptr={cast_int_to_ptr} dump={dump}"
+    );
+    assert!(
+        cast_int_to_ptr >= 1,
+        "array leftover None is lltype.nullptr of InteriorPtrRepr.lowleveltype; dump={dump}"
+    );
+    let dest_interior = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } if target.to_string().contains("cast_int_to_ptr") => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
+    assert!(
+        dest_interior,
+        "None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+    );
+}
+
+/// `RDict::get_mut` is generic `Option<&mut V>` in the callee body (`V`
+/// is a TypeVar, not a RawPtr spelling). The Some arm is
+/// `&mut entries[i].value` reborrowed with `TwoPhaseMut`. lookup-`?`
+/// writes `FromResidual::from_residual` into local 0 (`option.rs`
+/// `from_residual`); the residual argument is a different field and
+/// must not hide the Some leftover. None is `lltype.nullptr` of
+/// `InteriorPtrRepr.lowleveltype` (`ann_cast_int_to_ptr`), dest stamped
+/// `InteriorPtr`. The return merge of that stamp with the Some
+/// `getitem` is `RPythonAnnotator.mergeinputargs`.
+#[test]
+fn option_remaining_pointer_array_leftover_question_mark_none_is_interior_ptr() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let span = window_span();
+    let payload_adt = adt_node(0);
+    let entry_adt = adt_node(1);
+    let payload_raw = serde_json::json!({"RawPtr": [payload_adt.clone(), "Mut"]});
+    let mut_payload = serde_json::json!({"Ref": ["Erased", payload_raw.clone(), "Mut"]});
+    let t_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut_t = serde_json::json!({"Ref": ["Erased", t_var.clone(), "Mut"]});
+    let option_ty = option_adt_node(2, mut_t.clone());
+    let entry_mut = serde_json::json!({"Ref": ["Erased", entry_adt.clone(), "Mut"]});
+    let flag_ty = interior_i64();
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let layout = |size: u64| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"transparent": false}
+            }
+        }])
+    };
+    let mut payload_decl = type_decl_struct(0, &["fixture", "Payload"], vec![]);
+    payload_decl["layout"] = layout(0);
+    payload_decl["item_meta"]["is_local"] = serde_json::json!(true);
+    let i64_field = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "ty": flag_ty.clone(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })
+    };
+    let mut entry_decl = type_decl_struct(
+        1,
+        &["Entry"],
+        vec![
+            i64_field("key"),
+            i64_field("f_valid"),
+            serde_json::json!({
+                "name": "value",
+                "ty": payload_raw.clone(),
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+            }),
+            i64_field("f_hash"),
+        ],
+    );
+    entry_decl["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 32,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8, 16, 24]}],
+            "repr": {"transparent": false}
+        }
+    }]);
+    entry_decl["item_meta"]["is_local"] = serde_json::json!(true);
+
+    let option_t = option_adt_node(2, t_var.clone());
+    let option_place = window_place(serde_json::json!({"Local": 0}), &option_ty);
+    let residual_dest = window_place(serde_json::json!({"Local": 0}), &option_t);
+    let flag_place = window_place(serde_json::json!({"Local": 1}), &flag_ty);
+    let residual_place = window_place(serde_json::json!({"Local": 3}), &flag_ty);
+    // Residual of `?` is a different field (`ControlFlow` payload). It
+    // must not join the Some leftover (`entries[i].value`, index 2).
+    let residual_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                window_place(serde_json::json!({"Local": 2}), &entry_mut),
+                "Deref"
+            ]}, "ty": entry_adt},
+            {"Field": [null, 0]}
+        ]},
+        "ty": flag_ty.clone()
+    });
+    let field_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                window_place(serde_json::json!({"Local": 2}), &entry_mut),
+                "Deref"
+            ]}, "ty": entry_adt},
+            {"Field": [null, 2]}
+        ]},
+        "ty": payload_raw.clone()
+    });
+    let field_ref_place = window_place(serde_json::json!({"Local": 4}), &mut_payload);
+    let reborrow_place = serde_json::json!({
+        "kind": {"Projection": [
+            field_ref_place.clone(),
+            "Deref"
+        ]},
+        "ty": payload_raw
+    });
+    let two_phase_place = window_place(serde_json::json!({"Local": 5}), &mut_payload);
+    let residual_none = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [t_var.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            0,
+            null
+        ]},
+        []
+    ]});
+    let none_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_t.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            0,
+            null
+        ]},
+        []
+    ]});
+    let some_aggregate = serde_json::json!({"Aggregate": [
+        {"Adt": [
+            {"id": 2, "generics": {
+                "regions": [],
+                "types": [mut_t.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }, "builtin": null},
+            1,
+            null
+        ]},
+        [{"Read": two_phase_place.clone()}]
+    ]});
+    let from_residual = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["fixture", "from_residual"], true),
+        "generics": {
+            "regions": [],
+            "types": [{"index": 0, "name": "T"}],
+            "const_generics": [],
+            "trait_clauses": []
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [flag_ty.clone()],
+            "output": option_t.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &option_t),
+                window_local(1, &flag_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [residual_dest, residual_none]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let get_slot = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "get_slot"], true),
+        "generics": {
+            "regions": [],
+            "types": [{"index": 0, "name": "V"}],
+            "const_generics": [],
+            "trait_clauses": []
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [flag_ty.clone(), entry_mut.clone()],
+            "output": option_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &option_ty),
+                window_local(1, &flag_ty),
+                window_local(2, &entry_mut),
+                window_local(3, &flag_ty),
+                window_local(4, &mut_payload),
+                window_local(5, &mut_payload)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            residual_place.clone(),
+                            {"Use": [{"Read": residual_field.clone()}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": flag_place.clone()},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [
+                                [{"Scalar": {"Signed": ["I64", "0"]}}, 1],
+                                [{"Scalar": {"Signed": ["I64", "1"]}}, 2]
+                            ],
+                            3
+                        ]}
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": {
+                                    "regions": [],
+                                    "types": [mut_t.clone()],
+                                    "const_generics": [],
+                                    "trait_refs": []
+                                }
+                            }},
+                            "args": [{"Read": residual_place}]
+                        },
+                        "dest": option_place.clone(),
+                        "target": 5,
+                        "on_unwind": 4
+                    }}}
+                },
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [option_place.clone(), none_aggregate]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 5}}}
+                },
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                field_ref_place,
+                                {"Ref": {
+                                    "place": field_place,
+                                    "kind": "Mut",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                two_phase_place.clone(),
+                                {"Ref": {
+                                    "place": reborrow_place,
+                                    "kind": "TwoPhaseMut",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [option_place, some_aggregate]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Goto": {"target": 5}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [payload_decl, entry_decl, option_enum(2)],
+            "fun_decls": [get_slot, from_residual],
+            "global_decls": [],
+            "trait_decls": handle_trait_decls(),
+            "trait_impls": [gctype_impl_for_adt(0)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+    let option_ty: TyRef = serde_json::from_value(option_ty.clone()).unwrap();
+    assert!(
+        super::tyref_option_mut_ref(&option_ty, &llbc),
+        "generic Option<&mut V> is a mut-ref leftover slot"
+    );
+    assert!(
+        !super::tyref_option_remaining_pointer_slot(&option_ty, &llbc),
+        "generic Option<&mut V> has no RawPtr pointee spelling"
+    );
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .unwrap_or_else(|e| panic!("semantic program: {e:?}"));
+    let stamped = program
+        .functions
+        .iter()
+        .find(|f| f.name == "get_slot")
+        .expect("get_slot is present");
+    let getter_graph = stamped.graph().clone();
+    let dump = getter_graph.dump();
+    let null_muts = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target, .. } if target.to_string() == "core::ptr::null_mut"
+            )
+        })
+        .count();
+    let cast_int_to_ptr = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. } if {
+                let s = target.to_string();
+                s.contains("cast_int_to_ptr")
+            })
+        })
+        .count();
+    assert_eq!(
+        null_muts, 0,
+        "lookup-? array leftover None is not classdef-less null_mut; cast_int_to_ptr={cast_int_to_ptr} dump={dump}"
+    );
+    assert!(
+        cast_int_to_ptr >= 1,
+        "lookup-? array leftover None is lltype.nullptr of InteriorPtrRepr.lowleveltype; dump={dump}"
+    );
+    let dest_interior = getter_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } if target.to_string().contains("cast_int_to_ptr") => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .any(|v| matches!(v.concretetype(), Some(LowLevelType::InteriorPtr(_))));
+    assert!(
+        dest_interior,
+        "lookup-? None dest is stamped InteriorPtr so both arms are SomeInteriorPtr; dump={dump}"
+    );
+}
+
+/// A residual `&mut *mut T` argument is the parent interior
+/// (`rptr.py` `InteriorPtrRepr`). Both a field borrow (`&mut owner.value`)
+/// and the remaining-pointer `get_slot` result intern `SomePtr` /
+/// `SomeInteriorPtr` / `SomeInstance` of the parent
+/// (`annrpython.py` `RPythonAnnotator.mergeinputargs`
 /// / `description.py` `FunctionDesc.pycall`; `rclass.py` `InstanceRepr` /
 /// `llannotation.py` `lltype_to_annotation`). A write through that
-/// address is `setfield` of the owner field, not a MutRef copy.
+/// leftover is `setfield_gc` of the owner field, not a MutRef copy
+/// and not `raw_store`.
 #[test]
 fn remaining_pointer_residual_mut_arg_unifies_field_borrow_and_get_slot() {
     use crate::annotator::annrpython::RPythonAnnotator;
@@ -23641,37 +24248,21 @@ fn remaining_pointer_residual_mut_arg_unifies_field_borrow_and_get_slot() {
     };
     let field_arg = residual_arg(&field_graph, &field_dump);
     let get_arg = residual_arg(&get_graph, &get_dump);
-    let field_gcref = field_graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .any(|op| {
-            crate::model::cast_instance_root(&op.kind) == Some("GCREF")
-                && op.result.as_ref() == Some(&field_arg)
-        })
-        || field_graph
+    assert!(
+        field_graph
             .blocks
             .iter()
             .flat_map(|block| block.operations.iter())
-            .any(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldRead { field, .. }
-                        if field.name == "value" && field.taken_by_address
-                ) && op.result.as_ref() == Some(&field_arg)
-            });
-    assert!(
-        field_gcref,
-        "from_field residual arg is GCREF recast or taken_by_address value; dump={field_dump}"
+            .all(|op| crate::model::cast_instance_root(&op.kind) != Some("GCREF")),
+        "from_field remaining-pointer leftover is InteriorPtr, not GCREF; dump={field_dump}"
     );
-    let get_gcref = get_graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .any(|op| crate::model::cast_instance_root(&op.kind) == Some("GCREF"));
     assert!(
-        get_gcref,
-        "from_get remaining-pointer get_slot intern is GCREF; dump={get_dump}"
+        get_graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .all(|op| crate::model::cast_instance_root(&op.kind) != Some("GCREF")),
+        "from_get remaining-pointer leftover is InteriorPtr, not GCREF; dump={get_dump}"
     );
     assert!(
         field_graph
@@ -23704,22 +24295,24 @@ fn remaining_pointer_residual_mut_arg_unifies_field_borrow_and_get_slot() {
                             .owner_root
                             .as_deref()
                             .is_some_and(|root| root.contains("SlotOwner"))
+            ) || matches!(
+                &op.kind,
+                OpKind::InteriorFieldWrite { field, .. } if field.name == "value"
             )
         });
-    let deref_write = write_graph
+    let has_raw_store = write_graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .any(|op| matches!(op.kind, OpKind::RawStore { .. }));
+    let deref_write_call = write_graph
         .blocks
         .iter()
         .flat_map(|block| block.operations.iter())
         .any(|op| match &op.kind {
-            // A thin pointer to a declared-GC struct is a `'r'` word,
-            // which `rewrite_op_raw_store` refuses; the store through the
-            // returned slot is setattr-on-pointer for the rtyper.
-            OpKind::StoreThroughPtr { raw: None, .. } => true,
             OpKind::Call { target, .. } => {
                 let name = target.to_string();
-                name.contains("deref_write")
-                    || name.contains("raw_store")
-                    || name.contains("setfield")
+                name.contains("deref_write") || name.contains("raw_store")
             }
             _ => false,
         });
@@ -23738,8 +24331,8 @@ fn remaining_pointer_residual_mut_arg_unifies_field_borrow_and_get_slot() {
             )
         });
     assert!(
-        (writes_owner || deref_write) && !writes_mut_ref,
-        "write through get_slot reaches SlotOwner.value; owner={writes_owner} deref={deref_write} mutref={writes_mut_ref} dump={write_dump}"
+        writes_owner && !has_raw_store && !deref_write_call && !writes_mut_ref,
+        "write through get_slot is FieldWrite of SlotOwner.value or InteriorFieldWrite of value; owner={writes_owner} raw={has_raw_store} deref_call={deref_write_call} mutref={writes_mut_ref} dump={write_dump}"
     );
 
     let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
@@ -23793,13 +24386,25 @@ fn remaining_pointer_residual_mut_arg_unifies_field_borrow_and_get_slot() {
     );
     let field_s = field_arg.annotation.borrow().clone();
     let get_s = get_arg.annotation.borrow().clone();
+    let slot_intern = |s: Option<&SomeValue>| {
+        matches!(
+            s,
+            Some(SomeValue::Ptr(_))
+                | Some(SomeValue::InteriorPtr(_))
+                | Some(SomeValue::Instance(_))
+        ) && !matches!(
+            s,
+            Some(SomeValue::Instance(inst))
+                if inst.classdef.as_ref().is_some_and(|cd| cd.borrow().name.contains("MutRef"))
+        )
+    };
     assert!(
-        matches!(field_s.as_deref(), Some(SomeValue::Ptr(_))),
-        "from_field residual arg intern is SomePtr, got {field_s:?}; dump={field_dump}"
+        slot_intern(field_s.as_deref()),
+        "from_field residual arg intern is SomePtr/SomeInteriorPtr/SomeInstance of the parent, got {field_s:?}; dump={field_dump}"
     );
     assert!(
-        matches!(get_s.as_deref(), Some(SomeValue::Ptr(_))),
-        "from_get residual arg intern is SomePtr, got {get_s:?}; dump={get_dump}"
+        slot_intern(get_s.as_deref()),
+        "from_get residual arg intern is SomePtr/SomeInteriorPtr/SomeInstance of the parent, got {get_s:?}; dump={get_dump}"
     );
 }
 

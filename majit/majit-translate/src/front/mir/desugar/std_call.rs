@@ -12,6 +12,30 @@ fn is_source_write_barrier_name_path(path: &str) -> bool {
     leaf == "type_write_barrier" || leaf == "list_write_barrier"
 }
 
+/// `majit_gc::gc_write_barrier_from_array` is the host spelling of
+/// `incminimark.py` `write_barrier_from_array`. `rgc.py` `copy_struct_item`
+/// has no source call; `framework.py` `transform_generic_set` inserts it
+/// on `setinteriorfield`. The interpreter copies that call into the
+/// Rust body; looking inside must drop it so the backend rewrite puts
+/// `COND_CALL_GC_WB_ARRAY` on the interior store.
+///
+/// Match the full host path `NONCOLLECTING_GC_OPS` lists
+/// (`framework.rs` `NONCOLLECTING_GC_OPS`), not the leaf: a leaf match
+/// would also drop `try_gc_write_barrier_from_array`, which stays
+/// residual (`jtransform.rs` `is_gc_write_barrier_path`).
+fn is_gc_write_barrier_from_array_name_path(path: &str) -> bool {
+    const HOST: &str = "majit_gc::gc_write_barrier_from_array";
+    let path = path.strip_prefix("__majit_call_target_").unwrap_or(path);
+    if path == HOST {
+        return true;
+    }
+    if let Some((head, leaf)) = path.rsplit_once("::") {
+        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+        return format!("{head}::{leaf}") == HOST;
+    }
+    false
+}
+
 /// Static class of a local an atomic `load` / `store` arm cares about
 /// (`rptr.py InteriorPtrRepr`). Indexed by MIR local.
 #[derive(Clone, Debug)]
@@ -636,6 +660,20 @@ impl<'a> Lowering<'a> {
         self.llbc
             .fn_by_id(*id)
             .is_some_and(|fd| is_source_write_barrier_name_path(fd.item_meta.name_path_str()))
+    }
+
+    /// Two-arg `majit_gc::gc_write_barrier_from_array` (`rgc.py`
+    /// `copy_struct_item` / `framework.py` `transform_generic_set`).
+    pub(in crate::front::mir) fn is_source_write_barrier_from_array_call(
+        &self,
+        reg: &RegularCall,
+    ) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc.fn_by_id(*id).is_some_and(|fd| {
+            is_gc_write_barrier_from_array_name_path(fd.item_meta.name_path_str())
+        })
     }
 
     /// Address-taken `[T; N]` field whose result is `var`.
