@@ -27,17 +27,48 @@ use crate::annotator::annrpython::apply_renaming;
 use crate::annotator::bookkeeper::Bookkeeper;
 use crate::annotator::description::DescEntry;
 use crate::annotator::model::{
-    SomeInstance, SomeInteger, SomeNone, SomeObjectTrait, SomePtr, SomeTypeOf, SomeValue, s_uint,
-    r#typeof,
+    SomeBool, SomeInstance, SomeInteger, SomeNone, SomeObjectTrait, SomePtr, SomeTypeOf, SomeValue,
+    s_none, s_uint, r#typeof,
 };
 use crate::codewriter::annotation_state::{somevalue_to_valuetype, valuetype_to_someshell};
-use crate::flowspace::model::{ConstValue, HostObject, Variable};
-use crate::model::{CallTarget, FunctionGraph, Link, LinkArg, OpKind, ValueType, VecFieldPart};
+use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
+use crate::model::{
+    CallTarget, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, ValueType, VecFieldPart,
+};
 use crate::translator::rtyper::error::TyperError;
 
 enum Incoming {
     Flat(ValueType),
     Annotation(Rc<SomeValue>),
+}
+
+/// Annotator-owned record of which exits `flowin` followed
+/// (`annrpython.py` `links_followed`). Per-block exit-index bitmap;
+/// a block missing from `annotated` was never processed.
+#[derive(Clone, Debug)]
+pub struct LinksFollowed {
+    annotated: Vec<bool>,
+    followed: Vec<Vec<bool>>,
+}
+
+impl LinksFollowed {
+    fn new(n: usize) -> Self {
+        Self {
+            annotated: vec![false; n],
+            followed: vec![Vec::new(); n],
+        }
+    }
+
+    fn record_followed(&mut self, idx: usize, indices: &[usize], n_exits: usize) {
+        if self.followed[idx].len() < n_exits {
+            self.followed[idx].resize(n_exits, false);
+        }
+        for &ei in indices {
+            if ei < self.followed[idx].len() {
+                self.followed[idx][ei] = true;
+            }
+        }
+    }
 }
 
 /// Run annotation propagation to fixpoint, writing each binding
@@ -51,22 +82,25 @@ enum Incoming {
 /// `ValueType` discriminator read via `read_binding` (tests) or
 /// `somevalue_to_valuetype(&var.annotation.borrow())`
 /// (production).
-pub fn annotate(graph: &FunctionGraph) {
-    annotate_with_bookkeeper(graph, None);
+pub fn annotate(graph: &FunctionGraph) -> LinksFollowed {
+    annotate_with_bookkeeper(graph, None)
 }
 
 /// Like [`annotate`], attaching a classed `SomeInstance` when a declared
 /// `Ref(Some(root))` resolves through the per-translation bookkeeper
 /// (`bookkeeper.py getuniqueclassdef`). `rclass.py getgcflavor` reads
 /// `_alloc_flavor_` off that classdef.
-pub fn annotate_with_bookkeeper(graph: &FunctionGraph, bookkeeper: Option<&Rc<Bookkeeper>>) {
-    annotate_inner(graph, bookkeeper).unwrap_or_else(|e| panic!("{e}"));
+pub fn annotate_with_bookkeeper(
+    graph: &FunctionGraph,
+    bookkeeper: Option<&Rc<Bookkeeper>>,
+) -> LinksFollowed {
+    annotate_inner(graph, bookkeeper).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn annotate_inner(
     graph: &FunctionGraph,
     bookkeeper: Option<&Rc<Bookkeeper>>,
-) -> Result<(), TyperError> {
+) -> Result<LinksFollowed, TyperError> {
     complete_pending_blocks(graph, bookkeeper).map_err(|e| {
         let text = e.to_string();
         if text.contains("UnionError:") {
@@ -80,7 +114,7 @@ fn annotate_inner(
 fn complete_pending_blocks(
     graph: &FunctionGraph,
     bookkeeper: Option<&Rc<Bookkeeper>>,
-) -> Result<(), TyperError> {
+) -> Result<LinksFollowed, TyperError> {
     // RPython parity: `annrpython.py:RPythonAnnotator.complete()`
     // (`annrpython.py typeof([v_last_exc_value])`) writes
     // exceptblock annotations only when a `follow_raise_link` actually
@@ -120,7 +154,7 @@ fn complete_pending_blocks(
     let n = graph.blocks.len();
     let mut pending: VecDeque<usize> = VecDeque::new();
     let mut in_pending = vec![false; n];
-    let mut annotated = vec![false; n];
+    let mut links_followed = LinksFollowed::new(n);
 
     let start = graph.startblock.0;
     pending.push_back(start);
@@ -138,7 +172,7 @@ fn complete_pending_blocks(
 
     while let Some(idx) = pending.pop_front() {
         in_pending[idx] = false;
-        annotated[idx] = true;
+        links_followed.annotated[idx] = true;
 
         let block = &graph.blocks[idx];
         // Propagate annotations through ops in this block
@@ -155,8 +189,9 @@ fn complete_pending_blocks(
                     }
                     _ => infer_op_type(&op.kind),
                 };
-                // `SomeObject.hint` returns `self` (unaryop.py). `same_as`
-                // keeps PBC / Bool; a `SomeInteger` operand goes through
+                // `SomeObject.hint` returns `self` (unaryop.py), including
+                // `SomeNone`. `same_as` keeps PBC / Bool / None; a
+                // `SomeInteger` operand goes through
                 // `integer_annotation_incoming` so a signedness-changing
                 // `result_ty` is `r_uint` / `intmask` rather than identity
                 // (`bind_array_view_len_in_block` still plants `same_as`
@@ -177,7 +212,10 @@ fn complete_pending_blocks(
                     Some(rc)
                         if matches!(
                             rc.as_ref(),
-                            SomeValue::PBC(_) | SomeValue::Integer(_) | SomeValue::Bool(_)
+                            SomeValue::PBC(_)
+                                | SomeValue::Integer(_)
+                                | SomeValue::Bool(_)
+                                | SomeValue::None_(_)
                         ) =>
                     {
                         Incoming::Annotation(rc)
@@ -188,7 +226,9 @@ fn complete_pending_blocks(
                         .or_else(|| fn_ptr_annotation_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| raw_ptr_annotation_incoming(result, &op.kind))
                         .or_else(|| type_someobject_incoming(&op.kind))
-                        .or_else(|| option_payload_const_none_incoming(result, &op.kind))
+                        .or_else(|| jit_merge_point_none_incoming(&op.kind))
+                        .or_else(|| bool_and_none_compare_incoming(&op.kind))
+                        .or_else(|| option_payload_const_none_incoming(&op.kind))
                         .or_else(|| integer_annotation_incoming(&op.kind, bookkeeper))
                         .or_else(|| binop_integer_incoming(&op.kind))
                         .unwrap_or(Incoming::Flat(inferred)),
@@ -207,7 +247,13 @@ fn complete_pending_blocks(
         // `follow_link` / `mergeinputargs` which iterate
         // `for link in block.exits` and union each `link.args[i]`
         // annotation into `link.target.inputargs[i]`.
-        for link in &block.exits {
+        // `annrpython.py flowin` keeps `link.exitcase == s_exitswitch.const`
+        // only when the switch is constant, so a marker `s_None` /
+        // `SomeNone.bool_behavior` False never annotates the Some arm.
+        let follow = constant_matching_exit_indices(&block.exitswitch, &block.exits);
+        links_followed.record_followed(idx, &follow, block.exits.len());
+        for ei in follow {
+            let link = &graph.blocks[idx].exits[ei];
             let target = link.target.0;
             let link_changed = if link_is_raise_like(link) {
                 follow_raise_link(graph, link, bookkeeper, &mut owned_bk)?
@@ -217,13 +263,178 @@ fn complete_pending_blocks(
             enqueue_pending(
                 &mut pending,
                 &mut in_pending,
-                &annotated,
+                &links_followed.annotated,
                 target,
                 link_changed,
             );
         }
     }
-    Ok(())
+    Ok(links_followed)
+}
+
+/// `transform.py transform_dead_code` after annotation: drop exits
+/// `flowin` did not follow (`annrpython.py` `links_followed`), then
+/// `exitswitch = None` when one exit remains. Newly unreachable
+/// blocks lose their ops and exits (`cutoff_alwaysraising_block` when
+/// no exit survives). Surviving exits are installed first; cutoff
+/// then prepends the error link to those survivors.
+pub(crate) fn transform_dead_code_after_annotate(
+    graph: &mut FunctionGraph,
+    followed: &mut LinksFollowed,
+    bookkeeper: &Rc<Bookkeeper>,
+) {
+    let live_before = crate::translator::rtyper::legacy_resolve::live_block_flags(graph);
+    let n = graph.blocks.len();
+    for idx in 0..n {
+        if idx >= followed.annotated.len() || !followed.annotated[idx] {
+            continue;
+        }
+        let n_exits = graph.blocks[idx].exits.len();
+        let remaining: Vec<Link> = {
+            let bits = &followed.followed[idx];
+            graph.blocks[idx]
+                .exits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| bits.get(*i).copied().unwrap_or(false))
+                .map(|(_, link)| link.clone())
+                .collect()
+        };
+        if remaining.len() == n_exits {
+            continue;
+        }
+        let canraise = graph.blocks[idx].canraise();
+        let cutoff_needed = remaining.is_empty()
+            || (canraise && remaining.first().is_some_and(|l| l.exitcase.is_some()));
+        let block_id = graph.blocks[idx].id;
+        graph.recloseblock(block_id, remaining);
+        if cutoff_needed {
+            cutoff_alwaysraising_block_legacy(graph, idx, followed, bookkeeper);
+        }
+        if graph.blocks[idx].exits.len() == 1 {
+            graph.blocks[idx].exitswitch = None;
+            graph.blocks[idx].exits[0].exitcase = None;
+            graph.blocks[idx].exits[0].llexitcase = None;
+        }
+    }
+    let live_after = crate::translator::rtyper::legacy_resolve::live_block_flags(graph);
+    for i in 0..graph.blocks.len() {
+        if live_before[i] && !live_after[i] {
+            let block = &mut graph.blocks[i];
+            block.dead = true;
+            block.operations.clear();
+            block.exits.clear();
+            block.exitswitch = None;
+        }
+    }
+}
+
+fn cutoff_alwaysraising_block_legacy(
+    graph: &mut FunctionGraph,
+    idx: usize,
+    followed: &mut LinksFollowed,
+    bookkeeper: &Rc<Bookkeeper>,
+) {
+    let n = graph.blocks[idx]
+        .operations
+        .iter()
+        .position(|op| {
+            op.result
+                .as_ref()
+                .is_some_and(|v| v.annotation.borrow().is_none())
+        })
+        .unwrap_or(graph.blocks[idx].operations.len());
+    // `transform.py cutoff_alwaysraising_block`: annotated ops are a
+    // prefix and unannotated ops the remaining suffix.
+    assert!(
+        n < graph.blocks[idx].operations.len(),
+        "cutoff_alwaysraising_block: no failing op in {}",
+        graph.name
+    );
+    assert!(
+        graph.blocks[idx].operations[..n].iter().all(|op| {
+            op.result
+                .as_ref()
+                .is_some_and(|v| v.annotation.borrow().is_some())
+        }),
+        "cutoff_alwaysraising_block: annotated operations form a prefix"
+    );
+    assert!(
+        graph.blocks[idx].operations[n + 1..].iter().all(|op| {
+            op.result
+                .as_ref()
+                .is_none_or(|v| v.annotation.borrow().is_none())
+        }),
+        "cutoff_alwaysraising_block: unannotated operations form a suffix"
+    );
+    graph.blocks[idx].operations.truncate(n + 1);
+    if let Some(result) = graph.blocks[idx].operations[n].result.as_ref() {
+        *result.annotation.borrow_mut() =
+            Some(Rc::new(crate::annotator::model::s_impossible_value()));
+    }
+    let errlink = assertionerror_errlink(graph);
+    let rest = std::mem::take(&mut graph.blocks[idx].exits);
+    let mut new_exits = Vec::with_capacity(rest.len() + 1);
+    new_exits.push(errlink);
+    new_exits.extend(rest);
+    let block_id = graph.blocks[idx].id;
+    graph.recloseblock(block_id, new_exits);
+    if idx < followed.followed.len() {
+        followed.followed[idx] = vec![true; graph.blocks[idx].exits.len()];
+        followed.annotated[idx] = true;
+    }
+
+    // `transform.py cutoff_alwaysraising_block`: bind exceptblock
+    // `etype`/`evalue` to `SomeTypeOf([evalue])` and
+    // `SomeInstance(bookkeeper.getuniqueclassdef(Exception))`.
+    let exceptblock = graph.exceptblock;
+    let etype = graph.blocks[exceptblock.0].inputargs[0].clone();
+    let evalue = graph.blocks[exceptblock.0].inputargs[1].clone();
+    let evalue_rc = Rc::new(evalue.clone());
+    let s_type = r#typeof(std::slice::from_ref(&evalue_rc));
+    merge_binding(
+        &etype,
+        Incoming::Annotation(Rc::new(s_type)),
+        Some(bookkeeper),
+    )
+    .expect("cutoff_alwaysraising_block: bind exceptblock etype");
+    let exc_class = crate::flowspace::model::HOST_ENV
+        .lookup_builtin("Exception")
+        .expect("HOST_ENV missing builtin Exception");
+    let exc_classdef = bookkeeper
+        .getuniqueclassdef(&exc_class)
+        .expect("cutoff_alwaysraising_block: getuniqueclassdef(Exception)");
+    let s_value = SomeValue::Instance(SomeInstance::new(
+        Some(exc_classdef),
+        false,
+        Default::default(),
+    ));
+    merge_binding(
+        &evalue,
+        Incoming::Annotation(Rc::new(s_value)),
+        Some(bookkeeper),
+    )
+    .expect("cutoff_alwaysraising_block: bind exceptblock evalue");
+    let assert_err = crate::flowspace::model::HOST_ENV
+        .lookup_builtin("AssertionError")
+        .expect("HOST_ENV missing builtin AssertionError");
+    bookkeeper
+        .getuniqueclassdef(&assert_err)
+        .expect("cutoff_alwaysraising_block: getuniqueclassdef(AssertionError)");
+}
+
+fn assertionerror_errlink(graph: &FunctionGraph) -> Link {
+    // `transform.py cutoff_alwaysraising_block`:
+    // `getattr(graph, 'func', None)`.
+    let func_repr = graph.funcobj_identity.as_deref().unwrap_or("None");
+    let msg = format!("Call to {func_repr} should have raised an exception");
+    let etype = LinkArg::from(ConstValue::builtin("AssertionError"));
+    let cls = crate::flowspace::model::HOST_ENV
+        .lookup_builtin("AssertionError")
+        .expect("HOST_ENV missing builtin AssertionError");
+    let instance = HostObject::new_instance(cls, vec![ConstValue::byte_str(msg)]);
+    let evalue = LinkArg::from(ConstValue::HostObject(instance));
+    Link::new_mixed(vec![etype, evalue], graph.exceptblock, None)
 }
 
 /// `schedulependingblock`: de-duplicated FIFO of block indices. Push
@@ -257,6 +468,10 @@ fn read_binding(var: &Variable) -> ValueType {
                 // Register-kind prediction only: `getFrozenPBCRepr` →
                 // `SingleFrozenPBCRepr` (`lowleveltype = Void`). The
                 // annotation cell is still `SomePBC`, not BOTTOM.
+                ValueType::Void
+            } else if matches!(s.as_ref(), SomeValue::None_(_)) {
+                // `SomeNone.rtyper_makerepr` is `NoneRepr` (`rnone.py`);
+                // `NoneRepr.lowleveltype` is `Void`.
                 ValueType::Void
             } else if is_str_family_shell(s.as_ref()) {
                 // `somevalue_to_valuetype(SomeString)` is already `Str`.
@@ -378,6 +593,177 @@ fn declared_ref_valuetype(ty: ValueType, bookkeeper: Option<&Rc<Bookkeeper>>) ->
 
 fn link_is_raise_like(link: &Link) -> bool {
     link.last_exception.is_some() && link.last_exc_value.is_some()
+}
+
+/// `ExtEnterLeaveMarker.compute_result_annotation` (`rlib/jit.py`) is
+/// `s_None`. Bound methods are registered per driver
+/// (`JitDriver._make_extregistryentries`); a `jit_merge_point` name on
+/// an unregistered receiver is not a marker.
+fn jit_merge_point_none_incoming(kind: &OpKind) -> Option<Incoming> {
+    let OpKind::Call { target, .. } = kind else {
+        return None;
+    };
+    matches!(
+        crate::codewriter::jtransform::jit_marker_key_from_target(
+            target,
+            &crate::codewriter::jtransform::default_jitdriver_receiver_roots(),
+        ),
+        Some(crate::codewriter::jtransform::JitMarkerKey::JitMergePoint)
+    )
+    .then_some(Incoming::Annotation(Rc::new(s_none())))
+}
+
+fn operand_is_s_none(var: &Variable) -> bool {
+    matches!(read_binding_some(var).as_deref(), Some(SomeValue::None_(_)))
+}
+
+fn constant_somebool(value: bool) -> SomeValue {
+    let mut s = SomeBool::new();
+    s.base.const_box = Some(Constant::new(ConstValue::Bool(value)));
+    SomeValue::Bool(s)
+}
+
+fn constant_bool_incoming(value: bool) -> Incoming {
+    Incoming::Annotation(Rc::new(constant_somebool(value)))
+}
+
+/// `unaryop.py SomeNone.bool_behavior` / `rnone.py NoneRepr.rtype_bool`
+/// is `Constant(False)`; `rtype_is_None` of `none_repr` is
+/// `Constant(True)`. `binaryop.py is__default` is constant only when
+/// both operand annotations are constants, then
+/// `r.const = obj1.const is obj2.const`. `rbool.py BoolRepr.rtype_bool`
+/// is identity on a `SomeBool`.
+fn bool_and_none_compare_incoming(kind: &OpKind) -> Option<Incoming> {
+    match kind {
+        OpKind::UnaryOp { op, operand, .. }
+            if matches!(
+                op.as_str(),
+                "bool" | "ptr_nonzero" | "int_is_true" | "ptr_iszero" | "int_is_zero"
+            ) && operand_is_s_none(operand) =>
+        {
+            let none_is_zero = matches!(op.as_str(), "ptr_iszero" | "int_is_zero");
+            Some(constant_bool_incoming(none_is_zero))
+        }
+        OpKind::UnaryOp { op, operand, .. } if op == "bool" => {
+            let sv = read_binding_some(operand)?;
+            if sv.is_immutable_constant()
+                && let Some(c) = sv.const_()
+                && let Some(truthy) = c.truthy()
+            {
+                return Some(constant_bool_incoming(truthy));
+            }
+            matches!(sv.as_ref(), SomeValue::Bool(_)).then_some(Incoming::Annotation(sv))
+        }
+        OpKind::BinOp { op, lhs, rhs, .. } if op == "is_" => {
+            let s1 = read_binding_some(lhs)?;
+            let s2 = read_binding_some(rhs)?;
+            if s1.is_constant() && s2.is_constant() {
+                let c1 = s1.const_()?;
+                let c2 = s2.const_()?;
+                if let Some(same) = identity_is_fold(c1, c2) {
+                    return Some(constant_bool_incoming(same));
+                }
+            }
+            None
+        }
+        OpKind::FieldRead { field, base, .. }
+            if field.name == "__discriminant" && operand_is_s_none(base) =>
+        {
+            Some(constant_int_incoming(0))
+        }
+        _ => None,
+    }
+}
+
+/// `binaryop.py is__default` computes `s_obj1.const is s_obj2.const`
+/// for any two constants. `ConstValue` does not record object identity
+/// for ints or strings, so the fold is skipped for those; both `None`,
+/// exactly one `None` against a non-None constant, and both
+/// `HostObject` constants remain decidable.
+fn identity_is_fold(c1: &ConstValue, c2: &ConstValue) -> Option<bool> {
+    match (c1, c2) {
+        (ConstValue::None, ConstValue::None) => Some(true),
+        (ConstValue::None, _) | (_, ConstValue::None) => Some(false),
+        (ConstValue::HostObject(a), ConstValue::HostObject(b)) => Some(a == b),
+        _ => None,
+    }
+}
+
+fn constant_int_incoming(n: i64) -> Incoming {
+    let mut s = SomeInteger::new(n >= 0, false);
+    s.base.const_box = Some(Constant::new(ConstValue::Int(n)));
+    Incoming::Annotation(Rc::new(SomeValue::Integer(s)))
+}
+
+fn exitswitch_constant(exitswitch: &Option<ExitSwitch>) -> Option<ConstValue> {
+    let ExitSwitch::Value(v) = exitswitch.as_ref()? else {
+        return None;
+    };
+    let ann = read_binding_some(v)?;
+    if !ann.is_constant() {
+        return None;
+    }
+    ann.const_().cloned()
+}
+
+fn switch_link_is_default(link: &Link) -> bool {
+    match &link.exitcase {
+        Some(ExitCase::Const(v)) if v.string_eq("default") => true,
+        _ => link
+            .llexitcase
+            .as_ref()
+            .is_some_and(|v| v.string_eq("default")),
+    }
+}
+
+fn is_boolean_switch(exits: &[Link]) -> bool {
+    exits.len() == 2
+        && matches!(&exits[0].exitcase, Some(ExitCase::Bool(false)))
+        && matches!(&exits[1].exitcase, Some(ExitCase::Bool(true)))
+}
+
+fn link_matches_switch_constant(link: &Link, c: &ConstValue) -> bool {
+    if link.llexitcase.as_ref().is_some_and(|ll| ll.python_eq(c)) {
+        return true;
+    }
+    match &link.exitcase {
+        Some(ExitCase::Bool(b)) => ConstValue::Bool(*b).python_eq(c),
+        Some(ExitCase::Const(v)) => v.python_eq(c),
+        _ => false,
+    }
+}
+
+/// `annrpython.py flowin`: when `block.exitswitch` is a constant, keep
+/// `link.exitcase == s_exitswitch.const` (plus raise-like links). A
+/// non-boolean switch whose constant matches no case still takes the
+/// last `'default'` arm.
+fn constant_matching_exit_indices(exitswitch: &Option<ExitSwitch>, exits: &[Link]) -> Vec<usize> {
+    let Some(c) = exitswitch_constant(exitswitch) else {
+        return (0..exits.len()).collect();
+    };
+    let mut taken = Vec::new();
+    let mut saw_data = false;
+    for (i, link) in exits.iter().enumerate() {
+        if link_is_raise_like(link) {
+            taken.push(i);
+            continue;
+        }
+        if link_matches_switch_constant(link, &c) {
+            taken.push(i);
+            saw_data = true;
+        }
+    }
+    if saw_data {
+        return taken;
+    }
+    if !is_boolean_switch(exits)
+        && let Some(last) = exits.len().checked_sub(1)
+        && switch_link_is_default(&exits[last])
+        && !taken.contains(&last)
+    {
+        taken.push(last);
+    }
+    taken
 }
 
 /// `annrpython.py follow_link` / `follow_raise_link` `renaming`:
@@ -611,7 +997,12 @@ fn incoming_from_link_arg(src: &LinkArg, bookkeeper: Option<&Rc<Bookkeeper>>) ->
         LinkArg::Const(c) if matches!(c.value, ConstValue::ByteStr(_) | ConstValue::UniStr(_)) => {
             str_const_incoming(&c.value, bookkeeper)
         }
-        LinkArg::Const(c) if matches!(c.value, ConstValue::Int(_) | ConstValue::UInt(_)) => {
+        LinkArg::Const(c)
+            if matches!(
+                c.value,
+                ConstValue::Int(_) | ConstValue::UInt(_) | ConstValue::Bool(_)
+            ) =>
+        {
             integer_const_incoming(&c.value, bookkeeper)
         }
         LinkArg::Const(c) => Incoming::Flat(const_value_type(&c.value)),
@@ -627,12 +1018,17 @@ fn integer_const_incoming(value: &ConstValue, bookkeeper: Option<&Rc<Bookkeeper>
     {
         return Incoming::Annotation(Rc::new(sv));
     }
-    let shell = match value {
-        ConstValue::Int(n) => SomeInteger::new(*n >= 0, false),
-        ConstValue::UInt(_) => SomeInteger::new(false, true),
-        _ => return Incoming::Flat(const_value_type(value)),
-    };
-    Incoming::Annotation(Rc::new(SomeValue::Integer(shell)))
+    match value {
+        ConstValue::Int(n) => Incoming::Annotation(Rc::new(SomeValue::Integer(SomeInteger::new(
+            *n >= 0,
+            false,
+        )))),
+        ConstValue::UInt(_) => {
+            Incoming::Annotation(Rc::new(SomeValue::Integer(SomeInteger::new(false, true))))
+        }
+        ConstValue::Bool(b) => constant_bool_incoming(*b),
+        _ => Incoming::Flat(const_value_type(value)),
+    }
 }
 
 /// `unaryop.py` `SomeObject.len` / `SomeString.len` and `SomeChar.ord`
@@ -647,6 +1043,7 @@ fn integer_annotation_incoming(
     match kind {
         OpKind::ConstInt(n) => Some(integer_const_incoming(&ConstValue::Int(*n), bookkeeper)),
         OpKind::ConstUInt(n) => Some(integer_const_incoming(&ConstValue::UInt(*n), bookkeeper)),
+        OpKind::ConstBool(b) => Some(integer_const_incoming(&ConstValue::Bool(*b), bookkeeper)),
         OpKind::ArrayLen { .. } | OpKind::VableArrayLen { .. } => {
             Some(nonneg_signed_integer_incoming())
         }
@@ -1600,21 +1997,10 @@ fn store_annotation_union(
     }
 }
 
-/// `result_exc.rs materialize_call_arg_constant` emits
-/// `(OpKind::ConstNone, ConcreteType::GcRef)` for Option-payload `None`.
-/// `emit_unit` / `AggregateShape::Void` keep `concretetype` Void — that
-/// path stays `infer_op_type` Void (`rnone.py` `NoneRepr`, empty-return).
-fn option_payload_const_none_incoming(result: &Variable, kind: &OpKind) -> Option<Incoming> {
-    if !matches!(kind, OpKind::ConstNone) {
-        return None;
-    }
-    if FunctionGraph::concretetype_of(result) == crate::model::ConcreteType::GcRef {
-        Some(Incoming::Annotation(Rc::new(SomeValue::None_(
-            SomeNone::new(),
-        ))))
-    } else {
-        None
-    }
+/// `bookkeeper.immutablevalue(None)` is `s_None` (`SomeNone()`), including
+/// `FunctionGraph::push_const_none` (`Constant(None)`, `NoneRepr`).
+fn option_payload_const_none_incoming(kind: &OpKind) -> Option<Incoming> {
+    matches!(kind, OpKind::ConstNone).then_some(Incoming::Annotation(Rc::new(s_none())))
 }
 
 fn is_str_family_shell(sv: &SomeValue) -> bool {
@@ -3257,15 +3643,12 @@ mod tests {
     #[test]
     fn synthetic_void_return_carries_void_concretetype() {
         // `set_return(_, None)` wires `LinkArg::Const(Constant(None,
-        // concretetype=Void))` per `flowcontext.py RETURN_VALUE` +
-        // `:1232-1236`.  At the annotation layer, `Constant(None)`
-        // projects to `Ref` (pyre's nearest mapping for upstream's
-        // `SomeNone` — see `const_value_type`).  The rtyping-layer
-        // projection at [`super::legacy_resolve::link_arg_concrete_type`]
-        // then honours the construction-site `concretetype=Void` to
-        // materialise `Void` on the returnblock inputarg, matching
-        // `pairtype(Repr, NoneRepr).convert_from_to → inputconst(Void, None)`
-        // (`rpython/rtyper/rnone.py`).
+        // concretetype=Void))` (`flowcontext.py RETURN_VALUE`).
+        // `bookkeeper.immutablevalue(None)` is `s_None`; `NoneRepr.lowleveltype`
+        // is Void (`rnone.py`). The rtyping-layer projection at
+        // [`super::legacy_resolve::link_arg_concrete_type`] honours the
+        // construction-site `concretetype=Void` (`pairtype(Repr, NoneRepr)
+        // .convert_from_to` → `inputconst(Void, None)`).
         use super::super::legacy_resolve;
         let mut graph = FunctionGraph::new("void_return");
         let entry = graph.startblock;
@@ -3275,8 +3658,8 @@ mod tests {
         let ret_var = graph.block(graph.returnblock).inputargs[0].clone();
         assert_eq!(
             read_binding(&ret_var),
-            ValueType::Ref(None),
-            "annotation-layer projection of Constant(None) follows SomeNone → Ref",
+            ValueType::Void,
+            "annotation-layer SomeNone is NoneRepr Void",
         );
 
         legacy_resolve::resolve_types(&graph, &std::collections::HashSet::new());
@@ -3756,6 +4139,419 @@ mod tests {
             read_binding(&unit),
             ValueType::Void,
             "unit ConstNone stays Void (NoneRepr)"
+        );
+    }
+
+    #[test]
+    fn jit_merge_point_none_bool_switch_does_not_union_loop_phi() {
+        // `ExtEnterLeaveMarker.compute_result_annotation` is `s_None`.
+        // `SomeNone.bool_behavior` is constant False; `annrpython.py flowin`
+        // keeps that exit. The Some arm's continue must not mix ConstNone
+        // into the unsigned loop phi (`Unsigned ∪ Ref(None)`).
+        use crate::model::{ExitCase, ExitSwitch, Link};
+
+        let mut graph = FunctionGraph::new("marker_none_bool_switch");
+        let entry = graph.startblock;
+        let acc = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&acc, crate::model::ConcreteType::Signed);
+        graph.push_inputarg_var(entry, acc);
+        let none_body = graph.create_block();
+        let some_arm = graph.create_block();
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let disc = graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: opt,
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(disc));
+        let none_link =
+            Link::from_variables(&graph, vec![], none_body, Some(ExitCase::Bool(false)))
+                .with_llexitcase_from_exitcase();
+        let some_link = Link::from_variables(&graph, vec![], some_arm, Some(ExitCase::Bool(true)))
+            .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![none_link, some_link]);
+        graph.set_goto_mixed(
+            none_body,
+            entry,
+            vec![LinkArg::Const(Constant::new(ConstValue::Int(1)))],
+        );
+        graph.set_goto_mixed(
+            some_arm,
+            entry,
+            vec![LinkArg::Const(Constant::new(ConstValue::None))],
+        );
+
+        annotate_inner(&graph, None).expect(
+            "marker s_None / bool False must drop the Some-arm continue before the loop phi",
+        );
+        let phi = &graph.block(entry).inputargs[0];
+        assert!(
+            is_integer_family_flat(&read_binding(phi))
+                || matches!(
+                    read_binding_some(phi).as_deref(),
+                    Some(SomeValue::Integer(_))
+                ),
+            "loop phi stays integer-family, got {:?}",
+            read_binding_some(phi)
+        );
+        assert!(
+            graph.block(some_arm).inputargs.iter().all(|v| {
+                v.annotation.borrow().is_none() || matches!(read_binding(v), ValueType::Unknown)
+            }),
+            "Some arm must stay unannotated after the constant-False prune"
+        );
+    }
+
+    #[test]
+    fn jit_merge_point_is_none_is_constant_true() {
+        // `rnone.py rtype_is_None` of `none_repr` is `Constant(True)`.
+        // `push_niche_is_some` is `is_(opt, None)`; after peel the
+        // switch is that True for a marker None.
+        let mut graph = FunctionGraph::new("marker_is_none");
+        let entry = graph.startblock;
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let none = graph.push_const_none(entry);
+        let is_none = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "is_".into(),
+                    lhs: opt,
+                    rhs: none,
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(is_none.clone()));
+        annotate(&graph);
+        match read_binding_some(&is_none).as_deref() {
+            Some(sv @ SomeValue::Bool(_)) => {
+                assert!(
+                    sv.is_constant(),
+                    "is_(s_None, None) is constant, got {sv:?}"
+                );
+                assert_eq!(sv.const_(), Some(&ConstValue::Bool(true)));
+            }
+            other => panic!("is_(s_None, None) is SomeBool const true, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hint_and_same_as_none_stay_somenone() {
+        // `unaryop.py SomeObject.hint` returns the operand annotation.
+        // `same_as` with unknown `result_ty` is the same identity.
+        let mut graph = FunctionGraph::new("hint_same_as_none");
+        let entry = graph.startblock;
+        let none = graph.push_const_none(entry);
+        let hinted = graph
+            .push_op_var(
+                entry,
+                OpKind::Hint {
+                    value: none.clone(),
+                    kind: crate::hints::HintKind::Promote,
+                },
+                true,
+            )
+            .unwrap();
+        let same = graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "same_as".into(),
+                    operand: none,
+                    result_ty: ValueType::Unknown,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(hinted.clone()));
+        annotate(&graph);
+        match read_binding_some(&hinted).as_deref() {
+            Some(SomeValue::None_(_)) => {}
+            other => panic!("Hint(None) is SomeNone, got {other:?}"),
+        }
+        match read_binding_some(&same).as_deref() {
+            Some(SomeValue::None_(_)) => {}
+            other => panic!("same_as(None, Unknown result_ty) is SomeNone, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_none_none_is_constant_true() {
+        let mut graph = FunctionGraph::new("is_none_none");
+        let entry = graph.startblock;
+        let a = graph.push_const_none(entry);
+        let b = graph.push_const_none(entry);
+        let is_ = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "is_".into(),
+                    lhs: a,
+                    rhs: b,
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(is_.clone()));
+        annotate(&graph);
+        match read_binding_some(&is_).as_deref() {
+            Some(sv @ SomeValue::Bool(_)) => {
+                assert!(sv.is_constant(), "is_(None, None) is constant, got {sv:?}");
+                assert_eq!(sv.const_(), Some(&ConstValue::Bool(true)));
+            }
+            other => panic!("is_(None, None) is SomeBool const true, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_none_int_zero_is_constant_false() {
+        let bk = Rc::new(Bookkeeper::new());
+        let mut graph = FunctionGraph::new("is_none_int");
+        let entry = graph.startblock;
+        let none = graph.push_const_none(entry);
+        let zero = graph.push_op_var(entry, OpKind::ConstInt(0), true).unwrap();
+        let is_ = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "is_".into(),
+                    lhs: none,
+                    rhs: zero,
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(is_.clone()));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&is_).as_deref() {
+            Some(sv @ SomeValue::Bool(_)) => {
+                assert!(
+                    sv.is_constant(),
+                    "is_(None, Int(0)) is constant, got {sv:?}"
+                );
+                assert_eq!(sv.const_(), Some(&ConstValue::Bool(false)));
+            }
+            other => panic!("is_(None, Int(0)) is SomeBool const false, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_s_none_void_variable_that_is_not_s_none_is_not_constant() {
+        // `SingleFrozenPBCRepr.lowleveltype` is Void (`rpbc.py`). A live
+        // Void Input is not `s_None`; `is__default` is constant only when
+        // both annotations are constants.
+        let mut graph = FunctionGraph::new("is_none_void_var");
+        let entry = graph.startblock;
+        let none = graph.push_const_none(entry);
+        let void_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "v".into(),
+                    ty: ValueType::Void,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let is_none = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "is_".into(),
+                    lhs: none,
+                    rhs: void_var,
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(is_none.clone()));
+        annotate(&graph);
+        match read_binding_some(&is_none).as_deref() {
+            Some(sv @ SomeValue::Bool(_)) => {
+                assert!(
+                    !sv.is_constant(),
+                    "is_(s_None, Void-not-s_None) must not be constant, got {sv:?}"
+                );
+            }
+            Some(other) => assert!(
+                !other.is_constant(),
+                "is_(s_None, Void-not-s_None) must not be constant, got {other:?}"
+            ),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn jit_merge_point_on_unregistered_receiver_is_not_s_none() {
+        let mut graph = FunctionGraph::new("unregistered_marker");
+        let entry = graph.startblock;
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method("jit_merge_point", Some("SomeOtherType".into())),
+                    args: crate::model::call_args(vec![receiver]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(opt.clone()));
+        annotate(&graph);
+        assert!(
+            !operand_is_s_none(&opt),
+            "unregistered jit_merge_point must not annotate s_None, got {:?}",
+            read_binding_some(&opt)
+        );
+    }
+
+    #[test]
+    fn constant_bool_false_switch_follows_int_zero_exit() {
+        use crate::model::{ExitCase, ExitSwitch, Link};
+
+        let mut graph = FunctionGraph::new("bool_false_int_switch");
+        let entry = graph.startblock;
+        let sw = graph
+            .push_op_var(entry, OpKind::ConstBool(false), true)
+            .unwrap();
+        let zero_arm = graph.create_block();
+        let one_arm = graph.create_block();
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(sw));
+        let zero_link = Link::from_variables(
+            &graph,
+            vec![],
+            zero_arm,
+            Some(ExitCase::Const(ConstValue::Int(0))),
+        )
+        .with_llexitcase_from_exitcase();
+        let one_link = Link::from_variables(
+            &graph,
+            vec![],
+            one_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![zero_link, one_link]);
+        let z = graph
+            .push_op_var(zero_arm, OpKind::ConstInt(0), true)
+            .unwrap();
+        let o = graph
+            .push_op_var(one_arm, OpKind::ConstInt(1), true)
+            .unwrap();
+        graph.set_return(zero_arm, Some(z));
+        graph.set_return(one_arm, Some(o));
+        annotate(&graph);
+        assert!(
+            graph.block(zero_arm).operations.iter().any(|op| {
+                op.result
+                    .as_ref()
+                    .is_some_and(|v| v.annotation.borrow().is_some())
+            }),
+            "False == 0 must follow the Int(0) exit"
+        );
+        assert!(
+            graph.block(one_arm).operations.iter().all(|op| {
+                op.result
+                    .as_ref()
+                    .map(|v| v.annotation.borrow().is_none())
+                    .unwrap_or(true)
+            }),
+            "False == 0 must not follow the Int(1) exit"
+        );
+    }
+
+    #[test]
+    fn constant_int_zero_switch_follows_bool_false_exit() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::model::{ExitCase, ExitSwitch, Link};
+
+        let bk = Rc::new(Bookkeeper::new());
+        let mut graph = FunctionGraph::new("int_zero_bool_switch");
+        let entry = graph.startblock;
+        let sw = graph.push_op_var(entry, OpKind::ConstInt(0), true).unwrap();
+        let false_arm = graph.create_block();
+        let true_arm = graph.create_block();
+        graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(sw));
+        let false_link =
+            Link::from_variables(&graph, vec![], false_arm, Some(ExitCase::Bool(false)))
+                .with_llexitcase_from_exitcase();
+        let true_link = Link::from_variables(&graph, vec![], true_arm, Some(ExitCase::Bool(true)))
+            .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![false_link, true_link]);
+        let z = graph
+            .push_op_var(false_arm, OpKind::ConstInt(0), true)
+            .unwrap();
+        let o = graph
+            .push_op_var(true_arm, OpKind::ConstInt(1), true)
+            .unwrap();
+        graph.set_return(false_arm, Some(z));
+        graph.set_return(true_arm, Some(o));
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        assert!(
+            graph.block(false_arm).operations.iter().any(|op| {
+                op.result
+                    .as_ref()
+                    .is_some_and(|v| v.annotation.borrow().is_some())
+            }),
+            "0 == False must follow the Bool(false) exit"
+        );
+        assert!(
+            graph.block(true_arm).operations.iter().all(|op| {
+                op.result
+                    .as_ref()
+                    .map(|v| v.annotation.borrow().is_none())
+                    .unwrap_or(true)
+            }),
+            "0 == False must not follow the Bool(true) exit"
         );
     }
 

@@ -11518,10 +11518,7 @@ impl FunctionGraph {
     ) {
         let block_ref = &mut self.blocks[block.0];
         block_ref.exitswitch = exitswitch;
-        block_ref.exits = exits
-            .into_iter()
-            .map(|link| link.with_prevblock(block))
-            .collect();
+        block_ref.exits = Self::install_exits_keeping_order(block, exits);
     }
 
     /// RPython `flowspace/model.py recloseblock(*exits)` — stamp
@@ -11531,10 +11528,7 @@ impl FunctionGraph {
     /// branch/raise discriminator must set it separately before
     /// `closeblock`/`recloseblock`.
     pub fn recloseblock(&mut self, block: BlockId, exits: Vec<Link>) {
-        self.blocks[block.0].exits = exits
-            .into_iter()
-            .map(|link| link.with_prevblock(block))
-            .collect();
+        self.blocks[block.0].exits = Self::install_exits_keeping_order(block, exits);
     }
 
     /// RPython `flowspace/model.py closeblock(*exits)` —
@@ -11549,6 +11543,35 @@ impl FunctionGraph {
             block
         );
         self.recloseblock(block, exits);
+    }
+
+    /// `flowspace/model.py checkgraph`: `'default' branch of a switch is
+    /// not the last exit` is an error. `closeblock` / `recloseblock` keep
+    /// the given order (`model.py Block.recloseblock`); the producer must
+    /// emit `'default'` last. Boolean False/True pairs have no string
+    /// default, so the check is a no-op for them.
+    fn link_is_switch_default(link: &Link) -> bool {
+        match &link.exitcase {
+            Some(ExitCase::Const(v)) if v.string_eq("default") => true,
+            _ => link
+                .llexitcase
+                .as_ref()
+                .is_some_and(|v| v.string_eq("default")),
+        }
+    }
+
+    fn install_exits_keeping_order(block: BlockId, exits: Vec<Link>) -> Vec<Link> {
+        debug_assert!(
+            match exits.iter().position(Self::link_is_switch_default) {
+                Some(i) => i + 1 == exits.len(),
+                None => true,
+            },
+            "'default' branch of a switch is not the last exit"
+        );
+        exits
+            .into_iter()
+            .map(|link| link.with_prevblock(block))
+            .collect()
     }
 
     /// Shorthand for the single-exit fall-through shape — one Link to
@@ -13952,6 +13975,29 @@ mod tests {
         let second_link = Link::from_variables(&graph, vec![], second, None);
         graph.closeblock(entry, vec![first_link]);
         graph.closeblock(entry, vec![second_link]);
+    }
+
+    #[test]
+    #[should_panic(expected = "'default' branch of a switch is not the last exit")]
+    fn closeblock_panics_on_misplaced_default() {
+        let mut graph = FunctionGraph::new("misplaced_default");
+        let entry = graph.startblock;
+        let none_arm = graph.create_block();
+        let some_arm = graph.create_block();
+        let default_link = Link::from_variables(
+            &graph,
+            vec![],
+            none_arm,
+            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
+        );
+        let some_link = Link::from_variables(
+            &graph,
+            vec![],
+            some_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        graph.closeblock(entry, vec![default_link, some_link]);
     }
 
     #[test]

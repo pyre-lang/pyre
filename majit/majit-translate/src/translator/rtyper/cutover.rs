@@ -807,6 +807,26 @@ fn collect_specialize_const_results(
     out
 }
 
+/// `rlib/jit.py ExtEnterLeaveMarker.specialize_call` emits `jit_marker`
+/// even though `compute_result_annotation` is `s_None`. A flowspace
+/// `same_as(Constant(None, Void))` hop must not replace that Call:
+/// `jtransform.py handle_jit_marker__jit_merge_point` reads the
+/// operands, and `warmspot.py` `_green_args_spec` / `red_args_types`
+/// are recorded there.
+fn is_jit_enter_leave_marker_call(kind: &OpKind) -> bool {
+    let OpKind::Call { target, .. } = kind else {
+        return false;
+    };
+    matches!(
+        crate::codewriter::jtransform::jit_marker_key_from_target(
+            target,
+            &crate::codewriter::jtransform::default_jitdriver_receiver_roots(),
+        ),
+        Some(crate::codewriter::jtransform::JitMarkerKey::JitMergePoint)
+            | Some(crate::codewriter::jtransform::JitMarkerKey::CanEnterJit)
+    )
+}
+
 fn is_const_define_op(kind: &OpKind) -> bool {
     matches!(
         kind,
@@ -924,6 +944,12 @@ pub(crate) fn apply_rtyper_const_results(
                 continue;
             };
             if is_const_define_op(&op.kind) {
+                continue;
+            }
+            if is_jit_enter_leave_marker_call(&op.kind) {
+                if let Some(ct) = c.concretetype.clone() {
+                    result.set_concretetype(Some(ct));
+                }
                 continue;
             }
             let Some(new_kind) = opkind_from_rtyper_constant(c) else {
@@ -10670,8 +10696,27 @@ pub(crate) fn dual_gate_outcome_from_cache(
 mod tests {
     use super::*;
     use crate::flowspace::model::BlockKey;
-    use crate::model::{Block, BlockId, LinkArg, ValueType};
+    use crate::model::{Block, BlockId, CallTarget, LinkArg, ValueType};
     use crate::translator::rtyper::legacy_annotator::setbinding;
+
+    #[test]
+    fn is_jit_enter_leave_marker_call_rejects_unregistered_receiver() {
+        let kind = OpKind::Call {
+            target: CallTarget::method("jit_merge_point", Some("SomeOtherType".into())),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(None),
+        };
+        assert!(
+            !is_jit_enter_leave_marker_call(&kind),
+            "unregistered receiver is not ExtEnterLeaveMarker"
+        );
+        let registered = OpKind::Call {
+            target: CallTarget::method("jit_merge_point", Some("TupleHashJitDriver".into())),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(None),
+        };
+        assert!(is_jit_enter_leave_marker_call(&registered));
+    }
 
     #[test]
     fn std_alloc_raw_is_declined_and_unregistered() {

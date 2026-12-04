@@ -4492,6 +4492,27 @@ impl ConstValue {
         }
     }
 
+    /// Python `==` for switch constants (`annrpython.py flowin`
+    /// `link.exitcase == s_exitswitch.const`; `False == 0`, `True == 1`).
+    pub fn python_eq(&self, other: &Self) -> bool {
+        match (self.python_int_eq_key(), other.python_int_eq_key()) {
+            (Some(a), Some(b)) => a == b,
+            _ => self == other,
+        }
+    }
+
+    fn python_int_eq_key(&self) -> Option<i128> {
+        match self {
+            ConstValue::Bool(b) => Some(i128::from(*b)),
+            ConstValue::Int(n) => Some(i128::from(*n)),
+            ConstValue::Int128(n) => Some(*n),
+            ConstValue::UInt(n) => Some(i128::from(*n)),
+            ConstValue::UInt128(n) => i128::try_from(*n).ok(),
+            ConstValue::RInt(c, n, _) => crate::rlib::rarithmetic::rint_value(*c, n).as_i128(),
+            _ => None,
+        }
+    }
+
     /// Construct a Python 2 byte string (`str`) constant.
     pub fn byte_str(value: impl AsRef<[u8]>) -> Self {
         ConstValue::ByteStr(value.as_ref().to_vec())
@@ -7499,6 +7520,18 @@ mod tests {
         assert!(!a.object_is(&b));
         assert!(a.object_is(&a));
         assert!(a.object_is(&a.clone()));
+    }
+
+    #[test]
+    fn python_eq_int_zero_matches_r_uint_zero() {
+        // `r_uint(0) == 0`: `build_int` instances compare numerically
+        // with Python ints. Platform `r_uint` is `KnownType::Ruint`;
+        // `built_rint` + `rint_new` is the RInt construction used
+        // elsewhere (`rint_instances_eq_by_value_object_is_by_identity`).
+        let class = crate::rlib::rarithmetic::built_rint("r_uchar", false, 8);
+        let r = crate::rlib::rarithmetic::rint_new(class, 0).expect("r_uchar(0)");
+        assert!(ConstValue::Int(0).python_eq(&r));
+        assert!(r.python_eq(&ConstValue::Int(0)));
     }
 
     #[test]
