@@ -4493,6 +4493,73 @@ pub fn attribute_last_escape_force() {
     }
 }
 
+/// Pair `virtualizable.py tracing_before_residual_call` with
+/// `tracing_after_residual_call` when the walk returns `Err` between them.
+///
+/// `record_forced_inline_locals_before_call` and `record_call` sit after
+/// the before-stamp and before `vable_after_residual_call`. A `?` there
+/// leaves `TOKEN_TRACING_RESCALL` on the live frame. RPython's
+/// `do_residual_call` aborts the whole `MetaInterp` and the next
+/// `initialize_virtualizable` / `clear_vable_token` clears it; a pyre
+/// helper subwalk `Err` can residualize again on the same recorder
+/// (`residualize_inline_call_via_fnaddr`) without that clear.
+struct ResidualTokenPairGuard {
+    obj_slot: *mut i64,
+    token_offset: usize,
+    roots_depth: Option<usize>,
+    disarmed: bool,
+}
+
+impl ResidualTokenPairGuard {
+    fn idle() -> Self {
+        Self {
+            obj_slot: std::ptr::null_mut(),
+            token_offset: 0,
+            roots_depth: None,
+            disarmed: true,
+        }
+    }
+
+    fn arm(obj_slot: *mut i64, token_offset: usize, roots_depth: usize) -> Self {
+        Self {
+            obj_slot,
+            token_offset,
+            roots_depth: Some(roots_depth),
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        self.roots_depth = None;
+        self.obj_slot = std::ptr::null_mut();
+    }
+}
+
+impl Drop for ResidualTokenPairGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if !self.obj_slot.is_null() {
+            unsafe {
+                let ptr = *self.obj_slot as *mut u8;
+                if !ptr.is_null() {
+                    let token_ptr = ptr.add(self.token_offset) as *mut usize;
+                    if *token_ptr
+                        == majit_metainterp::virtualizable::token_tracing_rescall() as usize
+                    {
+                        *token_ptr = 0;
+                    }
+                }
+            }
+        }
+        if let Some(depth) = self.roots_depth.take() {
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
+        }
+    }
+}
+
 /// `pyjitpl.py vable_after_residual_call`: after a residual that may force,
 /// `vinfo.tracing_after_residual_call(virtualizable_boxes[-1])`. A cleared
 /// token is `SwitchToBlackhole(Counters.ABORT_ESCAPE, raising_exception=True)`.
@@ -6860,6 +6927,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // meaning in the outer jitcode's py_pc tables.
     let inline_callee_pc = inline_callee_py_pc(ctx, op_pc);
     let mut saved_last_instr_shadow: Option<(OpRef, Value)> = None;
+    let mut token_pair = ResidualTokenPairGuard::idle();
     let vable_root_depth = if let Some(obj) = vable_obj_root.as_mut() {
         let info = crate::frame_layout::build_pyframe_virtualizable_info();
         let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
@@ -6942,6 +7010,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             // (`f_locals` / `sys._getframe` / `_current_frames`)
             // → `vable_after_residual_call` / `SwitchToBlackhole(ABORT_ESCAPE)`.
         }
+        token_pair =
+            ResidualTokenPairGuard::arm(&mut **obj as *mut i64, info.token_offset, root_depth);
         Some(root_depth)
     } else {
         None
@@ -7241,6 +7311,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         if let Some(depth) = vable_root_depth {
             majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
         }
+        token_pair.disarm();
         // Snapshot after identity: resume-ref roots pop LIFO (`push_roots`/`pop_roots`).
         saved_vable_root.take();
         // Match `LiveLastInstrGuard` by restoring both halves after the
