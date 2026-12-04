@@ -10448,7 +10448,7 @@ fn rust_vec_deref_reverse_only_watched(
                 }
                 reverses += 1;
             }
-            _ => return false,
+            _ => return None,
         }
     }
     (reverses > 0).then_some(watched)

@@ -2282,7 +2282,7 @@ fn align_of_instantiated_pointer_folds_to_the_word() {
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
     let graph = super::lower_function(&llbc, "read_align").expect("lower read_align");
-    let word = crate::layout::target_word_size() as i64;
+    let word = crate::layout::target_word_size() as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2290,7 +2290,7 @@ fn align_of_instantiated_pointer_folds_to_the_word() {
         .collect();
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == word)),
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == word)),
         "instantiated align_of of a pointer must fold to the word, ops={ops:?}"
     );
     assert!(
@@ -2415,6 +2415,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -2431,7 +2432,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         Some((types.as_slice(), [].as_slice())),
     )
     .expect("lower spec body");
-    let word = crate::layout::target_word_size() as i64;
+    let word = crate::layout::target_word_size() as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2439,7 +2440,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         .collect();
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == word)),
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == word)),
         "spec-body align_of::<GcEntries<ptr>>() must fold to the word, ops={ops:?}"
     );
     assert!(
@@ -2611,7 +2612,7 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
     let graph = super::lower_function(&llbc, "w_code_const").expect("lower w_code_const");
     let expected = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject")
         .and_then(|layout| layout.align)
-        .expect("host CodeObject layout") as i64;
+        .expect("host CodeObject layout") as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2619,7 +2620,7 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
         .collect();
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == expected)),
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == expected)),
         "w_code_const align_of::<CodeObject<_>>() must fold, ops={ops:?}"
     );
     assert!(
@@ -2763,6 +2764,7 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
         Default::default(),
+        &empty_set,
         &empty_set,
         &empty_set,
         &empty_set,
@@ -2982,6 +2984,7 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             &empty_set,
             &empty_set,
             &empty_set,
+            &empty_set,
             &empty_gc_struct_ids,
             super::no_immutable_fields(),
             &empty_set,
@@ -3151,6 +3154,7 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         &empty_set,
         &empty_set,
         &empty_set,
+        &empty_set,
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
@@ -3292,6 +3296,7 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             &empty_map,
             &crate::front::semantic::StructFieldRegistry::default(),
             Default::default(),
+            &empty_set,
             &empty_set,
             &empty_set,
             &empty_set,
@@ -3463,6 +3468,7 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
         Default::default(),
+        &empty_set,
         &empty_set,
         &empty_set,
         &empty_set,
@@ -3670,6 +3676,7 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         &empty_map,
         &crate::front::semantic::StructFieldRegistry::default(),
         Default::default(),
+        &empty_set,
         &empty_set,
         &empty_set,
         &empty_set,

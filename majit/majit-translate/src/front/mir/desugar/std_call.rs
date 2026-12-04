@@ -4164,6 +4164,21 @@ impl<'a> Lowering<'a> {
             })
     }
 
+    fn is_refs_row_const_ref_addr(&self, var: &Variable) -> bool {
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                op.result.as_ref() == Some(var)
+                    && matches!(
+                        op.kind,
+                        OpKind::ConstRefAddr(addr)
+                            if self.static_addrs.refs.iter().any(|(_, a)| *a == addr)
+                    )
+            })
+    }
+
     fn is_const_ref_addr_cell(&self, var: &Variable) -> bool {
         self.graph
             .blocks
