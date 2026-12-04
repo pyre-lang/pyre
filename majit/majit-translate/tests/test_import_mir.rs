@@ -1334,7 +1334,7 @@ fn w_code_qualname_obj_get_ptr_call_result_is_raw_int() {
 
     let mut cw = CodeWriter::new();
     cw.run_two_phase_prepass(&callcontrol);
-    let published =
+    let (published, _) =
         cw.dual_gate_publish_concretetypes(&qualname_graph, &mut callcontrol, &qualname_path);
     let is_match = published.is_some();
 
