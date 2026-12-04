@@ -6067,7 +6067,7 @@ pub(super) fn erase_after_inlining(
     body: &Unstructured,
     llbc: &Llbc,
     always_inline: &dyn Fn(&FunDecl) -> bool,
-) -> Result<Option<Unstructured>, &'static str> {
+) -> Result<Option<Unstructured>, Refusal> {
     if let Some(spliced) = inline_stack_helpers(fd, body, llbc, always_inline) {
         if let Ok(Some(erased)) = erase_shadow_stack(fd, &spliced, llbc) {
             return Ok(Some(erased));
@@ -9334,7 +9334,7 @@ mod tests {
         let caller_fd = harvested.fn_by_id(5).expect("caller");
         let caller = caller_fd.unstructured().expect("caller body");
         match analyze(&caller, &harvested) {
-            Err("calls-stack-sensitive-fn") => {
+            Err(reason) if reason == "calls-stack-sensitive-fn" => {
                 panic!(
                     "caller of a depth-neutral own-bracket helper must not be calls-stack-sensitive-fn"
                 )
@@ -13709,7 +13709,7 @@ mod tests {
         let llbc = cached_slot_llbc(funs);
         let fd = llbc.fn_by_id(5).expect("subject");
         let body = fd.unstructured().expect("stripped body");
-        let kept = erase_or_keep(fd, body, &llbc);
+        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
         assert!(
             !no_call_path_contains(&kept, &llbc, "warm_enter"),
             "a reload beside unmodeled work is not a ReloadTop wrapper"

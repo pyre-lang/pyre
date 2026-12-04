@@ -3076,11 +3076,12 @@ fn object_setattr_erases_with_roots_pin_run() {
         Vec::new(),
     );
     let _reset = ResetRootStackEffects(llbc);
+    let context = LowerContext::new(llbc);
     let erase_status = shadow_stack_erase_status(llbc, fd, &body);
     let force_path = "pyre_interpreter::module::_weakref::interp__weakref::force";
     let force_sensitive = llbc.is_stack_sensitive_fn(force_path);
     let root_stack_state = RootStackState::new(llbc);
-    let erased = erased_root_bracket_guards(llbc, fd, &body, &root_stack_state);
+    let erased = erased_root_bracket_guards(&context, fd, &body, &root_stack_state);
     if !erased.contains(&7) {
         use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
         let callee_of = |call: &majit_charon_reader::ullbc::CallPayload| -> String {
