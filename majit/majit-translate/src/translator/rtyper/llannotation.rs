@@ -398,7 +398,10 @@ impl SomePtr {
         // otherwise report the nested struct as missing that dotted name.
         if let Some(field_t) = named_ptr_field_type(&self.ll_ptrtype, attr) {
             if field_t != lltype::LowLevelType::Void {
-                let v_lltype = lltype_for_ptr_field_store(s_value, Some(&field_t))?;
+                // lltype.py SomePtr.setattr converts the assigned annotation;
+                // a high-level instance/string needs its explicit rtyper
+                // conversion before this low-level field check.
+                let v_lltype = annotation_to_lltype(s_value, None)?;
                 setattr_ptr_field_lltype_fits(attr, &v_lltype, &field_t)?;
             }
             return Ok(SomeValue::Impossible);
@@ -530,38 +533,6 @@ fn interior_ptr_field_annotation(ip: &lltype::InteriorPtr, attr: &str) -> Option
         return None;
     }
     Some(lltype_to_annotation(field_t))
-}
-
-/// `annotation_to_lltype` has no SomeInstance / SomeString case
-/// (`llannotation.py`). A store of SomeInstance into a pointer-word
-/// field, or into a one-field inlined wrapper whose payload is that
-/// word (`identitydict.py` `IdentityKey`), is that layout
-/// (`InstanceRepr.lowleveltype` is `Ptr(GcStruct)`; the same
-/// `carray_item_struct_field_accepts` / `SomePtr.call` adaptation).
-/// A store of SomeString into `rstr.STRPTR` is that pointer
-/// (`rstr.py` `STRPTR`).
-fn lltype_for_ptr_field_store(
-    s_value: &SomeValue,
-    field_t: Option<&lltype::LowLevelType>,
-) -> Result<lltype::LowLevelType, AnnotatorError> {
-    match annotation_to_lltype(s_value, None) {
-        Ok(ty) => Ok(ty),
-        Err(e) => {
-            if matches!(s_value, SomeValue::Instance(_))
-                && let Some(field_t) = field_t
-                && instance_fits_ptr_field(field_t)
-            {
-                Ok(field_t.clone())
-            } else if matches!(s_value, SomeValue::String(_))
-                && let Some(field_t) = field_t
-                && lltype_is_strptr(field_t)
-            {
-                Ok(field_t.clone())
-            } else {
-                Err(e)
-            }
-        }
-    }
 }
 
 /// Interior-load spelling of a field whose lltype is `rstr.STRPTR`
@@ -726,9 +697,6 @@ fn carray_item_struct_field<'a>(
 
 /// `InstanceRepr.lowleveltype` is `Ptr(GcStruct)`. A store of
 /// `SomeInstance` into an item-struct pointer or Address field is that word.
-/// A one-field inlined wrapper around a pointer word is the same store
-/// (`identitydict.py` `IdentityKey`). SomeString into `rstr.STRPTR` is
-/// that pointer.
 fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &SomeValue) -> bool {
     match annotation_to_lltype(s_value, None) {
         Ok(v_lltype) if v_lltype == *field_t => true,
@@ -736,28 +704,11 @@ fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &So
         Ok(v_lltype) if is_pointer_word_lltype(&v_lltype) && is_pointer_word_lltype(field_t) => {
             true
         }
-        Err(_) if matches!(s_value, SomeValue::Instance(_)) && instance_fits_ptr_field(field_t) => {
+        Err(_) if matches!(s_value, SomeValue::Instance(_)) && is_pointer_word_lltype(field_t) => {
             true
         }
-        Err(_) if matches!(s_value, SomeValue::String(_)) && lltype_is_strptr(field_t) => true,
         _ => false,
     }
-}
-
-/// A GC instance pointer word, or a `repr(transparent)` inlined struct
-/// whose only field is that word (`identitydict.py` `IdentityKey`).
-fn instance_fits_ptr_field(ty: &lltype::LowLevelType) -> bool {
-    if is_pointer_word_lltype(ty) {
-        return true;
-    }
-    let lltype::LowLevelType::Struct(st) = ty else {
-        return false;
-    };
-    if st._names.len() != 1 {
-        return false;
-    }
-    st.getattr_field_type(&st._names[0])
-        .is_some_and(|inner| is_pointer_word_lltype(&inner))
 }
 
 /// Named scalar fields of `rust_vec_lltype`'s `Struct(raw) "RustVec"`
@@ -992,7 +943,7 @@ impl SomeInteriorPtr {
                         field_t.clone()
                     }
                     SomeValue::Instance(_) => annotation_to_lltype(s_value, None)?,
-                    _ => lltype_for_ptr_field_store(s_value, Some(&field_t))?,
+                    _ => annotation_to_lltype(s_value, None)?,
                 };
                 setattr_ptr_field_lltype_fits(attr, &v_lltype, &field_t)?;
             }
@@ -3126,14 +3077,10 @@ mod tests {
         entry
             .setattr(&attr_name("key.hash"), &s_hash)
             .expect("setattr key.hash of Signed");
-        let s_obj = SomeValue::Instance(SomeInstance::new(
-            None,
-            true,
-            std::collections::BTreeMap::new(),
-        ));
+        let s_obj = lltype_to_annotation((*lltype::GCREF).clone());
         entry
             .setattr(&attr_name("key.obj"), &s_obj)
-            .expect("setattr key.obj of Instance");
+            .expect("setattr key.obj of GCREF");
         let got = entry
             .getattr(&attr_name("key.hash"))
             .expect("getattr key.hash");
@@ -3174,42 +3121,9 @@ mod tests {
         );
     }
 
-    /// `IdentityKey` is `repr(transparent)` over `PyObjectRef`.
-    /// `mark_deleted` stores `dummy()` (Instance(PyObject)) onto `key`.
-    #[test]
-    fn setattr_identity_key_instance_onto_transparent_wrapper() {
-        let identity_key = lltype::Struct::registry_fields(
-            "identitydict::IdentityKey",
-            vec![("__pos_0".into(), (*lltype::GCREF).clone())],
-            lltype::GcKind::Raw,
-        );
-        let entry = SomePtr::new(lltype::Ptr {
-            TO: lltype::PtrTarget::Struct(lltype::Struct::registry_fields(
-                "rordereddict_entries::Entry<IdentityKey,*mut PyObject>",
-                vec![
-                    (
-                        "key".into(),
-                        lltype::LowLevelType::Struct(Box::new(identity_key)),
-                    ),
-                    ("value".into(), (*lltype::GCREF).clone()),
-                ],
-                lltype::GcKind::Raw,
-            )),
-        });
-        let s_key = SomeValue::Instance(SomeInstance::new(
-            None,
-            true,
-            std::collections::BTreeMap::new(),
-        ));
-        entry
-            .setattr(&attr_name("key"), &s_key)
-            .expect("setattr IdentityKey of Instance(PyObject)");
-    }
-
     /// `StrKey` dummy writes the inner STR through `key.__pos_0`.
     #[test]
     fn setattr_dotted_strkey_pos0_getattr_is_someptr() {
-        use crate::annotator::model::SomeString;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 
         let str_key = lltype::Struct::registry_fields(
@@ -3227,10 +3141,10 @@ mod tests {
                 lltype::GcKind::Raw,
             )),
         });
-        let s_str = SomeValue::String(SomeString::new(true, true));
+        let s_str = lltype_to_annotation(STRPTR.clone());
         entry
             .setattr(&attr_name("key.__pos_0"), &s_str)
-            .expect("setattr key.__pos_0 of SomeString");
+            .expect("setattr key.__pos_0 of STRPTR");
         let SomeValue::Ptr(got) = entry
             .getattr(&attr_name("key.__pos_0"))
             .expect("getattr key.__pos_0")
@@ -3244,7 +3158,6 @@ mod tests {
     /// on `Entry.key`, while MIR flatten still writes `key.__pos_0`.
     #[test]
     fn setattr_dotted_strkey_pos0_on_payload_word() {
-        use crate::annotator::model::SomeString;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 
         let entry = SomePtr::new(lltype::Ptr {
@@ -3254,7 +3167,7 @@ mod tests {
                 lltype::GcKind::Raw,
             )),
         });
-        let s_str = SomeValue::String(SomeString::new(true, true));
+        let s_str = lltype_to_annotation(STRPTR.clone());
         entry
             .setattr(&attr_name("key.__pos_0"), &s_str)
             .expect("setattr key.__pos_0 onto payload-word key");
