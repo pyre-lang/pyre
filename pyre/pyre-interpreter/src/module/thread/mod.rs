@@ -2639,6 +2639,7 @@ fn except_hook_args_type() -> PyObjectRef {
 }
 
 #[inline]
+#[majit_macros::always_inline]
 fn pin_root_slot(value: PyObjectRef) -> usize {
     let _ = pyre_object::gc_roots::pin_root(value);
     pyre_object::gc_roots::shadow_stack_len() - 1

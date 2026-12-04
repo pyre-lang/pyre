@@ -1021,6 +1021,7 @@ impl PyError {
     /// [`Self::reload`] stores it, as `shadowstack.py expand_pop_roots`
     /// writes every live variable after `pop_roots`.
     #[inline(always)]
+    #[majit_macros::always_inline]
     pub fn pin(&mut self, roots: &pyre_object::gc_roots::RootScope) -> usize {
         let slot = pyre_object::gc_roots::shadow_stack_len();
         self.0 = unsafe { std::ptr::NonNull::new_unchecked(roots.pin_root(self.0.as_ptr())) };
@@ -1039,6 +1040,7 @@ impl PyError {
     /// `shadowstack.py gc_restore_root` / `expand_pop_roots`: the local read
     /// after the call is the slot, not the word from before the call.
     #[inline(always)]
+    #[majit_macros::always_inline]
     pub fn reload(&mut self, roots: &pyre_object::gc_roots::RootScope, slot: usize) {
         self.0 = unsafe { std::ptr::NonNull::new_unchecked(roots.get(slot)) };
     }
@@ -1111,7 +1113,7 @@ fn traceback_frame_names_module(co_filename: &str, module_names: &[&str]) -> boo
 ///
 /// # Safety
 /// `err` must be a live `PyErrorObject` (the [`PyError`] handle word).
-#[majit_macros::dont_look_inside]
+#[majit_macros::getfunctionptr]
 pub unsafe fn pyerror_to_exc_object(err: *mut PyError) -> *mut pyre_object::PyObject {
     unsafe {
         PyError(std::ptr::NonNull::new_unchecked(
@@ -1461,6 +1463,12 @@ impl PyError {
         if self.has_deferred_fmt() {
             return self.deferred_computed().has_display_message();
         }
+        self.has_stored_message()
+    }
+
+    /// Read the stored text after `error.py OpErrFmtNoArgs` construction or
+    /// `OpErrFmt._compute_value`, without entering the formatter.
+    fn has_stored_message(&self) -> bool {
         if self.message.is_null() {
             return false;
         }
@@ -2693,9 +2701,11 @@ impl PyError {
         // `space.newtext`. A deferred `%T` fills `message` on this first read.
         let _roots = pyre_object::gc_roots::push_roots();
         let handle_slot = self.pin(&_roots);
-        self.ensure_deferred_computed();
+        if self.fmt_valuefmt_len != 0 {
+            self.ensure_deferred_computed();
+        }
         self.reload(&_roots, handle_slot);
-        if !self.has_display_message() {
+        if !self.has_stored_message() {
             return pyre_object::w_none();
         }
         let w_value = self.wrap_display_message_str();
@@ -2723,18 +2733,35 @@ impl PyError {
         if self.has_exception_instance() {
             return self.exc_object;
         }
-        {
+        if self.fmt_valuefmt_len != 0 {
             let roots = pyre_object::gc_roots::push_roots();
             let slot = self.pin(&roots);
             self.ensure_deferred_computed();
             self.reload(&roots, slot);
+        }
+        // `error.py OpErrFmtNoArgs` normalizes through the registered class.
+        // Fieldless builtin subclasses use `typedef.py _getusercls`, with
+        // their Python class stored in the mapdict terminator.
+        let kind = self.to_exc_kind();
+        if self.exc_object.is_null()
+            && self.has_stored_message()
+            && self.w_name_context.is_null()
+            && self.w_obj_context.is_null()
+            && !self.w_type.is_null()
+            && !pyre_object::interp_exceptions::exc_kind_uses_extended_layout(kind)
+            && self.w_type == pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind)
+            && pyre_object::interp_exceptions::exc_instance_is_user_layout(kind, self.w_type)
+            && !unsafe { pyre_object::typeobject::w_type_get_terminator(self.w_type) }.is_null()
+            && !unsafe { pyre_object::typeobject::w_type_get_hasuserdel(self.w_type) }
+        {
+            return self.to_exc_object_builtin_noargs();
         }
         // `from_type_and_value` / `oefmt`: `_w_value` is the message object
         // and the instance is `w_type(w_value)`. `PyError::new` still carries
         // a display-message rstr and uses the kind path below, which does
         // not run application-level constructors.
         if !self.w_type.is_null()
-            && !self.has_display_message()
+            && !self.has_stored_message()
             && let Ok(w_value) = self.normalize_exception(pyre_object::PY_NULL)
             && !w_value.is_null()
             && unsafe { pyre_object::is_exception(w_value) }
@@ -2771,7 +2798,7 @@ impl PyError {
         // below re-reads the slot.
         let exc = || pyre_object::gc_roots::shadow_stack_get(exc_slot);
         self.reload(&_roots, handle_slot);
-        if self.has_display_message() {
+        if self.has_stored_message() {
             let msg_slot = pyre_object::gc_roots::shadow_stack_len();
             let msg = self.wrap_display_message_str();
             let _ = pyre_object::gc_roots::pin_root(msg);
@@ -2834,6 +2861,44 @@ impl PyError {
         // instance so a second call returns the same object (identity `e1 is e2`)
         // instead of a fresh allocation.
         self.set_exc_object(exc());
+        self.exc_object
+    }
+
+    /// `error.py OperationError.normalize_exception` for a stored message
+    /// and a registered fieldless builtin class without `__del__`.
+    fn to_exc_object_builtin_noargs(&mut self) -> PyObjectRef {
+        let roots = pyre_object::gc_roots::push_roots();
+        let handle_slot = self.pin(&roots);
+        let msg = self.wrap_display_message_str();
+        let msg_slot = roots.pin_roots(&[msg]);
+        self.reload(&roots, handle_slot);
+        if roots.get(msg_slot).is_null() {
+            return pyre_object::PY_NULL;
+        }
+        let exc = pyre_object::interp_exceptions::w_exception_new_empty_builtin_user(
+            self.to_exc_kind(),
+            self.w_type,
+        );
+        let exc_slot = roots.pin_roots(&[exc]);
+        self.reload(&roots, handle_slot);
+        if roots.get(exc_slot).is_null() {
+            return pyre_object::PY_NULL;
+        }
+        let args = pyre_object::interp_exceptions::w_exception_args_new1(roots.get(msg_slot));
+        let args_slot = roots.pin_roots(&[args]);
+        self.reload(&roots, handle_slot);
+        if roots.get(args_slot).is_null() {
+            return pyre_object::PY_NULL;
+        }
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_set_args(
+                roots.get(exc_slot),
+                roots.get(args_slot),
+            );
+        }
+        let carrier = self.raw();
+        pyre_object::gc_hook::try_gc_write_barrier(carrier as pyre_object::gc_hook::GCREF);
+        unsafe { (*carrier).exc_object = roots.get(exc_slot) };
         self.exc_object
     }
 
@@ -7372,6 +7437,85 @@ mod tests {
         // `OpErrFmtNoArgs._value` is the constant itself, not a copy.
         let again = super::oefmt_noargs(PyErrorKind::IndexError, "pop %s from empty list");
         assert_eq!(err.message, again.message);
+    }
+
+    #[test]
+    fn oefmt_noargs_zero_division_keeps_the_value_lazy() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        let w_type =
+            crate::builtins::lookup_exc_class("ZeroDivisionError").expect("ZeroDivisionError");
+        let roots = pyre_object::gc_roots::push_roots();
+        let type_slot = roots.pin_roots(&[w_type]);
+        let mut err = super::oefmt_noargs(PyErrorKind::ZeroDivisionError, "division by zero");
+        let err_slot = err.pin(&roots);
+        err.reload(&roots, err_slot);
+        let message = pyre_object::unicodeobject::prebuilt_str_storage("division by zero")
+            as pyre_object::gc_hook::GCREF;
+        assert_eq!(err.kind, PyErrorKind::ZeroDivisionError);
+        assert_eq!(err.w_type, roots.get(type_slot));
+        assert_eq!(err.message, message);
+        assert!(err.exc_object.is_null());
+        assert_eq!(err.fmt_valuefmt_len, 0);
+        let again = super::oefmt_noargs(PyErrorKind::ZeroDivisionError, "division by zero");
+        err.reload(&roots, err_slot);
+        assert_eq!(err.message, again.message);
+        assert!(err.exc_object.is_null());
+        assert!(again.exc_object.is_null());
+    }
+
+    #[test]
+    fn oefmt_noargs_zero_division_normalizes_args_and_str() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        let w_type =
+            crate::builtins::lookup_exc_class("ZeroDivisionError").expect("ZeroDivisionError");
+        let roots = pyre_object::gc_roots::push_roots();
+        let type_slot = roots.pin_roots(&[w_type]);
+        for normalize in [false, true] {
+            let mut err = super::oefmt_noargs(PyErrorKind::ZeroDivisionError, "division by zero");
+            let err_slot = err.pin(&roots);
+            err.reload(&roots, err_slot);
+            assert!(err.exc_object.is_null());
+            let exc = if normalize {
+                err.normalize_exception(pyre_object::PY_NULL)
+                    .expect("normalize ZeroDivisionError")
+            } else {
+                err.to_exc_object()
+            };
+            let exc_slot = roots.pin_roots(&[exc]);
+            err.reload(&roots, err_slot);
+            assert_eq!(err.exc_object, roots.get(exc_slot));
+            assert_eq!(err.w_type, roots.get(type_slot));
+            assert_eq!(
+                crate::baseobjspace::exception_getclass(roots.get(exc_slot)),
+                roots.get(type_slot)
+            );
+            let args = unsafe {
+                pyre_object::interp_exceptions::w_exception_get_args_storage(roots.get(exc_slot))
+            };
+            assert_eq!(
+                unsafe { pyre_object::interp_exceptions::rlist_len(args) },
+                1
+            );
+            let msg = unsafe { pyre_object::interp_exceptions::rlist_getitem(args, 0) };
+            assert_eq!(
+                unsafe { pyre_object::w_str_get_value_opt(msg) },
+                Some("division by zero")
+            );
+            assert_eq!(
+                unsafe { pyre_object::unicodeobject::w_str_storage(msg) }
+                    as pyre_object::gc_hook::GCREF,
+                err.message
+            );
+            let text = unsafe { crate::display::py_str_wtf8(roots.get(exc_slot)) }
+                .expect("str(ZeroDivisionError)");
+            assert_eq!(text.as_str(), Ok("division by zero"));
+            err.reload(&roots, err_slot);
+            assert_eq!(err.to_exc_object(), roots.get(exc_slot));
+        }
     }
 
     #[test]

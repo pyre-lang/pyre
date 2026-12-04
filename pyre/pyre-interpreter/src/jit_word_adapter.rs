@@ -185,6 +185,21 @@ impl JitWordRet for crate::PyError {
     }
 }
 
+/// The residual word is the `PyErrorObject *`, which is the handle itself
+/// (the by-value dual of `JitWordRet for PyError`).  A `&PyError` /
+/// `&mut PyError` parameter borrows a handle rebuilt from the word; reading
+/// the word as `&*(word as *const PyError)` would take the object's
+/// `ob_type` for the handle.
+impl JitWordArg for crate::PyError {
+    type Reg = i64;
+
+    fn from_reg(reg: Self::Reg) -> Self {
+        crate::PyError(unsafe {
+            ::core::ptr::NonNull::new_unchecked(reg as usize as *mut pyre_object::PyObject)
+        })
+    }
+}
+
 /// The calldescr marks the call can-raise; `GUARD_NO_EXCEPTION` tells a
 /// published error from a zero result — same contract as
 /// `is_true_lookup_jit_abi`.
@@ -240,5 +255,15 @@ mod tests {
     fn result_ok_i64() {
         let value: Result<i64, crate::PyError> = Ok(7);
         assert_eq!(value.into_reg(), 7);
+    }
+
+    #[test]
+    fn pyerror_handle_arg_is_the_word() {
+        let err = crate::PyError::type_error("x");
+        let word = err.0.as_ptr() as usize as i64;
+        fn object_of(e: &mut crate::PyError) -> i64 {
+            e.0.as_ptr() as usize as i64
+        }
+        assert_eq!(object_of(&mut JitWordArg::from_reg(word)), word);
     }
 }

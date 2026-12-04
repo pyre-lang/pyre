@@ -628,7 +628,7 @@ enum FreshFrameGotoFold {
 /// `None` when a reachable instruction cannot be decoded. Walks the CFG from
 /// pc 0: fallthrough, `goto` targets, both successors of every other
 /// conditional, `switch` targets, and catch/landing edges
-/// ([`summarize_descent_blockers`]).
+/// ([`summarize_body_blockers_from`]).
 pub(crate) fn decoded_ops_on_fresh_frame(
     body_code: &[u8],
     descr_refs: &[DescrRef],
@@ -1712,7 +1712,7 @@ pub(crate) fn exception_string_override_straight_line(
 /// the formatting stays out of the wrapper's hot JitCode.  Declining on them
 /// refuses the wrapper for the shape of its error path.
 ///
-/// [`summarize_descent_blockers`] therefore walks the body's control-flow graph
+/// [`walk_descent_body`] therefore walks the body's control-flow graph
 /// carrying whether an effect has executed plus the Int/array-length facts it
 /// can prove.  A known condition follows one successor exactly; a red
 /// condition conservatively joins both.  It reports the two kinds of blocker
@@ -1724,11 +1724,12 @@ pub(crate) fn exception_string_override_straight_line(
 /// name.
 ///
 /// The scan follows `inline_call_*` into the callee bodies the descent would
-/// enter, because the abort propagates from any depth.  A body already on the
-/// scan stack is a cycle, and answers "executes an effect, names no blocker":
-/// the blockers behind the recursion belong to the occurrence that opened it,
-/// but reporting no effect there would let a blocker past the recursion read
-/// as effect-free, which is the one direction this scan may not err in.
+/// enter, because the abort propagates from any depth. Recursive JitCode
+/// calls are one `graphanalyze.py` `DependencyTracker` (`analyze_direct_call`
+/// / `enter` / `leave_with`): every graph of a cycle gets the join of all of
+/// them, then [`DescentBlockerSummary::close_over_cycle`] because this summary
+/// is path-sensitive — an effect and a blocker that are both reachable inside
+/// the SCC can occur in either order.
 ///
 /// The answer names the blocker rather than merely reporting one, because a
 /// declined descent is a wall to be removed and the removal work is per
@@ -1737,11 +1738,10 @@ pub(crate) fn exception_string_override_straight_line(
 /// `jit_metadata.json` carries.
 ///
 /// The answer is memoized on the jitcode itself, so the scan runs once per
-/// (body, entry argument-array length) rather than once per call site.  Only
-/// this entry point memoizes: the summary a cycle produces belongs to the
-/// occurrence that opened it, not to the body, so
-/// [`summarize_descent_blockers`] caches nothing, and a body entered with more
-/// than [`DESCENT_ENTRY_LEN_SLOTS`] arguments recomputes.
+/// (body, entry argument-array length) rather than once per call site.  The
+/// tracker publishes the closed join into that OnceLock only when a
+/// dependency completes; a body entered with more than
+/// [`DESCENT_ENTRY_LEN_SLOTS`] arguments recomputes.
 fn descent_decline(
     jitcode_index: usize,
     entry_array_lengths: &[(usize, usize)],
@@ -1752,7 +1752,7 @@ fn descent_decline(
     let summary = match entry_array_lengths {
         [] => descent_blocker_summary(jitcode_index),
         &[(0, entry_len)] => descent_blocker_summary_for_entry_len(jitcode_index, entry_len),
-        other => summarize_descent_blockers_with_entry(jitcode_index, &mut Vec::new(), other),
+        other => walk_with_entry_facts(jitcode_index, other, &mut DependencyTracker::new()),
     };
     if summary.body_not_walked {
         return Some(DescentDecline::BodyNotWalked);
@@ -2049,7 +2049,7 @@ fn log_descent_unlowered_helper_blockers(jitcode_index: usize) {
 /// each paired with whether an effect had already been applied on some path to
 /// it — the `*` suffix in the `[builtin-inline-reachable]` line.
 ///
-/// [`summarize_descent_blockers`] answers the production question, "does this
+/// [`analyze_direct_call`] answers the production question, "does this
 /// descent abort unrewindably", and so stops at the first blocker on each path
 /// and names one.  Removing a wall asks the other question: what stands behind
 /// that first blocker, because clearing it only moves the decline to the next.
@@ -2099,7 +2099,7 @@ fn collect_descent_effect_aware_blockers(
                 .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))?;
             callees.push((callee, caller_effect));
             // The memoizing entry point, so a cycle among callees terminates
-            // inside it rather than through this walk's own `seen`.
+            // inside `analyze_direct_call`'s `DependencyTracker`.
             Some(descent_blocker_summary(callee))
         },
         &mut |blocker, effect| {
@@ -2233,7 +2233,7 @@ fn body_not_walked() -> DescentBlockerSummary {
     }
 }
 
-/// Memoizing entry point for [`summarize_descent_blockers`] with the entry
+/// Memoizing entry point for [`walk_with_entry_facts`] with the entry
 /// argument-array length a call site knows.
 fn descent_blocker_summary_for_entry_len(
     jitcode_index: usize,
@@ -2243,23 +2243,33 @@ fn descent_blocker_summary_for_entry_len(
         return body_not_walked();
     };
     jitcode.descent_blocker_summary_for_entry_len(entry_len, || {
-        summarize_descent_blockers_with_entry(jitcode_index, &mut Vec::new(), &[(0, entry_len)])
+        walk_with_entry_facts(
+            jitcode_index,
+            &[(0, entry_len)],
+            &mut DependencyTracker::new(),
+        )
     })
 }
 
-/// Memoizing entry point for [`summarize_descent_blockers`].
+/// Memoizing entry point for [`analyze_direct_call`].
 pub(crate) fn descent_blocker_summary(jitcode_index: usize) -> DescentBlockerSummary {
     let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
         // The same condition the descent answers `body_not_walked` for, one
         // level up and with nothing walked at all.  Unreachable from the gate,
         // which holds the `JitCode` this index came off; see the note in
-        // `summarize_descent_blockers`.
+        // `analyze_direct_call`.
         return body_not_walked();
     };
-    jitcode.descent_blocker_summary(|| summarize_descent_blockers(jitcode_index, &mut Vec::new()))
+    if let Some(cached) = jitcode.descent_blocker_summary_if_computed() {
+        return cached;
+    }
+    let result = analyze_direct_call(jitcode_index, &mut DependencyTracker::new());
+    jitcode
+        .descent_blocker_summary_if_computed()
+        .unwrap_or(result)
 }
 
-/// One reachable point of [`summarize_descent_blockers`]'s dataflow.
+/// One reachable point of [`walk_descent_body`]'s dataflow.
 ///
 /// The carried facts only lose information when two paths meet — `effect` goes
 /// false to true, disagreeing known-value slots go to `None`, freshness goes
@@ -2801,132 +2811,142 @@ fn known_goto_if_taken(
     Some(!predicate)
 }
 
-/// Analysis-local state for one top-level descent-blocker scan.
+/// `graphanalyze.py` `DependencyTracker`, local to one top-level analysis.
 ///
-/// `min_hit_depth` is the smallest `seen` index a back edge has hit since it
-/// was last reset (`usize::MAX` = none), the lowlink of the body being walked.
-/// `pending` holds summaries of bodies whose walk hit a back edge to a body
-/// still on `seen`; an entry is valid while `seen.len()` is greater than the
-/// recorded depth and is dropped when that body is popped. Neither lives on a
-/// JitCode or in a process-wide table.
-struct DescentBlockerWalk {
-    min_hit_depth: usize,
-    pending: Vec<(usize, usize, DescentBlockerSummary)>,
+/// Indexed by jitcode index (the table is dense, `jitcode_runtime::jitcode_count()`).
+pub(crate) struct DependencyTracker {
+    /// `current_stack`: the bodies being walked, outermost first.
+    current_stack: Vec<usize>,
+    /// Union-find parent per jitcode index; `NOT_ENTERED` = `graph not in graph_results`.
+    parent: Vec<usize>,
+    /// Per representative: `Dependency._result`, the raw join of every
+    /// member's `leave_with` result (the closure is applied on read).
+    result: Vec<DescentBlockerSummary>,
+    /// Per representative: whether the dependency is a cycle (a member
+    /// re-entered while its dependency was still open, including a self call).
+    cyclic: Vec<bool>,
+    /// Per representative: the lowest `current_stack` position of a member
+    /// still on the stack; `None` once the dependency is complete.
+    stack_low: Vec<Option<usize>>,
+    /// Per representative: its members.
+    pub(crate) members: Vec<Vec<usize>>,
+    /// Bodies being walked with entry facts (identity trampolines); not
+    /// dependency members.
+    entry_stack: Vec<usize>,
 }
 
-impl DescentBlockerWalk {
+const NOT_ENTERED: usize = usize::MAX;
+
+impl DependencyTracker {
     fn new() -> Self {
+        Self::with_len(crate::jitcode_runtime::jitcode_count())
+    }
+
+    pub(crate) fn with_len(n: usize) -> Self {
         Self {
-            min_hit_depth: usize::MAX,
-            pending: Vec::new(),
+            current_stack: Vec::new(),
+            parent: vec![NOT_ENTERED; n],
+            result: vec![DescentBlockerSummary::default(); n],
+            cyclic: vec![false; n],
+            stack_low: vec![None; n],
+            members: vec![Vec::new(); n],
+            entry_stack: Vec::new(),
+        }
+    }
+
+    pub(crate) fn find(&mut self, g: usize) -> usize {
+        let p = self.parent[g];
+        debug_assert_ne!(p, NOT_ENTERED);
+        if p != g {
+            let r = self.find(p);
+            self.parent[g] = r;
+            r
+        } else {
+            g
+        }
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> usize {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return ra;
+        }
+        let (keep, drop) = if self.members[ra].len() >= self.members[rb].len() {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        self.parent[drop] = keep;
+        self.result[keep] = self.result[keep].join(self.result[drop]);
+        let mut dropped = std::mem::take(&mut self.members[drop]);
+        self.members[keep].append(&mut dropped);
+        // Both sides are Some while a cycle is being formed
+        // (`graphanalyze.py` `DependencyTracker.enter`).
+        self.stack_low[keep] = match (self.stack_low[keep], self.stack_low[drop]) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        self.cyclic[keep] = true;
+        keep
+    }
+
+    pub(crate) fn enter(&mut self, g: usize) -> bool {
+        if self.parent[g] == NOT_ENTERED {
+            self.parent[g] = g;
+            self.members[g] = vec![g];
+            self.stack_low[g] = Some(self.current_stack.len());
+            self.current_stack.push(g);
+            return true;
+        }
+        let r = self.find(g);
+        if let Some(j) = self.stack_low[r] {
+            // `graphanalyze.py` `DependencyTracker.enter`: union
+            // `current_stack[i]` from the matching stack position down to
+            // `graph`. Positions `j..` are the path from that member to the
+            // top. `stack_low` also covers a member that already left the
+            // stack while its dependency is open, which upstream's set-based
+            // check would miss.
+            for i in j..self.current_stack.len() {
+                let other = self.current_stack[i];
+                self.union(other, r);
+            }
+            let r = self.find(r);
+            self.cyclic[r] = true;
+        }
+        false
+    }
+
+    pub(crate) fn leave_with(&mut self, local: DescentBlockerSummary) -> Option<usize> {
+        let g = self.current_stack.pop().unwrap();
+        let pos = self.current_stack.len();
+        let r = self.find(g);
+        self.result[r] = self.result[r].join(local);
+        if self.stack_low[r] == Some(pos) {
+            self.stack_low[r] = None;
+            Some(r)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn get_cached_result(&mut self, g: usize) -> DescentBlockerSummary {
+        let r = self.find(g);
+        if self.cyclic[r] {
+            self.result[r].close_over_cycle()
+        } else {
+            self.result[r]
         }
     }
 }
 
-/// Recursive worker of [`descent_blocker_summary`].  `seen` is the stack of
-/// jitcode indices currently being scanned.
-fn summarize_descent_blockers(
+/// `graphanalyze.py` `GraphAnalyzer.analyze_direct_call`.
+fn analyze_direct_call(
     jitcode_index: usize,
-    seen: &mut Vec<usize>,
+    tracker: &mut DependencyTracker,
 ) -> DescentBlockerSummary {
-    let mut walk = DescentBlockerWalk::new();
-    summarize_descent_blockers_with_entry_inner(jitcode_index, seen, &[], &mut walk)
-}
-
-/// [`summarize_descent_blockers`] for a callee, memoized on the callee's body
-/// when the answer belongs to that body.
-///
-/// A callee is scanned with no entry facts, so what it computes is the same
-/// fact-free summary [`descent_blocker_summary`] holds — except under a cycle,
-/// where a body already on the stack answers "executes an effect, names no
-/// blocker" for the occurrence that opened the cycle rather than for the body.
-///
-/// Caching follows the lowlink of the walk. A back edge records the `seen`
-/// index of its target as `min_hit_depth`. After walking a callee at stack
-/// depth `d`:
-/// - `min_hit_depth >= d` means every back edge was to this body or a
-///   descendant, so the summary is the body's own answer and is stored on the
-///   JitCode. A self-recursive body is this case: its back edges answer the
-///   cycle default, which is exactly what a top-level
-///   [`descent_blocker_summary`] of that body computes, so caching it agrees
-///   with the entry point.
-/// - `min_hit_depth < d` means the summary still depends on an ancestor still
-///   on `seen`; it is kept in the analysis-local `pending` list and reused
-///   while that ancestor remains, folding the recorded hit depth into the
-///   caller's lowlink.
-fn summarize_descent_blockers_cached(
-    jitcode_index: usize,
-    seen: &mut Vec<usize>,
-    walk: &mut DescentBlockerWalk,
-) -> DescentBlockerSummary {
-    if seen.contains(&jitcode_index) {
-        return summarize_descent_blockers_with_entry_inner(jitcode_index, seen, &[], walk);
-    }
-    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
-        return summarize_descent_blockers_with_entry_inner(jitcode_index, seen, &[], walk);
-    };
-    if let Some(cached) = jitcode.descent_blocker_summary_if_computed() {
-        return cached;
-    }
-    if let Some(&(_, hit, summary)) = walk
-        .pending
-        .iter()
-        .find(|(index, _, _)| *index == jitcode_index)
-    {
-        walk.min_hit_depth = walk.min_hit_depth.min(hit);
-        return summary;
-    }
-    let outer = walk.min_hit_depth;
-    walk.min_hit_depth = usize::MAX;
-    let depth = seen.len();
-    let summary = summarize_descent_blockers_with_entry_inner(jitcode_index, seen, &[], walk);
-    let hit = walk.min_hit_depth;
-    if hit >= depth {
-        jitcode.descent_blocker_summary(|| summary);
-        walk.pending.retain(|&(_, valid, _)| valid < depth);
-        walk.min_hit_depth = outer;
-    } else {
-        walk.pending.push((jitcode_index, hit, summary));
-        walk.min_hit_depth = outer.min(hit);
-    }
-    summary
-}
-
-/// [`summarize_descent_blockers`] with concrete facts known at the entry of
-/// the top body.  An identity trampoline (`inline_call_*` whose R varlist is
-/// exactly `[0]`) forwards a known r0 array length into the callee; every
-/// other callee keeps the fact-free summary.
-fn summarize_descent_blockers_with_entry(
-    jitcode_index: usize,
-    seen: &mut Vec<usize>,
-    entry_array_lengths: &[(usize, usize)],
-) -> DescentBlockerSummary {
-    // This walk state belongs to this analysis stack, not to the executing
-    // thread. Every recursive callee shares it; an independent analysis
-    // (including a reentrant one) must not change its value.
-    //
-    // `min_hit_depth` is the lowlink: the smallest `seen` index a back edge
-    // has hit since the current body reset it. A callee whose lowlink stays at
-    // or below its own stack depth owns its summary (JitCode OnceLock); a
-    // callee whose lowlink points at an ancestor keeps the summary in
-    // `pending` until that ancestor is popped.
-    let mut walk = DescentBlockerWalk::new();
-    summarize_descent_blockers_with_entry_inner(jitcode_index, seen, entry_array_lengths, &mut walk)
-}
-
-fn summarize_descent_blockers_with_entry_inner(
-    jitcode_index: usize,
-    seen: &mut Vec<usize>,
-    entry_array_lengths: &[(usize, usize)],
-    walk: &mut DescentBlockerWalk,
-) -> DescentBlockerSummary {
-    if let Some(pos) = seen.iter().position(|&index| index == jitcode_index) {
-        walk.min_hit_depth = walk.min_hit_depth.min(pos);
-        return DescentBlockerSummary {
-            may_execute_effect: true,
-            ..DescentBlockerSummary::default()
-        };
-    }
     let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
         // A body the scan cannot obtain is a callee it holds nothing about, so
         // it answers the same way as an `inline_call` whose descr names no
@@ -2945,9 +2965,41 @@ fn summarize_descent_blockers_with_entry_inner(
         // 2335 in this build, over a table of 2905 whose indices are dense.
         return body_not_walked();
     };
-    seen.push(jitcode_index);
+    if let Some(cached) = jitcode.descent_blocker_summary_if_computed() {
+        return cached;
+    }
+    if !tracker.enter(jitcode_index) {
+        return tracker.get_cached_result(jitcode_index);
+    }
+    let local = walk_descent_body(jitcode_index, &[], tracker);
+    if let Some(r) = tracker.leave_with(local) {
+        // Publish only on completion: the `OnceLock` cannot hold a partial
+        // result, unlike upstream's shared `_analyzed_calls`
+        // (`graphanalyze.py` `DependencyTracker` /
+        // `Dependency.merge_with_result`).
+        let merged = tracker.get_cached_result(r);
+        for &m in &tracker.members[r] {
+            if let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(m) {
+                jc.descent_blocker_summary(|| merged);
+            }
+        }
+    }
+    // Upstream `GraphAnalyzer.analyze_direct_call` returns the local result,
+    // equivalent only for a pure join. This summary is path-sensitive, so
+    // the closed cached join is the answer a caller must see.
+    tracker.get_cached_result(jitcode_index)
+}
+
+fn walk_descent_body(
+    idx: usize,
+    entry_array_lengths: &[(usize, usize)],
+    tracker: &mut DependencyTracker,
+) -> DescentBlockerSummary {
+    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(idx) else {
+        return body_not_walked();
+    };
     let descrs = crate::jitcode_runtime::descr_ref_table();
-    let summary = summarize_body_blockers_with(
+    summarize_body_blockers_with(
         jitcode.code.as_slice(),
         jitcode.num_regs_i(),
         jitcode.constants_i.as_slice(),
@@ -2956,27 +3008,36 @@ fn summarize_descent_blockers_with_entry_inner(
                 .at(descr_index)
                 .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))?;
             match entry_lens {
-                [] => Some(summarize_descent_blockers_cached(callee, seen, walk)),
-                // Nested identity-trampoline facts stay on this `seen` path.
-                // The entry-length OnceLock starts an empty `seen`, so an
-                // A → B → A trampoline would reenter A's in-progress slot.
-                other => Some(summarize_descent_blockers_with_entry_inner(
-                    callee, seen, other, walk,
-                )),
+                [] => Some(analyze_direct_call(callee, tracker)),
+                other => Some(walk_with_entry_facts(callee, other, tracker)),
             }
         },
         &mut |_blocker, _effect| true,
         &mut residual_call_is_effect_free,
         &mut switch_descr_targets,
         entry_array_lengths,
-        descr_refs_for_jitcode_index(jitcode_index),
-    );
-    seen.pop();
-    walk.pending.retain(|&(_, valid, _)| valid < seen.len());
+        descr_refs_for_jitcode_index(idx),
+    )
+}
+
+fn walk_with_entry_facts(
+    idx: usize,
+    entry_array_lengths: &[(usize, usize)],
+    tracker: &mut DependencyTracker,
+) -> DescentBlockerSummary {
+    // A trampoline cycle with entry facts is not a dependency member;
+    // declining is the sound answer (the old stub answered
+    // `{may_execute_effect: true, no blocker}`).
+    if tracker.entry_stack.contains(&idx) {
+        return body_not_walked();
+    }
+    tracker.entry_stack.push(idx);
+    let summary = walk_descent_body(idx, entry_array_lengths, tracker);
+    tracker.entry_stack.pop();
     summary
 }
 
-/// The dataflow of [`summarize_descent_blockers`] over one body's bytes.
+/// The dataflow of [`walk_descent_body`] over one body's bytes.
 ///
 /// `callee_summary` answers an `inline_call`'s descr operand with the callee's
 /// own summary, or `None` when that operand names no JitCode.  Splitting it out
@@ -30373,13 +30434,15 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     // before residualizing the whole helper via fnaddr.
     //
     // Inplace tags (`a += i`) lower as a named `inplace_add` body, not
-    // `binary_value_from_tag`.  Without the I-list / helper-name tag
-    // those calls never reached `try_emit_exact_int_binop`.
+    // `binary_value_from_tag`; their tag comes from the callee's name.  The
+    // first int argument is a compact BINARY tag only for the verified
+    // `binary_value_from_tag` callee: `binary_value` passes a
+    // `BinaryOperator` discriminant in the same slot (`InplaceFloorDivide`
+    // is 15, the compact tag for `InplaceMultiply`).
     let is_binary_from_tag =
         super::specialize::jitcode_is_binary_value_from_tag(ctx.raw_descrs, sub_index, &sub_body);
     let op_tag = match int_arg_concretes.first() {
         Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        Some(ConcreteValue::Int(tag)) if inplace_int_arith_tag(*tag) => Some(*tag),
         _ => super::specialize::binary_op_tag_for_helper_index(
             ctx.raw_descrs,
             sub_index,
@@ -30387,46 +30450,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         )
         .filter(|&tag| inplace_int_arith_tag(tag)),
     };
-    // Residual BINARY_OP records the raising arm before dest-write
-    // (`try_walker_specialize_binary_op_int_zero_div`).  Flatten lands
-    // `acc //= 0` here, so the same raise must fire before a helper
-    // walk dest-writes a wrap.  Skipping `GUARD_FALSE` of a proven
-    // `int_eq(0, 0)` avoided InvalidLoop but left that wrap as the
-    // compiled result (`exception_loop_warmup`).
-    //
-    // The raw I-list concrete is a BINARY tag only for `binary_value_from_tag`.
-    // `compare_value_from_tag` puts a COMPARE tag in the same slot, so reading
-    // it as a BINARY tag makes every `a < b` look like a divisor operand.  The
-    // helper-index fallback keys on the callee's name instead, so it needs no
-    // such gate.
-    let zero_div_tag = match int_arg_concretes.first() {
-        Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        _ => super::specialize::binary_op_tag_for_helper_index(
-            ctx.raw_descrs,
-            sub_index,
-            &int_arg_concretes,
-        ),
-    };
-    if dst_bank == 'r'
-        && ref_args.len() == 2
-        && let Some(div_tag) = zero_div_tag
-        && let Ok(setup) =
-            inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
-        && let Some(call_descr) = setup.descr.as_call_descr()
-        && let Some(outcome) = spec_gate(SpecFold::BinaryOpIntZeroDiv, || {
-            super::specialize::try_walker_specialize_binary_op_int_zero_div(
-                ctx,
-                op.pc,
-                div_tag,
-                &ref_args,
-                &setup.allboxes,
-                call_descr,
-                dst_bank,
-            )
-        })?
-    {
-        return Ok((outcome, op.next_pc));
-    }
     if dst_bank == 'r'
         && ref_args.len() == 2
         && let Some(op_tag) = op_tag

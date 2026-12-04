@@ -70536,3 +70536,546 @@ fn interp_bytesio_getsize_lowers() {
     crate::test_support::lower_function(llbc, "interp_bytesio::<Impl>::getsize")
         .expect("lower W_BytesIO::getsize");
 }
+
+/// A copy of a `&dyn Trait` field passed to a direct call carries both
+/// fat words (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+#[test]
+fn dyn_trait_field_copy_passes_both_words_to_a_direct_call() {
+    use crate::model::{CallTarget, OpKind, VecFieldPart};
+
+    let span = serde_json::json!({"data": {
+        "file_id": 0,
+        "beg": {"line": 1, "col": 0},
+        "end": {"line": 1, "col": 10}
+    }});
+    let meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["static", holder_adt, "Shared"]});
+    let fat_ty =
+        serde_json::json!({"Ref": ["static", {"DynTrait": dyn_predicate_trait0()}, "Shared"]});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let field_attr = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "Holder"]),
+        "kind": {"Struct": [{
+            "name": "slot",
+            "ty": fat_ty,
+            "attr_info": field_attr
+        }]}
+    });
+    let dyn_impl_vtable_desc = serde_json::json!({
+        "def_id": 1,
+        "item_meta": meta(&["pyre_object", "lltype", "DynImplVtableDesc"]),
+        "kind": {"Struct": [
+            {"name": "impl_key", "ty": {"Literal": "Str"}, "attr_info": field_attr},
+            {"name": "trait_leaf", "ty": {"Literal": "Str"}, "attr_info": field_attr}
+        ]}
+    });
+    let desc_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": empty_generics}
+    });
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let named_local = |i: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": i, "name": name, "span": span, "ty": ty});
+    let slot_place = place(
+        serde_json::json!({"Projection": [
+            place(serde_json::json!({"Projection": [
+                place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &fat_ty,
+    );
+    let take_storage = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "take_storage"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fat_ty.clone(), i64_ty.clone()],
+            "output": i64_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                named_local(0, None, &i64_ty),
+                named_local(1, Some("s"), &fat_ty),
+                named_local(2, Some("obj"), &i64_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &i64_ty),
+                        {"Use": [{"Read": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let call_take = serde_json::json!({
+        "def_id": 1,
+        "item_meta": meta(&["fixture", "call_take"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ref.clone(), i64_ty.clone()],
+            "output": i64_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                named_local(0, None, &i64_ty),
+                named_local(1, Some("holder"), &holder_ref),
+                named_local(2, Some("obj"), &i64_ty),
+                named_local(3, None, &fat_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &fat_ty),
+                            {"Use": [{"Read": slot_place}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 0},
+                                "generics": empty_generics
+                            }},
+                            "args": [
+                                {"Move": place(serde_json::json!({"Local": 3}), &fat_ty)},
+                                {"Read": place(serde_json::json!({"Local": 2}), &i64_ty)}
+                            ]
+                        },
+                        "dest": place(serde_json::json!({"Local": 0}), &i64_ty),
+                        "target": 1,
+                        "on_unwind": 2
+                    }}}
+                },
+                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+            ]
+        }}
+    });
+    let registered = serde_json::json!({
+        "def_id": 2,
+        "item_meta": meta(&["fixture", "RegisteredVtable"]),
+        "signature": {"is_unsafe": false, "inputs": [], "output": desc_adt},
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 0, "locals": [named_local(0, None, &desc_adt)]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &desc_adt),
+                        {"Aggregate": [
+                            "Tuple",
+                            [
+                                {"Const": [{"Str": "fixture::Concrete"}, {"Literal": "Str"}]},
+                                {"Const": [{"Str": "Storage"}, {"Literal": "Str"}]}
+                            ]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let global = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "RegisteredVtable"]),
+        "global_kind": {"Static": {
+            "is_mut": false,
+            "is_safe": true,
+            "is_thread_local": false
+        }},
+        "ty": desc_adt,
+        "value": {"Value": [0, [
+            {"Call": [
+                {"kind": {"Fun": 2}, "generics": empty_generics},
+                []
+            ]},
+            desc_adt
+        ]]}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [holder, dyn_impl_vtable_desc],
+            "fun_decls": [take_storage, call_take, registered],
+            "global_decls": [global],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(&["fixture", "Storage"]),
+                "methods": [{"skip_binder": {"name": "head"}}]
+            }],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "call_take").expect("lower call_take");
+    let take_calls: Vec<_> = graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("take_storage") => {
+                Some(args.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        take_calls.len(),
+        1,
+        "exactly one direct Call to take_storage; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        take_calls[0].len(),
+        3,
+        "take_storage receives data + vtable + obj; args={:?} graph={}",
+        take_calls[0],
+        graph.dump()
+    );
+    let producer = |var: &crate::flowspace::model::Variable| {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(var))
+            .map(|op| &op.kind)
+    };
+    let mut saw_fat_data = false;
+    let mut saw_fat_meta = false;
+    for arg in take_calls[0] {
+        let Some(var) = arg.as_variable() else {
+            continue;
+        };
+        let Some(OpKind::FieldRead { field, .. }) = producer(var) else {
+            continue;
+        };
+        if field.name == "slot" && field.vec_part == Some(VecFieldPart::FatData) {
+            saw_fat_data = true;
+        }
+        if field.name == "slot" && field.vec_part == Some(VecFieldPart::FatMeta) {
+            saw_fat_meta = true;
+        }
+    }
+    assert!(
+        saw_fat_data && saw_fat_meta,
+        "call args include slot FatData and FatMeta; args={:?} graph={}",
+        take_calls[0],
+        graph.dump()
+    );
+
+    let callee =
+        crate::test_support::lower_function(&llbc, "take_storage").expect("lower take_storage");
+    assert_eq!(
+        callee.block(callee.startblock).inputargs.len(),
+        3,
+        "take_storage startblock is data + vtable + obj; graph={}",
+        callee.dump()
+    );
+}
+
+/// A copy of `DictStrategyRef.imp` (`&dyn Trait`) passed to a direct
+/// call on both arms of an `if` carries both fat words. The field read
+/// is tagged `FatVtable`; `direct_fat_field_read` must still split it
+/// (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+#[test]
+fn dyn_strategy_ref_imp_copy_reads_both_fat_words() {
+    use crate::model::{CallTarget, OpKind, VecFieldPart};
+
+    let span = serde_json::json!({"data": {
+        "file_id": 0,
+        "beg": {"line": 1, "col": 0},
+        "end": {"line": 1, "col": 10}
+    }});
+    let meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["static", holder_adt, "Shared"]});
+    let fat_ty =
+        serde_json::json!({"Ref": ["static", {"DynTrait": dyn_predicate_trait0()}, "Shared"]});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let field_attr = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "DictStrategyRef"]),
+        "kind": {"Struct": [{
+            "name": "imp",
+            "ty": fat_ty,
+            "attr_info": field_attr
+        }]}
+    });
+    let dyn_impl_vtable_desc = serde_json::json!({
+        "def_id": 1,
+        "item_meta": meta(&["pyre_object", "lltype", "DynImplVtableDesc"]),
+        "kind": {"Struct": [
+            {"name": "impl_key", "ty": {"Literal": "Str"}, "attr_info": field_attr},
+            {"name": "trait_leaf", "ty": {"Literal": "Str"}, "attr_info": field_attr}
+        ]}
+    });
+    let desc_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": empty_generics}
+    });
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let named_local = |i: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": i, "name": name, "span": span, "ty": ty});
+    let imp_place = place(
+        serde_json::json!({"Projection": [
+            place(serde_json::json!({"Projection": [
+                place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &fat_ty,
+    );
+    let take_storage = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "take_storage"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fat_ty.clone(), i64_ty.clone()],
+            "output": i64_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 2, "locals": [
+                named_local(0, None, &i64_ty),
+                named_local(1, Some("s"), &fat_ty),
+                named_local(2, Some("obj"), &i64_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &i64_ty),
+                        {"Use": [{"Read": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let call_on_arm = |target: u64, on_unwind: u64| {
+        serde_json::json!({
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {
+                        "kind": {"Fun": 0},
+                        "generics": empty_generics
+                    }},
+                    "args": [
+                        {"Move": place(serde_json::json!({"Local": 4}), &fat_ty)},
+                        {"Read": place(serde_json::json!({"Local": 3}), &i64_ty)}
+                    ]
+                },
+                "dest": place(serde_json::json!({"Local": 0}), &i64_ty),
+                "target": target,
+                "on_unwind": on_unwind
+            }}}
+        })
+    };
+    let call_take = serde_json::json!({
+        "def_id": 1,
+        "item_meta": meta(&["fixture", "call_take"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ref.clone(), bool_ty.clone(), i64_ty.clone()],
+            "output": i64_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 3, "locals": [
+                named_local(0, None, &i64_ty),
+                named_local(1, Some("holder"), &holder_ref),
+                named_local(2, Some("flag"), &bool_ty),
+                named_local(3, Some("obj"), &i64_ty),
+                named_local(4, None, &fat_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 4}), &fat_ty),
+                            {"Use": [{"Read": imp_place}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": place(serde_json::json!({"Local": 2}), &bool_ty)},
+                        "targets": {"If": [1, 2]}
+                    }}}
+                },
+                call_on_arm(3, 4),
+                call_on_arm(3, 4),
+                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+            ]
+        }}
+    });
+    let registered = serde_json::json!({
+        "def_id": 2,
+        "item_meta": meta(&["fixture", "RegisteredVtable"]),
+        "signature": {"is_unsafe": false, "inputs": [], "output": desc_adt},
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 0, "locals": [named_local(0, None, &desc_adt)]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &desc_adt),
+                        {"Aggregate": [
+                            "Tuple",
+                            [
+                                {"Const": [{"Str": "fixture::Concrete"}, {"Literal": "Str"}]},
+                                {"Const": [{"Str": "Storage"}, {"Literal": "Str"}]}
+                            ]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let global = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "RegisteredVtable"]),
+        "global_kind": {"Static": {
+            "is_mut": false,
+            "is_safe": true,
+            "is_thread_local": false
+        }},
+        "ty": desc_adt,
+        "value": {"Value": [0, [
+            {"Call": [
+                {"kind": {"Fun": 2}, "generics": empty_generics},
+                []
+            ]},
+            desc_adt
+        ]]}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [holder, dyn_impl_vtable_desc],
+            "fun_decls": [take_storage, call_take, registered],
+            "global_decls": [global],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(&["fixture", "Storage"]),
+                "methods": [{"skip_binder": {"name": "head"}}]
+            }],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "call_take")
+        .expect("lower call_take of DictStrategyRef.imp copy");
+    let take_calls: Vec<_> = graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("take_storage") => {
+                Some(args.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        take_calls.len(),
+        2,
+        "one take_storage Call on each if arm; graph={}",
+        graph.dump()
+    );
+    for args in &take_calls {
+        assert_eq!(
+            args.len(),
+            3,
+            "take_storage receives data + vtable + obj; args={:?} graph={}",
+            args,
+            graph.dump()
+        );
+    }
+    let mut saw_fat_data = false;
+    let mut saw_fat_meta = false;
+    for op in graph_ops(&graph) {
+        let OpKind::FieldRead { field, .. } = &op.kind else {
+            continue;
+        };
+        if field.name == "imp" && field.vec_part == Some(VecFieldPart::FatData) {
+            saw_fat_data = true;
+        }
+        if field.name == "imp" && field.vec_part == Some(VecFieldPart::FatMeta) {
+            saw_fat_meta = true;
+        }
+    }
+    assert!(
+        saw_fat_data && saw_fat_meta,
+        "graph contains imp FatData and FatMeta reads; graph={}",
+        graph.dump()
+    );
+
+    let callee =
+        crate::test_support::lower_function(&llbc, "take_storage").expect("lower take_storage");
+    assert_eq!(
+        callee.block(callee.startblock).inputargs.len(),
+        3,
+        "take_storage startblock is data + vtable + obj; graph={}",
+        callee.dump()
+    );
+}

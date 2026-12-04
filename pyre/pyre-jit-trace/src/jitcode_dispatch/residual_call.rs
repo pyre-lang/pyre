@@ -13257,19 +13257,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         }
                         None
                     } else {
-                        // The exact-int zero-divisor raise runs BEFORE the
-                        // descent: the descended body reaches its
-                        // `ZeroDivisionError` through an opaque published
-                        // materialiser, whose concrete result no longer
-                        // virtualizes (see
-                        // `try_walker_specialize_binary_op_int_zero_div`).
-                        if let Some(outcome) = spec_gate(SpecFold::BinaryOpIntZeroDiv, || {
-                            try_walker_specialize_binary_op_int_zero_div(
-                                ctx, op.pc, op_tag, &r_args, &allboxes, call_descr, dst_bank,
-                            )
-                        })? {
-                            return Ok((outcome, op.next_pc));
-                        }
                         // Descend the helper whole ahead of the hand folds, so
                         // their `consulted` counts read whether the descent
                         // took the site.

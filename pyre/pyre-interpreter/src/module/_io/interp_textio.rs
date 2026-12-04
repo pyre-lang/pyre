@@ -379,6 +379,7 @@ impl W_TextIOWrapper {
 
     /// Pin the receiver so [`Self::from_slot`] can recover it, and answer the
     /// slot it landed in.
+    #[majit_macros::always_inline]
     fn pin_self(&self) -> usize {
         super::pin_io_self(self.self_obj())
     }

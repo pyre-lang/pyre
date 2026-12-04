@@ -361,7 +361,6 @@ spec_folds! {
     LoadClassmethodAttr  => ("load_classmethod_attr",    "residual_call", "-"),
     LoadBoundMethodAttr  => ("load_bound_method_attr",   "residual_call", "-"),
     Subscr               => ("subscr",                   "residual_call,inline_call", "-"),
-    BinaryOpIntZeroDiv   => ("binary_op_int_zero_div",   "residual_call,inline_call", "-"),
     Unpack               => ("unpack",                   "residual_call", "-"),
     InstanceNext         => ("instance_next",            "residual_call", "-"),
     InstanceIter         => ("instance_iter",            "residual_call", "-"),

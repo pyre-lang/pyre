@@ -69,6 +69,7 @@ impl W_BufferedRandom {
         super::from_pinned_slot(slot)
     }
 
+    #[majit_macros::always_inline]
     fn pin_self(&self) -> usize {
         super::pin_io_self(self.self_obj())
     }

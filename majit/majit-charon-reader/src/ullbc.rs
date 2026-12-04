@@ -2978,6 +2978,139 @@ pub fn strip_cleanup_blocks(mut body: Unstructured) -> Unstructured {
     body
 }
 
+/// `inline.py BaseInliner.inline_once` at ULLBC level: replace the Call
+/// terminator of block `call_bb` in `caller` with the body of `callee`.
+///
+/// Call terminator JSON, the same slots `for_each_term_kind_block_index`
+/// walks for `TermKind::Call`: `["Call"]["call"]["args"]`, `["Call"]["dest"]`,
+/// normal successor `["Call"]["target"]`, unwind `["Call"]["on_unwind"]`.
+pub fn splice_call_site(
+    caller: &mut Unstructured,
+    call_bb: usize,
+    callee: &Unstructured,
+) -> Result<(), &'static str> {
+    let (args, dest, target, on_unwind, call_span) = {
+        let bb = caller.body().get(call_bb).ok_or("no-call")?;
+        let kind = bb.terminator.kind_value();
+        let call_term = kind.get("Call").ok_or("no-call")?;
+        let args = call_term
+            .get("call")
+            .and_then(|c| c.get("args"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let dest = call_term.get("dest").cloned().unwrap_or(Value::Null);
+        let target = call_term
+            .get("target")
+            .and_then(Value::as_u64)
+            .ok_or("diverging-call")?;
+        let on_unwind = call_term.get("on_unwind").and_then(Value::as_u64);
+        let call_span = bb
+            .terminator
+            .span
+            .clone()
+            .unwrap_or_else(|| caller.span.clone());
+        (args, dest, target, on_unwind, call_span)
+    };
+
+    let lo = caller.locals.locals.len() as u64;
+    let mut remap = vec![None; callee.locals.locals.len()];
+    for (i, loc) in callee.locals.locals.iter().enumerate() {
+        let mut new_loc = loc.clone();
+        new_loc.index += lo;
+        new_loc.name = None;
+        caller.locals.locals.push(new_loc);
+        remap[i] = Some(lo + i as u64);
+    }
+
+    let bo = caller.body().len() as u64;
+    let mut old_to_new = vec![None; callee.body().len()];
+    for i in 0..callee.body().len() {
+        old_to_new[i] = Some(bo + i as u64);
+    }
+
+    let callee_ret_ty = callee
+        .locals
+        .locals
+        .first()
+        .map(ty_ref_to_json_of_local)
+        .unwrap_or(Value::Null);
+
+    let mut new_blocks = Vec::with_capacity(callee.body().len());
+    for callee_bb in callee.body() {
+        let mut bb = callee_bb.clone();
+        let mut statements = Vec::with_capacity(bb.statements.len() + 1);
+        for st in &bb.statements {
+            let mut kind = st.kind_value().clone();
+            remap_local_indices(&mut kind, &remap);
+            statements.push(statement_from_kind(kind, st.span.clone()));
+        }
+        let mut term_kind = bb.terminator.kind_value().clone();
+        remap_local_indices(&mut term_kind, &remap);
+        remap_term_kind_block_indices(&mut term_kind, &old_to_new, 0);
+        if term_kind.as_str() == Some("Return") {
+            let assign = serde_json::json!({
+                "Assign": [
+                    dest.clone(),
+                    {"Use": [{"Move": {"kind": {"Local": lo}, "ty": callee_ret_ty.clone()}}, "No"]}
+                ]
+            });
+            let span = bb
+                .terminator
+                .span
+                .clone()
+                .unwrap_or_else(|| call_span.clone());
+            statements.push(statement_from_kind(assign, span));
+            term_kind = serde_json::json!({"Goto": {"target": target}});
+        } else if term_kind.as_str() == Some("UnwindResume") {
+            if let Some(uw) = on_unwind {
+                term_kind = serde_json::json!({"Goto": {"target": uw}});
+            }
+        }
+        bb.statements = statements;
+        bb.set_terminator_kind(term_kind);
+        new_blocks.push(bb);
+    }
+
+    let arg_assigns: Vec<Statement> = args
+        .iter()
+        .enumerate()
+        .map(|(k, arg)| {
+            let local_idx = lo + 1 + k as u64;
+            let ty = caller
+                .locals
+                .locals
+                .get(local_idx as usize)
+                .map(ty_ref_to_json_of_local)
+                .unwrap_or(Value::Null);
+            let assign = serde_json::json!({
+                "Assign": [
+                    {"kind": {"Local": local_idx}, "ty": ty},
+                    {"Use": [arg, "No"]}
+                ]
+            });
+            statement_from_kind(assign, call_span.clone())
+        })
+        .collect();
+    {
+        let caller_bb = &mut caller.body_mut()[call_bb];
+        caller_bb.statements.extend(arg_assigns);
+        caller_bb.set_terminator_kind(serde_json::json!({"Goto": {"target": bo}}));
+    }
+    caller.body_mut().extend(new_blocks);
+    Ok(())
+}
+
+fn ty_ref_to_json_of_local(loc: &Local) -> Value {
+    match &loc.ty {
+        TyRef::Dedup { id } => serde_json::json!({ "Deduplicated": id }),
+        TyRef::Inline { value: (id, body) } => {
+            serde_json::json!({ "Value": [id, (*body.0).clone()] })
+        }
+        TyRef::Other(body) => (*body.0).clone(),
+    }
+}
+
 /// Inlinable promoted-constant initializer, keyed by global decl id.
 ///
 /// Charon 0.1.298 emits each promoted constant as its own `AnonConst`
@@ -6149,6 +6282,118 @@ mod tests {
         assert_eq!(
             body.body()[2].terminator.kind_value(),
             &serde_json::json!("UnwindResume")
+        );
+    }
+
+    fn local_at(index: u64) -> Value {
+        serde_json::json!({
+            "index": index,
+            "name": null,
+            "span": span(0),
+            "ty": {"Deduplicated": 0}
+        })
+    }
+
+    fn parse_unstructured(arg_count: u64, locals: Vec<Value>, blocks: Vec<Value>) -> Unstructured {
+        serde_json::from_value(serde_json::json!({
+            "span": span(0),
+            "locals": {"arg_count": arg_count, "locals": locals},
+            "body": blocks
+        }))
+        .expect("Unstructured fixture parses")
+    }
+
+    fn stmt_assign(kind: Value) -> Value {
+        serde_json::json!({
+            "span": span(0),
+            "kind": kind
+        })
+    }
+
+    /// `BaseInliner.inline_once`: a 1-arg callee `_0 = move _1; Return`
+    /// splices into a caller `[ret, a]` Call site.
+    #[test]
+    fn splice_call_site_inlines_callee_blocks_and_locals() {
+        let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": {"Deduplicated": 0}});
+        let mut caller = parse_unstructured(
+            1,
+            vec![local_at(0), local_at(1)],
+            vec![
+                bb(
+                    serde_json::json!({"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 0}, "generics": {}}},
+                            "args": [{"Move": place(1)}]
+                        },
+                        "dest": place(0),
+                        "target": 1,
+                        "on_unwind": 2
+                    }}),
+                    false,
+                    0,
+                ),
+                bb(serde_json::json!("Return"), false, 0),
+            ],
+        );
+        let callee = parse_unstructured(
+            1,
+            vec![local_at(0), local_at(1)],
+            vec![serde_json::json!({
+                "statements": [stmt_assign(serde_json::json!({
+                    "Assign": [
+                        place(0),
+                        {"Use": [{"Move": place(1)}, "No"]}
+                    ]
+                }))],
+                "terminator": {"span": span(0), "kind": "Return"},
+                "kind": "Regular"
+            })],
+        );
+        splice_call_site(&mut caller, 0, &callee).expect("splice");
+        assert_eq!(caller.locals.locals.len(), 4);
+        assert_eq!(caller.locals.arg_count, 1);
+        assert_eq!(
+            caller.body()[0].terminator.kind_value(),
+            &serde_json::json!({"Goto": {"target": 2}})
+        );
+        assert!(
+            caller.body()[0].statements.iter().any(|st| {
+                st.kind_value()
+                    .get("Assign")
+                    .and_then(|a| a.get(0))
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|k| k.get("Local"))
+                    == Some(&serde_json::json!(3))
+            }),
+            "argument assignment should target local 3"
+        );
+        let appended = &caller.body()[2];
+        let ret_assign = appended
+            .statements
+            .iter()
+            .map(|st| st.kind_value())
+            .find(|kind| {
+                kind.get("Assign")
+                    .and_then(|a| a.get(0))
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|k| k.get("Local"))
+                    == Some(&serde_json::json!(0))
+            })
+            .expect("appended block assigns the caller dest");
+        assert_eq!(
+            ret_assign
+                .get("Assign")
+                .and_then(|a| a.get(1))
+                .and_then(|u| u.get("Use"))
+                .and_then(|u| u.get(0))
+                .and_then(|op| op.get("Move"))
+                .and_then(|p| p.get("kind"))
+                .and_then(|k| k.get("Local")),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(
+            appended.terminator.kind_value(),
+            &serde_json::json!({"Goto": {"target": 1}})
         );
     }
 

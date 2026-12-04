@@ -1054,7 +1054,12 @@ fn ty_shape_from_ref(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind.eq_ignore_ascii_case("Mut"));
     let sized = !json_ty_is_unsized(inner, llbc, depth + 1);
-    pipeline::TyShape::Ref { mutable, sized }
+    let pointee = Box::new(ty_shape_from_json(Some(inner), llbc, depth + 1));
+    pipeline::TyShape::Ref {
+        mutable,
+        sized,
+        pointee,
+    }
 }
 
 #[cfg(feature = "mir-frontend")]
@@ -1285,6 +1290,10 @@ mod ty_shape_tests {
         json!({"RawPtr": [pointee, "Shared"]})
     }
 
+    fn ref_ty(inner: Value) -> Value {
+        json!({"Ref": ["Erased", inner, "Shared"]})
+    }
+
     fn path_adt(path: &str, args: Vec<Value>) -> Value {
         json!({"Adt": {"id": {"Path": path}, "generics": {"types": args}}})
     }
@@ -1312,6 +1321,28 @@ mod ty_shape_tests {
                 bits: 128
             }
         ));
+    }
+
+    #[test]
+    fn ty_shape_from_ref_records_the_pointee() {
+        match shape_of(ref_ty(path_adt("pyre_interpreter::error::PyError", vec![]))) {
+            TyShape::Ref { pointee, .. } => assert!(matches!(
+                *pointee,
+                TyShape::Adt { path, args }
+                    if path == "pyre_interpreter::error::PyError" && args.is_empty()
+            )),
+            other => panic!("expected Ref, got {other:?}"),
+        }
+        match shape_of(ref_ty(int_ty(false, "U8"))) {
+            TyShape::Ref { pointee, .. } => assert!(matches!(
+                *pointee,
+                TyShape::Int {
+                    signed: false,
+                    bits: 8
+                }
+            )),
+            other => panic!("expected Ref, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4123,6 +4154,13 @@ fn analyze_pipeline_from_module_paths(
     // callees join the BFS; a helper-only pipeline still accepts them.
     for path in &config.pipeline.helper_graphs {
         call_control.register_helper_graph(path.clone());
+    }
+    // `lower_error_carrier_edges` inserts `to_exc_object(carrier)` at each
+    // carrier raise after this BFS, so no source graph calls it.  Seed it
+    // like an `inline_calls_to` helper so the inserted call is a regular
+    // call of its graph (`call.py` `CallControl.find_all_graphs`).
+    if let Some(segments) = call_control.error_carrier().to_exc_object.clone() {
+        call_control.register_helper_graph(parse::CallPath::from_segments(segments));
     }
     // warmspot.py WarmRunnerDesc.make_virtualizable_infos —
     // assigns each registered driver's virtualizable metadata only after the

@@ -5657,7 +5657,7 @@ pub(in crate::front::mir) fn analyze_root_brackets(
 }
 
 /// The root-bracket guards [`lower_fun_decl`] takes out of this body, as MIR
-/// locals.
+/// locals. `context` supplies the `always_inline` hints the lowering splices with.
 ///
 /// An erased bracket publishes nothing, so it owes no rewind and lowers no
 /// close.  A test that counts closes needs this to tell that case from a close
@@ -5667,13 +5667,20 @@ pub(in crate::front::mir) fn analyze_root_brackets(
 /// `analyzed_calls` memo survives across bodies (`graphanalyze.py`
 /// `GraphAnalyzer._analyzed_calls`).
 pub fn erased_root_bracket_guards(
-    llbc: &Llbc,
+    context: &LowerContext<'_>,
     fd: &FunDecl,
     body: &Unstructured,
     root_stack_state: &RootStackState,
 ) -> Vec<usize> {
+    let llbc = context.llbc;
     // A body the scalar replacement rewrote keeps no bracket at all.
-    if let Ok(Some(_)) = shadow_stack_erase::erase_shadow_stack(fd, body, llbc) {
+    // The lowering erases after splicing the `always_inline` helpers
+    // (`erase_or_keep`); answer for the same body. A splice appends the
+    // callee's locals, so the body's own local indices are unchanged.
+    let always_inline = super::always_inline_from_hints(&context.func_hints);
+    if let Ok(Some(_)) = shadow_stack_erase::erase_after_inlining(fd, body, llbc, &|cfd| {
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
+    }) {
         return (0..body.locals.locals.len())
             .filter(|local| shadow_stack_erase::is_root_scope_local(body, llbc, *local))
             .collect();

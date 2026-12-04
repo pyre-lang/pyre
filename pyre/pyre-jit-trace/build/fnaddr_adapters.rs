@@ -147,6 +147,15 @@ fn is_pyerror_adt(ty: &TyShape) -> bool {
     matches!(ty, TyShape::Adt { path, .. } if path == PYERROR_PATH)
 }
 
+fn pyerror_ref_mutability(ty: &TyShape) -> Option<bool> {
+    match ty {
+        TyShape::Ref {
+            mutable, pointee, ..
+        } if is_pyerror_adt(pointee) => Some(*mutable),
+        _ => None,
+    }
+}
+
 fn shape_fits_word(ty: &TyShape) -> bool {
     match ty {
         TyShape::Bool | TyShape::Char => true,
@@ -220,6 +229,7 @@ struct SelectedAdapter<'a> {
     rust_path: String,
     arg_abi: &'a str,
     result_abi: char,
+    handle_refs: Vec<Option<bool>>,
 }
 
 fn select_target<'a>(
@@ -271,6 +281,7 @@ fn select_target<'a>(
         rust_path,
         arg_abi,
         result_abi,
+        handle_refs: decl.inputs.iter().map(pyerror_ref_mutability).collect(),
     })
 }
 
@@ -320,9 +331,13 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     } else {
         out.push('\n');
         for i in 0..adapter.arg_abi.len() {
-            out.push_str(
-                "            ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a",
-            );
+            // A `&PyError` parameter borrows a handle rebuilt from the word (`JitWordArg for PyError`).
+            match adapter.handle_refs.get(i) {
+                Some(&Some(true)) => out.push_str("            &mut "),
+                Some(&Some(false)) => out.push_str("            &"),
+                _ => out.push_str("            "),
+            }
+            out.push_str("::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a");
             let _ = write!(out, "{i}),\n");
         }
         out.push_str("        )");

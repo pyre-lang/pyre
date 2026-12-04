@@ -5020,7 +5020,13 @@ pub(in crate::front::mir) fn direct_fat_field_read(
             if let OpKind::FieldRead {
                 base, field, pure, ..
             } = &op.kind
-                && field.vec_part.is_none()
+                // A `&dyn` field read tagged `FatVtable` (`DictStrategyRef.imp`)
+                // is the same two-word slot; its data and metadata words are
+                // read like any fat field's.
+                && matches!(
+                    field.vec_part,
+                    None | Some(crate::model::VecFieldPart::FatVtable)
+                )
                 && !field.inline_vec
             {
                 return Some((base.clone(), field.clone(), *pure));

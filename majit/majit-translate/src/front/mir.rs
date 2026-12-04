@@ -3656,6 +3656,12 @@ pub(crate) struct CrateLoweringState {
     /// Harvested `specialize:memo` FunDecl keys (`llbc_hints`). Computed
     /// once with `dont_look_inside` from the same harvest / unioned bag.
     specialize_memo: std::collections::HashSet<String>,
+    /// Harvested `#[majit_macros::always_inline]` marker set, keyed the
+    /// same way `dont_look_inside` is. `inline.py always_inline(graph)`
+    /// reads `graph.func._always_inline_`; erase splices those helpers
+    /// before `analyze` so it sees the post-`auto_inline_graphs` shape
+    /// `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots` run on.
+    always_inline: std::collections::HashSet<String>,
     /// Harvested `oopspec:jit.*` paths from `func_hints` (the
     /// whole-program union when the provider filled that map). Residual
     /// `&Scalar` spills skip those callees: jtransform rewrites them to
@@ -3991,6 +3997,11 @@ impl CrateLoweringState {
             .filter(|(_, hints)| hints.iter().any(|h| h == "dont_look_inside"))
             .map(|(path, _)| path.clone())
             .collect();
+        let always_inline: std::collections::HashSet<String> = harvested
+            .iter()
+            .filter(|(_, hints)| hints.iter().any(|h| h == "always_inline"))
+            .map(|(path, _)| path.clone())
+            .collect();
         // `#[majit_macros::elidable]` callees (`llbc_hints.rs` maps the
         // `_elidable_function_` marker → `"elidable"`): the codewriter's
         // elidable effect already lowers the callsite to CALL_PURE and never
@@ -4056,6 +4067,7 @@ impl CrateLoweringState {
             immutable_fields,
             dont_look_inside,
             specialize_memo,
+            always_inline,
             oopspec_fns,
             elidable_residual,
             not_rpython,
@@ -4482,6 +4494,7 @@ impl<'l> CrateLowering<'l> {
             value_type_by_id,
             dont_look_inside,
             specialize_memo,
+            always_inline,
             oopspec_fns,
             spec,
             ..
@@ -4503,7 +4516,9 @@ impl<'l> CrateLowering<'l> {
         clear_unreachable_blocks(llbc, &mut body);
         elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
         elaborate_vec_drops(llbc, &mut body);
-        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc);
+        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+            crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
+        });
         // A single function whose body the driver does not yet handle
         // should not abort the whole-program build.  Capture
         // per-function errors into a side bucket and continue; they are
@@ -10266,6 +10281,16 @@ fn dont_look_inside_from_hints(
         .collect()
 }
 
+fn always_inline_from_hints(
+    hints: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<String> {
+    hints
+        .iter()
+        .filter(|(_, hs)| hs.iter().any(|h| h == "always_inline"))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 fn specialize_memo_from_hints(
     hints: &std::collections::HashMap<String, Vec<String>>,
 ) -> std::collections::HashSet<String> {
@@ -10355,7 +10380,10 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     })?;
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
     elaborate_vec_drops(llbc, &mut u);
-    let u = shadow_stack_erase::erase_or_keep(fd, u, llbc);
+    let always_inline = always_inline_from_hints(func_hints);
+    let u = shadow_stack_erase::erase_or_keep(fd, u, llbc, &|cfd| {
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
+    });
     let accum = AccumulatorFacts::build(llbc, &u);
     let builder_mode = accum.has_builder;
     let graph = lower_unstructured_with_static_addrs_and_attrs(

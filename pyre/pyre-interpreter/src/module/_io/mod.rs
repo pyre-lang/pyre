@@ -63,6 +63,7 @@ pub fn text_io_wrapper_type() -> PyObjectRef {
 /// collecting call. RPython's GC transform keeps `self` live
 /// (`interp_textio.py` / `interp_bufferedio.py` / `interp_fileio.py`); reload
 /// from the shadow-stack slot instead.
+#[majit_macros::always_inline]
 pub(crate) fn pin_io_self(obj: PyObjectRef) -> usize {
     let _ = pyre_object::gc_roots::pin_root(obj);
     pyre_object::gc_roots::shadow_stack_len() - 1

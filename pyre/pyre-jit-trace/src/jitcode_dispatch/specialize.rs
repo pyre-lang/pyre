@@ -18,33 +18,6 @@
 use super::*;
 use rustpython_wtf8::Wtf8;
 
-/// Replace an authentically executed builtin raise with ordinary trace
-/// allocations.  The exception's stored args are the authority for both
-/// wording and arity; keeping their objects as rooted trace constants avoids
-/// re-deriving messages while still letting escape analysis virtualize the
-/// exception and its args list when a handler discards them.
-fn walker_recorded_builtin_raise_is_supported(
-    exc: pyre_object::PyObjectRef,
-    expected_kind: pyre_object::interp_exceptions::ExcKind,
-) -> bool {
-    if exc.is_null()
-        || unsafe { !pyre_object::is_exception(exc) }
-        || unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc) } != expected_kind
-    {
-        return false;
-    }
-    let args_storage = unsafe { pyre_object::interp_exceptions::w_exception_get_args_storage(exc) };
-    if args_storage.is_null() {
-        return true;
-    }
-    let args_len = unsafe { pyre_object::interp_exceptions::rlist_len(args_storage) };
-    (0..args_len).all(|index| {
-        let arg = unsafe { pyre_object::interp_exceptions::rlist_getitem(args_storage, index) };
-        !arg.is_null()
-            && unsafe { pyre_object::is_str(arg) && pyre_object::is_exact_builtin_instance(arg) }
-    })
-}
-
 /// `GETFIELD_GC_R(ec, sys_exc_value)` then `SETFIELD_GC(exc, active,
 /// w_context)`, plus the same write on the concrete exception so the
 /// authoritative walk observes `__context__`.
@@ -79,91 +52,6 @@ fn walker_chain_exception_context<Sym: WalkSym>(
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_context(exc, active_concrete);
         }
-    }
-}
-
-fn walker_emit_recorded_builtin_raise<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    ec: OpRef,
-    exc: pyre_object::PyObjectRef,
-    expected_kind: pyre_object::interp_exceptions::ExcKind,
-) -> DispatchOutcome {
-    debug_assert!(walker_recorded_builtin_raise_is_supported(
-        exc,
-        expected_kind
-    ));
-    let _roots = pyre_object::gc_roots::push_roots();
-    // Read every pinned value back out of its slot instead of reusing the
-    // local that was handed to `pin_root`.  `pin_root` normalizes the address
-    // it publishes once a second mutator has existed (`gc_roots.rs`
-    // `RootScope::pin_root`), so past that point the caller's copy can still
-    // name the pre-forwarding object while the slot names the live one — and
-    // these values are baked into the trace as `ConstPtr`s, which outlive the
-    // walk.  Same shape as the zip/tuple concrete-shadow build below.
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let exc = pyre_object::gc_roots::pin_root(exc);
-    // The typeptr is a static. Capture it before later allocations move `exc`.
-    let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc) };
-    let args_storage = unsafe {
-        pyre_object::interp_exceptions::w_exception_get_args_storage(
-            pyre_object::gc_roots::shadow_stack_get(exc_slot),
-        )
-    };
-    let args_storage_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(args_storage);
-    let args_len = unsafe {
-        pyre_object::interp_exceptions::rlist_len(pyre_object::gc_roots::shadow_stack_get(
-            args_storage_slot,
-        ))
-    };
-    let mut concrete_args = Vec::with_capacity(args_len);
-    for index in 0..args_len {
-        let arg = unsafe {
-            pyre_object::interp_exceptions::rlist_getitem(
-                pyre_object::gc_roots::shadow_stack_get(args_storage_slot),
-                index,
-            )
-        };
-        let arg_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(arg);
-        concrete_args.push(pyre_object::gc_roots::shadow_stack_get(arg_slot));
-    }
-    let args = concrete_args
-        .iter()
-        .map(|&arg| ctx.trace_ctx.const_ref(arg as i64))
-        .collect::<Vec<_>>();
-    let args_list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &args);
-
-    let class = pyre_object::interp_exceptions::lookup_exc_class_for_kind(expected_kind);
-    let class = ctx.trace_ctx.const_ref(class as i64);
-    let raised = crate::helpers::emit_exception_new_inline(
-        ctx.trace_ctx,
-        expected_kind,
-        class,
-        args_list,
-        user,
-    );
-    ctx.trace_ctx.heap_cache_mut().class_now_known(raised);
-    // `emit_exception_new_inline` / `emit_rlist_inline` append to
-    // `opencoder.py Trace._ops`. Re-read the shadow-stack slot
-    // (`gc_roots.rs pin_root`) so `history.py *FrontendOp.value` and
-    // `WalkSession.last_exc_value_concrete` receive the forwarded
-    // address rather than the Copy `pin_root` returned at the start.
-    let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-    ctx.trace_ctx
-        .set_opref_concrete(raised, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
-    fbw_built_exc_insert(raised);
-    walker_chain_exception_context(ctx, ec, raised, exc, expected_kind, user);
-
-    fbw_count_executed_residual(false, true);
-    let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-    let exc_concrete = ConcreteValue::Ref(exc);
-    ctx.set_last_exc_value(raised, exc_concrete);
-    ctx.fbw_mode.class_of_last_exc_is_const = true;
-    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc as i64));
-    DispatchOutcome::SubRaise {
-        exc: raised,
-        exc_concrete,
     }
 }
 
@@ -413,124 +301,6 @@ fn walker_emit_int_py_div_or_mod<Sym: WalkSym>(
     ctx.trace_ctx
         .set_opref_concrete(r, majit_ir::Value::Int(concrete_result));
     (r, concrete_result)
-}
-
-/// Exact-int `//` / `%` by a zero divisor, recorded as the interpreter's raise
-/// rather than as the descent's materialiser call.
-///
-/// `binary_value_from_tag`'s `int_floordiv` / `int_mod` bodies build their
-/// `ZeroDivisionError` through `pyerror_zero_division_to_exc_object`, a
-/// published `dont_look_inside` materialiser (`front/result_exc.rs`
-/// `FUSED_KIND_CTORS`).  A descent therefore records the instance as the result
-/// of an opaque call, and an opaque call's result is a concrete object:
-/// `OptVirtualize` can fold away neither it, nor the `PyTraceback` the raise
-/// links onto it, nor the `sys_exc_value` save/restore around the handler.  A
-/// `try: x // 0 / except ZeroDivisionError:` loop then materialises all of them
-/// on every iteration.  `walker_emit_recorded_builtin_raise` records the same
-/// construction as generated ops, which the optimizer removes when nothing
-/// observes the instance.
-///
-/// The divisor test is a `GUARD_TRUE(int_eq(divisor, 0))`, so a later non-zero
-/// divisor side-exits to a bridge that takes the dividing arm.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_walker_specialize_binary_op_int_zero_div<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    op_tag: i64,
-    r_args: &[OpRef],
-    allboxes: &[OpRef],
-    call_descr: &dyn majit_ir::descr::CallDescr,
-    dst_bank: char,
-) -> Result<Option<DispatchOutcome>, DispatchError> {
-    if !ctx.is_authoritative_executor || r_args.len() != 2 || dst_bank != 'r' {
-        return Ok(None);
-    }
-    use pyre_interpreter::bytecode::BinaryOperator;
-    if !matches!(
-        pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
-        Some(
-            BinaryOperator::FloorDivide
-                | BinaryOperator::InplaceFloorDivide
-                | BinaryOperator::Remainder
-                | BinaryOperator::InplaceRemainder
-        )
-    ) {
-        return Ok(None);
-    }
-    let lhs = r_args[0];
-    let rhs = r_args[1];
-    let (Some(lhs_obj), Some(rhs_obj)) = (
-        walker_concrete_ref_object(ctx, lhs),
-        walker_concrete_ref_object(ctx, rhs),
-    ) else {
-        return Ok(None);
-    };
-    // `is_int` reads `ob_type`, which an `int` subclass shares, and
-    // `walker_numeric_builtin_class` answers with the canonical `int` for one.
-    unsafe {
-        for obj in [lhs_obj, rhs_obj] {
-            if !pyre_object::is_int(obj)
-                || pyre_object::is_bool(obj)
-                || !pyre_object::is_exact_builtin_instance(obj)
-            {
-                return Ok(None);
-            }
-        }
-        if pyre_object::w_int_get_value(rhs_obj) != 0 {
-            return Ok(None);
-        }
-    }
-    // The raising arm needs the helper-produced exception as its concrete
-    // shadow, but records no helper call in the trace.  Execute the live
-    // `allboxes` (`executor.execute_residual_call`), not the shadow objects
-    // used for the exactness gate: a stale zero in the rhs shadow must not
-    // invent a `ZeroDivisionError` for `n % 2`.
-    // Native `sdiv` by zero returns 0 on some backends and the helper
-    // then dest-writes NULL instead of `Err`.  A live zero divisor is
-    // still the raising arm.
-    let exc_i64 = match walker_execute_may_force_boxed_outcome(ctx, allboxes, call_descr) {
-        Some(Err(exc)) => exc,
-        Some(Ok(0)) => {
-            let mut err = pyre_interpreter::PyError::zero_division("division by zero");
-            err.to_exc_object() as i64
-        }
-        // `None` means the call was never executed (non-constant callee,
-        // symbolic fnaddr, or an argument without a concrete), not that it
-        // divided by zero.
-        Some(Ok(_)) | None => return Ok(None),
-    };
-    // The helper publishes through both the blackhole cell (drained by
-    // `execute_residual_call`) and the backend exception cells.  The latter
-    // belong to compiled execution; drain the trace-time publish before the
-    // walk continues into the Python handler.
-    if let Some(cb) = crate::callbacks::try_get() {
-        (cb.drain_backend_jit_exc)();
-    }
-    let exc = exc_i64 as usize as pyre_object::PyObjectRef;
-    let kind = pyre_object::interp_exceptions::ExcKind::ZeroDivisionError;
-    if !walker_recorded_builtin_raise_is_supported(exc, kind) {
-        return Ok(None);
-    }
-    // The guards below append to `opencoder.py Trace._ops` and can
-    // minor-collect; the raise takes the forwarded exception, and the
-    // operand classes are read before anything records.
-    let exc_pin = residual_call::owner_root_if_gc(exc as usize);
-    let lhs_class = walker_numeric_builtin_class(lhs_obj);
-    let rhs_class = walker_numeric_builtin_class(rhs_obj);
-    let Some(ec) = walker_ensure_execution_context(ctx) else {
-        return Ok(None);
-    };
-
-    // Commit to the raising arm only after every decline.
-    let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
-    let _lhs_raw = walker_unbox_int(ctx, op_pc, lhs, int_type_addr)?;
-    walker_guard_exact_w_class(ctx, op_pc, lhs, lhs_class)?;
-    let rhs_raw = walker_unbox_int(ctx, op_pc, rhs, int_type_addr)?;
-    walker_guard_exact_w_class(ctx, op_pc, rhs, rhs_class)?;
-    let rhs_zero = walker_int_eq_const(ctx, rhs_raw, 0, 1);
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[rhs_zero])?;
-    let exc = pinned_obj(&exc_pin, exc);
-    Ok(Some(walker_emit_recorded_builtin_raise(ctx, ec, exc, kind)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8277,7 +8047,8 @@ pub(crate) fn try_emit_exact_int_binop<Sym: WalkSym>(
         op,
         Some(B::FloorDivide | B::InplaceFloorDivide | B::Remainder | B::InplaceRemainder)
     );
-    // A live zero divisor is `try_walker_specialize_binary_op_int_zero_div`.
+    // A live zero divisor is left to the `binary_value_from_tag` descent,
+    // whose `int_floordiv` / `int_mod` body raises `ZeroDivisionError`.
     // Emitting `ll_int_py_div` here would dest-write a wrap value.
     if is_py_div && (rb == 0 || (la == i64::MIN && rb == -1)) {
         return Ok(None);
@@ -10299,8 +10070,8 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
             (pyre_object::is_int(operands[0].1) || pyre_object::is_bool(operands[0].1))
                 && (pyre_object::is_int(operands[1].1) || pyre_object::is_bool(operands[1].1))
         };
-    // A live zero divisor is the raising arm (`try_walker_specialize_binary_op_int_zero_div`
-    // for an exact int, and the float TrueDivide raise).
+    // A live zero divisor takes the raising arm of the descended body (the
+    // int `//` / `%` raise and the float TrueDivide raise).
     // Descending the success body would dest-write NULL (`sdiv`/`None`) and
     // compile `checksum +=` against an unbound local.
     if all_int
@@ -19305,8 +19076,7 @@ pub(crate) fn try_walker_specialize_exception_reduce<Sym: WalkSym>(
     // `concrete_self` and a set `w_dict` are not, so the constructor's root
     // bracket does not keep them. Publish the exception, the items and the
     // dict together (`pin_roots`) and read the slots back after the
-    // allocation: the local passed to `pin_root` can still name the corpse
-    // (`walker_emit_recorded_builtin_raise`).
+    // allocation: the local passed to `pin_root` can still name the corpse.
     let _roots = pyre_object::gc_roots::push_roots();
     let mut pinned = Vec::with_capacity(concrete_items.len() + 2);
     pinned.push(concrete_self);

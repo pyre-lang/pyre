@@ -661,6 +661,24 @@ impl DescentBlockerSummary {
             has_reachable_return: self.has_reachable_return || other.has_reachable_return,
         }
     }
+
+    /// The merged result of a dependency whose members call each other
+    /// (`graphanalyze.py` `DependencyTracker`: every graph of a cycle gets the
+    /// join of all of them). The join alone is exact only for flow-insensitive
+    /// facts; this summary orders effects before blockers, and inside a cycle
+    /// every member reaches every other member, so an effect and a blocker that
+    /// are both reachable can occur in either order. `first_effect_pc` names a
+    /// pc of one body and has no meaning for the merged result.
+    pub fn close_over_cycle(self) -> Self {
+        let mut closed = self;
+        if closed.may_execute_effect {
+            if let Some(b) = closed.blocker_after_effect.or(closed.blocker_effect_free) {
+                closed.blocker_after_effect = Some(b);
+            }
+        }
+        closed.first_effect_pc = None;
+        closed
+    }
 }
 
 /// Answers computed on demand from an assembled [`JitCode`] body.
@@ -4201,6 +4219,26 @@ pub fn bh_interior_field_specs_from_array_descr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_over_cycle_moves_blocker_behind_effect() {
+        let closed = DescentBlockerSummary {
+            may_execute_effect: true,
+            blocker_effect_free: Some(7),
+            ..DescentBlockerSummary::default()
+        }
+        .close_over_cycle();
+        assert_eq!(closed.blocker_after_effect, Some(7));
+        assert_eq!(closed.first_effect_pc, None);
+
+        let kept = DescentBlockerSummary {
+            may_execute_effect: false,
+            blocker_effect_free: Some(7),
+            ..DescentBlockerSummary::default()
+        }
+        .close_over_cycle();
+        assert_eq!(kept.blocker_after_effect, None);
+    }
 
     #[test]
     fn liveness_decode_rejects_operand_bytes_that_match_live_opcode() {

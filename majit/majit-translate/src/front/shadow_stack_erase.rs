@@ -56,7 +56,7 @@ use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
     CallFunc, FunDecl, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue, SpanRef,
     Statement, StmtKind, SwitchTargets, TermKind, TyRef, Unstructured, UnwindKind,
-    operand_json_place,
+    operand_json_place, splice_call_site,
 };
 use serde_json::{Value, json};
 
@@ -4839,10 +4839,158 @@ fn unstructured_json_from_body(body: &Unstructured) -> Value {
     })
 }
 
+/// Whether `body` contains a root-bracket opener (`Leaf::Open` /
+/// `Leaf::ItemsOpen` / `Leaf::GuardNew`).
+fn body_has_root_bracket_opener(body: &Unstructured, llbc: &Llbc) -> bool {
+    body.body().iter().any(|bb| {
+        matches!(
+            bb.term_ref(llbc),
+            Ok(TermKind::Call { call, .. })
+                if matches!(
+                    classify_call(call, llbc).map(|(leaf, _)| leaf),
+                    Some(Leaf::Open | Leaf::ItemsOpen | Leaf::GuardNew)
+                )
+        )
+    })
+}
+
+/// Type / const generic parameters on the declaration. Trait clauses
+/// alone do not count: an inherent method may carry them without being
+/// `from_pinned_slot<T>`.
+fn fun_decl_has_generic_type_or_const_params(fd: &FunDecl) -> bool {
+    fd.generics
+        .as_ref()
+        .is_some_and(|g| g.has_types || g.has_const_generics)
+}
+
+/// Generic type / const arguments on the Call. A missing Regular
+/// `generics` object cannot be told from a generic helper, so skip.
+/// Generic helpers such as `from_pinned_slot<T>` are not spliced in
+/// this first cut; `inline.py auto_inline_graphs` still sees them later.
+fn call_has_generic_type_or_const_args(call: &majit_charon_reader::ullbc::CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return true;
+    };
+    let Some(obj) = reg.generics.as_object() else {
+        return true;
+    };
+    let nonempty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    nonempty("types") || nonempty("const_generics")
+}
+
+/// `WarmRunnerDesc.__init__` → `prejit_optimizations` →
+/// `backend_optimizations` → `inline.auto_inline_graphs`
+/// (`always_inline(graph)` forces inlining of `_always_inline_` graphs;
+/// a failure raises `CannotInline`). `ShadowStackFrameworkGCTransformer.push_roots`
+/// / `pop_roots` run afterwards on the inlined graphs. Erase is the inverse
+/// of that transform, so it must see the same post-inline shape: splice
+/// `_always_inline_` stack helpers into a body that already opens a bracket,
+/// then `analyze` the inlined CFG.
+fn inline_stack_helpers(
+    fd: &FunDecl,
+    body: &Unstructured,
+    llbc: &Llbc,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Option<Unstructured> {
+    if !body_has_root_bracket_opener(body, llbc) {
+        return None;
+    }
+    let mut spliced = body.clone();
+    let mut n_spliced = 0u32;
+    loop {
+        let mut found: Option<(usize, u64)> = None;
+        for (i, bb) in spliced.body().iter().enumerate() {
+            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+                continue;
+            };
+            if classify_call(call, llbc).is_some() || call_is_anchor_identity(call, llbc) {
+                continue;
+            }
+            let Some(cfd) = callee_fun_decl(call, llbc) else {
+                continue;
+            };
+            if !always_inline(cfd) || cfd.def_id == fd.def_id {
+                continue;
+            }
+            if fun_decl_has_generic_type_or_const_params(cfd)
+                || call_has_generic_type_or_const_args(call)
+            {
+                continue;
+            }
+            // Depth-neutral hinted callees are left to the flow-level
+            // `inline.rs`; only `refuses_erase` helpers (LeavesAbove /
+            // ParamSlots / ReturnsIndex) are spliced here.
+            if !resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id)).refuses_erase()
+            {
+                continue;
+            }
+            let Some(fun_id) = call_fun_decl_id(call) else {
+                continue;
+            };
+            if cfd.unstructured().is_none() {
+                continue;
+            }
+            found = Some((i, fun_id));
+            break;
+        }
+        let Some((call_bb, fun_id)) = found else {
+            break;
+        };
+        if n_spliced >= 64 {
+            crate::decline::record(
+                crate::decline::gate::SHADOW_STACK_ERASE,
+                "always-inline-limit",
+                format_args!("{}", fd.item_meta.name_path_str()),
+            );
+            return None;
+        }
+        let callee_body = llbc.fn_by_id(fun_id).and_then(|cfd| cfd.unstructured())?;
+        if splice_call_site(&mut spliced, call_bb, &callee_body).is_err() {
+            return None;
+        }
+        n_spliced += 1;
+    }
+    (n_spliced > 0).then_some(spliced)
+}
+
+/// [`erase_shadow_stack`] after splicing the `always_inline` stack helpers,
+/// falling back to the body as extracted when the spliced body does not
+/// erase. Shared by [`erase_or_keep`] and the census helper
+/// `gcroot::erased_root_bracket_guards`, so both make one decision.
+pub(super) fn erase_after_inlining(
+    fd: &FunDecl,
+    body: &Unstructured,
+    llbc: &Llbc,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Result<Option<Unstructured>, &'static str> {
+    if let Some(spliced) = inline_stack_helpers(fd, body, llbc, always_inline) {
+        if let Ok(Some(erased)) = erase_shadow_stack(fd, &spliced, llbc) {
+            return Ok(Some(erased));
+        }
+    }
+    erase_shadow_stack(fd, body, llbc)
+}
+
 /// [`erase_shadow_stack`], falling back to the body as extracted.  A refusal is
 /// counted under its reason.
-pub(super) fn erase_or_keep(fd: &FunDecl, body: Unstructured, llbc: &Llbc) -> Unstructured {
-    match erase_shadow_stack(fd, &body, llbc) {
+///
+/// `WarmRunnerDesc.__init__` → `prejit_optimizations` →
+/// `backend_optimizations` → `inline.auto_inline_graphs` (`always_inline(graph)`
+/// forces inlining of `_always_inline_` graphs; a failure raises
+/// `CannotInline`). `ShadowStackFrameworkGCTransformer.push_roots` /
+/// `pop_roots` run afterwards on the inlined graphs. Erase is the inverse
+/// of that transform, so it splices those helpers before `analyze`.
+pub(super) fn erase_or_keep(
+    fd: &FunDecl,
+    body: Unstructured,
+    llbc: &Llbc,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Unstructured {
+    match erase_after_inlining(fd, &body, llbc, always_inline) {
         Ok(Some(erased)) => erased,
         Ok(None) => body,
         Err(reason) => {
@@ -5504,6 +5652,10 @@ fn stack_walk(
     let mut why = String::new();
     let mut saw_open = false;
     let mut depth_in: Vec<Option<Depth>> = vec![None; n_blocks];
+    // Per-path stack of the guard locals opened and not yet closed on the
+    // path into each block, innermost last; the per-path counterpart of
+    // `analyze`'s `open`.
+    let mut open_in: Vec<Option<Vec<usize>>> = vec![None; n_blocks];
     let mut guards: HashMap<usize, Depth> = HashMap::new();
     let mut aliases: HashMap<usize, usize> = HashMap::new();
     let mut indices: HashMap<usize, Depth> = HashMap::new();
@@ -5521,6 +5673,7 @@ fn stack_walk(
     }
     let mut param_slots: Vec<u8> = Vec::new();
     depth_in[0] = Some(Depth::Known(0));
+    open_in[0] = Some(Vec::new());
     let mut queue: VecDeque<usize> = VecDeque::from([0]);
     let mut reads_below = false;
     // The first read below entry. The walk goes on past it so the exits
@@ -5531,6 +5684,11 @@ fn stack_walk(
     let mut unknown_exit = false;
     let mut returns_index: Option<bool> = None;
     let mut rounds = 0usize;
+    fn close_guard(open: &mut Vec<usize>, g: usize) {
+        if let Some(pos) = open.iter().position(|&x| x == g) {
+            open.truncate(pos);
+        }
+    }
     while let Some(bb) = queue.pop_front() {
         rounds += 1;
         if rounds > n_blocks * 8 + 64 {
@@ -5546,6 +5704,7 @@ fn stack_walk(
             };
         }
         let mut depth = depth_in[bb].expect("queued blocks have a depth");
+        let mut open: Vec<usize> = open_in[bb].clone().unwrap_or_default();
         let block = &body.body()[bb];
         for stmt in &block.statements {
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
@@ -5797,6 +5956,9 @@ fn stack_walk(
                                 if let Some(dest) = place_local(&call.dest) {
                                     let entry = guards.entry(dest).or_insert(depth);
                                     *entry = entry.join(depth);
+                                    if !open.contains(&dest) {
+                                        open.push(dest);
+                                    }
                                 }
                                 if matches!(leaf, Leaf::GuardNew) {
                                     depth = depth.add(1);
@@ -5814,8 +5976,11 @@ fn stack_walk(
                                 } else {
                                     guard
                                 };
-                                if let Some(d) = g.and_then(|g| guards.get(&g).copied()) {
+                                if let Some((g, d)) =
+                                    g.and_then(|g| guards.get(&g).copied().map(|d| (g, d)))
+                                {
                                     depth = d;
+                                    close_guard(&mut open, g);
                                 } else if let Some(l) = call.args.get(arg0).and_then(operand_local)
                                 {
                                     depth = guards
@@ -5826,6 +5991,11 @@ fn stack_walk(
                                             aliases.get(&l).and_then(|g| guards.get(g).copied())
                                         })
                                         .unwrap_or(Depth::Unknown);
+                                    if guards.contains_key(&l) {
+                                        close_guard(&mut open, l);
+                                    } else if let Some(&ag) = aliases.get(&l) {
+                                        close_guard(&mut open, ag);
+                                    }
                                 } else {
                                     depth = Depth::Unknown;
                                 }
@@ -5971,6 +6141,7 @@ fn stack_walk(
                 successors.push(*target);
                 if let Some(g) = place_local(place).filter(|l| guards.contains_key(l)) {
                     depth = guards[&g];
+                    close_guard(&mut open, g);
                 } else if place_local(place).is_some_and(|l| {
                     is_root_scope_local(body, llbc, l) || is_rooted_items_local(body, llbc, l)
                 }) {
@@ -6004,8 +6175,19 @@ fn stack_walk(
                         .any(|((l, _), d)| *l == 0 && d.lower_bound().is_some())
                     || slice_bases.contains(&0);
                 returns_index = Some(returns_index.unwrap_or(true) && this_returns_index);
+                // On Return each guard still open on this path is dropped, innermost
+                // first; the outermost one rewinds to the depth it opened at. A guard
+                // that is the return place itself is handed to the caller, so it does
+                // not rewind here. Push/pop roots are per graph
+                // (`ShadowStackFrameworkGCTransformer.push_roots`), so the slots above
+                // that depth are this graph's own.
+                let exit_depth = open
+                    .iter()
+                    .find(|&&g| g != 0)
+                    .and_then(|g| guards.get(g).copied())
+                    .unwrap_or(depth);
                 note_exit(
-                    depth,
+                    exit_depth,
                     "returns-at",
                     &mut why,
                     &mut leaves_above,
@@ -6033,8 +6215,18 @@ fn stack_walk(
                 None => depth,
                 Some(old) => old.join(depth),
             };
-            if depth_in[target] != Some(next) {
+            let next_open = match &open_in[target] {
+                None => open.clone(),
+                Some(old) => {
+                    let n = old.iter().zip(&open).take_while(|(a, b)| a == b).count();
+                    old[..n].to_vec()
+                }
+            };
+            let changed_depth = depth_in[target] != Some(next);
+            let changed_open = open_in[target].as_ref() != Some(&next_open);
+            if changed_depth || changed_open {
                 depth_in[target] = Some(next);
+                open_in[target] = Some(next_open);
                 queue.push_back(target);
             }
         }
@@ -7690,6 +7882,198 @@ mod tests {
         }
     }
 
+    /// Harvest Return while this body's own Open is still live is the
+    /// entry depth of that bracket (`analyze` forgives the same Return).
+    /// A caller of such a helper is not `calls-stack-sensitive-fn`.
+    #[test]
+    fn harvest_treats_return_inside_own_bracket_as_depth_neutral() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let helper = body_of(
+            4,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb_stmts(
+                    vec![assign_local(
+                        2,
+                        json!({"Aggregate": [
+                            {"Array": [ty(), {"Deduplicated": 1}, null]},
+                            [{"Move": place(0)}]
+                        ]}),
+                    )],
+                    call_fun(8, vec![json!({"Move": place(2)})], 3, 2),
+                ),
+                bb(call_fun(2, vec![copy(3)], 0, 3)),
+                bb(json!("Return")),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(1, 5)},
+                    "kind": "Cleanup"
+                }),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        );
+        let walk = stack_walk(&helper, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            !walk.effect().leaves_above && walk.effect().is_none() && walk.saw_open,
+            "Return inside own bracket must be depth-neutral: {}",
+            walk.effect().describe()
+        );
+        assert!(
+            is_neutral(&helper, &llbc),
+            "harvest classifies the helper as effect none with saw_open"
+        );
+
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [frame_anchor_type_decl(), root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
+                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
+                    opaque_fun(
+                        4,
+                        &["fixture", "own_bracket_helper"],
+                        unstructured_fun_body(
+                            4,
+                            vec![
+                                bb(call_fun(1, vec![], 1, 1)),
+                                bb_stmts(
+                                    vec![assign_local(
+                                        2,
+                                        json!({"Aggregate": [
+                                            {"Array": [ty(), {"Deduplicated": 1}, null]},
+                                            [{"Move": place(0)}]
+                                        ]}),
+                                    )],
+                                    call_fun(2, vec![json!({"Move": place(2)})], 3, 2),
+                                ),
+                                bb(call_fun(3, vec![copy(3)], 0, 3)),
+                                bb(json!("Return")),
+                                json!({
+                                    "statements": [],
+                                    "terminator": {"span": span(), "kind": drop_local(1, 5)},
+                                    "kind": "Cleanup"
+                                }),
+                                bb_cleanup(json!("UnwindResume")),
+                            ],
+                        ),
+                    ),
+                    opaque_fun(
+                        5,
+                        &["fixture", "own_bracket_caller"],
+                        unstructured_fun_body(
+                            3,
+                            vec![
+                                bb(call_fun(1, vec![], 1, 1)),
+                                bb(call_fun(4, vec![], 2, 2)),
+                                bb(drop_local(1, 3)),
+                                bb(json!("Return")),
+                            ],
+                        ),
+                    )
+                ]
+            }
+        });
+        let harvested = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        ensure_stack_sensitive_fns(&harvested);
+        let helper_id = stack_fn_identity(&harvested, "own_bracket_helper");
+        assert!(
+            harvested.is_stack_depth_neutral_fn(&helper_id),
+            "discover_stack_effects must publish the helper as depth-neutral"
+        );
+        assert!(
+            !harvested.is_stack_leaves_above_fn(&helper_id),
+            "discover_stack_effects must not mark the helper leaves_above"
+        );
+        let caller_fd = harvested.fn_by_id(5).expect("caller");
+        let caller = caller_fd.unstructured().expect("caller body");
+        match analyze(&caller, &harvested) {
+            Err("calls-stack-sensitive-fn") => {
+                panic!(
+                    "caller of a depth-neutral own-bracket helper must not be calls-stack-sensitive-fn"
+                )
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected accepted erase of the caller, got no bracket"),
+            Err(reason) => panic!("expected accepted erase of the caller, got {reason}"),
+        }
+    }
+
+    /// Nested Open A then Open B, Return with both still open: the
+    /// outermost rewind is A's entry depth, not the join of A and B.
+    #[test]
+    fn harvest_nested_brackets_return_at_outer_entry_depth() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let body = body_of(
+            5,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(4, vec![copy(0)], 2, 2)),
+                bb(call_fun(1, vec![], 3, 3)),
+                bb(call_fun(4, vec![copy(0)], 4, 4)),
+                bb(json!("Return")),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(3, 6)},
+                    "kind": "Cleanup"
+                }),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(1, 7)},
+                    "kind": "Cleanup"
+                }),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        );
+        let walk = stack_walk(&body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            !walk.effect().leaves_above && walk.effect().is_none() && walk.saw_open,
+            "Return inside nested brackets must rewind to the outer entry: {}",
+            walk.effect().describe()
+        );
+    }
+
+    /// One arm opens a bracket then Returns; the other arm pins with no
+    /// Open. The bracketless pin is `leaves_above` and is not forgiven by
+    /// the other arm's Open.
+    #[test]
+    fn harvest_return_after_bracketless_pin_on_other_arm_leaves_above() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let body = body_of(
+            4,
+            vec![
+                bb(json!({"Switch": {
+                    "discr": {"Read": place(0)},
+                    "targets": {"If": [1, 2]}
+                }})),
+                bb(call_fun(1, vec![], 1, 3)),
+                bb(call_fun(4, vec![copy(0)], 2, 4)),
+                bb(call_fun(4, vec![copy(0)], 2, 5)),
+                bb(json!("Return")),
+                bb(json!("Return")),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(1, 7)},
+                    "kind": "Cleanup"
+                }),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        );
+        let walk = stack_walk(&body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            walk.effect().leaves_above,
+            "bracketless pin on one arm must be leaves_above: {}",
+            walk.effect().describe()
+        );
+    }
+
     /// Identity of `SharedOpcodeHandler::anchor` (`eval::<Impl>::anchor`):
     /// output is FrameAnchor, leaf `anchor`, no FrameAnchor path segment.
     /// Skip like `new` so the host push inside is not erased into a slot.
@@ -8113,6 +8497,115 @@ mod tests {
             !walk.returns_index,
             "Return of unbound local 0 is not returns_index: {:?}",
             walk.effect()
+        );
+    }
+
+    fn always_inline_pin_llbc() -> Llbc {
+        let dummy = json!({"Unstructured": {
+            "span": span(),
+            "locals": {"arg_count": 0, "locals": [local_decl(0)]},
+            "body": [bb(json!("Return"))]
+        }});
+        let helper = json!({"Unstructured": {
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": [local_decl(0), local_decl(1), local_decl(2)]
+            },
+            "body": [
+                bb(call_fun(3, vec![], 0, 1)),
+                bb(call_fun(4, vec![json!({"Read": place(1)})], 2, 2)),
+                bb(json!("Return"))
+            ]
+        }});
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [frame_anchor_type_decl(), root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
+                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_len"], json!("Opaque")),
+                    opaque_fun(4, &["pyre_object", "gc_roots", "pin_root"], json!("Opaque")),
+                    opaque_fun(5, &["other", "caller"], dummy),
+                    opaque_fun(6, &["other", "pin_helper"], helper)
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        let id = |suffix: &str| stack_fn_identity(&llbc, suffix);
+        llbc.register_stack_sensitive_fns([id("pin_helper")]);
+        llbc.register_stack_leaves_above_fns([id("pin_helper")]);
+        llbc.register_stack_returns_index_fns([id("pin_helper")]);
+        llbc.mark_stack_sensitive_fns_complete();
+        llbc
+    }
+
+    fn pin_helper_caller_body() -> Unstructured {
+        let copy = |i| json!({"Read": place(i)});
+        body_of(
+            4,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(6, vec![copy(0)], 2, 2)),
+                bb(call_fun(2, vec![copy(2)], 3, 3)),
+                bb(drop_local(1, 4)),
+                bb(json!("Return")),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        )
+    }
+
+    fn body_calls_fun_id(body: &Unstructured, llbc: &Llbc, id: u64) -> bool {
+        body.body().iter().any(|bb| {
+            matches!(
+                bb.term_ref(llbc),
+                Ok(TermKind::Call { call, .. }) if super::call_fun_decl_id(call) == Some(id)
+            )
+        })
+    }
+
+    /// A caller that opens a bracket, calls a Len-then-Pin helper, then
+    /// Gets the returned slot. With `always_inline`, the helper is spliced
+    /// so `analyze` sees `Leaf::Len` / `Leaf::Pin` and erases `push_roots`.
+    #[test]
+    fn erase_splices_always_inline_pin_helper() {
+        let llbc = always_inline_pin_llbc();
+        let fd = llbc.fn_by_id(5).expect("caller");
+        let body = pin_helper_caller_body();
+        assert!(
+            body_calls_fun_id(&body, &llbc, 1),
+            "fixture caller should call push_roots"
+        );
+        let erased = erase_or_keep(fd, body, &llbc, &|_| true);
+        assert!(
+            !body_calls_fun_id(&erased, &llbc, 1),
+            "spliced pin helper should let erase remove push_roots"
+        );
+        assert!(
+            !body_calls_fun_id(&erased, &llbc, 6),
+            "always_inline helper Call should be spliced away"
+        );
+    }
+
+    /// The same caller without the hint keeps the helper Call, so
+    /// `analyze` still refuses and the extracted body is unchanged.
+    #[test]
+    fn erase_keeps_unhinted_pin_helper_refused() {
+        let llbc = always_inline_pin_llbc();
+        let fd = llbc.fn_by_id(5).expect("caller");
+        let body = pin_helper_caller_body();
+        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
+        assert!(
+            body_calls_fun_id(&kept, &llbc, 1),
+            "unhinted helper must not splice; push_roots stays"
+        );
+        assert!(
+            body_calls_fun_id(&kept, &llbc, 6),
+            "unhinted pin_helper Call must remain"
         );
     }
 
@@ -10707,7 +11200,7 @@ mod tests {
             Ok(None) => panic!("take should refuse the rewrite, not skip it as no bracket"),
             Err(reason) => panic!("expected unmodeled-stack-op, got {reason}"),
         }
-        let kept = erase_or_keep(fd, body, &llbc);
+        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
         let paths = rooted_items_call_paths(&kept, &llbc);
         assert!(
             paths.iter().any(|p| p.ends_with("::take")),

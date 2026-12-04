@@ -2678,6 +2678,88 @@ fn a_zero_conditional_call_value_applies_the_funcbox_check() {
 }
 
 #[test]
+fn dependency_tracker_merges_mutual_recursion_with_closure() {
+    use super::inline_call::DependencyTracker;
+    use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
+    let mut t = DependencyTracker::with_len(4);
+    assert!(t.enter(0));
+    assert!(t.enter(1));
+    assert!(!t.enter(0));
+    assert_eq!(
+        t.leave_with(DescentBlockerSummary {
+            may_execute_effect: true,
+            ..DescentBlockerSummary::default()
+        }),
+        None
+    );
+    let r = t.leave_with(DescentBlockerSummary {
+        blocker_effect_free: Some(0xA),
+        ..DescentBlockerSummary::default()
+    });
+    assert!(r.is_some());
+    for g in [0, 1] {
+        let s = t.get_cached_result(g);
+        assert_eq!(s.blocker_after_effect, Some(0xA));
+        assert!(s.may_execute_effect);
+    }
+}
+
+#[test]
+fn dependency_tracker_singleton_is_exact() {
+    use super::inline_call::DependencyTracker;
+    use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
+    let mut t = DependencyTracker::with_len(4);
+    assert!(t.enter(3));
+    let s = DescentBlockerSummary {
+        first_effect_pc: Some(5),
+        blocker_effect_free: Some(1),
+        may_execute_effect: true,
+        ..DescentBlockerSummary::default()
+    };
+    assert_eq!(t.leave_with(s), Some(3));
+    assert_eq!(t.get_cached_result(3), s);
+}
+
+#[test]
+fn dependency_tracker_self_call_is_cyclic() {
+    use super::inline_call::DependencyTracker;
+    use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
+    let mut t = DependencyTracker::with_len(4);
+    assert!(t.enter(2));
+    assert!(!t.enter(2));
+    let s = DescentBlockerSummary {
+        first_effect_pc: Some(5),
+        blocker_effect_free: Some(1),
+        may_execute_effect: true,
+        ..DescentBlockerSummary::default()
+    };
+    assert!(t.leave_with(s).is_some());
+    let out = t.get_cached_result(2);
+    assert_eq!(out.blocker_after_effect, Some(1));
+}
+
+#[test]
+fn dependency_tracker_joins_member_reached_after_it_left() {
+    use super::inline_call::DependencyTracker;
+    use majit_jitcode::codewriter::jitcode::DescentBlockerSummary;
+    let mut t = DependencyTracker::with_len(4);
+    assert!(t.enter(0));
+    assert!(t.enter(1));
+    assert!(!t.enter(0));
+    assert_eq!(t.leave_with(DescentBlockerSummary::default()), None);
+    assert!(t.enter(2));
+    assert!(!t.enter(1));
+    assert_eq!(t.leave_with(DescentBlockerSummary::default()), None);
+    let r = t
+        .leave_with(DescentBlockerSummary::default())
+        .expect("outermost completes");
+    let mut members = t.members[r].clone();
+    members.sort_unstable();
+    assert_eq!(members, vec![0, 1, 2]);
+    assert_eq!(t.find(2), t.find(0));
+}
+
+#[test]
 fn fresh_object_only_residual_paths_match_the_named_leaves() {
     use super::residual_call::is_fresh_object_only_residual_path;
     assert!(is_fresh_object_only_residual_path(

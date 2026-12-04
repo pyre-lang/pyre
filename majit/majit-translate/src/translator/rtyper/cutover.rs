@@ -10405,7 +10405,7 @@ fn reconcile_projection_aliases(
     }
 }
 
-/// Point the FunctionGraph returnblock / exceptblock inputargs at the
+/// Point the FunctionGraph startblock / returnblock / exceptblock inputargs at the
 /// live flowspace twins `block_map` holds after simplify and rtype.
 ///
 /// `rtyper.py specialize_block` calls `setconcretetype(graph.getreturnvar())`
@@ -10422,6 +10422,10 @@ fn reconcile_projection_aliases(
 /// live `block_map` columns of those finals last so publication copies
 /// that twin, not a lift-time seed.
 ///
+/// The startblock columns are the graph signature (`FunctionGraph.getargs`,
+/// bound by `RPythonAnnotator.bindinputargs`), which simplify never drops,
+/// so the positional zip pairs each formal with its live twin.
+///
 /// Intermediate blocks stay on the Pass 1 seed: `remove_identical_vars_SSA`
 /// deletes identical phi columns, so a position zip would pair the wrong
 /// twin. Extra flowspace columns (`SSA_to_SSI` appends) have no
@@ -10437,7 +10441,10 @@ fn map_block_inputargs_from_flowspace(
     value_to_var: &mut LegacyToTyped,
 ) {
     for block in &legacy.blocks {
-        if block.id != legacy.returnblock && block.id != legacy.exceptblock {
+        if block.id != legacy.startblock
+            && block.id != legacy.returnblock
+            && block.id != legacy.exceptblock
+        {
             continue;
         }
         let Some(flow_block) = block_map.get(&block.id) else {
@@ -17613,6 +17620,27 @@ mod tests {
         block_map.insert(graph.returnblock, flow_return);
         map_block_inputargs_from_flowspace(&graph, &block_map, &mut value_to_var);
         assert_eq!(value_to_var.get(&ret), Some(&live));
+    }
+
+    #[test]
+    fn map_block_inputargs_from_flowspace_maps_startblock_to_live_twin() {
+        let mut graph = LegacyGraph::new("start_arg");
+        let arg = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .inputargs
+            .push(arg.clone());
+        let stale = Variable::named("stale");
+        stale.set_concretetype(Some(LowLevelType::Void));
+        let live = Variable::named("live_start");
+        live.set_concretetype(Some(LowLevelType::Signed));
+        let mut value_to_var = HashMap::from([(arg.clone(), stale)]);
+        let flow_start =
+            crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(live.clone())]);
+        let mut block_map = HashMap::new();
+        block_map.insert(graph.startblock, flow_start);
+        map_block_inputargs_from_flowspace(&graph, &block_map, &mut value_to_var);
+        assert_eq!(value_to_var.get(&arg), Some(&live));
     }
 
     #[test]

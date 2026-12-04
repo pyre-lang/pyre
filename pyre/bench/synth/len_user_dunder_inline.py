@@ -8,9 +8,9 @@
 # the new pointer (`lltype.cast_ptr_to_int(refval)`), splitting the
 # jitcounter. Throwaway Nested/NestedNeg instances (and a Sized.extra
 # transition) at import share those maps so they are old before the bursts.
-# guard_failures then reads 1825 on dynasm, cranelift and wasm at the 4MiB
-# pin with and without PYRE_STDLIB, and across 1MiB..8MiB nurseries.
-# loops_compiled=12 and bridges_compiled=9 stay exact.
+# guard_failures then reads 1625 on dynasm, cranelift and wasm at the 4MiB
+# pin. loops_compiled=12 and bridges_compiled=8 stay exact; PyPy's
+# jit-summary gives 12 loops and 8 bridges too, off the same eight guards.
 # `len(obj)` whose receiver resolves `__len__` to a Python function.  Covers
 # the two receiver shapes `descroperation.py _len` dispatches a method for -- a
 # user instance and a builtin subclass overriding `__len__` -- plus the ways

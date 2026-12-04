@@ -14,9 +14,10 @@ use common::{INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, with_llbc_li
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
 use majit_translate::front::mir::{
-    RootStackState, apply_published_structs, erased_root_bracket_guards, fn_returns_owned_scope,
-    harvest_published_structs, harvest_root_stack_touching_paths, harvest_scope_owning_identities,
-    lower_function, mark_foreign_scope_owners, scope_owner_identity,
+    LowerContext, RootStackState, apply_published_structs, erased_root_bracket_guards,
+    fn_returns_owned_scope, harvest_published_structs, harvest_root_stack_touching_paths,
+    harvest_scope_owning_identities, lower_function, mark_foreign_scope_owners,
+    scope_owner_identity,
 };
 use majit_translate::model::OpKind;
 
@@ -52,6 +53,7 @@ fn path_is_gc_roots_leaf(path: &str, leaf: &str) -> bool {
 /// publishing `pyre-object` still answers the remaining body-less
 /// `pyre_object` callees (`call_codec` / `iobase_close`).
 fn erased_bodies(llbc: &Llbc) -> (usize, usize) {
+    let context = LowerContext::new(llbc);
     let (mut opening, mut erased) = (0, 0);
     let root_stack_state = RootStackState::new(llbc);
     for fd in llbc.iter_local_fns() {
@@ -66,7 +68,7 @@ fn erased_bodies(llbc: &Llbc) -> (usize, usize) {
             break;
         }
         opening += 1;
-        if !erased_root_bracket_guards(llbc, fd, &body, &root_stack_state).is_empty() {
+        if !erased_root_bracket_guards(&context, fd, &body, &root_stack_state).is_empty() {
             erased += 1;
         }
     }
@@ -83,6 +85,7 @@ const NEWLY_ERASING_WITNESSES: &[&str] = &[
 ];
 
 fn named_body_erases(llbc: &Llbc, suffix: &str) -> Option<bool> {
+    let context = LowerContext::new(llbc);
     let root_stack_state = RootStackState::new(llbc);
     for fd in llbc.iter_local_fns() {
         let path = fd.item_meta.name_path_str();
@@ -92,7 +95,9 @@ fn named_body_erases(llbc: &Llbc, suffix: &str) -> Option<bool> {
         let Some(body) = fd.unstructured() else {
             continue;
         };
-        return Some(!erased_root_bracket_guards(llbc, fd, &body, &root_stack_state).is_empty());
+        return Some(
+            !erased_root_bracket_guards(&context, fd, &body, &root_stack_state).is_empty(),
+        );
     }
     None
 }

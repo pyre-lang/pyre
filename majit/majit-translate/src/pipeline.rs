@@ -208,9 +208,11 @@ pub enum TyShape {
         sized: bool,
     },
     /// `&T` / `&mut T`; `sized` is false for `str`, slices, `dyn`.
+    /// `pointee` is the shape of `T`.
     Ref {
         mutable: bool,
         sized: bool,
+        pointee: Box<TyShape>,
     },
     /// An ADT: its `name_path()` and the shapes of its type arguments.
     Adt {

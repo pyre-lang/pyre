@@ -1219,7 +1219,10 @@ unsafe fn int_floordiv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     let va = int_value(a);
     let vb = int_value(b);
     if vb == 0 {
-        return Err(PyError::zero_division(ZERO_DIVISION_MSG));
+        return Err(crate::error::oefmt_noargs(
+            PyErrorKind::ZeroDivisionError,
+            ZERO_DIVISION_MSG,
+        ));
     }
     // intobject.py `_floordiv`: `ovfcheck(x // y)` has exactly one
     // non-zero-divisor overflow on a signed machine word.
@@ -1236,7 +1239,10 @@ unsafe fn int_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     let va = int_value(a);
     let vb = int_value(b);
     if vb == 0 {
-        return Err(PyError::zero_division(ZERO_DIVISION_MSG));
+        return Err(crate::error::oefmt_noargs(
+            PyErrorKind::ZeroDivisionError,
+            ZERO_DIVISION_MSG,
+        ));
     }
     // intobject.py `_mod`: the matching machine-word overflow is
     // `MIN % -1`; bounce that one case to rbigint like `ovfcheck`.

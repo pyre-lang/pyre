@@ -1466,6 +1466,64 @@ fn w_exception_new_empty_impl(kind: ExcKind, immortal: bool) -> PyObjectRef {
     allocate_exception(kind, canonical_exc_class(kind), immortal, false, None)
 }
 
+/// `objspace.py allocate_instance` for a registered fieldless builtin class
+/// that uses `typedef.py _getusercls(W_BaseException)`.
+/// The caller has checked that `w_class` is the canonical class for `kind`
+/// and that its instance uses the slim USER layout.
+#[inline(never)]
+pub fn w_exception_new_empty_builtin_user(kind: ExcKind, w_class: PyObjectRef) -> PyObjectRef {
+    let roots = crate::gc_roots::push_roots();
+    let class_slot = roots.pin_roots(&[w_class]);
+    let map = unsafe { crate::typeobject::w_type_get_terminator(roots.get(class_slot)) };
+    let map_slot = roots.pin_roots(&[map as PyObjectRef]);
+    let header_class = unsafe {
+        layout_header_class(
+            &BASE_EXCEPTION_USER_TYPE,
+            roots.get(class_slot),
+            roots.get(map_slot) as crate::mapdict::MapRef,
+        )
+    };
+    let header_slot = roots.pin_roots(&[header_class]);
+    let obj = crate::lltype::malloc_typed_managed(W_BaseExceptionUser {
+        base: W_BaseException {
+            ob_header: PyObject {
+                ob_type: &BASE_EXCEPTION_USER_TYPE,
+                w_class: roots.get(header_slot),
+            },
+            kind,
+            args_w: PY_NULL,
+            w_cause: PY_NULL,
+            w_context: PY_NULL,
+            w_traceback: PY_NULL,
+            suppress_context: false,
+            w_dict: PY_NULL,
+        },
+        map: std::ptr::null(),
+        storage: std::ptr::null_mut(),
+    });
+    if obj.is_null() {
+        return PY_NULL;
+    }
+    let obj_slot = roots.pin_roots(&[obj as PyObjectRef]);
+    // `mapdict.py MapdictStorageMixin._mapdict_init_empty`: restore the
+    // rooted terminator after malloc, then store the map and null storage.
+    // The barrier covers a managed malloc that spilled into old generation.
+    let obj = roots.get(obj_slot) as *mut W_BaseExceptionUser;
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    unsafe {
+        (*obj).map = roots.get(map_slot) as crate::mapdict::MapRef;
+        (*obj).storage = std::ptr::null_mut();
+    }
+    // `objspace.py allocate_instance` registers only `hasuserdel` classes.
+    // `interp_exceptions.py W_BaseException` and its builtin fieldless
+    // subclasses have no `__del__`, so their instances stay virtual here.
+    if unsafe { crate::typeobject::w_type_get_hasuserdel(roots.get(class_slot)) } {
+        register_user_finalizer(roots.get(obj_slot))
+    } else {
+        roots.get(obj_slot)
+    }
+}
+
 /// Per-`ExcKind` class-pointer registry. Populated by
 /// `pyre-interpreter::builtins::register_exc_class` during
 /// `install_default_builtins`; consumed by `w_exception_new` so each
@@ -1740,6 +1798,23 @@ pub unsafe fn w_exception_get_args(obj: PyObjectRef) -> PyObjectRef {
 /// `FixedSizeListRepr`: one `GcArray` of `W_Root` (`ll_fixed_newlist`).
 pub fn w_exception_args_new(items: Vec<PyObjectRef>) -> PyObjectRef {
     rlist_new(items)
+}
+
+/// `interp_exceptions.py W_BaseException.descr_init` with one argument:
+/// `rlist.py ll_fixed_newlist` followed by one item store.
+#[inline(never)]
+pub fn w_exception_args_new1(msg: PyObjectRef) -> PyObjectRef {
+    let roots = crate::gc_roots::push_roots();
+    let msg_slot = roots.pin_roots(&[msg]);
+    let args = unsafe { crate::lltype::malloc_varsize_clear::<crate::object_array::ItemsBlock>(1) };
+    if args.is_null() {
+        return PY_NULL;
+    }
+    let args_slot = roots.pin_roots(&[args as PyObjectRef]);
+    let args = roots.get(args_slot) as *mut crate::object_array::ItemsBlock;
+    // The varsize malloc collects; fill from the restored message root.
+    unsafe { crate::object_array::items_block_set_ref(args, 0, roots.get(msg_slot)) };
+    roots.get(args_slot)
 }
 
 /// `ll_fixed_newlist` — `malloc` the item array, including length 0.
@@ -3837,6 +3912,114 @@ mod tests {
             assert_eq!(w_exception_get_kind(value), ExcKind::ValueError);
             assert_eq!(w_exception_get_kind(os), ExcKind::OSError);
             assert_eq!(w_exception_get_kind(perm_exc), ExcKind::OSError);
+        }
+    }
+
+    #[test]
+    fn builtin_user_zero_division_allocator_matches_allocate_exception() {
+        seed_subclass_ranges();
+        let base_cls = install_realbase(ExcKind::BaseException, &EXCEPTION_TYPE);
+        let roots = crate::gc_roots::push_roots();
+        let shell = crate::typeobject::w_type_alloc_builtin();
+        let class = register_exc_class_for_kind(ExcKind::ZeroDivisionError, shell);
+        let class_slot = roots.pin_roots(&[class]);
+        assert_ne!(roots.get(class_slot), base_cls);
+        assert!(!unsafe { crate::typeobject::w_type_get_hasuserdel(roots.get(class_slot)) });
+        if unsafe { crate::typeobject::w_type_get_terminator(roots.get(class_slot)).is_null() } {
+            let term = crate::lltype::malloc_typed_managed(crate::mapdict::Terminator {
+                base: crate::mapdict::AbstractAttribute {
+                    class: crate::mapdict::MapClass::Terminator,
+                    terminator: std::ptr::null(),
+                    cache_attrs: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                },
+                w_cls: roots.get(class_slot),
+                allow_unboxing: std::cell::Cell::new(true),
+                mutate_allow_unboxing: crate::quasiimmut::null_mutate_word(),
+                mutate_allow_unboxing_lock: crate::quasiimmut::null_mutate_lock(),
+                kind: crate::mapdict::TerminatorKind::Dict,
+                devolved_dict_terminator: std::cell::Cell::new(std::ptr::null()),
+            });
+            assert!(!term.is_null());
+            let term_slot = roots.pin_roots(&[term as PyObjectRef]);
+            let term = roots.get(term_slot) as *mut crate::mapdict::Terminator;
+            unsafe { (*term).base.terminator = term as crate::mapdict::MapRef };
+            crate::gc_hook::try_gc_write_barrier(term as crate::gc_hook::GCREF);
+            unsafe {
+                crate::typeobject::w_type_set_terminator(
+                    roots.get(class_slot),
+                    roots.get(term_slot) as crate::mapdict::MapRef,
+                );
+            }
+        }
+        let expected = allocate_exception(
+            ExcKind::ZeroDivisionError,
+            roots.get(class_slot),
+            false,
+            false,
+            None,
+        );
+        assert!(!expected.is_null());
+        let expected_slot = roots.pin_roots(&[expected]);
+        let actual =
+            w_exception_new_empty_builtin_user(ExcKind::ZeroDivisionError, roots.get(class_slot));
+        assert!(!actual.is_null());
+        let actual_slot = roots.pin_roots(&[actual]);
+        let expected = roots.get(expected_slot) as *const W_BaseExceptionUser;
+        let actual = roots.get(actual_slot) as *const W_BaseExceptionUser;
+        unsafe {
+            assert_eq!(
+                (*actual).base.ob_header.ob_type,
+                &BASE_EXCEPTION_USER_TYPE as *const PyType
+            );
+            assert_eq!(
+                (*actual).base.ob_header.ob_type,
+                (*expected).base.ob_header.ob_type
+            );
+            assert_eq!(
+                (*actual).base.ob_header.w_class,
+                (*expected).base.ob_header.w_class
+            );
+            assert_eq!((*actual).map, (*expected).map);
+            assert_eq!(
+                (*actual).map,
+                crate::typeobject::w_type_get_terminator(roots.get(class_slot))
+            );
+            assert!(!(*actual).map.is_null());
+            assert!((*actual).storage.is_null());
+            assert!((*expected).storage.is_null());
+            assert_eq!(
+                crate::mapdict::map_terminator_w_cls((*actual).map),
+                roots.get(class_slot)
+            );
+            assert_eq!(
+                crate::mapdict::instance_getclass(roots.get(actual_slot)),
+                roots.get(class_slot)
+            );
+            assert_eq!(
+                crate::mapdict::instance_getclass(roots.get(actual_slot)),
+                crate::mapdict::instance_getclass(roots.get(expected_slot))
+            );
+            assert_eq!((*actual).base.kind, ExcKind::ZeroDivisionError);
+            assert!((*actual).base.args_w.is_null());
+            assert!((*actual).base.w_cause.is_null());
+            assert!((*actual).base.w_context.is_null());
+            assert!((*actual).base.w_traceback.is_null());
+            assert!(!(*actual).base.suppress_context);
+            assert!((*actual).base.w_dict.is_null());
+        }
+    }
+
+    #[test]
+    fn exception_args_new1_preserves_the_message() {
+        let roots = crate::gc_roots::push_roots();
+        let msg = crate::w_str_new_managed("division by zero");
+        let msg_slot = roots.pin_roots(&[msg]);
+        let args = w_exception_args_new1(roots.get(msg_slot));
+        assert!(!args.is_null());
+        let args_slot = roots.pin_roots(&[args]);
+        unsafe {
+            assert_eq!(rlist_len(roots.get(args_slot)), 1);
+            assert_eq!(rlist_getitem(roots.get(args_slot), 0), roots.get(msg_slot));
         }
     }
 }

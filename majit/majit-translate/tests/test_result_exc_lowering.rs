@@ -1233,18 +1233,19 @@ fn gateway_wrapper_refusals_all_residualize() {
 }
 
 #[test]
-fn exact_int_zero_division_raise_sites_fuse_their_constructor() {
-    // `int_floordiv` and `int_mod` are the two exact-int operator bodies that
-    // raise ZeroDivisionError.  Their shared literal message must reach the
-    // fused materialiser so the generated descent carries a
-    // `W_BaseException`, never an in-trace Rust `PyError` aggregate.
+fn exact_int_zero_division_raise_sites_raise_a_lazy_noargs_carrier() {
+    // `int_floordiv` and `int_mod` raise ZeroDivisionError through
+    // `oefmt_noargs`, the lazy no-args carrier intobject.py `_floordiv` /
+    // `_mod` build with `oefmt`.  The raise converts that carrier through
+    // the ordinary `pyerror_to_exc_object` body, not a fused materialiser,
+    // and no eager `PyError::<kind>` constructor survives.
     for name in ["int_floordiv", "int_mod"] {
         let (fused, materialise, ctors) = raise_path_calls(name);
-        assert!(fused > 0, "{name}: zero-division fusion must fire");
+        assert_eq!(fused, 0, "{name}: no fused materialiser");
         assert_eq!(ctors, 0, "{name}: no PyError constructor may survive");
-        assert_eq!(
-            materialise, 0,
-            "{name}: no unfused materialisation may survive"
+        assert!(
+            materialise > 0,
+            "{name}: the raise converts through pyerror_to_exc_object"
         );
     }
 }

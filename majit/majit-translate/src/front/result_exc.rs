@@ -17538,8 +17538,8 @@ pub(crate) fn collapse_pos0_read(
 /// The one-argument `PyError` constructors this pass fuses, and the published
 /// helper each fuses into.
 ///
-/// Gateway wrappers contribute the `type_error` sites; the exact-int
-/// `int_floordiv` / `int_mod` bodies contribute the literal-message
+/// Gateway wrappers contribute the `type_error` sites; remaining
+/// `PyError::zero_division` literal-message bodies contribute the
 /// `zero_division` sites; `long_lshift` / `long_rshift` / `int_lshift` /
 /// `int_rshift` contribute the literal-message `value_error` sites;
 /// `ll_math_sqrt` contributes the same-block `"math domain error"`
