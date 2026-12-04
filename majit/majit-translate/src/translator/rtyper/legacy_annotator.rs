@@ -1245,12 +1245,12 @@ fn type_someobject_incoming(kind: &OpKind) -> Option<Incoming> {
     )]))))
 }
 
-/// Startblock `Ref` of a `_freeze_` class with exactly one interned
-/// prebuilt (`bookkeeper.py` `descs` / `immutablevalue`). Leftover
+/// Startblock `Ref` of a `_freeze_` class binds its interned
+/// prebuilts (`bookkeeper.py` `descs` / `immutablevalue`). Leftover
 /// MixLevel already seeds that PBC (`annlowlevel.py`
-/// `MixLevelHelperAnnotator` / `unique_interned_prebuilt`); the dual-gate
-/// legacy walker must too so `SingleFrozenPBCRepr.lowleveltype` is Void
-/// on both sides (`rpbc.py` `getFrozenPBCRepr`).
+/// `MixLevelHelperAnnotator` / `interned_prebuilt_union`); the dual-gate
+/// legacy walker must bind the same union (`getFrozenPBCRepr` chooses
+/// `SingleFrozenPBCRepr.lowleveltype = Void` only for a single descriptor).
 fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> Option<Incoming> {
     let bk = bookkeeper?;
     let OpKind::Input {
@@ -1301,8 +1301,10 @@ fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> 
     } else {
         cd.clone()
     };
-    match bk.unique_interned_prebuilt(&intern_cd) {
-        Ok(Some(s)) if getattr_matches_legacy_kind(&s, kind) => {
+    match bk.interned_prebuilt_union(&intern_cd) {
+        Ok(Some(s))
+            if matches!(s, SomeValue::Impossible) || getattr_matches_legacy_kind(&s, kind) =>
+        {
             Some(Incoming::Annotation(Rc::new(s)))
         }
         _ if !bk.classdef_is_freeze(&cd) => {
@@ -1315,15 +1317,15 @@ fn freeze_input_incoming(bookkeeper: Option<&Rc<Bookkeeper>>, kind: &OpKind) -> 
 }
 
 /// `call.py` `getcalldescr` FUNC.ARGS: leftover MixLevel `self` unique
-/// intern FrozenPBC is Void (`rpbc.py` `getFrozenPBCRepr`) even when
+/// intern FrozenPBC is Void only for one descriptor (`getFrozenPBCRepr`), even when
 /// leftover rtyped cells were never committed on this graph object.
-pub(crate) fn leftover_input_is_unique_intern_void(
+pub(crate) fn leftover_input_is_single_frozen_pbc_void(
     bookkeeper: Option<&Rc<Bookkeeper>>,
     kind: &OpKind,
 ) -> bool {
     matches!(
         freeze_input_incoming(bookkeeper, kind),
-        Some(Incoming::Annotation(sv)) if matches!(sv.as_ref(), SomeValue::PBC(_))
+        Some(Incoming::Annotation(sv)) if matches!(sv.as_ref(), SomeValue::PBC(pbc) if pbc.descriptions.len() == 1 && !pbc.can_be_none && pbc.descriptions.values().all(|desc| matches!(desc, DescEntry::Frozen(_))))
     )
 }
 

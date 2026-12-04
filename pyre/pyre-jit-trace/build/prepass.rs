@@ -300,74 +300,21 @@ fn space_cache_variant_qualname(key: pyre_interpreter::SpaceCacheClass) -> &'sta
 /// Decodes the receiver cache PBC and its positional constant
 /// `SpaceCacheClass` key and returns the rustc value
 /// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as nested HostObjects
-/// (`description.py` `MemoDesc.pycall`). The two Owned levels carry
-/// qualname-only classes; `specialize.py` `memo` rebinds them through
-/// `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
+/// (`description.py` `MemoDesc.pycall`). The live leaf is interned by the
+/// active bookkeeper using the enum field's declared type; the two Owned
+/// levels carry qualname-only classes and `specialize.py` `memo` rebinds them
+/// through `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
 /// PREBUILT live address and are refused.
 fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
-    use majit_translate::flowspace::model::{
-        ConstValue, HostCall, HostGetAttrError, HostObject, NativeInstanceDict,
-    };
+    use majit_translate::flowspace::model::{ConstValue, HostCall, HostObject};
     use pyre_interpreter::SpaceCacheClass;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    struct LiveRef {
-        addr: i64,
-        fields: HashMap<String, ConstValue>,
-    }
-    impl NativeInstanceDict for LiveRef {
-        fn get(&self, name: &str) -> Result<ConstValue, HostGetAttrError> {
-            self.fields
-                .get(name)
-                .cloned()
-                .ok_or(HostGetAttrError::Missing)
-        }
-        fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
-            Ok(self.fields.keys().cloned().collect())
-        }
-        fn live_addr(&self) -> Option<i64> {
-            Some(self.addr)
-        }
-    }
-
-    fn intern_live(
-        intern: &Mutex<HashMap<i64, HostObject>>,
-        classes: &Mutex<HashMap<String, HostObject>>,
-        addr: i64,
-        qualname: &str,
-        fields: HashMap<String, ConstValue>,
-    ) -> HostObject {
-        {
-            let intern = intern.lock().expect("memo intern");
-            if let Some(existing) = intern.get(&addr) {
-                return existing.clone();
-            }
-        }
-        let class = {
-            let mut classes = classes.lock().expect("memo classes");
-            classes
-                .entry(qualname.to_string())
-                .or_insert_with(|| HostObject::new_class(qualname, Vec::new()))
-                .clone()
-        };
-        let host = HostObject::new_native_instance(class, Arc::new(LiveRef { addr, fields }));
-        intern
-            .lock()
-            .expect("memo intern")
-            .entry(addr)
-            .or_insert(host)
-            .clone()
-    }
+    use std::sync::Arc;
 
     let space = pyre_interpreter::object_space();
     // `specialize.py` `memo` executes func(*args). Retain the actual owner
     // alongside its cache identity: an unknown receiver has no owner to call.
     // Isolated spaces are not registered by this build-time importer.
     let owners = [(space.fromcache_cache_addr(), space)];
-    let intern = Mutex::new(HashMap::<i64, HostObject>::new());
-    let classes = Mutex::new(HashMap::<String, HostObject>::new());
-
     HostCall(Arc::new(move |args: &[ConstValue]| {
         let receiver = args.first().and_then(|arg| match arg {
             ConstValue::HostObject(host) => host.live_ref_addr(),
@@ -386,14 +333,21 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
         };
         let inst = space.fromcache(key);
         let header = space_cache_header_addr(&inst);
-        let mut fields = HashMap::new();
+        let bk = majit_translate::annotator::bookkeeper::getbookkeeper()
+            .ok_or_else(|| "specialize:memo host_call: no active bookkeeper".to_string())?;
+        let leaf = bk
+            .intern_prebuilt_field(header, space_cache_variant_qualname(key), "__pos_0")
+            .map_err(|err| format!("specialize:memo host_call: {err}"))?
+            .ok_or_else(|| {
+                format!(
+                    "specialize:memo host_call: no ClassDef for {}.__pos_0",
+                    space_cache_variant_qualname(key)
+                )
+            })?;
         for (name, field_addr) in inst.immortal_ptr_fields() {
-            let field_qual = format!("{}::{name}", key.jit_ref_name());
-            let field_host =
-                intern_live(&intern, &classes, field_addr, &field_qual, HashMap::new());
-            fields.insert(name.to_string(), ConstValue::HostObject(field_host));
+            bk.intern_prebuilt_ptr_field(&leaf, key.jit_ref_name(), name, field_addr)
+                .map_err(|err| format!("specialize:memo host_call: {err}"))?;
         }
-        let leaf = intern_live(&intern, &classes, header, "sync::ArcInner", fields);
         let variant_cls = HostObject::new_class(space_cache_variant_qualname(key), Vec::new());
         let variant = HostObject::new_instance(variant_cls, Vec::new());
         variant

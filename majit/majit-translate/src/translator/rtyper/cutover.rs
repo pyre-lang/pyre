@@ -1209,7 +1209,7 @@ fn leftover_startblock_has_generic_instance(
             return true;
         };
         // Freeze leftover MixLevel unique-interns the PBC on drive
-        // (`unique_interned_prebuilt`). A non-freeze `Ref` leftover
+        // (`interned_prebuilt_union`). A non-freeze `Ref` leftover
         // seed is a generic SomeInstance and unions with a memo
         // PREBUILT (`specialize.py` `all_values`).
         !bookkeeper.classdef_is_freeze(&cd)
@@ -1236,7 +1236,7 @@ fn leftover_would_poison_memo(
         .or_else(|| function_graphs.funcobj_header(path))
         .is_some_and(|graph| {
             // Cheap startblock shape first: freeze leftover MixLevel of
-            // a memo wrapper is not poison (`unique_interned_prebuilt`),
+            // a memo wrapper is not poison (`interned_prebuilt_union`),
             // so skip the two-hop `leftover_graph_calls_memo` walk.
             (leftover_startblock_has_int_input(&graph)
                 || leftover_startblock_has_generic_instance(&graph, call_registry.bookkeeper()))

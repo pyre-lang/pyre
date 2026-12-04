@@ -3245,6 +3245,7 @@ impl FrozenDesc {
         &self,
         attr: &str,
     ) -> Result<ConstValue, crate::flowspace::model::HostGetAttrError> {
+        let _position = self.base.bookkeeper.at_position(None);
         (self._read_attribute)(attr)
     }
 

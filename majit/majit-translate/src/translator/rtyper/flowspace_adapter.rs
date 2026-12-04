@@ -6649,7 +6649,7 @@ pub(crate) fn derive_subject_inputcells(
             // (no `class_root`, unknown root, or no bookkeeper) keep the
             // classdef-less shell, narrowed by call-propagation as before
             // (`description.py FunctionDesc.pycall`).
-            // MixLevel freeze `self` unique-interns FrozenPBC
+            // MixLevel freeze `self` binds its prebuilt FrozenPBC union
             // (`annlowlevel.py` `MixLevelHelperAnnotator`) before
             // `gc_struct_ptr_annotation` of a declared-Gc class. Leftover
             // `freeze_input_incoming` is Void (`rpbc.py` `getFrozenPBCRepr`)
@@ -6669,7 +6669,7 @@ pub(crate) fn derive_subject_inputcells(
                     // real class object here. Do not manufacture one merely
                     // by probing nonsplit generic template rows.
                     if let Some(intern_cd) = bk.classdef_for_known_struct_root(&intern_root)
-                        && let Ok(Some(s)) = bk.unique_interned_prebuilt(&intern_cd)
+                        && let Ok(Some(s)) = bk.interned_prebuilt_union(&intern_cd)
                     {
                         cells.push(s);
                         continue;
@@ -6815,7 +6815,7 @@ pub(crate) fn derive_subject_inputcells(
             // a Struct row. gckind follows `lltype.py`
             // `Struct._first_struct`. A peeled `pyobject::PyObject`
             // Input is a non-null instance.
-            // MixLevel freeze `self` unique-interns FrozenPBC
+            // MixLevel freeze `self` binds its prebuilt FrozenPBC union
             // (`annlowlevel.py` `MixLevelHelperAnnotator` / leftover
             // `freeze_input_incoming`) even when MIR spells `*mut T`
             // (`cache.py` `Cache`).
@@ -6825,7 +6825,7 @@ pub(crate) fn derive_subject_inputcells(
                 if name == "self"
                     && let Some(peeled) = crate::annotator::bookkeeper::peel_one_pointer(root)
                     && let Some(intern_cd) = bk.classdef_for_known_struct_root(&peeled)
-                    && let Ok(Some(s)) = bk.unique_interned_prebuilt(&intern_cd)
+                    && let Ok(Some(s)) = bk.interned_prebuilt_union(&intern_cd)
                 {
                     cells.push(s);
                     continue;
@@ -7130,13 +7130,13 @@ pub(crate) fn derive_subject_inputcells(
                                 ))
                             })?,
                         };
-                        // MixLevel freeze `self` unique-interns FrozenPBC
+                        // MixLevel freeze `self` binds its prebuilt FrozenPBC union
                         // (`annlowlevel.py` `MixLevelHelperAnnotator`). A
                         // live argument of the same freeze class
                         // (`eval_loop_jit_portal`) stays SomeInstance so
                         // leftover and intern do not diverge PBC ∪ Instance.
                         if name == "self"
-                            && let Ok(Some(s)) = bk.unique_interned_prebuilt(&cd)
+                            && let Ok(Some(s)) = bk.interned_prebuilt_union(&cd)
                         {
                             cells.push(s);
                             continue;

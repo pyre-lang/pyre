@@ -12810,13 +12810,13 @@ fn value_type_from_param_concretetype(
 }
 
 /// `rtyper.py` `setconcretetype` / `rpbc.py` `getFrozenPBCRepr`: leftover
-/// unique intern FrozenPBC is Void. Declared Input.ty stays the MIR
+/// single-descriptor FrozenPBC is Void. Declared Input.ty stays the MIR
 /// pointer bank (`*mut T` MixLevel `self`). `call.py` `getcalldescr`
 /// `FUNC.ARGS` is leftover rtyped. Dual-gate leftover_resolve of the
 /// callee may not have committed that Void on this stored graph yet
 /// (`concretetype` still Unknown, `Variable.annotation` already
-/// cleared); unique intern of the freeze Input is still Void then
-/// (`leftover_input_is_unique_intern_void`).
+/// cleared); a single-descriptor union of the freeze Input is still Void then
+/// (`leftover_input_is_single_frozen_pbc_void`).
 fn leftover_func_arg_ty(
     declared: crate::model::ValueType,
     var: &crate::flowspace::model::Variable,
@@ -12826,8 +12826,23 @@ fn leftover_func_arg_ty(
     if crate::model::FunctionGraph::concretetype_of(var) == crate::model::ConcreteType::Void {
         return crate::model::ValueType::Void;
     }
+    if let Some(annotation) = var.annotation.borrow().as_deref()
+        && let crate::annotator::model::SomeValue::PBC(pbc) = annotation
+    {
+        return if pbc.descriptions.len() == 1
+            && !pbc.can_be_none
+            && pbc
+                .descriptions
+                .values()
+                .all(|desc| matches!(desc, crate::annotator::description::DescEntry::Frozen(_)))
+        {
+            crate::model::ValueType::Void
+        } else {
+            declared
+        };
+    }
     if let Some(kind) = kind
-        && crate::translator::rtyper::legacy_annotator::leftover_input_is_unique_intern_void(
+        && crate::translator::rtyper::legacy_annotator::leftover_input_is_single_frozen_pbc_void(
             bookkeeper, kind,
         )
     {
@@ -12844,9 +12859,9 @@ fn leftover_func_arg_ty(
 /// its defining operation. A slot with no `OpKind::Input` uses
 /// `v.concretetype` (`getkind`); that cell is `Unknown` only before
 /// `setconcretetype`, and consumers still refuse that sentinel.
-/// Leftover rtyped Void of a unique intern FrozenPBC wins over declared
-/// Input.ty (`getFrozenPBCRepr`). Unique intern of the freeze Input is
-/// Void even when leftover rtyped is still Unknown.
+/// Leftover rtyped Void of a single FrozenPBC wins over declared Input.ty
+/// (`getFrozenPBCRepr`). Only a single-descriptor input union can also
+/// supply Void when leftover rtyped is still Unknown.
 ///
 /// TODO: when `inputargs` is empty we fall back to
 /// scanning leading `OpKind::Input` ops in the startblock.  Unit tests
@@ -29706,6 +29721,47 @@ mod tests {
         );
         let types = graph_non_void_arg_types(&graph, &HashSet::new(), Some(&bk));
         assert_eq!(types, vec![Type::Int]);
+    }
+
+    #[test]
+    fn leftover_func_arg_ty_requires_single_frozen_pbc() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenArgUnion");
+        bk.set_freeze_classes(HashMap::from([("FrozenArgUnion".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+        let declared = ValueType::Ref(Some("FrozenArgUnion".into()));
+        let kind = OpKind::Input {
+            name: "self".into(),
+            ty: declared.clone(),
+            class_root: Some("FrozenArgUnion".into()),
+            param: None,
+        };
+        let var = crate::flowspace::model::Variable::new();
+        assert_eq!(
+            leftover_func_arg_ty(declared.clone(), &var, Some(&kind), Some(&bk)),
+            ValueType::Void
+        );
+        bk.intern_prebuilt_instance(0x2000, &cd).unwrap();
+        let multiple = bk.interned_prebuilt_union(&cd).unwrap().unwrap();
+        assert_eq!(
+            leftover_func_arg_ty(declared.clone(), &var, Some(&kind), Some(&bk)),
+            declared
+        );
+        *var.annotation.borrow_mut() = Some(Rc::new(multiple));
+        assert_eq!(
+            leftover_func_arg_ty(declared.clone(), &var, Some(&kind), Some(&bk)),
+            declared
+        );
+        // An actual single-descriptor annotation still wins over the class union.
+        *var.annotation.borrow_mut() = Some(Rc::new(single));
+        assert_eq!(
+            leftover_func_arg_ty(declared, &var, Some(&kind), Some(&bk)),
+            ValueType::Void
+        );
     }
 
     #[test]

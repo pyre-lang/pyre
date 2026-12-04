@@ -1844,13 +1844,20 @@ pub fn memo(
                 // upstream `compute_one_result`: `value = func(*args);
                 // memotable = MemoTable(funcdesc, args, value);
                 // memotable.register_finish(); return memotable`.
+                let memo_bk = bk_weak.clone();
                 v.insert(Rc::new(RefCell::new(new_memo_family(
                     name.clone(),
                     defaults.clone(),
                     bk_weak.clone(),
                     true,
                     "host call",
-                    move |args| (host_call.0)(args),
+                    move |args| {
+                        let bk = memo_bk.upgrade().ok_or_else(|| {
+                            "memo host call: annotation bookkeeper was dropped".to_string()
+                        })?;
+                        let _position = bk.at_position(None);
+                        (host_call.0)(args)
+                    },
                 ))))
                 .clone()
             }
@@ -2568,27 +2575,12 @@ mod tests {
     /// (`rclass.py` `InstanceRepr.convert_const` / `convert_const_exact`).
     #[test]
     fn memo_rebinds_host_minted_result_ok_onto_interned_classdefs() {
-        use crate::flowspace::model::{HostCall, HostGetAttrError, NativeInstanceDict};
+        use crate::flowspace::model::HostCall;
         use crate::front::StructFieldRegistry;
         use std::collections::HashMap;
         use std::sync::Arc;
 
         const HEADER: i64 = 0x2000;
-
-        struct LiveRef {
-            addr: i64,
-        }
-        impl NativeInstanceDict for LiveRef {
-            fn get(&self, _name: &str) -> Result<ConstValue, HostGetAttrError> {
-                Err(HostGetAttrError::Missing)
-            }
-            fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
-                Ok(Vec::new())
-            }
-            fn live_addr(&self) -> Option<i64> {
-                Some(self.addr)
-            }
-        }
 
         let (_ann, bk) = ann_bk();
         let mut reg = StructFieldRegistry::default();
@@ -2662,18 +2654,28 @@ mod tests {
         );
         let ok_qual = interned_ok_cls.qualname().to_string();
         let variant_qual = interned_variant_cls.qualname().to_string();
+        let inner_cd = bk
+            .getuniqueclassdef_for_struct_root("Q2ArcInner")
+            .expect("Q2ArcInner classdef");
+        let callback_leaf = bk
+            .intern_prebuilt_instance(HEADER, &inner_cd)
+            .expect("memo callback leaf")
+            .const_()
+            .and_then(|value| match value {
+                ConstValue::HostObject(host) => Some(host.clone()),
+                _ => None,
+            })
+            .expect("memo callback leaf HostObject");
+        let expected_leaf = callback_leaf.clone();
 
         let minted_ok = HostObject::new_class(ok_qual, Vec::new());
         let minted_variant = HostObject::new_class(variant_qual, Vec::new());
-        let minted_inner = HostObject::new_class("sync::ArcInner", Vec::new());
         assert_ne!(minted_ok, interned_ok_cls);
         assert_ne!(minted_variant, interned_variant_cls);
 
-        let leaf =
-            HostObject::new_native_instance(minted_inner, Arc::new(LiveRef { addr: HEADER }));
         let variant = HostObject::new_instance(minted_variant, Vec::new());
         variant
-            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .instance_set("__pos_0", ConstValue::HostObject(callback_leaf))
             .expect("variant __pos_0");
         let ok = HostObject::new_instance(minted_ok, Vec::new());
         ok.instance_set("__pos_0", ConstValue::HostObject(variant))
@@ -2758,6 +2760,24 @@ mod tests {
             panic!("variant __pos_0 must be HostObject");
         };
         assert_eq!(leaf_host.live_ref_addr(), Some(HEADER));
+        assert_eq!(
+            leaf_host.identity_id(),
+            expected_leaf.identity_id(),
+            "memo rebind must preserve the callback's Arc identity"
+        );
+        let immutable_leaf = bk
+            .immutablevalue(&ConstValue::HostObject(expected_leaf.clone()))
+            .expect("immutablevalue callback leaf");
+        let ConstValue::HostObject(immutable_host) =
+            immutable_leaf.const_().expect("immutable leaf constant")
+        else {
+            panic!("immutable leaf must remain a HostObject");
+        };
+        assert_eq!(
+            leaf_host.identity_id(),
+            immutable_host.identity_id(),
+            "memo callback and later immutablevalue must be Arc::ptr_eq"
+        );
         let leaf_cls = leaf_host.instance_class().expect("leaf class");
         assert!(
             leaf_cls == &interned_inner_cls,
