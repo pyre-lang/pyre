@@ -3113,57 +3113,10 @@ impl RPythonAnnotator {
                         e.opindex = Some(i);
                         return Ok(OpLoopOutcome::BlockedOnRaisingOp);
                     }
-                    // rustc/Charon keep dead match-arm ops in a live
-                    // block (`annrpython.py` flowin re-raises: Python
-                    // bytecode does not). An op whose argument is
-                    // Impossible cannot run (`consider_op`); bind
-                    // Impossible and continue so later live ops still
-                    // annotate. Keyed on the Impossible argument, not
-                    // on getorbuild/fromcache names.
-                    let arg_impossible = hlop
-                        .args
-                        .iter()
-                        .any(|arg| matches!(self.annotation(arg), Some(SomeValue::Impossible)));
-                    if arg_impossible {
-                        {
-                            let mut blk = block.borrow_mut();
-                            if let Hlvalue::Variable(v) = &mut blk.operations[i].result {
-                                self.setbinding(v, super::model::s_impossible_value());
-                            }
-                        }
-                        i += 1;
-                        continue;
-                    }
                     match hlop.kind {
                         super::super::flowspace::operation::OpKind::SimpleCall
                         | super::super::flowspace::operation::OpKind::CallArgs
                         | super::super::flowspace::operation::OpKind::Next => {
-                            // rustc/Charon put every match-arm downcast
-                            // in one block. Swallowing a dead variant
-                            // CAST skips the live arm and the exits;
-                            // bind Impossible and continue.
-                            let dead_variant_cast = matches!(
-                                hlop.kind,
-                                super::super::flowspace::operation::OpKind::SimpleCall
-                            ) && hlop.args.get(1).is_some_and(|opnd| {
-                                self.annotation(opnd).is_some_and(|operand| {
-                                    super::builtin::simple_call_is_dead_enum_variant_cast(
-                                        &self.bookkeeper,
-                                        &hlop.args,
-                                        &operand,
-                                    )
-                                })
-                            });
-                            if dead_variant_cast {
-                                {
-                                    let mut blk = block.borrow_mut();
-                                    if let Hlvalue::Variable(v) = &mut blk.operations[i].result {
-                                        self.setbinding(v, super::model::s_impossible_value());
-                                    }
-                                }
-                                i += 1;
-                                continue;
-                            }
                             return Ok(OpLoopOutcome::HarmlesslySwallowed);
                         }
                         _ => {
@@ -4033,6 +3986,52 @@ mod tests {
             !ann.blocked_blocks
                 .borrow()
                 .contains_key(&BlockKey::of(&startblock))
+        );
+    }
+
+    #[test]
+    fn flowin_impossible_argument_stops_before_later_operations() {
+        // RPython `RPythonAnnotator.flowin` propagates BlockedInference
+        // from a non-call operation. It must not bind Impossible and keep
+        // annotating later operations in the same block.
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph = mk_graph("blocked_before_later_op", 2);
+        let startblock = graph.borrow().startblock.clone();
+        let later_result = Variable::named("later");
+        {
+            let mut blk = startblock.borrow_mut();
+            let impossible = blk.inputargs[0].clone();
+            let live = blk.inputargs[1].clone();
+            if let Hlvalue::Variable(v) = &mut blk.inputargs[0] {
+                ann.setbinding(v, SomeValue::Impossible);
+            }
+            if let Hlvalue::Variable(v) = &mut blk.inputargs[1] {
+                ann.setbinding(v, SomeValue::Integer(SomeInteger::default()));
+            }
+            blk.operations
+                .push(super::super::super::flowspace::model::SpaceOperation::new(
+                    "pos",
+                    vec![impossible],
+                    Hlvalue::Variable(Variable::named("blocked")),
+                ));
+            blk.operations
+                .push(super::super::super::flowspace::model::SpaceOperation::new(
+                    "pos",
+                    vec![live],
+                    Hlvalue::Variable(later_result.clone()),
+                ));
+        }
+
+        ann.processblock(&graph, &startblock).unwrap();
+        assert!(
+            later_result.annotation.borrow().is_none(),
+            "operation after BlockedInference must not be annotated"
+        );
+        assert!(
+            ann.blocked_blocks
+                .borrow()
+                .contains_key(&BlockKey::of(&startblock)),
+            "blocked block must be retried rather than marked complete"
         );
     }
 

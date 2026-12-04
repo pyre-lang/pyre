@@ -48292,7 +48292,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         static_addrs,
     )
     .expect("lower class_dict_strategy_ref");
-
     let Some(rlib) = crate::test_support::load_ullbc_if_present(
         crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
     ) else {
@@ -50717,22 +50716,34 @@ fn desugar_mix_result_question_mark_lowers_to_result_switch() {
         residual_from_residual, 0,
         "desugar_mix: residual from_residual after Result `?` lowering"
     );
-    let result_disc = graph
+    let result_switch = graph
         .blocks
         .iter()
-        .flat_map(|block| &block.operations)
-        .filter(|op| {
-            matches!(
+        .find(|block| {
+            block.operations.iter().any(|op| matches!(
                 &op.kind,
                 OpKind::FieldRead { field, .. }
                     if field.name == "__discriminant"
                         && field.owner_root.as_deref().is_some_and(|owner| owner.contains("Result"))
-            )
+            ))
         })
-        .count();
+        .expect("desugar_mix: expected a Result discriminant switch");
     assert!(
-        result_disc >= 1,
-        "desugar_mix: expected a Result discriminant switch"
+        matches!(
+            &result_switch.exitswitch,
+            Some(crate::model::ExitSwitch::Value(_))
+        ),
+        "desugar_mix: Result discriminant must close the switch block"
+    );
+    let mut arm_targets: Vec<_> = result_switch.exits.iter().map(|link| link.target).collect();
+    arm_targets.sort_unstable_by_key(|target| target.0);
+    arm_targets.dedup();
+    // Charon's match targets remain distinct flow blocks. This is the
+    // frontend counterpart of RPython `RPythonAnnotator.flowin`: a blocked
+    // operation stops its arm instead of continuing into another arm's ops.
+    assert!(
+        arm_targets.len() >= 2 && arm_targets.iter().all(|target| *target != result_switch.id),
+        "desugar_mix: Result arms must be separate successor blocks; switch={result_switch:#?}"
     );
 }
 

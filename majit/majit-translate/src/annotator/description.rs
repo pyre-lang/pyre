@@ -2756,8 +2756,9 @@ impl FunctionDesc {
 /// and callers match `__discriminant` / `__pos_0`. Memo `host_call` yields
 /// `V`; wrap a constant instance as `Result::Ok` only when the callee's
 /// declared return is that Result (`description.py` `MemoDesc` keeps
-/// `s_result`). Integers stay integers. Already-`Result::Ok` is identity.
-/// Keyed on `specialize:memo` (`pycall_memo` only), not function names.
+/// `s_result`). Integers stay integers. A constant `Result::{Ok,Err}`
+/// instance is identity — the variant is the classdef's declaration, never
+/// assumed. Keyed on `specialize:memo` (`pycall_memo` only), not names.
 fn wrap_memo_v_as_result_ok(
     bk: &Rc<Bookkeeper>,
     s: SomeValue,
@@ -2769,12 +2770,8 @@ fn wrap_memo_v_as_result_ok(
     if let SomeValue::Instance(inst) = &s {
         if let Some(cd) = &inst.classdef {
             let name = cd.borrow().name.clone();
-            if let Some((parent, leaf)) = name.rsplit_once("::") {
-                let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
-                let parent_leaf = majit_ir::descr::strip_generic_args(parent_leaf);
-                if leaf.split('<').next() == Some("Ok") && parent_leaf.as_ref() == "Result" {
-                    return Ok(s);
-                }
+            if constant_classdef_is_result_variant(&name) {
+                return Ok(s);
             }
         }
     } else {
@@ -2790,6 +2787,43 @@ fn wrap_memo_v_as_result_ok(
     let mut inst = SomeInstance::new(Some(classdef), false, std::collections::BTreeMap::new());
     inst.base.const_box = Some(Constant::new(payload));
     Ok(SomeValue::Instance(inst))
+}
+
+/// True when `name` is some variant of the declared `Result` (`Ok` or
+/// `Err`). Declaration identity is `struct_template_id_for_name` of the
+/// stripped template vs `Result::Ok` / `Result::Err`, the same comparison
+/// `instantiates_variant_declaration` uses.
+fn constant_classdef_is_result_variant(name: &str) -> bool {
+    constant_matches_result_variant_declaration(name, "Result::Ok")
+        || constant_matches_result_variant_declaration(name, "Result::Err")
+}
+
+fn constant_matches_result_variant_declaration(name: &str, dest: &str) -> bool {
+    let template = majit_ir::descr::strip_generic_args(name);
+    let dest_template = majit_ir::descr::strip_generic_args(dest);
+    match (
+        majit_ir::descr::struct_template_id_for_name(template.as_ref()),
+        majit_ir::descr::struct_template_id_for_name(dest_template.as_ref()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => {
+            // Both template-id lookups missed; fall back to the Result leaf compare.
+            result_variant_leaf_matches(name, dest)
+        }
+        _ => false,
+    }
+}
+
+fn result_variant_leaf_matches(name: &str, dest: &str) -> bool {
+    let Some((_, dest_leaf)) = dest.rsplit_once("::") else {
+        return false;
+    };
+    let Some((parent, leaf)) = name.rsplit_once("::") else {
+        return false;
+    };
+    let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
+    let parent_leaf = majit_ir::descr::strip_generic_args(parent_leaf);
+    leaf.split('<').next() == Some(dest_leaf) && parent_leaf.as_ref() == "Result"
 }
 
 /// RPython `class MemoDesc(FunctionDesc)` (description.py).
@@ -5494,6 +5528,46 @@ mod tests {
         let s = wrap_memo_v_as_result_ok(&bk, SomeValue::Integer(s_int), false).expect("wrap");
         assert!(matches!(s, SomeValue::Integer(_)), "got {s:?}");
         assert_eq!(s.const_(), Some(&ConstValue::Int(10)));
+    }
+
+    /// A constant `Result::Err` is already a Result variant: wrapping it
+    /// as `Result::Ok` would turn an error into a success. `MemoDesc.pycall`
+    /// keeps `s_result`.
+    #[test]
+    fn wrap_memo_v_as_result_ok_keeps_constant_result_err() {
+        let (_ann, bk) = ann_bk();
+        let err_cd = ClassDef::new_standalone("Result::Err", None);
+        let mut inst = SomeInstance::new(
+            Some(err_cd.clone()),
+            false,
+            std::collections::BTreeMap::new(),
+        );
+        inst.base.const_box = Some(Constant::new(ConstValue::Int(1)));
+        let s = SomeValue::Instance(inst);
+        let out = wrap_memo_v_as_result_ok(&bk, s, true).expect("wrap");
+        let SomeValue::Instance(out_inst) = &out else {
+            panic!("expected instance, got {out:?}");
+        };
+        assert!(
+            out_inst
+                .classdef
+                .as_ref()
+                .is_some_and(|cd| Rc::ptr_eq(cd, &err_cd)),
+            "constant Result::Err must be returned unchanged, got {:?}",
+            out_inst
+                .classdef
+                .as_ref()
+                .map(|cd| cd.borrow().name.clone())
+        );
+        let name = out_inst
+            .classdef
+            .as_ref()
+            .map(|cd| cd.borrow().name.clone());
+        assert!(
+            name.as_deref()
+                .is_some_and(|n| n.rsplit("::").next() == Some("Err")),
+            "constant Result::Err must stay Err, got {name:?}"
+        );
     }
 
     /// `description.py` `MemoDesc` / `specialize.py` `memo` keep
