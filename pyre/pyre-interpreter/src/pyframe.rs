@@ -2025,13 +2025,12 @@ impl FrameBox {
         ];
         if unscanned_debugdata {
             let debug = unsafe { &*frame.debugdata };
-            published[FRAME_BOX_DEBUG_INPUT..].copy_from_slice(&[
-                debug.w_globals,
-                debug.w_locals,
-                debug.w_extra_locals,
-                debug.w_f_trace,
-                debug.hidden_operationerr,
-            ]);
+            // Scalar stores: `[T; N]` RangeFrom `index_mut` has no lltype spelling.
+            published[FRAME_BOX_DEBUG_INPUT] = debug.w_globals;
+            published[FRAME_BOX_DEBUG_INPUT + 1] = debug.w_locals;
+            published[FRAME_BOX_DEBUG_INPUT + 2] = debug.w_extra_locals;
+            published[FRAME_BOX_DEBUG_INPUT + 3] = debug.w_f_trace;
+            published[FRAME_BOX_DEBUG_INPUT + 4] = debug.hidden_operationerr;
         }
         let published: &[pyre_object::PyObjectRef] = if unscanned_debugdata {
             &published
@@ -2130,6 +2129,11 @@ impl FrameBox {
     /// GC hook is installed (bootstrap, unit tests).  Nothing is collected in
     /// that window, so a frame allocated here is never swept and never
     /// moves.
+    ///
+    /// `dont_look_inside` because this is the host allocation for that
+    /// pre-hook window, which has no traced counterpart
+    /// (`space.createframe` is the only frame birth the JIT sees).
+    #[majit_macros::dont_look_inside]
     fn new_boxed(frame: PyFrame) -> Self {
         let raw = Box::into_raw(Box::new(GcFramePrefix {
             gc_header: 0,
@@ -7182,9 +7186,10 @@ impl PyFrame {
                         false,
                         "unexpected opcode in generator prologue at pc {pc}: {other:?}"
                     );
-                    return Err(crate::PyError::system_error(format!(
-                        "unexpected opcode in generator prologue at pc {pc}: {other:?}"
-                    )));
+                    // pyframe.py initialize_as_generator: constant message on the impossible arm.
+                    return Err(crate::PyError::system_error(
+                        "unexpected opcode in generator prologue",
+                    ));
                 }
             }
             pc += 1;

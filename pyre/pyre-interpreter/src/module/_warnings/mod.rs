@@ -373,34 +373,33 @@ fn get_filter(
     };
     // PyPy `space.fixedview(w_filters)` snapshots any iterable before the
     // loop because user code may mutate `warnings.filters` while matching.
+    // `pin_roots` publishes that snapshot as one set (`push_roots(hop)`).
     let items =
         crate::baseobjspace::fixedview(pyre_object::gc_roots::shadow_stack_get(filters_slot), -1)?;
-    let item_slots: Vec<_> = items.into_iter().map(pin_root_slot).collect();
-    for item_slot in item_slots {
-        let item = pyre_object::gc_roots::shadow_stack_get(item_slot);
+    let items_base = pyre_object::gc_roots::pin_roots(&items);
+    for i in 0..items.len() {
+        let item = pyre_object::gc_roots::shadow_stack_get(items_base + i);
         let fields = crate::baseobjspace::fixedview(item, 5)?;
-        let field_slots: Vec<_> = fields.into_iter().map(pin_root_slot).collect();
+        let fields_base = pyre_object::gc_roots::pin_roots(&fields);
         let filter_lineno =
-            crate::baseobjspace::int_w(pyre_object::gc_roots::shadow_stack_get(field_slots[4]))?;
+            crate::baseobjspace::int_w(pyre_object::gc_roots::shadow_stack_get(fields_base + 4))?;
         if check_matched(
-            pyre_object::gc_roots::shadow_stack_get(field_slots[1]),
+            pyre_object::gc_roots::shadow_stack_get(fields_base + 1),
             pyre_object::gc_roots::shadow_stack_get(text_slot),
             PY_NULL,
         )? && check_matched(
-            pyre_object::gc_roots::shadow_stack_get(field_slots[3]),
+            pyre_object::gc_roots::shadow_stack_get(fields_base + 3),
             pyre_object::gc_roots::shadow_stack_get(module_slot),
             pyre_object::gc_roots::shadow_stack_get(filename_slot),
         )? && crate::baseobjspace::issubclass(
             pyre_object::gc_roots::shadow_stack_get(category_slot),
-            pyre_object::gc_roots::shadow_stack_get(field_slots[2]),
+            pyre_object::gc_roots::shadow_stack_get(fields_base + 2),
         )? && (filter_lineno == 0 || filter_lineno == lineno)
         {
             return Ok((
-                crate::baseobjspace::text_w(pyre_object::gc_roots::shadow_stack_get(
-                    field_slots[0],
-                ))?
-                .to_string(),
-                pyre_object::gc_roots::shadow_stack_get(item_slot),
+                crate::baseobjspace::text_w(pyre_object::gc_roots::shadow_stack_get(fields_base))?
+                    .to_string(),
+                pyre_object::gc_roots::shadow_stack_get(items_base + i),
             ));
         }
     }

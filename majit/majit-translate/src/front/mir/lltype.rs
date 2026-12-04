@@ -3598,6 +3598,12 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
             struct_fields,
         );
     }
+    // FrameBox is the PyFrame instance (`createframe` / FrameAnchor).
+    // Paint before the ADT / transparent walk so the handle has no
+    // ClassDef of its own.
+    if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
+        return ValueType::Ref(Some(erased.class_root().to_string()));
+    }
     // The Value arm carries the body inline; primitives
     // typically land here.  The Deduplicated arm carries only an
     // ID; consult the dedup-body index to recover the inline shape
@@ -5768,6 +5774,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     if tyref_is_gcref_spelling(kind_src, llbc) {
         return Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE.to_string());
     }
+    // Erased TyRefs (FrameBox → the PyFrame instance) share
+    // `erased_tyref_lowering` with the lifted path. Stamp the ordinary
+    // instance token; the class root projector names PyFrame.
+    if frame_box::erased_tyref_lowering(kind_src, llbc).is_some() {
+        return Some("ref".to_string());
+    }
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
@@ -5907,6 +5919,11 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     let ty = payload.as_ref().unwrap_or(output);
     if tyref_is_gcref_spelling(ty, llbc) {
         return None;
+    }
+    // Erased TyRefs (FrameBox → the PyFrame instance). Same decision as
+    // the token projector and as FrameAnchor's class root.
+    if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
+        return Some(erased.class_root().to_string());
     }
     // Layout-present std cell: intern the cell class
     // (`tyref_std_cell_class_root` / `bookkeeper.py` `getuniqueclassdef`).
@@ -6712,6 +6729,9 @@ pub(in crate::front::mir) fn tyref_class_root_with(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
+    if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
+        return Some(erased.class_root().to_string());
+    }
     let node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
     adt_node_class_root_with(node, llbc, tombstoned)
         .or_else(|| raw_ptr_pointee_class_root_with(node, llbc, tombstoned))
@@ -8673,6 +8693,30 @@ pub(in crate::front::mir) fn tyref_is_fnptrcell(ty: &TyRef, llbc: &Llbc) -> bool
 pub(in crate::front::mir) fn tyref_is_oncelock(ty: &TyRef, llbc: &Llbc) -> bool {
     adt_path_of_tyref(ty, llbc)
         .is_some_and(|p| path_ends_with_segments(&p, "sync::once_lock::OnceLock"))
+}
+
+/// A STRUCT ADT whose sole non-zero-sized field is a `OnceLock<T>`
+/// (`bookkeeper.py Bookkeeper.immutablevalue` of that payload). Shape
+/// only: unit / `PhantomData` / other ZST fields do not count, and a
+/// two-field owner is not this.
+pub(in crate::front::mir) fn tyref_is_oncelock_newtype(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(td) = tyref_type_decl(ty, llbc) else {
+        return false;
+    };
+    let Some(fields) = type_decl_struct_fields(td, llbc) else {
+        return false;
+    };
+    let mut payload = None;
+    for field in fields {
+        if field_is_zst(&field.ty, llbc) {
+            continue;
+        }
+        if payload.is_some() {
+            return false;
+        }
+        payload = Some(&field.ty);
+    }
+    payload.is_some_and(|payload| tyref_is_oncelock(payload, llbc))
 }
 
 /// Harvested `_alloc_flavor_ = "raw"` ADT (`rclass.py getgcflavor` /
@@ -10659,6 +10703,9 @@ pub(in crate::front::mir) fn adt_node_class_root_with(
     if frame_anchor::type_node_is_anchor(node, llbc) {
         return frame_anchor::frame_class_root(llbc, tombstoned);
     }
+    if frame_box::type_node_is_frame_box(node, llbc) {
+        return Some(frame_anchor::FRAME_CLASS_ROOT.to_string());
+    }
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;
     // Pointer-shaped payloads stay on the wrapper (`PyError`).
@@ -11963,6 +12010,51 @@ pub(in crate::front::mir) fn tyref_is_shared_u8_slice(ty: &TyRef, llbc: &Llbc) -
     if kind == "Mut" {
         return false;
     }
+    tyref_slice_pointee_is_u8(pointee, llbc)
+}
+
+/// Exclusive `&mut [u8]` / `*mut [u8]`. Body locals of this type take a
+/// length slot ([`pair_len_shadows_of`]); parameters and the return local
+/// stay one-word lists ([`tyref_is_u8_list`]). This is not
+/// [`tyref_is_u8_window`]: a pair is never stored, passed, or returned.
+pub(in crate::front::mir) fn tyref_is_mut_u8_slice(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
+        return false;
+    };
+    let (pointee, kind) = match (node.get("Ref"), node.get("RawPtr")) {
+        (Some(reference), _) => {
+            let Some(arr) = reference.as_array() else {
+                return false;
+            };
+            let Some(pointee) = arr.get(1) else {
+                return false;
+            };
+            let Some(kind) = arr.get(2).and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            (pointee, kind)
+        }
+        (None, Some(raw)) => {
+            let Some(arr) = raw.as_array() else {
+                return false;
+            };
+            let Some(pointee) = arr.first() else {
+                return false;
+            };
+            let Some(kind) = arr.get(1).and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            (pointee, kind)
+        }
+        (None, None) => return false,
+    };
+    if kind != "Mut" {
+        return false;
+    }
+    tyref_slice_pointee_is_u8(pointee, llbc)
+}
+
+fn tyref_slice_pointee_is_u8(pointee: &serde_json::Value, llbc: &Llbc) -> bool {
     let Some(pointee) = strip_ty_indirections(pointee, llbc) else {
         return false;
     };

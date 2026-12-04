@@ -13996,6 +13996,15 @@ pub fn is_build_class_builtin(obj: PyObjectRef) -> bool {
     crate::gateway::builtin_code_fn_eq(func, builtin_build_class as crate::gateway::BuiltinCodeFn)
 }
 
+/// `descr_decode` reads an omitted encoding as utf-8
+/// (stringmethods.py).  This positional shape cannot skip the
+/// slot when `errors` follows it, so spell the default out: `decode`
+/// refuses a literal `None` there like any other non-str.  The default
+/// is a prebuilt: `w_str_new` is immortal, so wrapping it per call
+/// would leak one string for every `str(b, errors=...)`.
+pub(crate) static DEFAULT_ENCODING: crate::warn::PrebuiltText = crate::warn::PrebuiltText::new();
+pub(crate) const DEFAULT_ENCODING_TEXT: &str = "utf-8";
+
 /// `str(obj)` → convert to string
 pub fn builtin_str(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     // Bound scope from `parse_obj` on `str.__new__`: `object`, `encoding`,
@@ -14055,16 +14064,9 @@ pub fn builtin_str(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
                 "decoding to str: need a bytes-like object, {tn} found"
             )));
         };
-        // `descr_decode` reads an omitted encoding as utf-8
-        // (stringmethods.py).  This positional shape cannot skip the
-        // slot when `errors` follows it, so spell the default out: `decode`
-        // refuses a literal `None` there like any other non-str.  The default
-        // is a prebuilt: `w_str_new` is immortal, so wrapping it per call
-        // would leak one string for every `str(b, errors=...)`.
-        static DEFAULT_ENCODING: crate::warn::PrebuiltText = crate::warn::PrebuiltText::new();
         let mut decode_args = vec![
             src,
-            w_encoding.unwrap_or_else(|| DEFAULT_ENCODING.get("utf-8")),
+            w_encoding.unwrap_or_else(|| DEFAULT_ENCODING.get(DEFAULT_ENCODING_TEXT)),
         ];
         if let Some(e) = w_errors {
             decode_args.push(e);

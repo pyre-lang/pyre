@@ -2890,6 +2890,9 @@ impl<'a> Lowering<'a> {
     /// STRUCT. Those rows register the initialized object, not the
     /// `OnceLock` container, so the only receivers that qualify are
     /// statics the host already initialized (`cache.py Cache.getorbuild`).
+    /// std's `get_or_init` cannot carry `specialize:memo`
+    /// (`objectmodel.py specialize.memo`), so it keeps this by-name
+    /// rule; a memo-hinted accessor is [`Self::is_specialize_memo_refs_accessor`].
     pub(in crate::front::mir) fn is_prebuilt_once_lock_get_or_init(
         &self,
         reg: &RegularCall,
@@ -2903,6 +2906,27 @@ impl<'a> Lowering<'a> {
             name.contains("::once_lock::") && name.rsplit("::").next() == Some("get_or_init")
         });
         is_get_or_init && self.is_refs_payload_receiver(recv)
+    }
+
+    /// A `specialize:memo` callee (`objectmodel.py specialize.memo`,
+    /// `rlib/cache.py Cache.getorbuild`) whose receiver is a refs-row
+    /// OnceLock / newtype `ConstRefAddr`. Dest is that payload under the
+    /// accessor's declared return annotation (`bookkeeper.py
+    /// Bookkeeper.immutablevalue`); the other arguments are the memo
+    /// key the row already evaluated.
+    pub(in crate::front::mir) fn is_specialize_memo_refs_accessor(
+        &self,
+        reg: &RegularCall,
+        recv: &Variable,
+    ) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return false;
+        };
+        crate::front::llbc_hints::fun_decl_has_harvested_hint(self.llbc, fd, &self.specialize_memo)
+            && self.is_refs_payload_receiver(recv)
     }
 
     /// Receiver of a refs-keyed prebuilt: the `ConstRefAddr` itself, or
@@ -4150,16 +4174,20 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         }
         let window_place = tyref_is_u8_window(&place.ty, self.llbc)
+            || tyref_is_mut_u8_slice(&place.ty, self.llbc)
             || matches!(
                 &place.kind,
                 PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
-                    if atom == "Deref" && tyref_is_u8_window(&inner.ty, self.llbc)
+                    if atom == "Deref"
+                        && (tyref_is_u8_window(&inner.ty, self.llbc)
+                            || tyref_is_mut_u8_slice(&inner.ty, self.llbc))
             )
             || matches!(
                 &place.kind,
                 PlaceKind::Projection(inner, ProjectionElem::Tagged(v))
                     if (v.get("Field").is_some() || v.get("Downcast").is_some())
-                        && tyref_is_u8_window(&inner.ty, self.llbc)
+                        && (tyref_is_u8_window(&inner.ty, self.llbc)
+                            || tyref_is_mut_u8_slice(&inner.ty, self.llbc))
             );
         if window_place && let Some((ptr, len)) = self.pair_place_parts(mir_bb, place)? {
             return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
@@ -4171,13 +4199,44 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         }
         if let PlaceKind::Local(local) = place.kind {
+            // A `&mut [u8]` parameter has no length slot (F4): it stays the
+            // one-word list. Body locals of that type take a slot and are
+            // the `{ptr, len}` view (`rffi.ptradd` / `rgc.ll_arraycopy` /
+            // `rlist.py` `ll_listsetslice`).
+            if tyref_is_mut_u8_slice(&place.ty, self.llbc)
+                && self
+                    .len_shadow
+                    .get(local as usize)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                return Ok(None);
+            }
             let var = self.resolve_place(mir_bb, place.clone())?;
             if self.local_holds_str_view(local as usize) || self.var_is_str_repr(&var) {
                 let (ptr, len, owner) = self.emit_str_to_window(mir_bb, var);
                 self.bind_window_owner_shadow(local as usize, Some(owner));
                 return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
             }
-            return Ok(Some(self.owner_to_window(mir_bb, var, Some(&place.ty))?));
+            if self
+                .len_shadow
+                .get(local as usize)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                self.convert_one_word_owner_to_window_dest(
+                    mir_bb,
+                    local as usize,
+                    var,
+                    Some(&place.ty),
+                )?;
+                let (ptr, len) = self.pair_local_parts(mir_bb, local as usize)?;
+                return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
+            }
+            let (ptr, len) = self.owner_to_window(mir_bb, var, Some(&place.ty))?;
+            return Ok(Some((self.ensure_window_ccharp(mir_bb, ptr), len)));
         }
         Err(LowerError::Unsupported(format!(
             "bb{mir_bb}: window read through a projection"
@@ -4194,7 +4253,9 @@ impl<'a> Lowering<'a> {
     ) -> Result<Option<(Variable, Variable)>, LowerError> {
         match rvalue {
             Rvalue::Use(op, _) => {
-                if operand_tyref(op).is_some_and(|ty| tyref_is_u8_window(ty, self.llbc)) {
+                if operand_tyref(op).is_some_and(|ty| {
+                    tyref_is_u8_window(ty, self.llbc) || tyref_is_mut_u8_slice(ty, self.llbc)
+                }) {
                     return self.window_operand(mir_bb, op);
                 }
                 if let Some(parts) = self.window_operand(mir_bb, op)? {
@@ -6895,6 +6956,103 @@ impl<'a> Lowering<'a> {
         None
     }
 
+    /// Signed find result `res` becomes `Option`: `found = res != -1`,
+    /// then a diamond Some(`r_uint(res)` when the payload is Unsigned,
+    /// else `res`) / None. Tagged or niche Option dest
+    /// (`rarithmetic.py` `r_uint` / `rstr.py` `rtype_method_find`).
+    /// The `ne -1` compare stays on the Signed result.
+    pub(in crate::front::mir) fn close_find_result_option(
+        &mut self,
+        mir_bb: usize,
+        target: usize,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        res: Variable,
+        niche: bool,
+        tagged_owners: Option<(String, String, ValueType)>,
+    ) -> Result<(), LowerError> {
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
+        let bb_id = self.emit_bb(mir_bb);
+        let neg1 = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(neg1.clone()),
+            kind: OpKind::ConstInt(-1),
+        });
+        let found = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(found.clone()),
+            kind: OpKind::BinOp {
+                op: "ne".to_string(),
+                lhs: res.clone(),
+                rhs: neg1,
+                result_ty: ValueType::Bool,
+            },
+        });
+        let option_owner = tagged_owners.as_ref().map(|(o, _, _)| o.clone());
+        let some_owner = tagged_owners.as_ref().map(|(_, s, _)| s.clone());
+        let payload_ty = tagged_owners
+            .as_ref()
+            .map(|(_, _, t)| t.clone())
+            .unwrap_or(ValueType::Int);
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            found,
+            false,
+            false,
+            std::slice::from_ref(&res),
+            &[],
+            |this, some_bb, mapped| {
+                if niche {
+                    mapped[0].clone()
+                } else {
+                    let v = mapped[0].clone();
+                    // `rarithmetic.py` `r_uint(x)` / `rbuiltin.py` `gen_cast`
+                    // to Unsigned when the dest is usize. The `ne -1`
+                    // compare stays on the Signed find result.
+                    let payload = if payload_ty == ValueType::Unsigned {
+                        crate::front::mir::operation::push_r_uint(&mut this.graph, some_bb, v)
+                    } else {
+                        v
+                    };
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        some_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        1,
+                        Some((
+                            some_owner.as_ref().expect("tagged Some owner").as_str(),
+                            payload,
+                            payload_ty.clone(),
+                        )),
+                        some_vsid,
+                    )
+                }
+            },
+            |this, none_bb, _| {
+                if niche {
+                    let cast = this.option_niche_null_cast(dest_ty);
+                    this.graph.push_niche_null(none_bb, cast.as_ref())
+                } else {
+                    crate::front::option_variant::emit_option_variant(
+                        &mut this.graph,
+                        none_bb,
+                        option_owner.as_ref().expect("tagged Option owner"),
+                        0,
+                        None,
+                        none_vsid,
+                    )
+                }
+            },
+        )
+    }
+
     /// `iter().position(|&b| b == c)` of a STR-view slice iterator is
     /// `str.find(c)` (`rpython_str_find_char`) wrapped as `Option<usize>`.
     pub(in crate::front::mir) fn try_lower_str_view_iter_position(
@@ -6919,12 +7077,9 @@ impl<'a> Lowering<'a> {
         let Some(byte) = self.const_eq_u8_of_predicate(pred_ty) else {
             return Ok(false);
         };
-        let Some((option_owner, some_owner, payload_ty)) = self.resolve_option_dest_owners(dest_ty)
-        else {
+        let Some(owners) = self.resolve_option_dest_owners(dest_ty) else {
             return Ok(false);
         };
-        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some");
-        let none_vsid = self.stamp_variant_vsid(dest_ty, "None");
         let bb_id = self.emit_bb(mir_bb);
         // Needle is a 1-char STR. `emit_str_const` is the `__str_const`
         // define the adapter pre-folds to `Constant('text')`; a raw
@@ -6944,55 +7099,14 @@ impl<'a> Lowering<'a> {
             &[haystack, needle, start],
         )
         .map_err(LowerError::Unsupported)?;
-        let neg1 = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(neg1.clone()),
-            kind: OpKind::ConstInt(-1),
-        });
-        let found = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(found.clone()),
-            kind: OpKind::BinOp {
-                op: "ne".to_string(),
-                lhs: idx.clone(),
-                rhs: neg1,
-                result_ty: ValueType::Bool,
-            },
-        });
-        let option_owner_some = option_owner.clone();
-        self.close_call_diamond(
+        self.close_find_result_option(
             mir_bb,
             target,
             dest_local,
-            found,
+            dest_ty,
+            idx,
             false,
-            false,
-            std::slice::from_ref(&idx),
-            &[],
-            move |this, some_bb, mapped| {
-                crate::front::option_variant::emit_option_variant(
-                    &mut this.graph,
-                    some_bb,
-                    &option_owner_some,
-                    1,
-                    Some((some_owner.as_str(), mapped[0].clone(), payload_ty.clone())),
-                    some_vsid,
-                )
-            },
-            move |this, none_bb, _| {
-                crate::front::option_variant::emit_option_variant(
-                    &mut this.graph,
-                    none_bb,
-                    &option_owner,
-                    0,
-                    None,
-                    none_vsid,
-                )
-            },
+            Some(owners),
         )?;
         Ok(true)
     }
@@ -7547,6 +7661,34 @@ impl<'a> Lowering<'a> {
         leaf == Some("contains") && path.split("::").any(|seg| seg == "str")
     }
 
+    /// `core::str::<Impl>::find` / `rfind` / `core::str::find` / `rfind`.
+    /// Distinct from iterator `find` and other owners with no `str` path
+    /// segment. Dedup-id caveat as [`Self::is_str_contains_call`].
+    pub(in crate::front::mir) fn is_str_findlike_call(
+        &self,
+        reg: &RegularCall,
+    ) -> Option<&'static str> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return None;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return None;
+        };
+        let path = fd.item_meta.name_path_str();
+        let leaf = path
+            .rsplit("::")
+            .next()
+            .map(crate::front::clause_spec::unspecialized_leaf);
+        if !path.split("::").any(|seg| seg == "str") {
+            return None;
+        }
+        match leaf {
+            Some("find") => Some("find"),
+            Some("rfind") => Some("rfind"),
+            _ => None,
+        }
+    }
+
     /// `str::contains`'s `Pattern` generic, monomorphised.  `char` (and
     /// a code-point Variable that rustc still types as `char`) becomes a
     /// UTF-8 string needle; `&str` / `&String` stay a string needle.
@@ -7581,6 +7723,82 @@ impl<'a> Lowering<'a> {
             return Some(StrContainsNeedleKind::Char);
         }
         None
+    }
+
+    /// `str::find` / `str::rfind` is the flowspace method call
+    /// (`getattr(s, 'find'/'rfind')` + `simple_call(needle)`), then the
+    /// `Option<usize>` dest is `None` when the RPython result is `-1`
+    /// and `Some(res)` otherwise (`rstr.py` `rtype_method_find`). The
+    /// method result stays Signed; a usize Some payload is `r_uint`
+    /// (`rarithmetic.py` `r_uint`, the same `gen_cast` to Unsigned the
+    /// front already does). The needle is always a string needle. A
+    /// `char` Pattern becomes a one-code-point UTF-8 string
+    /// (`rutf8.py unichr_as_utf8`) as in `strip_prefix` / `contains`;
+    /// `&str` / `&String` stay a string needle. Any other Pattern
+    /// keeps the residual FunctionPath.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::front::mir) fn try_lower_str_findlike(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        args: &[Variable],
+        needle_operand: Option<&Operand>,
+        second_arg_ty: Option<&TyRef>,
+        second_const_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 {
+            return Ok(false);
+        }
+        let Some(method) = self.is_str_findlike_call(reg) else {
+            return Ok(false);
+        };
+        let Some(kind) = self.str_contains_needle_kind(reg, second_arg_ty, second_const_arg_ty)
+        else {
+            return Ok(false);
+        };
+        if !crate::front::result_exc::tyref_is_option(dest_ty, self.llbc) {
+            return Ok(false);
+        }
+        let niche = self.tyref_is_niche_option_ptr(dest_ty);
+        let tagged_owners = if niche {
+            None
+        } else {
+            match self.resolve_option_dest_owners(dest_ty) {
+                Some(owners) => Some(owners),
+                None => return Ok(false),
+            }
+        };
+        let needle = match kind {
+            StrContainsNeedleKind::Char => {
+                self.emit_codepoint_as_utf8(mir_bb, &args[1], needle_operand)?
+            }
+            StrContainsNeedleKind::Str => args[1].clone(),
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let idx = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(idx.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::method(method, Some("str".into())),
+                args: crate::model::call_args(vec![args[0].clone(), needle]),
+                result_ty: ValueType::Int,
+            },
+        });
+        self.close_find_result_option(
+            mir_bb,
+            target,
+            dest_local,
+            dest_ty,
+            idx,
+            niche,
+            tagged_owners,
+        )?;
+        Ok(true)
     }
 
     /// `core::str::<Impl>::strip_prefix` / `core::str::strip_prefix`.

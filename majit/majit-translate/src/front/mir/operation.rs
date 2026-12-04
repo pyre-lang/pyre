@@ -5524,7 +5524,8 @@ impl<'a> Lowering<'a> {
             Rvalue::Len(place) => {
                 // A pair slice's length is its second word, a raw-buffer
                 // array's its type's length. A window's length is `FatLen`.
-                if tyref_is_u8_window(&place.ty, self.llbc)
+                if (tyref_is_u8_window(&place.ty, self.llbc)
+                    || tyref_is_mut_u8_slice(&place.ty, self.llbc))
                     && let Some((_, len)) = self.pair_place_parts(mir_bb, &place)?
                 {
                     return Ok((None, len));
@@ -5609,6 +5610,49 @@ impl<'a> Lowering<'a> {
             // `CallTarget::SyntheticTransparentCtor` for the later rewrites
             // that still match that shape.
             Rvalue::Aggregate(kind, operands) => {
+                if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some() {
+                    let chosen =
+                        frame_box::construction_operand(dest_ty, self.llbc, &operands, self.body)
+                            .map_err(|err| match err {
+                            LowerError::Unsupported(msg) => {
+                                LowerError::Unsupported(format!("bb{mir_bb}: {msg}"))
+                            }
+                            other => other,
+                        })?;
+                    let index = chosen.index();
+                    if index >= operands.len() {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: FrameBox construction operand {index} is past the aggregate"
+                        )));
+                    }
+                    let operand = operands
+                        .into_iter()
+                        .nth(index)
+                        .expect("index checked against operands.len()");
+                    let value = self.resolve_operand(mir_bb, operand)?;
+                    return match chosen {
+                        frame_box::ConstructionOperand::Ptr { .. } => {
+                            Ok(self.retag_error_carrier(dest_ty, value))
+                        }
+                        frame_box::ConstructionOperand::OwnerRoot { .. } => {
+                            // `lltype.cast_opaque_ptr`; `frame_ptr` spells
+                            // `g.get().0 as *mut PyFrame`. Recast the erased
+                            // OwnerRootGuard word to the PyFrame instance here,
+                            // never at call sites, and never by painting
+                            // OwnerRootGuard as Instance(PyFrame).
+                            let res = self
+                                .graph
+                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            Ok((
+                                Some(crate::model::cast_instance_call(
+                                    frame_anchor::FRAME_CLASS_ROOT,
+                                    value,
+                                )),
+                                res,
+                            ))
+                        }
+                    };
+                }
                 let shape = self
                     .aggregate_shape(&kind, dest_ty, operands.len())
                     .map_err(|msg| LowerError::Unsupported(format!("bb{mir_bb}: {msg}")))?;
@@ -5649,7 +5693,16 @@ impl<'a> Lowering<'a> {
                         // `llmemory.cast_ptr_to_adr` / `cast_opaque_ptr(..., GCREF)`
                         // is the same retype; `__cast_instance_intrinsic("GCREF")`
                         // annotates `SomePtr(GCREF)`.
-                        if transparent && let Some(orig) = self.address_cast_pointer(&value) {
+                        // Erasure of FrameBox is handled before this arm
+                        // (`construction_operand`): Ptr is already
+                        // `*mut PyFrame`, OwnerRoot recasts the guard word
+                        // to `Instance(PyFrame)` at construction. Recasting
+                        // either onto GCREF would union `Instance(PyFrame)`
+                        // with `Ptr(GCREF)`.
+                        if transparent
+                            && frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_none()
+                            && let Some(orig) = self.address_cast_pointer(&value)
+                        {
                             let res = self
                                 .graph
                                 .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -5690,18 +5743,42 @@ impl<'a> Lowering<'a> {
                         let mut pair_lens: Vec<Option<Variable>> =
                             Vec::with_capacity(operands.len());
                         for (i, op) in operands.into_iter().enumerate() {
+                            let field_is_window =
+                                ctor.fields.get(i).is_some_and(|field| field.window);
+                            // A one-word `&mut [u8]` field is the list header
+                            // (`rlist.py` `ll_items` / `ll_length` stay
+                            // helper-local). Do not convert the operand to
+                            // `{CCHARP, len}` first: that would store the
+                            // data word in a list slot.
+                            if !field_is_window
+                                && let Some(local) = self.mut_u8_pair_operand_local(&op)
+                            {
+                                arg_vars.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                                pair_lens.push(None);
+                                continue;
+                            }
                             if let Some((ptr, len)) = self.pair_value_operand(mir_bb, &op)? {
                                 arg_vars.push(ptr);
                                 pair_lens.push(Some(len));
                                 continue;
                             }
                             if let Some((ptr, len)) = self.window_operand(mir_bb, &op)? {
+                                let operand_is_shared = operand_tyref(&op)
+                                    .is_some_and(|ty| tyref_is_u8_window(ty, self.llbc));
+                                if field_is_window || operand_is_shared {
+                                    arg_vars.push(ptr);
+                                    pair_lens.push(Some(len));
+                                    continue;
+                                }
+                                if let Some(local) = self.mut_u8_pair_operand_local(&op) {
+                                    arg_vars.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                                    pair_lens.push(None);
+                                    continue;
+                                }
                                 arg_vars.push(ptr);
-                                pair_lens.push(Some(len));
+                                pair_lens.push(None);
                                 continue;
                             }
-                            let field_is_window =
-                                ctor.fields.get(i).is_some_and(|field| field.window);
                             // A STR-view `&[u8]` stored into a window field
                             // (`FmtArg::Bytes.__pos_0`) or into a Result/enum
                             // payload whose operand is that slice (`Result<[u8],
@@ -8405,9 +8482,9 @@ impl<'a> Lowering<'a> {
     /// the copy substitutes the `Clause`, so the const names that impl.
     /// The impl's `consts[index]` is the `NamedConst` global;
     /// `const_eval_init_body` (and the `size_of` lane beside it) folds
-    /// the initializer to the literal `history.getkind` banks as `int`.
-    /// `CallControl.getcalldescr` then sees the same kind as the `usize`
-    /// parameter. A `Clause` that still names no impl returns `None`:
+    /// a `usize` initializer to `ConstUInt` (`r_uint` /
+    /// `SomeInteger(unsigned=True)`), matching the `usize` parameter.
+    /// A `Clause` that still names no impl returns `None`:
     /// one shared template has no single value, and `decode_constant`
     /// keeps the opaque-string path. A zero-arg `__trait_const` call is
     /// not a registered graph, so `translate_op` would Skip the copy.
@@ -10555,7 +10632,7 @@ impl<'a> Lowering<'a> {
             || frame_anchor::tyref_is_option_of_anchor(&place.ty, self.llbc)
             || rbigint_gc_root::tyref_is_root(&place.ty, self.llbc)
             || rbigint_gc_root::tyref_is_option_of_root(&place.ty, self.llbc)
-            || frame_box::tyref_is_frame_box(&place.ty, self.llbc)
+            || frame_box::erased_tyref_lowering(&place.ty, self.llbc).is_some()
             || tyref_is_error_carrier(&place.ty, self.llbc)
         {
             return BorrowAddress::None;
@@ -10810,6 +10887,7 @@ impl<'a> Lowering<'a> {
             && atom == "PtrMetadata"
             && (self.pair_slice_kind(&inner.ty).is_some()
                 || tyref_is_u8_window(&inner.ty, self.llbc)
+                || tyref_is_mut_u8_slice(&inner.ty, self.llbc)
                 || tyref_is_fat_dyn(&inner.ty, self.llbc))
             && let Some((_, len)) = self.pair_place_parts(mir_bb, inner)?
         {
@@ -10941,7 +11019,15 @@ impl<'a> Lowering<'a> {
                 // the same shape. Word-sized pair slices still refuse a
                 // one-word read.
                 let local = i as usize;
-                if self.body.locals.locals.get(local).is_some_and(|loc| {
+                if self
+                    .body
+                    .locals
+                    .locals
+                    .get(local)
+                    .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+                {
+                    self.one_word_of_mut_u8_pair(mir_bb, local)
+                } else if self.body.locals.locals.get(local).is_some_and(|loc| {
                     tyref_is_u8_window(&loc.ty, self.llbc)
                         || tyref_is_fat_dyn(&loc.ty, self.llbc)
                         || self.result_pair_slice_kind(&loc.ty).is_some()
@@ -11199,16 +11285,16 @@ impl<'a> Lowering<'a> {
                         }
                         return Ok(self.emit_unit(self.emit_bb(mir_bb)));
                     }
-                    // `ptr` and `owner_root` are the PyFrame GCREF
+                    // `ptr` and `owner_root` are the PyFrame instance
                     // (`createframe`'s `W_Root`). Applying FrameBox field
                     // offsets to that object would read `locals_cells_stack_w`.
-                    if frame_box::tyref_is_frame_box(&inner.ty, self.llbc)
+                    if frame_box::erased_tyref_lowering(&inner.ty, self.llbc).is_some()
                         && frame_box::field_is_frame_gcref(&field_name)
                     {
                         let wrapper_ty = clone_tyref(&inner.ty);
                         let base = self.resolve_place(mir_bb, *inner)?;
                         // `frame_ptr` is `get().0 as *mut PyFrame`. The
-                        // handle is the GCREF; a later `cast_int_to_ptr`
+                        // handle is the instance; a later `cast_int_to_ptr`
                         // of this word would take the integer bank.
                         self.guard_word_vars.insert(base.clone());
                         return Ok(self.cast_off_error_carrier(mir_bb, &wrapper_ty, base));
@@ -12382,6 +12468,9 @@ impl<'a> Lowering<'a> {
                 // `OnceLock<T>` static (`oncelock_fn_static!`,
                 // `define_prebuilt_dict_strategy_ref`) is a prebuilt
                 // constant (`bookkeeper.py Bookkeeper.immutablevalue`).
+                // A one-field newtype over `OnceLock` is the same
+                // payload (`tyref_is_oncelock_newtype`); the refs row
+                // is the initialized object, not the wrapper.
                 // The refs row is the initialized payload, not the
                 // container (`cache.py Cache.getorbuild` specialize:memo,
                 // `baseobjspace.py fromcache`).
@@ -12421,7 +12510,8 @@ impl<'a> Lowering<'a> {
                 // fn payload is `tyref_is_fnptrcell` /
                 // `tyref_is_oncelock_fn`.
                 if (tyref_is_fnptrcell(&place_ty, self.llbc)
-                    || tyref_is_oncelock(&place_ty, self.llbc))
+                    || tyref_is_oncelock(&place_ty, self.llbc)
+                    || tyref_is_oncelock_newtype(&place_ty, self.llbc))
                     && let Some(op @ OpKind::ConstRefAddr(_)) = self.static_addr_op(&segments)
                 {
                     let bb_id = self.emit_bb(mir_bb);
@@ -12861,17 +12951,9 @@ impl<'a> Lowering<'a> {
                 transparent: true,
             });
         }
-        // `createframe` returns the GC `PyFrame`. The handle around that
-        // GCREF is the same word (`frame_box.rs`).
-        if frame_box::tyref_is_frame_box(dest_ty, self.llbc) && n_operands > 0 {
-            let index = frame_box::gcref_operand_index(dest_ty, self.llbc)
-                .filter(|&index| index < n_operands)
-                .unwrap_or(n_operands - 1);
-            return Ok(AggregateShape::Operand {
-                index,
-                transparent: true,
-            });
-        }
+        // `createframe` returns the GC `PyFrame`. Construction is decided
+        // by `frame_box::construction_operand` in the Aggregate arm, from
+        // the `owner_root` operand's Some/None syntax.
         // `OperationError` is the exception instance. The host `PyError`
         // handle is that GCREF (`rclass.py` MRO through the carrier).
         if tyref_is_error_carrier(dest_ty, self.llbc) && n_operands > 0 {

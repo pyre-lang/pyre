@@ -164,6 +164,12 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// hint for a callee in this set so it routes as a `FunctionPath` the
     /// registry resolves to the same residual fnaddr.
     pub(in crate::front::mir) dont_look_inside: &'a std::collections::HashSet<String>,
+    /// Harvested `specialize:memo` FunDecl keys (`llbc_hints`). A
+    /// refs-row OnceLock / newtype accessor carrying this hint aliases
+    /// dest to the payload (`objectmodel.py specialize.memo`,
+    /// `rlib/cache.py Cache.getorbuild`). Computed once with
+    /// `dont_look_inside` from the same harvest.
+    pub(in crate::front::mir) specialize_memo: &'a std::collections::HashSet<String>,
     /// Membership of FunDecl paths that carry an `oopspec:` marker:
     /// this artefact's marker consts, and the program-wide harvested set.
     /// Residual `&Scalar` spills skip those callees: `jtransform.py`
@@ -310,6 +316,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     block_entry_list_view_locals: Vec<LocalSet>,
     block_list_view_seen: Vec<LocalSet>,
     block_list_view_conflict: Vec<LocalSet>,
+    block_entry_whole_owner: Vec<LocalSet>,
     /// Maps each MIR local whose current binding was produced by a
     /// positional [`Rvalue::Aggregate`] (tuple / array / closure — any
     /// kind for which [`Lowering::resolve_aggregate_adt`] returns
@@ -498,6 +505,14 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// only at a window boundary. Restored per block from
     /// [`Lowering::block_entry_list_view_locals`].
     pub(in crate::front::mir) list_view_locals: Vec<usize>,
+    /// Body-local `&mut [u8]` pair whose `{ptr, len}` is exactly the whole
+    /// list owner (`rlist.py` `ll_items` / `ll_length`). Per-block entry
+    /// facts come from a forward MUST dataflow
+    /// ([`Lowering::compute_block_entry_whole_owner`]); lowering only
+    /// reads those sets and applies the shared classifier in-block. A
+    /// one-word sink of the pair reads this owner, never the CCHARP data
+    /// word.
+    pub(in crate::front::mir) whole_owner: Vec<bool>,
     /// Per-local: the list-view owner is a fixed-size list (`Box<[u8]>` /
     /// `[u8; N]`). Whole-body, from [`body_owner_view_locals`].
     pub(in crate::front::mir) list_view_fixed: Vec<bool>,
@@ -1464,9 +1479,7 @@ fn atomic_shadow_slot_count(shadows: &[AtomicShadow]) -> usize {
 
 #[cfg(test)]
 fn empty_program_oopspec() -> &'static std::collections::HashSet<String> {
-    static EMPTY: std::sync::OnceLock<std::collections::HashSet<String>> =
-        std::sync::OnceLock::new();
-    EMPTY.get_or_init(std::collections::HashSet::new)
+    super::empty_hint_set()
 }
 
 fn atomic_shadow_is_parent_slot(shadows: &[AtomicShadow], slot: usize) -> bool {
@@ -1617,6 +1630,7 @@ impl<'a> Lowering<'a> {
         jitdriver_receiver_roots: &'a [String],
         generics: Option<&FunGenerics>,
         dont_look_inside: &'a std::collections::HashSet<String>,
+        specialize_memo: &'a std::collections::HashSet<String>,
         tombstoned_leaves: &'a std::collections::HashSet<String>,
         gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
         immutable_fields: &'a ImmutableFieldsTable,
@@ -1635,6 +1649,7 @@ impl<'a> Lowering<'a> {
             generics,
             None,
             dont_look_inside,
+            specialize_memo,
             tombstoned_leaves,
             gc_struct_ids,
             immutable_fields,
@@ -1658,6 +1673,7 @@ impl<'a> Lowering<'a> {
         generics: Option<&FunGenerics>,
         trait_impl_id: Option<u64>,
         dont_look_inside: &'a std::collections::HashSet<String>,
+        specialize_memo: &'a std::collections::HashSet<String>,
         tombstoned_leaves: &'a std::collections::HashSet<String>,
         gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
         immutable_fields: &'a ImmutableFieldsTable,
@@ -1956,7 +1972,10 @@ impl<'a> Lowering<'a> {
             }
             let len_slot = len_shadow[i];
             let (ty, class_root) = match len_slot {
-                Some(_) if tyref_is_u8_window(&local.ty, llbc) => {
+                Some(_)
+                    if tyref_is_u8_window(&local.ty, llbc)
+                        || tyref_is_mut_u8_slice(&local.ty, llbc) =>
+                {
                     // Window data word is CCHARP (`rffi.py` `CCHARP`). The
                     // register bank stays Unsigned so `getcalldescr` sees
                     // Int-kind; `class_root` lets `derive_subject_inputcells`
@@ -2381,13 +2400,14 @@ impl<'a> Lowering<'a> {
                 block_entry_local_var[row].set(local_idx, var);
             }
         }
-        let lowering = Self {
+        let mut lowering = Self {
             graph,
             llbc,
             struct_fields,
             struct_layouts: Default::default(),
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
             dont_look_inside,
+            specialize_memo,
             oopspec_fns,
             tombstoned_leaves,
             gc_struct_ids,
@@ -2458,6 +2478,7 @@ impl<'a> Lowering<'a> {
             },
             block_list_view_seen: empty_block_local_sets(nrows),
             block_list_view_conflict: empty_block_local_sets(nrows),
+            block_entry_whole_owner: empty_block_local_sets(nrows),
             positional_aggregate_locals: std::collections::HashMap::new(),
             binop_result_locals: compute_binop_result_locals(llbc, body),
             builder_mode: false,
@@ -2502,6 +2523,7 @@ impl<'a> Lowering<'a> {
                 .enumerate()
                 .filter_map(|(i, marked)| marked.then_some(i))
                 .collect(),
+            whole_owner: vec![false; n_locals],
             list_view_fixed,
             fat_box_vars: Vec::new(),
             exception_rstr_attr_vars: Vec::new(),
@@ -2557,6 +2579,7 @@ impl<'a> Lowering<'a> {
             gc_root_effects: None,
             gc_root_only_dropped: None,
         };
+        lowering.block_entry_whole_owner = lowering.compute_block_entry_whole_owner();
         Ok(lowering)
     }
 
@@ -3571,6 +3594,12 @@ impl<'a> Lowering<'a> {
             .iter()
             .collect();
         self.list_view_locals = self.block_entry_list_view_locals[row].iter().collect();
+        self.whole_owner.fill(false);
+        for local in self.block_entry_whole_owner[row].iter() {
+            if local < self.whole_owner.len() {
+                self.whole_owner[local] = true;
+            }
+        }
 
         // 1. Statements -> SpaceOperations on the corresponding block.
         for (s_idx, st) in bb.statements.iter().enumerate() {
@@ -3633,7 +3662,18 @@ impl<'a> Lowering<'a> {
             // Python-observable meaning.
             StmtKind::Assert(_) => Ok(()),
 
-            StmtKind::Assign(place, rvalue) => self.lower_assign(mir_bb, place, rvalue),
+            StmtKind::Assign(place, rvalue) => {
+                let dest = match place.kind {
+                    PlaceKind::Local(i) => Some(i as usize),
+                    _ => None,
+                };
+                let class = dest.and_then(|d| self.classify_whole_owner_assign(d, &rvalue));
+                self.lower_assign(mir_bb, place, rvalue)?;
+                if let (Some(dest), Some(class)) = (dest, class) {
+                    self.apply_whole_owner_class(dest, class);
+                }
+                Ok(())
+            }
 
             StmtKind::Unknown => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb} stmt#{s_idx}: unknown StmtKind"
@@ -4299,6 +4339,35 @@ impl<'a> Lowering<'a> {
                 return self.lower_pair_assign(mir_bb, i as usize, rvalue);
             }
         }
+        // A one-word `&mut [u8]` dest (return local 0, a parameter) is the
+        // list header. An interior pair cannot be stored there.
+        if let PlaceKind::Local(i) = dest.kind {
+            let dest_local = i as usize;
+            if self.len_shadow.get(dest_local).copied().flatten().is_none()
+                && self
+                    .body
+                    .locals
+                    .locals
+                    .get(dest_local)
+                    .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+            {
+                let src = match &rvalue {
+                    Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => {
+                        self.mut_u8_pair_operand_local(op)
+                    }
+                    Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                        self.mut_u8_place_local(place)
+                    }
+                    _ => None,
+                };
+                if let Some(src) = src {
+                    let owner = self.one_word_of_mut_u8_pair(mir_bb, src)?;
+                    self.local_var[dest_local] = Some(LocalValue::One(owner));
+                    self.positional_aggregate_locals.remove(&dest_local);
+                    return Ok(());
+                }
+            }
+        }
         // A raw-buffer array's literal stores into its buffer; a borrow of it
         // is its item pointer.
         if let PlaceKind::Local(i) = dest.kind {
@@ -4787,6 +4856,17 @@ impl<'a> Lowering<'a> {
                                 "bb{mir_bb}: scalar-address return lost its pointee"
                             ))
                         })?;
+                    self.graph.set_return(bb_id, Some(ret));
+                    return Ok(());
+                }
+                if self
+                    .body
+                    .locals
+                    .locals
+                    .first()
+                    .is_some_and(|local| tyref_is_mut_u8_slice(&local.ty, self.llbc))
+                {
+                    let ret = self.one_word_of_mut_u8_pair(mir_bb, 0)?;
                     self.graph.set_return(bb_id, Some(ret));
                     return Ok(());
                 }
@@ -5593,6 +5673,7 @@ impl<'a> Lowering<'a> {
         from_bb: usize,
         target_bb: usize,
     ) -> Result<Vec<Variable>, LowerError> {
+        self.apply_terminator_whole_owner(from_bb);
         // A place `drop_unvalued_index_local` removed from `block_live_in`
         // is absent here. `ll_setitem_fast` has no loaded item to pass.
         let local_indices = self.target_input_locals(target_bb)?;
@@ -5615,8 +5696,21 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let shadow = self.len_shadow.get(local_idx).copied().flatten();
+            let mut_u8_one = self
+                .body
+                .locals
+                .locals
+                .get(local_idx)
+                .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc))
+                && self
+                    .local_var
+                    .get(local_idx)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|value| value.one().ok())
+                    .is_some();
             let convert_on_link = (self.local_holds_str_view(local_idx)
-                || self.local_holds_list_view(local_idx))
+                || self.local_holds_list_view(local_idx)
+                || mut_u8_one)
                 && shadow.is_some_and(|slot| local_indices.contains(&slot));
             if convert_on_link {
                 let header = self
@@ -5647,6 +5741,26 @@ impl<'a> Lowering<'a> {
                 self.merge_string_byte_view_state(target_bb, local_idx, false);
                 self.merge_list_view_state(target_bb, local_idx, false);
                 args.push(ptr);
+                continue;
+            }
+            let is_mut_u8 = self
+                .body
+                .locals
+                .locals
+                .get(local_idx)
+                .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, self.llbc));
+            if is_mut_u8
+                && shadow.is_none()
+                && matches!(
+                    self.local_var.get(local_idx).and_then(|slot| slot.as_ref()),
+                    Some(LocalValue::Pair(_, _, _))
+                )
+            {
+                let owner = self.one_word_of_mut_u8_pair(from_bb, local_idx)?;
+                self.merge_positional_aggregate_state(target_bb, local_idx);
+                self.merge_string_byte_view_state(target_bb, local_idx, false);
+                self.merge_list_view_state(target_bb, local_idx, false);
+                args.push(owner);
                 continue;
             }
             let var = match self

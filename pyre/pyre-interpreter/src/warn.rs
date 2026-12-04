@@ -18,6 +18,7 @@ impl PrebuiltText {
     }
 
     /// The wrapped constant.  `text` must be the same literal on every call.
+    #[majit_macros::specialize_memo]
     pub fn get(&self, text: &str) -> PyObjectRef {
         *self.0.get_or_init(|| pyre_object::w_str_new(text) as usize) as PyObjectRef
     }

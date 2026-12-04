@@ -1,5 +1,5 @@
-//! `&s[k..]` / `&s[..k]` sub-slice and WTF-8 string indexes → orthodox
-//! `getslice` copies.
+//! `&s[k..]` / `&s[..k]` sub-slice, `String`, and WTF-8 string indexes →
+//! orthodox `getslice` copies.
 //!
 //! These recognizers are CAPSTONES, not independently wired primitives.
 //! Range/RangeFrom are carried as synthetic markers until the flowspace
@@ -38,9 +38,10 @@
 //! Its sibling `&s[..k]` uses `RangeTo { end: k }` and rewrites to
 //! `getslice(s, 0, k)` (`SliceKind::StartStop`).
 //! `lower_call` keeps `core::slice::index::<Impl>::index`,
-//! `rustpython_wtf8::Wtf8::index`, and range-indexed `Vec::index` as
-//! unregistered residuals (the gh#346 census wall); the scalar `Vec::index`
-//! integer case is intercepted earlier (`is_vec_index_call`). The
+//! `rustpython_wtf8::Wtf8::index`, range-indexed `String::index`, and
+//! range-indexed `Vec::index` as unregistered residuals (the gh#346 census
+//! wall); the scalar `Vec::index` integer case is intercepted earlier
+//! (`is_vec_index_call`). The
 //! `RangeFrom { start }` operand is built by `front::mir`'s
 //! `Rvalue::Aggregate` arm as a `SyntheticTransparentCtor("RangeFrom")` +
 //! `FieldWrite("start")` chain — i.e.
@@ -638,9 +639,9 @@ fn minus_one_end_matches(graph: &FunctionGraph, end: &Variable, slice: &Variable
 }
 
 /// `true` when `kind` is a residual range-index call over a Rust slice,
-/// a `Vec` receiver, or the WTF-8 string view used for Python unicode —
-/// the `&s[range]` residual whose `range` operand this pass folds.
-/// The scalar `Vec` integer index is intercepted earlier in
+/// a `Vec` receiver, `String`, or the WTF-8 string view used for Python
+/// unicode — the `&s[range]` residual whose `range` operand this pass
+/// folds. The scalar `Vec` integer index is intercepted earlier in
 /// `lower_call` (`is_vec_index_regular`), so only the
 /// range-indexed residual reaches here.
 fn is_slice_range_index_call(kind: &OpKind) -> bool {
@@ -660,12 +661,14 @@ fn is_slice_range_index_call(kind: &OpKind) -> bool {
 /// as the slice spelling: Rust `Vec` is the rtyper raw list repr and a slice
 /// is the raw `{ptr,len}` view, so the rewrite keeps the list receiver.
 fn slice_index_segments_match(segments: &[String]) -> bool {
-    // `Wtf8` is the frontend's RPython `SomeString` spelling (mir.rs maps
-    // Wtf8/Wtf8Buf/String/str to ValueType::Str). Its Index<Range*> impl is
-    // therefore the same `str[start:stop]` operation as the slice spelling,
-    // not a foreign method to residualize. PyPy's unicode paths use ordinary
-    // slicing and RPython lowers both string and list slices through
-    // `rtype_getslice`.
+    // `Wtf8` and `String` are the frontend's RPython `SomeString` spelling
+    // (mir.rs maps Wtf8/Wtf8Buf/String/str to ValueType::Str). Their
+    // Index<Range*> impls are therefore the same `str[start:stop]` operation
+    // as the slice spelling, not a foreign method to residualize. PyPy's
+    // unicode paths use ordinary slicing and RPython lowers both string and
+    // list slices through `rtype_getslice` (`rstr.py`
+    // `AbstractStringRepr.rtype_getslice` → `ll_stringslice_startonly` /
+    // `ll_stringslice_startstop` / `_ll_stringslice`).
     //
     // `rustpython_wtf8::Wtf8` sits at its crate root, so its impl-owner
     // spelling carries no module segment and the anchored form IS two
@@ -677,6 +680,15 @@ fn slice_index_segments_match(segments: &[String]) -> bool {
         .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
         .collect();
     if segs == ["Wtf8", "index"] || segs == ["rustpython_wtf8", "Wtf8", "index"] {
+        return true;
+    }
+    // Residual spelling after `impl_method_owner_for_fundecl`:
+    // `["string","String","index"]`. FunDecl `name_path`:
+    // `alloc::string::<Impl>::index`. A trait-impl identity segment is
+    // stripped so
+    // `["string","String","<impl Index<alloc::string::String,…>>","index"]`
+    // is the same owner/leaf.
+    if string_inherent_index_from_leafs(&segs) {
         return true;
     }
     // Scalar `Vec::index` is intercepted in `lower_call` (`is_vec_index_call`)
@@ -718,6 +730,18 @@ fn vec_inherent_index_from_leafs(segs: &[&str]) -> bool {
         && segs[n - 1] == "index"
         && segs[n - 3] == "vec"
         && (segs[n - 2] == "Vec" || segs[n - 2] == "<Impl>")
+}
+
+/// Inherent `String::index` (not `index_mut`). Accepts the impl-owner residual
+/// `["string","String","index"]` and crate-qualified / FunDecl forms that end
+/// in `"string","String","index"` or `"string","<Impl>","index"`. A trait-impl
+/// identity segment is ignored, matching [`crate::front::mir::trait_impl_identity_path`].
+fn string_inherent_index_from_leafs(segs: &[&str]) -> bool {
+    let n = segs.len();
+    n >= 3
+        && segs[n - 1] == "index"
+        && segs[n - 3] == "string"
+        && (segs[n - 2] == "String" || segs[n - 2] == "<Impl>")
 }
 
 /// `true` when the `RangeFrom` value is consumed by EXACTLY its own
@@ -942,6 +966,13 @@ mod tests {
         )
     }
 
+    fn range_ctor_target() -> CallTarget {
+        CallTarget::synthetic_transparent_ctor_with_owner(
+            vec!["core".to_string(), "ops".to_string(), "range".to_string()],
+            "Range".to_string(),
+        )
+    }
+
     fn start_field_write(base: &Variable, value: &Variable) -> OpKind {
         OpKind::FieldWrite {
             base: base.clone(),
@@ -995,6 +1026,20 @@ mod tests {
                 "slice".into(),
                 "index".into(),
                 "<Impl>".into(),
+                "index".into(),
+            ],
+            resolved_path: None,
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
+    fn string_index_call_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: vec![
+                "string".into(),
+                "String".into(),
+                "<impl core::ops::index::Index<alloc::string::String,v0>>".into(),
                 "index".into(),
             ],
             resolved_path: None,
@@ -2712,6 +2757,50 @@ mod tests {
         ]));
     }
 
+    #[test]
+    fn range_index_accepts_string_inherent_index_and_rejects_index_mut() {
+        assert!(slice_index_segments_match(&[
+            "string".into(),
+            "String".into(),
+            "<impl core::ops::index::Index<alloc::string::String,v0>>".into(),
+            "index".into(),
+        ]));
+        assert!(slice_index_segments_match(&[
+            "string".into(),
+            "String".into(),
+            "index".into(),
+        ]));
+        assert!(slice_index_segments_match(&[
+            "alloc".into(),
+            "string".into(),
+            "String".into(),
+            "index".into(),
+        ]));
+        assert!(slice_index_segments_match(&[
+            "alloc".into(),
+            "string".into(),
+            "<Impl>".into(),
+            "index".into(),
+        ]));
+        assert!(!slice_index_segments_match(&[
+            "string".into(),
+            "String".into(),
+            "<impl core::ops::index::Index<alloc::string::String,v0>>".into(),
+            "index_mut".into(),
+        ]));
+        assert!(!slice_index_segments_match(&[
+            "string".into(),
+            "String".into(),
+            "index_mut".into(),
+        ]));
+        assert!(!slice_index_segments_match(&[
+            "path".into(),
+            "PathBuf".into(),
+            "<impl core::ops::index::Index<std::path::PathBuf,v0>>".into(),
+            "index".into(),
+        ]));
+    }
+
     /// Residual `["vec","Vec","index"]` with a `RangeTo` is the same
     /// `rtype_getslice` rewrite as the slice spelling.
     #[test]
@@ -2772,6 +2861,191 @@ mod tests {
             end,
         };
         assert_rangeto_rewrite(&mut g, site);
+    }
+
+    /// Residual `String::index` with a `RangeTo` is `rtype_getslice`
+    /// (`rstr.py` `AbstractStringRepr.rtype_getslice` / `_ll_stringslice`).
+    #[test]
+    fn rangeto_rewrites_string_inherent_index() {
+        let mut g = FunctionGraph::new("test_string_inherent_rangeto");
+        let a = g.startblock;
+        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let end = g
+            .push_op_var(
+                a,
+                OpKind::Input {
+                    name: "end".into(),
+                    ty: ValueType::Unsigned,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        g.push_inputarg_var(a, end.clone());
+        let range = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: rangeto_ctor_target(),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(a).operations.push(SpaceOperation {
+            result: None,
+            kind: end_field_write(&range, &end),
+        });
+        let sub = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: string_index_call_target(),
+                    args: crate::model::call_args(vec![slice, range.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![sub]);
+
+        let site = SliceIndexRangeToSite {
+            range_result: range,
+            end,
+        };
+        assert_rangeto_rewrite(&mut g, site);
+    }
+
+    /// Residual `String::index` with a `RangeFrom` is `getslice(start, None)`
+    /// (`ll_stringslice_startonly`).
+    #[test]
+    fn rangefrom_rewrites_string_inherent_index() {
+        let mut g = FunctionGraph::new("test_string_inherent_rangefrom");
+        let a = g.startblock;
+        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let start = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+        let range = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: rangefrom_ctor_target(),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("core::ops::range::RangeFrom".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(a).operations.push(SpaceOperation {
+            result: None,
+            kind: start_field_write(&range, &start),
+        });
+        let sub = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: string_index_call_target(),
+                    args: crate::model::call_args(vec![slice.clone(), range.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![sub]);
+
+        let site = SliceIndexRangeFromSite {
+            range_result: range,
+            start: start.clone(),
+        };
+        assert_eq!(rewire_slice_index_rangefrom_sites(&mut g, &[site]), 1);
+        assert!(!has_residual_slice_index(&g));
+        assert!(
+            g.blocks
+                .iter()
+                .flat_map(|blk| &blk.operations)
+                .any(|op| matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        args,
+                        ..
+                    } if segments == &["__getslice_rangefrom".to_string()]
+                        && args == &[slice.clone(), start.clone()]
+                )),
+            "String RangeFrom becomes __getslice_rangefrom"
+        );
+    }
+
+    /// Residual `String::index` with a `Range { start, end }` is
+    /// `getslice(start, stop)` (`ll_stringslice_startstop`).
+    #[test]
+    fn range_rewrites_string_inherent_index() {
+        let mut g = FunctionGraph::new("test_string_inherent_range");
+        let a = g.startblock;
+        let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let start = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+        let end = g.push_op_var(a, OpKind::ConstInt(4), true).unwrap();
+        let range = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: range_ctor_target(),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("core::ops::range::Range".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.block_mut(a).operations.push(SpaceOperation {
+            result: None,
+            kind: start_field_write(&range, &start),
+        });
+        g.block_mut(a).operations.push(SpaceOperation {
+            result: None,
+            kind: end_field_write(&range, &end),
+        });
+        let sub = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: string_index_call_target(),
+                    args: crate::model::call_args(vec![slice.clone(), range.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![sub]);
+
+        let site = SliceIndexRangeSite {
+            range_result: range,
+            start: start.clone(),
+            end: end.clone(),
+        };
+        assert_eq!(rewire_slice_index_range_sites(&mut g, &[site]), 1);
+        assert!(!has_residual_slice_index(&g));
+        assert!(
+            g.blocks
+                .iter()
+                .flat_map(|blk| &blk.operations)
+                .any(|op| matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        args,
+                        ..
+                    } if segments == &["__getslice_range".to_string()]
+                        && args == &[slice.clone(), start.clone(), end.clone()]
+                )),
+            "String Range becomes __getslice_range"
+        );
     }
 
     /// A RangeFrom whose `usize` start is a runtime value is retained as a

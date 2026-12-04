@@ -1535,9 +1535,10 @@ unsafe fn list_user_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut 
 /// off-heap `*const BufferView` (`memoryview.rs`), so the macro's empty
 /// `gc_ptr_offsets` reach none of the refs the collector must keep alive.
 /// Forward the root managed reference of a `Buffer`, descending through any
-/// `Sub` window to the leaf whose exporter owns the storage. For cpyext's
-/// `External` buffer this is the headerless carrier, not a Python object; the
-/// carrier's registered pointer offset forwards its exporter separately.
+/// `Sub` window to the leaf whose exporter owns the storage.
+/// `pypy.module.cpyext.buffer.CPyBuffer` traces its carrier (headerless GC
+/// struct); the carrier's registered pointer offset forwards its exporter.
+/// `External.w_obj` is a Python object.
 fn trace_buffer_exporter(
     buf: &mut pyre_object::buffer::Buffer,
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
@@ -1548,6 +1549,12 @@ fn trace_buffer_exporter(
         | pyre_object::buffer::Buffer::Array { w_obj }
         | pyre_object::buffer::Buffer::External { w_obj, .. } => {
             f(w_obj as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
+        }
+        pyre_object::buffer::Buffer::CPyBuffer { carrier, .. } => {
+            f(
+                carrier as *mut *mut pyre_object::cpybuffer::CPyBufferCarrier
+                    as *mut majit_ir::GcRef,
+            );
         }
         pyre_object::buffer::Buffer::Sub { parent, .. } => {
             trace_buffer_exporter(parent, f);

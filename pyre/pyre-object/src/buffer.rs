@@ -34,11 +34,19 @@ pub enum Buffer {
     Byte { w_obj: PyObjectRef },
     /// `array.array` — its raw element bytes.
     Array { w_obj: PyObjectRef },
-    /// Raw foreign memory. `w_obj` is normally its Python exporter; cpyext's
-    /// `CPyBuffer` view stores its internal GC carrier here instead, and the
-    /// carrier owns the exporter reference.
+    /// Raw foreign memory whose owner is a Python exporter (`W_Root`).
     External {
         w_obj: PyObjectRef,
+        address: usize,
+        size: usize,
+        readonly: bool,
+    },
+    /// `pypy.module.cpyext.buffer.CPyBuffer` — the buffer kind is this
+    /// variant (the class of the view upstream). `carrier` is the
+    /// interpreter-level GC structure; `CPyBuffer.w_obj` on that carrier is
+    /// the Python exporter kept alive.
+    CPyBuffer {
+        carrier: *mut crate::cpybuffer::CPyBufferCarrier,
         address: usize,
         size: usize,
         readonly: bool,
@@ -132,9 +140,6 @@ pub unsafe fn external_buffer_release(w_obj: PyObjectRef) {
 }
 
 unsafe fn external_release(w_obj: PyObjectRef) {
-    if crate::cpybuffer::is_carrier(w_obj) {
-        return;
-    }
     let f = EXTERNAL_RELEASE.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 && !w_obj.is_null() {
         unsafe { core::mem::transmute::<usize, unsafe fn(PyObjectRef)>(f)(w_obj) }
@@ -156,6 +161,8 @@ impl Buffer {
                 Buffer::Array { w_obj } => crate::interp_array::w_array_exports_decref(*w_obj),
                 Buffer::String { .. } => {}
                 Buffer::External { w_obj, .. } => external_release(*w_obj),
+                // `pypy.module.cpyext.buffer.CPyBuffer.releasebuffer` runs from FQ.
+                Buffer::CPyBuffer { .. } => {}
                 Buffer::Sub { parent, .. } => parent.release_export(),
             }
         }
@@ -169,7 +176,8 @@ impl Buffer {
     pub fn needs_release(&self) -> bool {
         match self {
             Buffer::Byte { .. } | Buffer::Array { .. } => true,
-            Buffer::External { w_obj, .. } => !crate::cpybuffer::is_carrier(*w_obj),
+            Buffer::External { .. } => true,
+            Buffer::CPyBuffer { .. } => false, // FQ, not `Buffer.release_export`
             Buffer::String { .. } => false,
             Buffer::Sub { parent, .. } => parent.needs_release(),
         }
@@ -222,40 +230,23 @@ impl Buffer {
         match self {
             Buffer::String { .. } => true,
             Buffer::Byte { .. } | Buffer::Array { .. } => false,
-            Buffer::External { readonly, .. } => *readonly,
+            Buffer::External { readonly, .. } | Buffer::CPyBuffer { readonly, .. } => *readonly,
             Buffer::Sub { parent, .. } => parent.readonly(),
         }
     }
 
     /// The root Python exporter object whose storage this buffer reads/writes;
     /// a `Sub` reports its parent's exporter (`SubBuffer` has no `.obj` of its
-    /// own), and an internal cpyext carrier reports the exporter it retains.
+    /// own), and `pypy.module.cpyext.buffer.CPyBuffer` reports `CPyBuffer.w_obj`.
     #[inline]
     pub fn w_obj(&self) -> PyObjectRef {
-        match self {
-            Buffer::String { w_obj } | Buffer::Byte { w_obj } | Buffer::Array { w_obj } => *w_obj,
-            Buffer::External { w_obj, .. } => {
-                if crate::cpybuffer::is_carrier(*w_obj) {
-                    unsafe { crate::cpybuffer::w_obj((*w_obj).cast()) }
-                } else {
-                    *w_obj
-                }
-            }
-            Buffer::Sub { parent, .. } => parent.w_obj(),
-        }
-    }
-
-    /// The managed owner that keeps this storage alive. For cpyext this is
-    /// the internal `CPyBuffer` carrier (`W_CDataFromBuffer.buf`), whose
-    /// lifetime owns the C export independently of the Python exporter.
-    #[inline]
-    pub fn gc_owner(&self) -> PyObjectRef {
         match self {
             Buffer::String { w_obj }
             | Buffer::Byte { w_obj }
             | Buffer::Array { w_obj }
             | Buffer::External { w_obj, .. } => *w_obj,
-            Buffer::Sub { parent, .. } => parent.gc_owner(),
+            Buffer::CPyBuffer { carrier, .. } => unsafe { crate::cpybuffer::w_obj(*carrier) },
+            Buffer::Sub { parent, .. } => parent.w_obj(),
         }
     }
 
@@ -287,17 +278,16 @@ impl Buffer {
                     // have unmapped or moved the window it was built over.  A
                     // closed mapping reads as empty.  Any other owner keeps
                     // the window it was built with.
-                    let live = if crate::cpybuffer::is_carrier(*w_obj) {
-                        None
-                    } else {
-                        external_buffer_view(*w_obj)
-                    };
+                    let live = external_buffer_view(*w_obj);
                     let (address, size) = match live {
                         Some(Ok((address, size, _))) => (address, size),
                         Some(Err(_)) => (core::ptr::NonNull::<u8>::dangling().as_ptr() as usize, 0),
                         None => (*address, *size),
                     };
                     core::slice::from_raw_parts(address as *const u8, size)
+                }
+                Buffer::CPyBuffer { address, size, .. } => {
+                    core::slice::from_raw_parts(*address as *const u8, *size)
                 }
                 Buffer::Sub {
                     parent,
@@ -354,11 +344,7 @@ impl Buffer {
                     size,
                     ..
                 } => {
-                    let live = if crate::cpybuffer::is_carrier(*w_obj) {
-                        None
-                    } else {
-                        external_buffer_view(*w_obj)
-                    };
+                    let live = external_buffer_view(*w_obj);
                     let (address, _) = match live {
                         Some(Ok((address, size, _))) => (address, size),
                         Some(Err(_)) => (core::ptr::NonNull::<u8>::dangling().as_ptr() as usize, 0),
@@ -366,6 +352,7 @@ impl Buffer {
                     };
                     Ok(address as *mut u8)
                 }
+                Buffer::CPyBuffer { address, .. } => Ok(*address as *mut u8),
                 Buffer::Sub { parent, offset, .. } => {
                     let base = parent.get_raw_address()?;
                     Ok(base.wrapping_add(*offset))
@@ -393,7 +380,7 @@ impl Buffer {
                 Buffer::Array { w_obj } => {
                     Some(crate::interp_array::w_array_vec_mut(*w_obj).as_mut_slice())
                 }
-                Buffer::External { readonly, .. } => {
+                Buffer::External { readonly, .. } | Buffer::CPyBuffer { readonly, .. } => {
                     if *readonly {
                         None
                     } else {

@@ -23,7 +23,7 @@ use crate::flowspace::model::{ConstValue, Hlvalue};
 use crate::model::ConcreteType;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
-    Array, FuncType, GCREF, LowLevelType, Ptr, PtrTarget, Struct, functionptr,
+    Array, FuncType, GCREF, GcKind, LowLevelType, Ptr, PtrTarget, Struct, functionptr,
 };
 use crate::translator::rtyper::rlist::{
     FixedSizeListRepr, ListIteratorRepr, ListLayout, ll_vec_copy_from_fixed_list_helper,
@@ -117,6 +117,71 @@ pub fn rust_vec_item_key_segment(item: &LowLevelType) -> Option<&'static str> {
     }
 }
 
+/// Kind of a RustVec item lltype — the admission predicate
+/// [`RustVecRepr::new`] uses.
+///
+/// `rrawarray.py` `ll_copy_list_to_raw_array` and `rgc.ll_arraycopy`
+/// are per-ITEM with `sizeof(ITEM)` folded in and have no gate of
+/// their own: what the list repr admits, the copy admits.
+///
+/// `history.py` `getkind` returns `'int'` for `llmemory.Address` and
+/// for any raw (non-GC) `Ptr`. Both are one machine pointer wide by
+/// definition, and the `_i` copy leaf strides by `size_of::<usize>()`.
+///
+/// 1. [`rust_vec_item_key_segment`] first, so `getkind` is never
+///    reached for an inline Struct or FixedSizeArray: `Signed` /
+///    `Unsigned` → Int, `Float` → Float, `GCREF` → Ref.
+/// 2. A GC pointer (`Ptr` with gckind Gc or Prebuilt) whose
+///    `rffi::sizeof` equals `rffi::sizeof(GCREF)` → Ref.
+/// 3. `Address` → Int (`history.py` `getkind`). Pointer-width by
+///    definition; never compared to `sizeof(Signed)`.
+/// 4. A raw (non-GC, non-Prebuilt) `Ptr` → Int (`history.py`
+///    `getkind`; `CCHARP`, a raw struct pointer). Pointer-width by
+///    definition; never compared to `sizeof(Signed)`.
+/// 5. Any other `is_number()` item whose `rffi::sizeof` equals
+///    `rffi::sizeof(Signed)` → Int (word-size rule).
+/// 6. Everything else → None. Narrow items (Char, Bool, UniChar,
+///    SingleFloat, a narrow int) stay None — issue #2793.
+///
+/// wasm32 `Signed` is 8 bytes while the `_i` leaf bakes
+/// `size_of::<usize>()` = 4. That width question is issue #2791
+/// and is unchanged from main.
+pub fn rust_vec_item_kind_of_item(item: &LowLevelType) -> Option<VecItemKind> {
+    if let Some(segment) = rust_vec_item_key_segment(item) {
+        return match segment {
+            "Signed" | "Unsigned" => Some(VecItemKind::Int),
+            "Float" => Some(VecItemKind::Float),
+            "GCREF" => Some(VecItemKind::Ref),
+            _ => None,
+        };
+    }
+    if matches!(item, LowLevelType::Address) {
+        return Some(VecItemKind::Int);
+    }
+    if let LowLevelType::Ptr(ptr) = item {
+        if matches!(ptr._gckind(), GcKind::Gc | GcKind::Prebuilt)
+            && item_nbytes(item) == item_nbytes(&*GCREF)
+        {
+            return Some(VecItemKind::Ref);
+        }
+        if !matches!(ptr._gckind(), GcKind::Gc | GcKind::Prebuilt) {
+            return Some(VecItemKind::Int);
+        }
+    }
+    if item.is_number() && item_nbytes(item) == item_nbytes(&LowLevelType::Signed) {
+        return Some(VecItemKind::Int);
+    }
+    None
+}
+
+/// `rffi.sizeof(ITEM)` as a positive byte count, or `None`.
+fn item_nbytes(item: &LowLevelType) -> Option<i64> {
+    match crate::translator::rtyper::lltypesystem::rffi::sizeof(item) {
+        Ok(ConstValue::Int(n)) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub struct RustVecRepr {
     state: ReprState,
@@ -128,7 +193,7 @@ pub struct RustVecRepr {
 impl RustVecRepr {
     pub fn new(item_repr: Arc<dyn Repr>) -> Result<Self, TyperError> {
         let item = item_repr.lowleveltype().clone();
-        let kind = vec_item_kind_of(&item).ok_or_else(|| {
+        let kind = rust_vec_item_kind_of_item(&item).ok_or_else(|| {
             TyperError::message(format!(
                 "RustVecRepr: item lltype {} is not one word",
                 item.short_name()
@@ -766,6 +831,173 @@ mod tests {
             assert_eq!(names, expected.map(|(_, n)| n));
         }
         assert_eq!(rust_vec_item_kind(&LowLevelType::Signed), None);
+    }
+
+    /// RustVec items are the [`rust_vec_item_key_segment`] set, then a
+    /// GC pointer of `GCREF` width, then `Address` / a raw `Ptr`
+    /// (`history.py` `getkind`), then a word-sized `is_number()` item.
+    /// Char / Bool / UniChar / SingleFloat / a narrow int floor to Int
+    /// under [`vec_item_kind_of`] and an inline Struct panics `getkind`;
+    /// the admission helper refuses them without calling `getkind`.
+    #[test]
+    fn rust_vec_item_kind_of_item_is_key_segment_then_kind() {
+        for (item, kind) in [
+            (LowLevelType::Signed, VecItemKind::Int),
+            (LowLevelType::Unsigned, VecItemKind::Int),
+            (LowLevelType::Float, VecItemKind::Float),
+            ((*GCREF).clone(), VecItemKind::Ref),
+        ] {
+            assert!(rust_vec_item_key_segment(&item).is_some());
+            assert_eq!(rust_vec_item_kind_of_item(&item), Some(kind));
+            assert_eq!(vec_item_kind_of(&item), Some(kind));
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let forced_i = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+                "r_int64_rust_vec_item",
+                true,
+                64,
+            );
+            let forced_u = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+                "r_uint64_rust_vec_item",
+                false,
+                64,
+            );
+            for item in [
+                LowLevelType::SignedLongLong,
+                LowLevelType::UnsignedLongLong,
+                forced_i,
+                forced_u,
+            ] {
+                assert_eq!(
+                    rust_vec_item_key_segment(&item),
+                    None,
+                    "{}",
+                    item.short_name()
+                );
+                assert_eq!(
+                    rust_vec_item_kind_of_item(&item),
+                    Some(VecItemKind::Int),
+                    "{}",
+                    item.short_name()
+                );
+            }
+        }
+        let narrow = crate::translator::rtyper::lltypesystem::rffi::number_from_forced_int(
+            "r_int32_rust_vec_item",
+            true,
+            32,
+        );
+        let inline = LowLevelType::Struct(Box::new(Struct::new(
+            "InlineCopyItem",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        for item in [
+            LowLevelType::Char,
+            LowLevelType::Bool,
+            LowLevelType::UniChar,
+            LowLevelType::SingleFloat,
+            narrow,
+            inline,
+        ] {
+            assert_eq!(
+                rust_vec_item_key_segment(&item),
+                None,
+                "{}",
+                item.short_name()
+            );
+            assert_eq!(
+                rust_vec_item_kind_of_item(&item),
+                None,
+                "{}",
+                item.short_name()
+            );
+        }
+        assert_eq!(
+            vec_item_kind_of(&LowLevelType::Char),
+            Some(VecItemKind::Int)
+        );
+        assert_eq!(
+            vec_item_kind_of(&LowLevelType::Bool),
+            Some(VecItemKind::Int)
+        );
+        let objectptr = crate::translator::rtyper::rclass::OBJECTPTR.clone();
+        assert_eq!(rust_vec_item_key_segment(&objectptr), None);
+        assert_eq!(
+            rust_vec_item_kind_of_item(&objectptr),
+            Some(VecItemKind::Ref)
+        );
+        let ccharp = (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone();
+        assert_eq!(rust_vec_item_key_segment(&ccharp), None);
+        assert_eq!(rust_vec_item_kind_of_item(&ccharp), Some(VecItemKind::Int));
+        assert_eq!(rust_vec_item_key_segment(&LowLevelType::Address), None);
+        assert_eq!(
+            rust_vec_item_kind_of_item(&LowLevelType::Address),
+            Some(VecItemKind::Int)
+        );
+        let raw_st = Struct::new("RawVecItemStruct", vec![("x".into(), LowLevelType::Signed)]);
+        let raw_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(raw_st),
+        }));
+        assert_eq!(rust_vec_item_key_segment(&raw_ptr), None);
+        assert_eq!(rust_vec_item_kind_of_item(&raw_ptr), Some(VecItemKind::Int));
+        assert_eq!(rust_vec_item_kind_of_item(&LowLevelType::Char), None);
+    }
+
+    /// [`RustVecRepr::new`] is the owner of the admission predicate:
+    /// Char is a TyperError that names the item; SignedLongLong is Int
+    /// on a 64-bit host.
+    #[test]
+    fn rust_vec_repr_new_rejects_char_and_accepts_signed_long_long() {
+        let char_repr: Arc<dyn Repr> = crate::translator::rtyper::rstr::char_repr();
+        let err = RustVecRepr::new(char_repr).expect_err("Char is not a RustVec item");
+        let text = err.to_string();
+        assert!(
+            text.contains("Char"),
+            "RustVecRepr::new names the item, got {text}"
+        );
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let item: Arc<dyn Repr> = Arc::new(crate::translator::rtyper::rint::IntegerRepr::new(
+                LowLevelType::SignedLongLong,
+                Some("llong_"),
+            ));
+            let r = RustVecRepr::new(item).expect("SignedLongLong is a word on 64-bit");
+            assert_eq!(r.item_kind(), VecItemKind::Int);
+        }
+    }
+
+    /// `history.py` `getkind` banks `llmemory.Address` and a raw `Ptr`
+    /// (`CCHARP`) as `'int'`. [`RustVecRepr::new`] admits both as
+    /// [`VecItemKind::Int`]. wasm32 `Signed` is 8 while a pointer is 4
+    /// (`signed_size_for("wasm32", 4)`); admission does not consult
+    /// `sizeof(Signed)`. `rffi::sizeof` reads process-global
+    /// `target_word_size` / `target_signed_size` OnceLocks, and the
+    /// `rffi::sizeof` tests have no helper that retargets them.
+    #[test]
+    fn rust_vec_repr_new_accepts_address_and_ccharp() {
+        assert_eq!(crate::layout::signed_size_for("wasm32", 4), 8);
+        assert_eq!(
+            rust_vec_item_kind_of_item(&LowLevelType::Address),
+            Some(VecItemKind::Int)
+        );
+        let addr: Arc<dyn Repr> = crate::translator::rtyper::rmodel::address_repr();
+        let r = RustVecRepr::new(addr).expect("Address is a pointer-width Int item");
+        assert_eq!(r.item_kind(), VecItemKind::Int);
+
+        let ccharp_ll = (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone();
+        assert_eq!(
+            rust_vec_item_kind_of_item(&ccharp_ll),
+            Some(VecItemKind::Int)
+        );
+        let LowLevelType::Ptr(ccharp) = ccharp_ll else {
+            panic!("CCHARP is a pointer");
+        };
+        let item: Arc<dyn Repr> =
+            Arc::new(crate::translator::rtyper::rmodel::PtrRepr::new(*ccharp));
+        let r = RustVecRepr::new(item).expect("CCHARP is a raw pointer Int item");
+        assert_eq!(r.item_kind(), VecItemKind::Int);
     }
 
     fn setup_rtyper() -> (

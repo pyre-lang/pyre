@@ -100,11 +100,3 @@ pub unsafe fn clear_w_obj(carrier: *mut CPyBufferCarrier) {
         (*carrier).w_obj = PY_NULL;
     }
 }
-
-/// Whether `obj` is the internal carrier rather than a Python object. The GC
-/// type id is the discriminator; no payload word is read as an object header.
-pub fn is_carrier(obj: PyObjectRef) -> bool {
-    let carrier_tid = cpybuffer_carrier_gc_type_id();
-    carrier_tid != 0
-        && majit_gc::get_actual_typeid(majit_ir::GcRef(obj as usize)) == Some(carrier_tid)
-}

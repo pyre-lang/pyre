@@ -755,13 +755,13 @@ fn ty_needs_drop_glue(ty: &TyRef, llbc: &Llbc, depth: usize, seen: &mut Vec<u64>
     // that blocks Add/Remove erasure of the enclosing guard.
     if super::owner_root_guard::tyref_is_erased_drop(ty, llbc)
         || super::frame_anchor::tyref_is_erased_drop(ty, llbc)
-        || super::frame_box::tyref_is_frame_box(ty, llbc)
+        || super::frame_box::erased_tyref_lowering(ty, llbc).is_some()
         || super::tyref_is_error_carrier(ty, llbc)
     {
         return false;
     }
     if let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc)
-        && (super::frame_box::tyref_is_frame_box(&payload, llbc)
+        && (super::frame_box::erased_tyref_lowering(&payload, llbc).is_some()
             || super::tyref_is_error_carrier(&payload, llbc))
     {
         return false;

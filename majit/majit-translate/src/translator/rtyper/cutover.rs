@@ -5448,8 +5448,8 @@ fn declared_source_graph_func(
 /// [`FIXED_RESULT_ARGTYPE_EXTERNALS`].
 const FOREIGN_STDLIB_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     // `mem::size_of::<T>() -> usize`.  A concrete-type call is folded to a
-    // `ConstInt` in the front end (`Lowering::lower_call` /
-    // `size_align_const_from_tyexpr`); the residual reaching the rtyper is the
+    // `ConstUInt` in the front end (`Lowering::lower_call` /
+    // `size_align_const_uint`); the residual reaching the rtyper is the
     // generic body (`gc_alloc_storage_box<T>`), whose `T` is an abstract type
     // parameter with no compile-time size.  Declare it opaque so the generic
     // body annotates — the monomorphized machine code the JIT actually traces
@@ -24216,6 +24216,52 @@ mod tests {
                 "GCREF residual {return_type:?}/{return_class_root:?} is SomePtr, got {declared:?}"
             );
         }
+    }
+
+    #[test]
+    fn residual_stub_declared_framebox_is_pyframe_instance() {
+        use crate::annotator::model::SomeValue;
+        use crate::front::mir::frame_anchor::FRAME_CLASS_ROOT;
+        use crate::front::mir::{ErasedTyRef, erased_tyref_lowering};
+
+        let (llbc, ty) = crate::front::mir::frame_box::frame_box_tyref_fixture();
+        assert_eq!(
+            erased_tyref_lowering(&ty, &llbc),
+            Some(ErasedTyRef::FrameInstance {
+                class_root: FRAME_CLASS_ROOT,
+            }),
+            "the shared TyRef erasure maps FrameBox to the PyFrame instance"
+        );
+
+        // `dont_look_inside_return_token` / `dont_look_inside_return_class_root`
+        // consult that function and stamp `ref` / `pyframe::PyFrame`. The stub
+        // graph carries those stamps (`extfunc.py` `register_external`).
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let mut graph = LegacyGraph::new("pyre_interpreter::pyframe::FrameBox::new_boxed");
+        graph.return_type = Some("ref".into());
+        graph.return_class_root = Some(FRAME_CLASS_ROOT.into());
+        graph.push_hint("dont_look_inside");
+        let key = FunctionPathKey::from_segments([
+            "pyre_interpreter",
+            "pyframe",
+            "FrameBox",
+            "new_boxed",
+        ]);
+        let (_, s_result) = residual_registration_from_graph(&registry, &key, &graph)
+            .expect("a hinted FrameBox stub must declare a result");
+        let SomeValue::Instance(inst) = &s_result else {
+            panic!("stub s_result is SomeInstance(PyFrame), got {s_result:?}");
+        };
+        let classdef = inst
+            .classdef
+            .as_ref()
+            .expect("PyFrame classdef intern'd from return_class_root");
+        assert_eq!(
+            classdef.borrow().name.as_str(),
+            FRAME_CLASS_ROOT,
+            "stub classdef is pyframe::PyFrame, got {s_result:?}"
+        );
     }
 
     #[test]

@@ -746,6 +746,7 @@ fn interior_header_base_stamps_concrete_array_on_local_and_entries() {
         &[],
         None,
         &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
         &tombstoned,
         &gc_struct_ids_llbc,
         no_immutable_fields(),

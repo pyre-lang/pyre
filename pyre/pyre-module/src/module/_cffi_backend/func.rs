@@ -482,6 +482,35 @@ unsafe fn get_raw_address_of_string(w_x: PyObjectRef) -> Result<*mut u8, PyError
     Ok(unsafe { (*(rawbytes as *mut RawBytes)).ptr })
 }
 
+/// `W_CDataFromBuffer.buf` keepalive from a memoryview backing.
+/// `pypy.module.cpyext.buffer.CPyBuffer` keeps the carrier, not the exporter.
+/// The second flag is true when the returned pointer is that carrier (not a
+/// W_Root), so the bytes-STR unwrap must not run.
+fn from_buffer_memoryview_owner(owner: PyObjectRef) -> (PyObjectRef, bool) {
+    unsafe {
+        let mut buf = pyre_object::memoryview::w_memoryview_view(owner).backing();
+        loop {
+            match buf {
+                pyre_object::buffer::Buffer::CPyBuffer { carrier, .. } => {
+                    return (*carrier as PyObjectRef, true);
+                }
+                pyre_object::buffer::Buffer::Sub { parent, .. } => {
+                    buf = parent.as_ref();
+                }
+                pyre_object::buffer::Buffer::String { w_obj }
+                | pyre_object::buffer::Buffer::Byte { w_obj }
+                | pyre_object::buffer::Buffer::Array { w_obj }
+                | pyre_object::buffer::Buffer::External { w_obj, .. } => {
+                    if w_obj.is_null() {
+                        return (owner, false);
+                    }
+                    return (*w_obj, false);
+                }
+            }
+        }
+    }
+}
+
 /// `func.py from_buffer`.
 #[pyre_macros::gc_roots]
 pub fn from_buffer(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
@@ -571,38 +600,31 @@ pub fn from_buffer(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let owner = roots.get(owner_slot);
     // Native `_exports` (held) keeps the owner. A made view
     // (`acquire_buffer_w` C / ctypes fallthrough) retains the memoryview,
-    // whose `Buffer::External.w_obj` retains the internal `CPyBuffer` carrier:
+    // whose `Buffer::CPyBuffer` carrier is `pypy.module.cpyext.buffer.CPyBuffer`:
     // keep it and `disarm` without releasing (`NonOwningReleaseView`,
     // `wrap_getbuffer` `owns_export=False`). Otherwise a memoryview owner
-    // → `w_memoryview_backing_gc_owner` (null → owner); else owner. A made view is
-    // lease 0: the cdata never releases it.
+    // keeps the backing storage (`from_buffer_memoryview_owner`: the
+    // `CPyBuffer` carrier, else the backing `w_obj`, null → owner). A made
+    // view is lease 0: the cdata never releases it.
     let keep_owner = held || made_view;
-    let backing = if !keep_owner && unsafe { pyre_object::memoryview::is_w_memoryview(owner) } {
-        // `pypy.module._cffi_backend.func.from_buffer` passes the buffer to
-        // `W_CDataFromBuffer`, whose `self.buf` retains the storage owner.
-        // A cpyext view must retain its CPyBuffer carrier even after the
-        // Python memoryview is released and collected. A null backing falls
-        // back to the view itself.
-        unsafe { pyre_object::memoryview::w_memoryview_backing_gc_owner(owner) }
+    let (export_owner, from_cpybuffer) = if keep_owner {
+        (owner, false)
+    } else if unsafe { pyre_object::memoryview::is_w_memoryview(owner) } {
+        from_buffer_memoryview_owner(owner)
     } else {
-        pyre_object::PY_NULL
-    };
-    let export_owner = if keep_owner || backing.is_null() {
-        owner
-    } else {
-        backing
+        (owner, false)
     };
     // Bytes (exact or subclass): `self.buf` is the STR
     // (`StringBuffer(self._value)`), not the wrapper. bytearray
     // (`ByteArrayBuffer(self)`) and array (`ArrayBuffer(self)`) keep
     // the wrapper. `w_keepalive` is still `w_x` until release.
-    let export_owner = if !pyre_object::cpybuffer::is_carrier(export_owner)
-        && unsafe { pyre_object::bytesobject::is_bytes(export_owner) }
-    {
-        unsafe { pyre_object::bytesobject::w_bytes_block(export_owner) as PyObjectRef }
-    } else {
-        export_owner
-    };
+    // `CPyBuffer.carrier` is not a W_Root; do not unwrap it as bytes.
+    let export_owner =
+        if !from_cpybuffer && unsafe { pyre_object::bytesobject::is_bytes(export_owner) } {
+            unsafe { pyre_object::bytesobject::w_bytes_block(export_owner) as PyObjectRef }
+        } else {
+            export_owner
+        };
     let export_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(export_owner);
     acquired.disarm();

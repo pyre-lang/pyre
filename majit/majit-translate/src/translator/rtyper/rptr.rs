@@ -772,6 +772,85 @@ mod tests {
         );
     }
 
+    /// Folded `size_of::<T>() -> usize` is `ConstUInt` (`const_lit_to_op`
+    /// of a usize; `rarithmetic.py` `r_uint`). `SomePtr.call` of
+    /// `fn(u32, usize) -> GCREF` (`GcAllocHookFn`) then sees Unsigned
+    /// at the size slot (`annotation_to_lltype` / `_func.__call__`).
+    #[test]
+    fn size_of_const_uint_gcref_fn_ptr_call_annotates_unsigned() {
+        let _lock = anchor_lock();
+        let spelling = "fn(u32, usize) -> *mut GCREFOpaque";
+        let mut graph = LegacyGraph::new("gc_alloc_hook_size_of");
+        let entry = graph.startblock;
+        let f_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "f".to_string(),
+                    ty: ValueType::Int,
+                    class_root: Some(spelling.to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        bind_stored_funcptr(&f_var, spelling);
+        crate::front::mir::stamp_fn_ptr_spelling(
+            &f_var,
+            spelling,
+            crate::ErrorCarrierSpec::default(),
+        );
+        let type_id = graph
+            .push_op_var(entry, OpKind::ConstUInt(1), true)
+            .unwrap();
+        let payload_size = graph
+            .push_op_var(entry, OpKind::ConstUInt(32), true)
+            .unwrap();
+        graph.push_inputarg_var(entry, f_var.clone());
+        let r_var = graph
+            .push_op_var(
+                entry,
+                OpKind::IndirectCall {
+                    funcptr: f_var,
+                    args: vec![type_id, payload_size.clone()],
+                    graphs: None,
+                    family_key: None,
+                    result_ty: ValueType::Ref(Some("GCREF".to_string())),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(r_var));
+
+        let registry = CallRegistry::new(Rc::new(Bookkeeper::new()));
+        let (_value_to_var, constant_cts) =
+            specialize_legacy_graph_with_registry_returning_value_to_var(&graph, &registry).expect(
+                "ConstUInt usize size must annotate SomePtr.call of fn(u32, usize) -> GCREF",
+            );
+        assert_eq!(
+            constant_cts.get(&payload_size),
+            Some(&LowLevelType::Unsigned),
+            "folded size_of ConstUInt rtypes Unsigned (`r_uint`), got {constant_cts:?}"
+        );
+        let (ann, _) = registry.ensure_session().expect("session after specialize");
+        let graph_ref = ann
+            .annotated
+            .borrow()
+            .values()
+            .find_map(|g| g.clone())
+            .expect("specialized subject graph");
+        let start = graph_ref.borrow().startblock.clone();
+        let rtyped = start.borrow().operations.clone();
+        assert!(
+            rtyped.iter().any(|op| op.opname == "indirect_call"),
+            "PtrRepr.rtype_simple_call emits indirect_call, ops={:?}",
+            rtyped
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn array_read_expose_store_through_ptr_rtypes_to_interior_field_write_r() {
         use crate::annotator::model::SomePtr;

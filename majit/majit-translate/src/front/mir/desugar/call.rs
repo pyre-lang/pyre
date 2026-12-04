@@ -898,6 +898,13 @@ impl<'a> Lowering<'a> {
                 .get(index)
                 .copied()
                 .unwrap_or(false);
+            // A one-word `&mut [u8]` formal is the list header. Pair-consuming
+            // calls (`as_mut_ptr` / `copy_from_slice`) take `lower_pair_call`
+            // before this loop.
+            if !decl_wants_pair && let Some(local) = self.mut_u8_pair_operand_local(&op) {
+                args.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
+                continue;
+            }
             if let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, &op)? {
                 if host_dict && index != 0 {
                     return Err(LowerError::Unsupported(format!(
@@ -1401,14 +1408,14 @@ impl<'a> Lowering<'a> {
                             .get("types")
                             .and_then(serde_json::Value::as_array)
                             .and_then(|a| a.first())
-                        && let Some(size) = self.size_align_const_from_tyexpr(want_align, ty)
+                        && let Some(size) = self.size_align_const_uint(want_align, ty)
                     {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
-                            kind: OpKind::ConstInt(size),
+                            kind: OpKind::ConstUInt(size),
                         });
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                         let target_bb = self.block_id[target];
@@ -1905,6 +1912,28 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // Erased FrameBox identity accessors (`deref` / `deref_mut`
+                // / `frame_ptr`) ARE the word. The list lives on
+                // `erased_tyref_lowering`; alias dest to arg0 once.
+                if args.len() == 1
+                    && let Some(erased) = first_arg_ty.as_ref().and_then(|ty| {
+                        super::super::frame_box::erased_tyref_lowering(ty, self.llbc)
+                    })
+                    && let Some(fd) = deref_callee_fun_decl(&reg, first_arg_ty.as_ref(), self.llbc)
+                    && erased.identity_accessors().contains(
+                        &fd.item_meta
+                            .name_path_str()
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(""),
+                    )
+                {
+                    self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
                 // A bodyless `Deref::deref` / `DerefMut::deref_mut` (`Box<T>`,
                 // and a one-word transparent wrapper) whose `&T` is a
                 // registered struct.  The handle is one pointer word and
@@ -2000,7 +2029,14 @@ impl<'a> Lowering<'a> {
                         .as_ref()
                         .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
                 {
-                    if rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local) {
+                    // A reverse-only dest with no length slot stays the list
+                    // header (`rlist.py` `ll_reverse`). A length slot is the
+                    // `{ptr, len}` window (`rffi.ptradd` / `rgc.ll_arraycopy`
+                    // / `rlist.py` `ll_listsetslice`); aliasing it as One
+                    // JOINs the unbound shadow.
+                    if rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local)
+                        && self.len_shadow[dest_local].is_none()
+                    {
                         self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     } else {
                         let (ptr, len) = self.pair_of_vec(mir_bb, kind, args[0].clone());
@@ -4323,11 +4359,62 @@ impl<'a> Lowering<'a> {
                 // row carries the built object is `Bookkeeper.immutablevalue`
                 // of that object: the host initialized it before the row was
                 // captured, so the call is the constant and `f` never runs.
+                // std's `get_or_init` cannot carry `specialize:memo`
+                // (`objectmodel.py specialize.memo`, `rlib/cache.py
+                // Cache.getorbuild`), so it keeps this by-name rule.
                 if args.len() == 2
                     && !self.multi_assigned_locals.contains(&dest_local)
                     && self.is_prebuilt_once_lock_get_or_init(&reg, &args[0])
                 {
                     self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
+                    self.prebuilt_once_value_locals.push(dest_local);
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // A `specialize:memo` accessor of a refs-row OnceLock /
+                // newtype static is that payload (`objectmodel.py
+                // specialize.memo`, `rlib/cache.py Cache.getorbuild`).
+                // The other arguments are the memo key the row already
+                // evaluated.
+                //
+                // The folded dest is `bookkeeper.py Bookkeeper.immutablevalue`
+                // of the result: a class-backed declared output (`*mut T`)
+                // is `__cast_instance_intrinsic[<root>]` of the payload,
+                // the same shape `resolve_place` uses for a refs-row
+                // STRUCT. An integer / raw-address output stays the
+                // bare alias.
+                if !args.is_empty()
+                    && !self.multi_assigned_locals.contains(&dest_local)
+                    && self.is_specialize_memo_refs_accessor(&reg, &args[0])
+                {
+                    let payload = args[0].clone();
+                    let output_root = match &reg.kind {
+                        CallKind::Fun(FunId::Regular { id }) => {
+                            self.llbc.fn_by_id(*id).and_then(|fd| {
+                                tyref_class_root_with(
+                                    &fd.signature.output,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                )
+                            })
+                        }
+                        _ => None,
+                    };
+                    let folded = if let Some(root) = output_root {
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(res.clone()),
+                            kind: crate::model::cast_instance_call(root, payload),
+                        });
+                        res
+                    } else {
+                        payload
+                    };
+                    self.alias_dest_to_arg0_inherit(dest_local, folded, &arg_locals);
                     self.prebuilt_once_value_locals.push(dest_local);
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
@@ -5357,6 +5444,26 @@ impl<'a> Lowering<'a> {
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
+                // `core::str::<Impl>::find` / `rfind` is the flowspace
+                // method call (`getattr(s, 'find'/'rfind')` +
+                // `simple_call(needle)`), then `None` when the RPython
+                // result is `-1` (`rstr.py` `rtype_method_find`). A
+                // `char` Pattern is `unichr_as_utf8` then the
+                // String+String find pair; `&str` / `&String` stay the
+                // string. Any other Pattern keeps the residual.
+                if self.try_lower_str_findlike(
+                    mir_bb,
+                    &reg,
+                    &args,
+                    arg_operands.get(1),
+                    second_arg_ty.as_ref(),
+                    second_const_arg_ty.as_ref(),
+                    dest_local,
+                    &call.dest.ty,
+                    target,
+                )? {
                     return Ok(());
                 }
                 // `core::str::<Impl>::strip_prefix(s, pat)` is
@@ -10040,19 +10147,31 @@ impl<'a> Lowering<'a> {
             }
         }
         if self.len_shadow.get(dest_local).copied().flatten().is_some()
-            && tyref_is_u8_window(&call.dest.ty, self.llbc)
+            && (tyref_is_u8_window(&call.dest.ty, self.llbc)
+                || tyref_is_mut_u8_slice(&call.dest.ty, self.llbc))
             && let Some(var) = self
                 .local_var
                 .get(dest_local)
                 .and_then(|slot| slot.as_ref())
                 .and_then(|value| value.one().ok())
         {
-            self.convert_one_word_owner_to_window_dest(
-                mir_bb,
-                dest_local,
-                var,
-                first_arg_ty.as_ref(),
-            )?;
+            // `from_raw_parts{,_mut}` already takes `(ptr, len)`. Treating
+            // its dest as a list owner would emit
+            // `nonmoving_raw_ptr_for_resizable_list` of a CCHARP window
+            // (`rffi.ptradd` / `rgc.ll_arraycopy` / `rlist.py`
+            // `ll_listsetslice`). A pair is never returned.
+            let from_raw_parts = callee_name_path.as_deref().is_some_and(|path| {
+                path == "core::slice::raw::from_raw_parts"
+                    || path == "core::slice::raw::from_raw_parts_mut"
+            });
+            if !from_raw_parts {
+                let src_ty = if tyref_is_mut_u8_slice(&call.dest.ty, self.llbc) {
+                    Some(&call.dest.ty)
+                } else {
+                    first_arg_ty.as_ref()
+                };
+                self.convert_one_word_owner_to_window_dest(mir_bb, dest_local, var, src_ty)?;
+            }
         }
         self.copy_out_gc_mut_ref(mir_bb, &gc_mut_ref_copies)?;
         // Reload before `edge_args` so the successor sees the word the
@@ -11144,6 +11263,13 @@ impl<'a> Lowering<'a> {
                 // as FunctionPath so the FunDecl graph is a RegularCall
                 // (`call.py` `guess_call_kind` when `graphs_from` is set).
                 let owner_ty = type_decl_adt_tyref(adt_def_id);
+                // An erased owner (FrameBox → the PyFrame instance) has
+                // no classdict. Inherent methods lift as FunctionPath
+                // over the frame; PyFrame `&mut self` methods stay
+                // Method on the PyFrame classdef.
+                if super::super::frame_box::erased_tyref_lowering(&owner_ty, self.llbc).is_some() {
+                    return None;
+                }
                 if transparent_deref_target_class(
                     &owner_ty,
                     self.llbc,

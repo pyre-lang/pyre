@@ -6601,7 +6601,15 @@ mod tests {
             ];
             let symbolic =
                 majit_jitcode::codewriter::call::SYMBOLIC_FNADDR_BASE as i64 | 0x1234_5678_9abc_i64;
-            for target in [0, symbolic] {
+            // The same class as a `dont_look_inside` helper the macros never
+            // publish (`FrameBox::new_boxed`, `HelperCallKind::Unsupported`).
+            let unpublished = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+                "pyre_interpreter",
+                "pyframe",
+                "FrameBox",
+                "new_boxed",
+            ]);
+            for target in [0, symbolic, unpublished] {
                 for handler in handlers {
                     let mut builder = BlackholeInterpBuilder::new();
                     let mut bh = builder.acquire_interp();
