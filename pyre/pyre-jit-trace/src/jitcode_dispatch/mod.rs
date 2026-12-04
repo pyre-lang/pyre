@@ -14644,10 +14644,10 @@ fn pin_namespace_cell<Sym: WalkSym>(
     guard_frame_globals: bool,
     pin_version: bool,
 ) -> Result<Option<OpRef>, DispatchError> {
-    // celldict.py keeps the namespace and cell in GC locals across the
-    // version promote. Guard/version recording can collect through
-    // opencoder.py Trace._double_ops; history.py ConstPtr.value must follow
-    // that move before the identity check against the live namespace slot.
+    // celldict.py ModuleDictStrategy.getitem_str carries its cell to
+    // typeobject.py unwrap_cell as a GC reference. Guard/version recording
+    // here can collect through opencoder.py Trace._double_ops; keep the
+    // history.py ConstPtr.value live before comparing the namespace slot.
     let ns_pin = residual_call::owner_root_if_gc(ns as usize);
     let stored_box = ctx.trace_ctx.const_ref(stored as i64);
     let ns = specialize::pinned_obj(&ns_pin, ns);
