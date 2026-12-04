@@ -7295,13 +7295,25 @@ pub(in crate::front::mir) fn place_is_w2_list_or_marked(
     place: &Place,
     mark: &[bool],
     llbc: &Llbc,
+    arg_count: usize,
 ) -> bool {
+    // A body-local mutable slice can be an interior raw buffer, unlike
+    // a one-word parameter. Preserve address and length as in
+    // rpython.rlib.buffer.LLBuffer.get_raw_address / getlength.
+    if tyref_is_mut_u8_slice(&place.ty, llbc) {
+        return match place.kind {
+            PlaceKind::Local(i) => {
+                (i > 0 && i as usize <= arg_count) || mark.get(i as usize).copied().unwrap_or(false)
+            }
+            _ => false,
+        };
+    }
     if tyref_is_u8_list(&place.ty, llbc) {
         return true;
     }
     match &place.kind {
         PlaceKind::Local(i) => mark.get(*i as usize).copied().unwrap_or(false),
-        PlaceKind::Projection(inner, _) => place_is_w2_list_or_marked(inner, mark, llbc),
+        PlaceKind::Projection(inner, _) => place_is_w2_list_or_marked(inner, mark, llbc, arg_count),
         PlaceKind::Global { .. } | PlaceKind::Unknown => false,
     }
 }
@@ -7310,10 +7322,11 @@ pub(in crate::front::mir) fn operand_is_w2_list_or_marked(
     op: &Operand,
     mark: &[bool],
     llbc: &Llbc,
+    arg_count: usize,
 ) -> bool {
     match op {
         Operand::Copy(place) | Operand::Move(place) => {
-            place_is_w2_list_or_marked(place, mark, llbc)
+            place_is_w2_list_or_marked(place, mark, llbc, arg_count)
         }
         Operand::Const(_) => false,
     }
@@ -7323,11 +7336,14 @@ pub(in crate::front::mir) fn rvalue_copies_list_view(
     rvalue: &Rvalue,
     mark: &[bool],
     llbc: &Llbc,
+    arg_count: usize,
 ) -> bool {
     match rvalue {
-        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => operand_is_w2_list_or_marked(op, mark, llbc),
+        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+            operand_is_w2_list_or_marked(op, mark, llbc, arg_count)
+        }
         Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
-            place_is_w2_list_or_marked(place, mark, llbc)
+            place_is_w2_list_or_marked(place, mark, llbc, arg_count)
         }
         _ => false,
     }
@@ -7347,14 +7363,18 @@ pub(in crate::front::mir) fn rvalue_list_view_is_fixed(rvalue: &Rvalue, llbc: &L
 
 /// A 1-arg call whose dest is a shared `&[u8]` and whose first argument
 /// is a W2 list owner (`Vec<u8>` / `&mut [u8]` / `Box<[u8]>` / `*mut [u8]`).
-pub(in crate::front::mir) fn call_dest_is_w2_list_source(call: &CallPayload, llbc: &Llbc) -> bool {
+pub(in crate::front::mir) fn call_dest_is_w2_list_source(
+    call: &CallPayload,
+    llbc: &Llbc,
+    arg_count: usize,
+) -> bool {
     if !tyref_is_u8_window(&call.dest.ty, llbc) || call.args.len() != 1 {
         return false;
     }
-    call.args
-        .first()
-        .and_then(operand_tyref)
-        .is_some_and(|ty| tyref_is_u8_list(ty, llbc))
+    call.args.first().is_some_and(|op| {
+        operand_tyref(op).is_some_and(|ty| tyref_is_u8_list(ty, llbc))
+            && operand_is_w2_list_or_marked(op, &[], llbc, arg_count)
+    })
 }
 
 /// Callee leaf from the resolved FunDecl `name_path`, or the registered
@@ -7509,7 +7529,7 @@ pub(in crate::front::mir) fn body_owner_view_locals(
                 {
                     str_view[dest] = true;
                     w1_call_def[dest] = true;
-                } else if call_dest_is_w2_list_source(call, llbc) {
+                } else if call_dest_is_w2_list_source(call, llbc, arg_count) {
                     list_view[dest] = true;
                     list_call_def[dest] = true;
                     if call
@@ -7564,10 +7584,9 @@ pub(in crate::front::mir) fn body_owner_view_locals(
                         changed = true;
                     }
                     if !list_view[dest]
-                        && call
-                            .args
-                            .first()
-                            .is_some_and(|op| operand_is_w2_list_or_marked(op, &list_view, llbc))
+                        && call.args.first().is_some_and(|op| {
+                            operand_is_w2_list_or_marked(op, &list_view, llbc, arg_count)
+                        })
                     {
                         list_view[dest] = true;
                         if call
@@ -7620,7 +7639,8 @@ pub(in crate::front::mir) fn body_owner_view_locals(
                     str_view[dest] = true;
                     changed = true;
                 }
-                if !list_view[dest] && rvalue_copies_list_view(rvalue, &list_view, llbc) {
+                if !list_view[dest] && rvalue_copies_list_view(rvalue, &list_view, llbc, arg_count)
+                {
                     list_view[dest] = true;
                     if rvalue_list_view_is_fixed(rvalue, llbc) {
                         list_view_fixed[dest] = true;

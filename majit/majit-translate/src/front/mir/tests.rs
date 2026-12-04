@@ -4400,6 +4400,80 @@ fn window_f1_const_u8_slice_field_read_is_fat_window() {
     );
 }
 
+/// A shared reborrow of a raw mutable buffer retains its address and length;
+/// it must not read list-header fields from the interior data address.
+#[test]
+fn mutable_buffer_shared_reborrow_keeps_window() {
+    let ptr = window_mut_u8_ptr();
+    let n = window_usize();
+    let mutable = window_mut_slice();
+    let shared = window_shared_slice();
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let from_raw = window_opaque_fun(
+        1,
+        &["core", "slice", "raw", "from_raw_parts_mut"],
+        vec![ptr.clone(), n.clone()],
+        mutable.clone(),
+    );
+    let len = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "len"],
+        vec![shared.clone()],
+        n.clone(),
+    );
+    let deref = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 3}), &mutable), "Deref"
+        ]}),
+        &window_slice(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "mutable_buffer_shared_reborrow"], true),
+        "signature": {"is_unsafe": true, "inputs": [ptr, n], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n), window_local(1, &ptr), window_local(2, &n),
+                window_local(3, &mutable), window_local(4, &shared)
+            ]},
+            "body": [
+                {"statements": [], "kind": "Regular", "terminator": {
+                    "span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 1}, "generics": window_empty_generics()}},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 3}), &mutable),
+                        "target": 2, "on_unwind": 1}}
+                }},
+                unwind,
+                {"statements": [{"span": window_span(), "kind": {"Assign": [
+                    window_place(serde_json::json!({"Local": 4}), &shared),
+                    {"Ref": {"place": deref, "kind": "Shared", "ptr_metadata": null}}
+                ]}}], "kind": "Regular", "terminator": {
+                    "span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 2}, "generics": window_empty_generics()}},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 4}), &shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &n),
+                    "target": 3, "on_unwind": 1}}
+                }},
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_raw, len]);
+    let graph = crate::test_support::lower_function(&llbc, "mutable_buffer_shared_reborrow")
+        .expect("lower raw mutable buffer shared reborrow");
+    assert!(
+        !window_graph_ops(&graph)
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::FieldRead { .. })),
+        "raw buffer length must not read an owner header: {}",
+        graph.dump()
+    );
+}
+
 /// F3: `&*m` of `m: &mut [u8]` into a `&[u8]` dest is LIST→WINDOW.
 #[test]
 fn window_f3_mut_slice_reborrow_is_list_to_window() {
