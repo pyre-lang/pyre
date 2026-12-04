@@ -11564,71 +11564,76 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     // the monotonic one — unless `MAJIT_MIR_FRAMESTATE_STRICT` is set,
     // which propagates the error for debugging.
     if framestate_enabled() {
-        let mut lo = Lowering::new_with_program_oopspec(
-            llbc,
-            name.clone(),
-            u,
-            static_addrs,
-            jitdriver_receiver_roots,
-            fd.generics.as_ref(),
-            trait_impl_id_for_fundecl(fd),
-            dont_look_inside,
-            tombstoned_leaves,
-            gc_struct_ids,
-            immutable_fields,
-            raw_alloc_flavor_structs,
-            accum,
-            root_stack,
-            self_dont_look_inside,
-            keep_zst_self,
-            program_oopspec,
-            value_type_by_id,
-            Some(struct_fields),
-        )?;
-        lo.struct_layouts = struct_layouts.clone();
-        lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
-        if builder_mode {
-            lo.enable_builder_mode();
-        }
-        if let Some(spec) = spec {
-            lo.set_spec(spec);
-            if spec_body {
-                lo.set_spec_body();
+        let loop_headers = mir_cfg_loop_headers(llbc, u);
+        // A back-edge into bb0 declines framestate (`lower_framestate`).
+        // That check is the same DFS over the MIR CFG, so skip constructing
+        // the first `Lowering` when it cannot succeed.
+        if !loop_headers.first().copied().unwrap_or(false) {
+            let mut lo = Lowering::new_with_program_oopspec(
+                llbc,
+                name.clone(),
+                u,
+                static_addrs,
+                jitdriver_receiver_roots,
+                fd.generics.as_ref(),
+                trait_impl_id_for_fundecl(fd),
+                dont_look_inside,
+                tombstoned_leaves,
+                gc_struct_ids,
+                immutable_fields,
+                raw_alloc_flavor_structs,
+                accum,
+                root_stack,
+                self_dont_look_inside,
+                keep_zst_self,
+                program_oopspec,
+                value_type_by_id,
+                Some(struct_fields),
+            )?;
+            lo.struct_layouts = struct_layouts.clone();
+            lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
+            if builder_mode {
+                lo.enable_builder_mode();
             }
-        }
-        if let Some(cross) = cross_crate {
-            lo.set_cross_crate(cross);
-        }
-        if let Some(cache) = gc_root_effects {
-            lo.set_gc_root_effects(cache);
-        }
-        // Back-edge targets (loop headers); empty for an acyclic body, in
-        // which case `lower_framestate` reduces exactly to the two-pass
-        // RPO walk.  Treat the threaded lowering and its shared
-        // post-lowering stage (`finish`) as one attempt.  `finish` runs
-        // uniformly, same as the linear / RPO paths below — it folds
-        // constant exitswitches, drops `Abort` arms, runs
-        // `simplify_lowered_graph` and installs the exception-link ABI
-        // (raise-through vs Result return); gating it on result-exc
-        // activity would let the framestate path keep dead arms the other
-        // strategies prune.  A post-pass (e.g. the result-exc diamond
-        // rewrite) can reject a body the threading itself accepted, and
-        // the threading can fail on a CFG shape it does not yet model, so
-        // fold both into one fallback: on any error fall through to the
-        // monotonic path below, which is known to lower the body — the
-        // threaded path is never worse than the monotonic one.
-        let loop_headers = lo.mir_model_loop_headers();
-        let attempt = lo
-            .lower_framestate(&loop_headers)
-            .and_then(|()| finish(&mut lo));
-        match attempt {
-            Ok(()) => return Ok(lo.graph),
-            Err(e) => {
-                if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
-                    eprintln!("[FRAMESTATE fallback] {:?}: {e:?}", name);
+            if let Some(spec) = spec {
+                lo.set_spec(spec);
+                if spec_body {
+                    lo.set_spec_body();
                 }
-                if std::env::var_os("MAJIT_MIR_FRAMESTATE_STRICT").is_some() {
-                    return Err(e);
+            }
+            if let Some(cross) = cross_crate {
+                lo.set_cross_crate(cross);
+            }
+            if let Some(cache) = gc_root_effects {
+                lo.set_gc_root_effects(cache);
+            }
+            // Back-edge targets (loop headers); empty for an acyclic body, in
+            // which case `lower_framestate` reduces exactly to the two-pass
+            // RPO walk.  Treat the threaded lowering and its shared
+            // post-lowering stage (`finish`) as one attempt.  `finish` runs
+            // uniformly, same as the linear / RPO paths below — it folds
+            // constant exitswitches, drops `Abort` arms, runs
+            // `simplify_lowered_graph` and installs the exception-link ABI
+            // (raise-through vs Result return); gating it on result-exc
+            // activity would let the framestate path keep dead arms the other
+            // strategies prune.  A post-pass (e.g. the result-exc diamond
+            // rewrite) can reject a body the threading itself accepted, and
+            // the threading can fail on a CFG shape it does not yet model, so
+            // fold both into one fallback: on any error fall through to the
+            // monotonic path below, which is known to lower the body — the
+            // threaded path is never worse than the monotonic one.
+            let attempt = lo
+                .lower_framestate(&loop_headers)
+                .and_then(|()| finish(&mut lo));
+            match attempt {
+                Ok(()) => return Ok(lo.graph),
+                Err(e) => {
+                    if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
+                        eprintln!("[FRAMESTATE fallback] {:?}: {e:?}", name);
+                    }
+                    if std::env::var_os("MAJIT_MIR_FRAMESTATE_STRICT").is_some() {
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -11910,6 +11915,39 @@ fn terminator_is_panic_abort(llbc: &Llbc, body: &Unstructured, bb: u64) -> bool 
                 | TermKind::UndefinedBehavior
         )
     )
+}
+
+/// Back-edge targets of the model-reachable CFG from bb0, over
+/// [`successor_blocks`] with panic-abort defaults omitted.
+pub(in crate::front::mir) fn mir_cfg_loop_headers(llbc: &Llbc, body: &Unstructured) -> Vec<bool> {
+    let n = body.body().len();
+    let mut headers = vec![false; n];
+    if n == 0 {
+        return headers;
+    }
+    // 0 = white, 1 = grey (on stack), 2 = black (done).
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    state[0] = 1;
+    while let Some(&(node, idx)) = stack.last() {
+        let succs = successor_blocks(llbc, body, node, false);
+        if idx < succs.len() {
+            stack.last_mut().unwrap().1 += 1;
+            let nxt = succs[idx];
+            match state[nxt] {
+                0 => {
+                    state[nxt] = 1;
+                    stack.push((nxt, 0));
+                }
+                1 => headers[nxt] = true, // a grey successor is a back-edge target
+                _ => {}
+            }
+        } else {
+            state[node] = 2;
+            stack.pop();
+        }
+    }
+    headers
 }
 
 /// Successors [`Lowering::lower_terminator`] materialises, plus — when

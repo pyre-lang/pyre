@@ -2353,13 +2353,10 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let row = block_id.row(mir_bb);
-            for local_idx in 0..n_slots {
-                if !block_live_in
-                    .get(row)
-                    .is_some_and(|s| s.contains(local_idx))
-                {
-                    continue;
-                }
+            let Some(live) = block_live_in.get(row) else {
+                continue;
+            };
+            for local_idx in live.iter() {
                 let var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                 // Loop-header inputargs are these variables
                 // (`lower_framestate` Pass 0). `list.getitem` /
@@ -2906,6 +2903,9 @@ impl<'a> Lowering<'a> {
 
     /// Whether `var` is that header, or a block input copied from one.
     pub(in crate::front::mir) fn var_is_object_vec_header(&self, var: &Variable) -> bool {
+        if self.object_vec_headers.is_empty() {
+            return false;
+        }
         let mut id = var.id();
         // A chain longer than this, or a cycle, has no header within reach.
         for _ in 0..65 {
@@ -2951,53 +2951,6 @@ impl<'a> Lowering<'a> {
     /// graph instead of leaving it as a live, undefined-operand block.
     pub(in crate::front::mir) fn switch_default_targets_panic_abort(&self, bb: u64) -> bool {
         terminator_is_panic_abort(self.llbc, self.body, bb)
-    }
-
-    /// Loop headers of the model-reachable component (from bb0 over
-    /// [`Self::model_succs`]): the targets of back-edges.  Indexed by MIR
-    /// block; `true` iff the block is the target of at least one retreating
-    /// edge in the DFS — i.e. a successor still grey (on the DFS stack)
-    /// when its predecessor reaches it.  Returns all-`false` for an
-    /// acyclic body, so passing this to [`Self::lower_framestate`] reduces
-    /// that path to the plain two-pass RPO walk.
-    ///
-    /// For a reducible body (every retreating edge's target dominates its
-    /// source — the shape structured Rust control flow always produces)
-    /// these are exactly the natural loop headers, independent of DFS
-    /// order.  The framestate path uses them to pre-seed each loop
-    /// header's entry state with its pre-bound live-in phis so the
-    /// back-edge can thread into them; an irreducible body may mis-seed
-    /// and produce an undefined-operand graph, which the pass-2 / final
-    /// self-validation guards reject into the monotonic fallback.
-    pub(in crate::front::mir) fn mir_model_loop_headers(&self) -> Vec<bool> {
-        let n = self.body.body().len();
-        let mut headers = vec![false; n];
-        if n == 0 {
-            return headers;
-        }
-        // 0 = white, 1 = grey (on stack), 2 = black (done).
-        let mut state = vec![0u8; n];
-        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-        state[0] = 1;
-        while let Some(&(node, idx)) = stack.last() {
-            let succs = self.model_succs(node);
-            if idx < succs.len() {
-                stack.last_mut().unwrap().1 += 1;
-                let nxt = succs[idx];
-                match state[nxt] {
-                    0 => {
-                        state[nxt] = 1;
-                        stack.push((nxt, 0));
-                    }
-                    1 => headers[nxt] = true, // a grey successor is a back-edge target
-                    _ => {}
-                }
-            } else {
-                state[node] = 2;
-                stack.pop();
-            }
-        }
-        headers
     }
 
     /// Reverse-postorder of the model-reachable component over
@@ -3126,6 +3079,23 @@ impl<'a> Lowering<'a> {
         Ok(from_cascade)
     }
 
+    /// Sorted identity ids of `bb_id`'s inputargs and of every operation
+    /// result `variable_defined_in_block` would accept.
+    fn block_defined_variable_ids(graph: &FunctionGraph, bb_id: BlockId) -> Vec<u64> {
+        let b = graph.block(bb_id);
+        let mut ids = Vec::with_capacity(b.inputargs.len() + b.operations.len());
+        for var in &b.inputargs {
+            ids.push(var.id());
+        }
+        for op in &b.operations {
+            if let Some(var) = &op.result {
+                ids.push(var.id());
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
     /// Lower the body threading locals as block inputargs / phis via
     /// per-block [`FrameState`]s, instead of the function-wide monotonic
     /// `local_var` table.  Handles both acyclic and cyclic bodies; this
@@ -3134,7 +3104,7 @@ impl<'a> Lowering<'a> {
     /// monotonic single-slot scheme cannot represent, and puts cyclic
     /// bodies on the same orthodox flowspace shape as acyclic ones.
     ///
-    /// `loop_headers` (from [`Self::mir_model_loop_headers`]) marks the
+    /// `loop_headers` (from [`super::mir_cfg_loop_headers`]) marks the
     /// back-edge targets.  For an acyclic body it is all-`false` and this
     /// reduces exactly to the two-pass RPO walk.
     ///
@@ -3308,9 +3278,10 @@ impl<'a> Lowering<'a> {
             // live-but-undefined slot still fails loud as an uninitialised
             // local through `resolve_place` — the same use-before-def
             // signal the monotonic `edge_args` raises.
+            let defined_ids = Self::block_defined_variable_ids(&self.graph, bb_id);
             for slot in ex.entries.iter_mut() {
                 if let Some(v) = slot
-                    && !self.graph.variable_defined_in_block(bb_id, v)
+                    && defined_ids.binary_search(&v.id()).is_err()
                 {
                     *slot = None;
                 }
