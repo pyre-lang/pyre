@@ -10249,6 +10249,14 @@ impl<'a> Lowering<'a> {
             return false;
         }
         let field_path = field_decl.item_meta.name_path_str();
+        // A str-family field is one `Ptr(STR)` word (`rstr.py`
+        // `StringRepr`; `Bookkeeper.project_struct_field_type`), even
+        // when Charon dropped the dependency's field list (`Wtf8Buf`).
+        // Its borrow is a getfield of that word, not
+        // `rewrite_op_getsubstruct` of a multi-word Rust struct.
+        if is_str_family_class_root(&field_path) {
+            return false;
+        }
         !["core::", "alloc::", "std::"]
             .iter()
             .any(|prefix| field_path.starts_with(prefix))

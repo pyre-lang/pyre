@@ -70598,6 +70598,14 @@ fn raw_repr_c_substruct_borrow_dedup_owner_binds_field_place() {
 /// `payload_size` is the Opaque declaration's own size; `field_span` is the
 /// room the owner gives the field (payload plus padding to its end).
 fn lower_opaque_inline_field_borrow(payload_size: u64, field_span: u64) -> Vec<SpaceOperation> {
+    lower_opaque_inline_field_borrow_named(&["dep", "Payload"], payload_size, field_span)
+}
+
+fn lower_opaque_inline_field_borrow_named(
+    opaque_path: &[&str],
+    payload_size: u64,
+    field_span: u64,
+) -> Vec<SpaceOperation> {
     let i64_ty = interior_i64();
     let obj_ty = interior_adt(0);
     let opaque_ty = interior_adt(1);
@@ -70646,7 +70654,7 @@ fn lower_opaque_inline_field_borrow(payload_size: u64, field_span: u64) -> Vec<S
     );
     let opaque_decl = serde_json::json!({
         "def_id": 1,
-        "item_meta": interior_meta(&["dep", "Payload"], false),
+        "item_meta": interior_meta(opaque_path, false),
         "kind": "Opaque",
         "layout": interior_layout(payload_size, &[0], false)
     });
@@ -70710,6 +70718,33 @@ fn padded_one_byte_opaque_field_borrow_stays_a_field_read() {
             OpKind::FieldRead { field, .. } if field.name == "field"
         )),
         "padded one-byte opaque field borrow reads the field; ops={ops:?}"
+    );
+}
+
+/// A str-family Opaque field (`rstr.py` `StringRepr`;
+/// `Bookkeeper.project_struct_field_type`) is one `Ptr(STR)` word even
+/// when Charon dropped the dependency's field list. Its borrow stays a
+/// getfield; `rewrite_op_getsubstruct` would alias the parent instance.
+#[test]
+fn str_family_opaque_field_borrow_stays_a_field_read() {
+    let ops = lower_opaque_inline_field_borrow_named(&["rustpython_wtf8", "Wtf8Buf"], 24, 24);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "field"
+        )),
+        "str-family Opaque field borrow reads the field; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Abort {
+                kind: crate::model::UnknownKind::UnsupportedExpr {
+                    variant: crate::model::UnsupportedExprKind::RawAddr,
+                },
+            }
+        )),
+        "str-family Opaque field borrow must not RawAddr-abort; ops={ops:?}"
     );
 }
 
