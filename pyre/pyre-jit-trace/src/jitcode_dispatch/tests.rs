@@ -5408,7 +5408,11 @@ impl majit_backend::Backend for CallTraceFieldLoadCpu {
     }
 }
 
-fn call_trace_generated_layout() -> (usize, String, char, Vec<String>) {
+// Loading a JitCode can materialize prebuilt constants and enter the runtime.
+// Hold the hook guard first so GIL -> hook-lock cannot invert install's order.
+fn call_trace_generated_layout(
+    _hook_guard: &WalkerQmutHookGuard,
+) -> (usize, String, char, Vec<String>) {
     let jitcode_index = crate::jitcode_runtime::call_trace_jitcode_index()
         .expect("generated `call_trace` jitcode must be in the build-time table");
     assert!(
@@ -5713,7 +5717,8 @@ fn assert_unarmed_call_trace_recorded(
 /// this walk, with no residual call.
 #[test]
 fn unarmed_inlined_callee_entry_walks_call_trace() {
-    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout(&hook_guard);
     assert_eq!(
         arg_classes, "rr",
         "call_trace ABI is (ec, frame); generated={generated:?}"
@@ -5837,7 +5842,9 @@ fn enter_inline_converted_call_trace_caller<'a>(
 /// is popped and `finish_inline_callee_return` writes no dest.
 #[test]
 fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
-    let (call_trace_idx, _arg_classes, _result_type, generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, generated) =
+        call_trace_generated_layout(&hook_guard);
     with_unarmed_call_trace_walk(|wc, callee_ec, callee_frame, ec, frame_ptr, session| {
         let (_caller_index, _inline) = enter_inline_converted_call_trace_caller(session, frame_ptr);
         wc.fbw_mode.inline_subwalk = true;
@@ -6175,7 +6182,9 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
 /// image (`blackhole.py convert_and_run_from_pyjitpl`) with no helper frame.
 #[test]
 fn callee_prologue_trace_too_long_aborts_at_call_entry() {
-    let (call_trace_idx, _arg_classes, _result_type, _generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, _generated) =
+        call_trace_generated_layout(&hook_guard);
     let call_trace_name = crate::jitcode_runtime::get_jitcode_by_index(call_trace_idx)
         .expect("call_trace jitcode must load")
         .name
@@ -13860,10 +13869,11 @@ fn walker_pin_ec_w_tracefunc_records_quasiimmut_from_mutate_descr() {
 
 #[test]
 fn walker_call_trace_hook_reads_guards_null_hooks() {
+    let hook_guard = WalkerQmutHookGuard::install();
     // `executioncontext.py ExecutionContext.call_trace`:
     // `self.gettrace() is not None or self.profilefunc is not None`,
     // with `gettrace = jit.promote(self.w_tracefunc)`.
-    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout();
+    let (_idx, arg_classes, result_type, generated) = call_trace_generated_layout(&hook_guard);
     assert_eq!(
         arg_classes, "rr",
         "call_trace ABI is (ec, frame); generated={generated:?}"
