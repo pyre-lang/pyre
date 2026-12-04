@@ -6583,12 +6583,20 @@ pub(crate) fn derive_subject_inputcells(
         })?;
     let mut input_by_result: HashMap<
         crate::flowspace::model::Variable,
-        (&crate::model::ValueType, &Option<String>),
+        (&crate::model::ValueType, &Option<String>, &str),
     > = HashMap::new();
     for op in &startblock.operations {
-        if let (Some(result), OpKind::Input { ty, class_root, .. }) = (op.result.as_ref(), &op.kind)
+        if let (
+            Some(result),
+            OpKind::Input {
+                name,
+                ty,
+                class_root,
+                ..
+            },
+        ) = (op.result.as_ref(), &op.kind)
         {
-            input_by_result.insert(result.clone(), (ty, class_root));
+            input_by_result.insert(result.clone(), (ty, class_root, name.as_str()));
         }
     }
     let mut cells = Vec::with_capacity(startblock.inputargs.len());
@@ -6599,7 +6607,7 @@ pub(crate) fn derive_subject_inputcells(
         // let a classdef-less annotation left on the legacy graph erase a
         // richer `PyObjectRef`/W_Root class_root: that stale slot is an input
         // from the transitional walker, not an RPython annotation source.
-        if let Some(&(ty, class_root)) = input_by_result.get(var) {
+        if let Some(&(ty, class_root, name)) = input_by_result.get(var) {
             // The frontend has already lowered this source reference using
             // rptr.py InteriorPtrRepr. Its per-parent TYPE is authoritative.
             if let Some(LowLevelType::Ptr(ptr)) = var.concretetype()
@@ -6641,6 +6649,29 @@ pub(crate) fn derive_subject_inputcells(
             // (no `class_root`, unknown root, or no bookkeeper) keep the
             // classdef-less shell, narrowed by call-propagation as before
             // (`description.py FunctionDesc.pycall`).
+            // MixLevel freeze `self` unique-interns FrozenPBC
+            // (`annlowlevel.py` `MixLevelHelperAnnotator`) before
+            // `gc_struct_ptr_annotation` of a declared-Gc class. Leftover
+            // `freeze_input_incoming` is Void (`rpbc.py` `getFrozenPBCRepr`);
+            // intern of `&ExecutionContext` must match.
+            if name == "self"
+                && let Some(bk) = bookkeeper
+            {
+                let root = class_root.as_deref().or_else(|| match ty {
+                    crate::model::ValueType::Ref(r) => r.as_deref(),
+                    _ => None,
+                });
+                if let Some(root) = root {
+                    let intern_root = crate::annotator::bookkeeper::peel_one_pointer(root)
+                        .unwrap_or_else(|| root.to_string());
+                    if let Ok(intern_cd) = bk.getuniqueclassdef_for_struct_root(&intern_root)
+                        && let Ok(Some(s)) = bk.unique_interned_prebuilt(&intern_cd)
+                    {
+                        cells.push(s);
+                        continue;
+                    }
+                }
+            }
             // A `Vec` of one-word items is the raw `{ptr, len, cap}` header
             // `RustVecRepr` lowers; the front end types it `Int` and names it
             // by its spelling.
@@ -6780,9 +6811,21 @@ pub(crate) fn derive_subject_inputcells(
             // a Struct row. gckind follows `lltype.py`
             // `Struct._first_struct`. A peeled `pyobject::PyObject`
             // Input is a non-null instance.
+            // MixLevel freeze `self` unique-interns FrozenPBC
+            // (`annlowlevel.py` `MixLevelHelperAnnotator` / leftover
+            // `freeze_input_incoming`) even when MIR spells `*mut T`.
+
             if let (Some(bk), Some(root)) = (bookkeeper, class_root.as_deref())
                 && bk.raw_ptr_declared_owner_pointee(root).is_some()
             {
+                if name == "self"
+                    && let Some(peeled) = crate::annotator::bookkeeper::peel_one_pointer(root)
+                    && let Ok(intern_cd) = bk.getuniqueclassdef_for_struct_root(&peeled)
+                    && let Ok(Some(s)) = bk.unique_interned_prebuilt(&intern_cd)
+                {
+                    cells.push(s);
+                    continue;
+                }
                 cells.push(bk.project_struct_field_type(root));
                 continue;
             }
@@ -7083,14 +7126,14 @@ pub(crate) fn derive_subject_inputcells(
                                 ))
                             })?,
                         };
-                        // A leftover MixLevel helper of a freeze-class
-                        // method (`annlowlevel.py` `MixLevelHelperAnnotator`)
-                        // still takes a declared seed. When the class has
-                        // exactly one interned prebuilt (`bookkeeper.py`
-                        // `descs` / `immutablevalue` `_freeze_`), that PBC
-                        // is the seed so `specialize.py` `all_values` sees
-                        // a frozen PBC rather than a generic SomeInstance.
-                        if let Ok(Some(s)) = bk.unique_interned_prebuilt(&cd) {
+                        // MixLevel freeze `self` unique-interns FrozenPBC
+                        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A
+                        // live argument of the same freeze class
+                        // (`eval_loop_jit_portal`) stays SomeInstance so
+                        // leftover and intern do not diverge PBC ∪ Instance.
+                        if name == "self"
+                            && let Ok(Some(s)) = bk.unique_interned_prebuilt(&cd)
+                        {
                             cells.push(s);
                             continue;
                         }
@@ -9380,6 +9423,70 @@ mod tests {
                 s.can_be_none, expect_none,
                 "{name}: can_be_None={expect_none}"
             );
+        }
+    }
+
+    #[test]
+    fn derive_subject_inputcells_mixlevel_self_ptr_unique_intern_is_pbc() {
+        // MixLevel freeze `self` spelled `*mut T` unique-interns FrozenPBC
+        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A live pointer
+        // argument of the same class stays SomeInstance.
+        use crate::annotator::model::SomeObjectTrait;
+        use std::collections::HashSet;
+
+        let (layouts, _ids) = crate::test_support::gc_layout_table_for(&["Q2ExecCtx"]);
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_layouts(layouts);
+        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
+        let mut names = HashSet::new();
+        names.insert("Q2ExecCtx".to_string());
+        bk.set_freeze_classes(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "Q2ExecCtx".to_string(),
+            vec![("topframeref".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+        bk.intern_prebuilt_instance(0x4000, &classdef)
+            .expect("unique intern of freeze class");
+
+        for (name, class_root, expect_pbc) in [
+            ("self", "*mut Q2ExecCtx", true),
+            ("self", "Q2ExecCtx", true),
+            ("execution_context", "*mut Q2ExecCtx", false),
+            ("ec", "Q2ExecCtx", false),
+        ] {
+            let mut graph = LegacyGraph::new("force_all_frames");
+            let entry = graph.startblock;
+            let var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: name.to_string(),
+                        ty: ValueType::Ref(Some(class_root.into())),
+                        class_root: Some(class_root.into()),
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.push_inputarg_var(entry, var);
+            let cells = derive_subject_inputcells(&graph, Some(&bk))
+                .expect("harvested-owner pointer Input must seed");
+            if expect_pbc {
+                assert!(
+                    matches!(&cells[0], crate::annotator::model::SomeValue::PBC(pbc) if pbc.is_constant()),
+                    "{name}: MixLevel self unique intern is FrozenPBC, got {:?}",
+                    cells[0]
+                );
+            } else {
+                assert!(
+                    matches!(&cells[0], crate::annotator::model::SomeValue::Instance(_)),
+                    "{name}: live pointer stays SomeInstance, got {:?}",
+                    cells[0]
+                );
+            }
         }
     }
 
