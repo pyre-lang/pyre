@@ -4061,6 +4061,24 @@ impl OptContext {
             self.signal_invalid_loop("short preamble GC layout tid is unresolved");
             return preamble_op.op.clone();
         };
+        // shortpreamble.py AbstractShortPreambleBuilder.use_box:
+        //   info = preamble_op.get_forwarded()
+        //   preamble_op.set_forwarded(None)
+        //   optimizer.setinfo_from_preamble(box, info, None)
+        //
+        // Reads `_forwarded` from the replay Op object
+        // (`preamble_op`), NOT from `preamble_op.op` (= self.res or
+        // the alt for invented). For invented Pure the replay object
+        // differs from `pop.op` (the alt) so the alt's
+        // `make_equal_to(...)` chain does not collide with the replay's
+        // info.
+        //
+        // Capture before `builder.use_box`, which also consumes the
+        // replay `_forwarded` marker after appending the op. Taking
+        // afterwards finds None, so a short-box extra label arg arrives
+        // in the peeled body without NonNull / IntBound and the body
+        // re-emits the preamble's guards.
+        let planted = self.take_preamble_forwarded_opinfo(&preamble_op.preamble_op);
         // unroll.py OptUnroll.force_op_from_preamble: assert self.short_preamble_producer is not None
         if let Some(mut builder) = self.active_short_preamble_producer.take() {
             let replay_box = Operand::from_bound_op(&preamble_op.preamble_op);
@@ -4082,18 +4100,7 @@ impl OptContext {
         } else {
             unreachable!("force_op_from_preamble_op: no short_preamble_producer");
         }
-        // shortpreamble.py ShortPreambleBuilder.use_box:
-        // info = preamble_op.get_forwarded();
-        // preamble_op.set_forwarded(None);
-        // optimizer.setinfo_from_preamble(box, info, None)
-        //
-        // Reads `_forwarded` from the replay Op object
-        // (`preamble_op`), NOT from `preamble_op.op` (= self.res or
-        // the alt for invented). For invented Pure the replay object
-        // differs from `pop.op` (the alt) so the alt's
-        // `make_equal_to(...)` chain does not collide with the replay's
-        // info.
-        if let Some(info) = self.take_preamble_forwarded_opinfo(&preamble_op.preamble_op) {
+        if let Some(info) = planted {
             self.setinfo_from_preamble_item_option(&resolved, &info, None);
         }
         // `unroll.py setinfo_from_preamble` rebuilds an imported string as

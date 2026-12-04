@@ -8898,6 +8898,306 @@ mod tests {
     }
 
     #[test]
+    fn test_export_state_expands_short_box_info_not_in_end_args() {
+        // unroll.py OptUnroll.export_state after create_short_boxes:
+        //   for produced_op in short_boxes:
+        //       op = produced_op.short_op.res
+        //       if not isinstance(op, Const):
+        //           self._expand_info(op, infos)
+        // A heap GETFIELD / pure compare result that is not an end_arg
+        // still has its NonNull / IntBound(1) snapshotted into
+        // exported_infos before `_clean_optimization_info(end_args)` and
+        // the later UnrollOptimizer.optimize_preamble
+        // `_clean_optimization_info(self._newoperations)`.
+        use crate::optimizeopt::info::{OpInfo, PtrInfo};
+        use crate::optimizeopt::intutils::IntBound;
+
+        let mut optimizer = crate::optimizeopt::optimizer::Optimizer::new();
+        let mut ctx = crate::optimizeopt::OptContext::with_num_inputs(8, 0);
+        let (si0, ia0) = crate::history::test_support::bound_inputarg_operand(
+            Type::Ref,
+            ctx.alloc_op_position_typed(Type::Ref).raw(),
+        );
+        let label = rooted_resop_operand(Type::Ref, 10);
+        let getfield = {
+            let op = Op::with_descr(
+                OpCode::GetfieldGcR,
+                std::slice::from_ref(&si0),
+                majit_ir::descr::make_field_descr_full(56, 0, 8, Type::Ref, false),
+            );
+            op.pos().set(OpRef::ref_op(21));
+            OpRc::new(op)
+        };
+        let box21 = Operand::from_bound_op(&getfield);
+        ctx.set_ptr_info(&box21, PtrInfo::nonnull());
+        let eq = {
+            let op = Op::new(
+                OpCode::InstancePtrEq,
+                &[box21.clone(), rooted_resop_operand(Type::Ref, 99)],
+            );
+            op.pos().set(OpRef::int_op(22));
+            OpRc::new(op)
+        };
+        let box22 = Operand::from_bound_op(&eq);
+        ctx.setintbound(&box22, &IntBound::from_constant(1));
+        publish_preview_short_state(
+            &mut ctx,
+            vec![si0.clone()],
+            vec![ia0],
+            vec![
+                crate::optimizeopt::shortpreamble::PreambleOp {
+                    op: getfield,
+                    source_op: None,
+                    res: box21.clone(),
+                    kind: crate::optimizeopt::shortpreamble::PreambleOpKind::Heap,
+                    label_arg_idx: None,
+                    invented_name: false,
+                    same_as_source: None,
+                },
+                crate::optimizeopt::shortpreamble::PreambleOp {
+                    op: eq,
+                    source_op: None,
+                    res: box22.clone(),
+                    kind: crate::optimizeopt::shortpreamble::PreambleOpKind::Pure,
+                    label_arg_idx: None,
+                    invented_name: false,
+                    same_as_source: None,
+                },
+            ],
+        );
+
+        let exported = export_state(
+            std::slice::from_ref(&label),
+            &[],
+            &mut optimizer,
+            &mut ctx,
+            None,
+        );
+        match exported.exported_infos.get(&box21) {
+            Some(OpInfo::Ptr(rc)) => assert!(
+                rc.borrow().is_nonnull(),
+                "short-box GETFIELD NonNull must be exported"
+            ),
+            other => panic!("short-box GETFIELD NonNull must be exported, got {other:?}"),
+        }
+        match exported.exported_infos.get(&box22) {
+            Some(OpInfo::IntBound(b)) => {
+                let b = b.borrow();
+                assert!(b.is_constant());
+                assert_eq!(b.get_constant_int(), 1);
+            }
+            other => panic!("short-box InstancePtrEq IntBound(1) must be exported, got {other:?}"),
+        }
+        box21.clear_forwarded();
+        box22.clear_forwarded();
+        match exported.exported_infos.get(&box21) {
+            Some(OpInfo::Ptr(rc)) => assert!(
+                rc.borrow().is_nonnull(),
+                "exported NonNull must survive the live-box clean"
+            ),
+            other => panic!("exported NonNull must survive the live-box clean, got {other:?}"),
+        }
+        match exported.exported_infos.get(&box22) {
+            Some(OpInfo::IntBound(b)) => assert_eq!(b.borrow().get_constant_int(), 1),
+            other => panic!("exported IntBound(1) must survive the live-box clean, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_force_op_from_preamble_imports_planted_short_box_info() {
+        // shortpreamble.py AbstractShortPreambleBuilder.use_box:
+        //   info = preamble_op.get_forwarded()
+        //   preamble_op.set_forwarded(None)
+        //   optimizer.setinfo_from_preamble(box, info, None)
+        // After UnrollOptimizer.optimize_preamble
+        // `_clean_optimization_info(self._newoperations)`, the Phase-1
+        // res has no leftover `_forwarded`. The planted NonNull /
+        // IntBound(1) on the replay op must land on the body box so
+        // rewrite.py optimize_GUARD_NONNULL / optimize_GUARD_TRUE skip
+        // the peeled-body re-emit.
+        use crate::optimizeopt::info::{OpInfo, PtrInfo};
+        use crate::optimizeopt::intutils::IntBound;
+
+        let mut ctx = crate::optimizeopt::OptContext::with_inputarg_types(
+            10,
+            &[Type::Ref, Type::Ref, Type::Int],
+        );
+        let labels = [
+            rooted_resop_operand(Type::Ref, 0),
+            rooted_resop_operand(Type::Ref, 1),
+            rooted_resop_operand(Type::Int, 2),
+        ];
+        let shorts = [
+            rooted_inputarg_operand(Type::Ref, 10),
+            rooted_inputarg_operand(Type::Ref, 11),
+            rooted_inputarg_operand(Type::Int, 12),
+        ];
+        let getfield21 = {
+            let op = Op::with_descr(
+                OpCode::GetfieldGcR,
+                &[rooted_resop_operand(Type::Ref, 0)],
+                majit_ir::descr::make_field_descr_full(56, 0, 8, Type::Ref, false),
+            );
+            op.pos().set(OpRef::ref_op(21));
+            OpRc::new(op)
+        };
+        let eq22 = {
+            let op = Op::new(
+                OpCode::InstancePtrEq,
+                &[
+                    Operand::from_bound_op(&getfield21),
+                    rooted_resop_operand(Type::Ref, 1),
+                ],
+            );
+            op.pos().set(OpRef::int_op(22));
+            OpRc::new(op)
+        };
+        ctx.initialize_imported_short_preamble_builder(
+            &labels,
+            &shorts,
+            &[
+                crate::optimizeopt::shortpreamble::PreambleOp {
+                    op: getfield21.clone(),
+                    source_op: None,
+                    res: Operand::from_bound_op(&getfield21),
+                    kind: crate::optimizeopt::shortpreamble::PreambleOpKind::Heap,
+                    label_arg_idx: None,
+                    invented_name: false,
+                    same_as_source: None,
+                },
+                crate::optimizeopt::shortpreamble::PreambleOp {
+                    op: eq22.clone(),
+                    source_op: None,
+                    res: Operand::from_bound_op(&eq22),
+                    kind: crate::optimizeopt::shortpreamble::PreambleOpKind::Pure,
+                    label_arg_idx: None,
+                    invented_name: false,
+                    same_as_source: None,
+                },
+            ],
+        );
+        let src21 = Operand::from_bound_op(&getfield21);
+        let src22 = Operand::from_bound_op(&eq22);
+        src21.clear_forwarded();
+        src22.clear_forwarded();
+        let produced21 = ctx
+            .imported_short_preamble_builder
+            .as_ref()
+            .unwrap()
+            .produced_short_op(&src21)
+            .unwrap();
+        let produced22 = ctx
+            .imported_short_preamble_builder
+            .as_ref()
+            .unwrap()
+            .produced_short_op(&src22)
+            .unwrap();
+        ctx.set_preamble_forwarded_info(&produced21.preamble_op, &OpInfo::ptr(PtrInfo::nonnull()));
+        ctx.set_preamble_forwarded_info(
+            &produced22.preamble_op,
+            &OpInfo::int_bound(IntBound::from_constant(1)),
+        );
+        let pop21 = crate::optimizeopt::info::PreambleOp {
+            op: src21.clone(),
+            invented_name: false,
+            same_as_source: None,
+            preamble_op: produced21.preamble_op,
+        };
+        let pop22 = crate::optimizeopt::info::PreambleOp {
+            op: src22.clone(),
+            invented_name: false,
+            same_as_source: None,
+            preamble_op: produced22.preamble_op,
+        };
+        let _ = ctx.force_op_from_preamble_op(&pop21);
+        let _ = ctx.force_op_from_preamble_op(&pop22);
+        assert!(
+            ctx.getptrinfo(&src21).is_some_and(|i| i.is_nonnull()),
+            "use_box must setinfo_from_preamble NonNull onto the body box"
+        );
+        assert_eq!(
+            ctx.get_constant_int_or_bound_box(&src22),
+            Some(1),
+            "use_box must setinfo_from_preamble IntBound(1) onto the body box"
+        );
+        // unroll.py OptUnroll.force_op_from_preamble:
+        // `if not preamble_op.op.is_constant(): potential_extra_ops[op] = ...`
+        // After the clean both results are ResOps, so they stay extra
+        // label args. A Const object would not.
+        assert!(ctx.has_potential_extra_op(&src21));
+        assert!(ctx.has_potential_extra_op(&src22));
+    }
+
+    #[test]
+    fn test_force_op_from_preamble_const_result_is_not_extra_label_arg() {
+        // unroll.py OptUnroll.force_op_from_preamble:
+        //   if not preamble_op.op.is_constant():
+        //       potential_extra_ops[op] = preamble_op
+        // A Const short-box result is inlined at use sites; it is not a
+        // used_boxes / LABEL extra arg.
+        let mut ctx = crate::optimizeopt::OptContext::with_inputarg_types(
+            10,
+            &[Type::Int, Type::Int, Type::Int],
+        );
+        let labels = [
+            rooted_resop_operand(Type::Int, 0),
+            rooted_resop_operand(Type::Int, 1),
+            rooted_resop_operand(Type::Int, 2),
+        ];
+        let shorts = [
+            rooted_inputarg_operand(Type::Int, 10),
+            rooted_inputarg_operand(Type::Int, 11),
+            rooted_inputarg_operand(Type::Int, 12),
+        ];
+        let add20 = {
+            let op = Op::new(
+                OpCode::IntAdd,
+                &[
+                    rooted_resop_operand(Type::Int, 0),
+                    rooted_resop_operand(Type::Int, 1),
+                ],
+            );
+            op.pos().set(OpRef::int_op(20));
+            OpRc::new(op)
+        };
+        ctx.initialize_imported_short_preamble_builder(
+            &labels,
+            &shorts,
+            &[crate::optimizeopt::shortpreamble::PreambleOp {
+                op: add20.clone(),
+                source_op: None,
+                res: Operand::from_bound_op(&add20),
+                kind: crate::optimizeopt::shortpreamble::PreambleOpKind::Pure,
+                label_arg_idx: None,
+                invented_name: false,
+                same_as_source: None,
+            }],
+        );
+        let produced = ctx
+            .imported_short_preamble_builder
+            .as_ref()
+            .unwrap()
+            .produced_short_op(&Operand::from_bound_op(&add20))
+            .unwrap();
+        let const_box = Operand::const_from_value(Value::Int(1));
+        let pop = crate::optimizeopt::info::PreambleOp {
+            op: const_box.clone(),
+            invented_name: false,
+            same_as_source: None,
+            preamble_op: produced.preamble_op,
+        };
+        let _ = ctx.force_op_from_preamble_op(&pop);
+        assert!(
+            !ctx.has_potential_extra_op(&const_box),
+            "a Const short-box result must not enter potential_extra_ops"
+        );
+        assert!(
+            !ctx.has_potential_extra_op(&Operand::from_bound_op(&add20)),
+            "the ResOp producer of a Const result must not be keyed either"
+        );
+    }
+
+    #[test]
     fn test_exported_state_reimports_invented_short_alias_metadata() {
         let mut optimizer = crate::optimizeopt::optimizer::Optimizer::new();
         let mut ctx = crate::optimizeopt::OptContext::with_num_inputs(6, 0);
