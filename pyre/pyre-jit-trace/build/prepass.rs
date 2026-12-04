@@ -345,6 +345,7 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
                 )
             })?;
         for (name, field_addr) in inst.immortal_ptr_fields() {
+            let name = name.rsplit("::").next().expect("prebuilt field symbol");
             bk.intern_prebuilt_ptr_field(&leaf, key.jit_ref_name(), name, field_addr)
                 .map_err(|err| format!("specialize:memo host_call: {err}"))?;
         }
@@ -1772,11 +1773,13 @@ fn real_main() {
         (cache_addr, "base", cache_addr),
     ];
     for (name, addr) in space.immortal_ptr_fields() {
+        let name = name.rsplit("::").next().expect("prebuilt field symbol");
         ptr_fields.push((space as *const _ as i64, name, addr));
     }
     for cls in pyre_interpreter::SpaceCacheClass::ALL {
         let inst = space.fromcache(cls);
         for (name, addr) in inst.immortal_ptr_fields() {
+            let name = name.rsplit("::").next().expect("prebuilt field symbol");
             ptr_fields.push((inst.live_addr(), name, addr));
         }
     }

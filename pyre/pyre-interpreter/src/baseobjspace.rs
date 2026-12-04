@@ -752,12 +752,21 @@ impl SpaceCacheInstance {
     pub fn immortal_ptr_fields(&self) -> Vec<(&'static str, i64)> {
         match self {
             Self::ClassDictStrategy(cache) => {
-                vec![("holder", cache.strategy_ref() as *const _ as i64)]
+                vec![(
+                    "objspace::std::classdict::ClassDictStrategy::holder",
+                    cache.strategy_ref() as *const _ as i64,
+                )]
             }
             Self::SysState(_) => Vec::new(),
             Self::AppReCache(cache) => vec![
-                ("space", cache.space_addr()),
-                ("w_re", cache.w_re_slot_addr()),
+                (
+                    "module::_sre::interp_sre::AppReCache::space",
+                    cache.space_addr(),
+                ),
+                (
+                    "module::_sre::interp_sre::AppReCache::w_re",
+                    cache.w_re_slot_addr(),
+                ),
             ],
         }
     }
@@ -1089,31 +1098,50 @@ impl ObjSpace {
     /// enumerates on the live space (`classdesc.py` /
     /// `description.py` `FrozenDesc` `getattr(pyobj, attr)`). `fromcache`
     /// is interned at the inner `Cache` address (`fromcache_cache_addr`),
-    /// not at the wrapper, so it is not listed here.
+    /// not at the wrapper, so it is not listed here. Names are qualified
+    /// relocation symbols; their final segment is the attribute name.
     pub fn immortal_ptr_fields(&self) -> Vec<(&'static str, i64)> {
         vec![
-            ("sys_state", self.sys_state() as *const _ as i64),
-            ("gateway_cache", self.gateway_cache() as *const _ as i64),
-            ("type_cache", self.type_cache() as *const _ as i64),
-            ("w_object", std::ptr::from_ref(&self.w_object) as i64),
-            ("w_type", std::ptr::from_ref(&self.w_type) as i64),
             (
-                "w_base_exception",
+                "baseobjspace::OBJECT_SPACE::sys_state",
+                self.sys_state() as *const _ as i64,
+            ),
+            (
+                "baseobjspace::OBJECT_SPACE::gateway_cache",
+                self.gateway_cache() as *const _ as i64,
+            ),
+            (
+                "baseobjspace::OBJECT_SPACE::type_cache",
+                self.type_cache() as *const _ as i64,
+            ),
+            (
+                "baseobjspace::OBJECT_SPACE::w_object",
+                std::ptr::from_ref(&self.w_object) as i64,
+            ),
+            (
+                "baseobjspace::OBJECT_SPACE::w_type",
+                std::ptr::from_ref(&self.w_type) as i64,
+            ),
+            (
+                "baseobjspace::OBJECT_SPACE::w_base_exception",
                 std::ptr::from_ref(&self.w_base_exception) as i64,
             ),
             (
-                "w_type_error",
+                "baseobjspace::OBJECT_SPACE::w_type_error",
                 std::ptr::from_ref(&self.w_type_error) as i64,
             ),
             (
-                "w_attribute_error",
+                "baseobjspace::OBJECT_SPACE::w_attribute_error",
                 std::ptr::from_ref(&self.w_attribute_error) as i64,
             ),
             (
-                "w_default_lazy_import",
+                "baseobjspace::OBJECT_SPACE::w_default_lazy_import",
                 std::ptr::from_ref(&self.w_default_lazy_import) as i64,
             ),
-            ("builtin", std::ptr::from_ref(&self.builtin) as i64),
+            (
+                "baseobjspace::OBJECT_SPACE::builtin",
+                std::ptr::from_ref(&self.builtin) as i64,
+            ),
         ]
     }
 
