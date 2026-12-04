@@ -2292,16 +2292,6 @@ fn operand_class_name(operand: &SomeValue) -> Option<String> {
     }
 }
 
-fn operand_type_leaf(operand: &SomeValue) -> Option<String> {
-    let name = operand_class_name(operand)?;
-    dest_enum_variant(&name)
-        .map(|(_, leaf)| leaf.to_string())
-        .or_else(|| {
-            let leaf = name.rsplit("::").next().unwrap_or(&name);
-            Some(leaf.split('<').next().unwrap_or(leaf).to_string())
-        })
-}
-
 /// Declaration identity of two type spellings: `struct_template_id_for_name`
 /// of each stripped template (`instantiates_variant_declaration`). `None`
 /// when both lookups miss, so the caller can fall back to a leaf compare.
@@ -2348,22 +2338,21 @@ fn operand_is_some_variant_of_dest_enum(operand: &SomeValue, dest_parent: &str) 
     }
 }
 
-/// Wrap a constant payload as a dest enum variant, or Impossible for
-/// `Result::Err` of a success payload. RPython has no Result ADT; this
-/// is the annotator of a rustc unwrap of a `specialize:memo` value.
-/// A constant that already is some variant of the dest enum is classified
-/// by declaration identity (`MemoDesc.pycall` keeps `s_result`).
+/// Classify a constant enum-variant cast: identity when the operand
+/// already is the dest variant, Impossible for `Result::Err` of a
+/// success payload or `Result::Ok` of a constant `Result::Err`.
+/// `MemoDesc.pycall` keeps `s_result`; a constant that already is some
+/// variant of the dest enum is classified by declaration identity.
 fn try_wrap_constant_enum_cast(
-    bk: &Rc<Bookkeeper>,
     root: &str,
     operand: &SomeValue,
 ) -> Result<Option<SomeValue>, AnnotatorError> {
     if !operand.is_constant() {
         return Ok(None);
     }
-    let Some(payload) = operand.const_().cloned() else {
+    if operand.const_().is_none() {
         return Ok(None);
-    };
+    }
     let Some((parent, dest_leaf)) = dest_enum_variant(root) else {
         return Ok(None);
     };
@@ -2378,20 +2367,10 @@ fn try_wrap_constant_enum_cast(
         return Ok(None);
     }
     let parent_leaf = path_parent_leaf(parent);
-    if parent_leaf == "Result" {
-        if dest_leaf == "Err" {
-            return Ok(Some(s_impossible_value()));
-        }
-        if dest_leaf != "Ok" {
-            return Ok(None);
-        }
-    } else if operand_type_leaf(operand).as_deref() != Some(dest_leaf) {
-        return Ok(None);
+    if parent_leaf == "Result" && dest_leaf == "Err" {
+        return Ok(Some(s_impossible_value()));
     }
-    let classdef = bk.getuniqueclassdef_for_enum_variant(parent, dest_leaf)?;
-    let mut inst = SomeInstance::new(Some(classdef), false, std::collections::BTreeMap::new());
-    inst.base.const_box = Some(crate::flowspace::model::Constant::new(payload));
-    Ok(Some(SomeValue::Instance(inst)))
+    Ok(None)
 }
 
 /// True when `instantiated_name` is a generic instantiation of the enum
@@ -2883,12 +2862,9 @@ fn cast_instance_intrinsic(
     {
         return Ok(folded);
     }
-    // A constant non-Result payload recast to `Result::Ok` is the Ok
-    // shell (`const_box` = payload). The Err recast is Impossible, so
-    // only the success arm of a Result unwrap is entered. The same
-    // wrap applies when the dest variant leaf matches the operand's
-    // class leaf (`SpaceCacheInstance::ClassDictStrategy`).
-    if let Some(wrapped) = try_wrap_constant_enum_cast(bk, &root, operand)? {
+    // Impossible for `Result::Err` of a success payload, or `Result::Ok`
+    // of a constant `Result::Err`. Same-variant identity falls through.
+    if let Some(wrapped) = try_wrap_constant_enum_cast(&root, operand)? {
         return Ok(wrapped);
     }
     let can_be_none = match operand {
@@ -5339,10 +5315,10 @@ mod tests {
         );
     }
 
-    /// A constant non-Result payload recast to `Result::Ok` is the Ok
-    /// shell; recast to `Result::Err` is Impossible.
+    /// A constant integer recast to `Result::Ok` is not wrapped as Ok.
+    /// Recast to `Result::Err` is Impossible.
     #[test]
-    fn constant_payload_cast_to_result_ok_wraps_as_constant_ok() {
+    fn constant_int_cast_to_result_ok_is_not_wrapped() {
         let bk = bk();
         let mut s_payload = SomeValue::Integer(SomeInteger::new(true, false));
         s_payload.set_const_box(crate::flowspace::model::Constant::new(
@@ -5353,21 +5329,12 @@ mod tests {
             crate::flowspace::model::ConstValue::byte_str("core::result::Result<i32, E>::Ok"),
         ));
         let out =
-            cast_instance_intrinsic(&bk, &[Some(s_payload.clone()), Some(s_ok)], &HashMap::new())
-                .expect("wrap Ok");
+            cast_instance_intrinsic(&bk, &[Some(s_payload.clone()), Some(s_ok)], &HashMap::new());
         assert!(
-            out.is_constant(),
-            "Result::Ok wrap of a constant payload is constant, got {out:?}"
-        );
-        let SomeValue::Instance(inst) = &out else {
-            panic!("expected Ok instance, got {out:?}");
-        };
-        assert!(
-            inst.classdef
-                .as_ref()
-                .is_some_and(|cd| cd.borrow().name.ends_with("::Ok")),
-            "wrap dest is Result::Ok, got {:?}",
-            inst.classdef.as_ref().map(|cd| cd.borrow().name.clone())
+            out.as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("non-pointer operand")),
+            "Result::Ok dest intern of an integer is not a wrap, got {out:?}"
         );
         let mut s_err = crate::annotator::model::s_str0();
         s_err.set_const_box(crate::flowspace::model::Constant::new(
@@ -5375,17 +5342,16 @@ mod tests {
         ));
         let err_out =
             cast_instance_intrinsic(&bk, &[Some(s_payload), Some(s_err)], &HashMap::new())
-                .expect("wrap Err");
+                .expect("cast Err");
         assert!(
             matches!(err_out, SomeValue::Impossible),
-            "Result::Err wrap of a success payload is Impossible, got {err_out:?}"
+            "Result::Err of a success payload is Impossible, got {err_out:?}"
         );
     }
 
     /// A constant `Result::Err` recast to `Result::Ok` cannot succeed.
     #[test]
     fn try_wrap_constant_enum_cast_result_ok_of_err_is_impossible() {
-        let bk = bk();
         let err_cd = ClassDef::new_standalone("Result::Err", None);
         let mut operand = SomeValue::Instance(SomeInstance::new(
             Some(err_cd),
@@ -5395,7 +5361,7 @@ mod tests {
         operand.set_const_box(crate::flowspace::model::Constant::new(
             crate::flowspace::model::ConstValue::Int(1),
         ));
-        let out = try_wrap_constant_enum_cast(&bk, "Result::Ok", &operand).expect("cast");
+        let out = try_wrap_constant_enum_cast("Result::Ok", &operand).expect("cast");
         assert!(
             matches!(out, Some(SomeValue::Impossible)),
             "Result::Ok of constant Result::Err is Impossible, got {out:?}"
@@ -5405,7 +5371,6 @@ mod tests {
     /// A constant `Result::Err` recast to `Result::Err` is identity.
     #[test]
     fn try_wrap_constant_enum_cast_result_err_of_err_is_identity() {
-        let bk = bk();
         let err_cd = ClassDef::new_standalone("Result::Err", None);
         let mut operand = SomeValue::Instance(SomeInstance::new(
             Some(err_cd),
@@ -5415,7 +5380,7 @@ mod tests {
         operand.set_const_box(crate::flowspace::model::Constant::new(
             crate::flowspace::model::ConstValue::Int(1),
         ));
-        let out = try_wrap_constant_enum_cast(&bk, "Result::Err", &operand).expect("cast");
+        let out = try_wrap_constant_enum_cast("Result::Err", &operand).expect("cast");
         assert!(
             out.is_none(),
             "Result::Err of constant Result::Err is identity, got {out:?}"

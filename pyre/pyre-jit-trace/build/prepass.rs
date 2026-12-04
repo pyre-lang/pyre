@@ -261,12 +261,49 @@ fn forward_engine_env_aliases() {
     }
 }
 
+/// Offset of `data` in std `alloc::sync::ArcInner<T>`.
+/// `ArcInner` is `#[repr(C)] { strong: AtomicUsize, weak: AtomicUsize, data: T }`.
+fn arc_inner_data_offset<T>() -> i64 {
+    let header = 2 * std::mem::size_of::<usize>();
+    let align = std::mem::align_of::<T>();
+    (header.div_ceil(align) * align) as i64
+}
+
+/// Thin Arc word: `Arc::as_ptr` is `&T` (`data`); the header is that
+/// address minus [`arc_inner_data_offset`]. `rclass.py`
+/// `InstanceRepr.convert_const` / `convert_const_exact` IntCast the live leaf.
+fn arc_inner_header_addr<T>(arc: &std::sync::Arc<T>) -> i64 {
+    std::sync::Arc::as_ptr(arc) as i64 - arc_inner_data_offset::<T>()
+}
+
+fn space_cache_header_addr(inst: &pyre_interpreter::SpaceCacheInstance) -> i64 {
+    match inst {
+        pyre_interpreter::SpaceCacheInstance::ClassDictStrategy(arc) => arc_inner_header_addr(arc),
+        pyre_interpreter::SpaceCacheInstance::SysState(arc) => arc_inner_header_addr(arc),
+        pyre_interpreter::SpaceCacheInstance::AppReCache(arc) => arc_inner_header_addr(arc),
+    }
+}
+
+fn space_cache_variant_qualname(key: pyre_interpreter::SpaceCacheClass) -> &'static str {
+    match key {
+        pyre_interpreter::SpaceCacheClass::ClassDictStrategy => {
+            "baseobjspace::SpaceCacheInstance::ClassDictStrategy"
+        }
+        pyre_interpreter::SpaceCacheClass::SysState => "baseobjspace::SpaceCacheInstance::SysState",
+        pyre_interpreter::SpaceCacheClass::AppReCache => {
+            "baseobjspace::SpaceCacheInstance::AppReCache"
+        }
+    }
+}
+
 /// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
 /// Decodes the receiver cache PBC and its positional constant
-/// `SpaceCacheClass` key and returns the live inner strategy as a
-/// `HostObject` whose identity `bookkeeper.py Bookkeeper.immutablevalue`
-/// keeps stable. Isolated receivers have no PREBUILT live address and
-/// are refused.
+/// `SpaceCacheClass` key and returns the rustc value
+/// `Result::Ok(SpaceCacheInstance::X(ArcInner<T>))` as nested HostObjects
+/// (`description.py` `MemoDesc.pycall`). The two Owned levels carry
+/// qualname-only classes; `specialize.py` `memo` rebinds them through
+/// `bookkeeper.py` `getuniqueclassdef`. Isolated receivers have no
+/// PREBUILT live address and are refused.
 fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
     use majit_translate::flowspace::model::{
         ConstValue, HostCall, HostGetAttrError, HostObject, NativeInstanceDict,
@@ -348,18 +385,25 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
             return Err("specialize:memo host_call: no fromcache key".to_string());
         };
         let inst = space.fromcache(key);
-        let addr = inst.live_addr();
-        let qualname = key.jit_ref_name();
+        let header = space_cache_header_addr(&inst);
         let mut fields = HashMap::new();
         for (name, field_addr) in inst.immortal_ptr_fields() {
-            let field_qual = format!("{qualname}::{name}");
+            let field_qual = format!("{}::{name}", key.jit_ref_name());
             let field_host =
                 intern_live(&intern, &classes, field_addr, &field_qual, HashMap::new());
             fields.insert(name.to_string(), ConstValue::HostObject(field_host));
         }
-        Ok(ConstValue::HostObject(intern_live(
-            &intern, &classes, addr, qualname, fields,
-        )))
+        let leaf = intern_live(&intern, &classes, header, "sync::ArcInner", fields);
+        let variant_cls = HostObject::new_class(space_cache_variant_qualname(key), Vec::new());
+        let variant = HostObject::new_instance(variant_cls, Vec::new());
+        variant
+            .instance_set("__pos_0", ConstValue::HostObject(leaf))
+            .map_err(|e| format!("specialize:memo host_call variant __pos_0: {e:?}"))?;
+        let ok_cls = HostObject::new_class("result::Result::Ok", Vec::new());
+        let ok = HostObject::new_instance(ok_cls, Vec::new());
+        ok.instance_set("__pos_0", ConstValue::HostObject(variant))
+            .map_err(|e| format!("specialize:memo host_call Result::Ok __pos_0: {e:?}"))?;
+        Ok(ConstValue::HostObject(ok))
     }))
 }
 

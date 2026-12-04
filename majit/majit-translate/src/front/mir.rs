@@ -4643,7 +4643,7 @@ impl<'l> CrateLowering<'l> {
     /// `top_result()` (`graphanalyze.py`). The copy is not an
     /// `rffi.llexternal`, so it is a failed build (`LazyGraph::deferred`
     /// producing none), not `LazyGraph::external`.
-    fn lower_spec(
+    pub(in crate::front::mir) fn lower_spec(
         &self,
         req: crate::front::clause_spec::SpecRequest,
     ) -> Option<crate::front::semantic::SemanticFunction> {

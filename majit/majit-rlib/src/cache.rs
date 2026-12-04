@@ -84,6 +84,26 @@ impl<K, V> Cache<K, V> {
             visit(value);
         }
     }
+
+    /// Empty `content`.
+    ///
+    /// `rpython/rlib/cache.py` `Cache` has no `clear`. This method is the
+    /// Rust-ownership teardown that `finish` uses for an isolated space,
+    /// where RPython relies on the GC to collect the cycle.
+    pub fn clear(&self) {
+        let _lock = if let Some(guard) = LOCK.try_lock() {
+            guard
+        } else {
+            let blocked = majit_gc::gc_sync::before_external_block();
+            let guard = LOCK.lock();
+            drop(blocked);
+            guard
+        };
+        let mut guard = self.state.lock();
+        if let Some(state) = guard.as_mut() {
+            state.content.clear();
+        }
+    }
 }
 
 // Cache.getorbuild's inner finally, including Rust panic unwinding.
@@ -229,6 +249,19 @@ mod tests {
             &owner.cache.getorbuild(3, &owner).unwrap()
         ));
         assert_eq!(owner.counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn clear_empties_content_and_getorbuild_rebuilds() {
+        let owner = MyCache::default();
+        let one = owner.cache.getorbuild(1, &owner).unwrap();
+        assert_eq!(*one, 7);
+        assert_eq!(owner.counter.load(Ordering::Relaxed), 1);
+        owner.cache.clear();
+        let rebuilt = owner.cache.getorbuild(1, &owner).unwrap();
+        assert_eq!(*rebuilt, 7);
+        assert_eq!(owner.counter.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&one, &rebuilt));
     }
 
     #[test]

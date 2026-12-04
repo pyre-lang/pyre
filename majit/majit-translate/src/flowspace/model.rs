@@ -394,6 +394,17 @@ impl HostObject {
         }
     }
 
+    /// True iff this is an Instance whose dict is `HostInstanceDict::Native`.
+    pub fn is_native_instance(&self) -> bool {
+        matches!(
+            &self.inner.kind,
+            HostObjectKind::Instance {
+                instance_dict: HostInstanceDict::Native(_),
+                ..
+            }
+        )
+    }
+
     pub fn is_user_function(&self) -> bool {
         matches!(self.inner.kind, HostObjectKind::UserFunction { .. })
     }

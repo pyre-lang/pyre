@@ -13804,7 +13804,7 @@ fn harden_keeps_a_struct_leaf_that_only_a_variant_shares() {
     reg.fields
         .insert("baseobjspace::SpaceCacheInstance".to_string(), base.clone());
     reg.fields.insert("SpaceCacheInstance".to_string(), base);
-    let variant = rows(&[("__pos_0", "RetainedSpaceCache<SysState>")]);
+    let variant = rows(&[("__pos_0", "Arc<SysState>")]);
     reg.fields.insert(
         "baseobjspace::SpaceCacheInstance::SysState".to_string(),
         variant.clone(),

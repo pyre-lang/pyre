@@ -2866,45 +2866,6 @@ impl Bookkeeper {
         true
     }
 
-    /// Recast a constant payload to a harvested field classdef
-    /// (`rclass.py` `InstanceRepr.convert_from_to`). `wrap_memo` /
-    /// `try_wrap_constant_enum_cast` store V in `Result::Ok` /
-    /// `SpaceCacheInstance::ClassDictStrategy` `const_box`; a tuple
-    /// variant's `__pos_0` field type is the payload layout
-    /// (`RetainedSpaceCache`), not V. Intern at the payload's live
-    /// address (`bookkeeper.py` `immutablevalue` of `getattr(pyobj,
-    /// attr)`). Same classdef is identity. A freeze field uses
-    /// [`Self::try_intern_freeze_cast`]. Cache key is `(addr,
-    /// intern_key)`, so two classdefs intern at one live address.
-    pub(crate) fn recast_constant_payload_to_field(
-        self: &Rc<Self>,
-        payload: &SomeValue,
-        field: &SomeValue,
-    ) -> Result<Option<SomeValue>, AnnotatorError> {
-        let SomeValue::Instance(field_inst) = field else {
-            return Ok(None);
-        };
-        let Some(field_cd) = field_inst.classdef.as_ref() else {
-            return Ok(None);
-        };
-        if let SomeValue::Instance(p) = payload
-            && let Some(payload_cd) = p.classdef.as_ref()
-            && Rc::ptr_eq(payload_cd, field_cd)
-        {
-            return Ok(Some(payload.clone()));
-        }
-        if self.classdef_is_freeze(field_cd) {
-            return self.try_intern_freeze_cast(field_cd, payload);
-        }
-        let Some(addr) = somevalue_live_addr(payload) else {
-            return Ok(None);
-        };
-        if addr == 0 {
-            return Ok(None);
-        }
-        Ok(Some(self.intern_prebuilt_instance(addr, field_cd)?))
-    }
-
     /// The unique interned prebuilt of a `_freeze_` class, when exactly
     /// one live address is in `interned_prebuilts` (`bookkeeper.py`
     /// `descs` keyed by `Constant(pyobj)`). Leftover MixLevel helpers of
@@ -11840,64 +11801,6 @@ mod tests {
             .and_then(DescEntry::pyobj)
             .expect("base pyobj");
         assert_eq!(base_host, child_host);
-    }
-
-    #[test]
-    fn recast_constant_payload_to_field_interns_at_live_addr() {
-        // `wrap_memo` / `try_wrap_constant_enum_cast` store V in
-        // `const_box`. A tuple variant's `__pos_0` field type is the
-        // payload layout (`RetainedSpaceCache`), interned at V's live
-        // address (`rclass.py` `InstanceRepr.convert_from_to`).
-        use crate::front::StructFieldRegistry;
-        let bk = bk();
-        let mut reg = StructFieldRegistry::default();
-        reg.fields
-            .insert("Q2Inner".to_string(), Vec::<(String, String)>::new());
-        reg.fields.insert(
-            "Q2Wrapper".to_string(),
-            vec![("keep_alive".to_string(), "i64".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let inner_cd = bk
-            .getuniqueclassdef_for_struct_root("Q2Inner")
-            .expect("inner classdef");
-        let wrapper_cd = bk
-            .getuniqueclassdef_for_struct_root("Q2Wrapper")
-            .expect("wrapper classdef");
-        let payload = bk
-            .intern_prebuilt_instance(0x5000, &inner_cd)
-            .expect("intern inner");
-        let field = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
-            Some(wrapper_cd.clone()),
-            false,
-            std::collections::BTreeMap::new(),
-        ));
-        let recast = bk
-            .recast_constant_payload_to_field(&payload, &field)
-            .expect("recast")
-            .expect("Some");
-        let SomeValue::Instance(inst) = &recast else {
-            panic!("recast must be SomeInstance, got {recast:?}");
-        };
-        let recast_cd = inst.classdef.as_ref().expect("recast classdef");
-        assert!(
-            Rc::ptr_eq(recast_cd, &wrapper_cd),
-            "recast classdef must be the field classdef, got {}",
-            recast_cd.borrow().name
-        );
-        let recast_host = recast.const_().expect("recast const");
-        assert_eq!(const_value_live_addr(recast_host), Some(0x5000));
-        let same = bk
-            .recast_constant_payload_to_field(&payload, &payload)
-            .expect("identity")
-            .expect("Some");
-        let SomeValue::Instance(same_inst) = &same else {
-            panic!("same-classdef recast is identity, got {same:?}");
-        };
-        assert!(Rc::ptr_eq(
-            same_inst.classdef.as_ref().expect("same classdef"),
-            &inner_cd
-        ));
     }
 
     #[test]

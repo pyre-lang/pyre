@@ -5113,14 +5113,6 @@ impl Repr for InstanceRepr {
             None => false,
         };
         if !exact_match {
-            // rustc `Result::Ok` annotation stores the payload V in
-            // `const_box` (`wrap_memo_v_as_result_ok` / `try_wrap_constant_enum_cast`).
-            // The HostObject is V, not an instance of `Result::Ok`; convert
-            // it as this variant (`convert_const_exact` live_addr recast).
-            if classdef_is_result_ok(&self.classdef) {
-                let arc_self = getinstancerepr(&rtyper, self.classdef.as_ref(), self.gcflavor)?;
-                return arc_self.convert_const_exact(&host_obj);
-            }
             // upstream: `if classdef.commonbase(self.classdef) !=
             //              self.classdef: raise TyperError(...)`.
             //   Subclass-relationship check; self must be a base of the
@@ -5754,68 +5746,7 @@ pub(super) fn pair_instance_instance_convert_from_to(
             )
             .map(Hlvalue::Variable));
     }
-    // rustc `Cache.getorbuild` is `Result<V, E>`; memo's host_call and
-    // `MemoTable.finish` graph return `V`. `pycall_memo` annotates the
-    // call as `Result::Ok` wrapping that V (`unaryop.rs` `__pos_0`).
-    // RPython has no Result ADT; recast the payload the way a successful
-    // isinstance downcast does (`cast_pointer`). A Record-layout V is
-    // RecordRepr (`pair_record_instance_convert_from_to`).
-    if classdef_is_result_ok(&r_ins2.classdef) {
-        return Ok(llops
-            .genop(
-                "cast_pointer",
-                vec![v.clone()],
-                GenopResult::LLType(r_ins2.lowleveltype.clone()),
-            )
-            .map(Hlvalue::Variable));
-    }
     Ok(None)
-}
-
-/// Record-layout V of `Cache.getorbuild` (`ClassDictStrategy`) is
-/// RecordRepr. `pycall_memo` annotates the call as `Result::Ok`
-/// (`wrap_memo_v_as_result_ok`). Recast the payload the way
-/// [`pair_instance_instance_convert_from_to`] does for Instance V
-/// (`rclass.py` `pairtype(InstanceRepr, InstanceRepr).convert_from_to`
-/// isinstance downcast).
-pub(super) fn pair_record_instance_convert_from_to(
-    r_from: &dyn Repr,
-    r_to: &dyn Repr,
-    v: &Hlvalue,
-    llops: &mut LowLevelOpList,
-) -> Result<Option<Hlvalue>, TyperError> {
-    if (r_from as &dyn std::any::Any)
-        .downcast_ref::<RecordRepr>()
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let Some(r_ins2) = (r_to as &dyn std::any::Any).downcast_ref::<InstanceRepr>() else {
-        return Ok(None);
-    };
-    if classdef_is_result_ok(&r_ins2.classdef) {
-        return Ok(llops
-            .genop(
-                "cast_pointer",
-                vec![v.clone()],
-                GenopResult::LLType(r_ins2.lowleveltype.clone()),
-            )
-            .map(Hlvalue::Variable));
-    }
-    Ok(None)
-}
-
-fn classdef_is_result_ok(classdef: &Option<Rc<RefCell<ClassDef>>>) -> bool {
-    let Some(cd) = classdef else {
-        return false;
-    };
-    let name = cd.borrow().name.clone();
-    let Some((parent, leaf)) = name.rsplit_once("::") else {
-        return false;
-    };
-    let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
-    let parent_leaf = majit_ir::descr::strip_generic_args(parent_leaf);
-    leaf.split('<').next() == Some("Ok") && parent_leaf.as_ref() == "Result"
 }
 
 /// The low-level side of the annotator's `union(SomeInstance(None),
@@ -9881,9 +9812,9 @@ pub(crate) mod tests {
         assert_eq!(ctype, Some(LowLevelType::Signed));
     }
 
-    /// `pycall_memo` annotates `Cache.getorbuild` as `Result::Ok`; a
-    /// Record-layout V is RecordRepr. `pair_record_instance_convert_from_to`
-    /// recasts that payload (`rclass.py` isinstance downcast).
+    /// `rclass.py` `pairtype(InstanceRepr, InstanceRepr).convert_from_to`
+    /// only `cast_pointer`s along inheritance. A Record V to
+    /// `Result::Ok` is NotImplemented.
     #[test]
     fn record_v_converts_to_result_ok_via_cast_pointer() {
         use crate::front::mir::tests::interior_i64;
@@ -9904,17 +9835,19 @@ pub(crate) mod tests {
         let v = Variable::new();
         v.set_concretetype(Some(record_repr.lowleveltype().clone()));
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-        let converted = llops
+        let err = llops
             .convertvar(Hlvalue::Variable(v), record_repr.as_ref(), ok_repr.as_ref())
-            .expect("RecordRepr V to Result::Ok");
-        let ctype = match &converted {
-            Hlvalue::Variable(variable) => variable.concretetype(),
-            Hlvalue::Constant(constant) => constant.concretetype.clone(),
-        };
-        assert_eq!(ctype.as_ref(), Some(ok_repr.lowleveltype()));
-        assert_eq!(
-            llops.ops.last().map(|op| op.opname.as_str()),
-            Some("cast_pointer")
+            .expect_err("RecordRepr V to Result::Ok is NotImplemented");
+        assert!(
+            err.to_string().contains("don't know how to convert from"),
+            "got {err}"
+        );
+        assert!(
+            llops
+                .ops
+                .last()
+                .is_none_or(|op| op.opname.as_str() != "cast_pointer"),
+            "Record V to Result::Ok must not emit cast_pointer"
         );
 
         let other = ClassDef::new_standalone("fixture::Unrelated", None);

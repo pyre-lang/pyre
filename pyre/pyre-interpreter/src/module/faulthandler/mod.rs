@@ -10,3 +10,8 @@ mod cintf;
 mod dumper;
 
 pyre_interpreter::pyre_module_init!(handler);
+
+/// `moduledef.py Module.shutdown`.
+pub fn shutdown(_w_mod: pyre_object::PyObjectRef) {
+    handler::finish();
+}

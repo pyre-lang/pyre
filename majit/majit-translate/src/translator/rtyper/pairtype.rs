@@ -374,13 +374,6 @@ fn dispatch_convert_from_to(
         (RecordRepr, RecordRepr) => {
             super::rclass::pair_record_record_convert_from_to(r_from, r_to, v)
         }
-        // rustc `Cache.getorbuild` is `Result<V, E>`; a Record-layout V
-        // (`ClassDictStrategy`) is RecordRepr. `pycall_memo` annotates the
-        // call as `Result::Ok`. Counterpart of
-        // `pair_instance_instance_convert_from_to`'s Result::Ok recast.
-        (RecordRepr, InstanceRepr) => {
-            super::rclass::pair_record_instance_convert_from_to(r_from, r_to, v, llops)
-        }
         // rgcref.py — `pairtype(GCRefRepr, Repr).convert_from_to` for a
         // Gc-opaque pointer the annotator merged into the classdef-less
         // top instance.

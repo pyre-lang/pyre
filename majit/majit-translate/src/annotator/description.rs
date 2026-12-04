@@ -2455,19 +2455,8 @@ impl FunctionDesc {
             // `memo` returns the union-of-results annotation directly.
             SpecializeResult::Annotation(s) => *s,
         };
-        // RPython `Cache.getorbuild` returns `V`. The rustc body is
-        // `Result<V, E>` and callers match `__discriminant`. Memo's
-        // host_call yields `V`; wrap a constant success as `Result::Ok`
-        // only when the declared return is that Result
-        // (`description.py` `MemoDesc` keeps `s_result`).
-        // `try_wrap_constant_enum_cast` is the same wrap the
-        // `__cast_instance_intrinsic` path uses.
-        let s_result = wrap_memo_v_as_result_ok(
-            &self.base.bookkeeper,
-            s_result,
-            self.declared_return_is_result(),
-        )?;
         // upstream: `s_result = unionof(s_result, s_previous_result)`.
+        // `description.py` `MemoDesc.pycall` keeps `s_result`.
         super::model::unionof([&s_result, s_previous_result])
             .map_err(|e| AnnotatorError::new(format!("MemoDesc.pycall unionof: {}", e)))
     }
@@ -2685,145 +2674,6 @@ impl FunctionDesc {
         }
         Ok(s_sigs)
     }
-}
-
-fn somevalue_is_result_annotation(s: &SomeValue) -> bool {
-    let SomeValue::Instance(inst) = s else {
-        return false;
-    };
-    let Some(cd) = &inst.classdef else {
-        return false;
-    };
-    spelling_is_result_type(&cd.borrow().name)
-}
-
-fn spelling_is_result_type(name: &str) -> bool {
-    let stripped = majit_ir::descr::strip_generic_args(name);
-    let last = stripped.rsplit("::").next().unwrap_or(stripped.as_ref());
-    if last == "Ok" || last == "Err" {
-        let parent = stripped.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
-        let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
-        return parent_leaf == "Result";
-    }
-    last == "Result"
-}
-
-impl FunctionDesc {
-    /// Declared rustc return is a non-carrier `Result<T, E>`
-    /// (`GraphFunc.return_is_result` / residual `_signature_` /
-    /// source-template return annotation).
-    fn declared_return_is_result(&self) -> bool {
-        if self
-            .base
-            .pyobj
-            .as_ref()
-            .and_then(HostObject::user_function)
-            .is_some_and(|func| func.return_is_result)
-        {
-            return true;
-        }
-        if let Some(s) = self.residual_signature_result()
-            && somevalue_is_result_annotation(&s)
-        {
-            return true;
-        }
-        if let Some(pygraph) = self.built_source_template() {
-            if pygraph.func.return_is_result {
-                return true;
-            }
-            let returnvar = pygraph.graph.borrow().getreturnvar();
-            if let crate::flowspace::model::Hlvalue::Variable(v) = returnvar
-                && v.annotation
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| somevalue_is_result_annotation(s))
-            {
-                return true;
-            }
-        }
-        if let Some(annsig) = &self.annsignature
-            && let Ok(Some(s)) =
-                super::signature::finish_type(&annsig.result, &self.base.bookkeeper, &self.name)
-            && somevalue_is_result_annotation(&s)
-        {
-            return true;
-        }
-        false
-    }
-}
-
-/// RPython `Cache.getorbuild` returns `V`. rustc's body is `Result<V, E>`
-/// and callers match `__discriminant` / `__pos_0`. Memo `host_call` yields
-/// `V`; wrap a constant instance as `Result::Ok` only when the callee's
-/// declared return is that Result (`description.py` `MemoDesc` keeps
-/// `s_result`). Integers stay integers. A constant `Result::{Ok,Err}`
-/// instance is identity — the variant is the classdef's declaration, never
-/// assumed. Keyed on `specialize:memo` (`pycall_memo` only), not names.
-fn wrap_memo_v_as_result_ok(
-    bk: &Rc<Bookkeeper>,
-    s: SomeValue,
-    declared_return_is_result: bool,
-) -> Result<SomeValue, AnnotatorError> {
-    if !declared_return_is_result || !s.is_constant() {
-        return Ok(s);
-    }
-    if let SomeValue::Instance(inst) = &s {
-        if let Some(cd) = &inst.classdef {
-            let name = cd.borrow().name.clone();
-            if constant_classdef_is_result_variant(&name) {
-                return Ok(s);
-            }
-        }
-    } else {
-        return Ok(s);
-    }
-    let Some(payload) = s.const_().cloned() else {
-        return Ok(s);
-    };
-    let classdef = match bk.getuniqueclassdef_for_enum_variant("Result", "Ok") {
-        Ok(cd) => cd,
-        Err(_) => return Ok(s),
-    };
-    let mut inst = SomeInstance::new(Some(classdef), false, std::collections::BTreeMap::new());
-    inst.base.const_box = Some(Constant::new(payload));
-    Ok(SomeValue::Instance(inst))
-}
-
-/// True when `name` is some variant of the declared `Result` (`Ok` or
-/// `Err`). Declaration identity is `struct_template_id_for_name` of the
-/// stripped template vs `Result::Ok` / `Result::Err`, the same comparison
-/// `instantiates_variant_declaration` uses.
-fn constant_classdef_is_result_variant(name: &str) -> bool {
-    constant_matches_result_variant_declaration(name, "Result::Ok")
-        || constant_matches_result_variant_declaration(name, "Result::Err")
-}
-
-fn constant_matches_result_variant_declaration(name: &str, dest: &str) -> bool {
-    let template = majit_ir::descr::strip_generic_args(name);
-    let dest_template = majit_ir::descr::strip_generic_args(dest);
-    match (
-        majit_ir::descr::struct_template_id_for_name(template.as_ref()),
-        majit_ir::descr::struct_template_id_for_name(dest_template.as_ref()),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => {
-            // Both template-id lookups missed; fall back to the Result leaf compare.
-            result_variant_leaf_matches(name, dest)
-        }
-        _ => false,
-    }
-}
-
-fn result_variant_leaf_matches(name: &str, dest: &str) -> bool {
-    let Some((_, dest_leaf)) = dest.rsplit_once("::") else {
-        return false;
-    };
-    let Some((parent, leaf)) = name.rsplit_once("::") else {
-        return false;
-    };
-    let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
-    let parent_leaf = majit_ir::descr::strip_generic_args(parent_leaf);
-    leaf.split('<').next() == Some(dest_leaf) && parent_leaf.as_ref() == "Result"
 }
 
 /// RPython `class MemoDesc(FunctionDesc)` (description.py).
@@ -5517,62 +5367,8 @@ mod tests {
         );
     }
 
-    /// rustc `Cache.getorbuild` is `Result<V, E>`; a memo that returns a
-    /// primitive stays a primitive so `pycall` of int-returning memos
-    /// (`getdesc_routes_memo_function_to_memodesc_pycall`) is unchanged.
-    #[test]
-    fn wrap_memo_v_as_result_ok_keeps_constant_int() {
-        let (_ann, bk) = ann_bk();
-        let mut s_int = super::super::model::SomeInteger::new(true, false);
-        s_int.base.const_box = Some(Constant::new(ConstValue::Int(10)));
-        let s = wrap_memo_v_as_result_ok(&bk, SomeValue::Integer(s_int), false).expect("wrap");
-        assert!(matches!(s, SomeValue::Integer(_)), "got {s:?}");
-        assert_eq!(s.const_(), Some(&ConstValue::Int(10)));
-    }
-
-    /// A constant `Result::Err` is already a Result variant: wrapping it
-    /// as `Result::Ok` would turn an error into a success. `MemoDesc.pycall`
-    /// keeps `s_result`.
-    #[test]
-    fn wrap_memo_v_as_result_ok_keeps_constant_result_err() {
-        let (_ann, bk) = ann_bk();
-        let err_cd = ClassDef::new_standalone("Result::Err", None);
-        let mut inst = SomeInstance::new(
-            Some(err_cd.clone()),
-            false,
-            std::collections::BTreeMap::new(),
-        );
-        inst.base.const_box = Some(Constant::new(ConstValue::Int(1)));
-        let s = SomeValue::Instance(inst);
-        let out = wrap_memo_v_as_result_ok(&bk, s, true).expect("wrap");
-        let SomeValue::Instance(out_inst) = &out else {
-            panic!("expected instance, got {out:?}");
-        };
-        assert!(
-            out_inst
-                .classdef
-                .as_ref()
-                .is_some_and(|cd| Rc::ptr_eq(cd, &err_cd)),
-            "constant Result::Err must be returned unchanged, got {:?}",
-            out_inst
-                .classdef
-                .as_ref()
-                .map(|cd| cd.borrow().name.clone())
-        );
-        let name = out_inst
-            .classdef
-            .as_ref()
-            .map(|cd| cd.borrow().name.clone());
-        assert!(
-            name.as_deref()
-                .is_some_and(|n| n.rsplit("::").next() == Some("Err")),
-            "constant Result::Err must stay Err, got {name:?}"
-        );
-    }
-
-    /// `description.py` `MemoDesc` / `specialize.py` `memo` keep
-    /// `s_result`. A memo whose declared return is a plain instance is
-    /// not wrapped as `Result::Ok`.
+    /// `description.py` `MemoDesc.pycall` keeps `s_result`. A memo
+    /// whose declared return is a plain instance stays a plain instance.
     #[test]
     fn pycall_memo_plain_instance_is_not_result_wrapped() {
         use crate::flowspace::model::HostCall;
@@ -5602,8 +5398,8 @@ mod tests {
             SomeValue::Instance(inst) => {
                 let name = inst.classdef.as_ref().map(|cd| cd.borrow().name.clone());
                 assert!(
-                    name.as_deref().is_none_or(|n| !spelling_is_result_type(n)),
-                    "plain-instance memo must not wrap as Result::Ok, got {name:?}"
+                    name.as_deref() == Some("Q2MemoInst"),
+                    "plain-instance memo must keep s_result, got {name:?}"
                 );
             }
             other => panic!("expected SomeInstance, got {other:?}"),

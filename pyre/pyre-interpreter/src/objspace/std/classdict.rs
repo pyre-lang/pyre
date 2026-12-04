@@ -5,10 +5,11 @@
 //! `setdictvalue` / `deldictvalue`.
 
 use crate::PyError;
-use crate::baseobjspace::{ObjSpace, RetainedSpaceCache, SpaceCacheClass, SpaceCacheInstance};
+use crate::baseobjspace::{ObjSpace, SpaceCacheClass, SpaceCacheInstance, SpaceHandle};
 use pyre_object::dictmultiobject::{DictStrategy, DictStrategyRef, StrategyKind};
 use pyre_object::*;
 use rustpython_wtf8::Wtf8;
+use std::sync::Arc;
 
 /// `classdict.py ClassDictStrategy`.
 ///
@@ -17,12 +18,16 @@ use rustpython_wtf8::Wtf8;
 /// `W_DictObject.dstrategy` (`typeobject.py W_TypeObject.getdict`).
 #[majit_macros::jit_immutable_fields("holder")]
 pub struct ClassDictStrategy {
+    /// DictStrategy.__init__ `self.space`.
+    #[expect(dead_code, reason = "DictStrategy.__init__ self.space")]
+    space: SpaceHandle,
     holder: &'static DictStrategyRef,
 }
 
 impl ClassDictStrategy {
-    pub fn new() -> Self {
+    pub fn new(space: SpaceHandle) -> Self {
         Self {
+            space,
             holder: pyre_object::dictmultiobject::alloc_prebuilt_dict_strategy_ref(
                 StrategyKind::Class,
                 unsafe { &*DYN_IMPL_ClassDictStrategySlot_canonical_dyn(&CLASS_DICT_SLOT) },
@@ -45,7 +50,7 @@ impl ClassDictStrategy {
 /// `direct_call`s this with a constant `ClassDictStrategy` key
 /// (`specialize.py` `all_values`).
 #[inline(never)]
-fn class_dict_strategy_from_space(space: &ObjSpace) -> RetainedSpaceCache<ClassDictStrategy> {
+fn class_dict_strategy_from_space(space: &ObjSpace) -> Arc<ClassDictStrategy> {
     match space.fromcache(SpaceCacheClass::ClassDictStrategy) {
         SpaceCacheInstance::ClassDictStrategy(strategy) => strategy,
         SpaceCacheInstance::SysState(_) | SpaceCacheInstance::AppReCache(_) => {
@@ -563,6 +568,7 @@ mod tests {
     use crate::baseobjspace::ObjSpace;
     use indexmap::IndexMap;
     use pyre_object::typedef::{TypeDef, TypeDefValue};
+    use std::sync::Arc;
 
     fn sk(s: &str) -> *mut pyre_object::unicodeobject::Utf8Str {
         pyre_object::unicodeobject::prebuilt_str_storage(s)
@@ -573,27 +579,24 @@ mod tests {
         crate::typedef::init_typeobjects();
         let a = ObjSpace::new();
         let b = ObjSpace::new();
-        let SpaceCacheInstance::ClassDictStrategy(first) = a
-            .fromcache(SpaceCacheClass::ClassDictStrategy)
-            .retain_owner()
+        let SpaceCacheInstance::ClassDictStrategy(first) =
+            a.fromcache(SpaceCacheClass::ClassDictStrategy)
         else {
             panic!("expected ClassDictStrategy");
         };
-        let SpaceCacheInstance::ClassDictStrategy(again) = a
-            .fromcache(SpaceCacheClass::ClassDictStrategy)
-            .retain_owner()
+        let SpaceCacheInstance::ClassDictStrategy(again) =
+            a.fromcache(SpaceCacheClass::ClassDictStrategy)
         else {
             panic!("expected ClassDictStrategy");
         };
-        assert!(RetainedSpaceCache::ptr_eq(&first, &again));
+        assert!(Arc::ptr_eq(&first, &again));
         assert!(std::ptr::eq(first.strategy_ref(), again.strategy_ref()));
-        let SpaceCacheInstance::ClassDictStrategy(other) = b
-            .fromcache(SpaceCacheClass::ClassDictStrategy)
-            .retain_owner()
+        let SpaceCacheInstance::ClassDictStrategy(other) =
+            b.fromcache(SpaceCacheClass::ClassDictStrategy)
         else {
             panic!("expected ClassDictStrategy");
         };
-        assert!(!RetainedSpaceCache::ptr_eq(&first, &other));
+        assert!(!Arc::ptr_eq(&first, &other));
         assert!(!std::ptr::eq(first.strategy_ref(), other.strategy_ref()));
 
         let prebuilt = class_dict_strategy_from_space(crate::baseobjspace::object_space());
@@ -619,6 +622,8 @@ mod tests {
             let hdr = majit_gc::header::header_of(dict.dstrategy as *const _ as usize);
             assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
         }
+        a.finish();
+        b.finish();
     }
 
     #[test]

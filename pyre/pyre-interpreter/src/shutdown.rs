@@ -6,7 +6,7 @@
 
 /// PyPy object-space finalization / `threading._shutdown`: run the app-level
 /// callback before module teardown, then join native non-daemon handles.
-fn run_threading_shutdown() {
+pub(crate) fn run_threading_shutdown() {
     if let Some(threading) = crate::importing::get_sys_module("threading")
         && let Ok(shutdown) = crate::getattr(threading, pyre_object::w_str_new("_shutdown"))
     {
@@ -21,7 +21,7 @@ fn run_threading_shutdown() {
 
 /// The app-level atexit callback stack. Any escaping error is unraisable and
 /// must not prevent the remaining shutdown phases.
-fn run_atexit_callbacks(
+pub(crate) fn run_atexit_callbacks(
     canonical: pyre_object::PyObjectRef,
     ec_ptr: *const crate::executioncontext::PyExecutionContext,
 ) {
@@ -511,24 +511,18 @@ pub fn finalize_runtime(
             break;
         }
     }
-    // PyPy sets `sys.finalizing` only after atexit callbacks.  Those callbacks
-    // may still start threads; reject new starts only when module/finalizer
-    // teardown is actually about to begin.
-    crate::module::thread::set_finalizing();
+    // PyPy `ObjSpace.finish` after the CPython pre-finalization loop:
+    // steps 1-2 find nothing left; then `sys.finalizing`, `flush_std_files`,
+    // and started-module `shutdown`. `finish`'s i32 is ignored here:
+    // `finalize_runtime` has no exit-status slot.
+    let mut canonical = reload_canonical();
+    pyre_object::with_roots!(canonical => {
+        let _ = crate::baseobjspace::object_space().finish();
+    });
     // Past this point a handler would run against a half-torn-down module
     // graph, so the teardown below reports signals instead of delivering
     // them.  atexit ran above and may legitimately have used signals.
     crate::module::signal::interp_signal::clear_handlers();
-    // baseobjspace.py `finish()` runs every started module's shutdown
-    // hook; `_io`'s (moduledef.py:37-40) flushes the streams that are still
-    // alive. Without this a stream owned by a module whose dict is cleared
-    // below loses its buffered writes.
-    let mut canonical = reload_canonical();
-    pyre_object::with_roots!(canonical => crate::module::_io::flush_all_streams());
-    // `faulthandler`'s (moduledef.py `shutdown`) cancels the watchdog and
-    // restores the signal handlers before any module is torn down.
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "sandbox")))]
-    crate::module::faulthandler::handler::finish();
     // `finalize_modules` opens with this; the detach and module-dict walk
     // follow immediately, so the special names are gone before any `__del__`
     // from that walk can hide in them.

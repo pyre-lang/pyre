@@ -844,6 +844,8 @@ thread_local! {
 pub(crate) struct BuiltinModuleDef {
     init: fn(PyObjectRef) -> Result<(), crate::PyError>,
     startup: Option<fn(PyObjectRef, *const PyExecutionContext) -> Result<(), crate::PyError>>,
+    /// `module.py Module.shutdown`, run from `ObjSpace.finish`.
+    shutdown: Option<fn(PyObjectRef)>,
     /// The module follows ordinary `sys.modules` ownership and may be
     /// collected after a fresh import is removed from that cache. Most of
     /// pyre's legacy MixedModules still have JIT/native owners that require
@@ -890,6 +892,7 @@ pub fn register_builtin_module(
         BuiltinModuleDef {
             init,
             startup: None,
+            shutdown: None,
             collectible: false,
             w_mod: 0,
         },
@@ -907,6 +910,7 @@ pub fn register_collectible_builtin_module(
         BuiltinModuleDef {
             init,
             startup: None,
+            shutdown: None,
             collectible: true,
             w_mod: 0,
         },
@@ -926,10 +930,64 @@ pub fn register_builtin_module_with_startup(
         BuiltinModuleDef {
             init,
             startup: Some(startup),
+            shutdown: None,
             collectible: false,
             w_mod: 0,
         },
     );
+}
+
+/// Register a MixedModule initializer plus its `Module.shutdown` hook.
+/// Parallel to [`register_builtin_module_with_startup`].
+pub fn register_builtin_module_with_shutdown(
+    name: &'static str,
+    init: fn(PyObjectRef) -> Result<(), crate::PyError>,
+    shutdown: fn(PyObjectRef),
+) {
+    BUILTIN_MODULES.lock().insert(
+        name,
+        BuiltinModuleDef {
+            init,
+            startup: None,
+            shutdown: Some(shutdown),
+            collectible: false,
+            w_mod: 0,
+        },
+    );
+}
+
+/// `ObjSpace.finish`: `w_mod.shutdown(space)` for each `builtin_modules`
+/// value with `startup_called`.
+pub fn shutdown_started_builtin_modules() {
+    let pending: Vec<(PyObjectRef, fn(PyObjectRef))> = {
+        let table = BUILTIN_MODULES.lock();
+        table
+            .values()
+            .filter_map(|def| {
+                let shutdown = def.shutdown?;
+                if def.w_mod == 0 {
+                    return None;
+                }
+                let w_mod = def.w_mod as PyObjectRef;
+                if unsafe { pyre_object::w_module_startup_called(w_mod) } {
+                    Some((w_mod, shutdown))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::shadow_stack_len();
+    for (w_mod, _) in &pending {
+        let _ = pyre_object::gc_roots::pin_root(*w_mod);
+    }
+    for (i, (_, shutdown)) in pending.iter().enumerate() {
+        shutdown(pyre_object::gc_roots::shadow_stack_get(base + i));
+    }
 }
 
 /// The registered builtin module names, for `sys.builtin_module_names`.
@@ -1004,7 +1062,11 @@ pub fn install_builtin_modules() {
     // names the table also carries.
     pyre_install_module!("_operator"(operator));
     pyre_install_module!("builtins"(__builtin__));
-    pyre_install_module!(_io);
+    register_builtin_module_with_shutdown(
+        "_io",
+        crate::module::_io::init,
+        crate::module::_io::shutdown,
+    );
     pyre_install_module!(_sre);
     // `baseobjspace.py:finish` runs `atexit._run_exitfuncs` at shutdown;
     // `warnings` imports `_contextvars`, which imports `_immutables_map`;
@@ -1031,7 +1093,11 @@ pub fn install_builtin_modules() {
     pyre_install_module!(_symtable);
     pyre_install_module!(_typing);
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "sandbox")))]
-    pyre_install_module!(faulthandler);
+    register_builtin_module_with_shutdown(
+        "faulthandler",
+        crate::module::faulthandler::init,
+        crate::module::faulthandler::shutdown,
+    );
     #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
     pyre_install_module!(pwd);
 

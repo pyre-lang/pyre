@@ -600,22 +600,27 @@ mod gateway_cache_tests {
     }
 
     #[test]
-    fn escaped_cache_keeps_space_and_its_roots_alive() {
+    fn escaped_cache_keeps_space_alive_until_finish() {
         use crate::baseobjspace::{ObjSpace, SpaceCacheClass, SpaceCacheInstance};
         let space = ObjSpace::new();
         let weak = std::sync::Arc::downgrade(&space);
-        let SpaceCacheInstance::ClassDictStrategy(cache) = space
-            .fromcache(SpaceCacheClass::ClassDictStrategy)
-            .retain_owner()
+        let SpaceCacheInstance::ClassDictStrategy(cache) =
+            space.fromcache(SpaceCacheClass::ClassDictStrategy)
         else {
             unreachable!()
         };
         drop(space);
-        assert!(weak.upgrade().is_some());
+        assert!(
+            weak.upgrade().is_some(),
+            "escaped fromcache object owns IsolatedStrong (`self.space`)"
+        );
+        let space = weak.upgrade().expect("escaped cache still owns the space");
+        space.finish();
         drop(cache);
+        drop(space);
         assert!(
             weak.upgrade().is_none(),
-            "stored fromcache must not cycle the isolated space"
+            "finish() clears fromcache so dropping the escaped entry drops the space"
         );
     }
 }

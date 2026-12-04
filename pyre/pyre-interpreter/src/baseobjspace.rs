@@ -534,6 +534,15 @@ impl<F: SpaceCallable<S>, S> InternalSpaceCache<F, S> {
         self.base.visit_values_mut(visit);
     }
 
+    /// Empty `Cache.content`.
+    ///
+    /// `rpython/rlib/cache.py` `Cache` has no `clear`. This is the
+    /// Rust-ownership teardown `ObjSpace.finish` uses for an isolated
+    /// space, where RPython relies on the GC to collect the cycle.
+    pub fn clear(&self) {
+        self.base.clear();
+    }
+
     /// Address of the `Cache` field (`cache.py Cache`, frozen PBC).
     pub fn cache_addr(&self) -> i64 {
         &self.base as *const _ as i64
@@ -720,62 +729,11 @@ impl SpaceCacheClass {
     }
 }
 
-/// A `fromcache` value plus the IsolatedStrong that keeps an isolated
-/// space alive. InternalSpaceCache stores Isolated(Weak); `fromcache`
-/// upgrades only this wrapper so `ObjSpace → cache → ObjSpace` cannot cycle.
-pub struct RetainedSpaceCache<T> {
-    keep_alive: SpaceHandle,
-    inner: std::sync::Arc<T>,
-}
-
-impl<T> Clone for RetainedSpaceCache<T> {
-    fn clone(&self) -> Self {
-        Self {
-            keep_alive: self.keep_alive.clone(),
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<T> RetainedSpaceCache<T> {
-    fn stored(space: SpaceHandle, inner: std::sync::Arc<T>) -> Self {
-        Self {
-            keep_alive: space,
-            inner,
-        }
-    }
-
-    #[inline(always)]
-    fn retain_owner(self) -> Self {
-        Self {
-            keep_alive: self.keep_alive.retain(),
-            inner: self.inner,
-        }
-    }
-
-    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&this.inner, &other.inner)
-    }
-
-    pub fn as_ptr(&self) -> *const T {
-        std::sync::Arc::as_ptr(&self.inner)
-    }
-}
-
-impl<T> std::ops::Deref for RetainedSpaceCache<T> {
-    type Target = T;
-
-    #[inline(always)]
-    fn deref(&self) -> &T {
-        &self.inner
-    }
-}
-
 #[derive(Clone)]
 pub enum SpaceCacheInstance {
-    ClassDictStrategy(RetainedSpaceCache<crate::objspace::std::classdict::ClassDictStrategy>),
-    SysState(RetainedSpaceCache<crate::module::sys::state::SysState>),
-    AppReCache(RetainedSpaceCache<crate::module::_sre::interp_sre::AppReCache>),
+    ClassDictStrategy(std::sync::Arc<crate::objspace::std::classdict::ClassDictStrategy>),
+    SysState(std::sync::Arc<crate::module::sys::state::SysState>),
+    AppReCache(std::sync::Arc<crate::module::_sre::interp_sre::AppReCache>),
 }
 
 impl SpaceCacheInstance {
@@ -783,9 +741,9 @@ impl SpaceCacheInstance {
     /// (`bookkeeper.py Bookkeeper.immutablevalue` of `Cache.getorbuild`).
     pub fn live_addr(&self) -> i64 {
         match self {
-            Self::ClassDictStrategy(cache) => cache.as_ptr() as i64,
-            Self::SysState(cache) => cache.as_ptr() as i64,
-            Self::AppReCache(cache) => cache.as_ptr() as i64,
+            Self::ClassDictStrategy(cache) => std::sync::Arc::as_ptr(cache) as i64,
+            Self::SysState(cache) => std::sync::Arc::as_ptr(cache) as i64,
+            Self::AppReCache(cache) => std::sync::Arc::as_ptr(cache) as i64,
         }
     }
 
@@ -803,17 +761,6 @@ impl SpaceCacheInstance {
             ],
         }
     }
-
-    /// Attach IsolatedStrong to a cloned cache so an escaped result keeps
-    /// its isolated space alive. The stored clone is left untouched.
-    #[inline(always)]
-    pub(crate) fn retain_owner(self) -> Self {
-        match self {
-            Self::ClassDictStrategy(cache) => Self::ClassDictStrategy(cache.retain_owner()),
-            Self::SysState(cache) => Self::SysState(cache.retain_owner()),
-            Self::AppReCache(cache) => Self::AppReCache(cache.retain_owner()),
-        }
-    }
 }
 
 /// Process-wide prebuilt space, or an isolated test space.
@@ -823,10 +770,14 @@ impl SpaceCacheInstance {
 #[derive(Clone)]
 pub enum SpaceHandle {
     ProcessWide,
+    /// Construction-time owner for `InternalSpaceCache.space`. Upstream
+    /// `InternalSpaceCache.space` is strong, but here `ObjSpace -> cache ->
+    /// ObjSpace` would be an `Arc` self-cycle.
     Isolated(std::sync::Weak<ObjSpace>),
-    /// Strong handle held by a `fromcache` result so the returned
-    /// cache keeps its isolated space alive (`InternalSpaceCache`
-    /// owns space strongly upstream).
+    /// Strong handle held by a fromcache-built object (`DictStrategy.__init__`
+    /// / `State.__init__` / `AppReCache.__init__` `self.space`) so the object
+    /// keeps its isolated space alive. Upstream `InternalSpaceCache.space` is
+    /// strong.
     IsolatedStrong(std::sync::Arc<ObjSpace>),
 }
 
@@ -880,24 +831,19 @@ impl SpaceCallable<SpaceHandle> for SpaceCacheClass {
         &self,
         space: &SpaceHandle,
     ) -> Result<Self::Value, majit_rlib::cache::CacheError<Self::Error>> {
-        // Store Isolated(Weak). IsolatedStrong is attached only by
-        // `SpaceCacheInstance::retain_owner` on an escaped clone.
+        // Built objects own a strong space (`callable(self.space)` /
+        // `DictStrategy.__init__` `self.space`). The cache handle stays
+        // Isolated(Weak): upstream `InternalSpaceCache.space` is strong, but
+        // `ObjSpace -> cache -> ObjSpace` would be an `Arc` self-cycle.
         Ok(match self {
-            Self::ClassDictStrategy => {
-                SpaceCacheInstance::ClassDictStrategy(RetainedSpaceCache::stored(
-                    space.clone(),
-                    std::sync::Arc::new(crate::objspace::std::classdict::ClassDictStrategy::new()),
-                ))
-            }
-            Self::SysState => SpaceCacheInstance::SysState(RetainedSpaceCache::stored(
-                space.clone(),
-                std::sync::Arc::new(crate::module::sys::state::SysState::new()),
+            Self::ClassDictStrategy => SpaceCacheInstance::ClassDictStrategy(std::sync::Arc::new(
+                crate::objspace::std::classdict::ClassDictStrategy::new(space.retain()),
             )),
-            Self::AppReCache => SpaceCacheInstance::AppReCache(RetainedSpaceCache::stored(
-                space.clone(),
-                std::sync::Arc::new(crate::module::_sre::interp_sre::AppReCache::new(
-                    space.clone(),
-                )),
+            Self::SysState => SpaceCacheInstance::SysState(std::sync::Arc::new(
+                crate::module::sys::state::SysState::new(space.retain()),
+            )),
+            Self::AppReCache => SpaceCacheInstance::AppReCache(std::sync::Arc::new(
+                crate::module::_sre::interp_sre::AppReCache::new(space.retain()),
             )),
         })
     }
@@ -976,7 +922,7 @@ impl ObjSpace {
             space: SpaceHandle::ProcessWide,
             base: majit_rlib::cache::Cache::EMPTY,
         },
-        sys_state: crate::module::sys::state::SysState::new(),
+        sys_state: crate::module::sys::state::SysState::new(SpaceHandle::ProcessWide),
         gateway_cache: crate::gateway::GatewayCache::new(SpaceHandle::ProcessWide),
         type_cache: crate::objspace::std::typeobject::TypeCache::new(SpaceHandle::ProcessWide),
         w_object: SpaceAttr::new(),
@@ -1067,8 +1013,12 @@ impl ObjSpace {
 
     pub fn new() -> std::sync::Arc<Self> {
         let space = std::sync::Arc::new_cyclic(|space| Self {
+            // Isolated(Weak): upstream `InternalSpaceCache.space` is strong,
+            // but `ObjSpace -> cache -> ObjSpace` would be an `Arc` self-cycle.
             fromcache: InternalSpaceCache::new(SpaceHandle::Isolated(space.clone())),
-            sys_state: crate::module::sys::state::SysState::new(),
+            sys_state: crate::module::sys::state::SysState::new(SpaceHandle::Isolated(
+                space.clone(),
+            )),
             gateway_cache: crate::gateway::GatewayCache::new(SpaceHandle::Isolated(space.clone())),
             type_cache: crate::objspace::std::typeobject::TypeCache::new(SpaceHandle::Isolated(
                 space.clone(),
@@ -1105,6 +1055,34 @@ impl ObjSpace {
     /// Address of this space's `fromcache` `Cache` (`cache.py Cache`).
     pub fn fromcache_cache_addr(&self) -> i64 {
         self.fromcache.cache_addr()
+    }
+
+    /// `baseobjspace.py ObjSpace.finish`.
+    pub fn finish(&self) -> i32 {
+        // pyre's module/sys/thread state is process-wide and an isolated
+        // space owns none of it. Isolated finish therefore does only
+        // step 6 and returns 0.
+        if !matches!(self.fromcache.space, SpaceHandle::ProcessWide) {
+            // Breaks `ObjSpace -> cache -> Arc<T> -> IsolatedStrong(ObjSpace)`,
+            // which RPython's GC collects. The process-wide cache is never
+            // cleared, because JIT/prepass ConstRefAddr and `specialize:memo`
+            // constants hold its `live_addr`.
+            self.fromcache.clear();
+            return 0;
+        }
+        let mut ret = 0;
+        crate::shutdown::run_threading_shutdown();
+        crate::shutdown::run_atexit_callbacks(
+            pyre_object::PY_NULL,
+            crate::call::getexecutioncontext(),
+        );
+        crate::module::thread::set_finalizing();
+        if crate::module::sys::flush_std_files(self) < 0 {
+            ret = -1;
+        }
+        // `_socket` `close_all_sockets` and `cpyext` `atexit_funcs` stay unported.
+        crate::importing::shutdown_started_builtin_modules();
+        ret
     }
 
     /// Immortal pointer fields `InstanceSource.all_instance_attributes`
@@ -1164,6 +1142,29 @@ impl ObjSpace {
         definition: *const pyre_object::typedef::TypeDef,
     ) -> Result<PyObjectRef, majit_rlib::cache::CacheError<crate::PyError>> {
         unsafe { self.type_cache.getorbuild(definition) }
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    #[test]
+    fn finish_clears_isolated_fromcache_so_the_space_drops() {
+        let space = ObjSpace::new();
+        let weak = std::sync::Arc::downgrade(&space);
+        let class_dict = space.fromcache(SpaceCacheClass::ClassDictStrategy);
+        let sys_state = space.fromcache(SpaceCacheClass::SysState);
+        let app_re = space.fromcache(SpaceCacheClass::AppReCache);
+        assert_eq!(space.finish(), 0);
+        drop(class_dict);
+        drop(sys_state);
+        drop(app_re);
+        drop(space);
+        assert!(
+            weak.upgrade().is_none(),
+            "finish() must drop IsolatedStrong via fromcache.clear"
+        );
     }
 }
 
