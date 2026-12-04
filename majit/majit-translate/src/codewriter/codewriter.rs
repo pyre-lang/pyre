@@ -228,7 +228,10 @@ impl CodeWriter {
             .as_ref()
             .map(|existing| (existing.clone(), existing.bookkeeper().clone()))
         {
-            callcontrol.set_bookkeeper(bk);
+            callcontrol.set_bookkeeper(bk.clone());
+            for (parent, field, child) in callcontrol.prebuilt_ptr_fields() {
+                bk.note_prebuilt_ptr_field(*parent, field, *child);
+            }
             return registry;
         }
         // One bookkeeper per translation (`rtyper.annotator.bookkeeper`).
@@ -276,6 +279,14 @@ impl CodeWriter {
         registry
             .bookkeeper()
             .set_field0_parents(callcontrol.field0_parents.clone());
+        registry
+            .bookkeeper()
+            .set_freeze_classes(callcontrol.freeze_classes.clone());
+        for (parent, field, child) in callcontrol.prebuilt_ptr_fields() {
+            registry
+                .bookkeeper()
+                .note_prebuilt_ptr_field(*parent, field, *child);
+        }
 
         // The carrier class is the program's `OperationError`: it subclasses
         // `Exception` (see `Bookkeeper::set_exception_carrier`). Mint it
@@ -800,6 +811,8 @@ impl CodeWriter {
             crate::translator::rtyper::cutover::apply_rtyper_const_results(
                 &mut graph_owned,
                 const_results,
+                Some(callcontrol.function_graphs()),
+                Some(self.dual_gate_registry(callcontrol).as_ref()),
             );
         }
         let real_value_to_var = published.map(|(value_to_var, _)| value_to_var);

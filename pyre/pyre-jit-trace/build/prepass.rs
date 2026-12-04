@@ -38,7 +38,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v27";
+const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v29";
 /// Retained cache entries, per version. An entry measures ~36 MB -- 32 MB of
 /// it is `jit_metadata.json` -- so eight covers the configurations one checkout
 /// switches between (native/wasm × with/without `pyre-module`, across a few
@@ -277,17 +277,50 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
 
     struct LiveRef {
         addr: i64,
+        fields: HashMap<String, ConstValue>,
     }
     impl NativeInstanceDict for LiveRef {
-        fn get(&self, _name: &str) -> Result<ConstValue, HostGetAttrError> {
-            Err(HostGetAttrError::Missing)
+        fn get(&self, name: &str) -> Result<ConstValue, HostGetAttrError> {
+            self.fields
+                .get(name)
+                .cloned()
+                .ok_or(HostGetAttrError::Missing)
         }
         fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
-            Ok(Vec::new())
+            Ok(self.fields.keys().cloned().collect())
         }
         fn live_addr(&self) -> Option<i64> {
             Some(self.addr)
         }
+    }
+
+    fn intern_live(
+        intern: &Mutex<HashMap<i64, HostObject>>,
+        classes: &Mutex<HashMap<String, HostObject>>,
+        addr: i64,
+        qualname: &str,
+        fields: HashMap<String, ConstValue>,
+    ) -> HostObject {
+        {
+            let intern = intern.lock().expect("memo intern");
+            if let Some(existing) = intern.get(&addr) {
+                return existing.clone();
+            }
+        }
+        let class = {
+            let mut classes = classes.lock().expect("memo classes");
+            classes
+                .entry(qualname.to_string())
+                .or_insert_with(|| HostObject::new_class(qualname, Vec::new()))
+                .clone()
+        };
+        let host = HostObject::new_native_instance(class, Arc::new(LiveRef { addr, fields }));
+        intern
+            .lock()
+            .expect("memo intern")
+            .entry(addr)
+            .or_insert(host)
+            .clone()
     }
 
     let space = pyre_interpreter::object_space();
@@ -317,20 +350,16 @@ fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
         let inst = space.fromcache(key);
         let addr = inst.live_addr();
         let qualname = key.jit_ref_name();
-        let mut intern = intern.lock().expect("memo intern");
-        if let Some(existing) = intern.get(&addr) {
-            return Ok(ConstValue::HostObject(existing.clone()));
+        let mut fields = HashMap::new();
+        for (name, field_addr) in inst.immortal_ptr_fields() {
+            let field_qual = format!("{qualname}::{name}");
+            let field_host =
+                intern_live(&intern, &classes, field_addr, &field_qual, HashMap::new());
+            fields.insert(name.to_string(), ConstValue::HostObject(field_host));
         }
-        let class = {
-            let mut classes = classes.lock().expect("memo classes");
-            classes
-                .entry(qualname.to_string())
-                .or_insert_with(|| HostObject::new_class(qualname, Vec::new()))
-                .clone()
-        };
-        let host = HostObject::new_native_instance(class, Arc::new(LiveRef { addr }));
-        intern.insert(addr, host.clone());
-        Ok(ConstValue::HostObject(host))
+        Ok(ConstValue::HostObject(intern_live(
+            &intern, &classes, addr, qualname, fields,
+        )))
     }))
 }
 
@@ -1734,6 +1763,25 @@ fn real_main() {
         majit_translate::CallPath::from_segments(["cache", "Cache", "getorbuild"]),
         majit_translate::CallPath::from_segments(["cache", "<Impl>", "getorbuild"]),
     ];
+    let space = pyre_interpreter::object_space();
+    let cache_addr = space.fromcache_cache_addr();
+    let mut ptr_fields: Vec<(i64, &'static str, i64)> = vec![
+        (space as *const _ as i64, "fromcache", cache_addr),
+        // `InternalSpaceCache.getorbuild` reads `self.base`
+        // (`FrozenDesc` `getattr`). The intern identity of that
+        // wrapper is the inner `Cache` address the memo host_call
+        // matches (`cache.py` `Cache`).
+        (cache_addr, "base", cache_addr),
+    ];
+    for (name, addr) in space.immortal_ptr_fields() {
+        ptr_fields.push((space as *const _ as i64, name, addr));
+    }
+    for cls in pyre_interpreter::SpaceCacheClass::ALL {
+        let inst = space.fromcache(cls);
+        for (name, addr) in inst.immortal_ptr_fields() {
+            ptr_fields.push((inst.live_addr(), name, addr));
+        }
+    }
     let static_addrs = majit_translate::HostStaticAddrs {
         pytypes: &static_pytype_addrs,
         pytypes_by_struct: &static_pytype_by_struct,
@@ -1746,6 +1794,7 @@ fn real_main() {
         scalar_field_stores: &[],
         memo_host_call: Some(&memo_host_call),
         memo_host_call_keys: &memo_host_call_keys,
+        ptr_fields: &ptr_fields,
     };
     // Per-source crate-stripped module paths — the analyzer-side
     // metadata (`front::mir`) records
