@@ -48883,7 +48883,19 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         .set_enum_variant_by_discriminant(enum_map.clone());
     registry.set_struct_fields(struct_fields);
     registry.set_enum_variant_by_discriminant(enum_map);
-    registry.set_memo_host_call(Some(memo_host_call.clone()));
+    registry.set_memo_host_call(
+        graphs
+            .iter_declared()
+            .into_iter()
+            .filter(|(_, graph)| graph.hints.iter().any(|hint| hint == "specialize:memo"))
+            .map(|(path, _)| {
+                crate::translator::rtyper::call_registry::FunctionPathKey::from_segments(
+                    path.segments.clone(),
+                )
+            })
+            .collect(),
+        Some(memo_host_call.clone()),
+    );
     // Live `fromcache` / `base` / `holder` pointers (`FrozenDesc` `getattr`).
     ann.bookkeeper
         .note_prebuilt_ptr_field(SPACE, "fromcache", CACHE);

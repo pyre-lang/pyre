@@ -39792,7 +39792,12 @@ mod tests {
                 LowLevelType::Void,
             ),
         );
-        crate::translator::rtyper::cutover::apply_rtyper_const_results(&mut graph, &const_results);
+        crate::translator::rtyper::cutover::apply_rtyper_const_results(
+            &mut graph,
+            &const_results,
+            None,
+            None,
+        );
         assert!(
             graph.blocks.iter().flat_map(|block| &block.operations).any(
                 |op| matches!(&op.kind, OpKind::Call { target, .. } if {
