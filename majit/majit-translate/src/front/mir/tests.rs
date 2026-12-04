@@ -52027,6 +52027,150 @@ fn copy_struct_slice_get_field_is_bounds_and_interior_read() {
     );
 }
 
+/// `Vec<*mut T>::get(i).copied()` after deref is slice `get` then
+/// `Option::copied`. The copied dest is `Option<*mut T>`; Some.0 is the
+/// pointer word. A `*mut T` item must not be classified as a borrow of `T`.
+#[test]
+fn raw_ptr_vec_get_copied_lowers_the_item_word() {
+    let usize_ty = interior_usize();
+    let node_ty = interior_adt(0);
+    let ptr_ty = interior_raw_mut(node_ty);
+    let vec_ty = interior_vec_of(&ptr_ty);
+    let vec_ref = interior_shared(vec_ty);
+    let slice_ty = copy_pair_slice_ty(&ptr_ty);
+    let opt_ref_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "generics": {
+                "regions": [],
+                "types": [copy_pair_ref(&ptr_ty)],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ptr_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "generics": {
+                "regions": [],
+                "types": [ptr_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let slice_place = interior_place(3, &slice_ty);
+    let opt_ref_place = interior_place(4, &opt_ref_ty);
+    let opt_ptr_place = interior_place(5, &opt_ptr_ty);
+    let ret_place = interior_place(0, &ptr_ty);
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [opt_ptr_place.clone(), {"Field": [1, 0]}]},
+        "ty": ptr_ty
+    });
+    let caller = interior_caller(
+        "raw_ptr_vec_get_copied",
+        2,
+        vec![vec_ref.clone(), usize_ty.clone()],
+        ptr_ty.clone(),
+        vec![
+            interior_local(0, None, &ptr_ty),
+            interior_local(1, Some("vec"), &vec_ref),
+            interior_local(2, Some("index"), &usize_ty),
+            interior_local(3, Some("slice"), &slice_ty),
+            interior_local(4, Some("opt_ref"), &opt_ref_ty),
+            interior_local(5, Some("opt_ptr"), &opt_ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &vec_ref))],
+                    slice_place,
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                slice_get_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(3, &slice_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    opt_ref_place,
+                    4,
+                    3,
+                    &ptr_ty,
+                    &usize_ty,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    3,
+                    vec![interior_copy(interior_place(4, &opt_ref_ty))],
+                    opt_ptr_place,
+                    6,
+                    5,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(ret_place, interior_use(payload_field))],
+                interior_return(),
+            ),
+        ],
+    );
+    let deref = interior_opaque(
+        1,
+        &["alloc", "vec", "<Impl>", "deref"],
+        vec![vec_ref],
+        slice_ty.clone(),
+    );
+    let get = interior_opaque(
+        2,
+        &["core", "slice", "<Impl>", "get"],
+        vec![slice_ty, usize_ty],
+        opt_ref_ty.clone(),
+    );
+    let copied = interior_opaque(
+        3,
+        &["core", "option", "<Impl>", "copied"],
+        vec![opt_ref_ty],
+        opt_ptr_ty,
+    );
+    let node = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "Node"], true),
+        "kind": {"Struct": []}
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![node, interior_vec_decl(), option_enum(2)],
+        vec![caller, deref, get, copied],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "raw_ptr_vec_get_copied")
+        .unwrap_or_else(|err| panic!("Vec<*mut T>::get(i).copied() must lower: {err:?}"));
+    let ops = graph_ops(&graph);
+    let dump = format!("{ops:?}");
+    assert!(
+        !dump.contains("read as one value"),
+        "raw-ptr get().copied() must not read the Option as one value; ops={ops:?}"
+    );
+    let leaves = call_leafs(&ops);
+    assert!(
+        !leaves
+            .iter()
+            .any(|leaf| *leaf == "get" || *leaf == "copied"),
+        "get().copied() must not residualize; ops={ops:?}"
+    );
+}
+
 /// `get(i)?.op` of a Copy struct whose `op` is a `#[repr(u8)]` fieldless
 /// enum is `getinteriorfield` of the stored unsigned tag, then
 /// `rarithmetic.intmask` so the value that flows is the signed Int.
