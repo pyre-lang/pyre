@@ -830,7 +830,21 @@ unsafe fn pytraceback_object_custom_trace(
 
 unsafe fn dict_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
     let w_dict = obj_addr as pyre_object::PyObjectRef;
-    let dict = unsafe { &mut *(obj_addr as *mut pyre_object::dictmultiobject::W_DictObject) };
+    let dict_ptr = obj_addr as *mut pyre_object::dictmultiobject::W_DictObject;
+    // `gc/base.py GCBase.trace` visits zero-initialized pointer fields without
+    // consulting the object's strategy. A traced `W_DictObject.__init__` can
+    // collect between NEW_WITH_VTABLE and the dstrategy store. Read that slot
+    // as a raw pointer until initialization has made the Rust reference valid;
+    // storage already installed by the constructor remains a live GC edge.
+    let strategy_slot = unsafe { std::ptr::addr_of_mut!((*dict_ptr).dstrategy) }
+        .cast::<*const pyre_object::dictmultiobject::DictStrategyRef>();
+    if unsafe { strategy_slot.read() }.is_null() {
+        f(unsafe { std::ptr::addr_of_mut!((*dict_ptr).ob_header.w_class) }.cast());
+        f(strategy_slot.cast());
+        f(unsafe { std::ptr::addr_of_mut!((*dict_ptr).dstorage) }.cast());
+        return;
+    }
+    let dict = unsafe { &mut *dict_ptr };
     f(&mut dict.ob_header.w_class as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
     // Grey `dstrategy`. Upstream `W_DictObject.dstrategy` is a GC pointer
     // (`dictmultiobject.py set_strategy`); `module_dict_object_custom_trace`
@@ -19670,6 +19684,35 @@ mod tests {
             screaming_snake_opcode("BinaryOpInplaceAddUnicode"),
             "BINARY_OP_INPLACE_ADD_UNICODE"
         );
+    }
+
+    #[test]
+    fn dict_trace_forwards_fields_before_strategy_initialization() {
+        use pyre_object::dictmultiobject::W_DictObject;
+        // The executor's NEW_WITH_VTABLE result before __init__ installs
+        // dstrategy. Do not create a Rust W_DictObject with a null reference.
+        let layout = std::alloc::Layout::new::<W_DictObject>();
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!raw.is_null());
+        let dict = raw.cast::<W_DictObject>();
+        unsafe {
+            std::ptr::addr_of_mut!((*dict).ob_header.ob_type)
+                .write(&pyre_object::pyobject::DICT_TYPE);
+            std::ptr::addr_of_mut!((*dict).ob_header.w_class).write(0x1000 as _);
+            std::ptr::addr_of_mut!((*dict).dstorage).write(0x2000 as _);
+            let mut visited = Vec::new();
+            dict_object_custom_trace(raw as usize, &mut |slot| {
+                let value = (*slot).0;
+                if value != 0 {
+                    visited.push(value);
+                    (*slot).0 += 0x1000;
+                }
+            });
+            assert_eq!(visited, vec![0x1000, 0x2000]);
+            assert_eq!((*dict).ob_header.w_class as usize, 0x2000);
+            assert_eq!((*dict).dstorage as usize, 0x3000);
+            std::alloc::dealloc(raw, layout);
+        }
     }
 
     #[test]

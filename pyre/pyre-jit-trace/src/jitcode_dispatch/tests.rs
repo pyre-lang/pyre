@@ -39991,21 +39991,32 @@ fn dict_delitem_post_checked_resume_is_blackhole_runnable() {
 /// back onto the already-executed Python CALL.
 #[test]
 fn exception_landing_normalization_sections_are_blackhole_runnable() {
-    for (name, markers) in [
-        ("exc_cell_w_value", &[0, 13][..]),
-        ("to_exc_object", &[6, 19][..]),
-        ("copy_application_traceback_to_w", &[45, 64, 82, 96][..]),
+    for name in [
+        "exc_cell_w_value",
+        "to_exc_object",
+        "copy_application_traceback_to_w",
     ] {
         let jc = named_jitcode(name).expect("normalization helper JitCode");
         let index = jc.try_index().expect("normalization helper index");
         let live = crate::state::blackhole_control_opcodes().0 as u8;
-        for &marker in markers {
-            assert!(jc.can_decode_live_vars(marker, live), "{name}@{marker}");
-            assert!(
-                !super::inline_call::helper_resume_reaches_blocker(index, marker, None),
-                "{name}@{marker} must resume in its own numbered section"
-            );
+        // Root-helper inlining changes the byte offsets. Check the actual
+        // sections `convert_and_run_from_pyjitpl` can resume, not old PCs.
+        let mut markers = 0;
+        let mut pc = 0;
+        while pc < jc.code.len() {
+            let op = crate::jitcode_runtime::decode_op_at(&jc.code, pc)
+                .expect("normalization helper instruction");
+            if op.opname == "live" {
+                markers += 1;
+                assert!(jc.can_decode_live_vars(pc, live), "{name}@{pc}");
+                assert!(
+                    !super::inline_call::helper_resume_reaches_blocker(index, pc, None),
+                    "{name}@{pc} must resume in its own numbered section"
+                );
+            }
+            pc = op.next_pc;
         }
+        assert!(markers > 0, "{name} must have resumable sections");
     }
 }
 
