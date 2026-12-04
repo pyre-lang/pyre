@@ -23278,7 +23278,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_dead_weakref_returns_none_classdef() {
-        // upstream bookkeeper.py:300-302 — `x1 = x(); if x1 is None:
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — `x1 = x(); if x1 is None:
         // result = SomeWeakRef(None)`.
         use crate::flowspace::model::HostObject;
         let bk = bk();
@@ -23314,7 +23314,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_module_without_freeze_raises() {
-        // upstream bookkeeper.py:349 — a raw Module hits the final
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — a raw Module hits the final
         // `raise AnnotatorError("Don't know how to represent %r")`
         // fallthrough because `module.__class__.__module__ ==
         // '__builtin__'` and it lacks `_freeze_`.
@@ -23333,7 +23333,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_module_with_freeze_routes_to_some_pbc() {
-        // upstream bookkeeper.py:332-338 — any host with `_freeze_`
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — any host with `_freeze_`
         // routes through SomePBC([getdesc(x)]). Upstream first checks
         // `hasattr(x, '_freeze_')` then asserts `x._freeze_() is True`,
         // so the Rust port registers `_freeze_` as a NativeCallable
@@ -23357,7 +23357,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_user_class_instance_routes_to_some_instance() {
-        // upstream bookkeeper.py:339-345 — user-class instance
+        // upstream bookkeeper.py Bookkeeper.immutablevalue — user-class instance
         // (non-`_freeze_`, non-builtin class) routes to
         // `SomeInstance(getuniqueclassdef(x.__class__))` with the
         // instance recorded via `classdef.see_instance(x)`.
@@ -24018,7 +24018,7 @@ mod tests {
 
     #[test]
     fn immutablevalue_runs_cleanup_on_instance() {
-        // upstream bookkeeper.py:341-342:
+        // upstream bookkeeper.py Bookkeeper.immutablevalue:
         //     if hasattr(x, '_cleanup_'): x._cleanup_()
         // The Rust port invokes `_cleanup_` for side effects. We verify
         // the call happens via an AtomicBool (HostCallableFn requires
@@ -24175,7 +24175,7 @@ mod tests {
 
     #[test]
     fn getlistdef_caches_under_none_position() {
-        // upstream bookkeeper.py:180 indexes `self.listdefs[self.
+        // upstream bookkeeper.py Bookkeeper.getlistdef indexes `self.listdefs[self.
         // position_key]` — when position_key is `None`, both calls
         // land on the same dict entry. Rust port mirrors this by
         // using `Option<PositionKey>` as the cache key; two `getlist
