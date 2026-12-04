@@ -20462,17 +20462,12 @@ enum ParkedProtocolCont<'a> {
         w_class: pyre_object::PyObjectRef,
         class_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
         speculative_rewind: bool,
-        /// True when the parent opcode is the operator residual
-        /// (`residual_call` BINARY_OP). False when the parent is the
-        /// named `add`/`mul` helper `inline_call_*`. Both run
-        /// [`finish_user_binop_dunder_after_descent`]; the helper
-        /// passes `parked=None` so `_invoke_binop` continues in the
-        /// helper after dest-write.
-        handle_ni_in_cont: bool,
         rewind: Option<BinopRewindInlineGuard<'a>>,
         journal_mark: FbwEffectJournalMark,
         pre_fold_pos: majit_metainterp::recorder::TracePosition,
         pre_fold_virtualrefs: Vec<(OpRef, usize)>,
+        /// `dst` as of `pre_fold_pos`; every cut writes it back.
+        pre_fold_dst: OpRef,
         effects_before: usize,
         unjournaled_before: bool,
         last_arm: bool,
@@ -22210,6 +22205,7 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
     // Rewind point for the `NotImplemented` arm below.  Nothing above this
     // line records IR or touches the heap cache.
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let pre_fold_dst = ctx.registers_r.get(dst).expect("ref register in range");
     // `MetaInterp.virtualref_boxes` is state beside the history, not part of
     // `History.cut`.  This speculative descent can run
     // `opimpl_virtual_ref` before returning `NotImplemented`, so its rewind
@@ -22311,9 +22307,13 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
     let ConcreteValue::Ref(concrete_other) = arg_concretes[3] else {
         unreachable!("arg_concretes[3] is built as a Ref")
     };
+    let op_kind = pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag)
+        .expect("binop dunder has a BinaryOperator");
+    // Roots for the recursive NotImplemented arm below: the descent collects.
+    let other_pin = residual_call::owner_root_if_gc(concrete_other as usize);
+    let typ_other_pin = residual_call::owner_root_if_gc(w_typ_other as usize);
+    let class_pin = residual_call::owner_root_if_gc(w_class as usize);
     if subwalk_driver_is_active() {
-        let op_kind = pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag)
-            .expect("binop dunder has a BinaryOperator");
         park_protocol_cont::<Sym>(ParkedProtocolCont::Binop {
             park_pc: op.pc,
             dst,
@@ -22321,11 +22321,11 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
             w_class,
             class_pin: residual_call::owner_root_if_gc(w_class as usize),
             speculative_rewind,
-            handle_ni_in_cont: !op.opname.starts_with("inline_call_"),
             rewind: rewind_guard.take(),
             journal_mark,
             pre_fold_pos,
             pre_fold_virtualrefs: pre_fold_virtualrefs.clone(),
+            pre_fold_dst,
             effects_before,
             unjournaled_before,
             last_arm: last_arm.is_some(),
@@ -22404,10 +22404,25 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
             other
         }
     };
+    // `_call_binop_impl` continues here after a forward NotImplemented.  A
+    // reflected arm (reflected-first or last) has no further arm to record and
+    // hands the operator to the residual.
+    let parked = receiver_is_lhs.then_some(BinopParkedNi {
+        code,
+        op_kind,
+        op_tag,
+        receiver,
+        other,
+        concrete_other,
+        w_typ_other,
+        other_pin,
+        typ_other_pin,
+        class_pin,
+    });
     finish_user_binop_dunder_after_descent(
         ctx,
         op,
-        None,
+        parked,
         dst,
         dunder,
         w_class,
@@ -22416,6 +22431,7 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
         journal_mark,
         pre_fold_pos,
         pre_fold_virtualrefs,
+        pre_fold_dst,
         effects_before,
         unjournaled_before,
         last_arm.is_some(),
@@ -27328,10 +27344,10 @@ fn note_callee_inline_subwalk_start(
     )
 }
 
-/// Parked BINARY_OP NotImplemented arm: invoke `__r*__` in the cont
-/// (`descroperation.py` `_call_binop_impl` second `_invoke_binop`).
+/// `descroperation.py` `_call_binop_impl` after the forward `_invoke_binop`
+/// answered NotImplemented: guard it (`_check_notimplemented`) and invoke
+/// `__r*__` as the reflected `_invoke_binop`.
 struct BinopParkedNi<'a> {
-    handle_ni_in_cont: bool,
     code: &'a [u8],
     op_kind: pyre_interpreter::bytecode::BinaryOperator,
     op_tag: i64,
@@ -27339,7 +27355,13 @@ struct BinopParkedNi<'a> {
     other: OpRef,
     concrete_other: pyre_object::PyObjectRef,
     w_typ_other: pyre_object::PyObjectRef,
-    receiver_is_lhs: bool,
+    /// Roots for the raw copies above and for the forward dunder's class:
+    /// the descent and the NotImplemented guard collect, so the reflected
+    /// call reads the live addresses through these (`framework.py`
+    /// `gct_fv_gc_malloc`).
+    other_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    typ_other_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    class_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
 }
 
 /// `descroperation.py` `_check_notimplemented` after `_invoke_binop`.
@@ -27367,6 +27389,19 @@ fn emit_binop_not_implemented_guard<Sym: WalkSym>(
     walker_emit_guard_with_snapshot(ctx, pc, guard, &[is_ni])
 }
 
+/// A cut back to `pre_fold_pos` drops the forward dunder's result box, but
+/// `dst` still names it; the replayed operator and any snapshot taken before
+/// it would encode a dead box.  Write back the box `dst` held at the cut point.
+fn restore_binop_dst<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pc: usize,
+    dst: usize,
+    pre_fold_dst: OpRef,
+) -> Result<(), DispatchError> {
+    let concrete = concrete_from_recorded_opref(ctx, pre_fold_dst);
+    super::write_ref_reg(ctx, pc, dst, pre_fold_dst, concrete)
+}
+
 /// Post-descent of [`try_walker_inline_user_binop_dunder`]: refuse / decline /
 /// NotImplemented. Recursive and parked pop share this body.
 fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
@@ -27381,6 +27416,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
     journal_mark: FbwEffectJournalMark,
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     pre_fold_virtualrefs: Vec<(OpRef, usize)>,
+    pre_fold_dst: OpRef,
     effects_before: usize,
     unjournaled_before: bool,
     last_arm: bool,
@@ -27396,6 +27432,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
     if matches!(descent, Err(DispatchError::BinopRewindCommitRefused { .. })) {
         fbw_effect_journal_rollback_since(journal_mark);
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+        restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
         ctx.trace_ctx
             .restore_virtualref_boxes(pre_fold_virtualrefs.clone());
         // A nested refuse belongs to the enclosing rewind region.
@@ -27425,6 +27462,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
             }
             fbw_effect_journal_rollback_since(journal_mark);
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+            restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
             ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
             if fbw_inline_diag_enabled() {
                 eprintln!(
@@ -27439,6 +27477,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
         fbw_effect_journal_rollback_since(journal_mark);
         if last_arm {
             cut_declined_subwalk(ctx, pre_fold_pos);
+            restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
         }
         if fbw_inline_diag_enabled() {
             eprintln!(
@@ -27465,44 +27504,49 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                 );
             }
             if let Some(parked) = parked {
-                if parked.handle_ni_in_cont && parked.receiver_is_lhs {
-                    let Some(concrete_lhs) = walker_concrete_ref_object(ctx, parked.receiver)
-                    else {
-                        return Err(DispatchError::callee_inline_unsupported(op.pc));
-                    };
-                    // Settled last arm of `_call_binop_impl`: the forward
-                    // `_invoke_binop` produced NotImplemented, so `__r*__`
-                    // is a real `get_and_call_function` (`perform_call`).
-                    // Guard the live NI box (`_check_notimplemented`) before
-                    // the reflected arm; fail keeps this box as the operator
-                    // result.
-                    emit_binop_not_implemented_guard(ctx, op.pc, result, OpCode::GuardTrue)?;
-                    return match try_walker_inline_user_binop_reflected(
-                        ctx,
-                        op,
-                        parked.code,
-                        parked.op_kind,
-                        parked.op_tag,
-                        dunder,
-                        None,
-                        dst,
-                        parked.receiver,
-                        concrete_lhs,
-                        w_class,
-                        parked.other,
-                        parked.concrete_other,
-                        parked.w_typ_other,
-                        false,
-                    ) {
-                        Ok(None) => Err(DispatchError::callee_inline_unsupported(op.pc)),
-                        other => other,
-                    };
+                // Settled last arm of `_call_binop_impl`: the forward
+                // `_invoke_binop` produced NotImplemented, so `__r*__`
+                // is a real `get_and_call_function` (`perform_call`).
+                // Guard the live NI box (`_check_notimplemented`) before
+                // the reflected arm; fail keeps this box as the operator
+                // result.
+                emit_binop_not_implemented_guard(ctx, op.pc, result, OpCode::GuardTrue)?;
+                // The guard's snapshot capture collects: read every operand
+                // after it, from its root.
+                let reflected = match walker_concrete_ref_object(ctx, parked.receiver) {
+                    Some(concrete_lhs) => {
+                        let w_class = pinned_obj(&parked.class_pin, w_class);
+                        let concrete_other = pinned_obj(&parked.other_pin, parked.concrete_other);
+                        let w_typ_other = pinned_obj(&parked.typ_other_pin, parked.w_typ_other);
+                        try_walker_inline_user_binop_reflected(
+                            ctx,
+                            op,
+                            parked.code,
+                            parked.op_kind,
+                            parked.op_tag,
+                            dunder,
+                            None,
+                            dst,
+                            parked.receiver,
+                            concrete_lhs,
+                            w_class,
+                            parked.other,
+                            concrete_other,
+                            w_typ_other,
+                            false,
+                        )
+                    }
+                    None => Ok(None),
+                };
+                match reflected {
+                    // `__r*__` is not inlinable here: the residual below runs the
+                    // whole operator, and its cut drops this guard too.
+                    Ok(None) => {}
+                    other => return other,
                 }
-                if !parked.handle_ni_in_cont {
-                    return Ok(Some(inlined));
-                }
-                return Err(DispatchError::callee_inline_unsupported(op.pc));
             }
+            // A reflected arm (`parked` is None), or a forward arm whose `__r*__`
+            // could not be inlined: hand the operator to the residual.
             // Hand the result back to the full binary protocol.  Cutting the
             // recorded descent away and letting the ordinary residual run
             // applies the dunder exactly once -- but only while this walk has
@@ -27521,6 +27565,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
             {
                 fbw_effect_journal_rollback_since(journal_mark);
                 ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+                restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
                 ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
                 return Ok(None);
             }
@@ -27695,11 +27740,11 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             w_class,
             class_pin,
             speculative_rewind,
-            handle_ni_in_cont,
             rewind,
             journal_mark,
             pre_fold_pos,
             pre_fold_virtualrefs,
+            pre_fold_dst,
             effects_before,
             unjournaled_before,
             last_arm,
@@ -27717,8 +27762,7 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             let w_class = pinned_obj(&class_pin, w_class);
             let concrete_other = pinned_obj(&other_pin, concrete_other);
             let w_typ_other = pinned_obj(&typ_other_pin, w_typ_other);
-            let parked = handle_ni_in_cont.then_some(BinopParkedNi {
-                handle_ni_in_cont,
+            let parked = receiver_is_lhs.then_some(BinopParkedNi {
                 code,
                 op_kind,
                 op_tag,
@@ -27726,7 +27770,9 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
                 other,
                 concrete_other,
                 w_typ_other,
-                receiver_is_lhs,
+                other_pin,
+                typ_other_pin,
+                class_pin,
             });
             finish_user_binop_dunder_after_descent(
                 ctx,
@@ -27740,6 +27786,7 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
                 journal_mark,
                 pre_fold_pos,
                 pre_fold_virtualrefs,
+                pre_fold_dst,
                 effects_before,
                 unjournaled_before,
                 last_arm,
@@ -28309,7 +28356,6 @@ mod subwalk_checkpoint_tests {
             w_class: std::ptr::null_mut(),
             class_pin: None,
             speculative_rewind: false,
-            handle_ni_in_cont: true,
             rewind: None,
             journal_mark: fbw_effect_journal_mark(),
             pre_fold_pos: majit_metainterp::recorder::TracePosition {
@@ -28321,6 +28367,7 @@ mod subwalk_checkpoint_tests {
                 _box_id: 0,
             },
             pre_fold_virtualrefs: Vec::new(),
+            pre_fold_dst: OpRef::NONE,
             effects_before: 0,
             unjournaled_before: false,
             last_arm: false,
