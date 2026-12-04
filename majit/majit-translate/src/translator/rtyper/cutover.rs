@@ -58,7 +58,7 @@ use crate::flowspace::model::{
     GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, SpaceOperation, Variable,
 };
 use crate::flowspace::pygraph::PyGraph;
-use crate::model::{FunctionGraph as LegacyGraph, OpKind};
+use crate::model::{FunctionGraph as LegacyGraph, OpKind, ValueType};
 use crate::translator::backendopt::inline::collect_called_graphs;
 use crate::translator::rtyper::call_registry::{
     CallRegistry, FunctionEntry, FunctionPathKey, GraphStoreTdcCut, SubjectTdcPlan,
@@ -1181,38 +1181,63 @@ fn leftover_graph_memo_callees<'a>(
     })
 }
 
-/// Startblock `Ref` leftover seed that is not the unique interned
-/// freeze PBC (`bookkeeper.py` `immutablevalue` / `annlowlevel.py`
-/// `MixLevelHelperAnnotator`). Leftover MixLevel of that input as a
-/// generic SomeInstance unions with a memo PREBUILT
-/// (`specialize.py` `all_values`).
-fn leftover_startblock_has_generic_instance(
-    graph: &LegacyGraph,
-    bookkeeper: &std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>,
-) -> bool {
+/// An unsupplied reference input is generic even when its class is frozen.
+/// `specialize.py all_values` requires an actual class or frozen PBC.
+fn leftover_startblock_has_generic_instance(graph: &LegacyGraph) -> bool {
     let Some(start) = graph.blocks.iter().find(|b| b.id == graph.startblock) else {
         return false;
     };
     start.operations.iter().any(|op| {
+        if !matches!(
+            &op.kind,
+            OpKind::Input {
+                ty: ValueType::Ref(_),
+                ..
+            }
+        ) {
+            return false;
+        }
+        !op.result.as_ref().is_some_and(|var| {
+            matches!(
+                var.annotation.borrow().as_deref(),
+                Some(crate::annotator::model::SomeValue::PBC(_))
+            )
+        })
+    })
+}
+
+/// `FunctionDesc.pycall` supplies actual caller annotations, while
+/// `MixLevelHelperAnnotator.getgraph` takes explicit helper inputs. An
+/// uncalled frozen-class formal has neither: do not invent an entry point
+/// that binds its shared cachedgraph(None) before a constant caller arrives.
+fn leftover_has_unsupplied_frozen_input(
+    graph: &LegacyGraph,
+    bookkeeper: &Rc<crate::annotator::bookkeeper::Bookkeeper>,
+) -> bool {
+    let start = graph.block(graph.startblock);
+    start.operations.iter().any(|op| {
         let OpKind::Input {
-            ty: crate::model::ValueType::Ref(ref_root),
+            ty: ValueType::Ref(ref_root),
             class_root,
             ..
         } = &op.kind
         else {
             return false;
         };
+        if op
+            .result
+            .as_ref()
+            .is_some_and(|var| var.annotation.borrow().is_some())
+        {
+            return false;
+        }
         let Some(root) = class_root.as_deref().or(ref_root.as_deref()) else {
-            return true;
+            return false;
         };
-        let Ok(cd) = bookkeeper.getuniqueclassdef_for_struct_root(root) else {
-            return true;
-        };
-        // Freeze leftover MixLevel unique-interns the PBC on drive
-        // (`interned_prebuilt_union`). A non-freeze `Ref` leftover
-        // seed is a generic SomeInstance and unions with a memo
-        // PREBUILT (`specialize.py` `all_values`).
-        !bookkeeper.classdef_is_freeze(&cd)
+        let (root, _) = crate::annotator::bookkeeper::peel_ref_instance_root(root);
+        bookkeeper
+            .classdef_for_known_struct_root(&root)
+            .is_some_and(|classdef| bookkeeper.classdef_is_freeze(&classdef))
     })
 }
 
@@ -1235,11 +1260,9 @@ fn leftover_would_poison_memo(
         .get_built(path)
         .or_else(|| function_graphs.funcobj_header(path))
         .is_some_and(|graph| {
-            // Cheap startblock shape first: freeze leftover MixLevel of
-            // a memo wrapper is not poison (`interned_prebuilt_union`),
-            // so skip the two-hop `leftover_graph_calls_memo` walk.
+            // Check input provenance before the two-hop memo call walk.
             (leftover_startblock_has_int_input(&graph)
-                || leftover_startblock_has_generic_instance(&graph, call_registry.bookkeeper()))
+                || leftover_startblock_has_generic_instance(&graph))
                 && leftover_graph_calls_memo(&graph, function_graphs, Some(call_registry))
         })
 }
@@ -9053,7 +9076,9 @@ fn run_two_phase_prepass_inner(
             if annotated {
                 annotated_now.push(i);
             } else if !*leftover_poison_memo[i].get_or_insert_with(|| {
-                leftover_would_poison_memo(path, function_graphs, call_registry)
+                function_graphs.get(path).is_some_and(|graph| {
+                    leftover_has_unsupplied_frozen_input(&graph, call_registry.bookkeeper())
+                }) || leftover_would_poison_memo(path, function_graphs, call_registry)
             }) {
                 remaining.push(i);
             }
@@ -11101,6 +11126,48 @@ fn stamp_startblock_input_twins(
     }
 }
 
+/// Preserve supplied frozen formal inputs across the baseline boundary
+/// (`annrpython.py RPythonAnnotator.build_types`). Other inputs retain the
+/// legacy graph's source representation, which may precede pointer lowering.
+/// The legacy walker still computes every operation result independently.
+fn seed_baseline_formal_annotations(legacy: &LegacyGraph, value_to_var: &LegacyToTyped) {
+    let start = legacy.block(legacy.startblock);
+    for (index, op) in start
+        .operations
+        .iter()
+        .filter(|op| matches!(op.kind, OpKind::Input { .. }))
+        .enumerate()
+    {
+        if !matches!(
+            &op.kind,
+            OpKind::Input {
+                ty: ValueType::Ref(_),
+                ..
+            }
+        ) {
+            continue;
+        }
+        let formal = start.inputargs.get(index);
+        let twin = formal
+            .and_then(|var| value_to_var.get(var))
+            .or_else(|| op.result.as_ref().and_then(|var| value_to_var.get(var)));
+        let Some(annotation) = twin.and_then(|var| var.annotation.borrow().clone()) else {
+            continue;
+        };
+        if !matches!(annotation.as_ref(), crate::annotator::model::SomeValue::PBC(pbc)
+            if !pbc.descriptions.is_empty() && pbc.descriptions.values().all(|desc| matches!(desc, crate::annotator::description::DescEntry::Frozen(_))))
+        {
+            continue;
+        }
+        if let Some(formal) = formal {
+            *formal.annotation.borrow_mut() = Some(annotation.clone());
+        }
+        if let Some(dest) = &op.result {
+            *dest.annotation.borrow_mut() = Some(annotation);
+        }
+    }
+}
+
 /// Apply projection repairs in dependency order.
 ///
 /// `same_as` results can feed phis and phi inputs can feed `same_as`.
@@ -11364,6 +11431,7 @@ pub(crate) fn dual_gate_outcome_from_cache(
     // pattern): the real path is trusted only when it agrees with the proven
     // legacy walker at `ConcreteType` granularity.
     let _annotation_guard = LegacyAnnotationGuard::snapshot(legacy);
+    seed_baseline_formal_annotations(legacy, &value_to_var);
     let baseline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         super::legacy_annotator::annotate_with_bookkeeper(legacy, Some(call_registry.bookkeeper()));
         super::legacy_resolve::resolve_types(
@@ -11445,6 +11513,94 @@ mod tests {
     use crate::model::{Block, BlockId, CallTarget, LinkArg, ValueType};
     use crate::translator::rtyper::legacy_annotator::setbinding;
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    #[test]
+    fn frozen_leftovers_wait_for_supplied_inputs_independently_of_prebuilt_count() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::{SomeInstance, SomeValue};
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenLeftover");
+        bk.set_freeze_classes(HashMap::from([("FrozenLeftover".into(), true)]));
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert("FrozenLeftover".into(), Vec::<(String, String)>::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let classdef = bk.getuniqueclassdef(&class).unwrap();
+        let mut graph = LegacyGraph::new("frozen_leftover");
+        let var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "owner".into(),
+                    ty: ValueType::Ref(Some("*const FrozenLeftover".into())),
+                    class_root: Some("*const FrozenLeftover".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, var.clone());
+        graph.set_return(graph.startblock, Some(var.clone()));
+        let mut supplied = None;
+        for count in 0..=2 {
+            if count > 0 {
+                supplied = Some(
+                    bk.intern_prebuilt_instance(0x4000 + count * 0x100, &classdef)
+                        .unwrap(),
+                );
+            }
+            assert!(leftover_has_unsupplied_frozen_input(&graph, &bk));
+            assert!(leftover_startblock_has_generic_instance(&graph));
+        }
+        // Explicit runtime helper inputs remain instances, even for a frozen class.
+        *var.annotation.borrow_mut() = Some(Rc::new(SomeValue::Instance(SomeInstance::new(
+            Some(classdef),
+            false,
+            Default::default(),
+        ))));
+        assert!(!leftover_has_unsupplied_frozen_input(&graph, &bk));
+        assert!(leftover_startblock_has_generic_instance(&graph));
+        *var.annotation.borrow_mut() = None;
+        let twin = Variable::new();
+        *twin.annotation.borrow_mut() = Some(Rc::new(supplied.unwrap()));
+        let mapping = HashMap::from([(var.clone(), twin)]);
+        {
+            let _guard = LegacyAnnotationGuard::snapshot(&graph);
+            seed_baseline_formal_annotations(&graph, &mapping);
+            assert!(!leftover_has_unsupplied_frozen_input(&graph, &bk));
+            assert!(!leftover_startblock_has_generic_instance(&graph));
+            super::super::legacy_annotator::annotate_with_bookkeeper(&graph, Some(&bk));
+            super::super::legacy_resolve::resolve_types(&graph, &Default::default());
+            assert_eq!(
+                crate::model::FunctionGraph::concretetype_of(&var),
+                crate::model::ConcreteType::Void
+            );
+        }
+        assert!(
+            var.annotation.borrow().is_none(),
+            "baseline input bindings are scoped"
+        );
+        // Lowered pointer inputs need the legacy source representation;
+        // sharing frozen argument provenance must not overwrite those slots.
+        let frozen = mapping[&var].annotation.borrow().clone();
+        *mapping[&var].annotation.borrow_mut() = Some(Rc::new(
+            crate::translator::rtyper::llannotation::lltype_to_annotation(
+                crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+            ),
+        ));
+        seed_baseline_formal_annotations(&graph, &mapping);
+        assert!(var.annotation.borrow().is_none());
+        // Function words remain in the integer bank, regardless of the
+        // specialized callee's PBC representation.
+        if let OpKind::Input { ty, .. } = &mut graph.block_mut(graph.startblock).operations[0].kind
+        {
+            *ty = ValueType::Int;
+        }
+        *mapping[&var].annotation.borrow_mut() = frozen;
+        seed_baseline_formal_annotations(&graph, &mapping);
+        assert!(var.annotation.borrow().is_none());
+    }
 
     #[test]
     fn unistr_unichar_constant_is_const_int_not_interned_str() {
