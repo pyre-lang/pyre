@@ -70,7 +70,7 @@ use crate::annotator::description::{AnnSignature, FunctionDesc, copy_or_mint_uni
 use crate::annotator::model::{SomeInstance, SomeValue};
 use crate::annotator::signature::{ParamType, TypeMarker};
 use crate::flowspace::argument::Signature;
-use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostObject};
+use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCall, HostObject};
 use crate::flowspace::pygraph::PyGraph;
 use crate::parse::{CallPath, GraphSpecialization};
 
@@ -655,6 +655,11 @@ pub struct CallRegistry {
     /// and `simple_call` of the loaded slot goes through `SomePBC.call` /
     /// `FunctionDesc.pycall`.
     fnptr_field_families: RefCell<Vec<(String, String, Vec<CallPath>)>>,
+    /// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
+    /// Attached only to the funcobj identities supplied by the driver, when
+    /// the source callable has no evaluator of its own (`specialize.py` `memo`
+    /// calls the selected funcobj, not any function sharing its memo policy).
+    memo_host_call: RefCell<Option<(Vec<FunctionPathKey>, HostCall)>>,
 }
 
 /// [`CallRegistry::set_getdesc`]'s callback: the entry for a path the
@@ -672,7 +677,13 @@ impl CallRegistry {
             session: RefCell::new(None),
             getdesc: RefCell::new(None),
             fnptr_field_families: RefCell::new(Vec::new()),
+            memo_host_call: RefCell::new(None),
         }
+    }
+
+    /// Driver `specialize:memo` evaluator (`GraphFunc.host_call`).
+    pub fn set_memo_host_call(&self, keys: Vec<FunctionPathKey>, hook: Option<HostCall>) {
+        *self.memo_host_call.borrow_mut() = hook.map(|hook| (keys, hook));
     }
 
     /// Describe a function object the registry has no entry for through
@@ -1732,6 +1743,21 @@ impl CallRegistry {
                 .record_funcobj_key(key.shared_path());
             return existing;
         }
+        let mut graph_func = graph_func;
+        if graph_func.host_call.is_none()
+            && graph_func.annspecialcase.as_deref() == Some("specialize:memo")
+        {
+            if let Some((keys, hook)) = self.memo_host_call.borrow().as_ref()
+                && keys.iter().any(|identity| {
+                    crate::local_crates::call_registry_funcobj_spellings_eq(
+                        key.segments(),
+                        identity.segments(),
+                    )
+                })
+            {
+                graph_func.host_call = Some(hook.clone());
+            }
+        }
         let host_object = HostObject::new_user_function(graph_func);
         let exception_object_result = is_exception_object_materializer(&key);
         let desc = self
@@ -2644,6 +2670,155 @@ mod tests {
             err.to_string().contains("no host_call hook registered"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn get_or_register_with_func_does_not_attach_driver_hook_to_other_memo() {
+        use crate::flowspace::model::HostCall;
+        use std::sync::Arc;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        registry.set_memo_host_call(
+            vec![FunctionPathKey::from_segments([
+                "cache",
+                "Cache",
+                "getorbuild",
+            ])],
+            Some(HostCall(Arc::new(|args| {
+                assert!(args.is_empty());
+                Ok(ConstValue::Int(42))
+            }))),
+        );
+        let mut func = GraphFunc::new(
+            "getorbuild",
+            Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
+        );
+        func.annspecialcase = Some("specialize:memo".into());
+        let target = registry.get_or_register_with_func(
+            FunctionPathKey::from_segments(["cache", "Cache", "getorbuild"]),
+            signature(&[]),
+            func,
+        );
+        assert!(
+            target
+                .host_object
+                .user_function()
+                .unwrap()
+                .host_call
+                .is_some()
+        );
+        let mut func = GraphFunc::new(
+            "getorbuild",
+            Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
+        );
+        func.annspecialcase = Some("specialize:memo".into());
+        let entry = registry.get_or_register_with_func(
+            FunctionPathKey::from_segments(["other_owner", "Cache", "getorbuild"]),
+            signature(&[]),
+            func,
+        );
+        assert!(entry.function_desc.borrow().is_memo());
+        assert!(
+            entry
+                .host_object
+                .user_function()
+                .unwrap()
+                .host_call
+                .is_none(),
+            "a different funcobj must not inherit the cache evaluator, even with the same display name"
+        );
+        let err = entry
+            .function_desc
+            .borrow()
+            .specialize(&mut Vec::new(), None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no host_call hook registered"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn get_or_register_with_func_keeps_existing_memo_host_call() {
+        use crate::annotator::description::SpecializeResult;
+        use crate::flowspace::model::HostCall;
+        use std::sync::Arc;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        registry.set_memo_host_call(
+            vec![FunctionPathKey::from_segments([
+                "cache",
+                "Cache",
+                "owned_memo",
+            ])],
+            Some(HostCall(Arc::new(|_| Ok(ConstValue::Int(1))))),
+        );
+        let mut func = GraphFunc::new(
+            "getorbuild",
+            Constant::new(ConstValue::Dict(std::sync::Arc::new(IndexMap::new()))),
+        );
+        func.annspecialcase = Some("specialize:memo".into());
+        func.host_call = Some(HostCall(Arc::new(|_| Ok(ConstValue::Int(7)))));
+        let entry = registry.get_or_register_with_func(
+            FunctionPathKey::from_segments(["cache", "Cache", "owned_memo"]),
+            signature(&[]),
+            func,
+        );
+        let SpecializeResult::Annotation(value) = entry
+            .function_desc
+            .borrow()
+            .specialize(&mut Vec::new(), None)
+            .unwrap()
+        else {
+            panic!("memo annotation expected")
+        };
+        assert!(
+            matches!(value.const_(), Some(ConstValue::Int(7))),
+            "an already-set GraphFunc.host_call wins over the driver hook"
+        );
+    }
+
+    #[test]
+    fn driver_memo_hook_attaches_only_to_supplied_funcobj_identity() {
+        use crate::flowspace::model::HostCall;
+        use std::sync::Arc;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        registry.set_memo_host_call(
+            vec![FunctionPathKey::from_segments(["driver", "A"])],
+            Some(HostCall(Arc::new(|_| Ok(ConstValue::Int(42))))),
+        );
+        let make_func = || {
+            let mut func = GraphFunc::new(
+                "same_display_name",
+                Constant::new(ConstValue::Dict(Default::default())),
+            );
+            func.annspecialcase = Some("specialize:memo".into());
+            func
+        };
+        // `record_funcobj_key` treats a leading `crate` as the same identity.
+        let a = registry.get_or_register_with_func(
+            FunctionPathKey::from_segments(["crate", "driver", "A"]),
+            signature(&[]),
+            make_func(),
+        );
+        let b = registry.get_or_register_with_func(
+            FunctionPathKey::from_segments(["driver", "B"]),
+            signature(&[]),
+            make_func(),
+        );
+        let hook = a
+            .host_object
+            .user_function()
+            .unwrap()
+            .host_call
+            .as_ref()
+            .expect("A's evaluator");
+        assert_eq!((hook.0)(&[]).unwrap(), ConstValue::Int(42));
+        assert!(b.host_object.user_function().unwrap().host_call.is_none());
     }
 
     #[test]

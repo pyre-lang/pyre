@@ -261,6 +261,79 @@ fn forward_engine_env_aliases() {
     }
 }
 
+/// Driver `specialize:memo` evaluator (`specialize.py memo` `func(*args)`).
+/// Decodes the receiver cache PBC and its positional constant
+/// `SpaceCacheClass` key and returns the live inner strategy as a
+/// `HostObject` whose identity `bookkeeper.py Bookkeeper.immutablevalue`
+/// keeps stable. Isolated receivers have no PREBUILT live address and
+/// are refused.
+fn specialize_memo_host_call() -> majit_translate::flowspace::model::HostCall {
+    use majit_translate::flowspace::model::{
+        ConstValue, HostCall, HostGetAttrError, HostObject, NativeInstanceDict,
+    };
+    use pyre_interpreter::SpaceCacheClass;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    struct LiveRef {
+        addr: i64,
+    }
+    impl NativeInstanceDict for LiveRef {
+        fn get(&self, _name: &str) -> Result<ConstValue, HostGetAttrError> {
+            Err(HostGetAttrError::Missing)
+        }
+        fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
+            Ok(Vec::new())
+        }
+        fn live_addr(&self) -> Option<i64> {
+            Some(self.addr)
+        }
+    }
+
+    let space = pyre_interpreter::object_space();
+    // `specialize.py` `memo` executes func(*args). Retain the actual owner
+    // alongside its cache identity: an unknown receiver has no owner to call.
+    // Isolated spaces are not registered by this build-time importer.
+    let owners = [(space.fromcache_cache_addr(), space)];
+    let intern = Mutex::new(HashMap::<i64, HostObject>::new());
+    let classes = Mutex::new(HashMap::<String, HostObject>::new());
+
+    HostCall(Arc::new(move |args: &[ConstValue]| {
+        let receiver = args.first().and_then(|arg| match arg {
+            ConstValue::HostObject(host) => host.live_ref_addr(),
+            _ => None,
+        });
+        let space = owners
+            .iter()
+            .find_map(|(addr, owner)| (Some(*addr) == receiver).then_some(*owner))
+            .ok_or_else(|| "specialize:memo host_call: unsupported cache receiver".to_string())?;
+        let key = args.get(1).and_then(|arg| match arg {
+            ConstValue::Int(n) => SpaceCacheClass::from_discriminant(*n),
+            _ => None,
+        });
+        let Some(key) = key else {
+            return Err("specialize:memo host_call: no fromcache key".to_string());
+        };
+        let inst = space.fromcache(key);
+        let addr = inst.live_addr();
+        let qualname = key.jit_ref_name();
+        let mut intern = intern.lock().expect("memo intern");
+        if let Some(existing) = intern.get(&addr) {
+            return Ok(ConstValue::HostObject(existing.clone()));
+        }
+        let class = {
+            let mut classes = classes.lock().expect("memo classes");
+            classes
+                .entry(qualname.to_string())
+                .or_insert_with(|| HostObject::new_class(qualname, Vec::new()))
+                .clone()
+        };
+        let host = HostObject::new_native_instance(class, Arc::new(LiveRef { addr }));
+        intern.insert(addr, host.clone());
+        Ok(ConstValue::HostObject(host))
+    }))
+}
+
 /// Entry of the real build: the translation prepass over the LLBC set.
 ///
 /// `build.rs` dispatches here only when the `prepass` feature is on and the
@@ -1653,6 +1726,14 @@ fn real_main() {
     let static_pytype_by_struct = pyre_interpreter::pyre_class_pytype_by_struct_addrs();
     let static_ref_addrs = pyre_interpreter::jit_static_ref_addrs();
     let static_int_values = pyre_interpreter::jit_static_int_values();
+    let memo_host_call = specialize_memo_host_call();
+    // This driver evaluator implements exactly Cache.getorbuild. The
+    // frontend records its method-owner key and its FunDecl impl key as
+    // aliases of that funcobj; the translator receives both identities.
+    let memo_host_call_keys = vec![
+        majit_translate::CallPath::from_segments(["cache", "Cache", "getorbuild"]),
+        majit_translate::CallPath::from_segments(["cache", "<Impl>", "getorbuild"]),
+    ];
     let static_addrs = majit_translate::HostStaticAddrs {
         pytypes: &static_pytype_addrs,
         pytypes_by_struct: &static_pytype_by_struct,
@@ -1663,6 +1744,8 @@ fn real_main() {
         // assignment the lowering already reaches, so it declares no store
         // boundary.
         scalar_field_stores: &[],
+        memo_host_call: Some(&memo_host_call),
+        memo_host_call_keys: &memo_host_call_keys,
     };
     // Per-source crate-stripped module paths — the analyzer-side
     // metadata (`front::mir`) records
