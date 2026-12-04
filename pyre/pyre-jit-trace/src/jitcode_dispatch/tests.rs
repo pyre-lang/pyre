@@ -12403,6 +12403,65 @@ fn walker_pin_type_version_tag_records_quasiimmut_from_mutate_descr() {
 }
 
 #[test]
+fn namespace_cell_lookup_survives_value_forwarding_during_version_pin() {
+    use crate::state::ConcreteValue;
+
+    thread_local! {
+        static FORWARD: std::cell::Cell<Option<(usize, usize, usize)>> = const {
+            std::cell::Cell::new(None)
+        };
+    }
+    fn forward_value() {
+        let Some((ns, old, new)) = FORWARD.with(|plan| plan.take()) else {
+            return;
+        };
+        rewrite_const_ptr(old, new);
+        majit_gc::shadow_stack::walk_roots(|value| {
+            if value.0 == old {
+                value.0 = new;
+            }
+        });
+        unsafe {
+            pyre_object::dictmultiobject::w_module_dict_walk_gc_cells(
+                ns as pyre_object::PyObjectRef,
+                &mut |value| {
+                    if *value as usize == old {
+                        *value = new as pyre_object::PyObjectRef;
+                    }
+                },
+            );
+        }
+    }
+
+    let _hooks = WalkerQmutHookGuard::install();
+    let ns = pyre_object::w_module_dict_new();
+    let old = pyre_object::w_int_new(184860000);
+    let new = pyre_object::w_int_new(184860000);
+    let _restore = [
+        RestoreConstPtr::intern(ns as usize),
+        RestoreConstPtr::intern(old as usize),
+        RestoreConstPtr::intern(new as usize),
+    ];
+    unsafe { pyre_object::dictmultiobject::w_module_dict_setitem_str(ns, "N", old) };
+    let slot = crate::state::module_dict_cell_slot_direct(ns, "N").expect("global slot");
+    FORWARD.with(|plan| plan.set(Some((ns as usize, old as usize, new as usize))));
+    super::later_collect_hook::set_after_pin(Some(forward_value));
+    let _clear_hook = super::later_collect_hook::ClearOnDrop;
+
+    let mut tc = fresh_trace_ctx();
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+        pin_namespace_cell(wc, 0, ns, slot, old, false, true).expect("global lookup")
+    });
+    assert!(
+        folded.is_some(),
+        "a GC move must not be mistaken for a globals mutation"
+    );
+    assert_eq!(tc.const_value(folded.unwrap()), Some(new as i64));
+}
+
+#[test]
 fn walker_pin_namespace_version_records_quasiimmut_from_mutate_descr() {
     // `celldict.py ModuleDictStrategy._immutable_fields_ = ["version?"]`.
     // `walker_pin_namespace_version` must pass `mutate_version` so
