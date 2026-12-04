@@ -13475,7 +13475,7 @@ mod tests {
             Ok(Some(_)) => panic!("unpaired ctor must not erase the push"),
             Ok(None) | Err(_) => {}
         }
-        let kept = erase_or_keep(ctor, ctor_body, &llbc);
+        let kept = erase_or_keep(ctor, ctor_body, &llbc, &|_| false);
         let paths = raw_stack_paths(&kept, &llbc);
         assert!(
             paths.iter().any(|p| p.ends_with("shadow_stack::push")),

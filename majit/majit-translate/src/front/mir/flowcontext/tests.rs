@@ -15113,6 +15113,7 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
     let mut dont_look_inside = std::collections::HashSet::new();
     dont_look_inside.insert("residual_gcref_slot".to_string());
+    let specialize_memo = std::collections::HashSet::new();
     let subject: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {"arg_count": 0, "locals": []},
@@ -15130,6 +15131,7 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
         &[],
         None,
         &dont_look_inside,
+        &specialize_memo,
         &tombstoned_leaves,
         &gc_struct_ids,
         super::no_immutable_fields(),

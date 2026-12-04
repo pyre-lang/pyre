@@ -96,9 +96,11 @@ fn public_target(
 }
 
 fn generate(targets: &[SymbolicFnaddrTarget]) -> (String, String) {
+    static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
-        "fnaddr-manifest-{}-{}",
+        "fnaddr-manifest-shapes-{}-{}-{}",
         std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -149,13 +151,11 @@ fn pyerror_refs_borrow_reconstructed_handles_alongside_word_slices() {
         TyShape::Unit,
     );
     let (generated, summary) = generate(&[target]);
-    assert!(generated.contains(
-        "&::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a0)"
-    ));
+    assert!(generated.contains("&::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a0)"));
     assert!(generated.contains("&__gcarray_1[..]"));
-    assert!(generated.contains(
-        "&mut ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a2)"
-    ));
+    assert!(
+        generated.contains("&mut ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a2)")
+    );
     assert!(summary.contains("1 emitted, 0 skipped"));
 }
 

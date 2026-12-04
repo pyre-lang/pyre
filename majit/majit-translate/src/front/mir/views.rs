@@ -1339,7 +1339,7 @@ impl<'a> Lowering<'a> {
         place: &Place,
     ) -> Result<Option<(Variable, Variable)>, LowerError> {
         let bb_id = self.emit_bb(mir_bb);
-        let data = self.resolve_place_as(mir_bb, place.clone(), true, true)?;
+        let data = self.resolve_place_as(mir_bb, place.clone(), true, true, true)?;
         let (base, mut field, pure) = {
             let block = self.graph.block_mut(bb_id);
             let Some(SpaceOperation {
