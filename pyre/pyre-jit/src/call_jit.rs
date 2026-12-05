@@ -8076,18 +8076,46 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
             && unsafe { pyre_interpreter::builtin_code_get_fast_natural_arity(code) as usize }
                 == positional_count;
         if exact_fixed_arity {
-            let extra = _roots.publish(&[code, receiver]);
-            _roots.normalize(extra, 2);
+            // Replicates `function.py Function.funccall_valuestack` Method
+            // unwrap (`OpcodeStepExecutor::call`): `code.fastcall_N`.
+            let extra = _roots.publish(&[code, function, receiver]);
+            _roots.normalize(extra, 3);
             let code_slot = extra;
-            let receiver_slot = extra + 1;
+            let function_slot = extra + 1;
+            let receiver_slot = extra + 2;
             let mut call_args = [pyre_object::PY_NULL; 4];
             call_args[0] = _roots.get(receiver_slot);
             for (index, slot) in call_args[1..positional_count].iter_mut().enumerate() {
                 *slot = _roots.get(root_base + 2 + index);
             }
             let code = _roots.get(code_slot);
+            let w_func = _roots.get(function_slot);
             return match unsafe {
-                pyre_interpreter::builtin_code_call(code, &call_args[..positional_count])
+                match positional_count {
+                    1 => pyre_interpreter::builtin_code_fastcall_1(code, w_func, call_args[0]),
+                    2 => pyre_interpreter::builtin_code_fastcall_2(
+                        code,
+                        w_func,
+                        call_args[0],
+                        call_args[1],
+                    ),
+                    3 => pyre_interpreter::builtin_code_fastcall_3(
+                        code,
+                        w_func,
+                        call_args[0],
+                        call_args[1],
+                        call_args[2],
+                    ),
+                    4 => pyre_interpreter::builtin_code_fastcall_4(
+                        code,
+                        w_func,
+                        call_args[0],
+                        call_args[1],
+                        call_args[2],
+                        call_args[3],
+                    ),
+                    _ => unreachable!(),
+                }
             } {
                 Ok(result) if !result.is_null() => result as i64,
                 Ok(_) => 0,
