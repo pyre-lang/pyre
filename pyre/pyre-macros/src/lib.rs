@@ -296,7 +296,16 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             }
         };
         (
-            emit_unpack_trampoline(vis, &user_name, &fastfunc_name, n_pos),
+            emit_unpack_trampoline(
+                vis,
+                &user_name,
+                &fastfunc_name,
+                n_pos,
+                quote! {
+                    #kwargs_preamble
+                    #count_preamble
+                },
+            ),
             quote! { #fastfunc_fn #stamp_code },
         )
     } else {
@@ -722,11 +731,16 @@ fn unwrap_arg_named(
     ))
 }
 
+/// Slice trampoline for a `__fastfunc_*` body. `BuiltinCode.funcrun_obj`
+/// binds through `args.parse_obj` before `BuiltinActivation._run`; a
+/// registration with no signature never takes that path, so the same
+/// guards the non-fastfunc wrapper emits run here before the unpack.
 fn emit_unpack_trampoline(
     vis: &syn::Visibility,
     name: &syn::Ident,
     fastfunc: &syn::Ident,
     n: usize,
+    guards: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ws = w_param_idents(n);
     let copies = ws.iter().enumerate().map(|(i, w)| {
@@ -737,7 +751,7 @@ fn emit_unpack_trampoline(
                 .unwrap_or(::pyre_object::PY_NULL);
         }
     });
-    let args_ident = if n == 0 {
+    let args_ident = if n == 0 && guards.is_empty() {
         format_ident!("_args")
     } else {
         format_ident!("args")
@@ -747,6 +761,7 @@ fn emit_unpack_trampoline(
         #vis fn #name(
             #args_ident: &[::pyre_object::PyObjectRef],
         ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+            #guards
             #(#copies)*
             #fastfunc(#(#ws),*)
         }
@@ -3863,6 +3878,32 @@ fn expand_pyre_methods(
                 fast_unwrap.push(stmt);
                 fast_reread.extend(reread);
             }
+            // UnwrapSpec_FastFunc_Unwrap.visit_self converts self first
+            // (`descr_self_interp_w`). Validity is checked on `w1` before
+            // any argument unwrap; the typed borrow is taken after, matching
+            // the slice wrapper's `#preamble` after `#recv_check`.
+            let fast_recv_check = if matches!(kind, MethodKind::Instance) {
+                let descr_name = mname.to_string();
+                let w1 = &ws[0];
+                quote! {
+                    if #w1.is_null() {
+                        return ::pyre_interpreter::gateway::receiver_mismatch(
+                            <#self_ty as ::pyre_object::lltype::PyreClassPyTypeOf>::PYNAME,
+                            #descr_name,
+                            ::std::option::Option::None,
+                        );
+                    }
+                    if <#self_ty>::from_obj(#w1).is_none() {
+                        return ::pyre_interpreter::gateway::receiver_mismatch(
+                            <#self_ty as ::pyre_object::lltype::PyreClassPyTypeOf>::PYNAME,
+                            #descr_name,
+                            ::std::option::Option::Some(#w1),
+                        );
+                    }
+                }
+            } else {
+                quote! {}
+            };
             let fast_preamble = if matches!(kind, MethodKind::Instance) {
                 let recv = match m.sig.inputs.iter().next() {
                     Some(FnArg::Receiver(r)) => r,
@@ -3878,20 +3919,11 @@ fn expand_pyre_methods(
                 } else {
                     quote! { &*s }
                 };
-                let descr_name = mname.to_string();
                 let recv_slot = fastfunc_arg_slot(0, fast_rooted, &ws[0]);
                 quote! {
                     let __pyre_recv = #recv_slot;
-                    let __pyre_self = match <#self_ty>::from_obj(__pyre_recv) {
-                        ::std::option::Option::Some(s) => #bind_self,
-                        ::std::option::Option::None => {
-                            return ::pyre_interpreter::gateway::receiver_mismatch(
-                                <#self_ty as ::pyre_object::lltype::PyreClassPyTypeOf>::PYNAME,
-                                #descr_name,
-                                ::std::option::Option::Some(__pyre_recv),
-                            );
-                        }
-                    };
+                    let s = <#self_ty>::from_obj(__pyre_recv).unwrap();
+                    let __pyre_self = #bind_self;
                 }
             } else {
                 quote! {}
@@ -3915,6 +3947,7 @@ fn expand_pyre_methods(
                 fn #fastfunc_name(
                     #(#fast_params),*
                 ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                    #fast_recv_check
                     #fast_roots_open
                     #(#fast_unwrap)*
                     #(#fast_reread)*
@@ -3940,6 +3973,11 @@ fn expand_pyre_methods(
                 &wrapper_name,
                 &fastfunc_name,
                 method_n,
+                quote! {
+                    #recv_check
+                    #kwargs_preamble
+                    #arity_preamble
+                },
             ));
         } else {
             let (roots_open, roots_close) = arg_roots_bracket(rooted);
@@ -4479,6 +4517,61 @@ mod tests {
         assert!(
             without.contains("__fastfunc_"),
             "required positionals still emit __fastfunc_: {without}"
+        );
+    }
+
+    /// Token-string span of `fn #name { ... }` up to the next sibling `fn`.
+    fn fn_item_until_next(expanded: &str, name: &str, next_fn: &str) -> String {
+        let start_pat = format!("fn {name}");
+        let start = expanded
+            .find(&start_pat)
+            .unwrap_or_else(|| panic!("missing {start_pat} in {expanded}"));
+        let end_pat = format!("fn {next_fn}");
+        let end = expanded[start + start_pat.len()..]
+            .find(&end_pat)
+            .map(|rel| start + start_pat.len() + rel)
+            .unwrap_or(expanded.len());
+        expanded[start..end].to_string()
+    }
+
+    #[test]
+    fn fastfunc_instance_method_checks_receiver_before_unwrap() {
+        let expanded = expand_methods("impl Foo { fn bits(&self, k: i64) -> i64 { k } }");
+        let fastfunc = fn_item_until_next(
+            &expanded,
+            "__fastfunc_bits",
+            "__pyre_stamp_fastfunc_code_bits",
+        );
+        let recv = fastfunc
+            .find("receiver_mismatch")
+            .unwrap_or_else(|| panic!("missing receiver_mismatch in {fastfunc}"));
+        let unwrap = fastfunc
+            .find("gateway_int_w")
+            .unwrap_or_else(|| panic!("missing argument unwrap in {fastfunc}"));
+        assert!(
+            recv < unwrap,
+            "receiver_mismatch must precede the first argument unwrap: {fastfunc}"
+        );
+    }
+
+    #[test]
+    fn unpack_trampoline_emits_arity_guards() {
+        let func = expand_fn("fn sqrt(x: f64) -> f64 { x }");
+        let trampoline = fn_item_until_next(&func, "sqrt", "sqrt_pyre_sig");
+        assert!(
+            trampoline.contains("takes exactly one argument"),
+            "function trampoline must contain the count-preamble TypeError text: {trampoline}"
+        );
+
+        let methods = expand_methods("impl Foo { fn bits(&self, k: i64) -> i64 { k } }");
+        let trampoline = fn_item_until_next(
+            &methods,
+            "__majit_wrap_bits",
+            "__majit_builtin_wrapper_target_bits",
+        );
+        assert!(
+            trampoline.contains("exactly one argument"),
+            "method trampoline must contain the arity-preamble TypeError text: {trampoline}"
         );
     }
 }
