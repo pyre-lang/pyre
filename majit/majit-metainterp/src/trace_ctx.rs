@@ -3307,6 +3307,43 @@ impl TraceCtx {
         }
     }
 
+    /// Owner-root each Ref argbox GCREF. The i64 bits are a `Copy` the
+    /// collector does not see; `history.py` `*FrontendOp.value` is a field
+    /// on the box. Hold these across `newframe` and re-read with
+    /// [`Self::refresh_argbox_ref_bits`] (`framework.py` `pop_roots`).
+    pub fn pin_argbox_ref_roots(
+        argboxes: &[(JitArgKind, OpRef, i64)],
+    ) -> Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>> {
+        argboxes
+            .iter()
+            .map(|(kind, _, bits)| {
+                if *kind == JitArgKind::Ref {
+                    let addr = *bits as usize;
+                    (addr != 0 && majit_gc::gc_owns_object(addr))
+                        .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(addr)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Reload Ref bits from [`Self::pin_argbox_ref_roots`] after a collecting
+    /// call. Int/Float bits and unpinned Refs stay as they were.
+    pub fn refresh_argbox_ref_bits(
+        argboxes: &[(JitArgKind, OpRef, i64)],
+        pins: &[Option<majit_gc::shadow_stack::OwnerRootGuard>],
+    ) -> Vec<(JitArgKind, OpRef, i64)> {
+        argboxes
+            .iter()
+            .zip(pins)
+            .map(|(&(kind, opref, bits), pin)| {
+                let bits = pin.as_ref().map(|p| p.get().0 as i64).unwrap_or(bits);
+                (kind, opref, bits)
+            })
+            .collect()
+    }
+
     /// RPython parity: Ref constants preserve their type so guard
     /// fail_args are correctly typed during guard failure recovery.
     /// history.py `ConstPtr.value` is a field on the Box; pyre
