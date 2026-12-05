@@ -161,7 +161,7 @@ impl<'a> Lowering<'a> {
         meta: Variable,
     ) {
         let len_slot = self.len_shadow[local].expect("fat dyn local has a metadata slot");
-        self.local_var[local] = Some(LocalValue::Pair(data, meta.clone(), None));
+        self.local_var[local] = Some(LocalValue::Pair(data, meta.clone(), None, None));
         self.local_var[len_slot] = Some(LocalValue::One(meta));
         self.positional_aggregate_locals.remove(&local);
         self.string_byte_view_locals.retain(|&l| l != local);
@@ -179,13 +179,19 @@ impl<'a> Lowering<'a> {
         ptr: Variable,
         len: Variable,
         owner: Option<Variable>,
+        start: Option<Variable>,
     ) {
         let owner = match owner {
             Some(owner) => owner,
             None => self.emit_gc_null(mir_bb),
         };
         let len_slot = self.len_shadow[local].expect("pair slice local has a length slot");
-        self.local_var[local] = Some(LocalValue::Pair(ptr, len.clone(), Some(owner.clone())));
+        self.local_var[local] = Some(LocalValue::Pair(
+            ptr,
+            len.clone(),
+            Some(owner.clone()),
+            start,
+        ));
         self.local_var[len_slot] = Some(LocalValue::One(len));
         if let Some(owner_slot) = self.owner_shadow.get(local).copied().flatten() {
             self.local_var[owner_slot] = Some(LocalValue::One(owner));
@@ -199,7 +205,7 @@ impl<'a> Lowering<'a> {
     /// still holds one (`rffi.get_raw_address_of_string` / list header).
     pub(in crate::front::mir) fn pair_owner_of_ptr(&self, ptr: &Variable) -> Option<Variable> {
         self.local_var.iter().find_map(|slot| match slot.as_ref() {
-            Some(LocalValue::Pair(data, _, owner)) if data == ptr => owner.clone(),
+            Some(LocalValue::Pair(data, _, owner, _)) if data == ptr => owner.clone(),
             _ => None,
         })
     }
@@ -209,7 +215,7 @@ impl<'a> Lowering<'a> {
         local: usize,
         owner: Option<Variable>,
     ) {
-        if let Some(LocalValue::Pair(_, _, slot)) =
+        if let Some(LocalValue::Pair(_, _, slot, _)) =
             self.local_var.get_mut(local).and_then(Option::as_mut)
         {
             *slot = owner.clone();
@@ -224,7 +230,7 @@ impl<'a> Lowering<'a> {
     /// and has no owner (`keepalive_until_here` protects a raw `char *`).
     pub(in crate::front::mir) fn window_owner_of_local(&self, local: usize) -> Option<Variable> {
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
-            Some(LocalValue::Pair(_, _, Some(owner))) => Some(owner.clone()),
+            Some(LocalValue::Pair(_, _, Some(owner), _)) => Some(owner.clone()),
             _ => self
                 .owner_shadow
                 .get(local)
@@ -274,7 +280,7 @@ impl<'a> Lowering<'a> {
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| match slot.as_ref() {
-                Some(LocalValue::Pair(data, _, _)) if data == source => Some(i),
+                Some(LocalValue::Pair(data, _, _, _)) if data == source => Some(i),
                 _ => None,
             })
             .collect();
@@ -312,7 +318,7 @@ impl<'a> Lowering<'a> {
         if window_dest {
             let (ptr, len, owner) = self.emit_str_to_window(mir_bb, header);
             let ptr = self.ensure_window_ccharp(mir_bb, ptr);
-            self.bind_pair_local(mir_bb, dest_local, ptr, len, Some(owner));
+            self.bind_pair_local(mir_bb, dest_local, ptr, len, Some(owner), None);
         } else {
             self.bind_str_view_local(dest_local, header);
         }
@@ -425,7 +431,7 @@ impl<'a> Lowering<'a> {
             .unwrap_or_else(|| var.clone());
         let (ptr, len) = self.owner_to_window(mir_bb, var, src_ty)?;
         let ptr = self.ensure_window_ccharp(mir_bb, ptr);
-        self.bind_pair_local(mir_bb, dest, ptr, len, Some(owner));
+        self.bind_pair_local(mir_bb, dest, ptr, len, Some(owner), None);
         Ok(())
     }
 
@@ -687,7 +693,7 @@ impl<'a> Lowering<'a> {
         };
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
             Some(LocalValue::One(header)) => Ok(header.clone()),
-            Some(LocalValue::Pair(_, _, _))
+            Some(LocalValue::Pair(_, _, _, _))
                 if self.whole_owner.get(local).copied().unwrap_or(false) =>
             {
                 self.window_owner_of_local(local).ok_or_else(interior)
@@ -807,9 +813,9 @@ impl<'a> Lowering<'a> {
 
     /// `Iterator::enumerate` / `IntoIterator::into_iter` of a Repeat
     /// object-array iterator. The dest is the same slice iterator
-    /// (`ListIteratorRepr`): index word plus the item pointer in the
-    /// length slot. Binding it as a pair would drop the item pointer
-    /// (`SliceIter::pair`).
+    /// (`ListIteratorRepr` / `ll_listnext`): index word plus the traced
+    /// GC array in the length slot. Binding it as a pair would drop the
+    /// array (`SliceIter::pair`).
     fn enumerate_adapter_pair_call(&self, call: &CallPayload, dest_local: usize) -> bool {
         if self.len_shadow.get(dest_local).copied().flatten().is_none() {
             return false;
@@ -849,9 +855,12 @@ impl<'a> Lowering<'a> {
     ///
     /// The adapter stays a slice iterator, so the call is
     /// `IterMut::next` of the index word (`range_iter` `slice_iter_call`).
-    /// Recording the result as `Unsigned` keeps `collapse_pos0_read` on
-    /// the yielded index. A `Vec` enumerate (`rewrite_enumerate_to_builtin`)
-    /// has no Enumerate-typed `SliceIter` and stays residual.
+    /// Dest is that index (`ll_getnextindex`) so `rewire_next_call_sites`
+    /// still sees a recast-clean `next` result. The `(index, item)` tuple
+    /// (`EnumerateIteratorRepr.rtype_next`) is a normal block op at the
+    /// entry of the Some-arm target. A `Vec` enumerate
+    /// (`rewrite_enumerate_to_builtin`) has no Enumerate-typed `SliceIter`
+    /// and stays residual.
     pub(in crate::front::mir) fn try_lower_repeat_enumerate_next(
         &mut self,
         mir_bb: usize,
@@ -937,61 +946,178 @@ impl<'a> Lowering<'a> {
         None
     }
 
-    /// `(usize, &mut T)` payload of `Enumerate::next`: one `__pos_0`
-    /// read of the option word, shared by the index and the item address.
+    /// `(usize, &mut T)` payload of `Enumerate::next`.
     ///
-    /// `collapse_pos0_read` allows a single `FieldRead` of the carrier.
-    /// Field 1 is `items + index * WORD` (`array_items_base` already
-    /// applied when the iterator was built). A plain `IterMut` `Option<&mut T>`
-    /// is not this shape and stays on [`Self::pair_iter_item`].
+    /// `EnumerateIteratorRepr.rtype_next` builds both components
+    /// (`ll_getnextindex` plus `r_baseiter.rtype_next`, then `newtuple`).
+    /// The Some-arm entry binds that tuple on the option local
+    /// ([`Self::emit_repeat_enumerate_payloads`]). Field 0 of `Some` is
+    /// that binding; later `__pos_N` reads use the tuple lltype
+    /// (`rtuple.py` `TupleRepr.getitem_internal`). A plain `IterMut`
+    /// `Option<&mut T>` stays on [`Self::pair_iter_item`].
     pub(in crate::front::mir) fn try_resolve_repeat_enumerate_tuple_field(
         &mut self,
-        mir_bb: usize,
+        _mir_bb: usize,
         place: &Place,
     ) -> Result<Option<Variable>, LowerError> {
         let PlaceKind::Projection(inner, ProjectionElem::Tagged(outer)) = &place.kind else {
             return Ok(None);
         };
-        let Some((None, outer_idx)) = outer.get("Field").and_then(indexed_field_parts) else {
+        let Some((Some(_), 0)) = outer.get("Field").and_then(indexed_field_parts) else {
             return Ok(None);
         };
-        if outer_idx > 1 {
-            return Ok(None);
-        }
-        let PlaceKind::Projection(inner2, ProjectionElem::Tagged(inner_elem)) = &inner.kind else {
-            return Ok(None);
-        };
-        let Some((Some(_), 0)) = inner_elem.get("Field").and_then(indexed_field_parts) else {
-            return Ok(None);
-        };
-        let PlaceKind::Local(opt) = inner2.kind else {
+        let PlaceKind::Local(opt) = inner.kind else {
             return Ok(None);
         };
         let opt = opt as usize;
-        let Some(iter) = self.slice_next_iter.get(opt).copied().flatten() else {
-            return Ok(None);
-        };
-        let Some(iter_loc) = self.body.locals.locals.get(iter) else {
-            return Ok(None);
-        };
-        if !tyref_is_object_enumerate_value(&iter_loc.ty, self.llbc) {
+        if self.repeat_enumerate_option_iter(opt).is_none() {
             return Ok(None);
         }
-        let index = self.enumerate_option_pos0(mir_bb, opt)?;
-        if outer_idx == 0 {
-            return Ok(Some(index));
+        Ok(self.bound_local_var(opt))
+    }
+
+    fn repeat_enumerate_option_iter(&self, opt: usize) -> Option<usize> {
+        let iter = self.slice_next_iter.get(opt).copied().flatten()?;
+        let iter_loc = self.body.locals.locals.get(iter)?;
+        tyref_is_object_enumerate_value(&iter_loc.ty, self.llbc).then_some(iter)
+    }
+
+    /// `newtuple(index, interior)` at the Some-arm entry, then bind the
+    /// option local to that tuple (`EnumerateIteratorRepr.rtype_next`).
+    pub(in crate::front::mir) fn emit_repeat_enumerate_payloads(
+        &mut self,
+        mir_bb: usize,
+    ) -> Result<(), LowerError> {
+        let opts = self.repeat_enumerate_payload_locals_in_block(mir_bb);
+        for opt in opts {
+            self.emit_repeat_enumerate_tuple_for_opt(mir_bb, opt)?;
         }
+        Ok(())
+    }
+
+    fn repeat_enumerate_payload_locals_in_block(&self, mir_bb: usize) -> Vec<usize> {
+        let mut opts = Vec::new();
+        let bb = &self.body.body()[mir_bb];
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(_, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) = rvalue else {
+                continue;
+            };
+            if let Some(opt) = self.repeat_enumerate_payload_opt(place)
+                && !opts.contains(&opt)
+            {
+                opts.push(opt);
+            }
+        }
+        opts
+    }
+
+    fn repeat_enumerate_payload_opt(&self, place: &Place) -> Option<usize> {
+        let PlaceKind::Projection(inner, ProjectionElem::Tagged(outer)) = &place.kind else {
+            return None;
+        };
+        let Some((variant, field_idx)) = outer.get("Field").and_then(indexed_field_parts) else {
+            return None;
+        };
+        if let PlaceKind::Local(opt) = inner.kind {
+            let opt = opt as usize;
+            self.repeat_enumerate_option_iter(opt)?;
+            return (variant.is_some() && field_idx == 0).then_some(opt);
+        }
+        let PlaceKind::Projection(inner2, ProjectionElem::Tagged(inner_elem)) = &inner.kind else {
+            return None;
+        };
+        let Some((Some(_), 0)) = inner_elem.get("Field").and_then(indexed_field_parts) else {
+            return None;
+        };
+        let PlaceKind::Local(opt) = inner2.kind else {
+            return None;
+        };
+        let opt = opt as usize;
+        self.repeat_enumerate_option_iter(opt)?;
+        Some(opt)
+    }
+
+    fn emit_repeat_enumerate_tuple_for_opt(
+        &mut self,
+        mir_bb: usize,
+        opt: usize,
+    ) -> Result<(), LowerError> {
+        if self.bound_local_var(opt).is_some_and(|var| {
+            matches!(
+                var.annotation.borrow().as_deref(),
+                Some(crate::annotator::model::SomeValue::Tuple(_))
+            )
+        }) {
+            return Ok(());
+        }
+        let iter = self.repeat_enumerate_option_iter(opt).ok_or_else(|| {
+            LowerError::Unsupported(format!(
+                "bb{mir_bb}: enumerate option local {opt} has no iterator"
+            ))
+        })?;
         let items = match self.local_var.get(iter).and_then(|slot| slot.as_ref()) {
             Some(LocalValue::SliceIter { items, .. }) => items.clone(),
             _ => {
                 return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: enumerate iterator local {iter} has no item pointer"
+                    "bb{mir_bb}: enumerate iterator local {iter} has no array"
                 )));
             }
         };
-        let word = self.emit_const_uint(mir_bb, crate::layout::target_word_size() as u64);
-        let offset = self.emit_uint_binop(mir_bb, "mul", index, word);
-        Ok(Some(self.emit_uint_binop(mir_bb, "add", items, offset)))
+        stamp_gcref_gcarray(&items);
+        let index = self.enumerate_option_pos0(mir_bb, opt)?;
+        let opt_ty = clone_tyref(
+            &self
+                .body
+                .locals
+                .locals
+                .get(opt)
+                .ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "bb{mir_bb}: enumerate option local {opt} has no type"
+                    ))
+                })?
+                .ty,
+        );
+        let payload = crate::front::result_exc::tyref_option_payload(&opt_ty, self.llbc)
+            .ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: enumerate option local {opt} has no payload type"
+                ))
+            })?;
+        if !tyref_is_tuple(&payload, self.llbc) {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: enumerate option local {opt} payload is not a tuple"
+            )));
+        }
+        let item_ty = tyref_tuple_element(&payload, 1, self.llbc).ok_or_else(|| {
+            LowerError::Unsupported(format!(
+                "bb{mir_bb}: enumerate option local {opt} has no item type"
+            ))
+        })?;
+        let bb_id = self.emit_bb(mir_bb);
+        let interior = self.emit_item_interior(bb_id, items, index.clone(), &item_ty);
+        let usize_ty =
+            TyRef::Other(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}).into());
+        let kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let shape = self
+            .aggregate_shape(&kind, &payload, 2)
+            .map_err(|msg| LowerError::Unsupported(format!("bb{mir_bb}: {msg}")))?;
+        let AggregateShape::Ctor(ctor) = shape else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: enumerate next tuple is not a constructor"
+            )));
+        };
+        let tuple = self.emit_tuple_ctor_with_typed_fields(
+            bb_id,
+            &ctor,
+            &[index, interior],
+            &[usize_ty, item_ty],
+        );
+        self.local_var[opt] = Some(LocalValue::One(tuple));
+        Ok(())
     }
 
     /// The one `__pos_0` read of enumerate-next option `opt`.
@@ -1056,9 +1182,10 @@ impl<'a> Lowering<'a> {
 
     /// `(ptr, len, kind)` of an operand whose type is a pair slice, or
     /// `None` for any other operand.  A pair slice held anywhere but a
-    /// local has no lowering yet. A selected impl's associated
-    /// `&[integer]` const binds the length (`rgc.py copy_struct_item`);
-    /// the data pointer is unused by `slice::is_empty`.
+    /// local has no lowering yet. A constant pair slice has no prebuilt
+    /// storage (`rlist.py` `convert_const`); `len` / `is_empty` take the
+    /// length from [`Self::resolved_trait_const_slice_items`] before
+    /// calling this.
     pub(in crate::front::mir) fn pair_operand(
         &mut self,
         mir_bb: usize,
@@ -1066,15 +1193,10 @@ impl<'a> Lowering<'a> {
     ) -> Result<Option<(Variable, Variable, majit_ir::rvec::VecItemKind)>, LowerError> {
         let place = match op {
             Operand::Copy(place) | Operand::Move(place) => place,
-            Operand::Const(value) => {
-                if let Some(kind) =
-                    const_operand_tyref(op, self.llbc).and_then(|ty| self.pair_slice_kind(&ty))
+            Operand::Const(_) => {
+                if const_operand_tyref(op, self.llbc)
+                    .is_some_and(|ty| self.pair_slice_kind(&ty).is_some())
                 {
-                    if let Some(items) = self.resolved_trait_const_slice_items(value) {
-                        let ptr = self.emit_int_zero(mir_bb);
-                        let len = self.emit_const_uint(mir_bb, items.len() as u64);
-                        return Ok(Some((ptr, len, kind)));
-                    }
                     return Err(LowerError::Unsupported(format!(
                         "bb{mir_bb}: pair slice constant"
                     )));
@@ -1097,6 +1219,128 @@ impl<'a> Lowering<'a> {
             None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: pair slice read through a projection"
             ))),
+        }
+    }
+
+    fn local_is_repeat_view(&self, local: usize) -> bool {
+        self.repeat_view.get(local).copied().unwrap_or(false)
+    }
+
+    fn emit_int_add(&mut self, mir_bb: usize, lhs: Variable, rhs: Variable) -> Variable {
+        let bb_id = self.emit_bb(mir_bb);
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::BinOp {
+                op: "add".to_string(),
+                lhs,
+                rhs,
+                result_ty: ValueType::Int,
+            },
+        });
+        res
+    }
+
+    fn pair_start_of_local(&self, local: usize) -> Option<Variable> {
+        match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
+            Some(LocalValue::Pair(_, _, _, start)) => start.clone(),
+            _ => None,
+        }
+    }
+
+    fn pair_start_of_place(&self, place: &Place) -> Option<Variable> {
+        match &place.kind {
+            PlaceKind::Local(local) => self.pair_start_of_local(*local as usize),
+            PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                match &inner.kind {
+                    PlaceKind::Local(local) => self.pair_start_of_local(*local as usize),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn pair_start_of_rvalue(&self, rvalue: &Rvalue) -> Option<Variable> {
+        match rvalue {
+            Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => {
+                operand_local(Some(op)).and_then(|local| self.pair_start_of_local(local))
+            }
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                self.pair_start_of_place(place)
+            }
+            _ => None,
+        }
+    }
+
+    /// Range start of `pair_subslice`. `None` is 0 (`RangeTo` / `RangeFull`).
+    fn pair_range_start(&self, range: &Variable, range_is_full: bool) -> Option<Variable> {
+        if range_is_full {
+            return None;
+        }
+        if let Some(site) = self
+            .slice_index_range_sites
+            .iter()
+            .find(|site| site.range_result == *range)
+        {
+            return Some(site.start.clone());
+        }
+        if let Some(site) = self
+            .slice_index_rangefrom_sites
+            .iter()
+            .find(|site| site.range_result == *range)
+        {
+            return Some(site.start.clone());
+        }
+        None
+    }
+
+    /// Start index kept on a Repeat GC-array view (`ListIteratorRepr`).
+    fn pair_view_start_after_subslice(
+        &mut self,
+        mir_bb: usize,
+        recv: Option<usize>,
+        range: &Variable,
+        range_is_full: bool,
+        offset_items: bool,
+    ) -> Option<Variable> {
+        if offset_items {
+            return None;
+        }
+        let recv_start = recv.and_then(|local| self.pair_start_of_local(local));
+        let range_start = self.pair_range_start(range, range_is_full);
+        match (recv_start, range_start) {
+            (None, None) => None,
+            (Some(start), None) | (None, Some(start)) => Some(start),
+            (Some(lhs), Some(rhs)) => Some(self.emit_int_add(mir_bb, lhs, rhs)),
+        }
+    }
+
+    /// Length of a constant pair slice for `len` / `is_empty` only.
+    fn const_slice_len_word(&mut self, mir_bb: usize, op: &Operand) -> Option<Variable> {
+        match op {
+            Operand::Const(value) => {
+                let items = self.resolved_trait_const_slice_items(value)?;
+                Some(self.emit_const_uint(mir_bb, items.len() as u64))
+            }
+            Operand::Copy(place) | Operand::Move(place) => {
+                let PlaceKind::Local(local) = place.kind else {
+                    return None;
+                };
+                if self.pair_slice_kind(&place.ty).is_none() {
+                    return None;
+                }
+                match self
+                    .local_var
+                    .get(local as usize)
+                    .and_then(|slot| slot.as_ref())
+                {
+                    Some(LocalValue::One(len)) => Some(len.clone()),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -1195,6 +1439,9 @@ impl<'a> Lowering<'a> {
                             None => Ok(None),
                         }
                     }
+                    Some(LocalValue::One(_)) if self.pair_slice_kind(&place.ty).is_some() => Err(
+                        LowerError::Unsupported(format!("bb{mir_bb}: pair slice constant")),
+                    ),
                     _ => {
                         let (ptr, len) = self.pair_local_parts(mir_bb, *local as usize)?;
                         let data = if tyref_is_u8_window(&place.ty, self.llbc)
@@ -2315,8 +2562,14 @@ impl<'a> Lowering<'a> {
         let index = self.retype_word(mir_bb, index, &ValueType::Int, &ValueType::Unsigned);
         // `IterMut` yields `&mut T`: the item's address in the slice buffer,
         // so a later `*slot = v` writes through `ptr`. Shared `Iter` yields
-        // the loaded item, the list-iteration value.
+        // the loaded item, the list-iteration value. A Repeat object array
+        // yields an interior pointer (`InteriorPtrRepr`).
         if ref_kind_is_mut(payload_ty, self.llbc) {
+            if self.local_is_repeat_view(iter) {
+                stamp_gcref_gcarray(&ptr);
+                let bb_id = self.emit_bb(mir_bb);
+                return Ok(self.emit_item_interior(bb_id, ptr, index, payload_ty));
+            }
             let (size, _) = kind.size_align(crate::layout::target_word_size());
             let size = self.emit_const_uint(mir_bb, size as u64);
             let offset = self.emit_uint_binop(mir_bb, "mul", index, size);
@@ -2442,6 +2695,28 @@ impl<'a> Lowering<'a> {
         rvalue: Rvalue,
     ) -> Result<(), LowerError> {
         let dest_ty = clone_tyref(&self.body.locals.locals[dest].ty);
+        // A constant pair slice has no prebuilt storage
+        // (`rlist.py` `convert_const`). Bind the length only;
+        // `len` / `is_empty` read it from this `One`. Item-reading
+        // consumers stay `Unsupported` (`pair_place_parts`).
+        if let Rvalue::Use(Operand::Const(value), _) = &rvalue
+            && self.pair_slice_kind(&dest_ty).is_some()
+        {
+            if let Some(items) = self.resolved_trait_const_slice_items(value) {
+                let len = self.emit_const_uint(mir_bb, items.len() as u64);
+                self.local_var[dest] = Some(LocalValue::One(len.clone()));
+                if let Some(len_slot) = self.len_shadow[dest] {
+                    self.local_var[len_slot] = Some(LocalValue::One(len));
+                }
+                self.positional_aggregate_locals.remove(&dest);
+                self.string_byte_view_locals.retain(|&l| l != dest);
+                self.list_view_locals.retain(|&l| l != dest);
+                return Ok(());
+            }
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: pair slice constant"
+            )));
+        }
         // A copy of an enumerate adapter carries the slice iterator's
         // index and item pointer. `pair()` would publish those as a
         // `(ptr, len)` window and the later store would miss the buffer.
@@ -2497,7 +2772,7 @@ impl<'a> Lowering<'a> {
             };
             let (ptr, len, owner) = self.emit_str_to_window(mir_bb, header);
             let ptr = self.ensure_window_ccharp(mir_bb, ptr);
-            self.bind_pair_local(mir_bb, dest, ptr, len, Some(owner));
+            self.bind_pair_local(mir_bb, dest, ptr, len, Some(owner), None);
             return Ok(());
         }
         // A reference to a pair slice aliases the pair it borrows.
@@ -2591,7 +2866,8 @@ impl<'a> Lowering<'a> {
                 },
                 _ => None,
             });
-        self.bind_pair_local(mir_bb, dest, ptr, len, owner);
+        let start = self.pair_start_of_rvalue(&rvalue);
+        self.bind_pair_local(mir_bb, dest, ptr, len, owner, start);
         Ok(())
     }
 
@@ -3018,7 +3294,7 @@ impl<'a> Lowering<'a> {
             _ => return false,
         };
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
-            Some(LocalValue::Pair(_, _, _)) => true,
+            Some(LocalValue::Pair(_, _, _, _)) => true,
             Some(LocalValue::One(_)) if tyref_is_fat_dyn(ty, self.llbc) => self
                 .len_shadow
                 .get(local)
@@ -3348,8 +3624,17 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .map(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).0)
             .unwrap_or_default();
+        let length_only = matches!(
+            name.as_str(),
+            "core::slice::<Impl>::len" | "core::slice::<Impl>::is_empty"
+        );
         for op in &call.args {
             let index = args.len();
+            if length_only && let Some(len) = self.const_slice_len_word(mir_bb, op) {
+                pair_lens.push((index, len.clone()));
+                args.push(len);
+                continue;
+            }
             if let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, op)? {
                 if host_dict && index != 0 {
                     return Err(LowerError::Unsupported(format!(
@@ -3486,14 +3771,27 @@ impl<'a> Lowering<'a> {
                 )));
             }
             let bb_id = self.emit_bb(mir_bb);
-            let stop = self.retype_word(mir_bb, len.clone(), &ValueType::Unsigned, &ValueType::Int);
-            let start = self
-                .graph
-                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(start.clone()),
-                kind: OpKind::ConstInt(0),
-            });
+            let len_int =
+                self.retype_word(mir_bb, len.clone(), &ValueType::Unsigned, &ValueType::Int);
+            let (start, add_len) = if self.local_is_repeat_view(dest_local) {
+                stamp_gcref_gcarray(&args[0]);
+                match operand_local(call.args.first())
+                    .and_then(|local| self.pair_start_of_local(local))
+                {
+                    Some(bound) => (
+                        self.retype_word(mir_bb, bound, &ValueType::Unsigned, &ValueType::Int),
+                        true,
+                    ),
+                    None => (self.emit_int_zero(mir_bb), false),
+                }
+            } else {
+                (self.emit_int_zero(mir_bb), false)
+            };
+            let stop = if add_len {
+                self.emit_int_add(mir_bb, start.clone(), len_int)
+            } else {
+                len_int
+            };
             let range = self.graph.alloc_value_var();
             let iter = self.graph.alloc_value_var();
             let ops = &mut self.graph.block_mut(bb_id).operations;
@@ -3551,7 +3849,7 @@ impl<'a> Lowering<'a> {
                 let owner = self
                     .owner_for_window_source(&ptr)
                     .or_else(|| args.first().and_then(|v| self.owner_for_window_source(v)));
-                self.bind_pair_local(mir_bb, dest_local, ptr, len, owner);
+                self.bind_pair_local(mir_bb, dest_local, ptr, len, owner, None);
             }
         } else if self.len_shadow[dest_local].is_some() {
             // `<[T; N]>::index(&a, range)` over a raw-buffer array.
@@ -3573,39 +3871,37 @@ impl<'a> Lowering<'a> {
             };
             let mut repeat_header = None;
             let src_owner = args.first().and_then(|v| self.owner_for_window_source(v));
+            let range_for_view = args.get(1).cloned();
             let (ptr, len) = match (name.as_str(), vec_kind) {
-                _ if let Some((ptr, len, kind)) = array_receiver => {
-                    self.pair_subslice(mir_bb, kind, ptr, len, &args[1], arg_is_range_full, true)?
-                }
+                _ if let Some((ptr, len, kind)) = array_receiver => self.pair_subslice(
+                    mir_bb,
+                    kind,
+                    ptr,
+                    len,
+                    &args[1],
+                    arg_is_range_full,
+                    true,
+                    true,
+                )?,
                 // `Repeat` of an object-pointer `[T; N]` is
-                // `__array_repeat`: the GcArray header
+                // `__array_repeat`: the GcArray itself
                 // (`rlist.py` `FixedSizeListRepr.ll_fixed_items`).
-                // `array_items_base` starts the items one word past that
-                // header. `ll_slice_setitem_fast` indexes the item
-                // pointer, so the pair's pointer word is `header + WORD`.
+                // Items are `(array, index)`, never an integer address.
                 ("core::array::<Impl>::index_mut", _) if repeat_len.is_some() => {
                     let len_n = repeat_len.expect("repeat length");
                     let header = args[0].clone();
+                    stamp_gcref_gcarray(&header);
                     repeat_header = Some(header.clone());
-                    let bb_id = self.emit_bb(mir_bb);
-                    let (retype, unsigned) =
-                        push_ptr_to_unsigned_cast(&mut self.graph, bb_id, header);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(unsigned.clone()),
-                        kind: retype,
-                    });
-                    let word =
-                        self.emit_const_uint(mir_bb, crate::layout::target_word_size() as u64);
-                    let ptr = self.emit_uint_binop(mir_bb, "add", unsigned, word);
                     let len = self.emit_const_uint(mir_bb, len_n);
                     self.pair_subslice(
                         mir_bb,
                         majit_ir::rvec::VecItemKind::Ref,
-                        ptr,
+                        header,
                         len,
                         &args[1],
                         arg_is_range_full,
                         true,
+                        false,
                     )?
                 }
                 // Inherent `alloc::vec::<Impl>::deref` and the trait-impl
@@ -3620,7 +3916,16 @@ impl<'a> Lowering<'a> {
                     if args.len() == 2 =>
                 {
                     let (ptr, len) = self.pair_of_vec(mir_bb, kind, args[0].clone());
-                    self.pair_subslice(mir_bb, kind, ptr, len, &args[1], arg_is_range_full, true)?
+                    self.pair_subslice(
+                        mir_bb,
+                        kind,
+                        ptr,
+                        len,
+                        &args[1],
+                        arg_is_range_full,
+                        true,
+                        true,
+                    )?
                 }
                 ("core::slice::<Impl>::get", _)
                     if args.len() == 2 && matches!(pair_lens.as_slice(), [(0, _)]) =>
@@ -3664,6 +3969,8 @@ impl<'a> Lowering<'a> {
                         .pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"))
                         .expect("pair receiver");
                     let len = pair_lens[0].1.clone();
+                    let offset_items = operand_local(call.args.first())
+                        .is_none_or(|local| !self.local_is_repeat_view(local));
                     self.pair_subslice(
                         mir_bb,
                         kind,
@@ -3672,6 +3979,7 @@ impl<'a> Lowering<'a> {
                         &args[1],
                         arg_is_range_full,
                         true,
+                        offset_items,
                     )?
                 }
                 _ if is_slice_from_ref_name(&name) && args.len() == 1 => {
@@ -3838,7 +4146,21 @@ impl<'a> Lowering<'a> {
                 .owner_for_window_source(&ptr)
                 .or(src_owner)
                 .or(repeat_header);
-            self.bind_pair_local(mir_bb, dest_local, ptr, len, owner);
+            let view_start = if self.local_is_repeat_view(dest_local) {
+                match range_for_view.as_ref() {
+                    Some(range) => self.pair_view_start_after_subslice(
+                        mir_bb,
+                        operand_local(call.args.first()),
+                        range,
+                        arg_is_range_full,
+                        false,
+                    ),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            self.bind_pair_local(mir_bb, dest_local, ptr, len, owner, view_start);
         } else {
             let Some((0, len)) = pair_lens.first().cloned() else {
                 return Err(LowerError::Schema(format!(
@@ -4100,6 +4422,10 @@ impl<'a> Lowering<'a> {
     /// the pointer. `RangeFrom` panics when `start > len`. `Range` panics
     /// when `start > end` or `end > len`. `start == end == len` is in bounds.
     /// `slice.get` passes `checked = false` and selects a null pointer.
+    ///
+    /// `offset_items` is the raw-buffer path (`ll_slice_offset`). A Repeat
+    /// GC array keeps the array pointer (`FixedSizeListRepr`); the iterator
+    /// carries the start index (`ListIteratorRepr`).
     pub(in crate::front::mir) fn pair_subslice(
         &mut self,
         mir_bb: usize,
@@ -4109,6 +4435,7 @@ impl<'a> Lowering<'a> {
         range: &Variable,
         range_is_full: bool,
         checked: bool,
+        offset_items: bool,
     ) -> Result<(Variable, Variable), LowerError> {
         if range_is_full {
             return Ok((ptr, len));
@@ -4153,12 +4480,16 @@ impl<'a> Lowering<'a> {
         } else {
             (ptr, start, end)
         };
-        let ptr = self.emit_path_call(
-            mir_bb,
-            majit_ir::rvec::slice_helper_path(majit_ir::rvec::SliceOp::Offset, kind),
-            vec![ptr, start.clone()],
-            ValueType::Unsigned,
-        );
+        let ptr = if offset_items && !var_is_gcarray_ptr(&ptr) {
+            self.emit_path_call(
+                mir_bb,
+                majit_ir::rvec::slice_helper_path(majit_ir::rvec::SliceOp::Offset, kind),
+                vec![ptr, start.clone()],
+                ValueType::Unsigned,
+            )
+        } else {
+            ptr
+        };
         let len = self.emit_uint_binop(mir_bb, "sub", end, start);
         Ok((ptr, len))
     }
@@ -4281,7 +4612,9 @@ impl<'a> Lowering<'a> {
         let end_le_len = self.emit_uint_binop(mir_bb, "le", end, len.clone());
         let in_bounds = self.emit_uint_binop(mir_bb, "bitand", start_le_end, end_le_len);
         let full = range_is_full || spelling == "RangeFull";
-        let (sub_ptr, sub_len) = self.pair_subslice(mir_bb, kind, ptr, len, range, full, false)?;
+        let offset_items = !var_is_gcarray_ptr(&ptr);
+        let (sub_ptr, sub_len) =
+            self.pair_subslice(mir_bb, kind, ptr, len, range, full, false, offset_items)?;
         let ptr = self.emit_uint_select(mir_bb, in_bounds.clone(), sub_ptr, zero.clone());
         let len = self.emit_uint_select(mir_bb, in_bounds, sub_len, zero);
         Ok((ptr, len))
@@ -4379,7 +4712,7 @@ impl<'a> Lowering<'a> {
             len = carried[1].clone();
             owner
         };
-        self.bind_pair_local(mir_bb, dest_local, ptr, len, Some(owner));
+        self.bind_pair_local(mir_bb, dest_local, ptr, len, Some(owner), None);
         let bb_id = self.emit_bb(mir_bb);
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
@@ -6046,16 +6379,16 @@ pub(in crate::front::mir) fn item_addr_locals(
                         if v.get("Field").is_some() =>
                     {
                         if let PlaceKind::Local(opt) = inner.kind {
-                            slice_next_iter
-                                .get(opt as usize)
-                                .copied()
-                                .flatten()
-                                .is_some()
+                            let iter = slice_next_iter.get(opt as usize).copied().flatten();
+                            iter.is_some()
                                 && ref_kind_is_mut(&place.ty, llbc)
+                                && iter.is_some_and(|iter| {
+                                    body.locals.locals.get(iter).is_none_or(|loc| {
+                                        !tyref_is_object_enumerate_value(&loc.ty, llbc)
+                                    })
+                                })
                         } else {
-                            nested_repeat_enumerate_item_addr(body, llbc, slice_next_iter, src)
-                                && ref_kind_is_mut(&place.ty, llbc)
-                                && ref_kind_is_mut(&src.ty, llbc)
+                            false
                         }
                     }
                     _ => false,
@@ -7309,37 +7642,24 @@ fn name_path_is_enumerate_next(path: &str) -> bool {
             .any(|window| window[0] == "adapters" && window[1] == "enumerate")
 }
 
-/// Field 1 of `(usize, &mut T)` yielded by a Repeat `Enumerate::next`.
-/// The address is the item slot (`ll_slice_setitem_fast` at index 0).
-fn nested_repeat_enumerate_item_addr(
-    body: &Unstructured,
-    llbc: &Llbc,
-    slice_next_iter: &[Option<usize>],
-    place: &Place,
-) -> bool {
-    let PlaceKind::Projection(inner, ProjectionElem::Tagged(outer)) = &place.kind else {
-        return false;
+/// `FixedSizeListRepr.ll_fixed_items`: the Repeat object-pointer array is
+/// `Ptr(GcArray(GCREF))` (`rlist.py`). `InteriorPtrRepr` publishes that
+/// ARRAY as `PARENTTYPE`.
+pub(in crate::front::mir) fn stamp_gcref_gcarray(var: &Variable) {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        Array, GCREF, LowLevelType, Ptr, PtrTarget,
     };
-    let Some((None, 1)) = outer.get("Field").and_then(indexed_field_parts) else {
-        return false;
-    };
-    let PlaceKind::Projection(inner2, ProjectionElem::Tagged(inner_elem)) = &inner.kind else {
-        return false;
-    };
-    let Some((Some(_), 0)) = inner_elem.get("Field").and_then(indexed_field_parts) else {
-        return false;
-    };
-    let PlaceKind::Local(opt) = inner2.kind else {
-        return false;
-    };
-    let Some(iter) = slice_next_iter.get(opt as usize).copied().flatten() else {
-        return false;
-    };
-    body.locals
-        .locals
-        .get(iter)
-        .is_some_and(|loc| tyref_is_object_enumerate_value(&loc.ty, llbc))
-        && ref_kind_is_mut(&place.ty, llbc)
+    var.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Array(Array::gc(GCREF.clone())),
+    }))));
+}
+
+fn var_is_gcarray_ptr(var: &Variable) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    matches!(
+        var.concretetype(),
+        Some(LowLevelType::Ptr(parent)) if matches!(parent.TO, PtrTarget::Array(_))
+    )
 }
 
 /// Locals that hold the `{ptr, len}` view of an object-pointer buffer.
@@ -7355,6 +7675,13 @@ pub(in crate::front::mir) fn objectptr_pair_view_locals(
     body: &Unstructured,
     llbc: &Llbc,
 ) -> Vec<bool> {
+    objectptr_pair_view_and_repeat(body, llbc).0
+}
+
+pub(in crate::front::mir) fn objectptr_pair_view_and_repeat(
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> (Vec<bool>, Vec<bool>) {
     let n = body.locals.locals.len();
     let mut view = vec![false; n];
     let mut repeat_view = vec![false; n];
@@ -7514,7 +7841,7 @@ pub(in crate::front::mir) fn objectptr_pair_view_locals(
             }
         }
     }
-    view
+    (view, repeat_view)
 }
 
 /// Registered `(impl_key, trait_leaf)` of `impl Trait for Src` when

@@ -2123,7 +2123,7 @@ impl<'a> Lowering<'a> {
                     } else {
                         let (ptr, len) = self.pair_of_vec(mir_bb, kind, args[0].clone());
                         if self.len_shadow[dest_local].is_some() {
-                            self.bind_pair_local(mir_bb, dest_local, ptr, len, None);
+                            self.bind_pair_local(mir_bb, dest_local, ptr, len, None, None);
                         } else {
                             self.local_var[dest_local] = Some(LocalValue::One(ptr));
                             self.record_numeric_array_view_len(dest_local, len);
@@ -3838,6 +3838,11 @@ impl<'a> Lowering<'a> {
                 // Jitcode is produced before the GC transform, so it carries
                 // no barrier: the backend rewrite inserts `COND_CALL_GC_WB`
                 // in front of that `setfield_gc` (`handle_write_barrier_setfield`).
+                // The array form is regenerated in front of a typed GC array
+                // or interior store (`COND_CALL_GC_WB_ARRAY`,
+                // `handle_write_barrier_setarrayitem`); that holds only
+                // because the store stays `setarrayitem_gc` /
+                // `setinteriorfield_gc`, not a raw write.
                 // The call returns `()`; its destination binds to a unit
                 // constant.
                 if (args.len() == 1 && self.is_source_write_barrier_call(&reg))
@@ -10357,7 +10362,7 @@ impl<'a> Lowering<'a> {
                 if self.len_shadow.get(dest_local).copied().flatten().is_some()
                     && tyref_is_u8_window(&call.dest.ty, self.llbc)
                 {
-                    self.bind_pair_local(mir_bb, dest_local, ptr, len, owner);
+                    self.bind_pair_local(mir_bb, dest_local, ptr, len, owner, None);
                 } else {
                     self.local_var[dest_local] = Some(LocalValue::One(ptr));
                 }
@@ -10433,7 +10438,7 @@ impl<'a> Lowering<'a> {
             } else {
                 let ptr = self.ensure_window_ccharp(mir_bb, result_var.clone());
                 if self.len_shadow.get(dest_local).copied().flatten().is_some() {
-                    self.bind_pair_local(mir_bb, dest_local, ptr, len, None);
+                    self.bind_pair_local(mir_bb, dest_local, ptr, len, None, None);
                 } else {
                     self.local_var[dest_local] = Some(LocalValue::One(ptr));
                 }

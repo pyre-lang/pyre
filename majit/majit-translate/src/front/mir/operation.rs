@@ -471,6 +471,60 @@ pub(in crate::front::mir) fn interior_field_offset_names(var: &Variable) -> Opti
     if names.is_empty() { None } else { Some(names) }
 }
 
+/// `TupleRepr.newtuple` builds a `SomeTuple` whose items are the
+/// argument annotations. Item 1 of an enumerate payload is
+/// `SomeInteriorPtr` (`EnumerateIteratorRepr.rtype_next`).
+pub(in crate::front::mir) fn stamp_tuple_from_item_vars(tuple: &Variable, items: &[Variable]) {
+    use crate::annotator::model::{KnownType, SomeObject, SomeTuple, SomeValue};
+    let mut anns = Vec::with_capacity(items.len());
+    let mut has_interior = false;
+    for item in items {
+        match item.annotation.borrow().as_deref() {
+            Some(ann) => {
+                if matches!(ann, SomeValue::InteriorPtr(_)) {
+                    has_interior = true;
+                }
+                anns.push(ann.clone());
+            }
+            None => anns.push(SomeValue::Object(SomeObject::new(KnownType::Object, true))),
+        }
+    }
+    if !has_interior {
+        return;
+    }
+    *tuple.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::Tuple(SomeTuple::new(anns))));
+}
+
+/// `rtuple.py` `TupleRepr.getitem_internal`: `llresult = lltypes[index]`.
+/// A `FieldRead` of `__pos_N` copies that item from the tuple's
+/// `SomeTuple`, not from a later `FieldWrite` scan.
+pub(in crate::front::mir) fn stamp_tuple_item_from_parent(
+    base: &Variable,
+    field_name: &str,
+    res: &Variable,
+) {
+    use crate::annotator::model::SomeValue;
+    let Some(rest) = field_name.strip_prefix("__pos_") else {
+        return;
+    };
+    let Ok(idx) = rest.parse::<usize>() else {
+        return;
+    };
+    let cell = base.annotation.borrow();
+    let Some(SomeValue::Tuple(tuple)) = cell.as_deref() else {
+        return;
+    };
+    let Some(item) = tuple.items.get(idx) else {
+        return;
+    };
+    if !matches!(item, SomeValue::InteriorPtr(_)) {
+        return;
+    }
+    let cloned = std::rc::Rc::new(item.clone());
+    drop(cell);
+    *res.annotation.borrow_mut() = Some(cloned);
+}
+
 /// `FrameState.copy` mints a fresh id and leaves `annotation` unset
 /// (`Variable(v)`). A `SomeInteriorPtr` is copied into a new `Rc` so a
 /// later longer path does not mutate the predecessor's handle.
@@ -2894,6 +2948,37 @@ impl<'a> Lowering<'a> {
             })?;
             let index = self.emit_const_uint(mir_bb, 0);
             self.emit_slice_setitem(mir_bb, addr, index, kind, value, &item_ty);
+            return Ok(());
+        }
+        // `*slot = v` of an index-only interior (`InteriorPtrRepr` offsets
+        // `[Index(0)]`): `setarrayitem_gc` on the parent array
+        // (`jtransform.py` `rewrite_op_setarrayitem`).
+        if matches!(elem, ProjectionElem::Atom(ref s) if s == "Deref")
+            && let Some(local) = inner_local
+            && let Some(interior) = self.index_only_interior_word(local)
+        {
+            let bb_id = self.emit_bb(mir_bb);
+            let item_ty = clone_tyref(&inner.ty);
+            let words = self.unpack_item_interior(bb_id, interior, &item_ty);
+            let array_type_id = words
+                .array_type_id
+                .or_else(|| Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()));
+            let nolength =
+                crate::front::typestr::nolength_from_array_type_id(array_type_id.as_deref());
+            let gckind = crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref());
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::ArrayWrite {
+                    base: words.array_ptr,
+                    index: words.index,
+                    value,
+                    item_ty: ValueType::Ref(None),
+                    array_type_id,
+                    array: words.array,
+                    nolength,
+                    gckind,
+                },
+            });
             return Ok(());
         }
         // Container shape, captured before `inner` is consumed below —
@@ -11631,6 +11716,8 @@ impl<'a> Lowering<'a> {
         if dyn_vtable {
             field = field.with_vec_part(crate::model::VecFieldPart::FatVtable);
         }
+        let field_base = base.clone();
+        let field_name_for_ann = field.name.clone();
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::FieldRead {
@@ -11640,6 +11727,7 @@ impl<'a> Lowering<'a> {
                 pure: false,
             },
         });
+        stamp_tuple_item_from_parent(&field_base, &field_name_for_ann, &res);
         if read_rstr_attr {
             stamp_as_rstr_str(&res);
             self.exception_rstr_attr_vars.push(res.clone());
@@ -12751,7 +12839,7 @@ impl<'a> Lowering<'a> {
                     self.local_var
                         .get(i as usize)
                         .and_then(|slot| slot.as_ref()),
-                    Some(LocalValue::Pair(_, _, _))
+                    Some(LocalValue::Pair(_, _, _, _))
                 ) =>
             {
                 // A window's one-word consumer sees the `CCHARP` data
@@ -13761,16 +13849,19 @@ impl<'a> Lowering<'a> {
                         let res = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        let field_base = base.clone();
+                        let field_name = format!("__pos_{idx}");
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(res.clone()),
                             kind: OpKind::FieldRead {
                                 base,
-                                field: FieldDescriptor::new(format!("__pos_{idx}"), Some(owner))
+                                field: FieldDescriptor::new(field_name.clone(), Some(owner))
                                     .with_inline_vec(inline_vec),
                                 ty,
                                 pure: false,
                             },
                         });
+                        stamp_tuple_item_from_parent(&field_base, &field_name, &res);
                         stamp_raw_u8_ccharp(&res, &place_ty, self.llbc);
                         stamp_fn_ptr(
                             &res,

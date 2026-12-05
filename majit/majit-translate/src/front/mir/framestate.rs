@@ -282,6 +282,9 @@ pub(in crate::front::mir) enum LocalValue {
         crate::flowspace::model::Variable,
         crate::flowspace::model::Variable,
         Option<crate::flowspace::model::Variable>,
+        /// Repeat GC-array view start (`ListIteratorRepr`). `None` is 0
+        /// (`RangeTo` / `RangeFull`).
+        Option<crate::flowspace::model::Variable>,
     ),
     SliceIter {
         items: crate::flowspace::model::Variable,
@@ -305,7 +308,7 @@ impl LocalValue {
             | LocalValue::ItemAddr(var) => Ok(var.clone()),
             // The cursor, never the item pointer.
             LocalValue::SliceIter { index, .. } => Ok(index.clone()),
-            LocalValue::Pair(_, _, _) => Err(LowerError::Unsupported(
+            LocalValue::Pair(_, _, _, _) => Err(LowerError::Unsupported(
                 "pair-slice local read as one word".to_string(),
             )),
         }
@@ -323,7 +326,7 @@ impl LocalValue {
         LowerError,
     > {
         match self {
-            LocalValue::Pair(ptr, len, _) => Ok((ptr.clone(), len.clone())),
+            LocalValue::Pair(ptr, len, _, _) => Ok((ptr.clone(), len.clone())),
             LocalValue::SliceIter { index, items, .. } => Ok((index.clone(), items.clone())),
             LocalValue::One(_)
             | LocalValue::FieldInterior(_, _)
@@ -342,7 +345,7 @@ impl LocalValue {
             LocalValue::One(var)
             | LocalValue::FieldInterior(var, _)
             | LocalValue::ScalarAddress(var, _)
-            | LocalValue::Pair(var, _, _)
+            | LocalValue::Pair(var, _, _, _)
             | LocalValue::ItemAddr(var) => var.clone(),
             LocalValue::SliceIter { index, .. } => index.clone(),
         }
@@ -357,10 +360,13 @@ impl LocalValue {
             | LocalValue::ItemAddr(var) => {
                 vec![var.clone()]
             }
-            LocalValue::Pair(ptr, len, owner) => {
+            LocalValue::Pair(ptr, len, owner, start) => {
                 let mut words = vec![ptr.clone(), len.clone()];
                 if let Some(owner) = owner {
                     words.push(owner.clone());
+                }
+                if let Some(start) = start {
+                    words.push(start.clone());
                 }
                 words
             }
@@ -383,11 +389,14 @@ impl LocalValue {
             | LocalValue::FieldInterior(var, _)
             | LocalValue::ScalarAddress(var, _)
             | LocalValue::ItemAddr(var) => map_word(var),
-            LocalValue::Pair(ptr, len, owner) => {
+            LocalValue::Pair(ptr, len, owner, start) => {
                 map_word(ptr);
                 map_word(len);
                 if let Some(owner) = owner {
                     map_word(owner);
+                }
+                if let Some(start) = start {
+                    map_word(start);
                 }
             }
             LocalValue::SliceIter { items, index } => {

@@ -972,7 +972,7 @@ impl<'a> Lowering<'a> {
                 | LocalValue::FieldInterior(v, _)
                 | LocalValue::ScalarAddress(v, _)
                 | LocalValue::ItemAddr(v) => v,
-                LocalValue::Pair(v, _, _) => v,
+                LocalValue::Pair(v, _, _, _) => v,
                 LocalValue::SliceIter { items, .. } => items,
             };
             if bound == var {
@@ -5124,7 +5124,7 @@ impl<'a> Lowering<'a> {
                 continue;
             };
             match value {
-                LocalValue::Pair(ptr, len, _) if ptr == var => return Some(len.clone()),
+                LocalValue::Pair(ptr, len, _, _) if ptr == var => return Some(len.clone()),
                 LocalValue::One(ptr) if ptr == var => {
                     let shadow = self.len_shadow.get(local).copied().flatten()?;
                     if let Some(LocalValue::One(len)) =
@@ -8007,6 +8007,10 @@ impl<'a> Lowering<'a> {
                 },
             });
         }
+        // `TupleRepr.newtuple` / `SomeTuple`: item annotations live on
+        // the tuple. `getitem_internal` then reads field N with
+        // `lltypes[index]`.
+        stamp_tuple_from_item_vars(&res, args);
         res
     }
 
@@ -10513,11 +10517,9 @@ impl<'a> Lowering<'a> {
         if !(untyped || self.var_is_int_kind(value)) {
             return;
         }
-        if !self
-            .local_var
-            .iter()
-            .any(|slot| matches!(slot.as_ref(), Some(LocalValue::Pair(ptr, _, _)) if ptr == value))
-        {
+        if !self.local_var.iter().any(
+            |slot| matches!(slot.as_ref(), Some(LocalValue::Pair(ptr, _, _, _)) if ptr == value),
+        ) {
             return;
         }
         stamp_as_ccharp(value);

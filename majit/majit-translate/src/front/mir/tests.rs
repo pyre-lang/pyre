@@ -39293,13 +39293,230 @@ fn object_vec_deref_mut_iter_mut_store_writes_through_the_buffer() {
     );
 }
 
+fn field_write_value_of(ops: &[&SpaceOperation], base_id: u64, field_name: &str) -> Option<u64> {
+    ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == base_id && field.name == field_name => {
+            value.as_variable().map(|var| var.id())
+        }
+        _ => None,
+    })
+}
+
+fn var_traces_to_repeat(graph: &crate::model::FunctionGraph, start: u64, repeat_id: u64) -> bool {
+    let ops: Vec<&SpaceOperation> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![start];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if id == repeat_id {
+            return true;
+        }
+        for block in &graph.blocks {
+            for (slot, inp) in block.inputargs.iter().enumerate() {
+                if inp.id() != id {
+                    continue;
+                }
+                for pred in &graph.blocks {
+                    for link in &pred.exits {
+                        if link.target != block.id {
+                            continue;
+                        }
+                        if let Some(arg) = link.args.get(slot).and_then(LinkArg::as_variable) {
+                            stack.push(arg.id());
+                        }
+                    }
+                }
+            }
+        }
+        for op in &ops {
+            if op.result.as_ref().map(|var| var.id()) != Some(id) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => {
+                    stack.push(operand.id());
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|leaf| {
+                    leaf == "same_as" || leaf == "__cast_instance_intrinsic"
+                }) =>
+                {
+                    if let Some(arg) = crate::model::call_arg_vars(args).first() {
+                        stack.push(arg.id());
+                    }
+                }
+                OpKind::FieldRead { base, field, .. } => {
+                    stack.push(base.id());
+                    if let Some(written) = field_write_value_of(&ops, base.id(), &field.name) {
+                        stack.push(written);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for op in &ops {
+            if let OpKind::FieldWrite {
+                base, field, value, ..
+            } = &op.kind
+                && base.id() == id
+                && field.name == "ptr"
+                && let Some(written) = value.as_variable()
+            {
+                stack.push(written.id());
+            }
+        }
+    }
+    false
+}
+
+fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
+    use crate::model::{ArrayGcKind, CallTarget, OpKind};
+    let ops = graph_ops(graph);
+    let leaf_of = |op: &SpaceOperation| -> Option<String> {
+        match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().cloned(),
+            _ => None,
+        }
+    };
+    let call_args = |op: &SpaceOperation| -> Vec<u64> {
+        match &op.kind {
+            OpKind::Call { args, .. } => crate::model::call_arg_vars(args)
+                .into_iter()
+                .map(|var| var.id())
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let repeat = ops
+        .iter()
+        .find(|op| leaf_of(op).as_deref() == Some("__array_repeat"));
+    let Some(repeat) = repeat else {
+        panic!("Repeat must be __array_repeat; ops={ops:?}");
+    };
+    let repeat_id = repeat.result.as_ref().expect("__array_repeat result").id();
+    let stores: Vec<&SpaceOperation> = ops
+        .iter()
+        .copied()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::ArrayWrite {
+                    gckind: ArrayGcKind::Gc,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(stores.len(), 1, "one GC array store; ops={ops:?}");
+    let OpKind::ArrayWrite { base, .. } = &stores[0].kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    assert!(
+        var_traces_to_repeat(graph, base.id(), repeat_id),
+        "GC array store base must be the Repeat array; base={} repeat={repeat_id}",
+        base.id()
+    );
+    // `ListIteratorRepr` keeps the traced array; after Interior SROA the
+    // store still names that pointer (`rewrite_op_setarrayitem`).
+    assert!(
+        matches!(
+            base.concretetype(),
+            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(ref parent))
+                if matches!(
+                    parent.TO,
+                    crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
+                )
+        ),
+        "iterator items stay Ptr(GcArray); base={base:?}"
+    );
+    // `EnumerateIteratorRepr.rtype_next` yields the index as `__pos_0`
+    // of the `Some` payload; the item is the GC array store above.
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__pos_0" && field.owner_root.as_deref() == Some("Option")
+        )),
+        "Enumerate::next yields the index word"
+    );
+    let leaves: Vec<String> = ops.iter().filter_map(|op| leaf_of(op)).collect();
+    assert!(
+        leaves.iter().any(|leaf| leaf == "next"),
+        "iterator steps with IterMut::next: {leaves:?}"
+    );
+    for forbidden in [
+        "index_mut",
+        "enumerate",
+        "iter_mut",
+        "ll_slice_setitem_fast_r",
+        "ll_slice_setitem_fast",
+        "ll_slice_offset_r",
+        "ll_slice_offset",
+        "gcarray_from_pyobject_vec",
+    ] {
+        assert!(
+            !leaves.iter().any(|leaf| leaf == forbidden),
+            "{forbidden} must not stay residual: {leaves:?}"
+        );
+    }
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op.kind, OpKind::RawStore { .. })),
+        "store must not be raw; ops={ops:?}"
+    );
+    let cast_of_repeat: Vec<u64> = ops
+        .iter()
+        .filter(|op| {
+            leaf_of(op).as_deref() == Some("cast_ptr_to_int")
+                && call_args(op).first() == Some(&repeat_id)
+        })
+        .filter_map(|op| op.result.as_ref().map(|var| var.id()))
+        .collect();
+    assert!(
+        cast_of_repeat.is_empty(),
+        "items must not be an integer address of the array; ops={ops:?}"
+    );
+    let word = crate::layout::target_word_size() as u64;
+    let word_ids: Vec<u64> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::ConstUInt(value) if *value == word => op.result.as_ref().map(|var| var.id()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::BinOp { op, lhs, rhs, .. }
+                if op == "add"
+                    && word_ids.iter().any(|wid| lhs.id() == *wid || rhs.id() == *wid)
+        )),
+        "items must not be int_add of an items address; ops={ops:?}"
+    );
+}
+
 /// `[T; N]` Repeat of an object pointer, then `&mut arr[..n].iter_mut().enumerate()`
-/// and `*slot = v`. The store is `ll_slice_setitem_fast` of the items base
-/// (`FixedSizeListRepr` / `ll_fixed_items` / `ll_setitem_fast`), not a
-/// residual `index_mut` and not a `RawStore` of a GC word.
+/// and `*slot = v`. The store is `setarrayitem_gc` on the GC array
+/// (`FixedSizeListRepr` / `InteriorPtrRepr` / `rewrite_op_setarrayitem`),
+/// not a raw store of an integer items address.
 #[test]
 fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
-    use crate::model::{CallTarget, OpKind};
     let span = fixture_span();
     let generics = serde_json::json!({
         "regions": [], "types": [], "const_generics": [], "trait_refs": []
@@ -39326,10 +39543,21 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
     let range_ty = serde_json::json!({
         "Adt": {"id": 4, "generics": {"types": [usize_ty.clone()]}}
     });
-    let opt_ty = serde_json::json!({
-        "Adt": {"id": 3, "generics": {"types": [objptr.clone()]}}
-    });
     let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [usize_ty.clone(), slot_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
+    });
     let unit = serde_json::json!({"Tuple": []});
     let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
@@ -39359,7 +39587,7 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
     };
     let tuple_field = serde_json::json!({
         "kind": {"Projection": [place(14, &opt_ty), {"Field": [1, 0]}]},
-        "ty": opt_ty
+        "ty": tuple_ty
     });
     let item_field = serde_json::json!({
         "kind": {"Projection": [tuple_field, {"Field": [null, 1]}]},
@@ -39515,103 +39743,441 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let graph = crate::test_support::lower_function(&llbc, "repeat_store")
         .unwrap_or_else(|err| panic!("lower repeat_store: {err}"));
-    let ops = graph_ops(&graph);
-    let leaf_of = |op: &SpaceOperation| -> Option<String> {
-        match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().cloned(),
-            _ => None,
-        }
-    };
-    let call_args = |op: &SpaceOperation| -> Vec<u64> {
-        match &op.kind {
-            OpKind::Call { args, .. } => crate::model::call_arg_vars(args)
-                .into_iter()
-                .map(|var| var.id())
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    let repeat = ops
-        .iter()
-        .find(|op| leaf_of(op).as_deref() == Some("__array_repeat"));
-    let Some(repeat) = repeat else {
-        panic!("Repeat must be __array_repeat; ops={ops:?}");
-    };
-    let repeat_id = repeat.result.as_ref().expect("__array_repeat result").id();
-    let cast = ops.iter().find(|op| {
-        leaf_of(op).as_deref() == Some("cast_ptr_to_int")
-            && call_args(op).first() == Some(&repeat_id)
+    assert_repeat_object_array_gc_store(&graph);
+}
+
+/// Same Repeat enumerate store, with the `Some` payload moved into a
+/// `(usize, &mut T)` temporary before the item is projected
+/// (`EnumerateIteratorRepr.rtype_next` `newtuple`).
+#[test]
+fn repeat_object_array_enumerate_tuple_temp_store_writes_gc_array() {
+    let span = fixture_span();
+    let generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
     });
-    let Some(cast) = cast else {
-        panic!("items base must cast the array header; ops={ops:?}");
-    };
-    let cast_id = cast.result.as_ref().expect("cast result").id();
-    let r_uint = ops.iter().find(|op| {
-        leaf_of(op).as_deref() == Some("r_uint") && call_args(op).first() == Some(&cast_id)
+    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
+    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "2"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
+    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
+    let slice_ty = serde_json::json!({
+        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
     });
-    let Some(r_uint) = r_uint else {
-        panic!("header cast must be retyped r_uint; ops={ops:?}");
-    };
-    let unsigned_id = r_uint.result.as_ref().expect("r_uint result").id();
-    let word = crate::layout::target_word_size() as u64;
-    let word_ids: Vec<u64> = ops
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::ConstUInt(value) if *value == word => op.result.as_ref().map(|var| var.id()),
-            _ => None,
+    let iter_ty = serde_json::json!({
+        "Adt": {"id": 1, "generics": {"types": [objptr.clone()]}}
+    });
+    let enum_ty = serde_json::json!({
+        "Adt": {"id": 2, "generics": {"types": [iter_ty.clone()]}}
+    });
+    let enum_mut = serde_json::json!({"Ref": ["'_", enum_ty, "Mut"]});
+    let range_ty = serde_json::json!({
+        "Adt": {"id": 4, "generics": {"types": [usize_ty.clone()]}}
+    });
+    let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [usize_ty.clone(), slot_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = serde_json::json!({
+        "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
+    let call = |fun: u64,
+                args: Vec<serde_json::Value>,
+                dest: serde_json::Value,
+                target: u64,
+                statements: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "statements": statements,
+            "terminator": {"span": span, "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": generics}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 7
+            }}}
         })
-        .collect();
+    };
+    let deref_of = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"Projection": [place(index, ty), "Deref"]},
+            "ty": ty
+        })
+    };
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [place(14, &opt_ty), {"Field": [1, 0]}]},
+        "ty": tuple_ty
+    });
+    let item_field = serde_json::json!({
+        "kind": {"Projection": [place(16, &tuple_ty), {"Field": [null, 1]}]},
+        "ty": slot_ty
+    });
+    let deref_slot = serde_json::json!({
+        "kind": {"Projection": [place(15, &slot_ty), "Deref"]},
+        "ty": objptr
+    });
+    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
+    let fun = |id: u64,
+               path: &[&str],
+               inputs: Vec<serde_json::Value>,
+               output: serde_json::Value,
+               body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": id,
+            "item_meta": meta(path),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": body
+        })
+    };
+    let body = serde_json::json!({"Unstructured": {
+        "span": span,
+        "locals": {"arg_count": 2, "locals": [
+            local(0, Some("ret"), &unit),
+            local(1, Some("value"), &objptr),
+            local(2, Some("end"), &usize_ty),
+            local(3, Some("items"), &array_ty),
+            local(4, Some("items_mut"), &array_mut),
+            local(5, Some("window"), &range_ty),
+            local(6, Some("sub"), &slice_ty),
+            local(7, Some("sub_mut"), &slice_ty),
+            local(8, Some("iter"), &iter_ty),
+            local(9, Some("enumerated"), &enum_ty),
+            local(10, Some("into"), &enum_ty),
+            local(11, Some("carrier"), &enum_ty),
+            local(12, Some("carrier_mut"), &enum_mut),
+            local(13, Some("carrier_re"), &enum_mut),
+            local(14, Some("next"), &opt_ty),
+            local(15, Some("slot"), &slot_ty),
+            local(16, Some("payload"), &tuple_ty)
+        ]},
+        "body": [
+            call(1, vec![
+                serde_json::json!({"Read": place(4, &array_mut)}),
+                serde_json::json!({"Read": place(5, &range_ty)})
+            ], place(6, &slice_ty), 1, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(0, &unit),
+                    {"Aggregate": ["Tuple", []]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(3, &array_ty),
+                    {"Repeat": {
+                        "operand": {"Read": place(1, &objptr)},
+                        "count": null,
+                        "elem_is_copy": true,
+                        "elem_is_sized": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(4, &array_mut),
+                    {"Ref": {
+                        "place": place(3, &array_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(5, &range_ty),
+                    {"Aggregate": [
+                        {"Adt": [4, null, null]},
+                        [{"Read": place(2, &usize_ty)}]
+                    ]}
+                ]}})
+            ]),
+            call(2, vec![serde_json::json!({"Read": place(7, &slice_ty)})], place(8, &iter_ty), 2, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(7, &slice_ty),
+                    {"Ref": {
+                        "place": deref_of(6, &slice_ty),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            call(3, vec![serde_json::json!({"Read": place(8, &iter_ty)})], place(9, &enum_ty), 3, vec![]),
+            call(4, vec![serde_json::json!({"Read": place(9, &enum_ty)})], place(10, &enum_ty), 4, vec![]),
+            call(5, vec![serde_json::json!({"Read": place(13, &enum_mut)})], place(14, &opt_ty), 5, vec![
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(11, &enum_ty),
+                    {"Use": [{"Read": place(10, &enum_ty)}, "No"]}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(12, &enum_mut),
+                    {"Ref": {
+                        "place": place(11, &enum_ty),
+                        "kind": "Mut",
+                        "ptr_metadata": null
+                    }}
+                ]}}),
+                serde_json::json!({"span": span, "kind": {"Assign": [
+                    place(13, &enum_mut),
+                    {"Ref": {
+                        "place": deref_of(12, &enum_mut),
+                        "kind": "TwoPhaseMut",
+                        "ptr_metadata": null
+                    }}
+                ]}})
+            ]),
+            {"statements": [
+                {"span": span, "kind": {"Assign": [
+                    place(16, &tuple_ty),
+                    {"Use": [{"Read": payload_field}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    place(15, &slot_ty),
+                    {"Use": [{"Read": item_field}, "No"]}
+                ]}},
+                {"span": span, "kind": {"Assign": [
+                    deref_slot,
+                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
+                ]}}
+            ], "terminator": {"span": span, "kind": {"Goto": {"target": 6}}}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+        ]
+    }});
+    let range_fields = serde_json::json!([{
+        "name": "end",
+        "ty": usize_ty.clone(),
+        "attr_info": null
+    }]);
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
+                {"def_id": 1, "item_meta": meta(&["core", "slice", "iter", "IterMut"]), "kind": {"Struct": []}},
+                {"def_id": 2, "item_meta": meta(&["core", "iter", "adapters", "enumerate", "Enumerate"]), "kind": {"Struct": []}},
+                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
+                struct_decl(4, ident_path(&["core", "ops", "range", "RangeTo"]), range_fields, false)
+            ],
+            "fun_decls": [
+                fun(0, &["fixture", "repeat_tuple_temp"], vec![objptr.clone(), usize_ty.clone()], unit.clone(), body),
+                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
+                fun(2, &["core", "slice", "<Impl>", "iter_mut"], vec![slice_ty.clone()], iter_ty.clone(), serde_json::json!("Opaque")),
+                fun(3, &["core", "iter", "traits", "iterator", "Iterator", "enumerate"], vec![iter_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
+                fun(4, &["core", "iter", "traits", "collect", "<Impl>", "into_iter"], vec![enum_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
+                fun(5, &["core", "iter", "adapters", "enumerate", "Enumerate", "next"], vec![enum_mut.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
+            ],
+            "global_decls": [], "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeat_tuple_temp")
+        .unwrap_or_else(|err| panic!("lower repeat_tuple_temp: {err}"));
+    assert_repeat_object_array_gc_store(&graph);
+}
+
+/// A constant `&[usize]` may feed `len` / `is_empty`. An item-reading
+/// consumer (`as_ptr`) must not receive a null data pointer.
+#[test]
+fn const_slice_item_reader_does_not_see_null_data_ptr() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
+    let ptr_ty = serde_json::json!({"RawPtr": [usize_ty(), "Const"]});
+    let path = ["fixture", "<Impl>", "OFFSETS"];
+    let tref = serde_json::json!({
+        "kind": {
+            "TraitImpl": {
+                "id": 0,
+                "generics": empty_generics()
+            }
+        }
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_as_ptr"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ptr_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": ptr_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 1}, "ty": slice_ty},
+                            {"Use": [{"Const": [
+                                {"TraitConst": [tref, 0]},
+                                slice_ty
+                            ]}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": empty_generics()
+                            }},
+                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
+                        },
+                        "dest": {"kind": {"Local": 0}, "ty": ptr_ty},
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let n = 1usize;
+    let elem = usize_ty();
+    let array_ty = serde_json::json!({"Array": [elem.clone(), n, null]});
+    let array_ref_ty = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
+    let consts = vec![serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        elem.clone()
+    ]})];
+    let local = |index: u64, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": null,
+            "span": span_json(),
+            "ty": ty
+        })
+    };
+    let assign = |dest: u64, dest_ty: &serde_json::Value, rvalue: serde_json::Value| {
+        serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [
+                {"kind": {"Local": dest}, "ty": dest_ty},
+                rvalue
+            ]}
+        })
+    };
+    let init_body = serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            local(0, &slice_ty),
+            local(1, &array_ref_ty),
+            local(2, &array_ref_ty),
+            local(3, &array_ref_ty),
+            local(6, &array_ty)
+        ]},
+        "body": [{
+            "statements": [
+                assign(6, &array_ty, serde_json::json!({
+                    "Aggregate": [{"Array": [elem, n, null]}, consts]
+                })),
+                assign(3, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {"kind": {"Local": 6}, "ty": array_ty},
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(2, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 3}, "ty": array_ref_ty},
+                                "Deref"
+                            ]},
+                            "ty": array_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(1, &array_ref_ty, serde_json::json!({
+                    "Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 2}, "ty": array_ref_ty},
+                                "Deref"
+                            ]},
+                            "ty": array_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }
+                })),
+                assign(0, &slice_ty, serde_json::json!({
+                    "UnaryOp": [
+                        {"Cast": {"Unsize": [slice_ty, {"Length": n}, []]}},
+                        {"Move": {"kind": {"Local": 1}, "ty": array_ref_ty}}
+                    ]
+                }))
+            ],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }});
+    let mut init = init_fun(1, &path, init_body);
+    init["signature"]["output"] = slice_ty.clone();
+    let as_ptr = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["core", "slice", "<Impl>", "as_ptr"], "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [slice_ty],
+            "output": ptr_ty
+        },
+        "body": "Opaque"
+    });
+    let mut global = named_const_global(1, &path, "", true, "NamedConst", 1);
+    global["ty"] = slice_ty.clone();
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [reader, init, as_ptr],
+            "global_decls": [null, global],
+            "trait_decls": [],
+            "trait_impls": [{
+                "def_id": 0,
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [slice_ty],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                },
+                "consts": [{"id": 1}]
+            }]
+        }
+    });
+    let llbc =
+        Llbc::from_slice(file.to_string().as_bytes()).expect("const slice as_ptr fixture parses");
+    let err = crate::test_support::lower_function(&llbc, "offsets_as_ptr")
+        .expect_err("item-reading consumer of a constant slice stays Unsupported");
+    let msg = err.to_string();
     assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::BinOp { op, lhs, rhs, .. }
-                if op == "add"
-                    && ((lhs.id() == unsigned_id && word_ids.contains(&rhs.id()))
-                        || (rhs.id() == unsigned_id && word_ids.contains(&lhs.id())))
-        )),
-        "items base is header + word; ops={ops:?}"
-    );
-    let stores: Vec<u64> = ops
-        .iter()
-        .filter(|op| leaf_of(op).as_deref() == Some("ll_slice_setitem_fast_r"))
-        .filter_map(|op| call_args(op).first().copied())
-        .collect();
-    assert_eq!(
-        stores.len(),
-        1,
-        "one store through the item address; ops={ops:?}"
-    );
-    assert_ne!(
-        stores[0], repeat_id,
-        "setitem must not receive the array header"
-    );
-    let leaves: Vec<String> = ops.iter().filter_map(|op| leaf_of(op)).collect();
-    for forbidden in [
-        "index_mut",
-        "enumerate",
-        "iter_mut",
-        "gcarray_from_pyobject_vec",
-    ] {
-        assert!(
-            !leaves.iter().any(|leaf| leaf == forbidden),
-            "{forbidden} must not stay residual: {leaves:?}"
-        );
-    }
-    let pos0 = ops
-        .iter()
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
-            )
-        })
-        .count();
-    assert_eq!(
-        pos0, 1,
-        "one __pos_0 read of the enumerate option; ops={ops:?}"
+        msg.contains("pair slice constant"),
+        "constant slice must not yield a null data pointer to as_ptr: {msg}"
     );
 }
 
