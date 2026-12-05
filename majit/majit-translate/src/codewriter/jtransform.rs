@@ -4102,17 +4102,7 @@ impl<'a> Transformer<'a> {
         let mut incoming: Vec<Option<crate::flowspace::model::Constant>> = vec![None; n];
         let mut agree = vec![true; n];
         let mut saw = vec![false; n];
-        // Incoming Constants from `iterblocks()` predecessors
-        // (`_do_renaming_on_link`). After `transform_dead_code` the
-        // unfollowed Some arm is gone; a Transformer unit test that
-        // skipped annotation still has that continue, so skip blocks
-        // that `iterblocks()` does not reach.
-        let reachable: std::collections::HashSet<_> =
-            graph.iterblocks_order().into_iter().collect();
         for pred in &graph.blocks {
-            if !reachable.contains(&pred.id) {
-                continue;
-            }
             for link in &pred.exits {
                 if link.target != target || link.args.len() != n {
                     continue;

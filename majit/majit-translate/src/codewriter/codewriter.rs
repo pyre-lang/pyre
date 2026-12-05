@@ -1842,12 +1842,16 @@ fn func_result_kind(graph_name: &str, declared: Option<char>, cfg_kind: char) ->
 /// returns: every path raises or aborts.
 fn returnblock_predecessor_count(graph: &FunctionGraph) -> usize {
     let ret = graph.returnblock;
-    // `flowspace/model.py iterblocks` / `annrpython.py flowin`: a
-    // folded-None Some arm is not a predecessor of the return var.
+    // Live blocks only: the startblock's reach plus the preserved
+    // secondary entries (`live_block_flags`). A folded-None Some arm
+    // is not a predecessor of the return var (`annrpython.py flowin`).
+    let live = crate::translator::rtyper::legacy_resolve::live_block_flags(graph);
     graph
-        .iterblocks()
+        .blocks
         .iter()
-        .map(|block| block.exits.iter().filter(|link| link.target == ret).count())
+        .enumerate()
+        .filter(|(idx, _)| live.get(*idx).copied().unwrap_or(false))
+        .map(|(_, block)| block.exits.iter().filter(|link| link.target == ret).count())
         .sum()
 }
 
