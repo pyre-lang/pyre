@@ -12278,14 +12278,13 @@ impl Lowering<'_> {
         })
     }
 
-    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
-    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
-    fn emit_signed_word_fn_ptr_load(
+    /// Signed-word `raw_load` at `offset` (`FnPtrCell::get` at 0,
+    /// `OnceLock<fn>::get` at the LLBC payload offset).
+    fn emit_signed_word_load(
         &mut self,
         bb_id: crate::model::BlockId,
         base: Variable,
         offset: i64,
-        stamp_ty: &TyRef,
     ) -> Variable {
         let offset_v = self
             .graph
@@ -12297,13 +12296,6 @@ impl Lowering<'_> {
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        stamp_fn_ptr(
-            &res,
-            stamp_ty,
-            self.llbc,
-            self.static_addrs.error_carrier,
-            self.struct_fields,
-        );
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::RawLoad {
@@ -12314,6 +12306,26 @@ impl Lowering<'_> {
                 is_item_signed: true,
             },
         });
+        res
+    }
+
+    /// Signed-word `raw_load` of a fn-pointer niche (`FnPtrCell::get` at
+    /// offset 0, `OnceLock<fn>::get` at the LLBC payload offset).
+    fn emit_signed_word_fn_ptr_load(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        offset: i64,
+        stamp_ty: &TyRef,
+    ) -> Variable {
+        let res = self.emit_signed_word_load(bb_id, base, offset);
+        stamp_fn_ptr(
+            &res,
+            stamp_ty,
+            self.llbc,
+            self.static_addrs.error_carrier,
+            self.struct_fields,
+        );
         res
     }
 }

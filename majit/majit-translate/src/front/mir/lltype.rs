@@ -9364,9 +9364,9 @@ pub(in crate::front::mir) fn tyref_type_decl<'a>(
 /// Byte offset of the `OnceLock<fn>` payload word — the LLBC `value`
 /// field. `OnceLock` is `repr(Rust)` with a platform-dependent layout,
 /// so only Charon's computed layout may be used: the `value` field
-/// offset from `field_offsets` (`type_decl_struct_field_offset`). `None`
-/// when that offset is missing or unchosen; the caller must not fold
-/// `OnceLock::get`.
+/// offset from `field_offsets` (`type_decl_struct_field_offset`).
+/// `None` when that offset is missing or unchosen; the caller must not
+/// fold `OnceLock::get`.
 pub(in crate::front::mir) fn oncelock_fn_payload_offset(ty: &TyRef, llbc: &Llbc) -> Option<i64> {
     let td = tyref_type_decl(ty, llbc)?;
     let fields = type_decl_struct_fields(td, llbc)?;
