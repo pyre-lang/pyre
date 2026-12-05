@@ -565,14 +565,14 @@ fn alloc_callee_frame(
     ) {
         Ok(frame) => frame,
         Err(mut e) => {
-            publish_residual_call_exception(e.to_exc_object());
+            publish_residual_call_error(e);
             return std::ptr::null_mut();
         }
     };
     let boxed = match pyre_interpreter::pyframe::FrameBox::new(frame) {
         Ok(boxed) => boxed,
         Err(mut e) => {
-            publish_residual_call_exception(e.to_exc_object());
+            publish_residual_call_error(e);
             return std::ptr::null_mut();
         }
     };
@@ -684,7 +684,7 @@ extern "C" fn jit_call_user_function_from_frame(
     // Depth tracked by ExecutionContext::py_recursion_depth (eval-loop entry).
     match pyre_interpreter::call::call_user_function(frame, callable, args) {
         Ok(result) => result as i64,
-        Err(mut err) => {
+        Err(err) => {
             // llmodel.py _store_exception: write the exception
             // to the backend's `_exception_emulator` tp/val cells. The
             // matching GUARD_NO_EXCEPTION in the trace then reads
@@ -693,10 +693,7 @@ extern "C" fn jit_call_user_function_from_frame(
             // PyError through a side channel — that would let the
             // interpreter-side eval loop surface it before the guard
             // machinery sees it, bypassing try/except.
-            let exc_obj = err.to_exc_object();
-            if exc_obj != pyre_object::PY_NULL {
-                store_jit_exception(exc_obj as i64);
-            }
+            store_jit_exception(error_carrier_for_publication(err) as i64);
             0 // garbage — GUARD_NO_EXCEPTION will fire
         }
     }
@@ -707,6 +704,12 @@ extern "C" fn jit_call_user_function_from_frame(
 /// GuardNoException after the call detects it. One arm per backend; the wasm
 /// backend keeps the pending exception in shared linear memory.
 pub(crate) fn store_jit_exception(value: i64) {
+    let obj = value as PyObjectRef;
+    debug_assert!(
+        !pyre_interpreter::error::is_pyerror_object(obj)
+            || !unsafe { (*(obj as *mut pyre_interpreter::error::PyErrorObject)).exc_object }
+                .is_null()
+    );
     #[cfg(feature = "cranelift")]
     majit_backend_cranelift::jit_exc_raise(value);
     #[cfg(feature = "dynasm")]
@@ -768,17 +771,46 @@ extern "C" fn jit_exc_fetch_shim() -> i64 {
 pub(crate) fn publish_residual_call_exception(obj: PyObjectRef) {
     // Every residual raise enters the two exception channels here, so this is
     // the one place that can hold the line on what they may carry — and the
-    // one place where the producer is still on the stack.  Both consumers
-    // (`GUARD_NO_EXCEPTION` in compiled code, `_exit_frame_with_exception` in
-    // the blackhole) end up reading the value's `ExcKind` tag through a match
-    // with no wildcard arm; see `exit_frame_exception_ref`.
+    // one place where the producer is still on the stack. During the carrier
+    // migration the channels carry either a `W_BaseException` or a
+    // `PyErrorObject`; see `exit_frame_exception_ref`.
     if !obj.is_null()
         && unsafe { pyre_object::interp_exceptions::w_exception_kind_checked(obj) }.is_none()
+        && !pyre_interpreter::error::is_pyerror_object(obj)
     {
         reject_non_exception_channel_value(obj, "publish_residual_call_exception", String::new);
     }
+    debug_assert!(
+        !pyre_interpreter::error::is_pyerror_object(obj)
+            || !unsafe { (*(obj as *mut pyre_interpreter::error::PyErrorObject)).exc_object }
+                .is_null()
+    );
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(obj as i64));
     store_jit_exception(obj as i64);
+}
+
+/// Memoise `OperationError.get_w_value` and return the carrier word used by
+/// `blackhole.py _exit_frame_with_exception`.
+fn memoise_error_carrier(error: &mut pyre_interpreter::PyError) -> PyObjectRef {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = error.pin(&roots);
+    let _ = error.to_exc_object();
+    error.reload(&roots, slot);
+    debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
+    error.as_raw() as PyObjectRef
+}
+
+pub(crate) fn error_carrier_for_publication(mut error: pyre_interpreter::PyError) -> PyObjectRef {
+    memoise_error_carrier(&mut error)
+}
+
+/// Publish an `OperationError` carrier through the residual exception pair.
+///
+/// `error.py OperationError.get_w_value` remains available through the
+/// carrier's memo, while `blackhole.py _exit_frame_with_exception` propagates
+/// the carrier itself.
+pub(crate) fn publish_residual_call_error(error: pyre_interpreter::PyError) {
+    publish_residual_call_exception(error_carrier_for_publication(error));
 }
 
 /// The caller's residual-call exception pair, taken out of its cells for the
@@ -1036,7 +1068,7 @@ fn get_current_qmut_instance(field_addr: i64) -> Arc<dyn majit_ir::QuasiImmutHan
 /// `BH_LAST_EXC_VALUE` see it in place of the original exception.
 fn publish_residual_traceback_alloc_error() {
     let mut err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
-    publish_residual_call_exception(err.to_exc_object());
+    publish_residual_call_error(err);
 }
 
 /// `pytraceback.py record_application_traceback` for a blackhole frame.
@@ -1061,13 +1093,16 @@ fn try_record_caught_blackhole_traceback(
     if frame_ptr.is_null() || exc_value == 0 {
         return true;
     }
+    let frame_anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame_ptr) };
     // `pyopcode.py` `handle_operation_error` records a traceback for an
     // `OperationError`. The forwards path and the attach below read
     // `W_BaseException` slots, so a raised value that is not an exception
     // instance returns before either read. `false` is only an allocation
     // failure (`PyTraceback.__init__`); this skip must not replace the
     // value in flight.
-    if unsafe { !pyre_object::is_exception(exc_value as PyObjectRef) } {
+    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
+        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
+    {
         return true;
     }
     // Both operands are raw i64 copies of GC refs. The blackhole roots the
@@ -1075,7 +1110,6 @@ fn try_record_caught_blackhole_traceback(
     // these argument copies; a wasm local is invisible to `walk_roots`, and
     // an inlined-callee `PyFrame` is a nursery object. Pin the pair before
     // any work that can collect (`decode_instruction_at`, traceback attach).
-    let frame_anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame_ptr) };
     let _roots = pyre_object::gc_roots::push_roots();
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(exc_value as pyre_object::PyObjectRef);
@@ -1115,7 +1149,7 @@ fn try_record_caught_blackhole_traceback(
         let frame_ptr = frame_anchor.live();
         let (owns_head, head_lasti) = unsafe {
             let head =
-                pyre_object::interp_exceptions::w_exception_get_traceback(exc_value as PyObjectRef);
+                pyre_interpreter::error::exc_cell_application_traceback(exc_value as PyObjectRef);
             let owns = !head.is_null()
                 && pyre_interpreter::pytraceback::is_pytraceback(head)
                 && pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) == frame_ptr;
@@ -1176,7 +1210,7 @@ fn try_record_caught_blackhole_traceback(
     // failed `PyTraceback.__init__` does not count as a recorded node.
     unsafe {
         let head =
-            pyre_object::interp_exceptions::w_exception_get_traceback(exc_value as PyObjectRef);
+            pyre_interpreter::error::exc_cell_application_traceback(exc_value as PyObjectRef);
         if !head.is_null()
             && pyre_interpreter::pytraceback::is_pytraceback(head)
             && pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) == frame_ptr
@@ -1244,8 +1278,9 @@ fn record_blackhole_frame_traceback(
 /// fetched allocation exception in `GUARD_EXC_VALUE` so the remainder of
 /// this blackhole unwind propagates MemoryError rather than the original.
 fn install_traceback_alloc_error_as_guard_exc() {
-    let mut err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
-    majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(err.to_exc_object() as i64));
+    let err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
+    majit_metainterp::blackhole::GUARD_EXC_VALUE
+        .with(|c| c.set(error_carrier_for_publication(err) as i64));
 }
 
 /// `pypy/interpreter/error.py record_context` for an exception whose
@@ -1313,9 +1348,11 @@ pub(crate) extern "C" fn record_inline_traceback_for_recording(
     if exc_value == 0 || w_code_value == 0 {
         return;
     }
-    // Same instance check as `record_caught_blackhole_traceback`: the
-    // attach reads `W_BaseException` slots.
-    if unsafe { !pyre_object::is_exception(exc_value as PyObjectRef) } {
+    // Same cell-domain check as `record_caught_blackhole_traceback`; the
+    // traceback leaf reads the carrier's `_application_traceback` directly.
+    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
+        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
+    {
         return;
     }
     let Some(last_instruction) = pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
@@ -1398,9 +1435,11 @@ pub(crate) extern "C" fn record_discarded_level_traceback(
     if exc_value == 0 || w_code_value == 0 || py_pc < 0 {
         return;
     }
-    // Same instance check as `record_caught_blackhole_traceback`: the
-    // attach reads `W_BaseException` slots.
-    if unsafe { !pyre_object::is_exception(exc_value as PyObjectRef) } {
+    // Same cell-domain check as `record_caught_blackhole_traceback`; the
+    // traceback leaf reads the carrier's `_application_traceback` directly.
+    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
+        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
+    {
         return;
     }
     let last_instruction = py_pc.saturating_sub(1);
@@ -1520,7 +1559,7 @@ fn run_frame_through_portal(frame_ptr: i64, entry: PortalEntry) -> i64 {
             // sees no raise, records `GUARD_NO_EXCEPTION` over it, writes the
             // NULL result into the destination slot and leaves the backend
             // cells armed for an unrelated guard.
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             pyre_object::PY_NULL
         }
     };
@@ -1694,7 +1733,7 @@ pub extern "C" fn bh_portal_runner_c(
             // Publishing both is also what the catch side already assumes:
             // `route_to_catch` drains `BH_LAST_EXC_VALUE` and the backend cells
             // together.
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             pyre_object::PY_NULL as i64
         }
     }
@@ -1802,7 +1841,7 @@ fn per_code_return_trace_then_leave(
     match leave_result {
         // pyframe.py execute_frame: return_trace/leave replace the pending
         // outcome. Do not park it on residual-call cells.
-        Err(mut err) => Some(err.to_exc_object() as i64),
+        Err(err) => Some(error_carrier_for_publication(err) as i64),
         Ok(_) => None,
     }
 }
@@ -2477,12 +2516,13 @@ pub fn install_jit_call_bridge() {
         pyre_object::interp_exceptions::register_residual_exc_fetch(jit_exc_fetch_shim);
         // compile.py `memory_error = MemoryError()` parity — give
         // the backend malloc helpers a way to set `JIT_EXC_VALUE` to
-        // the prebuilt `W_BaseException(MemoryError, "")` singleton
+        // the prebuilt `OperationError` carrier memoising the immortal
+        // `W_BaseException(MemoryError, "")` singleton
         // before propagating NULL on OOM.  Backend-shared (mirrors
         // RPython where the same `memory_error` instance is reachable
         // from both the x86 and aarch64 backends).
         majit_backend::register_memory_error_provider(|| {
-            pyre_object::interp_exceptions::memory_error_singleton() as i64
+            pyre_interpreter::error::memory_error_carrier_for_raise() as i64
         });
         publish_pyre_host_hooks();
         #[cfg(feature = "cranelift")]
@@ -2636,12 +2676,8 @@ fn ca_complete_after_bridge_walk(
         let frame = unsafe { &mut *(ca_adopted_frame as *mut PyFrame) };
         return match crate::eval::call_assembler_portal_body_result(frame) {
             Ok(result) => Some(result as i64),
-            Err(mut err) => {
-                let exc_obj = err.to_exc_object();
-                if exc_obj != pyre_object::PY_NULL {
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc_obj as i64));
-                    store_jit_exception(exc_obj as i64);
-                }
+            Err(err) => {
+                publish_residual_call_error(err);
                 Some(0)
             }
         };
@@ -2684,16 +2720,13 @@ fn jit_blackhole_resume_from_guard(
     // `jf_guard_exc` before `propagate_exception_path`. Do this before
     // resume setup so a parked driver error is not overwritten by the
     // blackhole walk.
-    if let Err(mut exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
+    if let Err(exc) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
         // This callback returns as the result of CALL_ASSEMBLER, whose caller
         // immediately executes GUARD_NO_EXCEPTION.  Publish into the same two
         // exception cells as every raising residual call; merely stashing the
         // PyError for the outer eval loop would let the null call result reach
         // bytecode consumers before that boundary.
-        let exc_obj = exc.to_exc_object();
-        if exc_obj != pyre_object::PY_NULL {
-            publish_residual_call_exception(exc_obj);
-        }
+        publish_residual_call_error(exc);
         pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
         return None;
     }
@@ -2895,10 +2928,12 @@ fn exit_frame_exception_ref(
     context: impl FnOnce() -> String,
 ) -> pyre_interpreter::PyError {
     let obj = exc_value as PyObjectRef;
-    if unsafe { pyre_object::interp_exceptions::w_exception_kind_checked(obj) }.is_some() {
+    if pyre_interpreter::error::is_pyerror_object(obj)
+        || unsafe { pyre_object::interp_exceptions::w_exception_kind_checked(obj) }.is_some()
+    {
         // `pyopcode.py handle_asynchronous_error`: the low-level
         // MemoryError singleton becomes `OperationError(w_MemoryError,
-        // w_None)`. Other exception objects keep `from_exc_object`.
+        // w_None)`. Other exception-cell words keep their carrier domain.
         return pyre_interpreter::pyerror_from_rpyexc_value(obj);
     }
     if obj.is_null() {
@@ -3713,11 +3748,11 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             let jitcode_index = bh.jitcode.try_index().map(|v| v as i32);
             let last_opcode_position = bh.last_opcode_position;
             let run_hooks = next.is_some() || terminal_owns_execute_frame_hooks;
-            if let Err(mut err) =
+            if let Err(err) =
                 leave_resumed_blackhole_frame(&bh, true, pyre_object::w_none(), run_hooks)
             {
                 majit_metainterp::blackhole::GUARD_EXC_VALUE
-                    .with(|c| c.set(err.to_exc_object() as i64));
+                    .with(|c| c.set(error_carrier_for_publication(err) as i64));
             }
             release_bh_rd(bh);
             let frame_ptr = match &frame_root {
@@ -3960,17 +3995,20 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                     // Replace the pinned exception so `ExitFrameWithExceptionRef`
                     // and the caller's `exception_last_value` carry MemoryError
                     // rather than the original with a missing node.
-                    let mut err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
-                    pyre_object::gc_roots::shadow_stack_set(exc_slot, err.to_exc_object());
+                    let err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
+                    pyre_object::gc_roots::shadow_stack_set(
+                        exc_slot,
+                        error_carrier_for_publication(err),
+                    );
                 }
             }
             bh.virtualizable_ptr = pyre_object::gc_roots::shadow_stack_get(frame_slot) as i64;
             let run_hooks = next.is_some() || terminal_owns_execute_frame_hooks;
-            if let Err(mut err) =
+            if let Err(err) =
                 leave_resumed_blackhole_frame(&bh, true, pyre_object::w_none(), run_hooks)
             {
                 exc_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(err.to_exc_object());
+                let _ = pyre_object::gc_roots::pin_root(error_carrier_for_publication(err));
             }
             release_bh_rd(bh);
             // Re-read through the pin: the records above are allocation
@@ -4111,7 +4149,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             }
             Err(mut err) => {
                 let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = roots.pin_root(err.to_exc_object());
+                let _ = roots.pin_root(memoise_error_carrier(&mut err));
                 let exc_value = roots.get(exc_slot) as i64;
                 release_bh_rd(bh);
                 let Some(mut caller_bh) = caller else {
@@ -4172,26 +4210,23 @@ fn handle_blackhole_result(bh_result: BlackholeResult) -> Option<i64> {
             Some(f.to_bits() as i64)
         }
         // warmspot.py:998-1005: ExitFrameWithExceptionRef → raise value.
-        BlackholeResult::ExitFrameWithExceptionRef(mut err) => {
+        BlackholeResult::ExitFrameWithExceptionRef(err) => {
             if majit_metainterp::majit_log_enabled() {
                 eprintln!("[blackhole-resume] ExitFrameWithExceptionRef → raise");
             }
-            let exc_obj = err.to_exc_object();
-            if exc_obj != pyre_object::PY_NULL {
-                // Symmetric with the `ContinueRunningNormally` arm's
-                // `portal_body_result` error fall-through below and with
-                // `lib.rs::jit_exc_raise` — every backend's blackhole resume
-                // publishes the pending exception, not just cranelift.
-                //
-                // Both carriers, because `handle_jitexception` reaches this arm
-                // by `raise value` (warmspot.py) into RPython's single
-                // ll exception state, which is caller-blind: the compiled
-                // `CALL_ASSEMBLER` reads it through the backend cells and the
-                // walker's trace-time `execute_varargs_call` reads it through
-                // `BH_LAST_EXC_VALUE`.  `clear_residual_call_exception` empties
-                // both, so arming both cannot leave one behind.
-                publish_residual_call_exception(exc_obj);
-            }
+            // Symmetric with the `ContinueRunningNormally` arm's
+            // `portal_body_result` error fall-through below and with
+            // `lib.rs::jit_exc_raise` — every backend's blackhole resume
+            // publishes the pending exception, not just cranelift.
+            //
+            // Both carriers, because `handle_jitexception` reaches this arm
+            // by `raise value` (warmspot.py) into RPython's single
+            // ll exception state, which is caller-blind: the compiled
+            // `CALL_ASSEMBLER` reads it through the backend cells and the
+            // walker's trace-time `execute_varargs_call` reads it through
+            // `BH_LAST_EXC_VALUE`.  `clear_residual_call_exception` empties
+            // both, so arming both cannot leave one behind.
+            publish_residual_call_error(err);
             Some(0) // garbage return — GUARD_NO_EXCEPTION will fire
         }
         // warmspot.py:970-983: ContinueRunningNormally → portal_ptr(*args).
@@ -4262,13 +4297,8 @@ fn handle_blackhole_result(bh_result: BlackholeResult) -> Option<i64> {
             pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
             match result {
                 Ok(result) => Some(result as i64),
-                Err(mut err) => {
-                    let exc_obj = err.to_exc_object();
-                    if exc_obj != pyre_object::PY_NULL {
-                        majit_metainterp::blackhole::BH_LAST_EXC_VALUE
-                            .with(|c| c.set(exc_obj as i64));
-                        store_jit_exception(exc_obj as i64);
-                    }
+                Err(err) => {
+                    publish_residual_call_error(err);
                     Some(0)
                 }
             }
@@ -5056,9 +5086,9 @@ fn trace_and_compile_from_bridge_body(
     // coordinate (today's decline/replay contract).
     let resume_state = match bridge_frame_root.frame().snapshot_for_tracing() {
         Ok(frame) => frame,
-        Err(mut err) => {
+        Err(err) => {
             return BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
-                err.to_exc_object(),
+                error_carrier_for_publication(err),
             ));
         }
     };
@@ -5153,13 +5183,13 @@ fn trace_and_compile_from_bridge_body(
     // thread; the epilogue has already consumed it.
     pyre_jit_trace::jitcode_dispatch::fbw_bridge_noreplay_arm(false);
 
-    if let Some(mut err) = pyre_jit_trace::trace::take_walk_end_propagated_exception() {
+    if let Some(err) = pyre_jit_trace::trace::take_walk_end_propagated_exception() {
         let (driver, _) = crate::eval::driver_pair();
         if driver.is_tracing() {
             driver.meta_interp_mut().abort_trace(false);
         }
         return BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
-            err.to_exc_object(),
+            error_carrier_for_publication(err),
         ));
     }
 
@@ -6784,8 +6814,8 @@ fn jit_ca_handle_guard_failure(
                     clear_residual_call_exception();
                     Some(result as i64)
                 }
-                Some(Err(mut err)) => Some(ca_finish_raise_word(
-                    pyre_jit_trace::state::ConcreteValue::Ref(err.to_exc_object()),
+                Some(Err(err)) => Some(ca_finish_raise_word(
+                    pyre_jit_trace::state::ConcreteValue::Ref(error_carrier_for_publication(err)),
                 )),
                 None => None,
             }
@@ -6890,8 +6920,8 @@ fn try_compile_ca_bridge(
                 Some(Ok(result)) => Some(CaFrameCompletion::Returned(
                     pyre_jit_trace::state::ConcreteValue::Ref(result),
                 )),
-                Some(Err(mut err)) => Some(CaFrameCompletion::Raised(
-                    pyre_jit_trace::state::ConcreteValue::Ref(err.to_exc_object()),
+                Some(Err(err)) => Some(CaFrameCompletion::Raised(
+                    pyre_jit_trace::state::ConcreteValue::Ref(error_carrier_for_publication(err)),
                 )),
                 None => None,
             }
@@ -7580,9 +7610,8 @@ fn bh_call_self_recursive_portal(
     jit_drop_callee_frame(frame_ptr);
     Some(match result {
         Ok(result) => result as i64,
-        Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+        Err(err) => {
+            publish_residual_call_error(err);
             0
         }
     })
@@ -7803,7 +7832,7 @@ fn bh_call_kw_impl(
     match result {
         Ok(result) => result as i64,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             0
         }
     }
@@ -7971,7 +8000,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
             pyre_interpreter::PyErrorKind::TypeError,
             "call on null callable".to_string(),
         );
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
         return 0;
     }
     // Diagnostic (`PYRE_BH_NULL_ARG`): only `null_or_self` carries a checked
@@ -8042,7 +8071,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         return match result {
             Ok(result) => result as i64,
             Err(mut err) => {
-                publish_residual_call_exception(err.to_exc_object());
+                publish_residual_call_error(err);
                 0
             }
         };
@@ -8092,7 +8121,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
                 Ok(result) if !result.is_null() => result as i64,
                 Ok(_) => 0,
                 Err(mut err) => {
-                    publish_residual_call_exception(err.to_exc_object());
+                    publish_residual_call_error(err);
                     0
                 }
             };
@@ -8133,7 +8162,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
                 Ok(result) if !result.is_null() => result as i64,
                 Ok(_) => 0,
                 Err(mut err) => {
-                    publish_residual_call_exception(err.to_exc_object());
+                    publish_residual_call_error(err);
                     0
                 }
             };
@@ -8189,7 +8218,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         return match result {
             Ok(result) => result as i64,
             Err(mut err) => {
-                publish_residual_call_exception(err.to_exc_object());
+                publish_residual_call_error(err);
                 0
             }
         };
@@ -8219,7 +8248,7 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
     match result {
         Ok(result) => result as i64,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             0
         }
     }
@@ -8295,7 +8324,7 @@ pub extern "C" fn bh_call_function_ex_fn(
     match result {
         Ok(result) => result,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -8362,8 +8391,7 @@ pub extern "C" fn bh_load_global_fn(
             Ok(Some(w_value)) => return w_value,
             Ok(None) => {}
             Err(mut err) => {
-                let exc_obj = err.to_exc_object();
-                publish_residual_call_exception(exc_obj);
+                publish_residual_call_error(err);
                 return PY_NULL;
             }
         }
@@ -8387,8 +8415,7 @@ pub extern "C" fn bh_load_global_fn(
                     Ok(Some(w_value)) => return w_value,
                     Ok(None) => {}
                     Err(mut err) => {
-                        let exc_obj = err.to_exc_object();
-                        publish_residual_call_exception(exc_obj);
+                        publish_residual_call_error(err);
                         return PY_NULL;
                     }
                 }
@@ -8401,8 +8428,7 @@ pub extern "C" fn bh_load_global_fn(
         pyre_interpreter::PyErrorKind::NameError,
         format!("name '{}' is not defined", varname),
     );
-    let exc_obj = err.to_exc_object();
-    publish_residual_call_exception(exc_obj);
+    publish_residual_call_error(err);
     PY_NULL
 }
 
@@ -8507,7 +8533,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
         Ok(val) => return val,
         Err(err) if matches!(err.kind, pyre_interpreter::PyErrorKind::KeyError) => {}
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             return PY_NULL;
         }
     }
@@ -8534,7 +8560,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
             Ok(Some(val)) => return val,
             Ok(None) => {}
             Err(mut err) => {
-                publish_residual_call_exception(err.to_exc_object());
+                publish_residual_call_error(err);
                 return PY_NULL;
             }
         }
@@ -8566,7 +8592,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
         ) {
             Ok(w_builtin) => w_builtin,
             Err(mut err) => {
-                publish_residual_call_exception(err.to_exc_object());
+                publish_residual_call_error(err);
                 return PY_NULL;
             }
         }
@@ -8578,7 +8604,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
                 Ok(Some(val)) => return val,
                 Ok(None) => {}
                 Err(mut err) => {
-                    publish_residual_call_exception(err.to_exc_object());
+                    publish_residual_call_error(err);
                     return PY_NULL;
                 }
             }
@@ -8589,7 +8615,7 @@ pub extern "C" fn bh_load_from_dict_or_globals_fn(
         format!("name '{varname}' is not defined"),
         varname,
     );
-    publish_residual_call_exception(err.to_exc_object());
+    publish_residual_call_error(err);
     PY_NULL
 }
 
@@ -8623,7 +8649,7 @@ pub extern "C" fn bh_getattr_fn(obj: PyObjectRef, w_name: PyObjectRef) -> PyObje
     match res {
         Ok(w_value) => w_value,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -8669,8 +8695,7 @@ pub extern "C" fn bh_load_attr_fn(
             // compiled trace's `GUARD_NO_EXCEPTION` reading a stale 0, so the
             // guard wrongly passes and the NULL result flows to the consumer (a
             // raising property getter in a compiled loop is silently swallowed).
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -8701,8 +8726,7 @@ pub extern "C" fn bh_store_attr_fn(
     }
     let name = code.names[idx].as_ref();
     if let Err(mut err) = pyre_interpreter::baseobjspace::setattr_str(obj, name, value) {
-        let exc_obj = err.to_exc_object();
-        publish_residual_call_exception(exc_obj);
+        publish_residual_call_error(err);
     }
 }
 
@@ -8725,8 +8749,7 @@ pub extern "C" fn bh_delete_attr_fn(obj: PyObjectRef, w_code_ptr: PyObjectRef, n
     }
     let name = code.names[idx].as_ref();
     if let Err(mut err) = pyre_interpreter::baseobjspace::delattr_str(obj, name) {
-        let exc_obj = err.to_exc_object();
-        publish_residual_call_exception(exc_obj);
+        publish_residual_call_error(err);
     }
 }
 
@@ -8765,8 +8788,7 @@ pub extern "C" fn bh_import_from_fn(
     match result {
         Ok(attr) => attr,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -8813,8 +8835,7 @@ pub extern "C" fn bh_load_super_attr_fn(
     match result {
         Ok(result) => result,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -8856,8 +8877,7 @@ pub extern "C" fn bh_binary_slice_fn(
     match pyre_interpreter::runtime_ops::binary_slice_values(obj, start, stop) {
         Ok(result) => result,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -8880,8 +8900,7 @@ pub extern "C" fn bh_store_slice_fn(
 ) {
     if let Err(mut err) = pyre_interpreter::runtime_ops::store_slice_values(obj, start, stop, value)
     {
-        let exc_obj = err.to_exc_object();
-        publish_residual_call_exception(exc_obj);
+        publish_residual_call_error(err);
     }
 }
 
@@ -8903,8 +8922,7 @@ pub extern "C" fn bh_delete_subscr_fn(obj: PyObjectRef, index: PyObjectRef) {
         "bh_delete_subscr_fn: null residual operand (#24 wasm): obj={obj:p} index={index:p}"
     );
     if let Err(mut err) = pyre_interpreter::baseobjspace::delitem(obj, index) {
-        let exc_obj = err.to_exc_object();
-        publish_residual_call_exception(exc_obj);
+        publish_residual_call_error(err);
     }
 }
 
@@ -8918,8 +8936,7 @@ pub extern "C" fn bh_delete_subscr_fn(obj: PyObjectRef, index: PyObjectRef) {
 /// `GuardNoException`, matching `bh_delete_subscr_fn`.
 pub extern "C" fn bh_list_extend_fn(list: PyObjectRef, iterable: PyObjectRef) {
     if let Err(mut err) = pyre_interpreter::opcode_ops::list_extend_value(list, iterable) {
-        let exc_obj = err.to_exc_object();
-        publish_residual_call_exception(exc_obj);
+        publish_residual_call_error(err);
     }
 }
 
@@ -8929,7 +8946,7 @@ pub extern "C" fn bh_list_extend_fn(list: PyObjectRef, iterable: PyObjectRef) {
 /// A user `__hash__`/`__eq__` can run Python (`MayForce`).  Void result.
 pub extern "C" fn bh_set_add_fn(set: PyObjectRef, value: PyObjectRef) {
     if let Err(mut err) = pyre_interpreter::opcode_ops::set_add_value(set, value) {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -8939,7 +8956,7 @@ pub extern "C" fn bh_set_add_fn(set: PyObjectRef, value: PyObjectRef) {
 /// A user iterator / `__hash__` can run Python (`MayForce`).  Void result.
 pub extern "C" fn bh_set_update_fn(set: PyObjectRef, iterable: PyObjectRef) {
     if let Err(mut err) = pyre_interpreter::opcode_ops::set_update_value(set, iterable) {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -8950,7 +8967,7 @@ pub extern "C" fn bh_set_update_fn(set: PyObjectRef, iterable: PyObjectRef) {
 /// (`MayForce`).  Void result.
 pub extern "C" fn bh_dict_update_fn(dict: PyObjectRef, source: PyObjectRef) {
     if let Err(mut err) = pyre_interpreter::opcode_ops::dict_update_value(dict, source) {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -8960,7 +8977,7 @@ pub extern "C" fn bh_dict_update_fn(dict: PyObjectRef, source: PyObjectRef) {
 /// can run Python (`MayForce`).  Void result.
 pub extern "C" fn bh_map_add_fn(dict: PyObjectRef, key: PyObjectRef, value: PyObjectRef) {
     if let Err(mut err) = pyre_interpreter::opcode_ops::map_add_value(dict, key, value) {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -8976,7 +8993,7 @@ pub extern "C" fn bh_dict_merge_fn(
     w_callable: PyObjectRef,
 ) {
     if let Err(mut err) = pyre_interpreter::opcode_ops::dict_merge_value(dict, source, w_callable) {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -9030,7 +9047,7 @@ pub extern "C" fn bh_load_special_fn(obj: PyObjectRef, method_kind: i64) -> PyOb
     match pyre_interpreter::baseobjspace::load_special_resolve(obj, name) {
         Ok(bound) => bound,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9048,7 +9065,7 @@ pub extern "C" fn bh_with_except_start_fn(
     if result.is_null() {
         let mut err = pyre_interpreter::call::take_call_error()
             .unwrap_or_else(|| pyre_interpreter::PyError::type_error("__exit__ failed"));
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
     result
 }
@@ -9087,7 +9104,7 @@ pub extern "C" fn bh_load_name_fn(
         msg.push_str("' is not defined");
         let mut err = pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::NameError, msg);
         err.set_w_name_context(w_name);
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
         return PY_NULL;
     };
     match frame.load_name_checked_value(name, namei as usize) {
@@ -9100,7 +9117,7 @@ pub extern "C" fn bh_load_name_fn(
             // the backend cells — writing only `BH_LAST_EXC_VALUE` lets the
             // guard pass on a stale 0 and a raising LOAD_NAME is silently
             // swallowed.
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9138,7 +9155,7 @@ pub extern "C" fn bh_store_name_fn(
         // the backend `_store_exception` cells; writing only
         // `BH_LAST_EXC_VALUE` would let a raising `__setitem__` on a
         // mapping-locals namespace be silently swallowed.
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -9173,7 +9190,7 @@ pub extern "C" fn bh_store_global_fn(
         // STORE_GLOBAL lowers into the compiled trace with a following
         // `GUARD_NO_EXCEPTION` that reads the backend cells, so should a
         // fallible path appear the raise must not be swallowed.
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -9190,7 +9207,7 @@ pub extern "C" fn bh_delete_name_fn(frame_ptr: *mut PyFrame, w_name: PyObjectRef
     );
     let frame = unsafe { &mut *frame_ptr };
     if let Err(mut err) = unsafe { pyre_interpreter::eval::delete_name_w(frame, w_name) } {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -9209,7 +9226,7 @@ pub extern "C" fn bh_load_locals_fn(frame_ptr: *mut PyFrame) -> PyObjectRef {
     match frame.get_or_create_w_locals() {
         Ok(value) => value,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             pyre_object::PY_NULL
         }
     }
@@ -9232,7 +9249,7 @@ pub extern "C" fn bh_load_build_class_fn(frame_ptr: *mut PyFrame) -> PyObjectRef
     match frame.load_build_class_value() {
         Ok(w_value) => w_value,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9253,13 +9270,13 @@ pub extern "C" fn bh_load_import_fn(frame: *mut PyFrame) -> PyObjectRef {
             pyre_interpreter::PyErrorKind::SystemError,
             "IMPORT_NAME received a null frame",
         );
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
         return PY_NULL;
     }
     match pyre_interpreter::importing::lookup_dunder_import(unsafe { &*frame }) {
         Ok(w_import) => w_import,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9324,11 +9341,11 @@ pub extern "C" fn bh_delete_global_fn(frame_ptr: *mut PyFrame, w_name: PyObjectR
         msg.push_wtf8(text);
         msg.push_str("'");
         let mut err = pyre_interpreter::PyError::key_error(msg);
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
         return;
     };
     if let Err(mut err) = frame.delete_global(name) {
-        publish_residual_call_exception(err.to_exc_object());
+        publish_residual_call_error(err);
     }
 }
 
@@ -9469,7 +9486,7 @@ pub extern "C" fn bh_truth_fn(obj: PyObjectRef) -> i64 {
         Err(mut err) => {
             // A raising `__bool__` / `__len__` publishes for the trailing
             // GuardNoException, then returns 0.
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             0
         }
     }
@@ -9528,8 +9545,7 @@ pub extern "C" fn bh_build_map_from_array(
     match pyre_interpreter::runtime_ops::build_map_from_refs(&items) {
         Ok(dict) => dict,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9552,8 +9568,7 @@ pub extern "C" fn bh_build_set_from_array(
     match pyre_interpreter::runtime_ops::build_set_from_refs(&items) {
         Ok(set) => set,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9576,7 +9591,7 @@ pub extern "C" fn bh_build_string_from_array(
     match pyre_interpreter::runtime_ops::build_string_from_refs(&items) {
         Ok(s) => s,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9592,8 +9607,7 @@ pub extern "C" fn bh_format_simple_fn(value: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::runtime_ops::format_value(value, pyre_object::PY_NULL) {
         Ok(s) => s,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9609,8 +9623,7 @@ pub extern "C" fn bh_convert_value_fn(value: PyObjectRef, conv: i64) -> PyObject
     match pyre_interpreter::runtime_ops::convert_value(value, conv) {
         Ok(s) => s,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9626,8 +9639,7 @@ pub extern "C" fn bh_format_with_spec_fn(value: PyObjectRef, spec: PyObjectRef) 
     match pyre_interpreter::runtime_ops::format_value(value, spec) {
         Ok(s) => s,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9655,9 +9667,8 @@ pub extern "C" fn bh_load_deref_value_fn(
     };
     if value == pyre_object::PY_NULL {
         let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code_ptr)) };
-        let exc_obj = pyre_interpreter::pyframe::deref_unbound_error(code, deref_idx as usize)
-            .to_exc_object();
-        publish_residual_call_exception(exc_obj);
+        let err = pyre_interpreter::pyframe::deref_unbound_error(code, deref_idx as usize);
+        publish_residual_call_error(err);
         return PY_NULL;
     }
     value
@@ -9715,8 +9726,7 @@ pub extern "C" fn bh_unary_negative_fn(value: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::opcode_ops::unary_negative_value(value) {
         Ok(result) => result,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9730,7 +9740,7 @@ pub extern "C" fn bh_get_iter_fn(obj: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::baseobjspace::iter(obj) {
         Ok(result) => result,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9758,7 +9768,7 @@ pub extern "C" fn bh_bytecode_trace_jitted_slow(
     match unsafe { (*ec).bytecode_trace(frame_ptr, 0) } {
         Ok(()) => {}
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
         }
     }
 }
@@ -9772,8 +9782,7 @@ pub extern "C" fn bh_unary_invert_fn(value: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::opcode_ops::unary_invert_value(value) {
         Ok(result) => result,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9788,8 +9797,7 @@ pub extern "C" fn bh_unary_positive_fn(value: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::opcode_ops::unary_positive_value(value) {
         Ok(result) => result,
         Err(mut err) => {
-            let exc_obj = err.to_exc_object();
-            publish_residual_call_exception(exc_obj);
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9805,7 +9813,7 @@ pub extern "C" fn bh_list_to_tuple_fn(value: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::opcode_ops::list_to_tuple_value(value) {
         Ok(result) => result,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9818,7 +9826,7 @@ pub extern "C" fn bh_get_len_fn(subject: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::baseobjspace::len(subject) {
         Ok(result) => result,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9844,7 +9852,7 @@ pub extern "C" fn bh_match_keys_fn(subject: PyObjectRef, keys: PyObjectRef) -> P
     match pyre_interpreter::opcode_ops::match_keys_value(subject, keys) {
         Ok(result) => result,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9862,7 +9870,7 @@ pub extern "C" fn bh_match_class_fn(
     match pyre_interpreter::opcode_ops::match_class_value(subject, cls, kwd_attrs, count as usize) {
         Ok(result) => result,
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -9892,7 +9900,7 @@ pub extern "C" fn bh_unary_not_fn(value: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::opcode_ops::truth_value(value) {
         Ok(truth) => pyre_object::w_bool_from(!truth),
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -10009,7 +10017,7 @@ pub extern "C" fn bh_unpack_sequence_fn(count: i64, seq: PyObjectRef) -> PyObjec
     match pyre_interpreter::runtime_ops::unpack_sequence_exact(seq, count as usize) {
         Ok(items) => pyre_interpreter::runtime_ops::build_tuple_from_refs(&items),
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -10020,9 +10028,8 @@ pub extern "C" fn bh_unpack_sequence_fn(count: i64, seq: PyObjectRef) -> PyObjec
 pub extern "C" fn bh_unpack_item_fn(index: i64, seq: PyObjectRef) -> PyObjectRef {
     match pyre_interpreter::runtime_ops::sequence_getitem(seq, index as usize) {
         Ok(item) => item,
-        Err(mut err) => {
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE
-                .with(|c| c.set(err.to_exc_object() as i64));
+        Err(err) => {
+            publish_residual_call_error(err);
             PY_NULL
         }
     }
@@ -10038,7 +10045,7 @@ pub extern "C" fn bh_unpack_ex_fn(before: i64, after: i64, seq: PyObjectRef) -> 
     match pyre_interpreter::runtime_ops::unpack_ex_slots(before as usize, after as usize, seq) {
         Ok(slots) => pyre_interpreter::runtime_ops::build_tuple_from_refs(&slots),
         Err(mut err) => {
-            publish_residual_call_exception(err.to_exc_object());
+            publish_residual_call_error(err);
             PY_NULL
         }
     }

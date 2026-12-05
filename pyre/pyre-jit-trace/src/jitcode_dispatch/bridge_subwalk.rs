@@ -108,9 +108,29 @@ pub(crate) fn carrier_ec_leave<Sym: WalkSym>(
     root_sym: &Sym,
     got_exception: bool,
 ) {
+    carrier_ec_leave_frame(ctx, root_sym, got_exception, None);
+}
+
+/// Close only the activation this resumed MIFrame owns.
+/// `pyframe.py execute_frame` leaves its own frame in `finally`; a loop
+/// callee already closed before `handle_possible_exception` must not pop
+/// its caller when the carrier drain finishes that callee.
+pub(crate) fn carrier_ec_leave_frame<Sym: WalkSym>(
+    ctx: &mut TraceCtx,
+    root_sym: &Sym,
+    got_exception: bool,
+    expected: Option<OpRef>,
+) {
     let Some((callee_frame, concrete_frame)) = ctx.innermost_virtualref_virtual() else {
         return;
     };
+    if let Some(expected) = expected {
+        let actual = ctx.concrete_of_opref(callee_frame);
+        let wanted = ctx.concrete_of_opref(expected);
+        if callee_frame != expected && (actual.is_none() || actual != wanted) {
+            return;
+        }
+    }
     let concrete_ec =
         root_sym.concrete_execution_context() as *mut pyre_interpreter::PyExecutionContext;
     if concrete_frame == 0 || concrete_ec.is_null() {
@@ -1279,6 +1299,12 @@ fn consume_reconstructed_loop_header<Sym: WalkSym>(
         super::frame_box_is_being_profiled(ctx.trace_ctx, ctx.session, portal_frame_box);
     let w_code = ctx.inline_w_code() as *const ();
     let token_for_rebuild = token.clone();
+    // `pyjitpl.py MIFrame.opimpl_jit_merge_point` finishes the rebuilt
+    // callee before `do_recursive_call` captures the caller's exception
+    // guard. `pyframe.py PyFrame.execute_frame` leaves its EC scope in
+    // finally, so close that scope before `handle_possible_exception`
+    // captures GUARD_EXCEPTION, rather than retaining a returned callee
+    // in the guard's frame chain.
     match super::inline_call::record_walker_loop_callee_portal_call(
         ctx,
         cont_pc,
@@ -1290,7 +1316,7 @@ fn consume_reconstructed_loop_header<Sym: WalkSym>(
         target_pc,
         w_code,
         is_being_profiled,
-        false,
+        true,
         None,
         None,
         None,

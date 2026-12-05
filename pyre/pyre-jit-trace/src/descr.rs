@@ -16836,6 +16836,10 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 "exc_object",
                 pyre_interpreter::error::PYERROR_EXC_OBJECT_OFFSET,
             ),
+            ptr(
+                "application_traceback",
+                pyre_interpreter::error::PYERROR_APPLICATION_TRACEBACK_OFFSET,
+            ),
             int(
                 "attach_tb",
                 std::mem::offset_of!(PyErrorObject, attach_tb),
@@ -16845,6 +16849,12 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             int(
                 "context_recorded",
                 std::mem::offset_of!(PyErrorObject, context_recorded),
+                std::mem::size_of::<bool>(),
+                false,
+            ),
+            int(
+                "prebuilt",
+                std::mem::offset_of!(PyErrorObject, prebuilt),
                 std::mem::size_of::<bool>(),
                 false,
             ),
@@ -16884,6 +16894,18 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
         "error::PyErrorObject",
     )
 });
+
+pub fn pyerror_exc_object_descr() -> DescrRef {
+    field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "exc_object")
+}
+
+pub fn pyerror_application_traceback_descr() -> DescrRef {
+    field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "application_traceback")
+}
+
+pub fn pyerror_context_recorded_descr() -> DescrRef {
+    field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "context_recorded")
+}
 
 static S_APPLICATION_EXCEPTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_interpreter::pyopcode::SApplicationException;

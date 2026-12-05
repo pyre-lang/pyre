@@ -512,17 +512,9 @@ pub unsafe fn w_pytraceback_for_frame(
 ///     operror.set_traceback(tb)
 /// ```
 ///
-/// Upstream keys the two reads off the operror, whose
-/// `_application_traceback` field holds the chain beside `_w_value`.  Pyre
-/// keys them off the materialised `W_BaseException`'s `w_traceback` slot
-/// instead, and takes that object rather than the `PyError`: a propagating
-/// Rust `PyError` is memcpy'd at every `?` and so cannot be registered as a
-/// GC root, while the instance can, which is what `set_in_flight_exception`
-/// below relies on.  [`PyError::get_traceback`](crate::PyError::get_traceback)
-/// and [`PyError::set_traceback`](crate::PyError::set_traceback) are the
-/// carrier-level spelling of the same two slot accesses, for callers that do
-/// hold the error; this entry point is also the one the JIT seam reaches
-/// across an ABI boundary carrying only the exception value.
+/// The exception-cell word may still be a legacy `W_BaseException` while
+/// writers are flipped in stages.  Carrier words read and write
+/// `OperationError._application_traceback`; W words retain their old slot.
 ///
 /// `last_instruction` is the byte-offset of the in-flight opcode
 /// (`pyframe.py:72 self.last_instr`).  In RPython this is the
@@ -531,9 +523,8 @@ pub unsafe fn w_pytraceback_for_frame(
 /// (`pyframe.rs`).
 ///
 /// # Safety
-/// `w_exc_object` must point to a valid `W_BaseException` (or
-/// `PY_NULL`, in which case the call is a no-op).  `frame` must be a
-/// valid live `PyFrame`.
+/// `w_exc_object` must point to a valid JIT exception-cell word (or `PY_NULL`,
+/// in which case the call is a no-op). `frame` must be a valid live `PyFrame`.
 pub unsafe fn record_application_traceback(
     w_exc_object: PyObjectRef,
     frame: *mut crate::pyframe::PyFrame,
@@ -542,26 +533,28 @@ pub unsafe fn record_application_traceback(
     if w_exc_object.is_null() || frame.is_null() {
         return true;
     }
+    let roots = pyre_object::gc_roots::push_roots();
+    let cell_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_exc_object);
+    let frame_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(frame as PyObjectRef);
     unsafe {
         // `pycode.py self.hidden_applevel` — pyre's
         // `PyCode.hidden_applevel` flag (`pycode.rs`) skips
         // gateway / app_main bridge frames from the traceback.
+        let frame = roots.get(frame_slot) as *mut crate::pyframe::PyFrame;
         let pycode_ptr = (*frame).pycode as *const crate::pycode::PyCode;
         if !pycode_ptr.is_null() && (*pycode_ptr).hidden_applevel {
             return true;
         }
-        if !pyre_object::is_exception(w_exc_object) {
+        let cell = roots.get(cell_slot);
+        if !(pyre_object::is_exception(cell) || crate::error::is_pyerror_object(cell)) {
             return true;
         }
         // `PyTraceback.__init__` allocates. `OperationError.set_traceback`
         // writes the operror, a GC object. The instance here is a native
         // copy; pin it (and the frame the node stores) and write the
         // forwarded address.
-        let roots = pyre_object::gc_roots::push_roots();
-        let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(w_exc_object);
-        let frame_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(frame as PyObjectRef);
         // Keep the exception now being propagated GC-reachable: until a frame
         // catches it, it lives only in the in-flight Rust `PyError`, so a
         // safepoint would otherwise miss the nursery exception (and the
@@ -570,17 +563,14 @@ pub unsafe fn record_application_traceback(
         // `w_pytraceback_for_frame`, which collects; the local is not
         // rewritten, so re-read the pin after that constructor — the same
         // address the walker writes back into the in-flight cell.
-        crate::eval::set_in_flight_exception(roots.get(exc_slot));
+        crate::eval::set_in_flight_exception(cell);
         // `tb = operror.get_traceback()` — the read that grows the chain
         // marks the previous head's frame, matching `get_traceback`.
-        let w_exc_object = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-        let prev_tb = pyre_object::interp_exceptions::w_exception_get_traceback(w_exc_object);
+        let prev_tb = crate::error::exc_cell_application_traceback(roots.get(cell_slot));
         mark_traceback_escaped(prev_tb);
         let frame =
             pyre_object::gc_roots::shadow_stack_get(frame_slot) as *mut crate::pyframe::PyFrame;
-        let prev_tb = pyre_object::interp_exceptions::w_exception_get_traceback(
-            pyre_object::gc_roots::shadow_stack_get(exc_slot),
-        );
+        let prev_tb = crate::error::exc_cell_application_traceback(roots.get(cell_slot));
         let new_tb = w_pytraceback_for_frame(frame, last_instruction, prev_tb);
         // `record_application_traceback`: `PyTraceback.__init__` raises before
         // `operror.set_traceback(tb)`. A failed constructor does not store
@@ -590,9 +580,9 @@ pub unsafe fn record_application_traceback(
         if pyre_object::gc_hook::gc_alloc_failed_pending() && new_tb.is_null() {
             return false;
         }
-        let w_exc_object = pyre_object::gc_roots::shadow_stack_get(exc_slot);
-        pyre_object::interp_exceptions::w_exception_set_traceback(w_exc_object, new_tb);
-        crate::eval::set_in_flight_exception(w_exc_object);
+        let cell = roots.get(cell_slot);
+        crate::error::set_exc_cell_application_traceback(cell, new_tb);
+        crate::eval::set_in_flight_exception(cell);
     }
     true
 }
@@ -823,6 +813,41 @@ mod tests {
         let tb = unsafe { pyre_object::w_exception_get_traceback(exc) };
         assert!(!tb.is_null());
         assert_eq!(unsafe { w_pytraceback_get_frame(tb) }, frame_ptr);
+    }
+
+    #[test]
+    fn carrier_records_traceback_before_landing_copies_it_to_the_w() {
+        enter_runtime();
+        if majit_gc::gc_owns_object_hook_installed() {
+            return;
+        }
+        crate::typedef::init_subclass_ranges();
+        let code = crate::compile_exec("pass\n").expect("compile");
+        let w_code = crate::pycode::box_code_constant(&code).unwrap();
+        let globals = pyre_object::w_dict_new();
+        let mut frame =
+            crate::pyframe::createframe_obj(w_code as *const (), globals, std::ptr::null(), None)
+                .expect("frame");
+        let frame_ptr = frame.as_mut_ptr();
+        let exc = pyre_object::w_exception_new(pyre_object::ExcKind::ValueError, "tb");
+        let original_tb = unsafe { w_pytraceback_for_frame(frame_ptr, 0, pyre_object::PY_NULL) };
+        unsafe { pyre_object::w_exception_set_traceback(exc, original_tb) };
+        let err = unsafe { crate::PyError::from_exc_object(exc) };
+        let carrier = err.as_raw() as PyObjectRef;
+        assert_eq!(err.application_traceback(), original_tb);
+
+        assert!(unsafe { record_application_traceback(carrier, frame_ptr, 0) });
+        let tb = err.application_traceback();
+        assert!(!tb.is_null());
+        assert_ne!(tb, original_tb);
+        assert_eq!(
+            unsafe { pyre_object::w_exception_get_traceback(exc) },
+            original_tb
+        );
+
+        assert_eq!(crate::error::exc_cell_w_value(carrier), exc);
+        assert_eq!(unsafe { pyre_object::w_exception_get_traceback(exc) }, tb);
+        crate::eval::set_in_flight_exception(pyre_object::PY_NULL);
     }
 
     /// A `FrameBox::new_boxed` frame a traceback names stays alive after

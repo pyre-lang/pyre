@@ -480,7 +480,7 @@ unsafe fn pyre_object_eq_w_trampoline(
         Ok(v) => v,
         Err(mut e) => {
             pyre_interpreter::baseobjspace::note_dict_callback_raise(&e, false);
-            crate::call_jit::publish_residual_call_exception(e.to_exc_object());
+            crate::call_jit::publish_residual_call_error(e);
             false
         }
     }
@@ -503,7 +503,7 @@ unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
         Ok(h) => h,
         Err(mut e) => {
             pyre_interpreter::baseobjspace::note_dict_callback_raise(&e, true);
-            crate::call_jit::publish_residual_call_exception(e.to_exc_object());
+            crate::call_jit::publish_residual_call_error(e);
             0
         }
     }
@@ -830,7 +830,21 @@ unsafe fn pytraceback_object_custom_trace(
 
 unsafe fn dict_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
     let w_dict = obj_addr as pyre_object::PyObjectRef;
-    let dict = unsafe { &mut *(obj_addr as *mut pyre_object::dictmultiobject::W_DictObject) };
+    let dict_ptr = obj_addr as *mut pyre_object::dictmultiobject::W_DictObject;
+    // `gc/base.py GCBase.trace` visits zero-initialized pointer fields without
+    // consulting the object's strategy. A traced `W_DictObject.__init__` can
+    // collect between NEW_WITH_VTABLE and the dstrategy store. Read that slot
+    // as a raw pointer until initialization has made the Rust reference valid;
+    // storage already installed by the constructor remains a live GC edge.
+    let strategy_slot = unsafe { std::ptr::addr_of_mut!((*dict_ptr).dstrategy) }
+        .cast::<*const pyre_object::dictmultiobject::DictStrategyRef>();
+    if unsafe { strategy_slot.read() }.is_null() {
+        f(unsafe { std::ptr::addr_of_mut!((*dict_ptr).ob_header.w_class) }.cast());
+        f(strategy_slot.cast());
+        f(unsafe { std::ptr::addr_of_mut!((*dict_ptr).dstorage) }.cast());
+        return;
+    }
+    let dict = unsafe { &mut *dict_ptr };
     f(&mut dict.ob_header.w_class as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
     // Grey `dstrategy`. Upstream `W_DictObject.dstrategy` is a GC pointer
     // (`dictmultiobject.py set_strategy`); `module_dict_object_custom_trace`
@@ -5365,6 +5379,7 @@ fn build_gc() -> Box<MiniMarkGC> {
                         pyre_interpreter::error::PYERROR_W_TYPE_OFFSET,
                         pyre_interpreter::error::PYERROR_MESSAGE_OFFSET,
                         pyre_interpreter::error::PYERROR_EXC_OBJECT_OFFSET,
+                        pyre_interpreter::error::PYERROR_APPLICATION_TRACEBACK_OFFSET,
                         pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
                         pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
                         pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
@@ -6393,8 +6408,9 @@ fn walk_guard_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 /// incminimark keeps in `prebuilt_root_objects` (`incminimark.py:355`) and
 /// traces on every major.
 ///
-/// Forwarding per object rather than per carrier means the children stay live
-/// even when no raw carrier happens to be parked on the singleton.
+/// Forwarding every prebuilt W and every prebuilt carrier means their children
+/// stay live even when neither object happens to be parked in an exception
+/// cell.
 ///
 /// This is presently latent rather than a live fix: the per-kind instances are
 /// materialized lazily by the `_ovf` direct-raise resolver, which the current
@@ -6405,6 +6421,28 @@ fn walk_guard_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 fn walk_immortal_exception_singleton_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     pyre_object::interp_exceptions::for_each_immortal_exception_singleton(|exc| unsafe {
         pyre_interpreter::eval::walk_raw_exception_roots(exc, visitor)
+    });
+    pyre_interpreter::error::for_each_prebuilt_exception_carrier(|carrier| unsafe {
+        // `OperationError` is an ordinary prebuilt RPython object beside the
+        // reusable exception instance (`exceptiondata.py
+        // get_standard_ll_exc_instance`).  This native `malloc_typed` owner is
+        // outside the moving heap, so visit the same inline fields its GC type
+        // descriptor names and then the off-heap W value's children.
+        for offset in [
+            std::mem::offset_of!(pyre_interpreter::error::PyErrorObject, ob_header.w_class),
+            pyre_interpreter::error::PYERROR_W_TYPE_OFFSET,
+            pyre_interpreter::error::PYERROR_MESSAGE_OFFSET,
+            pyre_interpreter::error::PYERROR_EXC_OBJECT_OFFSET,
+            pyre_interpreter::error::PYERROR_APPLICATION_TRACEBACK_OFFSET,
+            pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
+            pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
+            pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
+        ] {
+            let slot = (carrier as usize + offset) as *mut majit_ir::GcRef;
+            visitor(&mut *slot);
+        }
+        let w_value = (*(carrier as *const pyre_interpreter::error::PyErrorObject)).exc_object;
+        pyre_interpreter::eval::walk_raw_exception_roots(w_value, visitor);
     });
 }
 
@@ -9152,7 +9190,7 @@ fn drive_portal_metatrace(
             // table). A hit jumped to the except landing; this leftover is
             // uncaught in this frame (`warmspot.py handle_jitexception`).
             Some(LoopResult::Done(Err(unsafe {
-                pyre_interpreter::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
+                pyre_interpreter::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
             })))
         }
         other => panic!("incomplete portal blackhole continuation: {other:?}"),
@@ -9892,6 +9930,16 @@ fn genentry_exception_exit_without_exception() -> pyre_interpreter::error::PyErr
     )
 }
 
+/// `blackhole.py _exit_frame_with_exception`: carry the `OperationError`
+/// itself while keeping its `get_w_value` memo ready for handler recording.
+fn exit_frame_with_error(
+    error: pyre_interpreter::error::PyError,
+) -> majit_metainterp::jitexc::JitException {
+    majit_metainterp::jitexc::JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(
+        crate::call_jit::error_carrier_for_publication(error) as usize,
+    ))
+}
+
 /// `warmspot.py handle_jitexception` for a cancelled generatorentry walk.
 /// `bhimpl_jit_merge_point` raises `ContinueRunningNormally` with the
 /// portal greens/reds; a finished send is `DoneWithThisFrameRef`.
@@ -9902,7 +9950,7 @@ fn genentry_result_from_blackhole(outcome: majit_metainterp::jitexc::JitExceptio
             GenentryStep::Done(Ok(value.0 as pyre_object::PyObjectRef))
         }
         JitException::ExitFrameWithExceptionRef(value) => GenentryStep::Done(Err(unsafe {
-            pyre_interpreter::error::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
+            pyre_interpreter::error::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
         })),
         JitException::ContinueRunningNormally(args) => {
             assert!(
@@ -10003,7 +10051,7 @@ fn portal_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyErro
         return None;
     }
     Some(unsafe {
-        pyre_interpreter::error::PyError::from_exc_object(exc as pyre_object::PyObjectRef)
+        pyre_interpreter::error::PyError::from_exc_cell(exc as pyre_object::PyObjectRef)
     })
 }
 
@@ -10845,9 +10893,7 @@ fn tuple_hash_result_from_blackhole(
         ),
         JitException::ExitFrameWithExceptionRef(value) => Box::new(
             pyre_interpreter::call::TupleHashJitExit::Done(Err(unsafe {
-                pyre_interpreter::error::PyError::from_exc_object(
-                    value.0 as pyre_object::PyObjectRef,
-                )
+                pyre_interpreter::error::PyError::from_exc_cell(value.0 as pyre_object::PyObjectRef)
             })),
         ),
         JitException::ContinueRunningNormally(args) => {
@@ -11273,9 +11319,8 @@ fn drain_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyError
     if exc == 0 {
         return None;
     }
-    let err = unsafe {
-        pyre_interpreter::error::PyError::from_exc_object(exc as pyre_object::PyObjectRef)
-    };
+    let err =
+        unsafe { pyre_interpreter::error::PyError::from_exc_cell(exc as pyre_object::PyObjectRef) };
     let (stop, err) = err.matches_stop_iteration_keep();
     (!stop).then_some(err)
 }
@@ -13056,9 +13101,7 @@ pub(crate) fn pyre_portal_runner(
         Ok(result) => Ok((BhReturnType::Ref, result as i64)),
         // Never a `BailToInterpreter`: the re-entered portal body either
         // returns or raises, so no terminal blackhole image is in flight here.
-        Err(mut err) => Err(PortalRunnerFailure::jit(
-            JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
-        )),
+        Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
     }
 }
 
@@ -13086,7 +13129,7 @@ pub extern "C" fn ll_unpackiterable_portal_runner_shim(
 ) -> pyre_object::PyObjectRef {
     match unpackiterable_ll_portal_runner(greenkey, w_iterator, items) {
         Ok(result) => result,
-        Err(mut err) => {
+        Err(err) => {
             pyre_interpreter::stack_check::park_jit_pending_error(err);
             pyre_object::PY_NULL
         }
@@ -13144,8 +13187,7 @@ pub extern "C" fn ll_generatorentry_portal_runner_shim(
             // exception cells (`publish_residual_call_exception`). Parking
             // only in the interpreter pending slot leaves that guard green
             // and the null result fails the following `GuardTrue`.
-            let exc = err.to_exc_object();
-            crate::call_jit::publish_residual_call_exception(exc);
+            crate::call_jit::publish_residual_call_error(err);
             0
         }
     }
@@ -13171,9 +13213,7 @@ fn generatorentry_portal_runner(
     let w_arg = args.red_ref.get(1).copied().unwrap_or(0) as pyre_object::PyObjectRef;
     match pyre_interpreter::generatorentry_portal(pycode, w_gen, w_arg) {
         Ok(result) => Ok((BhReturnType::Ref, result as i64)),
-        Err(mut err) => Err(PortalRunnerFailure::jit(
-            JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
-        )),
+        Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
     }
 }
 
@@ -13244,13 +13284,12 @@ pub extern "C" fn ll_tuple_hash_portal_runner_shim(
             crate::call_jit::clear_residual_call_exception();
             result as i64
         }
-        Err(mut err) => {
+        Err(err) => {
             // `GUARD_NO_EXCEPTION` after `CALL_ASSEMBLER` reads the backend
             // exception cells (`publish_residual_call_exception`). Parking
             // only in the interpreter pending slot leaves that guard green
             // and the zero result is taken as the hash.
-            let exc = err.to_exc_object();
-            crate::call_jit::publish_residual_call_exception(exc);
+            crate::call_jit::publish_residual_call_error(err);
             0
         }
     }
@@ -13280,11 +13319,7 @@ fn tuple_hash_portal_runner(
             let w_tuple = args.red_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
             match unsafe { pyre_interpreter::tuple_hash_portal(w_type, w_tuple, len, acc, i) } {
                 Ok(result) => Ok((BhReturnType::Int, result as i64)),
-                Err(mut err) => Err(PortalRunnerFailure::jit(
-                    JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(
-                        err.to_exc_object() as usize
-                    )),
-                )),
+                Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
             }
         }
         JitException::DoneWithThisFrameInt(v) => Ok((BhReturnType::Int, *v)),
@@ -13333,9 +13368,7 @@ fn unpackiterable_portal_runner(
     );
     match pyre_interpreter::unpackiterable_portal(greenkey, w_iterator, items) {
         Ok(result) => Ok((BhReturnType::Ref, result as i64)),
-        Err(mut err) => Err(PortalRunnerFailure::jit(
-            JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(err.to_exc_object() as usize)),
-        )),
+        Err(err) => Err(PortalRunnerFailure::jit(exit_frame_with_error(err))),
     }
 }
 
@@ -13522,10 +13555,10 @@ fn report_exit_frame_delivery(site: &str, frame: &PyFrame, refused: bool) {
 /// legitimately gives one frame two adjacent nodes through the raises
 /// themselves.
 fn screen_frame_already_recorded(frame: *const PyFrame, err: &mut pyre_interpreter::PyError) {
-    if err.exc_object.is_null() || frame.is_null() {
+    if frame.is_null() {
         return;
     }
-    let head = unsafe { pyre_object::interp_exceptions::w_exception_get_traceback(err.exc_object) };
+    let head = err.application_traceback();
     let owns_head = !head.is_null()
         && unsafe { pyre_interpreter::pytraceback::is_pytraceback(head) }
         && unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) }
@@ -13798,7 +13831,7 @@ pub fn portal_runner(frame: &mut PyFrame) -> pyre_object::PyObjectRef {
             // observes the backend exception cell; the latter observes
             // `BH_LAST_EXC_VALUE` after the C ABI call returns. This is the
             // same dual-executor boundary as every may-force residual helper.
-            crate::call_jit::publish_residual_call_exception(err.to_exc_object());
+            crate::call_jit::publish_residual_call_error(err);
             pyre_object::PY_NULL
         }
     }
@@ -14734,7 +14767,7 @@ fn finish_concrete_raise_error(value: pyre_jit_trace::state::ConcreteValue) -> P
     debug_assert!(!exc_ref.is_null());
     // blackhole.py _exit_frame_with_exception constructs ExitFrameWithExceptionRef directly
     // from the uncaught exception object and leaves the exception latches as-is.
-    unsafe { PyError::from_exc_object(exc_ref) }
+    unsafe { PyError::from_exc_cell(exc_ref) }
 }
 
 /// compile.py: handle_fail NEVER returns in RPython — it raises
@@ -15474,7 +15507,7 @@ fn execute_assembler(
                         )));
                     }
                 };
-                let err = unsafe { pyre_interpreter::PyError::from_exc_object(exc_ref) };
+                let err = unsafe { pyre_interpreter::PyError::from_exc_cell(exc_ref) };
                 // warmspot.py:998-1005 — hand the compiled-code exception to
                 // this frame's exception table before propagating it out, so a
                 // same-frame `try`/`except` (e.g. around an allocating loop that
@@ -16648,7 +16681,7 @@ fn handle_jit_outcome(
                         )));
                     }
                 };
-                let err = unsafe { pyre_interpreter::PyError::from_exc_object(exc_ref) };
+                let err = unsafe { pyre_interpreter::PyError::from_exc_cell(exc_ref) };
                 // warmspot.py:998-1005 — deliver to this frame's exception table
                 // (resume at the handler on a match) rather than propagating
                 // straight out, so a same-frame try/except catches a
@@ -19651,6 +19684,35 @@ mod tests {
             screaming_snake_opcode("BinaryOpInplaceAddUnicode"),
             "BINARY_OP_INPLACE_ADD_UNICODE"
         );
+    }
+
+    #[test]
+    fn dict_trace_forwards_fields_before_strategy_initialization() {
+        use pyre_object::dictmultiobject::W_DictObject;
+        // The executor's NEW_WITH_VTABLE result before __init__ installs
+        // dstrategy. Do not create a Rust W_DictObject with a null reference.
+        let layout = std::alloc::Layout::new::<W_DictObject>();
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!raw.is_null());
+        let dict = raw.cast::<W_DictObject>();
+        unsafe {
+            std::ptr::addr_of_mut!((*dict).ob_header.ob_type)
+                .write(&pyre_object::pyobject::DICT_TYPE);
+            std::ptr::addr_of_mut!((*dict).ob_header.w_class).write(0x1000 as _);
+            std::ptr::addr_of_mut!((*dict).dstorage).write(0x2000 as _);
+            let mut visited = Vec::new();
+            dict_object_custom_trace(raw as usize, &mut |slot| {
+                let value = (*slot).0;
+                if value != 0 {
+                    visited.push(value);
+                    (*slot).0 += 0x1000;
+                }
+            });
+            assert_eq!(visited, vec![0x1000, 0x2000]);
+            assert_eq!((*dict).ob_header.w_class as usize, 0x2000);
+            assert_eq!((*dict).dstorage as usize, 0x3000);
+            std::alloc::dealloc(raw, layout);
+        }
     }
 
     #[test]

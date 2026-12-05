@@ -6302,6 +6302,22 @@ fn published_struct_field_layout(
         // `rlist.py` `FixedSizeListRepr`: the tuple's `wrappeditems` is
         // `Ptr(GcArray(OBJECTPTR))`. `getitem` is `getarrayitem_gc`.
         "[*mut PyObject]".to_string()
+    } else if owner_is_closure_env
+        && let Some(pointee) = tyref_shared_borrow_primitive_pointee(field_ty, llbc)
+    {
+        // The closure captures the scalar value already used by its field
+        // reads and writes, not a pointer to the Rust local.
+        // `rpython/rtyper/lltypesystem/lltype.py Struct` stores Signed/Unsigned;
+        // `rpython/jit/backend/llsupport/descr.py get_field_descr` /
+        // `get_type_flag` derive FLAG_SIGNED/FLAG_UNSIGNED from that field.
+        annotation_struct_field_type(
+            &TyRef::Other(pointee.into()),
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            ambiguous_leaves,
+            struct_fields,
+        )
     } else if closure_env_field_is_cell_address(owner_is_closure_env, field_ty, llbc).is_some() {
         // Char-varsize cell (`rdtoa.py` `strtod` `end_ptr`,
         // `RAW_SCALAR_CELL_OWNER` Array(Char)). CCHARP `*const u8` is
@@ -7751,6 +7767,12 @@ fn struct_decl_field_attr_rows(
         .iter()
         .enumerate()
         .flat_map(|(i, (fname, ty))| {
+            if tyref_is_void_zst(ty, llbc)
+                && (tyref_default_is_unit(ty, llbc)
+                    || !tyref_keeps_empty_class_instance(ty, llbc, no_tombstoned_leaves()))
+            {
+                return Vec::new();
+            }
             if tyref_pair_field_kind(ty, llbc).is_some() {
                 let len = pair_len_field_name(fname);
                 return vec![
@@ -7981,6 +8003,19 @@ pub(in crate::front::mir) fn derive_program_metadata(
                     .iter()
                     .enumerate()
                     .flat_map(|(i, f)| {
+                        // `lltype.py Struct._names_without_voids` has no
+                        // storage field for a zero-sized marker. Keep the
+                        // original index for subsequent positional names.
+                        if tyref_is_void_zst(&f.ty, llbc)
+                            && (tyref_default_is_unit(&f.ty, llbc)
+                                || !tyref_keeps_empty_class_instance(
+                                    &f.ty,
+                                    llbc,
+                                    no_tombstoned_leaves(),
+                                ))
+                        {
+                            return Vec::new();
+                        }
                         let fname = field_decl_name(i, f);
                         if tyref_pair_field_kind(&f.ty, llbc).is_some() {
                             let len = pair_len_field_name(&fname);

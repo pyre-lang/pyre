@@ -396,6 +396,7 @@ two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::write_unraisable_def
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::write_unraisable_first_line
 two-phase-annotate-skipped	pyre_interpreter::error::<Impl>::write_unraisable_with_traceback
 two-phase-annotate-skipped	pyre_interpreter::error::display_through_traceback_module
+two-phase-annotate-skipped	pyre_interpreter::error::exc_cell_w_value
 two-phase-annotate-skipped	pyre_interpreter::error::exception_from_call_type_error
 two-phase-annotate-skipped	pyre_interpreter::error::pyerror_to_exc_object
 two-phase-annotate-skipped	pyre_interpreter::error::system_error_from_cause

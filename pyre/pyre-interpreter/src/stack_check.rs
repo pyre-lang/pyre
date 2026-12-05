@@ -614,7 +614,7 @@ pub fn drain_jit_pending_exception() -> Result<(), PyError> {
         obj
     });
     if obj != 0 {
-        Err(unsafe { PyError::from_exc_object(obj as pyre_object::PyObjectRef) })
+        Err(unsafe { PyError::from_exc_cell(obj as pyre_object::PyObjectRef) })
     } else {
         Ok(())
     }

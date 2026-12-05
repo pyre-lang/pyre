@@ -4575,6 +4575,11 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     // node after #2567 — kept alive from the type and from the singleton's
     // unmanaged map slot.
     let _ = pyre_object::interp_exceptions::memory_error_singleton();
+    // The backend allocation-failure hook publishes the interpreter carrier,
+    // not the W value.  Materialise it at the same translation-time/prebuilt
+    // boundary so `rpython/jit/metainterp/compile.py memory_error` remains an
+    // allocation-free raise under OOM.
+    let _ = crate::error::memory_error_carrier();
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error =>
         make_exc_type_with_doc(
             "ReferenceError",
