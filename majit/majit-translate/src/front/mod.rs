@@ -89,6 +89,7 @@ pub(crate) mod option_ctor;
 pub(crate) mod option_variant;
 pub(crate) mod range_iter;
 pub(crate) mod rbigint_call;
+pub(crate) mod repr_binding;
 pub(crate) mod result_exc;
 pub(crate) mod result_map_err;
 pub(crate) mod rfloat_call;

@@ -8034,7 +8034,12 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         reg: &RegularCall,
     ) -> bool {
-        let Ok((emitted, _)) = self.call_target_segments(mir_bb, reg, None) else {
+        let Ok((emitted, _)) = self.call_target_segments(
+            mir_bb,
+            reg,
+            None,
+            &crate::front::repr_binding::BindingKey::all_one(),
+        ) else {
             return false;
         };
         emitted.as_slice() == ["slice", "iter", "Iter", "copied"]
@@ -8045,7 +8050,12 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         reg: &RegularCall,
     ) -> bool {
-        let Ok((emitted, _)) = self.call_target_segments(mir_bb, reg, None) else {
+        let Ok((emitted, _)) = self.call_target_segments(
+            mir_bb,
+            reg,
+            None,
+            &crate::front::repr_binding::BindingKey::all_one(),
+        ) else {
             return false;
         };
         emitted.as_slice() == ["slice", "iter", "Iter", "position"]

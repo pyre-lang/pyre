@@ -9590,7 +9590,11 @@ impl<'a> Lowering<'a> {
             return None;
         };
         let fd = self.llbc.fn_by_id(*id)?;
-        let segments = self.enqueue_spec(fd, &reg.generics)?;
+        let segments = self.enqueue_spec(
+            fd,
+            &reg.generics,
+            crate::front::repr_binding::BindingKey::all_one(),
+        )?;
         Some(decoded_fn_item_const(self.llbc, fd, segments))
     }
 
@@ -9624,7 +9628,11 @@ impl<'a> Lowering<'a> {
         generics: &serde_json::Value,
     ) -> Option<Vec<String>> {
         if crate::front::clause_spec::decl_is_generic(fd) {
-            self.enqueue_spec(fd, generics)
+            self.enqueue_spec(
+                fd,
+                generics,
+                crate::front::repr_binding::BindingKey::all_one(),
+            )
         } else {
             let segments = fundecl_fn_item_segments(self.llbc, fd);
             (!segments.is_empty()).then_some(segments)

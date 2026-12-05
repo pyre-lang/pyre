@@ -24619,6 +24619,10 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
         &program_oopspec,
         None,
         Some(state.struct_fields()),
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
+        None,
+        None,
     )
     .unwrap();
     f(&lowering);
@@ -49880,6 +49884,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                 trait_refs,
                 types,
                 const_generics,
+                bindings: crate::front::repr_binding::BindingKey::all_one(),
             });
         }
         out
@@ -60301,6 +60306,95 @@ fn gc_obj_xy_decl() -> serde_json::Value {
     )
 }
 
+fn gc_obj_f_decl() -> serde_json::Value {
+    interior_struct(
+        0,
+        &["fixture", "Obj"],
+        &[("f", interior_i64())],
+        8,
+        &[0],
+        false,
+    )
+}
+
+fn interior_unit() -> serde_json::Value {
+    serde_json::json!({"Tuple": []})
+}
+
+/// `fn bump(x: &mut i64) { *x += 1 }` (`specialize_argtype` analog).
+fn bump_mut_i64_fun() -> serde_json::Value {
+    let i64_ty = interior_i64();
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    interior_fun(
+        1,
+        "bump",
+        1,
+        vec![mut_i64.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("x"), &mut_i64),
+            interior_local(2, Some("tmp"), &i64_ty),
+            interior_local(3, Some("sum"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(2, &i64_ty),
+                    interior_use(interior_deref(1, &mut_i64, &i64_ty)),
+                ),
+                interior_assign(
+                    interior_place(3, &i64_ty),
+                    serde_json::json!({"BinaryOp": [
+                        "Add",
+                        interior_copy(interior_place(2, &i64_ty)),
+                        interior_const_i64("1", &i64_ty)
+                    ]}),
+                ),
+                interior_assign(
+                    interior_deref(1, &mut_i64, &i64_ty),
+                    interior_use(interior_place(3, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    )
+}
+
+/// `fn id(x: &mut i64) -> &mut i64 { x }`.
+fn id_mut_i64_fun() -> serde_json::Value {
+    let mut_i64 = mut_ref(&interior_i64());
+    interior_fun(
+        1,
+        "id",
+        1,
+        vec![mut_i64.clone()],
+        mut_i64.clone(),
+        vec![
+            interior_local(0, None, &mut_i64),
+            interior_local(1, Some("x"), &mut_i64),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &mut_i64),
+                interior_use(interior_place(1, &mut_i64)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn call_target_leaf_starts_with(target: &CallTarget, leaf: &str) -> bool {
+    match target {
+        CallTarget::FunctionPath { segments, .. } => {
+            segments.last().is_some_and(|s| s.starts_with(leaf))
+        }
+        CallTarget::Method { name, .. } => name.starts_with(leaf),
+        _ => false,
+    }
+}
+
 fn mut_ref(ty: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({"Ref": [null, ty.clone(), "Mut"]})
 }
@@ -61299,6 +61393,321 @@ fn identity_mut_bool_join_with_param_is_convert_from_to() {
         );
         assert_interior_convert_from_to(err);
     }
+}
+
+/// Look-inside `bump(&mut obj.f)`: the Call argument is the parent, and the
+/// BindingKey copy getfields/setfields `f` (`bindinputargs` /
+/// `specialize_argtype`). Distinct from the all-One harvest of `bump`.
+#[test]
+fn look_inside_bump_of_field_interior_passes_parent() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "call_bump_f",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_place)],
+                interior_call(
+                    1,
+                    vec![interior_copy(p_place)],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, bump_mut_i64_fun()],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_bump_f")
+        .expect("lower bump(&mut obj.f)");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let bump_calls: Vec<_> = ops
+        .iter()
+        .filter(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "bump"),
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        bump_calls.len(),
+        1,
+        "one look-inside bump Call; ops={ops:?}"
+    );
+    let OpKind::Call { args, .. } = &bump_calls[0].kind else {
+        unreachable!("filtered to Call");
+    };
+    assert_eq!(
+        args.first().and_then(LinkArg::as_variable),
+        Some(obj),
+        "bump(&mut obj.f) must pass the parent obj; ops={ops:?}"
+    );
+    let fi_graphs = cache.graphs_for_fn(1);
+    assert_eq!(
+        fi_graphs.len(),
+        1,
+        "one BindingKey copy of bump; names={:?}",
+        fi_graphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let fi_ops = graph_ops(fi_graphs[0]);
+    let parent = fi_graphs[0]
+        .block(fi_graphs[0].startblock)
+        .inputargs
+        .first()
+        .expect("bump BindingKey copy has the parent inputarg");
+    assert!(
+        fi_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, base, .. } if field.name == "f" && base == parent
+        )),
+        "*x must getfield f on the parent; ops={fi_ops:?}"
+    );
+    assert!(
+        fi_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, base, .. } if field.name == "f" && base == parent
+        )),
+        "*x += 1 must setfield f on the parent; ops={fi_ops:?}"
+    );
+    let all_one =
+        crate::test_support::lower_function(&llbc, "bump").expect("all-One harvest of bump");
+    assert_ne!(
+        fi_graphs[0].name, all_one.name,
+        "FieldInterior BindingKey copy is distinct from the all-One harvest"
+    );
+    let all_one_ops = graph_ops(&all_one);
+    assert!(
+        !all_one_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "f"
+        )),
+        "all-One bump must not getfield/setfield f; ops={all_one_ops:?}"
+    );
+}
+
+/// Same `FieldInteriorDictKey` shares one `cachedgraph`; a different field
+/// is another copy (`specialize_argtype`).
+#[test]
+fn look_inside_binding_key_graphs_share_and_split() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_x = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let field_y = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 1);
+    let p_place = interior_place(2, &mut_i64);
+    let unit_dest = interior_place(0, &unit);
+    let caller = interior_caller(
+        "call_bump_xy",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_x.clone())],
+                interior_call(
+                    1,
+                    vec![interior_copy(p_place.clone())],
+                    unit_dest.clone(),
+                    1,
+                    4,
+                ),
+            ),
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_x)],
+                interior_call(
+                    1,
+                    vec![interior_copy(p_place.clone())],
+                    unit_dest.clone(),
+                    2,
+                    4,
+                ),
+            ),
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_y)],
+                interior_call(1, vec![interior_copy(p_place)], unit_dest, 3, 4),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_xy_decl()],
+        vec![caller, bump_mut_i64_fun()],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_bump_xy")
+        .expect("lower bump(&mut obj.x) twice then bump(&mut obj.y)");
+    let ops = graph_ops(&graph);
+    let bump_calls: Vec<_> = ops
+        .iter()
+        .filter(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "bump"),
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        bump_calls.len(),
+        3,
+        "three look-inside bump Calls; ops={ops:?}"
+    );
+    let fi_graphs = cache.graphs_for_fn(1);
+    assert_eq!(
+        fi_graphs.len(),
+        2,
+        "x shared, y another copy; names={:?}",
+        fi_graphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let names: Vec<&str> = fi_graphs.iter().map(|g| g.name.as_str()).collect();
+    let has_x = names.iter().any(|n| n.contains("_x_"));
+    let has_y = names.iter().any(|n| n.contains("_y_"));
+    assert!(
+        has_x && has_y,
+        "cached graphs split on field x vs y; names={names:?}"
+    );
+}
+
+/// `dest = id(&mut obj.f); *dest = 5` stamps FieldInterior from
+/// `binding(getreturnvar())` and setattr `f` on the parent.
+#[test]
+fn look_inside_id_of_field_interior_dest_is_field_interior() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let dest_place = interior_place(3, &mut_i64);
+    let caller = interior_caller(
+        "call_id_f",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("dest"), &mut_i64),
+            interior_local(4, Some("five"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_place)],
+                interior_call(1, vec![interior_copy(p_place)], dest_place, 1, 2),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(4, &i64_ty),
+                        serde_json::json!({
+                            "Use": [interior_const_i64("5", &i64_ty), "No"]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_deref(3, &mut_i64, &i64_ty),
+                        serde_json::json!({
+                            "Use": [{"Move": interior_place(4, &i64_ty)}, "No"]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(0, &i64_ty),
+                        interior_use(interior_deref(3, &mut_i64, &i64_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![gc_obj_f_decl()],
+        vec![caller, id_mut_i64_fun()],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_id_f")
+        .expect("lower dest = id(&mut obj.f); *dest = 5");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let id_call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "id"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside id Call; ops={ops:?}"));
+    let OpKind::Call { args, .. } = &id_call.kind else {
+        unreachable!("filtered to Call");
+    };
+    assert_eq!(
+        args.first().and_then(LinkArg::as_variable),
+        Some(obj),
+        "id(&mut obj.f) must pass the parent obj; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "f"
+        )),
+        "*dest = 5 must setfield f on the returned parent; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "f"
+        )),
+        "_0 = *dest must getfield f on the returned parent; ops={ops:?}"
+    );
+    let fi_graphs = cache.graphs_for_fn(1);
+    assert_eq!(fi_graphs.len(), 1, "one BindingKey copy of id");
+    assert!(
+        matches!(
+            fi_graphs[0].return_binding,
+            crate::model::GraphReturnBinding::FieldInterior(ref key)
+                if key.field_name == "f"
+        ),
+        "id of FieldInterior reports FieldInterior f; {:?}",
+        fi_graphs[0].return_binding
+    );
 }
 
 /// `if cond { p = &obj.field }; *p` with `p` a parameter. The join of the

@@ -11,6 +11,19 @@ use std::rc::Rc;
 
 use crate::annotator::classdesc::ClassDef;
 use crate::flowspace::model::{ConstValue, HostObject};
+use crate::front::repr_binding::FieldInteriorDictKey;
+
+/// `binding(graph.getreturnvar())` after `recursivecall`, interned as the
+/// Repr `bindingrepr` would have produced. Graph-owned like `return_type`.
+/// Default `One` is today's harvest graph.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GraphReturnBinding {
+    #[default]
+    One,
+    ScalarAddressRaw,
+    ScalarAddressInterior,
+    FieldInterior(FieldInteriorDictKey),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub usize);
@@ -10629,6 +10642,10 @@ pub struct FunctionGraph {
     /// (all unset) for `FunctionGraph::new` fixtures; production
     /// registration stamps these through `CallControl::mark_*`.
     pub func: FuncEffects,
+    /// `binding(graph.getreturnvar())` as a Repr (`bindingrepr`). Default
+    /// `One` is the harvest graph. A look-inside Call dest of a non-all-One
+    /// BindingKey graph reads this instead of guessing from the dest type.
+    pub return_binding: GraphReturnBinding,
 }
 
 /// `flowspace/model.py copygraph`, for the non-shallow fresh-Variable case.
@@ -10773,6 +10790,7 @@ pub fn copygraph(graph: &FunctionGraph) -> FunctionGraph {
             .collect(),
         return_flags: graph.return_flags,
         func: graph.func.clone(),
+        return_binding: graph.return_binding.clone(),
     }
 }
 
@@ -10922,6 +10940,7 @@ impl FunctionGraph {
             call_result_flags: Vec::new(),
             return_flags: FlagReturn::Impossible,
             func: FuncEffects::default(),
+            return_binding: GraphReturnBinding::One,
         }
     }
 

@@ -16,6 +16,8 @@ fn field_interior_dict_key_uses_owner_id_field_and_type() {
     let key = |owner_id: Option<majit_ir::descr::StructId>| FieldInteriorDictKey {
         owner_id,
         owner_fallback: "fixture::Holder".to_string(),
+        owner_def_id: None,
+        owner_generics: crate::front::repr_binding::empty_generic_args(),
         field_name: "field".to_string(),
         field_ty: "i64".to_string(),
     };
@@ -35,10 +37,20 @@ fn field_interior_dict_key_uses_owner_id_field_and_type() {
     let other_ty = FieldInteriorDictKey {
         owner_id: Some(i64_id),
         owner_fallback: "fixture::Holder".to_string(),
+        owner_def_id: None,
+        owner_generics: crate::front::repr_binding::empty_generic_args(),
         field_name: "field".to_string(),
         field_ty: "f64".to_string(),
     };
     assert_ne!(key(Some(i64_id)), other_ty);
+    fn hash_of(k: &FieldInteriorDictKey) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut hasher);
+        hasher.finish()
+    }
+    assert_eq!(hash_of(&same_layout), hash_of(&key(Some(i64_id))));
+    assert_eq!(hash_of(&key(None)), hash_of(&key(None)));
 }
 
 #[test]

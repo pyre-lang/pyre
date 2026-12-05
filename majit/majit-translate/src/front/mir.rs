@@ -3769,6 +3769,8 @@ pub(crate) struct CrateLoweringState {
     /// Per-crate memo of [`gc_root_registration::root_registration_effect`]
     /// (`GraphAnalyzer._analyzed_calls`).
     gc_root_effects: gc_root_registration::EffectMemo,
+    /// `FunctionDesc.cachedgraph` for BindingKey look-inside copies.
+    binding_graphs: std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>,
 }
 
 /// The declaration tables [`CrateLoweringState::finish`] hands to the
@@ -4150,6 +4152,9 @@ impl CrateLoweringState {
             skipped,
             atomic_load_decls: std::cell::RefCell::new(Vec::new()),
             gc_root_effects: std::sync::Mutex::new(std::collections::HashMap::new()),
+            binding_graphs: std::cell::RefCell::new(
+                crate::front::repr_binding::BindingGraphCache::new(),
+            ),
         }
     }
 
@@ -4629,6 +4634,8 @@ impl<'l> CrateLowering<'l> {
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
+            crate::front::repr_binding::BindingKey::all_one(),
+            Some(&self.state.binding_graphs),
         ) {
             Ok(g) => g,
             Err(error) => {
@@ -4793,10 +4800,14 @@ impl<'l> CrateLowering<'l> {
         } else {
             format!("{module_path}::{bare_leaf}")
         };
+        let mut spec_name = req.leaf;
+        spec_name.push_str(&crate::front::repr_binding::binding_leaf_postfix(
+            &req.bindings,
+        ));
         let header = SemanticFunctionHeader::new(
             llbc,
             fd,
-            req.leaf,
+            spec_name,
             module_path,
             &signature,
             known_trait_names,
@@ -4817,6 +4828,7 @@ impl<'l> CrateLowering<'l> {
                 segments,
                 body,
                 fn_id: fd.def_id,
+                bindings: req.bindings,
             }),
             header,
             dont_look_inside: crate::front::llbc_hints::fun_decl_has_harvested_hint(
@@ -4940,6 +4952,15 @@ impl<'l> CrateLowering<'l> {
         // Graph names stay on `spec_segments` so `.jitstats` /
         // snapshots do not move. Call resolution uses `spec.segments`.
         let graph_name = spec_segments(llbc, fd, &spec.name).join("::");
+        if !spec.bindings.is_all_one()
+            && let Some(cached) = self
+                .state
+                .binding_graphs
+                .borrow()
+                .finished_graph(spec.fn_id, &spec.bindings)
+        {
+            return Some(cached);
+        }
         let mut graph = match lower_unstructured_with_static_addrs_and_attrs(
             llbc,
             fd,
@@ -4966,6 +4987,8 @@ impl<'l> CrateLowering<'l> {
             self.state.cross_crate(),
             Some(&self.state.gc_root_effects),
             &self.state.func_hints,
+            spec.bindings.clone(),
+            Some(&self.state.binding_graphs),
         ) {
             Ok(g) => g,
             Err(e) => {
@@ -4997,6 +5020,7 @@ pub(crate) struct SpecBody {
     segments: Vec<String>,
     body: majit_charon_reader::ullbc::Unstructured,
     fn_id: u64,
+    bindings: crate::front::repr_binding::BindingKey,
 }
 
 impl DeclaredSpec {
@@ -10466,6 +10490,8 @@ fn lower_fun_decl_with_static_addrs_and_root_stack(
 ) -> Result<FunctionGraph, LowerError> {
     let llbc = context.llbc;
     let struct_fields = lowering_struct_field_registry(context);
+    let binding_graphs =
+        std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
     crate::local_crates::with_local_crate_root(llbc.crate_name(), || {
         let jitdriver_receiver_roots =
             crate::codewriter::jtransform::default_jitdriver_receiver_roots();
@@ -10486,8 +10512,92 @@ fn lower_fun_decl_with_static_addrs_and_root_stack(
             root_stack_state,
             &context.gc_root_effects,
             &context.func_hints,
+            crate::front::repr_binding::BindingKey::all_one(),
+            Some(&binding_graphs),
         )
     })
+}
+
+/// Lower `fd` with a caller-owned `FunctionDesc.cachedgraph` (`BindingGraphCache`).
+#[cfg(test)]
+pub(crate) fn lower_function_with_binding_cache(
+    llbc: &Llbc,
+    function_name: &str,
+) -> Result<(FunctionGraph, crate::front::repr_binding::BindingGraphCache), LowerError> {
+    let fd = crate::front::llbc_hints::fun_decl_for_name(llbc, function_name)
+        .ok_or_else(|| LowerError::FunctionNotFound(function_name.to_string()))?;
+    let context = LowerContext::new(llbc);
+    let struct_fields = lowering_struct_field_registry(&context);
+    let binding_graphs =
+        std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
+    let graph = crate::local_crates::with_local_crate_root(llbc.crate_name(), || {
+        let jitdriver_receiver_roots =
+            crate::codewriter::jtransform::default_jitdriver_receiver_roots();
+        lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
+            llbc,
+            fd,
+            crate::HostStaticAddrs::default(),
+            &jitdriver_receiver_roots,
+            &context.struct_field_attrs,
+            &struct_fields,
+            Default::default(),
+            &context.dont_look_inside,
+            &context.specialize_memo,
+            &context.tombstoned_leaves,
+            &context.gc_struct_ids,
+            &context.immutable_fields,
+            &context.raw_alloc_flavor_structs,
+            &RootStackState::new(llbc),
+            &context.gc_root_effects,
+            &context.func_hints,
+            crate::front::repr_binding::BindingKey::all_one(),
+            Some(&binding_graphs),
+        )
+    })?;
+    Ok((graph, binding_graphs.into_inner()))
+}
+
+pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    static_addrs: crate::HostStaticAddrs<'_>,
+    jitdriver_receiver_roots: &[String],
+    struct_field_attrs: &std::collections::HashMap<String, Vec<(String, ValueType)>>,
+    struct_fields: &crate::front::semantic::StructFieldRegistry,
+    struct_layouts: crate::codewriter::call::StructLayoutTable,
+    dont_look_inside: &std::collections::HashSet<String>,
+    specialize_memo: &std::collections::HashSet<String>,
+    tombstoned_leaves: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    gc_root_effects: Option<&gc_root_registration::EffectMemo>,
+    func_hints: &std::collections::HashMap<String, Vec<String>>,
+    input_bindings: crate::front::repr_binding::BindingKey,
+    binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
+) -> Result<FunctionGraph, LowerError> {
+    let empty_effects = std::sync::Mutex::new(std::collections::HashMap::new());
+    let effects = gc_root_effects.unwrap_or(&empty_effects);
+    lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
+        llbc,
+        fd,
+        static_addrs,
+        jitdriver_receiver_roots,
+        struct_field_attrs,
+        struct_fields,
+        struct_layouts,
+        dont_look_inside,
+        specialize_memo,
+        tombstoned_leaves,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+        &RootStackState::new(llbc),
+        effects,
+        func_hints,
+        input_bindings,
+        binding_graphs,
+    )
 }
 
 /// The `#[dont_look_inside]` marker set for this LLBC, keyed by
@@ -10601,6 +10711,8 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     root_stack_state: &RootStackState,
     gc_root_effects: &gc_root_registration::EffectMemo,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
+    input_bindings: crate::front::repr_binding::BindingKey,
+    binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
 ) -> Result<FunctionGraph, LowerError> {
     let mut u =
         maybe_oparg_arg_get_identity_body(llbc, fd, &fd.signature.inputs, &fd.signature.output)
@@ -10645,6 +10757,8 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         None,
         Some(gc_root_effects),
         func_hints,
+        input_bindings,
+        binding_graphs,
     )?;
     // Whole-program lowering stamps the header (`graph_stamp`) after the
     // body. This single-decl entry is the same funcobj; GraphKey occupancy
@@ -10899,6 +11013,16 @@ pub(crate) fn graph_name_of(llbc: &Llbc, fd: &FunDecl) -> String {
     }
 }
 
+fn graph_name_for_bindings(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    bindings: &crate::front::repr_binding::BindingKey,
+) -> String {
+    let mut name = graph_name_of(llbc, fd);
+    name.push_str(&crate::front::repr_binding::binding_leaf_postfix(bindings));
+    name
+}
+
 /// The leaf a Charon-monomorphized copy registers and is called under:
 /// [`crate::front::clause_spec::spec_leaf`] of its template leaf and its
 /// instance arguments.  `None` for an item Charon did not instantiate, and
@@ -10990,12 +11114,14 @@ fn lower_unstructured_with_static_addrs_and_attrs(
     cross_crate: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
     gc_root_effects: Option<&gc_root_registration::EffectMemo>,
     func_hints: &std::collections::HashMap<String, Vec<String>>,
+    input_bindings: crate::front::repr_binding::BindingKey,
+    binding_graphs: Option<&std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
 ) -> Result<FunctionGraph, LowerError> {
     // A clause specialization's readable name (`RDict::new__spec_…`) is
     // known to the caller. The body is still the template `FunDecl`, so
     // `graph_name_of` would miss that suffix. The graph keeps the
     // readable name while the body lowers.
-    let name = graph_name.unwrap_or_else(|| graph_name_of(llbc, fd));
+    let name = graph_name.unwrap_or_else(|| graph_name_for_bindings(llbc, fd, &input_bindings));
     // `dont_look_inside` is keyed by `fun_decl_hint_keys` on the
     // declaration. A Charon instance name does not spell that key.
     let self_dont_look_inside = fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside);
@@ -11899,6 +12025,8 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         // `flowcontext.py` `fixeggblocks`, once the body is a finished graph.
         lo.graph.fixeggblocks();
         reject_rust_heap_string_attr_call(lo)?;
+        // `binding(graph.getreturnvar())` after the body (`recursivecall`).
+        lo.finish_return_binding();
         // The graph is finished and is stored for the rest of the
         // translation; release what the lowering's pushes over-allocated.
         lo.graph.shrink_to_fit();
@@ -11942,6 +12070,10 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 program_oopspec,
                 value_type_by_id,
                 Some(struct_fields),
+                input_bindings.clone(),
+                binding_graphs,
+                Some(struct_field_attrs),
+                Some(func_hints),
             )?;
             lo.struct_layouts = struct_layouts.clone();
             lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
@@ -12012,6 +12144,10 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         program_oopspec,
         value_type_by_id,
         Some(struct_fields),
+        input_bindings.clone(),
+        binding_graphs,
+        Some(struct_field_attrs),
+        Some(func_hints),
     )?;
     lo.struct_layouts = struct_layouts.clone();
     lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
@@ -12068,6 +12204,10 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 program_oopspec,
                 value_type_by_id,
                 Some(struct_fields),
+                input_bindings.clone(),
+                binding_graphs,
+                Some(struct_field_attrs),
+                Some(func_hints),
             )?;
             lo.struct_layouts = struct_layouts.clone();
             lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
