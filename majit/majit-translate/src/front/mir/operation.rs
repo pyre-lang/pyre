@@ -3136,12 +3136,17 @@ impl<'a> Lowering<'a> {
                     );
                     return Ok(());
                 } else if let Some(local) = inner_local
+                    && !self.is_field_interior_local(local)
                     && let Some(referent) = self.atomic_ref_place.get(&local).map(clone_place)
                 {
                     // `*p = v` where `p` was bound as `&mut place` is that
                     // place's store: `setfield` / `setarrayitem`
                     // (`rewrite_op_setfield`), the same place
                     // `concrete_borrow_place` recovers for `mem::replace`.
+                    // Field-only interiors setattr above
+                    // (`InteriorPtrRepr.rtype_setattr`); they are not
+                    // recorded, and this walk must not recover the owner
+                    // MIR local.
                     let place = self.concrete_borrow_place(referent);
                     match place.kind {
                         PlaceKind::Projection(field_inner, elem) => {
@@ -13725,11 +13730,12 @@ impl<'a> Lowering<'a> {
                         return Ok(res);
                     }
                 }
-                // `*_r` reads the place recorded when `_r` was bound, the
-                // same place a later write updates. The binding itself
-                // holds the value from before that write. A cell parameter
-                // reads the cell's `value` field instead of collapsing to
-                // the cell pointer.
+                // `*_r` of a whole-local / cell alias reads the place
+                // recorded when `_r` was bound, the same place a later
+                // write updates. A field-only interior getattrs the dest's
+                // parent (`InteriorPtrRepr.rtype_getattr`). A cell
+                // parameter reads the cell's `value` field instead of
+                // collapsing to the cell pointer.
                 if let ProjectionElem::Atom(name) = &elem
                     && name == "Deref"
                     && let PlaceKind::Local(local) = &inner.kind
@@ -13795,7 +13801,12 @@ impl<'a> Lowering<'a> {
                     if let Some(value) = self.scalar_address_value_at_use(mir_bb, local)? {
                         return Ok(value);
                     }
-                    if let Some(recorded) = self.atomic_ref_place.get(&local).cloned() {
+                    // Field-only interiors getattr above
+                    // (`InteriorPtrRepr.rtype_getattr`). A recorded Field
+                    // place would recover the owner MIR local.
+                    if !self.is_field_interior_local(local)
+                        && let Some(recorded) = self.atomic_ref_place.get(&local).cloned()
+                    {
                         // Const byte-string STR: `&s` aliases the Constant
                         // (`rstr.py` `ll_stritem_nonneg`). Peeling to the
                         // array local would read it after it is dead

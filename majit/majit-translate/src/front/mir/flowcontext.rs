@@ -4260,12 +4260,13 @@ impl<'a> Lowering<'a> {
     /// [`Self::atomic_ref_place`] during [`Self::lower_assign`].
     /// A raw-address reborrow of `p`'s current binding is `p`
     /// (`cast_ptr_to_adr`); it is not a recorded place. A field-only
-    /// interior still records the Field place; Deref of the interior is
-    /// getattr (`InteriorPtrRepr.rtype_getattr`) and `q = &*p` /
-    /// `q = &raw *p` inherit the current binding. A RawPtr of a GC
-    /// scalar field stamps the
-    /// same interior (`ann_direct_fieldptr` is not a jitcode address).
-    /// An ordinary `&mut local` uses main's
+    /// interior dest is `InteriorPtrRepr`: the owner is the dest's
+    /// parent pointer (`rtype_getattr` / `rtype_setattr` at Deref).
+    /// Recording the Field place would recover the owner MIR local,
+    /// which may have been rebound. `q = &*p` / `q = &raw *p` inherit
+    /// the current binding (`apply_field_interior_rvalue`). A RawPtr of
+    /// a GC scalar field stamps the same interior (`ann_direct_fieldptr`
+    /// is not a jitcode address). An ordinary `&mut local` uses main's
     /// predicate: not a raw-primitive reborrow of a currently unrecorded
     /// pointer (`current_raw_address_reborrow_inner` / `atomic_ref_place`),
     /// and `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
@@ -4273,10 +4274,22 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn records_atomic_ref_place(
         &self,
         dest_local: usize,
-        _rvalue: &Rvalue,
+        rvalue: &Rvalue,
         place: &Place,
     ) -> bool {
         if self.current_raw_address_reborrow_inner(place).is_some() {
+            return false;
+        }
+        // Same decision as `apply_field_interior_rvalue`: construction
+        // (`field_interior_repr_from_ref`) or inherit of a live
+        // FieldInterior reborrow. Not a use-scan.
+        if self.field_interior_repr_from_ref(rvalue).is_some()
+            && !self.field_ref_base_is_opaque_call_result(place)
+        {
+            return false;
+        }
+        if atomic_pure_reborrow_source(rvalue).is_some_and(|src| self.is_field_interior_local(src))
+        {
             return false;
         }
         let cell_reborrow = self
@@ -4548,11 +4561,11 @@ impl<'a> Lowering<'a> {
                 // before `build_rvalue` consumes the rvalue.
                 if let Some(place) = borrowed_place_referent(&rvalue) {
                     let local = i as usize;
-                    // A field-only interior still records the Field place
-                    // (Deref of the interior is getattr,
-                    // `InteriorPtrRepr.rtype_getattr`). `q = &*p` /
-                    // `q = &raw *p` of an interior inherit the current
-                    // binding (`apply_field_interior_rvalue`). `q = &mut *p`
+                    // A field-only interior dest is not recorded: the
+                    // owner lives on `InteriorPtrRepr` (`rtype_getattr` /
+                    // `rtype_setattr`). `q = &*p` / `q = &raw *p` of an
+                    // interior inherit the current binding
+                    // (`apply_field_interior_rvalue`). `q = &mut *p`
                     // of a ScalarAddress inherits that binding; `q = &*p`
                     // of one is the pointee (`build_rvalue`);
                     // `q = &raw *p` of one: Raw kind is the address word

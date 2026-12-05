@@ -2271,6 +2271,9 @@ impl<'a> Lowering<'a> {
 
     pub(in crate::front::mir) fn mem_slot(&self, local: Option<usize>) -> Option<MemSlot> {
         let local = local?;
+        // Field-only `InteriorPtrRepr`: getattr/setattr on the dest's
+        // parent (`rtype_getattr` / `rtype_setattr`). `MemSlot::Place`
+        // recovers a recorded owner local and does not apply.
         if self.is_field_interior_local(local) {
             return Some(MemSlot::FieldInterior(local));
         }

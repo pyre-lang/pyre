@@ -59669,9 +59669,8 @@ fn mut_capture_of_nested_transparent_wrapper_is_raw_cell() {
 }
 
 /// `let p = &mut obj.field; *p = v; let r = *p;`
-/// Documents whether the read after the write reuses the value captured
-/// when `p` was created (`atomic_ref_place` projection cache).
-/// `InstanceRepr.rtype_getattr` emits a fresh getfield.
+/// Deref getattr after setattr hits the live parent
+/// (`InteriorPtrRepr.rtype_getattr` / `rtype_setattr`).
 #[test]
 fn deref_read_after_write_through_field_borrow_temp() {
     let i64_ty = interior_i64();
@@ -59754,10 +59753,95 @@ fn deref_read_after_write_through_field_borrow_temp() {
     let fresh_getfield_after_write = field_read_idxs.iter().any(|&i| i > field_write_idx);
     assert!(
         fresh_getfield_after_write,
-        "read after write through the field borrow reused the pre-write FieldRead \
-         (`atomic_ref_place` projection cache); InstanceRepr.rtype_getattr emits a \
-         fresh getfield; ops={ops:?}"
+        "read after write through the field borrow reused the pre-write FieldRead; \
+         InteriorPtrRepr.rtype_getattr emits a fresh getfield; ops={ops:?}"
     );
+}
+
+/// `p = &mut obj.f; *p = v; return *p`. setattr then getattr of the
+/// parent (`InteriorPtrRepr.rtype_setattr` / `rtype_getattr`). `p` is
+/// FieldInterior, so it is not recorded on `atomic_ref_place` (that map
+/// is not observable from this test; the FieldInterior path is the
+/// parent setfield/getfield below).
+#[test]
+fn field_borrow_store_then_load_is_parent_setfield_getfield() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt(0);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let caller = interior_caller(
+        "store_then_load_field",
+        1,
+        vec![mut_obj.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+            interior_local(3, Some("v"), &i64_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(3, &i64_ty),
+                    serde_json::json!({
+                        "Use": [interior_const_i64("9", &i64_ty), "No"]
+                    }),
+                ),
+                assign_mut_field_borrow(interior_place(2, &mut_i64), field_place),
+                interior_assign(
+                    interior_deref(2, &mut_i64, &i64_ty),
+                    serde_json::json!({
+                        "Use": [{"Move": interior_place(3, &i64_ty)}, "No"]
+                    }),
+                ),
+                interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_deref(2, &mut_i64, &i64_ty)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![gc_obj_i64_field_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "store_then_load_field")
+        .expect("lower p = &mut obj.f; *p = v; return *p");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let field_write_idx = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, base, .. } if field.name == "field" && base == obj
+        )
+    });
+    let field_write_idx =
+        field_write_idx.unwrap_or_else(|| panic!("*p = v must FieldWrite obj.field; ops={ops:?}"));
+    let post_write_read = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if field.name == "field" && base == obj && i > field_write_idx =>
+            {
+                op.result.as_ref()
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_else(|| {
+            panic!("return *p must FieldRead obj.field after the store; ops={ops:?}")
+        });
+    let ret = returned_word(&graph).expect("startblock returns *p");
+    assert_eq!(
+        ret, post_write_read,
+        "return *p must be the FieldRead of the parent; ops={ops:?}"
+    );
+    assert_ne!(ret, obj, "*p must not leak the GC owner; ops={ops:?}");
 }
 
 /// Two live reads through `p` each emit a FieldRead of the owner
@@ -63455,10 +63539,10 @@ fn look_inside_of_call_returned_mut_ref_receives_the_word() {
     );
 }
 
-/// `p = &mut obj.field; old = mem::replace(p, v)`. `p` is a call
-/// argument, so it is not deref-only: main records `atomic_ref_place[p]`
-/// and expands replace as getfield then setfield (`PtrRepr.rtype_getattr`
-/// / `rtype_setattr`).
+/// `p = &mut obj.field; old = mem::replace(p, v)`. `p` is FieldInterior
+/// (`InteriorPtrRepr`); `mem_slot` is `MemSlot::FieldInterior` and
+/// expands replace as getfield then setfield (`rtype_getattr` /
+/// `rtype_setattr`).
 #[test]
 fn replace_of_field_borrow_temp_expands_as_field_read_write() {
     let i64_ty = interior_i64();
