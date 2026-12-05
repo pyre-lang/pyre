@@ -961,10 +961,12 @@ pub fn ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
 
 /// `Repr.rtype_str` for a rust-heap `String` (`{cap, ptr, len}`).
 ///
-/// `AbstractStringRepr.ll_str` is identity because the value is already
-/// rstr `STR` (`{hash, chars}`). A rust-heap header is not that struct, so
-/// `str()` copies the bytes into a fresh `mallocstr` payload. Residual:
-/// looking inside would rtype `String` field reads as `STR` offsets.
+/// `rstr.py AbstractStringRepr.ll_str` is identity because the value is
+/// already rstr `STR` (`{hash, chars}`). A rust-heap header is not that
+/// struct, so `str()` copies the bytes into a fresh `mallocstr` payload.
+/// Residual: looking inside would rtype `String` field reads as `STR`
+/// offsets. The operand is a `*const String`; `Ptr(STR)` uses the
+/// `operand_is_rstr_str` identity arm in `jtransform` instead.
 #[majit_macros::dont_look_inside]
 pub extern "C" fn jit_ll_str_from_rust_string(
     s: *const String,
@@ -1237,6 +1239,16 @@ mod tests {
         // Source layout is untouched; the payload is a distinct STR.
         assert_ne!(buf as *const u8, src.as_ptr());
         bh_free_lowlevel_string(buf, LOWLEVEL_STR_BASE_SIZE, 1);
+    }
+
+    #[test]
+    fn jit_ll_str_from_rust_string_empty_string_copies() {
+        let src = String::new();
+        let buf = jit_ll_str_from_rust_string(&src);
+        assert!(!buf.is_null());
+        assert_ne!(buf as usize, (&src as *const String) as usize);
+        assert_eq!(bh_lowlevel_string_len(buf as i64), 0);
+        bh_free_lowlevel_string(buf as i64, LOWLEVEL_STR_BASE_SIZE, 1);
     }
 
     #[test]

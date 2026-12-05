@@ -91,12 +91,16 @@ static NEWUTF8_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
 /// Residuals that only materialise a `PyError` into a `W_BaseException` (or
 /// the reverse).
 ///
-/// `dont_look_inside` (`rlib/jit.py dont_look_inside`) residualises
-/// `pyerror_to_exc_object` / `pyerror_from_exc_object` and the fused
-/// `pyerror_*_to_exc_object` constructors so their allocation body stays
-/// out of every raising JitCode. The conversion writes only the exception
-/// object being built; a rewind discards that object, and rebuilding it
-/// is the same raise path. Classifying the residual as
+/// The fused `pyerror_*_to_exc_object` constructors stay `dont_look_inside`
+/// (`rlib/jit.py dont_look_inside`) so their allocation body stays out of
+/// every raising JitCode. `pyerror_to_exc_object` / `pyerror_from_exc_object`
+/// are looked inside for the un-normalized carrier
+/// (`error.py OperationError.setup` with `_w_value is None`); a same-trace
+/// raise→catch records `new_with_vtable` + setfield and virtualize DCE's
+/// both objects. When a conversion still residualises (the materialise
+/// arm, or a fused ctor), the conversion writes only the exception object
+/// being built; a rewind discards that object, and rebuilding it is the
+/// same raise path. Classifying the residual as
 /// `ExtraEffect::RandomEffects` (the default for an un-lowered graph)
 /// would refuse the descent the residual exists to keep.
 static EXC_MATERIALIZE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
@@ -1925,24 +1929,20 @@ pub(crate) fn codeless_level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
 ) -> bool {
-    let mut any_switch = false;
-    let mut may_stop = false;
-    fold_resume_facts(frame, in_flight_callee_may_raise, |facts| {
-        if facts.switch_or_undecodable {
-            any_switch = true;
-        } else if facts.may_stop {
-            may_stop = true;
-        }
-    });
-    if any_switch {
-        frame.jitcode.blackhole_may_reject_unresolved_call()
-    } else {
-        may_stop
-    }
+    // `BlackholeInterpreter.run` (`blackhole.py` `_run_forever` /
+    // `_resume_mainloop`) dispatches CFG successors from the resume pc,
+    // including both arms of `goto_if_not*` / `switch`. After an
+    // executed CALL, `blackhole_scan_root_pcs` starts at `pc` so that
+    // CALL is not re-dispatched; `catch_predecessor_is_reachable` then
+    // skips only that call's landing catch.
+    codeless_level_may_stop_cfg(frame, in_flight_callee_may_raise)
 }
 
 /// Ancestor helpers, outermost first, may stop the blackhole. The already
 /// latched innermost level is the in-flight callee of the last helper.
+/// `_resume_mainloop` (`blackhole.py`) returns a newly raised exception
+/// to `_run_forever`, which delivers it into the caller's landing catch
+/// (`handle_exception_in_frame`).
 pub(crate) fn spliced_helpers_may_stop_blackhole(helpers: &[AbortHandoffFrame]) -> bool {
     if helpers.is_empty() {
         return false;
@@ -1961,6 +1961,26 @@ pub(crate) fn spliced_helpers_may_stop_blackhole(helpers: &[AbortHandoffFrame]) 
         deeper_may_raise = level_may_raise(&helper.miframe, deeper_may_raise);
     }
     false
+}
+
+fn codeless_level_may_stop_cfg(
+    frame: &majit_metainterp::MIFrame,
+    in_flight_callee_may_raise: bool,
+) -> bool {
+    let mut any_switch = false;
+    let mut may_stop = false;
+    fold_resume_facts(frame, in_flight_callee_may_raise, |facts| {
+        if facts.switch_or_undecodable {
+            any_switch = true;
+        } else if facts.may_stop {
+            may_stop = true;
+        }
+    });
+    if any_switch {
+        frame.jitcode.blackhole_may_reject_unresolved_call()
+    } else {
+        may_stop
+    }
 }
 
 fn blackhole_scan_root_pcs(frame: &majit_metainterp::MIFrame) -> Vec<usize> {
@@ -2228,8 +2248,8 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
     }
 
     // Innermost first: every non-innermost level has an in-flight callee in
-    // this image. `_resume_mainloop` can deliver that callee's exception to
-    // the landing `catch_exception`.
+    // this image. `_resume_mainloop` (`blackhole.py`) can deliver that
+    // callee's exception to the landing `catch_exception`.
     let mut deeper_may_raise = false;
     for (index, frame) in framestack.frames.iter().enumerate().rev() {
         let Ok(jitcode_index) = i32::try_from(frame.jitcode.index()) else {
@@ -5535,13 +5555,15 @@ fn may_force_needs_helper_frame_resume<Sym: WalkSym>(
         // not fail and the call can be recorded.
         && !records_inside_transparent_helper(addr)
         && !pyre_interpreter::is_rewindable_root_bracket_residual(addr as usize)
-        // `pyerror_to_exc_object` / fused `pyerror_*_to_exc_object` are
-        // `dont_look_inside`, so the graph is top (`EF_RANDOM_EFFECTS`)
-        // and the opcode is may-force. They materialise a
-        // `W_BaseException` (`error.py OperationError.get_w_value`); they
-        // do not call back into Python, so `GUARD_NOT_FORCED` cannot fail.
-        // Leaving them in this gate refuses the descent the residual
-        // exists to keep (`EXC_MATERIALIZE_FNADDRS`).
+        // Fused `pyerror_*_to_exc_object` stay `dont_look_inside`, so the
+        // graph is top (`EF_RANDOM_EFFECTS`) and the opcode is may-force.
+        // They materialise a `W_BaseException`
+        // (`error.py OperationError.get_w_value`); they do not call back
+        // into Python, so `GUARD_NOT_FORCED` cannot fail. Leaving them in
+        // this gate refuses the descent the residual exists to keep
+        // (`EXC_MATERIALIZE_FNADDRS`). The look-inside conversion pair
+        // still matches the same path when a walk residualises the
+        // materialise arm.
         && !is_rewindable_exc_materialize_residual(addr)
         // `do_residual_call` runs `executor.execute_varargs` on
         // `call_external_function` (`ccall_*`), then
@@ -11447,7 +11469,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
             );
         }
         // Exact `zip` records `W_Zip.next_w` (`zip_two_tuple_next` /
-        // `zip_next_method`). Not a spec-fold row.
+        // `zip_next_method`). Inner `space.next` (`descroperation.py next`)
+        // is the type dispatch; a raising `__next__` is CALL-level `SubRaise`
+        // (`try_walker_orthodox_zip_new`). Not a spec-fold row.
         if let Some(item_op) = try_walker_orthodox_zip_next(ctx, op.pc, &r_args, dst, dst_bank)? {
             write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, item_op)?;
             return Ok((DispatchOutcome::Continue, op.next_pc));

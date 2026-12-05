@@ -218,4 +218,285 @@ zip_iter_call_counts()
 zip_iter_call_counts_isolated_c_5()
 zip_iter_call_counts_isolated_c_bad()
 
+
+N_RANGE = 5000
+
+
+def range_typeerror_hot():
+    errs = 0
+    for _ in range(N_RANGE):
+        try:
+            range("x")
+        except TypeError:
+            errs += 1
+        try:
+            range(1, "x")
+        except TypeError:
+            errs += 1
+        try:
+            range(1, 2, "x")
+        except TypeError:
+            errs += 1
+        try:
+            range(1.5)
+        except TypeError:
+            errs += 1
+    assert errs == N_RANGE * 4, errs
+
+
+class RangeIndexRaises:
+    calls = 0
+
+    def __index__(self):
+        RangeIndexRaises.calls += 1
+        raise ValueError("no")
+
+
+def range_index_raises_hot():
+    RangeIndexRaises.calls = 0
+    errs = 0
+    for _ in range(N_RANGE):
+        try:
+            range(RangeIndexRaises())
+        except ValueError:
+            errs += 1
+    assert errs == N_RANGE, errs
+    assert RangeIndexRaises.calls == N_RANGE, RangeIndexRaises.calls
+
+
+range_typeerror_hot()
+range_index_raises_hot()
+
+
+N_ZIP_ONE = 2000
+T_ZIP_ONE = (1, 2, 3, 4)
+L_ZIP_ONE = [1, 2, 3, 4]
+
+
+def zip_one_tuple_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for (a,) in zip(T_ZIP_ONE):
+            s += a
+    print("zip_one_tuple", s)
+
+
+def zip_one_list_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for (a,) in zip(L_ZIP_ONE):
+            s += a
+    print("zip_one_list", s)
+
+
+def zip_one_gen_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        def g():
+            yield 1
+            yield 2
+            yield 3
+        for (a,) in zip(g()):
+            s += a
+    print("zip_one_gen", s)
+
+
+class ZipUserBoom:
+    def __init__(self, n, boom_at):
+        self.n = n
+        self.boom_at = boom_at
+        self.i = 0
+        self.calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.i == self.boom_at:
+            raise ValueError("zip-user")
+        if self.i >= self.n:
+            raise StopIteration
+        value = self.i
+        self.i += 1
+        return value
+
+
+def zip_one_user_hot():
+    s = 0
+    calls = 0
+    for _ in range(N_ZIP_ONE):
+        it = ZipUserBoom(4, -1)
+        for (a,) in zip(it):
+            s += a
+        calls += it.calls
+    boom = ZipUserBoom(4, 2)
+    errors = 0
+    try:
+        for (a,) in zip(boom):
+            s += a
+    except ValueError:
+        errors += 1
+    print("zip_one_user", s, calls, errors, boom.calls)
+
+
+zip_one_tuple_hot()
+zip_one_list_hot()
+zip_one_gen_hot()
+zip_one_user_hot()
+
+
+def zip_tuple_and_list_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for a, b in zip(T_ZIP_ONE, L_ZIP_ONE):
+            s += a + b
+    print("zip_tuple_and_list", s)
+
+
+def zip_range_hot():
+    s = 0
+    for _ in range(N_ZIP_ONE):
+        for (a,) in zip(range(4)):
+            s += a
+    print("zip_range", s)
+
+
+class ZipUserIter:
+    def __init__(self, n):
+        self.n = n
+        self.i = 0
+        self.calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.i >= self.n:
+            raise StopIteration
+        value = self.i
+        self.i += 1
+        return value
+
+
+def zip_user_iter_hot():
+    s = 0
+    calls = 0
+    for _ in range(N_ZIP_ONE):
+        it = ZipUserIter(4)
+        for (a,) in zip(it):
+            s += a
+        calls += it.calls
+    print("zip_user_iter", s, calls)
+
+
+def zip_strict_mismatch_hot():
+    shorter = 0
+    longer = 0
+    for _ in range(N_ZIP_ONE):
+        try:
+            for a, b in zip((1, 2, 3), (10, 20), strict=True):
+                shorter += a + b
+        except ValueError:
+            shorter += 1
+        try:
+            for a, b in zip((1, 2), (10, 20, 30), strict=True):
+                longer += a + b
+        except ValueError:
+            longer += 1
+    print("zip_strict_mismatch", shorter, longer)
+
+
+class ZipNextBoom:
+    def __init__(self, n, boom_at):
+        self.n = n
+        self.boom_at = boom_at
+        self.i = 0
+        self.calls = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.calls += 1
+        if self.i == self.boom_at:
+            raise ValueError("zip-next")
+        if self.i >= self.n:
+            raise StopIteration
+        value = self.i
+        self.i += 1
+        return value
+
+
+def zip_raising_next_hot():
+    boom = ZipNextBoom(4, 2)
+    partner = ZipUserIter(4)
+    errors = 0
+    s = 0
+    try:
+        for a, b in zip(boom, partner):
+            s += a + b
+    except ValueError:
+        errors += 1
+    print("zip_raising_next", s, errors, boom.calls, partner.calls)
+
+
+zip_tuple_and_list_hot()
+zip_range_hot()
+zip_user_iter_hot()
+zip_strict_mismatch_hot()
+zip_raising_next_hot()
+
+
+import itertools
+
+
+class ZipNextOverride(zip):
+    def __next__(self):
+        return 99
+
+
+class MapNextOverride(map):
+    def __next__(self):
+        return 99
+
+
+class FilterNextOverride(filter):
+    def __next__(self):
+        return 99
+
+
+class RepeatNextOverride(itertools.repeat):
+    def __next__(self):
+        return 99
+
+
+def zsub_once():
+    z = ZipNextOverride([1, 2, 3])
+    assert [next(z) for _ in range(3)] == [99, 99, 99]
+    assert next(iter(ZipNextOverride([1]))) == 99
+    m = MapNextOverride(lambda x: x, [1, 2, 3])
+    assert [next(m) for _ in range(3)] == [99, 99, 99]
+    f = FilterNextOverride(lambda x: True, [1, 2, 3])
+    assert [next(f) for _ in range(3)] == [99, 99, 99]
+    r = RepeatNextOverride(1)
+    assert [next(r) for _ in range(3)] == [99, 99, 99]
+
+
+def zsub_hot():
+    for _ in range(3000):
+        z = ZipNextOverride([1, 2, 3])
+        assert [next(z) for _ in range(3)] == [99, 99, 99]
+        m = MapNextOverride(lambda x: x, [1, 2, 3])
+        assert [next(m) for _ in range(3)] == [99, 99, 99]
+        f = FilterNextOverride(lambda x: True, [1, 2, 3])
+        assert [next(f) for _ in range(3)] == [99, 99, 99]
+        r = RepeatNextOverride(1)
+        assert next(r) == 99
+
+
+zsub_once()
+zsub_hot()
+
 print("OK")

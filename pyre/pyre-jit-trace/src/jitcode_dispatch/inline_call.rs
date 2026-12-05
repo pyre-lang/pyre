@@ -914,6 +914,18 @@ fn helper_resume_codeless_descrs(payload: &PyJitCode) -> Option<&'static [DescrR
     }
 }
 
+/// Helper-local `d` pool both public resume predicates share.
+///
+/// `BlackholeInterpreter` (`blackhole.py`) reads `self.descrs[index]`
+/// (`JitCode.descr_at`). A Python `code_ptr` body uses
+/// [`descr_refs_for_jitcode_index`]; a codeless payload whose builder filled
+/// `exec.descrs` uses that pool. Empty is the test / global-table fallback of
+/// [`body_descr_at`].
+fn helper_resume_descr_refs(jitcode_index: usize, payload: &PyJitCode) -> &'static [DescrRef] {
+    helper_resume_codeless_descrs(payload)
+        .unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index))
+}
+
 fn helper_resume_descr_at(payload_descrs: Option<&[DescrRef]>, index: usize) -> Option<DescrRef> {
     match payload_descrs {
         Some(refs) => refs.get(index).cloned(),
@@ -1787,6 +1799,100 @@ pub(crate) fn helper_resume_reaches_blocker(
     pc: usize,
     entry_array_len: Option<usize>,
 ) -> bool {
+    helper_resume_reaches_blocker_scan(jitcode_index, pc, entry_array_len, HelperResumeScan::Cfg)
+}
+
+/// Remaining body `BlackholeInterpreter.run` (`blackhole.py`
+/// `_run_forever`) dispatches from `pc` along CFG successors, including
+/// both `goto_if*` arms. `bhimpl_catch_exception` is a no-op fallthrough;
+/// `handle_exception_in_frame` seeds a handler only from a raising
+/// instruction that this remaining body still runs
+/// (`catch_predecessor_is_reachable`).
+pub(crate) fn helper_resume_must_execute_reaches_blocker(
+    jitcode_index: usize,
+    pc: usize,
+    entry_array_len: Option<usize>,
+) -> bool {
+    helper_resume_reaches_blocker_scan(
+        jitcode_index,
+        pc,
+        entry_array_len,
+        HelperResumeScan::MustExecute,
+    )
+}
+
+/// Remaining success body from `pc`: CFG successors like
+/// `helper_resume_must_execute_reaches_blocker`. Skip only the landing
+/// catch of the already-completed call; later calls seed their handlers.
+pub(crate) fn helper_resume_success_remaining_reaches_blocker(
+    jitcode_index: usize,
+    pc: usize,
+    entry_array_len: Option<usize>,
+) -> bool {
+    helper_resume_reaches_blocker_scan(
+        jitcode_index,
+        pc,
+        entry_array_len,
+        HelperResumeScan::SuccessRemaining,
+    )
+}
+
+/// Resume pc is the success `-live-` after a CALL (`jtransform.py`
+/// trailing live, then `catch_exception`). `bhimpl_catch_exception`
+/// (`blackhole.py`) is a no-op fallthrough; `handle_exception_in_frame`
+/// jumps to L only when this frame is already raising.
+///
+/// A carrier FBW (`pyjitpl.py` `MetaInterp.handle_guard_failure`) uses
+/// must-execute at that CALL live so the completed call's landing catch
+/// is skipped while later calls still seed their handlers.
+pub(crate) fn helper_resume_pc_is_call_live(jitcode_index: usize, pc: usize) -> bool {
+    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
+        return false;
+    };
+    let code = pjc.jitcode.code.as_slice();
+    crate::jitcode_runtime::decode_op_at(code, pc).is_some_and(|op| {
+        op.opname == "live"
+            && crate::jitcode_runtime::decode_op_at(code, op.next_pc)
+                .is_some_and(|next| next.opname == "catch_exception")
+    })
+}
+
+/// Carrier remaining-body blockers: must-execute at a CALL live (skip
+/// that call's landing catch), CFG everywhere else
+/// (`capture_resumedata` / `bhimpl_goto_if_not*`).
+pub(crate) fn helper_resume_carrier_section_reaches_blocker(
+    jitcode_index: usize,
+    pc: usize,
+    entry_array_len: Option<usize>,
+) -> bool {
+    if helper_resume_pc_is_call_live(jitcode_index, pc) {
+        helper_resume_must_execute_reaches_blocker(jitcode_index, pc, entry_array_len)
+    } else {
+        helper_resume_reaches_blocker(jitcode_index, pc, entry_array_len)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HelperResumeScan {
+    /// Both `goto_if*` arms. Exception edges from every raising
+    /// predecessor (`handle_exception_in_frame`), including ops before
+    /// the resume pc.
+    Cfg,
+    /// CFG successors from the resume pc (`blackhole.py` `_run_forever`).
+    /// `bhimpl_catch_exception` always falls through. Exception edges
+    /// only from raising ops this remaining body still runs
+    /// (`catch_predecessor_is_reachable`).
+    MustExecute,
+    /// Same successors as `MustExecute`.
+    SuccessRemaining,
+}
+
+fn helper_resume_reaches_blocker_scan(
+    jitcode_index: usize,
+    pc: usize,
+    entry_array_len: Option<usize>,
+    scan_mode: HelperResumeScan,
+) -> bool {
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
@@ -1802,12 +1908,11 @@ pub(crate) fn helper_resume_reaches_blocker(
         // builder filled (`ctor_continuation` `build` → `add_call_descr`)
         // must not resolve `d` against the build-time `descr_ref_table`.
         let payload_descrs = helper_resume_codeless_descrs(&payload);
-        let descr_refs =
-            payload_descrs.unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index));
+        let descr_refs = helper_resume_descr_refs(jitcode_index, &payload);
         let entry_array_lengths: Vec<(usize, usize)> =
             entry_array_len.map(|len| (0, len)).into_iter().collect();
         let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
-        let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
+        let mut switch_targets = |index| switch_targets_for_body(descr_refs, index);
         let mut callee_fnaddr =
             |index| helper_resume_inline_callee(&payload, index).map(|jc| jc.fnaddr);
         let summary = summarize_body_blockers_from(
@@ -1840,15 +1945,16 @@ pub(crate) fn helper_resume_reaches_blocker(
             &entry_array_lengths,
             &mut callee_fnaddr,
             descr_refs,
+            scan_mode,
         );
         let blocked = summary.body_not_walked
             || summary.blocker_effect_free.is_some()
             || summary.blocker_after_effect.is_some();
         // The dataflow scan starts at entry and may prune a `goto_if` /
-        // `switch` arm (`known_goto_if_taken`). Deopt restores the seated
-        // registers, so an `abort` that walk can still reach from `pc`
-        // is a blocker even when entry facts excluded its arm.
-        blocked || abort_reachable_from(jitcode.code.as_slice(), pc)
+        // `switch` arm (`known_goto_if_taken`). A red discriminant at deopt
+        // can take any legal arm, so an `abort` still reachable from `pc`
+        // is a blocker even when encoded entry constants excluded its arm.
+        blocked || abort_reachable_from_in(jitcode.code.as_slice(), pc, descr_refs)
     };
     if pc >= payload.jitcode.code.len() {
         return true;
@@ -1868,10 +1974,20 @@ pub(crate) fn helper_resume_can_reach_abort(jitcode_index: usize, pc: usize) -> 
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
         return true;
     };
-    abort_reachable_from(pjc.jitcode.code.as_slice(), pc)
+    let payload = std::sync::Arc::clone(&pjc);
+    let descr_refs = helper_resume_descr_refs(jitcode_index, &payload);
+    abort_reachable_from_in(payload.jitcode.code.as_slice(), pc, descr_refs)
 }
 
-fn abort_reachable_from(code: &[u8], pc: usize) -> bool {
+/// `bhimpl_unreachable` (`blackhole.py`) panics; a no-default switch miss
+/// (`flatten.py` `emitline("unreachable")`) is not a legal arm. Visiting
+/// that trap is a capture-time blocker; `abort` is a separate unsupported
+/// remaining-body opcode and stays a blocker when reachable.
+fn op_is_unreachable(code: &[u8], pc: usize) -> bool {
+    crate::jitcode_runtime::decode_op_at(code, pc).is_some_and(|d| d.opname == "unreachable")
+}
+
+fn abort_reachable_from_in(code: &[u8], pc: usize, descr_refs: &[DescrRef]) -> bool {
     let mut starts = Vec::new();
     let mut p = 0usize;
     while let Some(d) = crate::jitcode_runtime::decode_op_at(code, p) {
@@ -1897,25 +2013,38 @@ fn abort_reachable_from(code: &[u8], pc: usize) -> bool {
         let Some(d) = crate::jitcode_runtime::decode_op_at(code, cur) else {
             return true;
         };
-        if d.opname == "abort" {
+        if d.opname == "abort" || d.opname == "unreachable" {
             return true;
         }
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
-        let succs: Vec<usize> = match d.opname {
+        let mut succs: Vec<usize> = match d.opname {
             "ref_return" | "int_return" | "float_return" | "void_return" => Vec::new(),
             "goto" => label.into_iter().collect(),
-            "raise" | "reraise" => crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
-                .into_iter()
-                .collect(),
-            "switch" => match descr_operand_index(code, &d).and_then(switch_descr_targets) {
+            // Exception edge seeded below (`handle_exception_in_frame`);
+            // no fallthrough.
+            "raise" | "reraise" => Vec::new(),
+            // `bhimpl_catch_exception` (`blackhole.py`) is a no-op
+            // fallthrough. A completed call sitting before `pc` is not a
+            // remaining-body raising predecessor, so its handler is not
+            // seeded from this opcode.
+            "catch_exception" => vec![d.next_pc],
+            "switch" => match descr_operand_index(code, &d)
+                .and_then(|index| switch_targets_for_body(descr_refs, index))
+            {
                 Some(mut targets) => {
-                    targets.push(d.next_pc);
+                    if !op_is_unreachable(code, d.next_pc) {
+                        targets.push(d.next_pc);
+                    }
                     targets
                 }
-                None => starts.clone(),
+                None => starts
+                    .iter()
+                    .copied()
+                    .filter(|&t| !op_is_unreachable(code, t))
+                    .collect(),
             },
-            // `goto_if_*`, `catch_exception` and straight-line ops: the
-            // label (if any) plus fallthrough.
+            // `goto_if_*` and straight-line ops: the label (if any) plus
+            // fallthrough.
             _ => {
                 let mut succs = Vec::new();
                 if let Some(target) = label {
@@ -1925,6 +2054,17 @@ fn abort_reachable_from(code: &[u8], pc: usize) -> bool {
                 succs
             }
         };
+        // Remaining-body raising ops seed their handler
+        // (`blackhole.py` `handle_exception_in_frame`). The dataflow
+        // scan does the same (`seed_exception`); this duplicate abort
+        // walk starts at `pc`, so a completed call before `pc` is not
+        // visited and cannot seed that catch.
+        if d.opname != "catch_exception"
+            && !scan_op_cannot_raise(code, &d, descr_refs)
+            && let Some(target) = crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
+        {
+            succs.push(target);
+        }
         for succ in succs {
             if starts.binary_search(&succ).is_ok() {
                 work.push_back(succ);
@@ -2687,16 +2827,53 @@ fn switch_descr_targets_in(
         .collect()
 }
 
-/// One-key lookup for a known `switch/id` discriminant.
+/// One-key lookup for a known `switch/id` discriminant in this body's
+/// descr pool (`JitCode.descr_at` / `blackhole.py` `read_descr`).
 ///
 /// `bhimpl_switch`: `switchdict.dict[switchvalue]`, or the fallthrough pc
 /// on `KeyError`. `None` means this descr is not a switch table, so the
-/// scan keeps the conservative all-arm successor set.
-fn switch_descr_lookup(descr_index: usize, value: i64) -> Option<Option<usize>> {
-    let descrs = crate::jitcode_runtime::descr_ref_table();
-    let descr = descrs.at(descr_index)?;
+/// scan keeps the conservative all-arm successor set. Empty `descr_refs`
+/// is the test / global-table fallback of [`body_descr_at`].
+fn switch_lookup_in_refs(
+    descr_refs: &[DescrRef],
+    descr_index: usize,
+    value: i64,
+) -> Option<Option<usize>> {
+    let descr = body_descr_at(descr_refs, descr_index)?;
     let switch = descr.as_switch_descr()?;
     Some(switch.lookup(value))
+}
+
+/// Remaining-body `blackhole_decoded_op_cannot_raise` using this body's
+/// descr pool. Empty `descr_refs` (hand-built tests) treats every call as
+/// may-raise so descr index 0 does not pick a global `CannotRaise` row.
+fn scan_op_cannot_raise(
+    code: &[u8],
+    op: &crate::jitcode_runtime::DecodedOp,
+    descr_refs: &[DescrRef],
+) -> bool {
+    if crate::jitcode_runtime::blackhole_op_is_call(op.opname) {
+        if descr_refs.is_empty() {
+            return false;
+        }
+        crate::jitcode_runtime::extraeffect_cannot_raise(scan_call_extraeffect(
+            code, op, descr_refs,
+        ))
+    } else {
+        crate::jitcode_runtime::blackhole_op_cannot_raise(op.opname)
+    }
+}
+
+fn scan_call_extraeffect(
+    code: &[u8],
+    op: &crate::jitcode_runtime::DecodedOp,
+    descr_refs: &[DescrRef],
+) -> Option<majit_ir::ExtraEffect> {
+    let idx = descr_operand_index(code, op)?;
+    let descr = descr_refs.get(idx).cloned()?;
+    descr
+        .as_call_descr()
+        .map(|call| call.get_extra_info().extraeffect)
 }
 
 /// Evaluate the Int result of the small, side-effect-free opcode family the
@@ -3081,6 +3258,33 @@ pub(crate) fn summarize_body_blockers_resume(
     )
 }
 
+/// [`summarize_body_blockers_resume`] along CFG successors from the
+/// resume pc (`blackhole.py` `_run_forever`). `bhimpl_catch_exception`
+/// is a no-op; exception edges come from remaining-body raising ops.
+#[cfg(test)]
+pub(crate) fn summarize_body_blockers_resume_must_execute(
+    resume_pc: usize,
+    code: &[u8],
+    num_regs_i: usize,
+    constants_i: &[i64],
+    mut callee_summary: impl FnMut(usize) -> Option<DescentBlockerSummary>,
+) -> DescentBlockerSummary {
+    summarize_body_blockers_from(
+        Some(resume_pc),
+        code,
+        num_regs_i,
+        constants_i,
+        |descr_index, _caller_effect, _entry_lens| callee_summary(descr_index),
+        &mut |_blocker, _effect| true,
+        &mut |_descr_index| false,
+        &mut |_descr_index| None,
+        &[],
+        &mut |_| None,
+        &[],
+        HelperResumeScan::MustExecute,
+    )
+}
+
 /// [`summarize_body_blockers_resume`] with a per-descr callee `fnaddr`.
 ///
 /// `None` is `jitcode.py JitCode.__init__ fnaddr=None`: the blackhole
@@ -3107,6 +3311,7 @@ pub(crate) fn summarize_body_blockers_resume_fnaddr(
         &[],
         &mut callee_fnaddr,
         &[],
+        HelperResumeScan::Cfg,
     )
 }
 
@@ -3163,6 +3368,7 @@ pub(crate) fn summarize_body_blockers_with(
         entry_array_lengths,
         &mut jitcode_fnaddr_for_descr,
         descr_refs,
+        HelperResumeScan::Cfg,
     )
 }
 
@@ -3184,6 +3390,7 @@ fn summarize_body_blockers_from(
     entry_array_lengths: &[(usize, usize)],
     callee_fnaddr: &mut dyn FnMut(usize) -> Option<i64>,
     descr_refs: &[DescrRef],
+    scan_mode: HelperResumeScan,
 ) -> DescentBlockerSummary {
     let mut summary = DescentBlockerSummary::default();
 
@@ -3558,16 +3765,40 @@ fn summarize_body_blockers_from(
             may_symbolic_i: may_symbolic_i.clone(),
         };
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
+        // `handle_exception_in_frame` (`blackhole.py`) jumps to the
+        // `catch_exception` after a raising instruction. Cfg seeds that
+        // edge from every raising predecessor; remaining-body
+        // (MustExecute / SuccessRemaining) only from ops this scan still
+        // runs (`catch_predecessor_is_reachable`).
+        let seed_exception = (matches!(scan_mode, HelperResumeScan::Cfg) || resumed)
+            && !scan_op_cannot_raise(code, &d, descr_refs)
+            && !conditional_call_skips(code, &d, &known_i);
+        if seed_exception
+            && let Some(target) = crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
+        {
+            push!(
+                points,
+                work,
+                target,
+                DescentPoint {
+                    resumed,
+                    effect: true,
+                    known_i: handler_known.clone(),
+                    known_array_len_r: vec![None; FRESH_SLOTS],
+                    fresh_r: vec![false; FRESH_SLOTS],
+                    may_symbolic_i: handler_may_symbolic.clone(),
+                }
+            );
+        }
         match d.opname {
             // Frame exits: the walk leaves this body here.
             "ref_return" | "int_return" | "float_return" | "void_return" => {}
-            // `bhimpl_abort` cannot finish a helper section. The whole-body
-            // scan records that an `abort` is reachable without naming it as
-            // a descent-admission blocker. Capture-time resume
-            // (`helper_resume_reaches_blocker`) treats a reachable `abort` as
-            // a blocker so the guard takes the CALL-entry fallback instead
-            // of numbering a section that cannot complete.
-            "abort" => {
+            // `bhimpl_abort` cannot finish a helper section (unsupported
+            // remaining body). `bhimpl_unreachable` panics; visiting that
+            // invariant trap is also a capture-time blocker. A no-default
+            // switch miss is not a successor of a red disc, so the trap is
+            // not joined as a legal arm.
+            "abort" | "unreachable" => {
                 summary.has_reachable_abort = true;
                 if resume_pc.is_some() && resumed {
                     let slot = if effect {
@@ -3578,45 +3809,17 @@ fn summarize_body_blockers_from(
                     slot.get_or_insert(0);
                 }
             }
-            // A raise leaves the body only when nothing in it catches.
-            // `finishframe_lookahead_at` skips a `live/` and takes the
-            // `catch_exception/L` that follows, so the handler edge of a caught
-            // raise runs forward over bytes no fallthrough reaches — the walker
-            // routes `raise/r` and `reraise/` through exactly this lookahead
-            // (`mod.rs`, the current-frame arm).  Seeded like `catch_exception`
-            // below: `catch_exception L` guards this raising op
-            // (`handle_exception_in_frame`), so the handler is reachable
-            // from this resume only when the scan already passed it.
-            //
-            // No body in the current build takes this edge — every one of the
-            // 1764 `catch_exception` ops sits after a call, which the
-            // fallthrough already reaches, and none of the 3473 `raise` /
-            // `reraise` ops has one behind it.
-            "raise" | "reraise" => {
-                if let Some(target) =
-                    crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
-                {
-                    push!(
-                        points,
-                        work,
-                        target,
-                        DescentPoint {
-                            resumed,
-                            effect: true,
-                            known_i: handler_known.clone(),
-                            known_array_len_r: vec![None; FRESH_SLOTS],
-                            fresh_r: vec![false; FRESH_SLOTS],
-                            may_symbolic_i: handler_may_symbolic.clone(),
-                        }
-                    );
-                }
-            }
+            // Exception edge already seeded above; no fallthrough
+            // (`handle_exception_in_frame` / reraise out of the frame).
+            "raise" | "reraise" => {}
             "goto" => {
                 if let Some(target) = label {
                     push!(points, work, target, state);
                 }
             }
             name if name.starts_with("goto_if") => {
+                // `bhimpl_goto_if_not*` (`blackhole.py`) takes one arm
+                // and continues; a capability preflight covers both.
                 if folded_debugdata_goto.get(d.pc).copied().unwrap_or(false) {
                     push!(points, work, d.next_pc, state);
                 } else {
@@ -3637,50 +3840,33 @@ fn summarize_body_blockers_from(
                 }
             }
             "catch_exception" => {
-                // `catch_exception L` guards the immediately preceding call
-                // (`handle_exception_in_frame` inspects the instruction after
-                // that call's trailing `-live-`). The handler is entered with
-                // the join of every state in the protected region, so it is
-                // seeded effectful; it is reachable from this resume only
-                // when the scan already passed that call (`resumed` is then
-                // set here). Resume after a residual call lands on the
-                // trailing live or this catch
-                // (`helper_residual_guard_lands_on_catch`); `resumed` is
-                // true in that case too.
-                if let Some(target) = label {
-                    push!(
-                        points,
-                        work,
-                        target,
-                        DescentPoint {
-                            resumed,
-                            effect: true,
-                            known_i: handler_known.clone(),
-                            known_array_len_r: vec![None; FRESH_SLOTS],
-                            fresh_r: vec![false; FRESH_SLOTS],
-                            may_symbolic_i: handler_may_symbolic.clone(),
-                        }
-                    );
-                }
+                // `bhimpl_catch_exception` (`blackhole.py`) is a no-op
+                // fallthrough. The handler dest is reached only from a
+                // raising predecessor (`handle_exception_in_frame`).
                 push!(points, work, d.next_pc, state);
             }
             "switch" => {
-                // `bhimpl_switch`: a known discriminant takes one arm, or
-                // the fallthrough on a miss — the same one-successor
-                // reading `goto_if` already applies to a known condition.
-                // A red discriminant still joins every listed arm plus
-                // fallthrough (`bhimpl_switch` KeyError path).
+                // `bhimpl_switch`: an encoded-constant discriminant
+                // (`constants_i`) takes one arm, or the fallthrough on a
+                // miss. A red discriminant joins every listed arm. A
+                // no-default miss (`flatten.py` `unreachable`) is not a
+                // legal successor. Recording-time red observations are
+                // not constants.
                 let disc = code
                     .get(d.pc + 1)
                     .and_then(|&slot| known_i.get(slot as usize).copied())
                     .flatten();
                 let descr_index = descr_operand_index(code, &d);
+                let fallthrough_unreachable = op_is_unreachable(code, d.next_pc);
                 if let (Some(value), Some(index)) = (disc, descr_index)
-                    && let Some(hit) = switch_descr_lookup(index, value)
+                    && let Some(hit) = switch_lookup_in_refs(descr_refs, index, value)
                 {
                     match hit {
                         Some(target) => push!(points, work, target, state),
-                        None => push!(points, work, d.next_pc, state),
+                        None if !fallthrough_unreachable => {
+                            push!(points, work, d.next_pc, state)
+                        }
+                        None => {}
                     }
                 } else {
                     match descr_index.and_then(|index| switch_targets(index)) {
@@ -3688,10 +3874,15 @@ fn summarize_body_blockers_from(
                             for target in targets {
                                 push!(points, work, target, state.clone());
                             }
-                            push!(points, work, d.next_pc, state);
+                            if !fallthrough_unreachable {
+                                push!(points, work, d.next_pc, state);
+                            }
                         }
                         None => {
                             for &target in &starts {
+                                if op_is_unreachable(code, target) {
+                                    continue;
+                                }
                                 push!(points, work, target, state.clone());
                             }
                         }
@@ -5535,10 +5726,112 @@ fn eval_frame_for_portal_inline<Sym: WalkSym>(
     best.map(|(arg, frame, _)| (arg, frame))
 }
 
+/// `pyjitpl.py do_recursive_call`: funcbox is `portal_runner_adr`, descr is
+/// `portal_calldescr`. Used when the portal jitcode's own `fnaddr` is
+/// symbolic (`split_portal` copy) so `bhimpl_inline_call_*` cannot call it.
+fn residualize_via_driver_portal_runner<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    code: &[u8],
+    pc: usize,
+    jd_index: usize,
+    int_args: &[OpRef],
+    ref_args: &[OpRef],
+    float_args: &[OpRef],
+) -> Result<InlineCallOutcome, DispatchError> {
+    let (fnaddr, descr) = {
+        let Some((driver, _)) = crate::driver::try_driver_pair() else {
+            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
+        };
+        let Some(jd) = driver.meta_interp().staticdata.jitdrivers_sd.get(jd_index) else {
+            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
+        };
+        let Some(descr) = jd.portal_calldescr.clone() else {
+            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
+        };
+        if jd.portal_runner_adr == 0 {
+            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
+        }
+        (jd.portal_runner_adr, descr)
+    };
+    let setup = inline_fnaddr_call_setup_from_fnaddr_descr(
+        ctx, pc, fnaddr, descr, int_args, ref_args, float_args,
+    )?;
+    residualize_inline_call_setup(ctx, code, pc, setup)
+}
+
 /// Codewriter `inline_call` of a portal jitcode (`jitdriver_sd` set).
 /// `pyjitpl.py` `try_perform_call` declines that jitcode; the walker
 /// rebuilds greens/reds and enters `_opimpl_recursive_call` so the
 /// user per-fn body is the portal frame.
+/// `warmspot.py rewrite_jit_merge_point`: the original portal graph becomes
+/// a stub whose only call is this driver's `portal_runner`. Helper-walking
+/// the portal jitcode inlines a loop-bearing callee
+/// (`LoopBearingCalleeInlineUnsupported`); `bhimpl_inline_call_*` residualizes
+/// the runner instead (`do_residual_call`). `_opimpl_recursive_call`
+/// `perform_call`s the portal when `can_inline_callable` holds.
+///
+/// `runner_jd` is the driver whose `portal_runner_adr` to use when the
+/// portal copy has no callable `fnaddr`. The Python eval portal keeps
+/// `None` and uses the jitcode `fnaddr` path only.
+fn residualize_portal_inline_call<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    code: &[u8],
+    op: &DecodedOp,
+    descr_index: usize,
+    int_args: &[OpRef],
+    ref_args: &[OpRef],
+    float_args: &[OpRef],
+    runner_jd: Option<usize>,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    let residual = if let Some(jd_index) = runner_jd {
+        match residualize_via_driver_portal_runner(
+            ctx, code, op.pc, jd_index, int_args, ref_args, float_args,
+        ) {
+            Ok(residual) => residual,
+            Err(_) => residualize_inline_call_via_fnaddr(
+                ctx,
+                code,
+                op.pc,
+                descr_index,
+                int_args,
+                ref_args,
+                float_args,
+            )?,
+        }
+    } else {
+        residualize_inline_call_via_fnaddr(
+            ctx,
+            code,
+            op.pc,
+            descr_index,
+            int_args,
+            ref_args,
+            float_args,
+        )?
+    };
+    match residual.outcome {
+        DispatchOutcome::SubReturn { .. } => {
+            helper_blackhole_after_inline_finishframe(
+                ctx,
+                op.next_pc,
+                op.pc,
+                residual.finishframe,
+            )?;
+            Ok(Some((DispatchOutcome::Continue, op.next_pc)))
+        }
+        other => Ok(Some((other, op.next_pc))),
+    }
+}
+
+fn jitcode_is_generatorentry_portal(sub_index: usize) -> bool {
+    crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index)
+        .is_some_and(|jc| jc.jitdriver_sd() == Some(crate::genentry_state::GENERATORENTRY_JD_INDEX))
+        || crate::jitcode_runtime::portal_jitcode_for_key(
+            crate::genentry_state::GENENTRY_PORTAL_KEY,
+        )
+        .is_some_and(|portal| portal.index() == sub_index)
+}
+
 fn try_dispatch_portal_inline_call<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -5554,6 +5847,41 @@ fn try_dispatch_portal_inline_call<Sym: WalkSym>(
     let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index) else {
         return Ok(None);
     };
+    // `_opimpl_recursive_call` (`pyjitpl.py`): `can_inline_callable`
+    // then `perform_call` of the portal jitcode. Helper-walking the
+    // generatorentry portal copy is `LoopBearingCalleeInlineUnsupported`.
+    if jitcode_is_generatorentry_portal(sub_index) {
+        if ref_args.len() >= 3 {
+            let greens_i: [OpRef; 0] = [];
+            let greens_r = [ref_args[0]];
+            let greens_f: [OpRef; 0] = [];
+            let reds_i: [OpRef; 0] = [];
+            let reds_r = [ref_args[1], ref_args[2]];
+            let reds_f: [OpRef; 0] = [];
+            let rec_op = crate::jitcode_runtime::DecodedOp {
+                key: op.key,
+                opname: "recursive_call_r",
+                argcodes: "",
+                pc: op.pc,
+                next_pc: op.next_pc,
+            };
+            let (outcome, next_pc) = super::recursive_call_from_green_red_boxes(
+                ctx,
+                &rec_op,
+                crate::genentry_state::GENERATORENTRY_JD_INDEX,
+                dst_bank,
+                dst,
+                &greens_i,
+                &greens_r,
+                &greens_f,
+                &reds_i,
+                &reds_r,
+                &reds_f,
+            )?;
+            return Ok(Some((outcome, next_pc)));
+        }
+        return Ok(None);
+    }
     if jc.jitdriver_sd() != Some(crate::state::PyreJitState::PYPYJIT_JD_INDEX) {
         return Ok(None);
     }
@@ -5623,27 +5951,16 @@ fn try_dispatch_portal_inline_call<Sym: WalkSym>(
     }
     // Portal jitcode with no recoverable frame: residualize rather than
     // Helper-walk `eval_loop_jit_portal`.
-    let residual = residualize_inline_call_via_fnaddr(
+    residualize_portal_inline_call(
         ctx,
         code,
-        op.pc,
+        op,
         descr_index,
         int_args,
         ref_args,
         float_args,
-    )?;
-    match residual.outcome {
-        DispatchOutcome::SubReturn { .. } => {
-            helper_blackhole_after_inline_finishframe(
-                ctx,
-                op.next_pc,
-                op.pc,
-                residual.finishframe,
-            )?;
-            Ok(Some((DispatchOutcome::Continue, op.next_pc)))
-        }
-        other => Ok(Some((other, op.next_pc))),
-    }
+        None,
+    )
 }
 
 fn opref_live_value<Sym: WalkSym>(
@@ -12758,6 +13075,11 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             !callable_guard_op.is_constant() && pinned_object_is_the_callee;
     }
     if let Some((arg, _, _)) = arg_class_guard {
+        // `exception_receiver_guard` above can minor-collect. Refresh the
+        // argument-root table; GuardClass itself reads the pin at
+        // `inline_base + 2` (`pyjitpl.py opimpl_guard_class` /
+        // `cls_of_box` `box.getref_base()`), not the tuple copy.
+        refresh_rooted_refs(&mut callee_arg_concretes, &arg_root_slots);
         // `GuardClass` compares the object's physical `ob_type`, not its Python
         // `W_TypeObject`.  Pin the physical type: a boxed builtin whose
         // `ob_type` the optimizer already knows would make a `GuardClass`
@@ -24064,6 +24386,83 @@ fn inline_fnaddr_call_setup_from_jc<Sym: WalkSym>(
     })
 }
 
+fn inline_fnaddr_call_setup_from_fnaddr_descr<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pc: usize,
+    fnaddr: i64,
+    descr: majit_ir::DescrRef,
+    int_args: &[OpRef],
+    ref_args: &[OpRef],
+    float_args: &[OpRef],
+) -> Result<InlineFnaddrCall, DispatchError> {
+    if fnaddr == 0 || majit_jitcode::codewriter::call::is_symbolic_fnaddr(fnaddr) {
+        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+            pc,
+            symbolic: fnaddr,
+        });
+    }
+    let Some(calldescr) = descr.as_call_descr() else {
+        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+            pc,
+            symbolic: fnaddr,
+        });
+    };
+    let arg_classes = calldescr.arg_classes();
+    let funcbox = ctx.trace_ctx.const_int(fnaddr);
+    let mut allboxes = Vec::with_capacity(1 + arg_classes.len());
+    allboxes.push(funcbox);
+    let mut i_cur = 0usize;
+    let mut r_cur = 0usize;
+    let mut f_cur = 0usize;
+    for ch in arg_classes.chars() {
+        let arg =
+            match ch {
+                'i' => {
+                    let arg = *int_args.get(i_cur).ok_or(
+                        DispatchError::OrthodoxSubWalkTraceUnsupported {
+                            pc,
+                            symbolic: fnaddr,
+                        },
+                    )?;
+                    i_cur += 1;
+                    arg
+                }
+                'r' => {
+                    let arg = *ref_args.get(r_cur).ok_or(
+                        DispatchError::OrthodoxSubWalkTraceUnsupported {
+                            pc,
+                            symbolic: fnaddr,
+                        },
+                    )?;
+                    r_cur += 1;
+                    arg
+                }
+                'f' => {
+                    let arg = *float_args.get(f_cur).ok_or(
+                        DispatchError::OrthodoxSubWalkTraceUnsupported {
+                            pc,
+                            symbolic: fnaddr,
+                        },
+                    )?;
+                    f_cur += 1;
+                    arg
+                }
+                _ => {
+                    return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                        pc,
+                        symbolic: fnaddr,
+                    });
+                }
+            };
+        allboxes.push(arg);
+    }
+    Ok(InlineFnaddrCall {
+        fnaddr,
+        allboxes,
+        descr,
+    })
+}
+
 /// A helper CALL's outcome. Residual CanRaise CALLs record
 /// `GUARD_NO_EXCEPTION` inside `handle_possible_exception`.
 struct InlineCallOutcome {
@@ -24120,11 +24519,21 @@ fn residualize_inline_call_via_fnaddr<Sym: WalkSym>(
     ref_args: &[OpRef],
     float_args: &[OpRef],
 ) -> Result<InlineCallOutcome, DispatchError> {
+    let setup = inline_fnaddr_call_setup(ctx, pc, descr_index, int_args, ref_args, float_args)?;
+    residualize_inline_call_setup(ctx, code, pc, setup)
+}
+
+fn residualize_inline_call_setup<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    code: &[u8],
+    pc: usize,
+    setup: InlineFnaddrCall,
+) -> Result<InlineCallOutcome, DispatchError> {
     let InlineFnaddrCall {
         fnaddr,
         allboxes,
         descr,
-    } = inline_fnaddr_call_setup(ctx, pc, descr_index, int_args, ref_args, float_args)?;
+    } = setup;
     let Some(call_descr) = descr.as_call_descr() else {
         return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
             pc,
@@ -27242,8 +27651,9 @@ fn splice_ancestor_helper_slice<Sym: WalkSym>(
         helpers.push(miframe);
     }
     // Same capability `multi_frame_blackhole_preflight` asks of the
-    // levels it saw; a refusal fails the splice. Innermost-first so a
-    // parent follows its landing catch only when the child may raise.
+    // levels it saw; a refusal fails the splice. Convert starts
+    // `_resume_mainloop` (`blackhole.py`) without delivering into a
+    // paused caller's landing catch (`raising_exception=False`).
     if super::residual_call::spliced_helpers_may_stop_blackhole(&helpers) {
         return false;
     }
@@ -28610,6 +29020,12 @@ fn recursive_portal_inline_parents<Sym: WalkSym>(
 
 /// Unpackiterable / generatorentry portal: the driver jitcode *is* the
 /// body, so greens+reds seed regs 0.. (`MIFrame.setup_call`).
+///
+/// `_opimpl_recursive_call` (`pyjitpl.py`) `perform_call`s that portal
+/// (`newframe` + `setup_call`). The paused caller must sit on this
+/// MIFrame's `parents` so `capture_resumedata` numbers each frame's own
+/// registers (`get_list_of_active_boxes`). Walking without that parent
+/// mixes the portal's empty int bank into the outer pypyjit liveness.
 pub(crate) fn run_driver_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
     ctx: &mut WalkContext<'frame, 'a, Sym>,
     pc: usize,
@@ -28622,7 +29038,26 @@ pub(crate) fn run_driver_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
     inline_w_code: usize,
 ) -> Result<DispatchOutcome, DispatchError> {
     let parent_inline_subwalk = ctx.fbw_mode.inline_subwalk;
+    let parents = recursive_portal_inline_parents(ctx, pc);
+    if parents.is_empty() {
+        // `perform_call` without a paused caller cannot
+        // `capture_resumedata` (`pyjitpl.py` `newframe`). Decline the
+        // same way a failed `can_inline_callable` does. Site collection
+        // stays after this check so an empty parent chain never mixes
+        // this portal's banks into the outer liveness
+        // (`get_list_of_active_boxes`).
+        return Err(DispatchError::callee_inline_unsupported(pc));
+    }
     let portal_site = python_portal_subwalk_site(ctx, pc, parent_inline_subwalk);
+    let callee_entry_trace_index = ctx.trace_ctx.get_trace_position()._index;
+    let inline_frame = InlineFrameGuard::enter(
+        ctx.session,
+        inline_w_code,
+        false,
+        true,
+        parents,
+        callee_entry_trace_index,
+    );
     run_sub_jitcode_walk_from(
         ctx,
         pc,
@@ -28637,7 +29072,7 @@ pub(crate) fn run_driver_portal_subwalk<'frame, 'a: 'frame, Sym: WalkSym>(
         &[],
         inline_w_code,
         SubwalkFrameKind::PythonPortal(portal_site),
-        None,
+        Some(inline_frame),
         None,
     )
 }
@@ -28760,6 +29195,22 @@ fn python_portal_subwalk_site<Sym: WalkSym>(
     let immediate_inline_caller_py_pc = immediate_inline_caller_py_pc(ctx, call_pc);
     let boxes_empty = ctx.frame_state.borrow().outer_active_boxes.is_empty();
     let sym_ptr = ctx.fbw_mode.snapshot_sym;
+    if boxes_empty {
+        if let Some(parent) = ctx.session.borrow().helper_outer_call_parent.clone() {
+            if !parent.boxes.is_empty() {
+                // Converted helper CALL image (`publish_helper_outer_call_image`).
+                // `get_list_of_active_boxes` already ran on that MIFrame.
+                return PythonPortalSubwalkSite {
+                    outer_active_boxes: parent.boxes,
+                    entry_py_pc: ctx.entry_py_pc,
+                    outer_jitcode_index: parent.jitcode_index,
+                    outer_resume_marker_jit_pc: parent.resume_marker_jit_pc,
+                    inline_caller_py_pc: inherited_caller_py_pc,
+                    immediate_inline_caller_py_pc,
+                };
+            }
+        }
+    }
     if !boxes_empty || sym_ptr.is_null() {
         return PythonPortalSubwalkSite {
             outer_active_boxes: ctx.frame_state.borrow().outer_active_boxes.clone(),
@@ -28798,17 +29249,39 @@ fn python_portal_subwalk_site<Sym: WalkSym>(
         Some(m) => m as i32,
         None => majit_ir::resumedata::NO_JITCODE_PC,
     };
-    let boxes = collect_outer_active_boxes(
-        unsafe { &*sym_ptr },
-        ctx.trace_ctx,
-        ctx.registers_i,
-        ctx.registers_r,
-        ctx.registers_f,
-        call_site_jc_index,
-        call_site_word,
-        call_pc as i32,
-        OuterActiveBoxesEntryTwin::Plain,
-    );
+    // `get_list_of_active_boxes` (`pyjitpl.py`) reads this MIFrame's
+    // `registers_X`. A helper-reached `perform_call` still has the helper
+    // banks in `ctx.registers_*`; the portal owner is `paused_python_live`
+    // (`bind_paused_caller_regs`). Mixing the helper's empty int bank with
+    // pypyjit liveness panics in `collect_outer_active_boxes`.
+    let paused = super::resume_snapshot::paused_python_live(ctx);
+    let boxes = if let Some(live) = paused.as_ref() {
+        collect_outer_active_boxes(
+            unsafe { &*sym_ptr },
+            ctx.trace_ctx,
+            &live.registers_i,
+            &live.registers_r,
+            &live.registers_f,
+            call_site_jc_index,
+            call_site_word,
+            call_pc as i32,
+            OuterActiveBoxesEntryTwin::Plain,
+        )
+    } else if ctx.fbw_mode.transparent_helper_subwalk {
+        Vec::new()
+    } else {
+        collect_outer_active_boxes(
+            unsafe { &*sym_ptr },
+            ctx.trace_ctx,
+            ctx.registers_i,
+            ctx.registers_r,
+            ctx.registers_f,
+            call_site_jc_index,
+            call_site_word,
+            call_pc as i32,
+            OuterActiveBoxesEntryTwin::Plain,
+        )
+    };
     PythonPortalSubwalkSite {
         outer_active_boxes: boxes,
         entry_py_pc: EntryPyPc::Jit(call_pc),

@@ -5518,7 +5518,8 @@ impl SemanticFunctionHeader {
                 error_carrier,
             )
             .is_none();
-        let return_is_str = dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
+        let mut return_is_str =
+            dont_look_inside_return_is_str(&signature.output, llbc, error_carrier);
         let return_container_root = dont_look_inside_return_container_root(
             &signature.output,
             llbc,
@@ -5600,6 +5601,19 @@ impl SemanticFunctionHeader {
             gc_struct_ids,
             raw_alloc_flavor_structs,
         );
+        // `GraphStamp::apply` overwrites `finish()`'s `return_is_str`.
+        // `rstr.py` `StringRepr.lowleveltype` is `Ptr(STR)` whether or
+        // not the JIT enters (`policy.py` `JitPolicy.look_inside_graph`
+        // never changes representation). An entered function returns STR
+        // from its jitcode. An unentered function has no jitcode, so this
+        // stamp is the caller's view only. Residual native ABI is still
+        // rust-heap `String`; `handle_residual_call` converts once
+        // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
+        // `return_class_root` as the rust-heap header so that conversion
+        // can tell native `String` from an already-STR `Utf8Str*` residual.
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            return_is_str = true;
+        }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
         // to `look_inside_graph` and the BFS, so the first registration
         // already sees `unroll_safe`. A spec copy misses `fn_path` in the
@@ -10727,8 +10741,8 @@ pub(crate) use self::lltype::{
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
     is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
     is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_rstr_str_family_spelling,
-    is_rstr_str_layout_declaration, is_rustc_pointer_niche_spelling, is_str_family_class_root,
-    is_str_length_field_class_root, is_str_oopspec_class_root,
+    is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
+    is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
@@ -11037,6 +11051,14 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         );
         lo.graph.return_is_str =
             dont_look_inside_return_is_str(output, llbc, static_addrs.error_carrier);
+        // Same stamp as the header: body identity is `Ptr(STR)`
+        // (`rstr.py` `StringRepr.lowleveltype`) even when this graph is
+        // later residual. `GraphStamp::apply` overwrites this from the
+        // header. Keep `return_class_root` so residual conversion can
+        // prove the native ABI is rust-heap `String`.
+        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+            lo.graph.return_is_str = true;
+        }
         lo.graph.return_container_root = dont_look_inside_return_container_root(
             output,
             llbc,

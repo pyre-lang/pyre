@@ -381,12 +381,13 @@ impl<'a> Lowering<'a> {
         // concrete instantiation (`Option<usize>`, `Option<*mut PyObject>`),
         // which is the ClassDef the producer and the match must share
         // (`bookkeeper.py` `getuniqueclassdef(cls)`).
-        let fd_output = match &call.func {
-            CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
-                .and_then(|id| self.llbc.fn_by_id(id))
-                .map(|fd| clone_tyref(&fd.signature.output)),
+        let callee_fd = match &call.func {
+            CallFunc::Regular(reg) => {
+                regular_call_fun_decl_id(&reg.kind).and_then(|id| self.llbc.fn_by_id(id))
+            }
             _ => None,
         };
+        let fd_output = callee_fd.map(|fd| clone_tyref(&fd.signature.output));
         let dest_class_ty: &TyRef = match &fd_output {
             Some(out)
                 if tyref_enum_instantiation_suffix(
@@ -402,6 +403,12 @@ impl<'a> Lowering<'a> {
             }
             _ => &call.dest.ty,
         };
+        // Body identity is `Ptr(STR)` (`rstr.py` `StringRepr.lowleveltype`)
+        // whether or not the JIT enters. Residual native ABI is still
+        // rust-heap `String`; `handle_residual_call` converts once
+        // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
+        let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
+            && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
         let result_ty = if is_unit_type(&call.dest.ty, self.llbc) {
             ValueType::Void
         } else if callee_is_std_alloc_raw {
@@ -420,6 +427,8 @@ impl<'a> Lowering<'a> {
             && let Some(raw) = raw_scalar_address_value_type(&call.dest.ty, self.llbc)
         {
             raw
+        } else if string_return_is_ll_str {
+            ValueType::Str
         } else {
             self.value_type_of(dest_class_ty)
         };
@@ -670,6 +679,9 @@ impl<'a> Lowering<'a> {
             }
             (_, other) => other.cloned(),
         };
+        if string_return_is_ll_str {
+            recast_result_root = None;
+        }
 
         // Resolve arguments before deciding the call shape so receiver
         // resolution and `dyn` operand handling share the same path.
@@ -8778,6 +8790,9 @@ impl<'a> Lowering<'a> {
             } else {
                 crate::model::ConcreteType::Unknown
             });
+        if string_return_is_ll_str {
+            stamp_as_rstr_str(&result_var);
+        }
         // `*mut TypedItemsBlock` is `GcArray(Signed)` storage. Keep that
         // ARRAY layout on the call result so `do_fixed_newlist` reads
         // `op.result.concretetype.TO` instead of the callee's leaf name.

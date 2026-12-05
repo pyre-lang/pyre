@@ -16064,6 +16064,15 @@ fn handle<Sym: WalkSym>(
                     });
                 }
             };
+            if fbw_debug_abort_enabled() {
+                eprintln!(
+                    "[goto_if_not/iL] pc={} valuebox={valuebox:?} const={} \
+                     switchcase={switchcase} target={target} next={}",
+                    op.pc,
+                    valuebox.is_constant(),
+                    op.next_pc,
+                );
+            }
             goto_if_not_branch_on(op, ctx, valuebox, switchcase, target)
         }
         // `pyjitpl.py`'s exec-generated `opimpl_goto_if_not_<cmp>` loop:
