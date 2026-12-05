@@ -854,15 +854,16 @@ fn array_item_of_ptr(ty: &LowLevelType) -> Option<&LowLevelType> {
 }
 
 /// Item kind of `args[0]` when it is `Ptr(Array(ITEM))` / `Ptr(GcArray(ITEM))`
-/// and ITEM is a RustVec item ([`rust_vec_item_kind_of_item`]).
+/// and ITEM has a copy leaf ([`rust_vec_item_kind_of_item`]). Narrow
+/// primitives admitted by `RustVecRepr::new` answer `None` here.
 fn copy_item_kind_leaf(args: &[LowLevelType]) -> Option<VecItemKind> {
     let item = args.first().and_then(array_item_of_ptr)?;
     rust_vec_item_kind_of_item(item)
 }
 
 /// `HELPER_FNADDRS` row for a minted raw-copy residual. `None` when `name`
-/// is not a copy family or `args[0]` is not an array pointer of a
-/// RustVec item ([`rust_vec_item_kind_of_item`]).
+/// is not a copy family or `args[0]` is not an array pointer of an item
+/// with a copy leaf ([`rust_vec_item_kind_of_item`]).
 ///
 /// Kind → `_i` / `_r` / `_f`. The compiled leaf already bakes the
 /// target's `size_of` (`ITEM_SIZE_{I,F,R}` in `rvec.rs`); this row does

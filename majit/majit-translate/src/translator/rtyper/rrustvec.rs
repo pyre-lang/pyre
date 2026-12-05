@@ -1,16 +1,21 @@
-//! A Rust `alloc::vec::Vec<T>` with one-word items — the raw-flavoured
+//! A Rust `alloc::vec::Vec<T>` of primitive items — the raw-flavoured
 //! counterpart of `lltypesystem/rlist.py`'s resizable `ListRepr`.
 //!
 //! A value is a pointer to the raw three-word header, so its lowleveltype is
 //! `Ptr(Struct(raw) "RustVec" {ptr, len, cap})` in `majit_ir::rvec` word order
 //! and its kind is `int`. The item buffer is a raw `Array(ITEM)` with no
-//! length header, for every item kind: the interpreter treats `Vec` contents
-//! as untraced and roots them where it allocates, and the lowering keeps that
-//! contract rather than giving the buffer GC semantics the interpreter lacks.
+//! length header, for every admitted item: the interpreter treats `Vec`
+//! contents as untraced and roots them where it allocates, and the lowering
+//! keeps that contract rather than giving the buffer GC semantics the
+//! interpreter lacks. Storage is that raw header, not a GC array.
 //!
-//! Every operation calls the `ll_vec_*` helper [`majit_ir::rvec`] names for
-//! it and the item kind, the way `ListRepr` calls the `ll_*` helpers of
-//! `lltypesystem/rlist.py`.
+//! [`RustVecRepr::new`] admits every primitive item and records its byte
+//! stride. Stride-dependent helpers exist only where
+//! [`rust_vec_item_kind_of_item`] answers; a missing leaf fails at the op
+//! (issue #2793). Stride-independent ops (length, bool, header `len`)
+//! rtype for every admitted item. Operations that have a leaf call the
+//! `ll_vec_*` helper [`majit_ir::rvec`] names for it and the item kind,
+//! the way `ListRepr` calls the `ll_*` helpers of `lltypesystem/rlist.py`.
 
 use std::sync::Arc;
 
@@ -33,7 +38,9 @@ use crate::translator::rtyper::rlist::{
 use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, hop_arg_const_string, inputconst_from_lltype,
 };
-use crate::translator::rtyper::rtyper::{ConvertedTo, GenopResult, HighLevelOp, LowLevelOpList};
+use crate::translator::rtyper::rtyper::{
+    ConvertedTo, GenopResult, HighLevelOp, LowLevelOpList, void_field_const,
+};
 
 /// Struct hint marking the `RustVec` header lltype.
 pub const RUST_VEC_HINT: &str = "rust_vec";
@@ -95,9 +102,15 @@ pub fn vec_item_kind_of(item: &LowLevelType) -> Option<VecItemKind> {
     }
 }
 
-/// The item kind of a [`rust_vec_lltype`] header pointer.
+/// Leaf kind of a [`rust_vec_lltype`] header pointer.
+///
+/// [`rust_vec_item_kind_of_item`] is the leaf-selection predicate: a
+/// header whose item is Char / Bool / UniChar / SingleFloat / a narrow
+/// int answers `None` (issue #2793). That is not an Int fallback.
+/// [`RustVecRepr::new`] still admits those items; a missing leaf fails
+/// at the op.
 pub fn rust_vec_item_kind(ty: &LowLevelType) -> Option<VecItemKind> {
-    rust_vec_item_lltype(ty).and_then(vec_item_kind_of)
+    rust_vec_item_lltype(ty).and_then(rust_vec_item_kind_of_item)
 }
 
 /// Registry-key segment of one item lowleveltype `rust_vec_lltype` accepts.
@@ -117,12 +130,18 @@ pub fn rust_vec_item_key_segment(item: &LowLevelType) -> Option<&'static str> {
     }
 }
 
-/// Kind of a RustVec item lltype — the admission predicate
-/// [`RustVecRepr::new`] uses.
+/// Leaf-selection predicate for a RustVec item lltype.
+///
+/// [`RustVecRepr::new`] admits every primitive item and does not
+/// consult this helper. A `Some` kind is exactly the item types that
+/// have a stride-dependent `ll_vec_*` / copy leaf today. `None` is a
+/// missing leaf, raised at the op that would select one (issue #2793).
+/// Do not widen this set here.
 ///
 /// `rrawarray.py` `ll_copy_list_to_raw_array` and `rgc.ll_arraycopy`
-/// are per-ITEM with `sizeof(ITEM)` folded in and have no gate of
-/// their own: what the list repr admits, the copy admits.
+/// are per-ITEM with `sizeof(ITEM)` folded in. A copy of a RustVec
+/// buffer still uses this predicate to pick `_i` / `_r` / `_f` and
+/// never a word-stride leaf for a narrower item.
 ///
 /// `history.py` `getkind` returns `'int'` for `llmemory.Address` and
 /// for any raw (non-GC) `Ptr`. Both are one machine pointer wide by
@@ -140,8 +159,10 @@ pub fn rust_vec_item_key_segment(item: &LowLevelType) -> Option<&'static str> {
 ///    definition; never compared to `sizeof(Signed)`.
 /// 5. Any other `is_number()` item whose `rffi::sizeof` equals
 ///    `rffi::sizeof(Signed)` → Int (word-size rule).
-/// 6. Everything else → None. Narrow items (Char, Bool, UniChar,
-///    SingleFloat, a narrow int) stay None — issue #2793.
+/// 6. Everything else → None: no leaf. Narrow items (Char, Bool,
+///    UniChar, SingleFloat, a narrow int) stay None. Admission of
+///    those primitives is [`RustVecRepr::new`]; the op that would
+///    select a leaf raises `TyperError` (issue #2793).
 ///
 /// wasm32 `Signed` is 8 bytes while the `_i` leaf bakes
 /// `size_of::<usize>()` = 4. That width question is issue #2791
@@ -182,33 +203,98 @@ fn item_nbytes(item: &LowLevelType) -> Option<i64> {
     }
 }
 
+/// Primitive item lowleveltypes [`RustVecRepr::new`] admits: `is_number()`,
+/// Char / UniChar / Bool / SingleFloat / Float, Address, Ptr (GC or raw).
+/// Inline Struct / FixedSizeArray / Void stay refused at the repr.
+fn is_primitive_rust_vec_item(item: &LowLevelType) -> bool {
+    item.is_number()
+        || matches!(
+            item,
+            LowLevelType::Char
+                | LowLevelType::UniChar
+                | LowLevelType::Bool
+                | LowLevelType::SingleFloat
+                | LowLevelType::Float
+                | LowLevelType::Address
+                | LowLevelType::Ptr(_)
+        )
+}
+
+/// `TyperError` for a stride-dependent op that has no leaf for `item`.
+pub(crate) fn rust_vec_no_leaf_error(op: &str, item: &LowLevelType) -> TyperError {
+    let stride = item_nbytes(item).unwrap_or(0);
+    TyperError::message(format!(
+        "RustVecRepr: no {op} leaf for item {} (stride {stride}), issue #2793",
+        item.short_name()
+    ))
+}
+
+fn vec_op_name(op: VecOp) -> &'static str {
+    match op {
+        VecOp::NewEmpty => "newemptylist",
+        VecOp::NewHint => "newlist_hint",
+        VecOp::AllocAndSet => "alloc_and_set",
+        VecOp::Length => "len",
+        VecOp::GetItem => "getitem",
+        VecOp::SetItem => "setitem",
+        VecOp::Append => "push",
+        VecOp::Reverse => "reverse",
+        VecOp::Free => "free",
+        VecOp::Items => "items",
+        VecOp::ExtendFromSlice => "extend_from_slice",
+        VecOp::Extend => "extend",
+        VecOp::Prepend => "prepend",
+        VecOp::InsertNonneg => "insert",
+        VecOp::NewFixed => "newlist",
+    }
+}
+
 #[derive(Debug)]
 pub struct RustVecRepr {
     state: ReprState,
     lltype: LowLevelType,
     item_repr: Arc<dyn Repr>,
-    kind: VecItemKind,
+    /// `Some` exactly where [`rust_vec_item_kind_of_item`] answers.
+    kind: Option<VecItemKind>,
+    /// `rffi.sizeof` of the item, the real byte stride of the buffer.
+    item_stride: i64,
 }
 
 impl RustVecRepr {
+    /// Admit every primitive item. Records the real byte stride and the
+    /// leaf kind (`None` when [`rust_vec_item_kind_of_item`] has no leaf).
+    /// A missing leaf is not refused here; the op that would select one
+    /// raises [`rust_vec_no_leaf_error`].
     pub fn new(item_repr: Arc<dyn Repr>) -> Result<Self, TyperError> {
         let item = item_repr.lowleveltype().clone();
-        let kind = rust_vec_item_kind_of_item(&item).ok_or_else(|| {
+        if !is_primitive_rust_vec_item(&item) {
+            return Err(TyperError::message(format!(
+                "RustVecRepr: item lltype {} is not a primitive",
+                item.short_name()
+            )));
+        }
+        let item_stride = item_nbytes(&item).ok_or_else(|| {
             TyperError::message(format!(
-                "RustVecRepr: item lltype {} is not one word",
+                "RustVecRepr: item lltype {} has no sizeof",
                 item.short_name()
             ))
         })?;
+        let kind = rust_vec_item_kind_of_item(&item);
         Ok(RustVecRepr {
             state: ReprState::new(),
             lltype: rust_vec_lltype(&item),
             item_repr,
             kind,
+            item_stride,
         })
     }
 
-    pub fn item_kind(&self) -> VecItemKind {
+    pub fn item_kind(&self) -> Option<VecItemKind> {
         self.kind
+    }
+
+    pub fn item_stride(&self) -> i64 {
+        self.item_stride
     }
 
     /// Item repr `rlist.py ListRepr.item_repr` carries for `hop.inputargs`.
@@ -216,9 +302,16 @@ impl RustVecRepr {
         &self.item_repr
     }
 
-    /// The helper this repr lowers `op` to.
-    pub fn helper_path(&self, op: VecOp) -> &'static str {
-        vec_helper_path(op, self.kind)
+    fn require_kind(&self, op: &str) -> Result<VecItemKind, TyperError> {
+        self.kind
+            .ok_or_else(|| rust_vec_no_leaf_error(op, self.item_lltype()))
+    }
+
+    /// The helper this repr lowers `op` to. A missing kind is a
+    /// `TyperError` at this op, never a word-stride leaf for a narrower
+    /// item.
+    pub fn helper_path(&self, op: VecOp) -> Result<&'static str, TyperError> {
+        Ok(vec_helper_path(op, self.require_kind(vec_op_name(op))?))
     }
 
     fn item_lltype(&self) -> &LowLevelType {
@@ -234,7 +327,7 @@ impl RustVecRepr {
         args: Vec<LowLevelType>,
         result: LowLevelType,
     ) -> RTypeResult {
-        genop_helper_call(hop, self.helper_path(op), args_v, args, result)
+        genop_helper_call(hop, self.helper_path(op)?, args_v, args, result)
     }
 }
 
@@ -322,9 +415,15 @@ impl Repr for RustVecRepr {
         Ok(hop.genop("getfield", vlist, GenopResult::LLType(LowLevelType::Signed)))
     }
 
-    /// `ll_length`.
+    /// `ll_length`. The header `len` word does not depend on item
+    /// stride: a primitive with no leaf still rtypes as `getfield`.
     fn rtype_len(&self, hop: &HighLevelOp) -> RTypeResult {
         let v = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
+        if self.kind.is_none() {
+            let mut args = v;
+            args.push(void_field_const("len"));
+            return Ok(hop.genop("getfield", args, GenopResult::LLType(LowLevelType::Signed)));
+        }
         self.call_helper(
             hop,
             VecOp::Length,
@@ -551,7 +650,7 @@ impl Repr for RustVecRepr {
             // `rlist.ll_extend(l1, l2)`: `l2` is the object GcArray word.
             // Only `_r`: a one-word GcArray source is an object slice.
             "extend" => {
-                if self.kind != VecItemKind::Ref {
+                if self.require_kind("extend")? != VecItemKind::Ref {
                     return Err(self.missing_rtype_operation("method_extend"));
                 }
                 let v = hop.inputargs(vec![
@@ -578,6 +677,10 @@ impl Repr for RustVecRepr {
                     vec![self.lltype.clone()],
                     LowLevelType::Void,
                 )
+            }
+            "pop" => {
+                self.require_kind("pop")?;
+                Err(self.missing_rtype_operation("method_pop"))
             }
             _ => Err(self.missing_rtype_operation(&format!("method_{method_name}"))),
         }
@@ -651,8 +754,18 @@ pub fn rtype_newrustvec(hop: &HighLevelOp) -> RTypeResult {
         ));
     }
     let lltype = r_result.lowleveltype().clone();
-    let kind = rust_vec_item_kind(&lltype)
+    let item = rust_vec_item_lltype(&lltype)
         .ok_or_else(|| TyperError::message("rtype_newrustvec: result is not a RustVec header"))?;
+    let kind = rust_vec_item_kind_of_item(item).ok_or_else(|| {
+        let op = if hop.nb_args() > 2 {
+            "alloc_and_set"
+        } else if hop.nb_args() > 1 {
+            "newlist_hint"
+        } else {
+            "newemptylist"
+        };
+        rust_vec_no_leaf_error(op, item)
+    })?;
     hop.exception_cannot_occur()?;
     // `newrustvec(ITEM, count, item)` — `rlist.py ll_alloc_and_set`.
     // `hop.inputargs(Signed, r_list.item_repr)`: a GC item has no primitive
@@ -711,9 +824,11 @@ pub fn rtype_newrustvec_fixed(hop: &HighLevelOp) -> RTypeResult {
         ));
     }
     let lltype = r_result.lowleveltype().clone();
-    let kind = rust_vec_item_kind(&lltype).ok_or_else(|| {
+    let item = rust_vec_item_lltype(&lltype).ok_or_else(|| {
         TyperError::message("rtype_newrustvec_fixed: result is not a RustVec header")
     })?;
+    let kind =
+        rust_vec_item_kind_of_item(item).ok_or_else(|| rust_vec_no_leaf_error("newlist", item))?;
     hop.exception_cannot_occur()?;
     let v_len = hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 1)?;
     genop_helper_call(
@@ -767,6 +882,11 @@ pub fn rtype_ll_vec_copy_from_slice(hop: &HighLevelOp) -> RTypeResult {
     let self_ll = self_repr.lowleveltype().clone();
     let v_self = hop.inputarg(ConvertedTo::Repr(self_repr.as_ref()), 1)?;
     let header_item = rust_vec_item_lltype(&lltype).cloned();
+    if let Some(item) = header_item.as_ref()
+        && rust_vec_item_kind_of_item(item).is_none()
+    {
+        return Err(rust_vec_no_leaf_error("ll_copy", item));
+    }
     let fixed_item = {
         let any_r: &dyn std::any::Any = self_repr.as_ref();
         any_r
@@ -815,6 +935,7 @@ mod tests {
             assert_eq!(crate::model::getkind(&ty), ConcreteType::Signed);
             assert_eq!(rust_vec_item_lltype(&ty), Some(&item));
             assert_eq!(rust_vec_item_kind(&ty), Some(kind));
+            // Signed/Unsigned/Float keep a leaf; Char does not floor to Int.
             let LowLevelType::Ptr(ptr) = &ty else {
                 unreachable!()
             };
@@ -831,6 +952,11 @@ mod tests {
             assert_eq!(names, expected.map(|(_, n)| n));
         }
         assert_eq!(rust_vec_item_kind(&LowLevelType::Signed), None);
+        assert_eq!(
+            rust_vec_item_kind(&rust_vec_lltype(&LowLevelType::Char)),
+            None,
+            "a Char header has no leaf; rust_vec_item_kind must not floor to Int"
+        );
     }
 
     /// RustVec items are the [`rust_vec_item_key_segment`] set, then a
@@ -838,7 +964,7 @@ mod tests {
     /// (`history.py` `getkind`), then a word-sized `is_number()` item.
     /// Char / Bool / UniChar / SingleFloat / a narrow int floor to Int
     /// under [`vec_item_kind_of`] and an inline Struct panics `getkind`;
-    /// the admission helper refuses them without calling `getkind`.
+    /// the leaf-selection helper answers `None` without calling `getkind`.
     #[test]
     fn rust_vec_item_kind_of_item_is_key_segment_then_kind() {
         for (item, kind) in [
@@ -944,18 +1070,35 @@ mod tests {
         assert_eq!(rust_vec_item_kind_of_item(&LowLevelType::Char), None);
     }
 
-    /// [`RustVecRepr::new`] is the owner of the admission predicate:
-    /// Char is a TyperError that names the item; SignedLongLong is Int
-    /// on a 64-bit host.
+    /// [`RustVecRepr::new`] admits every primitive. Char / Bool / a
+    /// narrow int / SingleFloat have the real byte stride and `None`
+    /// kind. SignedLongLong is Int on a 64-bit host. Inline Struct /
+    /// FixedSizeArray / Void stay refused at the repr.
     #[test]
-    fn rust_vec_repr_new_rejects_char_and_accepts_signed_long_long() {
+    fn rust_vec_repr_new_admits_narrow_primitives_and_rejects_struct() {
         let char_repr: Arc<dyn Repr> = crate::translator::rtyper::rstr::char_repr();
-        let err = RustVecRepr::new(char_repr).expect_err("Char is not a RustVec item");
-        let text = err.to_string();
-        assert!(
-            text.contains("Char"),
-            "RustVecRepr::new names the item, got {text}"
+        let r = RustVecRepr::new(char_repr).expect("Char is a primitive item");
+        assert_eq!(r.item_kind(), None);
+        assert_eq!(r.item_stride(), 1);
+
+        let bool_repr: Arc<dyn Repr> = crate::translator::rtyper::rbool::bool_repr();
+        let r = RustVecRepr::new(bool_repr).expect("Bool is a primitive item");
+        assert_eq!(r.item_kind(), None);
+        assert_eq!(r.item_stride(), 1);
+
+        let uchar = (*crate::translator::rtyper::lltypesystem::rffi::UCHAR).clone();
+        let uchar_repr: Arc<dyn Repr> = Arc::new(
+            crate::translator::rtyper::rint::IntegerRepr::new(uchar, None),
         );
+        let r = RustVecRepr::new(uchar_repr).expect("UCHAR is a primitive item");
+        assert_eq!(r.item_kind(), None);
+        assert_eq!(r.item_stride(), 1);
+
+        let sf_repr: Arc<dyn Repr> =
+            Arc::new(crate::translator::rtyper::rfloat::SingleFloatRepr::new());
+        let r = RustVecRepr::new(sf_repr).expect("SingleFloat is a primitive item");
+        assert_eq!(r.item_kind(), None);
+        assert_eq!(r.item_stride(), 4);
 
         #[cfg(target_pointer_width = "64")]
         {
@@ -964,8 +1107,46 @@ mod tests {
                 Some("llong_"),
             ));
             let r = RustVecRepr::new(item).expect("SignedLongLong is a word on 64-bit");
-            assert_eq!(r.item_kind(), VecItemKind::Int);
+            assert_eq!(r.item_kind(), Some(VecItemKind::Int));
         }
+
+        let inline = LowLevelType::Struct(Box::new(Struct::new(
+            "InlineCopyItem",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let inline_repr: Arc<dyn Repr> = Arc::new(
+            crate::translator::rtyper::rint::IntegerRepr::new(inline, None),
+        );
+        let err = RustVecRepr::new(inline_repr).expect_err("inline Struct is not a primitive");
+        assert!(
+            err.to_string().contains("InlineCopyItem"),
+            "new names the item, got {err}"
+        );
+
+        let fixed = LowLevelType::FixedSizeArray(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::FixedSizeArray::new(
+                LowLevelType::Signed,
+                2,
+            ),
+        ));
+        let fixed_repr: Arc<dyn Repr> = Arc::new(
+            crate::translator::rtyper::rint::IntegerRepr::new(fixed, None),
+        );
+        let err = RustVecRepr::new(fixed_repr).expect_err("FixedSizeArray is not a primitive");
+        assert!(
+            err.to_string().contains("not a primitive"),
+            "new refuses FixedSizeArray, got {err}"
+        );
+
+        let void_repr: Arc<dyn Repr> = Arc::new(crate::translator::rtyper::rint::IntegerRepr::new(
+            LowLevelType::Void,
+            None,
+        ));
+        let err = RustVecRepr::new(void_repr).expect_err("Void is not a primitive");
+        assert!(
+            err.to_string().contains("not a primitive"),
+            "new refuses Void, got {err}"
+        );
     }
 
     /// `history.py` `getkind` banks `llmemory.Address` and a raw `Ptr`
@@ -984,7 +1165,7 @@ mod tests {
         );
         let addr: Arc<dyn Repr> = crate::translator::rtyper::rmodel::address_repr();
         let r = RustVecRepr::new(addr).expect("Address is a pointer-width Int item");
-        assert_eq!(r.item_kind(), VecItemKind::Int);
+        assert_eq!(r.item_kind(), Some(VecItemKind::Int));
 
         let ccharp_ll = (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone();
         assert_eq!(
@@ -997,7 +1178,7 @@ mod tests {
         let item: Arc<dyn Repr> =
             Arc::new(crate::translator::rtyper::rmodel::PtrRepr::new(*ccharp));
         let r = RustVecRepr::new(item).expect("CCHARP is a raw pointer Int item");
-        assert_eq!(r.item_kind(), VecItemKind::Int);
+        assert_eq!(r.item_kind(), Some(VecItemKind::Int));
     }
 
     fn setup_rtyper() -> (
@@ -1167,9 +1348,12 @@ mod tests {
             let s_item = *crate::annotator::model::SomeRustVec::for_kind(kind).s_item;
             let r =
                 RustVecRepr::new(rtyper.getrepr(&s_item).expect("item repr")).expect("RustVecRepr");
-            assert_eq!(r.item_kind(), kind);
+            assert_eq!(r.item_kind(), Some(kind));
             for op in VecOp::ALL {
-                assert_eq!(r.helper_path(op), vec_helper_path(op, kind));
+                assert_eq!(
+                    r.helper_path(op).expect("word item has a leaf"),
+                    vec_helper_path(op, kind)
+                );
             }
         }
     }
@@ -2156,5 +2340,150 @@ mod tests {
         let resized = ListRepr::new(&rtyper, item_repr).expect("resized list");
         assert_eq!(fixed.item_lowleveltype(), *GCREF);
         assert_eq!(resized.item_lowleveltype(), *GCREF);
+    }
+
+    fn assert_no_leaf(err: &TyperError, op: &str) {
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("no {op} leaf"))
+                && text.contains("issue #2793")
+                && text.contains("Char"),
+            "expected no {op} leaf for Char #2793, got {text}"
+        );
+    }
+
+    fn char_vec_repr() -> Arc<RustVecRepr> {
+        Arc::new(
+            RustVecRepr::new(crate::translator::rtyper::rstr::char_repr())
+                .expect("Char is an admitted primitive"),
+        )
+    }
+
+    fn hop_on_char_vec(
+        rtyper: &std::rc::Rc<crate::translator::rtyper::rtyper::RPythonTyper>,
+        opname: &str,
+        extra_lltypes: &[LowLevelType],
+        extra_reprs: &[Arc<dyn Repr>],
+        extra_s: &[SomeValue],
+    ) -> (
+        HighLevelOp,
+        std::rc::Rc<std::cell::RefCell<LowLevelOpList>>,
+        Arc<RustVecRepr>,
+    ) {
+        use crate::annotator::model::{SomeChar, SomeRustVec};
+        use crate::flowspace::model::{SpaceOperation, Variable};
+        let r = char_vec_repr();
+        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+            rtyper.clone(),
+            None,
+        )));
+        let v_vec = Variable::new();
+        v_vec.set_concretetype(Some(r.lowleveltype().clone()));
+        let mut args = vec![Hlvalue::Variable(v_vec)];
+        for ty in extra_lltypes {
+            let v = Variable::new();
+            v.set_concretetype(Some(ty.clone()));
+            args.push(Hlvalue::Variable(v));
+        }
+        let hop = HighLevelOp::new(
+            rtyper.clone(),
+            SpaceOperation::new(
+                opname.to_string(),
+                args.clone(),
+                Hlvalue::Variable(Variable::new()),
+            ),
+            Vec::new(),
+            llops.clone(),
+        );
+        hop.args_v.borrow_mut().extend(args);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::RustVec(SomeRustVec::new(SomeValue::Char(
+                SomeChar::new(false),
+            ))));
+        hop.args_s.borrow_mut().extend(extra_s.iter().cloned());
+        hop.args_r
+            .borrow_mut()
+            .push(Some(r.clone() as Arc<dyn Repr>));
+        hop.args_r
+            .borrow_mut()
+            .extend(extra_reprs.iter().cloned().map(Some));
+        *hop.r_result.borrow_mut() = Some(r.clone() as Arc<dyn Repr>);
+        (hop, llops, r)
+    }
+
+    /// Stride-dependent ops on a Char Vec raise at the op. `len` rtypes.
+    #[test]
+    fn narrow_item_ops_error_at_the_op_and_len_rtypes() {
+        use crate::annotator::model::SomeInteger;
+        use crate::translator::rtyper::rint::signed_repr;
+        use crate::translator::rtyper::rlist::mint_ll_copy_raw_array;
+
+        let (_ann, rtyper) = setup_rtyper();
+        let r_int: Arc<dyn Repr> = signed_repr();
+        let r_char: Arc<dyn Repr> = crate::translator::rtyper::rstr::char_repr();
+        let s_int = SomeValue::Integer(SomeInteger::new(true, false));
+        let s_char = SomeValue::Char(crate::annotator::model::SomeChar::new(false));
+
+        let (hop, _llops, r) = hop_on_char_vec(
+            &rtyper,
+            "getitem",
+            &[LowLevelType::Signed],
+            &[r_int.clone()],
+            &[s_int.clone()],
+        );
+        let err = r.rtype_getitem(&hop).expect_err("Char getitem has no leaf");
+        assert_no_leaf(&err, "getitem");
+
+        let (hop, _llops, r) = hop_on_char_vec(
+            &rtyper,
+            "setitem",
+            &[LowLevelType::Signed, LowLevelType::Char],
+            &[r_int.clone(), r_char.clone()],
+            &[s_int.clone(), s_char.clone()],
+        );
+        let err = r.rtype_setitem(&hop).expect_err("Char setitem has no leaf");
+        assert_no_leaf(&err, "setitem");
+
+        let (hop, _llops, r) = hop_on_char_vec(
+            &rtyper,
+            "simple_call",
+            &[LowLevelType::Char],
+            &[r_char.clone()],
+            &[s_char.clone()],
+        );
+        let err = r
+            .rtype_method("append", &hop)
+            .expect_err("Char push has no leaf");
+        assert_no_leaf(&err, "push");
+
+        let (hop, _llops, r) = hop_on_char_vec(&rtyper, "simple_call", &[], &[], &[]);
+        let err = r
+            .rtype_method("pop", &hop)
+            .expect_err("Char pop has no leaf");
+        assert_no_leaf(&err, "pop");
+
+        let (hop, _llops, r) = hop_on_char_vec(&rtyper, "simple_call", &[], &[], &[]);
+        let err = r
+            .rtype_bltn_list(&hop)
+            .expect_err("Char ll_copy has no leaf");
+        assert_no_leaf(&err, "ll_copy");
+
+        let err = mint_ll_copy_raw_array(rtyper.as_ref(), LowLevelType::Char)
+            .err()
+            .expect("Char arraycopy has no leaf");
+        assert_no_leaf(&err, "ll_copy");
+
+        let err = r
+            .helper_path(VecOp::GetItem)
+            .expect_err("helper_path must not pick an Int leaf for Char");
+        assert_no_leaf(&err, "getitem");
+
+        let (hop, llops, r) = hop_on_char_vec(&rtyper, "len", &[], &[], &[]);
+        let out = r.rtype_len(&hop).expect("Char len rtypes");
+        assert!(matches!(out, Some(Hlvalue::Variable(_))));
+        let ops = llops.borrow();
+        assert_eq!(ops.ops.len(), 1);
+        assert_eq!(ops.ops[0].opname, "getfield");
     }
 }

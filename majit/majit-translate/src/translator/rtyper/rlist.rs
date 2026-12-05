@@ -39,7 +39,7 @@ use crate::translator::rtyper::rmodel::{
 };
 use crate::translator::rtyper::rrustvec::{
     RUST_VEC_HINT, rust_vec_item_key_segment, rust_vec_item_kind_of_item, rust_vec_item_lltype,
-    rust_vec_lltype, rust_vec_ptr_lltype, vec_item_kind_of,
+    rust_vec_lltype, rust_vec_no_leaf_error, rust_vec_ptr_lltype,
 };
 use crate::translator::rtyper::rtyper::{
     ConvertedTo, GenopResult, HighLevelOp, LowLevelFunction, RPythonTyper, SliceKind,
@@ -2748,12 +2748,8 @@ fn rust_vec_newhint_funcptr(
     result_lltype: &LowLevelType,
 ) -> Result<Constant, TyperError> {
     use majit_ir::rvec::{VecOp, vec_helper_path};
-    let kind = vec_item_kind_of(item_lltype).ok_or_else(|| {
-        TyperError::message(format!(
-            "ListLayout::RustVec newlist: item lltype {} is not one word",
-            item_lltype.short_name()
-        ))
-    })?;
+    let kind = rust_vec_item_kind_of_item(item_lltype)
+        .ok_or_else(|| rust_vec_no_leaf_error("newlist_hint", item_lltype))?;
     let path = vec_helper_path(VecOp::NewHint, kind);
     let fptr = functionptr(
         FuncType {
@@ -2777,12 +2773,8 @@ fn rust_vec_setitem_fast_funcptr(
     ptr_lltype: &LowLevelType,
 ) -> Result<Constant, TyperError> {
     use majit_ir::rvec::{VecOp, vec_helper_path};
-    let kind = vec_item_kind_of(item_lltype).ok_or_else(|| {
-        TyperError::message(format!(
-            "ListLayout::RustVec setitem_fast: item lltype {} is not one word",
-            item_lltype.short_name()
-        ))
-    })?;
+    let kind = rust_vec_item_kind_of_item(item_lltype)
+        .ok_or_else(|| rust_vec_no_leaf_error("setitem", item_lltype))?;
     let path = vec_helper_path(VecOp::SetItem, kind);
     let fptr = functionptr(
         FuncType {
@@ -2899,10 +2891,11 @@ pub(crate) fn mint_ll_arraycopy(
 /// GcArray).
 ///
 /// The native residual leaf is chosen by [`rust_vec_item_kind_of_item`],
-/// the same admission predicate [`super::rrustvec::RustVecRepr::new`] uses.
+/// the leaf-selection predicate. [`super::rrustvec::RustVecRepr::new`]
+/// admits every primitive; a missing leaf fails here at the copy op
+/// (issue #2793) and never falls back to a word-stride leaf.
 /// `rrawarray.py` `ll_copy_list_to_raw_array` and `rgc.ll_arraycopy`
-/// are per-ITEM with `sizeof(ITEM)` folded in and have no gate of
-/// their own: what the list repr admits, the copy admits.
+/// are per-ITEM with `sizeof(ITEM)` folded in.
 /// `Int` → `_i`, `Ref` → `_r`, `Float` → `_f`. This mint is called
 /// with the item lltype, not the repr, so it re-derives the kind
 /// through that shared predicate. The compiled leaf already bakes
@@ -2912,18 +2905,13 @@ pub(crate) fn mint_ll_arraycopy(
 /// question is issue #2791 and is unchanged from main. The Ref leaf
 /// writes into raw Vec storage (`nolength` `Array`), not a GC array,
 /// so it needs no write barrier (`rgc.ll_arraycopy`
-/// `gc_writebarrier_before_copy` is the GC-array path). An item
-/// outside the RustVec set is a TyperError: this helper is
-/// RustVec-only.
+/// `gc_writebarrier_before_copy` is the GC-array path).
 pub(crate) fn mint_ll_copy_raw_array(
     rtyper: &RPythonTyper,
     item: LowLevelType,
 ) -> Result<LowLevelFunction, TyperError> {
     if rust_vec_item_kind_of_item(&item).is_none() {
-        return Err(TyperError::message(format!(
-            "ll_copy_raw_array_to_raw_array: item lltype {} is not a RustVec item",
-            item.short_name()
-        )));
+        return Err(rust_vec_no_leaf_error("ll_copy", &item));
     }
     let items_ptr = rust_vec_items_array_ptr_lltype(&item);
     rtyper.lowlevel_helper_function_with_builder(
@@ -7550,11 +7538,8 @@ pub(crate) fn build_ll_vec_copy_from_fixed_list_into_graph(
             "ll_vec_copy_from_fixed_list: result is not a RustVec header".to_string(),
         )
     })?;
-    if vec_item_kind_of(dst_item).is_none() {
-        return Err(TyperError::message(format!(
-            "ll_vec_copy_from_fixed_list: header item {} is not one word",
-            dst_item.short_name()
-        )));
+    if rust_vec_item_kind_of_item(dst_item).is_none() {
+        return Err(rust_vec_no_leaf_error("ll_copy", dst_item));
     }
     let dst_ptr_ll = rust_vec_ptr_lltype(result_ll).ok_or_else(|| {
         TyperError::message(
@@ -11941,6 +11926,7 @@ mod tests {
     use crate::translator::rtyper::pairtype::ReprClassId;
     use crate::translator::rtyper::rint::{IntegerRepr, signed_repr, unsigned_repr};
     use crate::translator::rtyper::rmodel::{inputconst, rtyper_makerepr};
+    use crate::translator::rtyper::rrustvec::vec_item_kind_of;
     use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelFunction, LowLevelOpList};
 
     fn fresh_rtyper() -> Rc<RPythonTyper> {

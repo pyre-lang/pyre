@@ -3663,8 +3663,16 @@ fn emit_function_path_high_level_op(
             // those headers, and `List ∪ RustVec` has no union arm
             // (`llannotation.py`).
             if let Some(header) = op.result.as_ref().and_then(|var| var.concretetype())
-                && let Some(kind) = crate::translator::rtyper::rrustvec::rust_vec_item_kind(&header)
+                && let Some(item) =
+                    crate::translator::rtyper::rrustvec::rust_vec_item_lltype(&header)
             {
+                let kind = crate::translator::rtyper::rrustvec::rust_vec_item_kind(&header)
+                    .ok_or_else(|| {
+                        crate::translator::rtyper::rrustvec::rust_vec_no_leaf_error(
+                            "newemptylist",
+                            item,
+                        )
+                    })?;
                 return rust_vec_helper_ops(
                     majit_ir::rvec::VecOp::NewEmpty,
                     kind,
