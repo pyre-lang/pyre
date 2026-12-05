@@ -6648,26 +6648,8 @@ pub(crate) fn register_runtime_residual_externals(registry: &CallRegistry) {
             return_lltype.clone(),
         );
     }
-    // `GcAllocOutcome::{allocated_or_abort, allocated_or_raise}` return
-    // `Option<GCREF>`. The residual successful payload is `llmemory.GCREF`
-    // ("similar to Address but GC-aware"), so `_rewrite_cmp_ptrs` keeps
-    // `ptr_iszero`. The frontend may spell the enum type as the sole path
-    // prefix. `self` is the payload-carrying enum Instance; no named
-    // primitive lltype, so `declared_funcptr_type` stays unset.
-    register_opaque_external(
-        registry,
-        &["GcAllocOutcome", "allocated_or_abort"],
-        &["self", "payload_size"],
-        None,
-        crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-    );
-    register_opaque_external(
-        registry,
-        &["GcAllocOutcome", "allocated_or_raise"],
-        &["self"],
-        None,
-        crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-    );
+    register_gc_alloc_outcome_residual(registry, &["GcAllocOutcome", "allocated_or_abort"]);
+    register_gc_alloc_outcome_residual(registry, &["GcAllocOutcome", "allocated_or_raise"]);
     // `sys_exc_info_code` loads the process-global BuiltinCode pointer
     // (`function.py` `space._code_of_sys_exc_info`). Residual; the
     // result is a `PyObjectRef` Instance (`signature.py`
@@ -6998,6 +6980,40 @@ fn path_segments_eq(path: &[&str], segs: &[String]) -> bool {
     path.len() == segs.len() && path.iter().zip(segs.iter()).all(|(a, b)| *a == b)
 }
 
+/// `GcAllocOutcome::{allocated_or_abort, allocated_or_raise}` residual.
+/// Result is `llmemory.GCREF` so `_rewrite_cmp_ptrs` keeps `ptr_iszero`.
+/// The frontend spells the enum type as the sole path prefix. `self` is
+/// the payload-carrying enum Instance; no named primitive lltype, so
+/// `declared_funcptr_type` stays unset. A FunDecl that uniquely claims
+/// this display records its identity on the created entry
+/// (`register_host_display_about` / `extfunc.py register_external`
+/// `_about_ = function`).
+fn register_gc_alloc_outcome_residual(registry: &CallRegistry, path: &[&str]) -> bool {
+    match path {
+        ["GcAllocOutcome", "allocated_or_abort"] => {
+            register_opaque_external(
+                registry,
+                path,
+                &["self", "payload_size"],
+                None,
+                crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+            );
+            true
+        }
+        ["GcAllocOutcome", "allocated_or_raise"] => {
+            register_opaque_external(
+                registry,
+                path,
+                &["self"],
+                None,
+                crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 fn saturating_knowntype_lltype(segs: &[String]) -> Option<LowLevelType> {
     use crate::translator::rtyper::call_registry::CORE_NUM_SATURATING_ARITH_LEAVES;
     let n = segs.len();
@@ -7148,6 +7164,12 @@ fn register_host_display_about(
             crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
         );
         matched = true;
+    }
+    if !matched {
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        if register_gc_alloc_outcome_residual(registry, &refs) {
+            matched = true;
+        }
     }
     if !matched {
         for (path, argnames, arg_lltypes, return_lltype) in JIT_OOPSPEC_EXTERNALS {
@@ -29688,6 +29710,56 @@ mod tests {
             .lookup_registered(&FunctionPathKey::from(&identity))
             .expect("stamped FunDecl identity resolves to the harvest graph's desc");
         assert!(std::rc::Rc::ptr_eq(&ident_entry, &harvest_entry));
+    }
+
+    /// Opaque residual under an enum-prefixed spelling
+    /// (`GcAllocOutcome::allocated_or_abort`). The FunDecl that uniquely
+    /// claims that display records `_about_ = function`, so identity
+    /// lookup resolves to that occupant (`extfunc.py register_external` /
+    /// `Bookkeeper.getdesc`).
+    #[test]
+    fn enum_prefixed_opaque_external_resolves_fun_decl_identity() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        let identity = crate::parse::CallPath::from_segments([
+            "majit_gc",
+            "GcAllocOutcome",
+            "allocated_or_abort",
+        ]);
+        let display = vec![
+            "GcAllocOutcome".to_string(),
+            "allocated_or_abort".to_string(),
+        ];
+        let aliases = [(
+            identity.clone(),
+            crate::parse::CallPath::from_segments(display.clone()),
+            vec![display.clone()],
+            None,
+        )];
+        register_foreign_stdlib_externals(&registry, &aliases);
+        register_runtime_residual_externals(&registry);
+        alias_fun_decl_identities_onto_registered_display(
+            &crate::codewriter::call::GraphStore::default(),
+            &registry,
+            &aliases,
+        );
+        let occupant = registry
+            .lookup_registered(&FunctionPathKey::from_segments(display))
+            .expect("enum-prefixed opaque external is registered");
+        let ident_entry = registry
+            .lookup_registered(&FunctionPathKey::from(&identity))
+            .expect("FunDecl identity resolves onto the enum-prefixed occupant");
+        assert!(std::rc::Rc::ptr_eq(&ident_entry, &occupant));
+        assert!(
+            occupant
+                .function_desc
+                .borrow()
+                .funcobj_keys
+                .iter()
+                .any(|k| k.as_slice() == identity.segments.as_slice()),
+            "occupant records the FunDecl identity"
+        );
     }
 
     /// An existing host-table occupant with no GraphKey evidence is left
