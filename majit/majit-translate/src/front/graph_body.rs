@@ -56,6 +56,10 @@ struct ProviderTables {
     pytypes: Vec<(String, i64)>,
     pytypes_by_struct: Vec<(String, i64)>,
     refs: Vec<(String, i64)>,
+    ref_kinds: Vec<(String, crate::StaticRefKind)>,
+    /// Owned [`crate::HostStaticAddrs::memo`] rows:
+    /// `(callee, receiver, args, result, encoded pairing name)`.
+    memo: Vec<(String, String, Vec<OwnedMemoArg>, i64, String)>,
     int_values: Vec<(String, i64)>,
     error_carrier: crate::OwnedErrorCarrierSpec,
     scalar_field_stores: Vec<OwnedScalarFieldStore>,
@@ -136,6 +140,30 @@ struct OwnedScalarFieldStore {
     bank: crate::ScalarBank,
 }
 
+enum OwnedMemoArg {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+}
+
+impl OwnedMemoArg {
+    fn from_arg(arg: &crate::MemoArg<'_>) -> Self {
+        match arg {
+            crate::MemoArg::Str(s) => Self::Str((*s).to_string()),
+            crate::MemoArg::Int(n) => Self::Int(*n),
+            crate::MemoArg::Bool(b) => Self::Bool(*b),
+        }
+    }
+
+    fn borrowed(&self) -> crate::MemoArg<'_> {
+        match self {
+            Self::Str(s) => crate::MemoArg::Str(s.as_str()),
+            Self::Int(n) => crate::MemoArg::Int(*n),
+            Self::Bool(b) => crate::MemoArg::Bool(*b),
+        }
+    }
+}
+
 impl OwnedScalarFieldStore {
     fn own(store: &crate::ScalarFieldStore<'_>) -> Self {
         Self {
@@ -164,6 +192,9 @@ impl GraphBodyProvider {
         declarations: FuncObjDeclarations,
         skipped: mir::LoweringSkips,
     ) -> Self {
+        if let Err(msg) = static_addrs.check_memo_table_invariants() {
+            panic!("{msg}");
+        }
         let own = |rows: &[(&str, i64)]| -> Vec<(String, i64)> {
             rows.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
         };
@@ -172,6 +203,24 @@ impl GraphBodyProvider {
             pytypes: own(static_addrs.pytypes),
             pytypes_by_struct: own(static_addrs.pytypes_by_struct),
             refs: own(static_addrs.refs),
+            ref_kinds: static_addrs
+                .ref_kinds
+                .iter()
+                .map(|(k, kind)| ((*k).to_string(), *kind))
+                .collect(),
+            memo: static_addrs
+                .memo
+                .iter()
+                .map(|(callee, key, args, result, name)| {
+                    (
+                        (*callee).to_string(),
+                        (*key).to_string(),
+                        args.iter().map(OwnedMemoArg::from_arg).collect(),
+                        *result,
+                        (*name).to_string(),
+                    )
+                })
+                .collect(),
             int_values: own(static_addrs.int_values),
             error_carrier: crate::OwnedErrorCarrierSpec::own(static_addrs.error_carrier),
             scalar_field_stores: static_addrs
@@ -654,6 +703,30 @@ impl ProviderTables {
         let pytypes = borrowed(&self.pytypes);
         let pytypes_by_struct = borrowed(&self.pytypes_by_struct);
         let refs = borrowed(&self.refs);
+        let ref_kinds: Vec<(&str, crate::StaticRefKind)> = self
+            .ref_kinds
+            .iter()
+            .map(|(k, kind)| (k.as_str(), *kind))
+            .collect();
+        let memo_arg_rows: Vec<Vec<crate::MemoArg<'_>>> = self
+            .memo
+            .iter()
+            .map(|(_, _, args, _, _)| args.iter().map(OwnedMemoArg::borrowed).collect())
+            .collect();
+        let memo: Vec<crate::MemoRow<'_>> = self
+            .memo
+            .iter()
+            .zip(memo_arg_rows.iter())
+            .map(|((callee, key, _, result, name), args)| {
+                (
+                    callee.as_str(),
+                    key.as_str(),
+                    args.as_slice(),
+                    *result,
+                    name.as_str(),
+                )
+            })
+            .collect();
         let int_values = borrowed(&self.int_values);
         let carrier = &self.error_carrier;
         let carrier_wrappers = borrowed_segments(&carrier.carrier_wrappers);
@@ -672,6 +745,8 @@ impl ProviderTables {
             pytypes: &pytypes,
             pytypes_by_struct: &pytypes_by_struct,
             refs: &refs,
+            ref_kinds: &ref_kinds,
+            memo: &memo,
             int_values: &int_values,
             error_carrier: crate::ErrorCarrierSpec {
                 carrier_path: &carrier.carrier_path,
@@ -708,6 +783,145 @@ mod tests {
     use crate::model::{BlockId, CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
+
+    #[test]
+    fn refs_and_memo_sharing_a_key_is_accepted() {
+        let _ = GraphBodyProvider::new(
+            crate::HostStaticAddrs {
+                refs: &[("fixture::CELL", 0xA0)],
+                ref_kinds: &[("fixture::CELL", crate::StaticRefKind::Identity)],
+                memo: &[(
+                    "get",
+                    "fixture::CELL",
+                    &[crate::MemoArg::Str("utf-8")],
+                    0x1111,
+                    "c3:get|fixture::CELL(s5:utf-8)",
+                )],
+                ..Default::default()
+            },
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "encoded memo name c3:get|fixture::CELL(s5:utf-8) appears in more than one memo row"
+    )]
+    fn duplicate_encoded_memo_name_is_an_error() {
+        let _ = GraphBodyProvider::new(
+            crate::HostStaticAddrs {
+                memo: &[
+                    (
+                        "get",
+                        "fixture::CELL",
+                        &[crate::MemoArg::Str("utf-8")],
+                        0x1111,
+                        "c3:get|fixture::CELL(s5:utf-8)",
+                    ),
+                    (
+                        "get",
+                        "fixture::CELL",
+                        &[crate::MemoArg::Str("utf-8")],
+                        0x2222,
+                        "c3:get|fixture::CELL(s5:utf-8)",
+                    ),
+                ],
+                ..Default::default()
+            },
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "encoded memo name c3:get|fixture::CELL(s5:utf-8) is also a refs key"
+    )]
+    fn encoded_memo_name_equal_to_refs_name_is_an_error() {
+        let _ = GraphBodyProvider::new(
+            crate::HostStaticAddrs {
+                refs: &[("c3:get|fixture::CELL(s5:utf-8)", 0x1111)],
+                memo: &[(
+                    "get",
+                    "fixture::CELL",
+                    &[crate::MemoArg::Str("utf-8")],
+                    0x2222,
+                    "c3:get|fixture::CELL(s5:utf-8)",
+                )],
+                ..Default::default()
+            },
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+    }
+
+    #[test]
+    fn intern_ref_rows_for_jitcodes_uses_encoded_memo_names() {
+        let utf8 = [crate::MemoArg::Str("utf-8")];
+        let latin = [crate::MemoArg::Str("latin-1")];
+        let refs = [("fixture::CELL", 0xA0_i64)];
+        let memo = [
+            (
+                "get",
+                "fixture::CELL",
+                utf8.as_slice(),
+                0x1111_i64,
+                "c3:get|fixture::CELL(s5:utf-8)",
+            ),
+            (
+                "get",
+                "fixture::CELL",
+                latin.as_slice(),
+                0x2222_i64,
+                "c3:get|fixture::CELL(s7:latin-1)",
+            ),
+        ];
+        let interned = crate::intern_ref_rows_for_jitcodes(&refs, &memo);
+        assert_eq!(
+            interned,
+            vec![
+                ("fixture::CELL", 0xA0),
+                ("c3:get|fixture::CELL(s5:utf-8)", 0x1111),
+                ("c3:get|fixture::CELL(s7:latin-1)", 0x2222),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_memo_rows_with_the_same_receiver_key_are_legal() {
+        let _ = GraphBodyProvider::new(
+            crate::HostStaticAddrs {
+                memo: &[
+                    (
+                        "get",
+                        "fixture::CELL",
+                        &[crate::MemoArg::Str("utf-8")],
+                        0x1111,
+                        "c3:get|fixture::CELL(s5:utf-8)",
+                    ),
+                    (
+                        "get",
+                        "fixture::CELL",
+                        &[crate::MemoArg::Str("latin-1")],
+                        0x2222,
+                        "c3:get|fixture::CELL(s7:latin-1)",
+                    ),
+                ],
+                ..Default::default()
+            },
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+    }
 
     /// Rewrite every `id: N` in `s` to the position at which that id was
     /// first seen across the graph, so two lowerings that differ only in

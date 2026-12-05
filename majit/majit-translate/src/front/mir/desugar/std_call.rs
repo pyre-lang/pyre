@@ -36,6 +36,62 @@ fn is_gc_write_barrier_from_array_name_path(path: &str) -> bool {
     false
 }
 
+fn format_memo_operand(op: &Operand) -> String {
+    match op {
+        Operand::Copy(place) => format!("Copy({})", format_memo_place(&place.kind)),
+        Operand::Move(place) => format!("Move({})", format_memo_place(&place.kind)),
+        Operand::Const(value) => format!("Const({value})"),
+    }
+}
+
+fn format_memo_place(kind: &PlaceKind) -> String {
+    match kind {
+        PlaceKind::Local(i) => format!("Local({i})"),
+        PlaceKind::Global { id, .. } => format!("Global({id})"),
+        PlaceKind::Projection(place, _) => {
+            format!("Projection({})", format_memo_place(&place.kind))
+        }
+        PlaceKind::Unknown => "Unknown".to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MemoKey {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+}
+
+fn format_memo_args(keys: &[MemoKey]) -> String {
+    keys.iter()
+        .map(|key| match key {
+            MemoKey::Str(s) => format!("{s:?}"),
+            MemoKey::Int(n) => n.to_string(),
+            MemoKey::Bool(b) => b.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn memo_key_from_const_lit(lit: ConstLit) -> Option<MemoKey> {
+    match lit {
+        ConstLit::Str(s) => Some(MemoKey::Str(s)),
+        ConstLit::Int(n) => Some(MemoKey::Int(n)),
+        ConstLit::UInt(n) => Some(MemoKey::Int(n as i64)),
+        ConstLit::Bool(b) => Some(MemoKey::Bool(b)),
+        _ => None,
+    }
+}
+
+fn memo_arg_matches(arg: &crate::MemoArg<'_>, want: &MemoKey) -> bool {
+    match (arg, want) {
+        (crate::MemoArg::Str(s), MemoKey::Str(w)) => *s == w.as_str(),
+        (crate::MemoArg::Int(n), MemoKey::Int(w)) => *n == *w,
+        (crate::MemoArg::Bool(b), MemoKey::Bool(w)) => *b == *w,
+        _ => false,
+    }
+}
+
 /// Static class of a local an atomic `load` / `store` arm cares about
 /// (`rptr.py InteriorPtrRepr`). Indexed by MIR local.
 #[derive(Clone, Debug)]
@@ -3833,14 +3889,14 @@ impl<'a> Lowering<'a> {
     }
 
     /// `std::sync::OnceLock::get_or_init` whose receiver is a
-    /// [`OpKind::ConstRefAddr`] taken from a `refs` row, or that
+    /// [`OpKind::ConstRefAddr`] taken from a Payload `refs` row, or that
     /// address wrapped as `__cast_instance_intrinsic` of the payload
     /// STRUCT. Those rows register the initialized object, not the
     /// `OnceLock` container, so the only receivers that qualify are
     /// statics the host already initialized (`cache.py Cache.getorbuild`).
-    /// std's `get_or_init` cannot carry `specialize:memo`
-    /// (`objectmodel.py specialize.memo`), so it keeps this by-name
-    /// rule; a memo-hinted accessor is [`Self::is_specialize_memo_refs_accessor`].
+    /// An Identity row is never a payload. std's `get_or_init` cannot
+    /// carry `specialize:memo` (`objectmodel.py specialize.memo`), so
+    /// it keeps this by-name rule.
     pub(in crate::front::mir) fn is_prebuilt_once_lock_get_or_init(
         &self,
         reg: &RegularCall,
@@ -3856,17 +3912,7 @@ impl<'a> Lowering<'a> {
         is_get_or_init && self.is_refs_payload_receiver(recv)
     }
 
-    /// A `specialize:memo` callee (`objectmodel.py specialize.memo`,
-    /// `rlib/cache.py Cache.getorbuild`) whose receiver is a refs-row
-    /// OnceLock / newtype `ConstRefAddr`. Dest is that payload under the
-    /// accessor's declared return annotation (`bookkeeper.py
-    /// Bookkeeper.immutablevalue`); the other arguments are the memo
-    /// key the row already evaluated.
-    pub(in crate::front::mir) fn is_specialize_memo_refs_accessor(
-        &self,
-        reg: &RegularCall,
-        recv: &Variable,
-    ) -> bool {
+    fn is_specialize_memo_callee(&self, reg: &RegularCall) -> bool {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return false;
         };
@@ -3874,14 +3920,205 @@ impl<'a> Lowering<'a> {
             return false;
         };
         crate::front::llbc_hints::fun_decl_has_harvested_hint(self.llbc, fd, &self.specialize_memo)
-            && self.is_refs_payload_receiver(recv)
     }
 
-    /// Receiver of a refs-keyed prebuilt: the `ConstRefAddr` itself, or
-    /// `__cast_instance_intrinsic` of that address when the payload `T`
-    /// is a STRUCT (`Bookkeeper.immutablevalue` of the memo result).
+    /// Fold a `specialize:memo` call whose receiver is a registered
+    /// MemoTable row (`specialize.py` `MemoTable`). `None` when this
+    /// call is not that shape. An Identity-row receiver with no
+    /// MemoTable row, a non-constant key, or a missing row is a hard
+    /// annotator error (`all_values` / no MemoTable entry).
+    pub(in crate::front::mir) fn try_specialize_memo_table_fold(
+        &mut self,
+        mir_bb: usize,
+        bb_id: crate::model::BlockId,
+        reg: &RegularCall,
+        args: &[Variable],
+        arg_operands: &[Operand],
+    ) -> Result<Option<Variable>, LowerError> {
+        if args.is_empty() || !self.is_specialize_memo_callee(reg) {
+            return Ok(None);
+        }
+        let Some(recv_addr) = self.const_ref_addr_of(&args[0]) else {
+            return Ok(None);
+        };
+        let Some(receiver_key) = self.identity_refs_key_for_addr(recv_addr) else {
+            return Ok(None);
+        };
+        let Some(callee) = self.memo_callee_key(reg) else {
+            return Ok(None);
+        };
+        let mut keys: Vec<MemoKey> = Vec::new();
+        for (operand, resolved) in arg_operands.iter().zip(args.iter()).skip(1) {
+            let Some(key) = self.memo_arg_key(operand, resolved) else {
+                return Err(LowerError::Unsupported(format!(
+                    "memo call: argument must be a class or a frozen PBC, got {} at bb{mir_bb}",
+                    format_memo_operand(operand)
+                )));
+            };
+            keys.push(key);
+        }
+        let Some(result) = self.memo_result_for(&callee, receiver_key, &keys) else {
+            return Err(LowerError::Unsupported(format!(
+                "memo call: no MemoTable entry for {}({}) at bb{mir_bb}",
+                receiver_key,
+                format_memo_args(&keys)
+            )));
+        };
+        if result == recv_addr {
+            return Ok(Some(args[0].clone()));
+        }
+        let payload = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(payload.clone()),
+            kind: OpKind::ConstRefAddr(result),
+        });
+        Ok(Some(payload))
+    }
+
+    fn const_ref_addr_of(&self, recv: &Variable) -> Option<i64> {
+        if let Some(addr) = self.direct_const_ref_addr(recv) {
+            return Some(addr);
+        }
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| {
+                if op.result.as_ref() != Some(recv) {
+                    return None;
+                }
+                crate::model::cast_instance_root(&op.kind)?;
+                let OpKind::Call { args, .. } = &op.kind else {
+                    return None;
+                };
+                args.first()
+                    .and_then(|arg| arg.as_variable())
+                    .and_then(|operand| self.direct_const_ref_addr(operand))
+            })
+    }
+
+    fn direct_const_ref_addr(&self, var: &Variable) -> Option<i64> {
+        self.graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| {
+                if op.result.as_ref() != Some(var) {
+                    return None;
+                }
+                match op.kind {
+                    OpKind::ConstRefAddr(addr) => Some(addr),
+                    _ => None,
+                }
+            })
+    }
+
+    fn identity_refs_key_for_addr(&self, addr: i64) -> Option<&str> {
+        self.static_addrs.refs.iter().find_map(|(key, a)| {
+            (*a == addr
+                && self.static_addrs.ref_kind_for_key(key) == crate::StaticRefKind::Identity)
+                .then_some(*key)
+        })
+    }
+
+    fn memo_callee_key(&self, reg: &RegularCall) -> Option<String> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return None;
+        };
+        let fd = self.llbc.fn_by_id(*id)?;
+        crate::front::llbc_hints::fun_decl_hint_keys(self.llbc, fd)
+            .into_iter()
+            .next()
+    }
+
+    fn memo_result_for(&self, callee: &str, receiver_key: &str, keys: &[MemoKey]) -> Option<i64> {
+        self.static_addrs
+            .memo
+            .iter()
+            .find_map(|(row_callee, key, args, result, _)| {
+                if *row_callee != callee || *key != receiver_key || args.len() != keys.len() {
+                    return None;
+                }
+                args.iter()
+                    .zip(keys.iter())
+                    .all(|(arg, want)| memo_arg_matches(arg, want))
+                    .then_some(*result)
+            })
+    }
+
+    fn memo_arg_key(&self, operand: &Operand, resolved: &Variable) -> Option<MemoKey> {
+        if let Operand::Const(value) = operand
+            && let Some(lit) = decode_const_lit(self.llbc, value)
+        {
+            return memo_key_from_const_lit(lit);
+        }
+        if let Operand::Copy(place) | Operand::Move(place) = operand
+            && let PlaceKind::Local(i) = place.kind
+            && let Some(Rvalue::Use(inner, _)) =
+                unique_assign_rvalue_in_body(self.body, self.llbc, i as usize)
+            && let Operand::Const(value) = inner
+            && let Some(lit) = decode_const_lit(self.llbc, &value)
+        {
+            return memo_key_from_const_lit(lit);
+        }
+        if let Some(s) = self.unique_str_const_of(resolved) {
+            return Some(MemoKey::Str(s));
+        }
+        if let Some(n) = self.unique_int_const_of(resolved) {
+            return Some(MemoKey::Int(n));
+        }
+        self.unique_bool_const_of(resolved).map(MemoKey::Bool)
+    }
+
+    fn unique_defining_op(&self, var: &Variable) -> Option<&SpaceOperation> {
+        let mut found = None;
+        for op in self.graph.blocks.iter().flat_map(|block| &block.operations) {
+            if op.result.as_ref() != Some(var) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(op);
+        }
+        found
+    }
+
+    fn unique_str_const_of(&self, var: &Variable) -> Option<String> {
+        match &self.unique_defining_op(var)?.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().map(String::as_str) == Some("__str_const") => {
+                segments.get(1).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn unique_int_const_of(&self, var: &Variable) -> Option<i64> {
+        match self.unique_defining_op(var)?.kind {
+            OpKind::ConstInt(n) => Some(n),
+            OpKind::ConstUInt(n) => Some(n as i64),
+            _ => None,
+        }
+    }
+
+    fn unique_bool_const_of(&self, var: &Variable) -> Option<bool> {
+        match self.unique_defining_op(var)?.kind {
+            OpKind::ConstBool(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Receiver of a Payload refs-keyed prebuilt: the `ConstRefAddr`
+    /// itself, or `__cast_instance_intrinsic` of that address when the
+    /// payload `T` is a STRUCT (`Bookkeeper.immutablevalue` of the
+    /// payload). Identity rows never qualify.
     fn is_refs_payload_receiver(&self, recv: &Variable) -> bool {
-        if self.is_refs_row_const_ref_addr(recv) {
+        if self.is_refs_payload_const_ref_addr(recv) {
             return true;
         }
         self.graph
@@ -3895,13 +4132,13 @@ impl<'a> Lowering<'a> {
                         OpKind::Call { args, .. } => args
                             .first()
                             .and_then(|arg| arg.as_variable())
-                            .is_some_and(|operand| self.is_refs_row_const_ref_addr(operand)),
+                            .is_some_and(|operand| self.is_refs_payload_const_ref_addr(operand)),
                         _ => false,
                     }
             })
     }
 
-    fn is_refs_row_const_ref_addr(&self, var: &Variable) -> bool {
+    fn is_refs_payload_const_ref_addr(&self, var: &Variable) -> bool {
         self.graph
             .blocks
             .iter()
@@ -3911,7 +4148,8 @@ impl<'a> Lowering<'a> {
                     && matches!(
                         op.kind,
                         OpKind::ConstRefAddr(addr)
-                            if self.static_addrs.refs.iter().any(|(_, a)| *a == addr)
+                            if self.static_addrs.ref_kind_for_addr(addr)
+                                == Some(crate::StaticRefKind::Payload)
                     )
             })
     }

@@ -9222,7 +9222,9 @@ pub(in crate::front::mir) fn tyref_is_oncelock(ty: &TyRef, llbc: &Llbc) -> bool 
 /// A STRUCT ADT whose sole non-zero-sized field is a `OnceLock<T>`
 /// (`bookkeeper.py Bookkeeper.immutablevalue` of that payload). Shape
 /// only: unit / `PhantomData` / other ZST fields do not count, and a
-/// two-field owner is not this.
+/// two-field owner is not this. The resolve_place newtype→payload
+/// route is gone (row kind decides); tests still pin this shape.
+#[cfg(test)]
 pub(in crate::front::mir) fn tyref_is_oncelock_newtype(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(td) = tyref_type_decl(ty, llbc) else {
         return false;

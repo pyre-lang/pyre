@@ -396,6 +396,19 @@ impl<'a> Lowering<'a> {
         None
     }
 
+    /// Refs-row kind of a Global path. `None` when the path has no refs row.
+    pub(in crate::front::mir) fn static_ref_kind_of(
+        &self,
+        segments: &[String],
+    ) -> Option<crate::StaticRefKind> {
+        let full = segments.join("::");
+        let stripped = strip_crate_prefix(&full);
+        self.static_addrs.refs.iter().find_map(|(key, _)| {
+            static_key_matches(&full, &stripped, key)
+                .then_some(self.static_addrs.ref_kind_for_key(key))
+        })
+    }
+
     /// Whether `def_id` is an immutable prebuilt instance of a configured
     /// JIT-driver receiver type.
     ///

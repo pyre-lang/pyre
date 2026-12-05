@@ -216,9 +216,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// registry resolves to the same residual fnaddr.
     pub(in crate::front::mir) dont_look_inside: &'a std::collections::HashSet<String>,
     /// Harvested `specialize:memo` FunDecl keys (`llbc_hints`). A
-    /// refs-row OnceLock / newtype accessor carrying this hint aliases
-    /// dest to the payload (`objectmodel.py specialize.memo`,
-    /// `rlib/cache.py Cache.getorbuild`). Computed once with
+    /// MemoTable-registered OnceLock / newtype accessor carrying this
+    /// hint folds to the row payload (`objectmodel.py specialize.memo`,
+    /// `specialize.py` `memo` / `all_values`). Computed once with
     /// `dont_look_inside` from the same harvest.
     pub(in crate::front::mir) specialize_memo: &'a std::collections::HashSet<String>,
     /// Membership of FunDecl paths that carry an `oopspec:` marker:

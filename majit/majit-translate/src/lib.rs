@@ -1718,6 +1718,36 @@ pub struct ScalarFieldStore<'a> {
     pub bank: ScalarBank,
 }
 
+/// One constant argument of a `specialize:memo` MemoTable row
+/// (`specialize.py` `MemoTable(funcdesc, args, value)`). Encoder
+/// spellings are injective across kinds: `s<len>:<str>`, `i<decimal>`,
+/// `b0`/`b1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoArg<'a> {
+    Str(&'a str),
+    Int(i64),
+    Bool(bool),
+}
+
+/// Meaning of a `HostStaticAddrs::refs` row. A static resolves to exactly
+/// one of the two, decided by this kind, never by which lowering rule
+/// matches first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StaticRefKind {
+    /// The row value is the payload the cell holds (`OnceLock` /
+    /// `FnPtrCell`); `get_or_init` on it aliases that payload.
+    #[default]
+    Payload,
+    /// The row value is the object's own address (the cell/static
+    /// identity). A memo receiver uses this kind.
+    Identity,
+}
+
+/// One `HostStaticAddrs::memo` row: `(callee, receiver, args, result,
+/// encoded pairing name)`. Callee is the FunDecl hint key the
+/// `specialize:memo` hint is attached to.
+pub type MemoRow<'a> = (&'a str, &'a str, &'a [MemoArg<'a>], i64, &'a str);
+
 /// Host-supplied addresses of prebuilt object-space singletons that pyre
 /// source carries through the flowgraph as opaque `LOAD_GLOBAL`
 /// constants (the static `PyType` pointers and dict-strategy refs).
@@ -1760,6 +1790,16 @@ pub struct HostStaticAddrs<'a> {
     /// holds upstream to the same requirement by numbering collisions.
     pub pytypes_by_struct: &'a [(&'a str, i64)],
     pub refs: &'a [(&'a str, i64)],
+    /// Parallel to [`Self::refs`]: `Identity` vs `Payload` for a refs
+    /// key. A key absent from this slice is [`StaticRefKind::Payload`].
+    /// Empty (the `Default`) leaves every refs row Payload.
+    pub ref_kinds: &'a [(&'a str, StaticRefKind)],
+    /// Precomputed `MemoTable` rows: `(callee hint key, receiver static
+    /// key, constant key arguments, result address, encoded pairing
+    /// name)` (`specialize.py` `MemoTable`). The host supplies the
+    /// encoded name; this crate does not re-encode. Empty (the
+    /// `Default`) registers none.
+    pub memo: &'a [MemoRow<'a>],
     /// Immutable size `const`s baked as their compile-time value
     /// (`ValueType::Int` `ConstInt`), keyed by crate-stripped
     /// `module::NAME`.  Distinct from `refs`: the value, not the address.
@@ -1784,6 +1824,58 @@ pub struct HostStaticAddrs<'a> {
     /// (`description.py` `FrozenDesc` `getattr(pyobj, attr)`). Empty
     /// (the `Default`) intern no nested field eagerly.
     pub ptr_fields: &'a [(i64, &'a str, i64)],
+}
+
+impl HostStaticAddrs<'_> {
+    /// Encoded memo names are unique, and an encoded memo name is not a
+    /// refs key: the build→runtime address pairing
+    /// (`runtime_fnaddr_patch.rs` `runtime_static_addr_by_name` /
+    /// `STATIC_ADDR_CORRESPONDENCE` / `UNPAIRED_BUILD_ADDRS`, prepass
+    /// `static_ref_bindings.bin`, the `make_jitcodes` intern refs in
+    /// lib.rs) names a memo row by that encoded name. A receiver may
+    /// appear in both refs (Identity) and memo.
+    pub(crate) fn check_memo_table_invariants(&self) -> Result<(), String> {
+        let mut seen_names: Vec<&str> = Vec::new();
+        for (_, _, _, _, name) in self.memo {
+            if seen_names.contains(name) {
+                return Err(format!(
+                    "HostStaticAddrs: encoded memo name {name} appears in more than one memo row"
+                ));
+            }
+            seen_names.push(*name);
+            if self.refs.iter().any(|(ref_key, _)| ref_key == name) {
+                return Err(format!(
+                    "HostStaticAddrs: encoded memo name {name} is also a refs key"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ref_kind_for_key(&self, key: &str) -> StaticRefKind {
+        self.ref_kinds
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, kind)| *kind)
+            .unwrap_or(StaticRefKind::Payload)
+    }
+
+    pub fn ref_kind_for_addr(&self, addr: i64) -> Option<StaticRefKind> {
+        let key = self.refs.iter().find(|(_, a)| *a == addr)?.0;
+        Some(self.ref_kind_for_key(key))
+    }
+}
+
+/// Intern names for `make_jitcodes`: refs rows (Identity receiver
+/// included), then each memo row under its host-supplied encoded
+/// pairing name.
+pub(crate) fn intern_ref_rows_for_jitcodes<'a>(
+    refs: &'a [(&'a str, i64)],
+    memo: &'a [MemoRow<'a>],
+) -> Vec<(&'a str, i64)> {
+    let mut intern_refs = refs.to_vec();
+    intern_refs.extend(memo.iter().map(|(_, _, _, addr, name)| (*name, *addr)));
+    intern_refs
 }
 
 /// Multi-file analysis with explicit per-source module paths.
@@ -4597,6 +4689,7 @@ fn analyze_pipeline_from_module_paths(
             .map(|(key, addr)| ((*key).to_string(), *addr))
             .collect(),
     );
+    let intern_refs = intern_ref_rows_for_jitcodes(static_addrs.refs, static_addrs.memo);
     let (jitcodes, indirectcalltarget_indices, insns, descrs, all_liveness, callinfo_rows) =
         make_jitcodes(
             &config.pipeline,
@@ -4604,7 +4697,7 @@ fn analyze_pipeline_from_module_paths(
             &mut prof,
             static_addrs.pytypes,
             static_addrs.pytypes_by_struct,
-            static_addrs.refs,
+            &intern_refs,
         );
     mark_phase!("make_jitcodes");
     // warmspot.py `WarmRunnerDesc.finish` after `make_jitcodes`: unique
