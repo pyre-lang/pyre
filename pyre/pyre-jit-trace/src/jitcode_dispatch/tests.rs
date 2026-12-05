@@ -6868,7 +6868,9 @@ fn builtin_wrapper_args_slice_names_the_object_gcarray_descr() {
     // `cpu.arraydescrof(ARRAY)` is one descr per ARRAY: the wrapper's length
     // and item reads of its `&[PyObjectRef]` argument name the descr the
     // walker builds that array with, so its heap-cache seeds are hits.
-    let wrapper = named_jitcode("__majit_wrap_random").expect("random builtin wrapper jitcode");
+    // `Random.seed` has a defaulted argument, so the wrap still reads
+    // `&[PyObjectRef]` instead of unpacking into `__fastfunc_*`.
+    let wrapper = named_jitcode("__majit_wrap_seed").expect("seed builtin wrapper jitcode");
     let expected = crate::state::pyobject_gcarray_descr().index();
     let first = crate::jitcode_runtime::decoded_ops(&wrapper.code)
         .next()
@@ -6901,10 +6903,10 @@ fn gateway_positional_count_uses_rpython_signed() {
 #[cfg(feature = "pyre-module")]
 #[test]
 fn signature_bound_wrapper_reads_argument_slice_with_distinct_item_descr() {
-    let wrapper =
-        named_jitcode("__majit_wrap_getrandbits").expect("getrandbits builtin wrapper jitcode");
-    // `getrandbits` registers with a `Signature`, so the call path resolves
-    // keywords into positional PY_NULL-padded slots before the wrapper runs.
+    let wrapper = named_jitcode("__majit_wrap_seed").expect("seed builtin wrapper jitcode");
+    // `seed` registers with a `Signature` and a defaulted argument, so the
+    // wrap keeps the slice body. The call path resolves keywords into
+    // positional PY_NULL-padded slots before the wrapper runs.
     // The argument preamble counts the leading non-null slots of the wrapper's
     // own argument array.
     //
