@@ -3458,7 +3458,7 @@ where
         if self.last_exception_value != 0 {
             let exc = self.last_exception_value;
             let class_is_const = self.class_of_last_exc_is_const;
-            let typeptr = self.read_typeptr_from_exception(exc);
+            let typeptr = self.read_typeptr_from_exception(ctx, exc);
             let exc_class_box = ctx.const_int(typeptr);
             let guard_op = self.record_state_guard_with_value(
                 ctx,
