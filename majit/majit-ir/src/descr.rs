@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+use std::any::TypeId;
 use std::borrow::Cow;
 /// Descriptor traits for the JIT IR.
 ///
@@ -359,10 +360,10 @@ pub enum LLType {
 
 /// `descr.py` `RESULT_ERASED` component of the call-descr cache key.
 ///
-/// `get_call_descr` derives this from the IR result layout
-/// (`from_ir_layout`). Callers that already hold the codewriter spelling
-/// (`CallDescriptor::result_erased`, `BhCallDescr::result_erased`) pass
-/// it through so Address and Unsigned do not share a descr.
+/// `get_call_descr` keeps the actual RESULT (`RESULT_ERASED = RESULT`,
+/// pointers erase to GCREF/Address). The result class char is pyre's
+/// spelling of that RESULT: `'S'`/`'L'`/`'v'` are the specialised
+/// types, `'i'`/`'r'`/`'f'` derive from the IR layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallResultErasedKey {
     Void,
@@ -387,6 +388,24 @@ impl CallResultErasedKey {
             Type::Int => Self::Unsigned,
             Type::Ref => Self::GcRef,
             Type::Float => Self::Float,
+        }
+    }
+
+    /// `descr.py get_call_descr` `RESULT_ERASED` from the result class char.
+    ///
+    /// `'S'` → SingleFloat, `'L'` → SignedLongLong, `'v'` → Void.
+    /// `'i'`/`'r'`/`'f'` keep [`Self::from_ir_layout`].
+    pub fn from_result_class(
+        result_class: char,
+        result_type: Type,
+        result_signed: bool,
+        result_size: usize,
+    ) -> Self {
+        match result_class {
+            'S' => Self::SingleFloat,
+            'L' => Self::SignedLongLong,
+            'v' => Self::Void,
+            _ => Self::from_ir_layout(result_type, result_signed, result_size),
         }
     }
 }
@@ -6755,6 +6774,27 @@ impl ArrayFlag {
             Type::Void => ArrayFlag::Void,
         }
     }
+
+    /// `descr.py get_type_flag(TYPE)` from the element's Rust type.
+    ///
+    /// Signed when `rffi.cast(TYPE, -1) == -1` (i8/i16/i32/i64/isize).
+    /// `lltype.Float` is f64 → FLAG_FLOAT. Bool, unsigned integers,
+    /// SingleFloat, and raw non-GC pointers are FLAG_UNSIGNED.
+    pub fn from_rust_item<T: 'static>() -> Self {
+        let id = TypeId::of::<T>();
+        if id == TypeId::of::<i8>()
+            || id == TypeId::of::<i16>()
+            || id == TypeId::of::<i32>()
+            || id == TypeId::of::<i64>()
+            || id == TypeId::of::<isize>()
+        {
+            ArrayFlag::Signed
+        } else if id == TypeId::of::<f64>() {
+            ArrayFlag::Float
+        } else {
+            ArrayFlag::Unsigned
+        }
+    }
 }
 
 /// Descriptor for an array type.
@@ -6957,10 +6997,11 @@ pub trait CallDescr: Descr {
 
     /// `descr.py get_call_descr` `RESULT_ERASED`. The interned CallDescr
     /// keeps the key it was minted under (`CallDescr.result_type` /
-    /// `result_flag` / stub). A site with no RESULT lltype falls back
-    /// to `from_ir_layout`.
+    /// `result_flag` / stub). A site with no RESULT lltype derives from
+    /// `result_class()` the same way `get_call_descr` keeps RESULT.
     fn result_erased(&self) -> CallResultErasedKey {
-        CallResultErasedKey::from_ir_layout(
+        CallResultErasedKey::from_result_class(
+            self.result_class(),
             self.result_type(),
             self.is_result_signed(),
             self.result_size(),
@@ -9559,7 +9600,12 @@ impl SimpleCallDescr {
             result_class,
             result_signed,
             result_size,
-            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
+            CallResultErasedKey::from_result_class(
+                result_class,
+                result_type,
+                result_signed,
+                result_size,
+            ),
             crate::effectinfo::intern_effect_info(effect),
         )
     }
@@ -9582,7 +9628,12 @@ impl SimpleCallDescr {
             result_class,
             result_signed,
             result_size,
-            CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
+            CallResultErasedKey::from_result_class(
+                result_class,
+                result_type,
+                result_signed,
+                result_size,
+            ),
             crate::effectinfo::intern_effect_info(effect),
         )
     }
@@ -13788,6 +13839,170 @@ mod tests {
             "HDR.tid is a Signed word, not a GC pointer"
         );
     }
+
+    /// `descr.py get_call_descr` `RESULT_ERASED` from the result class char.
+    #[test]
+    fn from_result_class_keeps_singlefloat_and_longlong() {
+        assert_eq!(
+            CallResultErasedKey::from_result_class('S', Type::Int, false, 4),
+            CallResultErasedKey::SingleFloat
+        );
+        assert_eq!(
+            CallResultErasedKey::from_result_class('L', Type::Float, false, 8),
+            CallResultErasedKey::SignedLongLong
+        );
+        assert_eq!(
+            CallResultErasedKey::from_result_class('v', Type::Void, false, 0),
+            CallResultErasedKey::Void
+        );
+        assert_eq!(
+            CallResultErasedKey::from_result_class('i', Type::Int, false, 4),
+            CallResultErasedKey::Unsigned,
+            "'i' keeps from_ir_layout"
+        );
+        assert_eq!(
+            CallResultErasedKey::from_result_class('f', Type::Float, false, 8),
+            CallResultErasedKey::Float
+        );
+        assert_eq!(
+            CallResultErasedKey::from_result_class('r', Type::Ref, false, 8),
+            CallResultErasedKey::GcRef
+        );
+    }
+
+    /// Producers that know a result class char derive the erased key from it.
+    #[test]
+    fn simple_call_descr_s_and_l_keep_erased_keys() {
+        let extra = EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None);
+        let single = SimpleCallDescr::new_with_result_class(
+            0,
+            vec![],
+            Type::Int,
+            'S',
+            false,
+            4,
+            extra.clone(),
+        );
+        assert_eq!(single.result_erased(), CallResultErasedKey::SingleFloat);
+        assert_eq!(single.result_class(), 'S');
+        let longlong = SimpleCallDescr::new_with_result_class(
+            0,
+            vec![],
+            Type::Float,
+            'L',
+            false,
+            8,
+            extra.clone(),
+        );
+        assert_eq!(
+            longlong.result_erased(),
+            CallResultErasedKey::SignedLongLong
+        );
+        assert_eq!(longlong.result_class(), 'L');
+        let with_classes = SimpleCallDescr::new_with_arg_classes(
+            0,
+            String::new(),
+            vec![],
+            Type::Int,
+            'S',
+            false,
+            4,
+            extra.clone(),
+        );
+        assert_eq!(
+            with_classes.result_erased(),
+            CallResultErasedKey::SingleFloat
+        );
+        let full = make_call_descr_full_with_classes(
+            0,
+            String::new(),
+            vec![],
+            Type::Float,
+            'L',
+            false,
+            8,
+            extra,
+        );
+        assert_eq!(
+            full.as_call_descr().unwrap().result_erased(),
+            CallResultErasedKey::SignedLongLong
+        );
+    }
+
+    /// Default `CallDescr::result_erased` derives from `result_class()`.
+    #[test]
+    fn default_result_erased_follows_result_class() {
+        #[derive(Debug)]
+        struct ClassOnlyCallDescr {
+            result_class: char,
+            result_type: Type,
+            result_signed: bool,
+            result_size: usize,
+            effect: EffectInfo,
+        }
+        impl Descr for ClassOnlyCallDescr {
+            fn as_call_descr(&self) -> Option<&dyn CallDescr> {
+                Some(self)
+            }
+        }
+        impl CallDescr for ClassOnlyCallDescr {
+            fn arg_types(&self) -> &[Type] {
+                &[]
+            }
+            fn result_type(&self) -> Type {
+                self.result_type
+            }
+            fn result_class(&self) -> char {
+                self.result_class
+            }
+            fn result_size(&self) -> usize {
+                self.result_size
+            }
+            fn is_result_signed(&self) -> bool {
+                self.result_signed
+            }
+            fn get_extra_info(&self) -> &EffectInfo {
+                &self.effect
+            }
+        }
+        let extra = EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None);
+        let single = ClassOnlyCallDescr {
+            result_class: 'S',
+            result_type: Type::Int,
+            result_signed: false,
+            result_size: 4,
+            effect: extra.clone(),
+        };
+        assert_eq!(single.result_erased(), CallResultErasedKey::SingleFloat);
+        let longlong = ClassOnlyCallDescr {
+            result_class: 'L',
+            result_type: Type::Float,
+            result_signed: false,
+            result_size: 8,
+            effect: extra,
+        };
+        assert_eq!(
+            longlong.result_erased(),
+            CallResultErasedKey::SignedLongLong
+        );
+    }
+
+    /// `descr.py get_type_flag(TYPE)` from the element's Rust type.
+    #[test]
+    fn array_flag_from_rust_item_matches_get_type_flag() {
+        assert_eq!(ArrayFlag::from_rust_item::<i8>(), ArrayFlag::Signed);
+        assert_eq!(ArrayFlag::from_rust_item::<i16>(), ArrayFlag::Signed);
+        assert_eq!(ArrayFlag::from_rust_item::<i32>(), ArrayFlag::Signed);
+        assert_eq!(ArrayFlag::from_rust_item::<i64>(), ArrayFlag::Signed);
+        assert_eq!(ArrayFlag::from_rust_item::<isize>(), ArrayFlag::Signed);
+        assert_eq!(ArrayFlag::from_rust_item::<f64>(), ArrayFlag::Float);
+        assert_eq!(ArrayFlag::from_rust_item::<u8>(), ArrayFlag::Unsigned);
+        assert_eq!(ArrayFlag::from_rust_item::<u64>(), ArrayFlag::Unsigned);
+        assert_eq!(ArrayFlag::from_rust_item::<usize>(), ArrayFlag::Unsigned);
+        assert_eq!(ArrayFlag::from_rust_item::<bool>(), ArrayFlag::Unsigned);
+        assert_eq!(ArrayFlag::from_rust_item::<f32>(), ArrayFlag::Unsigned);
+        assert_eq!(ArrayFlag::from_rust_item::<*mut u8>(), ArrayFlag::Unsigned);
+    }
 }
 
 // ── Factory functions (descr.py: get_field_descr, get_size_descr, etc.) ──
@@ -14187,7 +14402,12 @@ pub fn make_call_descr_full_with_classes(
         result_class,
         result_signed,
         result_size,
-        CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size),
+        CallResultErasedKey::from_result_class(
+            result_class,
+            result_type,
+            result_signed,
+            result_size,
+        ),
         crate::effectinfo::intern_effect_info(effect),
     )
 }

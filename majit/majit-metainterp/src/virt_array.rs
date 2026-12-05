@@ -26,7 +26,6 @@
 //! in-bounds and answers "no barrier".
 
 use std::alloc::Layout;
-use std::any::TypeId;
 use std::marker::PhantomData;
 
 use majit_ir::Type;
@@ -129,8 +128,9 @@ pub trait VirtArrayBacking:
     sealed::PointerShaped + std::ops::DerefMut<Target = [Self::Item]>
 {
     /// Element type. Restricted to `Copy` so a block is released by freeing it,
-    /// with no element drop glue to run.
-    type Item: Copy;
+    /// with no element drop glue to run. `'static` is `descr.py get_type_flag`
+    /// via `ArrayFlag::from_rust_item` (`TypeId::of`).
+    type Item: Copy + 'static;
 
     /// Offset of the length word from the field's pointer value.
     const LENGTH_OFFSET: usize;
@@ -283,17 +283,22 @@ impl<T: Copy + 'static> VirtArray<T> {
             let block = base.add(Self::BASE_OFFSET);
             *(block.sub(BLOCK_PREFIX) as *mut u64) = layout.size() as u64;
             *(block.add(Self::LENGTH_OFFSET) as *mut usize) = len;
-            // `incminimark.py init_gc_object` writes `tid` into the
-            // header word immediately before the object. GUARD_GC_TYPE
-            // reads `obj - GcHeader::SIZE`. Do not stamp
-            // `UNSET_GC_TYPE_ID`: `GcHeader::new` panics on wasm32
-            // where that value does not fit `TYPE_ID_MASK`.
-            let descr = intern_virt_array_descr::<VirtArray<T>>(
-                virt_array_item_type::<T>(),
-                std::mem::size_of::<T>(),
-            );
-            if let Some(ad) = descr.as_array_descr() {
-                let tid = ad.type_id();
+            // `incminimark.py malloc_varsize_clear` receives an established
+            // typeid; `VirtualizableInfo.__init__` / `cpu.arraydescrof`
+            // mint the descr at declaration. Lookup-only: never intern
+            // or `gc.register_type` here. GUARD_GC_TYPE reads
+            // `obj - GcHeader::SIZE`. Do not stamp `UNSET_GC_TYPE_ID`:
+            // `GcHeader::new` panics on wasm32 where that value does not
+            // fit `TYPE_ID_MASK`.
+            let cache_key =
+                majit_ir::descr::array_identity_hash(std::any::type_name::<VirtArray<T>>());
+            if let Some(tid) = majit_ir::descr::gc_cache()
+                .lock()
+                ._cache_array
+                .get(&majit_ir::descr::LLType::Array(cache_key))
+                .and_then(|d| d.as_array_descr())
+                .map(|ad| ad.type_id())
+            {
                 if majit_ir::descr::is_collector_array_tid(tid) {
                     *(block.sub(BLOCK_HEADER) as *mut majit_gc::header::GcHeader) =
                         majit_gc::header::GcHeader::new(tid);
@@ -434,28 +439,26 @@ pub fn register_virt_array_field<S, B: VirtArrayBacking>(
     );
 }
 
-fn virt_array_item_type<T: Copy + 'static>() -> Type {
-    if TypeId::of::<T>() == TypeId::of::<f64>() {
-        Type::Float
-    } else {
-        Type::Int
-    }
-}
-
 /// `descr.py get_array_descr(gccache, ARRAY)` for a `VirtArray` backing.
 ///
 /// ARRAY identity is `type_name::<B>()` (`cpu.arraydescrof` keys on the
-/// ARRAY type). A GcArray is not `nolength`; `VirtArray<i64>` is Signed.
+/// ARRAY type). A GcArray is not `nolength`. `get_type_flag(ARRAY.OF)`
+/// comes from `B::Item` (`ArrayFlag::from_rust_item`); a declaration
+/// that passes `Type::Ref` is a GC pointer array (`FLAG_POINTER`).
 /// `virtualizable.py VirtualizableInfo.__init__` requires a GcArray, so
 /// the descr is gc-managed (`ArrayPtrInfo::make_guards` emits
 /// `GUARD_GC_TYPE`). The block itself stays `alloc_zeroed` + `Drop`.
 fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usize) -> DescrRef {
     let cache_key = majit_ir::descr::array_identity_hash(std::any::type_name::<B>());
-    let (flag, concrete_type) = match item_type {
-        Type::Int => (majit_ir::descr::ArrayFlag::Signed, '\x00'),
-        Type::Float => (majit_ir::descr::ArrayFlag::Float, 'f'),
-        Type::Ref => (majit_ir::descr::ArrayFlag::Pointer, '\x00'),
-        Type::Void => (majit_ir::descr::ArrayFlag::Void, '\x00'),
+    let flag = if item_type == Type::Ref {
+        majit_ir::descr::ArrayFlag::Pointer
+    } else {
+        majit_ir::descr::ArrayFlag::from_rust_item::<B::Item>()
+    };
+    let concrete_type = if flag == majit_ir::descr::ArrayFlag::Float {
+        'f'
+    } else {
+        '\x00'
     };
     let mut gc = majit_ir::descr::gc_cache().lock();
     gc.get_array_descr(
@@ -763,5 +766,141 @@ mod tests {
         }
         unsafe { crate::virtualizable::vable_write_array_item(vable, array, 1, 99) };
         assert_eq!(state.regs.to_vec(), vec![10, 99, 30]);
+    }
+
+    /// `descr.py get_type_flag(ARRAY.OF)` from `T`: unsigned `u64`, signed `i64`.
+    /// `intern_virt_array_descr` and `get_array_descr` share one Arc.
+    #[test]
+    fn unsigned_and_signed_virt_array_items_keep_their_flags() {
+        let unsigned = intern_virt_array_descr::<VirtArray<u64>>(Type::Int, 8);
+        let signed = intern_virt_array_descr::<VirtArray<i64>>(Type::Int, 8);
+        assert!(
+            !unsigned.as_array_descr().unwrap().is_item_signed(),
+            "get_type_flag of unsigned T is FLAG_UNSIGNED"
+        );
+        assert!(
+            signed.as_array_descr().unwrap().is_item_signed(),
+            "get_type_flag of signed T is FLAG_SIGNED"
+        );
+        assert!(!std::sync::Arc::ptr_eq(&unsigned, &signed));
+        let unsigned_again = {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            gc.get_array_descr(
+                majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+                    std::any::type_name::<VirtArray<u64>>(),
+                )),
+                VirtArray::<u64>::ITEMS_OFFSET,
+                8,
+                majit_ir::descr::ArrayFlag::from_rust_item::<u64>(),
+                Type::Int,
+                false,
+                VirtArray::<u64>::LENGTH_OFFSET,
+                false,
+                '\x00',
+            )
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&unsigned, &unsigned_again),
+            "intern_virt_array_descr and get_array_descr share one Arc"
+        );
+        let signed_again = {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            gc.get_array_descr(
+                majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+                    std::any::type_name::<VirtArray<i64>>(),
+                )),
+                VirtArray::<i64>::ITEMS_OFFSET,
+                8,
+                majit_ir::descr::ArrayFlag::from_rust_item::<i64>(),
+                Type::Int,
+                false,
+                VirtArray::<i64>::LENGTH_OFFSET,
+                false,
+                '\x00',
+            )
+        };
+        assert!(std::sync::Arc::ptr_eq(&signed, &signed_again));
+    }
+
+    /// Allocating a pointer-element array before `register_virt_array_field`
+    /// with `Type::Ref` must not cache an Int descr under that identity.
+    #[test]
+    fn allocating_a_pointer_array_before_registration_keeps_the_ref_descr() {
+        struct AllocBeforeRef2789;
+        #[repr(C)]
+        struct State {
+            ptrs: VirtArray<*mut AllocBeforeRef2789>,
+        }
+
+        let _array = VirtArray::<*mut AllocBeforeRef2789>::filled(std::ptr::null_mut(), 1);
+
+        let mut info = VirtualizableInfo::without_vable_token();
+        register_virt_array_field(
+            &mut info,
+            "ptrs",
+            Type::Ref,
+            std::mem::size_of::<*mut AllocBeforeRef2789>(),
+            std::mem::offset_of!(State, ptrs),
+            |s: &State| &s.ptrs,
+        );
+        let descr = info.array_descrs[0]
+            .as_array_descr()
+            .expect("an array descr");
+        assert!(
+            descr.is_array_of_pointers(),
+            "declaration Type::Ref is FLAG_POINTER"
+        );
+        assert_eq!(descr.item_type(), Type::Ref);
+        assert!(!descr.is_item_signed());
+    }
+
+    /// `incminimark.py malloc_varsize_clear` receives an established typeid
+    /// and does not `register_type`. Allocation of an unseen backing is
+    /// lookup-only.
+    #[test]
+    fn allocating_an_unseen_backing_does_not_register_a_type() {
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct UnseenItem2789([u8; 17]);
+
+        fn panic_if_unseen_item(
+            _base: usize,
+            item: usize,
+            _len: usize,
+            _offs: Vec<usize>,
+            _is_ptr: bool,
+        ) -> u32 {
+            assert_ne!(
+                item,
+                std::mem::size_of::<UnseenItem2789>(),
+                "incminimark.py malloc_varsize_clear does not register_type"
+            );
+            0
+        }
+
+        let key = majit_ir::descr::LLType::Array(majit_ir::descr::array_identity_hash(
+            std::any::type_name::<VirtArray<UnseenItem2789>>(),
+        ));
+        {
+            let gc = majit_ir::descr::gc_cache().lock();
+            assert!(
+                !gc._cache_array.contains_key(&key),
+                "unseen backing must not already be interned"
+            );
+        }
+        majit_ir::descr::gc_cache()
+            .lock()
+            .set_collector_tid_register(None, Some(panic_if_unseen_item));
+        let _array = VirtArray::<UnseenItem2789>::filled(UnseenItem2789([0; 17]), 1);
+        majit_ir::descr::gc_cache()
+            .lock()
+            .set_collector_tid_register(None, None);
+        {
+            let gc = majit_ir::descr::gc_cache().lock();
+            assert!(
+                !gc._cache_array.contains_key(&key),
+                "alloc_block is lookup-only"
+            );
+        }
     }
 }

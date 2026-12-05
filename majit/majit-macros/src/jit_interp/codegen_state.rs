@@ -56,12 +56,13 @@ pub(crate) fn vable_interned_array_descr_tokens(
             )
         }
     };
-    // `descr.py get_type_flag(ARRAY.OF)`: `VirtArray<i64>` is Signed,
-    // float items set `concrete_type = 'f'`. A GcArray is not `nolength`.
+    // `descr.py get_type_flag(ARRAY.OF)`: same `ArrayFlag::from_rust_item`
+    // `intern_virt_array_descr` uses for a `VirtArray<T>` item. Declared
+    // `int`/`float` are i64/f64; a GC pointer field stays FLAG_POINTER.
     let flag = if item_type == "int" {
-        quote! { majit_ir::descr::ArrayFlag::Signed }
+        quote! { majit_ir::descr::ArrayFlag::from_rust_item::<i64>() }
     } else if item_type == "float" {
-        quote! { majit_ir::descr::ArrayFlag::Float }
+        quote! { majit_ir::descr::ArrayFlag::from_rust_item::<f64>() }
     } else {
         quote! { majit_ir::descr::ArrayFlag::Pointer }
     };
