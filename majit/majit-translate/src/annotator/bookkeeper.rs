@@ -218,7 +218,9 @@ pub fn analyzer_for(
 }
 
 /// `@analyzer_for` of an analyser that falls off the end
-/// (`llmemory.py` `ann_raw_memcopy`). `consider_op` binds Impossible.
+/// (`llmemory.py` `ann_raw_memcopy` /
+/// `RawMemmoveEntry.compute_result_annotation`). `consider_op` binds
+/// Impossible.
 pub fn analyzer_for_no_result(
     reg: &mut HashMap<String, super::builtin::BuiltinAnalyzer>,
     qualname: &str,
