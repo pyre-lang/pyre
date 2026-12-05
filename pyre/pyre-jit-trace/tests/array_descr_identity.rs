@@ -231,8 +231,9 @@ fn list_inner_bodies_use_one_descr_per_item_kind() {
     }
 }
 
-/// `__majit_wrap_random` reads its `&[PyObjectRef]` argument with
-/// `arraylen_gc` / `getarrayitem_gc_r`. Those ops name
+/// `__majit_wrap_seed` reads its `&[PyObjectRef]` argument with
+/// `arraylen_gc` / `getarrayitem_gc_r` (`Random.seed` has a defaulted
+/// argument, so the wrap is not an unpack trampoline). Those ops name
 /// `OBJECT_REF_GCARRAY_TYPE_ID` in the frozen pool; rehydrating that
 /// entry must yield the runtime descr the walker builds the same array
 /// with (`pyobject_gcarray_descr`), not a second mint of the same
@@ -249,7 +250,7 @@ fn builtin_wrapper_args_reads_bridge_to_the_runtime_object_descr() {
     let mut saw_arraylen = false;
     let mut saw_getitem = false;
     for jc in all_jitcodes() {
-        if jc.name != "__majit_wrap_random" {
+        if jc.name != "__majit_wrap_seed" {
             continue;
         }
         saw_wrapper = true;
@@ -286,16 +287,16 @@ fn builtin_wrapper_args_reads_bridge_to_the_runtime_object_descr() {
     }
     assert!(
         saw_wrapper,
-        "jitcode __majit_wrap_random was not found in all_jitcodes()",
+        "jitcode __majit_wrap_seed was not found in all_jitcodes()",
     );
     assert!(
         saw_arraylen,
-        "__majit_wrap_random has no arraylen_gc/rd>i whose pool identity is \
+        "__majit_wrap_seed has no arraylen_gc/rd>i whose pool identity is \
          {OBJECT_REF_GCARRAY_TYPE_ID}",
     );
     assert!(
         saw_getitem,
-        "__majit_wrap_random has no getarrayitem_gc_r/rid>r whose pool \
+        "__majit_wrap_seed has no getarrayitem_gc_r/rid>r whose pool \
          identity is {OBJECT_REF_GCARRAY_TYPE_ID}",
     );
 }

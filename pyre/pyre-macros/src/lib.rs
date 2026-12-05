@@ -103,6 +103,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     let mut param_positional = Vec::<bool>::new();
     let mut has_varargs = false;
     let mut has_kw_markers = false;
+    let mut has_posonly = false;
     let mut kwonly_tail = false;
     let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
     let user_name_str = user_name.to_string();
@@ -130,11 +131,15 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         }
         let is_kwonly = pat_type.attrs.iter().any(|a| a.path().is_ident("kwonly"));
         let is_kwargs = pat_type.attrs.iter().any(|a| a.path().is_ident("kwargs"));
+        let is_posonly = pat_type.attrs.iter().any(|a| a.path().is_ident("posonly"));
         if is_kwonly {
             kwonly_tail = true;
         }
         if is_kwonly || is_kwargs {
             has_kw_markers = true;
+        }
+        if is_posonly {
+            has_posonly = true;
         }
         param_names.push(param_name(idx, pat_type));
         // Optional iff it has a `#[default(...)]` or is `Option<T>`.
@@ -232,20 +237,85 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         #stripped #user_body
     };
 
-    let (roots_open, roots_close) = arg_roots_bracket(rooted);
-    let wrapper = quote! {
-        #[allow(non_snake_case)]
-        #vis fn #user_name(
-            args: &[::pyre_object::PyObjectRef],
-        ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
-            #kwargs_preamble
-            #count_preamble
-            #roots_open
-            #(#unwrap_stmts)*
-            #(#reread_stmts)*
-            #roots_close
-            #body
+    let n_pos = param_positional
+        .iter()
+        .filter(|&&positional| positional)
+        .count();
+    // `UnwrapSpec_FastFunc_Unwrap.visit_posonly` raises `FastFuncNotSupported`
+    // (as `visit_kwonly` does).
+    let qualifies_fastfunc = !has_varargs
+        && !has_kw_markers
+        && !has_posonly
+        && param_required.iter().all(|&required| required)
+        && n_pos <= 4;
+    let fastfunc_name = format_ident!("__fastfunc_{}", user_name);
+    let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", user_name);
+    let (wrapper, fastfunc_items) = if qualifies_fastfunc {
+        let ws = w_param_idents(n_pos);
+        let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
+        let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
+        let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
+        let mut fast_reread = Vec::<proc_macro2::TokenStream>::new();
+        let mut typed_args = user_sig.inputs.iter().filter_map(|arg| match arg {
+            FnArg::Typed(pt) => Some(pt),
+            FnArg::Receiver(_) => None,
+        });
+        for (idx, w) in ws.iter().enumerate() {
+            let Some(pt) = typed_args.next() else {
+                break;
+            };
+            let (stmt, reread, _) =
+                unwrap_arg_named(idx, pt, Some((&user_name_str, idx + 1)), fast_rooted, w)?;
+            fast_unwrap.push(stmt);
+            fast_reread.extend(reread);
         }
+        let fast_params = ws.iter().map(|w| {
+            quote! { #w: ::pyre_object::PyObjectRef }
+        });
+        let fastfunc_fn = quote! {
+            #[allow(non_snake_case)]
+            fn #fastfunc_name(
+                #(#fast_params),*
+            ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                #fast_roots_open
+                #(#fast_unwrap)*
+                #(#fast_reread)*
+                #fast_roots_close
+                #body
+            }
+        };
+        let n_pos_u16 = n_pos as u16;
+        let stamp_code = quote! {
+            #[allow(non_snake_case)]
+            unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
+                ::pyre_interpreter::gateway::builtin_code_set_fastfunc(
+                    code,
+                    #n_pos_u16,
+                    #fastfunc_name as *const (),
+                );
+            }
+        };
+        (
+            emit_unpack_trampoline(vis, &user_name, &fastfunc_name, n_pos),
+            quote! { #fastfunc_fn #stamp_code },
+        )
+    } else {
+        let (roots_open, roots_close) = arg_roots_bracket(rooted);
+        let wrapper = quote! {
+            #[allow(non_snake_case)]
+            #vis fn #user_name(
+                args: &[::pyre_object::PyObjectRef],
+            ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                #kwargs_preamble
+                #count_preamble
+                #roots_open
+                #(#unwrap_stmts)*
+                #(#reread_stmts)*
+                #roots_close
+                #body
+            }
+        };
+        (wrapper, quote! {})
     };
 
     // Companion `<name>_pyre_sig()` — derives a keyword-aware `Signature`
@@ -384,17 +454,24 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     // Companion `<name>_pyre_apply_kwonly_defaults` — `interp2app._getdefaults`
     // → `Function.w_kw_defs`. Required kw-only names stay absent so
-    // `_match_signature` raises `ArgErrMissing`.
+    // `_match_signature` raises `ArgErrMissing`. A qualifying builtin also
+    // stamps `fastfunc_N` here (`BuiltinCode.__init__` `make_fastfunc`),
+    // through the Function's code object.
     let apply_kwonly_fn_name = format_ident!("{}_pyre_apply_kwonly_defaults", user_name);
     let apply_kwonly_fn_slot = format_ident!("__pyre_fn_slot");
     let apply_kwonly_stmts = kwonly_apply_to_slot(&apply_kwonly_fn_slot, &kwonly_default_pairs);
+    let stamped_fn = if qualifies_fastfunc {
+        stamp_after_make(&stamp_code_fn, quote! { function })
+    } else {
+        quote! { function }
+    };
     let apply_kwonly_fn = if kwonly_default_pairs.is_empty() {
         quote! {
             #[allow(non_snake_case)]
             #vis fn #apply_kwonly_fn_name(
                 function: ::pyre_object::PyObjectRef,
             ) -> ::pyre_object::PyObjectRef {
-                function
+                #stamped_fn
             }
         }
     } else {
@@ -403,6 +480,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             #vis fn #apply_kwonly_fn_name(
                 function: ::pyre_object::PyObjectRef,
             ) -> ::pyre_object::PyObjectRef {
+                let function = #stamped_fn;
                 let _pyre_kw_roots = ::pyre_object::gc_roots::push_roots();
                 let #apply_kwonly_fn_slot = ::pyre_object::gc_roots::shadow_stack_len();
                 let _ = ::pyre_object::gc_roots::pin_root(function);
@@ -414,6 +492,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     Ok(quote! {
         #inner_fn
+        #fastfunc_items
         #wrapper
         #sig_fn
         #text_sig_fn
@@ -535,6 +614,168 @@ fn arg_roots_bracket(rooted: bool) -> (proc_macro2::TokenStream, proc_macro2::To
     } else {
         (quote! {}, quote! {})
     }
+}
+
+fn w_param_idents(n: usize) -> Vec<syn::Ident> {
+    (1..=n).map(|i| format_ident!("w{}", i)).collect()
+}
+
+/// Pin `w1..wN` across collecting unwraps inside `__fastfunc_*`.
+fn fastfunc_roots_bracket(
+    rooted: bool,
+    ws: &[syn::Ident],
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    if rooted && !ws.is_empty() {
+        (
+            quote! {
+                let __pyre_arg_roots = ::pyre_object::gc_roots::push_roots();
+                let __pyre_arg_base = __pyre_arg_roots.pin_roots(&[#(#ws),*]);
+            },
+            quote! { ::std::mem::drop(__pyre_arg_roots); },
+        )
+    } else {
+        (quote! {}, quote! {})
+    }
+}
+
+fn fastfunc_arg_slot(idx: usize, rooted: bool, w: &syn::Ident) -> proc_macro2::TokenStream {
+    if rooted {
+        quote! { __pyre_arg_roots.get(__pyre_arg_base + #idx) }
+    } else {
+        quote! { #w }
+    }
+}
+
+/// Unwrap a required `__fastfunc_*` parameter from a named `w_i` slot.
+fn unwrap_arg_named(
+    idx: usize,
+    pt: &PatType,
+    missing_ctx: Option<(&str, usize)>,
+    rooted: bool,
+    w: &syn::Ident,
+) -> syn::Result<(
+    proc_macro2::TokenStream,
+    Option<proc_macro2::TokenStream>,
+    syn::Ident,
+)> {
+    let ident = match &*pt.pat {
+        Pat::Ident(pi) => pi.ident.clone(),
+        _ => format_ident!("__pyre_arg{}", idx),
+    };
+    let ty = &*pt.ty;
+    let slot = fastfunc_arg_slot(idx, rooted, w);
+    let unwrap = unwrap_expr(ty, &slot, idx)?;
+    let read = arg_read(ty);
+    let reread = match read {
+        ArgRead::Ref if rooted => {
+            let value = if option_inner(unwrap_type_group(ty)).is_some() {
+                quote! { ::std::option::Option::Some(#slot) }
+            } else {
+                quote! { #slot }
+            };
+            Some(quote! {
+                let #ident = if !#slot.is_null() { #value } else { #ident };
+            })
+        }
+        _ => None,
+    };
+    let argname = ident.to_string();
+    let is_optional = option_inner(ty).is_some();
+    let expr = if is_optional {
+        unwrap
+    } else {
+        let missing_err = match missing_ctx {
+            Some((fname, pos)) => quote! {
+                format!(
+                    "{}() missing required argument '{}' (pos {})",
+                    #fname, #argname, #pos
+                )
+            },
+            None => quote! { format!("missing required argument: '{}'", #argname) },
+        };
+        quote! {
+            {
+                if #slot.is_null() {
+                    return ::std::result::Result::Err(
+                        ::pyre_interpreter::PyError::type_error(#missing_err)
+                    );
+                }
+                #unwrap
+            }
+        }
+    };
+    let binding_ty = if let Type::Path(p) = unwrap_type_group(ty) {
+        if let Some(seg) = p.path.segments.last() {
+            typed_alias_binding_ty(&seg.ident.to_string()).unwrap_or_else(|| quote! { #ty })
+        } else {
+            quote! { #ty }
+        }
+    } else {
+        quote! { #ty }
+    };
+    Ok((
+        quote! {
+            let #ident: #binding_ty = #expr;
+        },
+        reread,
+        ident,
+    ))
+}
+
+fn emit_unpack_trampoline(
+    vis: &syn::Visibility,
+    name: &syn::Ident,
+    fastfunc: &syn::Ident,
+    n: usize,
+) -> proc_macro2::TokenStream {
+    let ws = w_param_idents(n);
+    let copies = ws.iter().enumerate().map(|(i, w)| {
+        quote! {
+            let #w = args
+                .get(#i)
+                .copied()
+                .unwrap_or(::pyre_object::PY_NULL);
+        }
+    });
+    let args_ident = if n == 0 {
+        format_ident!("_args")
+    } else {
+        format_ident!("args")
+    };
+    quote! {
+        #[allow(non_snake_case)]
+        #vis fn #name(
+            #args_ident: &[::pyre_object::PyObjectRef],
+        ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+            #(#copies)*
+            #fastfunc(#(#ws),*)
+        }
+    }
+}
+
+/// Stamp `fastfunc_N` on a just-built Function (`BuiltinCode.__init__`
+/// `make_fastfunc`), after `make_builtin_function_maybe_sig` /
+/// `make_builtin_function_with_text_signature_and_sig`.
+fn stamp_after_make(
+    stamp_fn: &syn::Ident,
+    built: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    quote! {{
+        let __pyre_ff_fn = #built;
+        unsafe {
+            if ::pyre_interpreter::is_function(__pyre_ff_fn) {
+                let __pyre_ff_code = ::pyre_interpreter::getcode(__pyre_ff_fn);
+                if !__pyre_ff_code.is_null()
+                    && ::pyre_interpreter::is_builtin_code(
+                        __pyre_ff_code as ::pyre_object::PyObjectRef,
+                    )
+                {
+                    #stamp_fn(__pyre_ff_code as ::pyre_object::PyObjectRef);
+                }
+            }
+        }
+        __pyre_ff_fn
+    }}
 }
 
 /// The value read of `args[idx]`: the shadow-stack slot when the wrapper
@@ -3285,6 +3526,8 @@ fn expand_pyre_methods(
         // `#[kwargs]` param records the `**kwargs` name instead of appending.
         let mut sig_stmts = Vec::<proc_macro2::TokenStream>::new();
         let mut has_varargs = false;
+        let mut has_kw_markers = false;
+        let mut has_posonly = false;
         let mut kwonly_tail = false;
         let mut kwonly_marked = false;
         let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
@@ -3305,8 +3548,15 @@ fn expand_pyre_methods(
             }
             let is_kwonly = pt.attrs.iter().any(|a| a.path().is_ident("kwonly"));
             let is_kwargs = pt.attrs.iter().any(|a| a.path().is_ident("kwargs"));
+            let is_posonly = pt.attrs.iter().any(|a| a.path().is_ident("posonly"));
             if is_kwonly {
                 kwonly_tail = true;
+            }
+            if is_kwonly || is_kwargs {
+                has_kw_markers = true;
+            }
+            if is_posonly {
+                has_posonly = true;
             }
             let pname = param_name(offset, pt);
             // A bare `&[PyObjectRef]` (raw whole-args passthrough) suppresses
@@ -3572,28 +3822,149 @@ fn expand_pyre_methods(
             quote! {}
         };
         let py_name = mname.to_string();
-        let (roots_open, roots_close) = arg_roots_bracket(rooted);
-        wrappers.push(quote! {
-            #[allow(non_snake_case)]
-            pub fn #wrapper_name(
-                args: &[::pyre_object::PyObjectRef],
-            ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
-                #recv_check
-                #kwargs_preamble
-                #arity_preamble
-                #roots_open
-                #(#unwrap_stmts)*
-                #(#reread_stmts)*
-                // Gateway coercions may invoke Python (`__index__`, path
-                // conversion, etc.) and therefore collect.  Perform them
-                // before borrowing the typed receiver, matching interp2app's
-                // unwrap-before-call boundary.
-                #preamble
-                #cls_read
-                #roots_close
-                #body
+        let is_property = matches!(
+            kind,
+            MethodKind::Getter(..) | MethodKind::Setter(..) | MethodKind::Deleter(..)
+        );
+        let n_pos_user = param_positional
+            .iter()
+            .filter(|&&positional| positional)
+            .count();
+        let method_n = first_arg_idx + n_pos_user;
+        // `UnwrapSpec_FastFunc_Unwrap.visit_posonly` raises `FastFuncNotSupported`
+        // (as `visit_kwonly` does).
+        let qualifies_fastfunc = !is_property
+            && !has_varargs
+            && !has_kw_markers
+            && !has_posonly
+            && param_required.iter().all(|&required| required)
+            && method_n <= 4;
+        let fastfunc_name = format_ident!("__fastfunc_{}", mname);
+        let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", mname);
+        let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
+        if qualifies_fastfunc {
+            let ws = w_param_idents(method_n);
+            let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
+            let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
+            let mut fast_reread = Vec::<proc_macro2::TokenStream>::new();
+            let typed_pts: Vec<&PatType> = m
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|arg| match arg {
+                    FnArg::Typed(pt) => Some(pt),
+                    FnArg::Receiver(_) => None,
+                })
+                .collect();
+            for (offset, pt) in typed_pts.iter().enumerate() {
+                let idx = offset + first_arg_idx;
+                let w = &ws[idx];
+                let (stmt, reread, _) = unwrap_arg_named(idx, pt, None, fast_rooted, w)?;
+                fast_unwrap.push(stmt);
+                fast_reread.extend(reread);
             }
-        });
+            let fast_preamble = if matches!(kind, MethodKind::Instance) {
+                let recv = match m.sig.inputs.iter().next() {
+                    Some(FnArg::Receiver(r)) => r,
+                    _ => {
+                        return Err(syn::Error::new(
+                            m.sig.span(),
+                            "#[pyre_methods]: instance method needs `&self` or `&mut self`",
+                        ));
+                    }
+                };
+                let bind_self = if recv.mutability.is_some() {
+                    quote! { s }
+                } else {
+                    quote! { &*s }
+                };
+                let descr_name = mname.to_string();
+                let recv_slot = fastfunc_arg_slot(0, fast_rooted, &ws[0]);
+                quote! {
+                    let __pyre_recv = #recv_slot;
+                    let __pyre_self = match <#self_ty>::from_obj(__pyre_recv) {
+                        ::std::option::Option::Some(s) => #bind_self,
+                        ::std::option::Option::None => {
+                            return ::pyre_interpreter::gateway::receiver_mismatch(
+                                <#self_ty as ::pyre_object::lltype::PyreClassPyTypeOf>::PYNAME,
+                                #descr_name,
+                                ::std::option::Option::Some(__pyre_recv),
+                            );
+                        }
+                    };
+                }
+            } else {
+                quote! {}
+            };
+            let fast_cls_read = if is_new {
+                if ws.is_empty() {
+                    quote! { let __pyre_cls_input = ::pyre_object::PY_NULL; }
+                } else {
+                    let cls_slot = fastfunc_arg_slot(0, fast_rooted, &ws[0]);
+                    quote! { let __pyre_cls_input = #cls_slot; }
+                }
+            } else {
+                quote! {}
+            };
+            let fast_params = ws.iter().map(|w| {
+                quote! { #w: ::pyre_object::PyObjectRef }
+            });
+            let n_pos_u16 = method_n as u16;
+            wrappers.push(quote! {
+                #[allow(non_snake_case)]
+                fn #fastfunc_name(
+                    #(#fast_params),*
+                ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                    #fast_roots_open
+                    #(#fast_unwrap)*
+                    #(#fast_reread)*
+                    #fast_preamble
+                    #fast_cls_read
+                    #fast_roots_close
+                    #body
+                }
+            });
+            wrappers.push(quote! {
+                #[allow(non_snake_case)]
+                unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
+                    ::pyre_interpreter::gateway::builtin_code_set_fastfunc(
+                        code,
+                        #n_pos_u16,
+                        #fastfunc_name as *const (),
+                    );
+                }
+            });
+            let pub_vis: syn::Visibility = parse_quote! { pub };
+            wrappers.push(emit_unpack_trampoline(
+                &pub_vis,
+                &wrapper_name,
+                &fastfunc_name,
+                method_n,
+            ));
+        } else {
+            let (roots_open, roots_close) = arg_roots_bracket(rooted);
+            wrappers.push(quote! {
+                #[allow(non_snake_case)]
+                pub fn #wrapper_name(
+                    args: &[::pyre_object::PyObjectRef],
+                ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+                    #recv_check
+                    #kwargs_preamble
+                    #arity_preamble
+                    #roots_open
+                    #(#unwrap_stmts)*
+                    #(#reread_stmts)*
+                    // Gateway coercions may invoke Python (`__index__`, path
+                    // conversion, etc.) and therefore collect.  Perform them
+                    // before borrowing the typed receiver, matching interp2app's
+                    // unwrap-before-call boundary.
+                    #preamble
+                    #cls_read
+                    #roots_close
+                    #body
+                }
+            });
+        }
         wrappers.push(quote! {
             #[cfg(not(target_arch = "wasm32"))]
             #[::linkme::distributed_slice(::pyre_interpreter::gateway::BUILTIN_WRAPPER_DESCRIPTORS)]
@@ -3680,6 +4051,11 @@ fn expand_pyre_methods(
                 )
             }
         };
+        let raw_fn = if qualifies_fastfunc {
+            stamp_after_make(&stamp_code_fn, raw_fn)
+        } else {
+            raw_fn
+        };
         let built_slot_ident = format_ident!("__pyre_built_slot");
         let kwonly_apply = kwonly_apply_to_slot(&built_slot_ident, &kwonly_default_pairs);
         match &kind {
@@ -3740,6 +4116,11 @@ fn expand_pyre_methods(
                             #method_ndef,
                         )
                     }
+                };
+                let descr = if qualifies_fastfunc {
+                    stamp_after_make(&stamp_code_fn, descr)
+                } else {
+                    descr
                 };
                 registrations.push(quote! {{
                         let _pyre_store_roots = ::pyre_object::gc_roots::push_roots();
@@ -4060,4 +4441,44 @@ fn expand_pyre_methods(
 
         #type_object_fn
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand_fn(src: &str) -> String {
+        let func: ItemFn = syn::parse_str(src).unwrap_or_else(|err| panic!("{err} in {src}"));
+        expand_pyre_function(func)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .to_string()
+    }
+
+    fn expand_methods(src: &str) -> String {
+        let imp: ItemImpl = syn::parse_str(src).unwrap_or_else(|err| panic!("{err} in {src}"));
+        expand_pyre_methods(PyreMethodsAttrs::default(), imp)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .to_string()
+    }
+
+    #[test]
+    fn posonly_body_emits_no_fastfunc() {
+        let with_posonly = expand_fn("fn add(a: i64, #[posonly] b: i64) -> i64 { a + b }");
+        assert!(
+            !with_posonly.contains("__fastfunc_"),
+            "#[posonly] must not emit __fastfunc_: {with_posonly}"
+        );
+        let methods = expand_methods(
+            "impl Foo { #[staticmethod] fn add(a: i64, #[posonly] b: i64) -> i64 { a + b } }",
+        );
+        assert!(
+            !methods.contains("__fastfunc_"),
+            "#[posonly] method must not emit __fastfunc_: {methods}"
+        );
+        let without = expand_fn("fn add(a: i64, b: i64) -> i64 { a + b }");
+        assert!(
+            without.contains("__fastfunc_"),
+            "required positionals still emit __fastfunc_: {without}"
+        );
+    }
 }

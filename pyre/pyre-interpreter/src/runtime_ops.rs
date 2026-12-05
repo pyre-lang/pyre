@@ -514,22 +514,38 @@ const MAX_KNOWN_BUILTIN_ARGS: usize = 9;
 fn call_builtin_with_args(callable: PyObjectRef, args: &[PyObjectRef]) -> i64 {
     debug_assert!(args.len() <= MAX_KNOWN_BUILTIN_ARGS);
     let code = unsafe { crate::getcode(callable) } as PyObjectRef;
-    // `args` is the compiled call's own argument array; no root walker updates
-    // it, and `builtin_code_call` roots nothing of its own — the direct call
-    // sites hand it an already-live slice.  Publish `[code, args...]` for the
-    // duration of the body and read the call arguments back from it, the same
-    // frame `call_builtin_code_positional` builds for the interpreter entry.
+    // Replicates `function.py Function.funccall`: `code.fastcall_N(space, self, w1..wN)`
+    // for a known builtin residual (`jit_call_known_builtin_N`). Arity 5..=8
+    // stays on `builtin_code_call` (no `BuiltinCodeN`).
+    // One-shot `pin_roots`: each `pin_root` is a safepoint that may move
+    // objects while the not-yet-pinned host locals stay stale.
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = _roots.base();
-    let _ = _roots.pin_root(code);
-    for &arg in args {
-        let _ = _roots.pin_root(arg);
-    }
+    let mut buf = [PY_NULL; MAX_KNOWN_BUILTIN_ARGS + 2];
+    buf[0] = code;
+    buf[1] = callable;
+    buf[2..2 + args.len()].copy_from_slice(args);
+    let root_base = _roots.pin_roots(&buf[..args.len() + 2]);
     let mut rooted = [PY_NULL; MAX_KNOWN_BUILTIN_ARGS];
     for (index, slot) in rooted[..args.len()].iter_mut().enumerate() {
-        *slot = _roots.get(root_base + 1 + index);
+        *slot = _roots.get(root_base + 2 + index);
     }
-    match unsafe { crate::builtin_code_call(_roots.get(root_base), &rooted[..args.len()]) } {
+    let code = _roots.get(root_base);
+    let w_func = _roots.get(root_base + 1);
+    let result = match args.len() {
+        0 => unsafe { crate::gateway::builtin_code_fastcall_0(code, w_func) },
+        1 => unsafe { crate::gateway::builtin_code_fastcall_1(code, w_func, rooted[0]) },
+        2 => unsafe { crate::gateway::builtin_code_fastcall_2(code, w_func, rooted[0], rooted[1]) },
+        3 => unsafe {
+            crate::gateway::builtin_code_fastcall_3(code, w_func, rooted[0], rooted[1], rooted[2])
+        },
+        4 => unsafe {
+            crate::gateway::builtin_code_fastcall_4(
+                code, w_func, rooted[0], rooted[1], rooted[2], rooted[3],
+            )
+        },
+        _ => unsafe { crate::builtin_code_call(code, &rooted[..args.len()]) },
+    };
+    match result {
         Ok(result) => result as i64,
         Err(mut e) => {
             jit_publish_exception(e.to_exc_object());

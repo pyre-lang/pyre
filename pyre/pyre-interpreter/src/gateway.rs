@@ -462,30 +462,23 @@ pub struct BuiltinCodePassThroughArguments1 {
     pub code: PyObjectRef,
 }
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCode0 {
-    pub code: PyObjectRef,
-}
+/// `gateway.py` `BuiltinCode0.fastfunc_0` — `make_fastfunc` body taking no
+/// wrapped arguments. Pyre omits `space`; unwraps are free functions.
+pub type BuiltinFastFn0 = fn() -> Result<PyObjectRef, crate::PyError>;
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCode1 {
-    pub code: PyObjectRef,
-}
+/// `gateway.py` `BuiltinCode1.fastfunc_1`.
+pub type BuiltinFastFn1 = fn(PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCode2 {
-    pub code: PyObjectRef,
-}
+/// `gateway.py` `BuiltinCode2.fastfunc_2`.
+pub type BuiltinFastFn2 = fn(PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCode3 {
-    pub code: PyObjectRef,
-}
+/// `gateway.py` `BuiltinCode3.fastfunc_3`.
+pub type BuiltinFastFn3 =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCode4 {
-    pub code: PyObjectRef,
-}
+/// `gateway.py` `BuiltinCode4.fastfunc_4`.
+pub type BuiltinFastFn4 =
+    fn(PyObjectRef, PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
 
 #[derive(Debug, Clone)]
 pub struct WrappedDefault;
@@ -946,6 +939,21 @@ pub struct BuiltinCode {
     /// builtin that is not a receiver passthrough (`dict.__init__`,
     /// `str.format`, `type.__new__`).
     pub func_args1: Option<BuiltinCodePassThroughFn1>,
+    /// `BuiltinCode0.fastfunc_0`. Stamped by `BuiltinCode.__init__`
+    /// `make_fastfunc` on a qualifying arity-0 builtin; `None` otherwise.
+    pub fastfunc_0: Option<BuiltinFastFn0>,
+    /// `BuiltinCode1.fastfunc_1`. Stamped by `BuiltinCode.__init__`
+    /// `make_fastfunc`.
+    pub fastfunc_1: Option<BuiltinFastFn1>,
+    /// `BuiltinCode2.fastfunc_2`. Stamped by `BuiltinCode.__init__`
+    /// `make_fastfunc`.
+    pub fastfunc_2: Option<BuiltinFastFn2>,
+    /// `BuiltinCode3.fastfunc_3`. Stamped by `BuiltinCode.__init__`
+    /// `make_fastfunc`.
+    pub fastfunc_3: Option<BuiltinFastFn3>,
+    /// `BuiltinCode4.fastfunc_4`. Stamped by `BuiltinCode.__init__`
+    /// `make_fastfunc`.
+    pub fastfunc_4: Option<BuiltinFastFn4>,
     pub docstring: Option<&'static str>,
     /// eval.py:16-23 — `fast_natural_arity`. For builtins with fixed
     /// positional arity 0-4, this equals the arity directly. Builtins
@@ -1124,7 +1132,7 @@ fn builtin_code_new_full(
     fast_natural_arity: u16,
     sig: *const Signature,
 ) -> PyObjectRef {
-    pyre_object::lltype::malloc_typed(BuiltinCode {
+    let obj = pyre_object::lltype::malloc_typed(BuiltinCode {
         ob: PyObject {
             ob_type: &BUILTIN_CODE_TYPE,
             w_class: pyre_object::pyobject::get_instantiate(&BUILTIN_CODE_TYPE),
@@ -1133,6 +1141,11 @@ fn builtin_code_new_full(
         func,
         func_args0: None,
         func_args1: None,
+        fastfunc_0: None,
+        fastfunc_1: None,
+        fastfunc_2: None,
+        fastfunc_3: None,
+        fastfunc_4: None,
         docstring,
         fast_natural_arity,
         sig,
@@ -1140,7 +1153,11 @@ fn builtin_code_new_full(
         module: "",
         wrapper: std::ptr::null(),
         new_self: pyre_object::PY_NULL,
-    }) as PyObjectRef
+    }) as PyObjectRef;
+    // `fastfunc_N` stays `None` here. `BuiltinCode.__init__` `make_fastfunc`
+    // runs at the registration that builds the code object
+    // (`stamp_after_make` / `<name>_pyre_apply_kwonly_defaults`).
+    obj
 }
 
 /// Record the module a function object was defined in and hand the object
@@ -1225,6 +1242,173 @@ pub unsafe fn builtin_code_get(obj: PyObjectRef) -> BuiltinCodeFn {
 #[inline]
 pub fn builtin_code_fn_eq(a: BuiltinCodeFn, b: BuiltinCodeFn) -> bool {
     a as usize == b as usize
+}
+
+/// Stamp `BuiltinCodeN.fastfunc_N` (`BuiltinCode.__init__` `make_fastfunc`).
+///
+/// `n` is the natural arity 0..=4. `ptr` is the generated `__fastfunc_*`
+/// item as `*const ()`.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`. `ptr` must be a
+/// `BuiltinFastFnN` for the given `n`.
+pub unsafe fn builtin_code_set_fastfunc(code: PyObjectRef, n: u16, ptr: *const ()) {
+    let code = code as *mut BuiltinCode;
+    unsafe {
+        match n {
+            0 => (*code).fastfunc_0 = Some(std::mem::transmute::<_, BuiltinFastFn0>(ptr)),
+            1 => (*code).fastfunc_1 = Some(std::mem::transmute::<_, BuiltinFastFn1>(ptr)),
+            2 => (*code).fastfunc_2 = Some(std::mem::transmute::<_, BuiltinFastFn2>(ptr)),
+            3 => (*code).fastfunc_3 = Some(std::mem::transmute::<_, BuiltinFastFn3>(ptr)),
+            4 => (*code).fastfunc_4 = Some(std::mem::transmute::<_, BuiltinFastFn4>(ptr)),
+            _ => {}
+        }
+    }
+}
+
+/// `BuiltinCode0.fastcall_0`.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub unsafe fn builtin_code_fastcall_0(
+    code: PyObjectRef,
+    w_func: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[code, w_func]);
+    let code = roots.get(base);
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[]) }?;
+    let code = roots.get(base);
+    let bc = code as *const BuiltinCode;
+    // pyre-only fallback: PyPy `BuiltinCode0` always has `fastfunc_0`.
+    match unsafe { ((*bc).fastfunc_0, (*bc).wrapper.is_null()) } {
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(fastfunc),
+        _ => unsafe { builtin_code_call(code, &[]) },
+    }
+}
+
+/// `BuiltinCode1.fastcall_1`.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub unsafe fn builtin_code_fastcall_1(
+    code: PyObjectRef,
+    w_func: PyObjectRef,
+    w1: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[code, w_func, w1]);
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1]) }?;
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let bc = code as *const BuiltinCode;
+    // pyre-only fallback: PyPy `BuiltinCode1` always has `fastfunc_1`.
+    match unsafe { ((*bc).fastfunc_1, (*bc).wrapper.is_null()) } {
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc(w1)),
+        _ => unsafe { builtin_code_call(code, &[w1]) },
+    }
+}
+
+/// `BuiltinCode2.fastcall_2`.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub unsafe fn builtin_code_fastcall_2(
+    code: PyObjectRef,
+    w_func: PyObjectRef,
+    w1: PyObjectRef,
+    w2: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[code, w_func, w1, w2]);
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let w2 = roots.get(base + 3);
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1, w2]) }?;
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let w2 = roots.get(base + 3);
+    let bc = code as *const BuiltinCode;
+    // pyre-only fallback: PyPy `BuiltinCode2` always has `fastfunc_2`.
+    match unsafe { ((*bc).fastfunc_2, (*bc).wrapper.is_null()) } {
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc(w1, w2)),
+        _ => unsafe { builtin_code_call(code, &[w1, w2]) },
+    }
+}
+
+/// `BuiltinCode3.fastcall_3`.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub unsafe fn builtin_code_fastcall_3(
+    code: PyObjectRef,
+    w_func: PyObjectRef,
+    w1: PyObjectRef,
+    w2: PyObjectRef,
+    w3: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[code, w_func, w1, w2, w3]);
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let w2 = roots.get(base + 3);
+    let w3 = roots.get(base + 4);
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1, w2, w3]) }?;
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let w2 = roots.get(base + 3);
+    let w3 = roots.get(base + 4);
+    let bc = code as *const BuiltinCode;
+    // pyre-only fallback: PyPy `BuiltinCode3` always has `fastfunc_3`.
+    match unsafe { ((*bc).fastfunc_3, (*bc).wrapper.is_null()) } {
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc(w1, w2, w3)),
+        _ => unsafe { builtin_code_call(code, &[w1, w2, w3]) },
+    }
+}
+
+/// `BuiltinCode4.fastcall_4`.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub unsafe fn builtin_code_fastcall_4(
+    code: PyObjectRef,
+    w_func: PyObjectRef,
+    w1: PyObjectRef,
+    w2: PyObjectRef,
+    w3: PyObjectRef,
+    w4: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[code, w_func, w1, w2, w3, w4]);
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let w2 = roots.get(base + 3);
+    let w3 = roots.get(base + 4);
+    let w4 = roots.get(base + 5);
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1, w2, w3, w4]) }?;
+    let code = roots.get(base);
+    let w1 = roots.get(base + 2);
+    let w2 = roots.get(base + 3);
+    let w3 = roots.get(base + 4);
+    let w4 = roots.get(base + 5);
+    let bc = code as *const BuiltinCode;
+    // pyre-only fallback: PyPy `BuiltinCode4` always has `fastfunc_4`.
+    match unsafe { ((*bc).fastfunc_4, (*bc).wrapper.is_null()) } {
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc(w1, w2, w3, w4)),
+        _ => unsafe { builtin_code_call(code, &[w1, w2, w3, w4]) },
+    }
 }
 
 /// Record the type whose namespace this code object was installed in, so its
