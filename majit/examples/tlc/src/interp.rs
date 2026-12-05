@@ -677,6 +677,8 @@ mod tests {
 
     #[test]
     fn test_constant_pool() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -698,6 +700,8 @@ mod tests {
 
     #[test]
     fn test_unconditional_branch() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bytecode = compile(
             "
         main:
@@ -716,6 +720,8 @@ mod tests {
 
     #[test]
     fn test_basic_cons_cell() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bytecode = compile(
             "
             NIL
@@ -734,6 +740,8 @@ mod tests {
 
     #[test]
     fn test_nth() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bytecode = compile(
             "
             NIL
@@ -757,6 +765,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "IndexError")]
     fn test_nth_out_of_bounds() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bytecode = compile(
             "
             NIL
@@ -776,6 +786,8 @@ mod tests {
 
     #[test]
     fn test_concat() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bytecode = compile(
             "
             NIL
@@ -804,6 +816,8 @@ mod tests {
 
     #[test]
     fn test_new_obj() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -827,6 +841,8 @@ mod tests {
 
     #[test]
     fn test_setattr() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -852,6 +868,8 @@ mod tests {
 
     #[test]
     fn test_getattr() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -869,6 +887,8 @@ mod tests {
 
     #[test]
     fn test_obj_truth() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -890,6 +910,8 @@ mod tests {
 
     #[test]
     fn test_obj_equality() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -905,6 +927,8 @@ mod tests {
 
     #[test]
     fn test_method() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -927,6 +951,8 @@ mod tests {
 
     #[test]
     fn test_method_arg() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -952,6 +978,8 @@ mod tests {
 
     #[test]
     fn test_call_without_return_value() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bytecode = compile(
             "
@@ -977,6 +1005,8 @@ mod tests {
 
     #[test]
     fn test_fibo() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let source = include_str!("../../../../rpython/jit/tl/fibo.tlc.src");
         assert_eq!(compile_and_run(source, 1), 1);
         assert_eq!(compile_and_run(source, 2), 1);
@@ -986,6 +1016,8 @@ mod tests {
 
     #[test]
     fn test_accumulator() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let source = include_str!("../../../../rpython/jit/tl/accumulator.tlc.src");
         assert_eq!(compile_and_run(source, 0), 0);
         assert_eq!(compile_and_run(source, 1), 0);
@@ -998,6 +1030,8 @@ mod tests {
 
     #[test]
     fn test_binarytree() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let source = include_str!("../../../../rpython/jit/tl/binarytree.tlc.src");
         assert_eq!(compile_and_run(source, 20), 1);
         assert_eq!(compile_and_run(source, 10), 1);

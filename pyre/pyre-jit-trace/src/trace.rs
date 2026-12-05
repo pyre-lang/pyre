@@ -581,14 +581,15 @@ fn finish_trace_namespace_dependency(meta: &mut MetaInterp<PyreMeta>) {
     }
 }
 
-thread_local! {
-    /// Green keys whose full-body walk deterministically re-reaches a
-    /// structural walk decline that must skip future walks of the same entry.
-    /// This set is intentionally narrow: transient walker capability gaps
-    /// return a plain abort and rely on the normal hotness/abort machinery.
-    static FBW_DECLINED_KEYS: std::cell::RefCell<std::collections::HashSet<u64>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
+/// Green keys whose full-body walk deterministically re-reaches a structural
+/// walk decline that must skip future walks of the same entry. This set is
+/// intentionally narrow: transient walker capability gaps return a plain
+/// abort and rely on the normal hotness/abort machinery.
+static FBW_DECLINED_KEYS: std::sync::LazyLock<
+    majit_gc::rgil::GilCell<std::cell::RefCell<std::collections::HashSet<u64>>>,
+> = std::sync::LazyLock::new(|| {
+    majit_gc::rgil::GilCell::new(std::cell::RefCell::new(std::collections::HashSet::new()))
+});
 
 pub(crate) fn fbw_declined(key: u64) -> bool {
     FBW_DECLINED_KEYS.with(|s| s.borrow().contains(&key))
@@ -8396,6 +8397,7 @@ mod tests {
 
     #[test]
     fn nested_inline_banks_remain_visible_to_collector() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Diagnostic only: manually nesting anchors does not demonstrate a
         // reachable nested trace. Upstream warmstate.py bound_reached owns a
         // fresh MetaInterp per attempt; a translated collector sees all live
@@ -8476,6 +8478,7 @@ mod tests {
 
     #[test]
     fn nested_exception_roots_keep_outer_carriers_and_children() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::OpRef;
         use pyre_object::interp_exceptions::{ExcKind, W_ExceptionExtended, w_exception_new_empty};
         pyre_interpreter::typedef::init_typeobjects();
@@ -8527,6 +8530,7 @@ mod tests {
 
     #[test]
     fn complete_image_walk_abort_keeps_blackhole_terminal_result() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jitcode_dispatch::DispatchError;
 
         assert!(super::blackhole_terminal_error(
@@ -8549,6 +8553,7 @@ mod tests {
 
     #[test]
     fn pending_call_result_uses_post_call_stack_top_not_register_color() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The motivating coalesced shape has result color 0, nlocals=1, and
         // post-call operand depth 4.  The result belongs to semantic slot 4;
         // writing color 0 as slot 0 would overwrite the caller's local.
@@ -8591,6 +8596,7 @@ mod tests {
 
     #[test]
     fn inject_root_call_result_writes_int_dest_register() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let dest = 3_u8;
         let code = residual_call_ird_bytes("residual_call_r_i/iRd>i", dest);
         let root_pc = code.len();
@@ -8614,6 +8620,7 @@ mod tests {
 
     #[test]
     fn inject_root_call_result_writes_ref_dest_bridge_register() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let dest = 0_u8;
         let code = residual_call_ird_bytes("residual_call_r_r/iRd>r", dest);
         let root_pc = code.len();
@@ -8635,10 +8642,13 @@ mod tests {
 
     #[test]
     fn walk_end_root_area_forwards_a_quiesced_foreign_mutator() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (area_tx, area_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let blocked = majit_gc::gc_sync::before_external_block();
         let owner = std::thread::spawn(move || {
+            let _test_gil = crate::TestGilGuard::acquire();
             // The parked value is the one-word handle. `w_name_context` and
             // `w_obj_context` live on the object and are traced from its GC
             // offsets once the collector follows that handle, not as separate
@@ -8661,6 +8671,7 @@ mod tests {
             super::WALK_END_PROPAGATED_EXCEPTION.with(|slot| {
                 *slot.borrow_mut() = Some(err);
             });
+            let blocked = majit_gc::gc_sync::before_external_block();
             area_tx
                 .send((
                     super::capture_walk_end_root_area() as usize,
@@ -8669,6 +8680,7 @@ mod tests {
                 ))
                 .unwrap();
             resume_rx.recv().unwrap();
+            drop(blocked);
             super::WALK_END_PROPAGATED_EXCEPTION.with(|slot| {
                 let err = slot.borrow_mut().take().unwrap();
                 handle_tx.send(err.as_raw() as usize).unwrap();
@@ -8681,6 +8693,7 @@ mod tests {
         });
 
         let (area, handle, parked_handle) = area_rx.recv().unwrap();
+        drop(blocked);
         let area = area as *const ();
         // The owner is blocked after publishing its stable TLS addresses,
         // matching the mutator quiescence required by the STW registry.
@@ -8692,6 +8705,7 @@ mod tests {
                 seen.push(root.as_usize());
             });
         }
+        let _blocked = majit_gc::gc_sync::before_external_block();
         resume_tx.send(()).unwrap();
         assert_eq!(seen, vec![handle, parked_handle]);
         assert_eq!(handle_rx.recv().unwrap(), handle);
@@ -8703,6 +8717,7 @@ mod tests {
     /// the store journal.
     #[test]
     fn walk_end_commit_accepts_terminal_and_after_applied() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use super::{WalkEndResume, walk_end_resume_provable};
 
         assert!(walk_end_resume_provable(WalkEndResume::Terminal));
@@ -8847,6 +8862,7 @@ mod tests {
 
     #[test]
     fn aborting_walk_publish_keeps_store_journal_effects() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(
             aborting_walk_list_after_journal(true),
             99,
@@ -8946,6 +8962,7 @@ mod tests {
 
     #[test]
     fn published_carrier_abort_keeps_gc_store_journal_effects() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(
             carrier_abort_gc_store_after_epilogue(true),
             99,
@@ -8965,6 +8982,7 @@ mod tests {
     /// is the caller at the call, not that stack.
     #[test]
     fn crossed_inline_subwalk_decline_drops_the_abort_image() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jitcode_dispatch::{
             LatchedSingleFrameBlackhole, abort_blackhole_latched, relatch_single_frame_blackhole,
             reset_single_frame_blackhole,
@@ -9016,6 +9034,7 @@ mod tests {
 
     #[test]
     fn static_marker_entry_recovers_green_register_colors() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let marker = *crate::jitcode_runtime::insns_opname_to_byte()
             .get("jit_merge_point/cIRFIRF")
             .expect("jit_merge_point must be registered");
@@ -9043,6 +9062,7 @@ mod tests {
 
     #[test]
     fn static_portal_entry_skips_the_non_live_profiled_read() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let insns = crate::jitcode_runtime::insns_opname_to_byte();
         let read = insns["getfield_vable_r/rd>r"];
         let live = insns["live/"];
@@ -9067,6 +9087,7 @@ mod tests {
 
     #[test]
     fn bridge_resume_binds_preceding_merge_point_regs() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let marker = *crate::jitcode_runtime::insns_opname_to_byte()
             .get("jit_merge_point/cIRFIRF")
             .expect("jit_merge_point must be registered");
@@ -9088,6 +9109,7 @@ mod tests {
 
     #[test]
     fn loop_sidecar_seeds_ref_colors_from_live_frame_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let slot0 = majit_ir::OpRef::input_arg_typed(3, majit_ir::Type::Ref);
         let slot2 = majit_ir::OpRef::input_arg_typed(4, majit_ir::Type::Ref);
         let none = majit_ir::OpRef::NONE;
@@ -9116,6 +9138,7 @@ mod tests {
 
     #[test]
     fn test_semantic_fallthrough_pc_skips_branch_trivia() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut source = String::from("def f(x, y):\n    if x < y:\n");
         for i in 0..400 {
             source.push_str(&format!("        z{i} = {i}\n"));
@@ -9186,6 +9209,7 @@ mod tests {
 
     #[test]
     fn start_pc_is_loop_header_detects_while_target() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let src = "def f(a, b):\n    if a <= 0:\n        total = 0\n        i = 0\n        while i < b:\n            total = total + i\n            i = i + 1\n        return total\n    return f(a - 1, b)\n";
         let code = named_function_code(src, "f");
 
@@ -9219,6 +9243,7 @@ mod tests {
 
     #[test]
     fn forward_exception_delivery_needs_a_handler_the_call_operands_can_fill() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Statement position: nothing below the call, empty-stack handler.
         assert!(super::exception_delivery_stack_is_sourceable(0, 0, 8, 7));
         assert!(!super::exception_delivery_stack_is_sourceable(1, 0, 9, 7));
@@ -9233,6 +9258,7 @@ mod tests {
 
     #[test]
     fn adopt_blackhole_crn_keeps_live_vsd_and_stack_word() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // handle_jitexception (warmspot.py) ContinueRunningNormally calls
         // portal_ptr(*args) and leaves the blackhole's valuestackdepth and
         // stack. A liveness-table rewrite plus clear_stack_above would drop
@@ -9281,6 +9307,7 @@ mod tests {
 
     #[test]
     fn bridge_walk_at_resume_marker_with_start_vsd_below_twin_is_not_declined() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // resume.py rebuild_from_resumedata / pyjitpl.py MetaInterp.handle_guard_failure
         // continue the jitcode from the resume marker with captured START-depth
         // boxes. A valuestackdepth below the marker twin must not decline the walk.
@@ -9683,6 +9710,7 @@ pub mod fbw_diag {
 
         #[test]
         fn each_label_sits_at_its_own_slot_constant() {
+            let _test_gil = crate::TestGilGuard::acquire();
             let bindings = [
                 (WALKS, "fbw_walks"),
                 (ROLLED_BACK_WITH_EFFECTS, "fbw_rolled_back_with_effects"),

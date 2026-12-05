@@ -169,52 +169,72 @@ mod tests {
 
     #[test]
     fn test_push() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 16], 0), 16);
     }
 
     #[test]
     fn test_push_add() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 42, PUSH, 100, ADD], 0), 142);
     }
 
     #[test]
     fn test_push_pop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 16, PUSH, 42, PUSH, 100, POP], 0), 42);
     }
 
     #[test]
     fn test_swap() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 42, PUSH, 84, SWAP], 0), 42);
     }
 
     #[test]
     fn test_pick() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 7, PUSH, 8, PUSH, 9, PICK, 0], 0), 9);
     }
 
     #[test]
     fn test_roll() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // ROLL 3: rotate top 3 elements up → bottom element comes to top
         assert_eq!(interpret(&[PUSH, 1, PUSH, 2, PUSH, 3, ROLL, 3], 0), 1);
     }
 
     #[test]
     fn test_pusharg() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSHARG, RETURN], 42), 42);
     }
 
     #[test]
     fn test_sub() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 10, PUSH, 3, SUB], 0), 7);
     }
 
     #[test]
     fn test_mul() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 6, PUSH, 7, MUL], 0), 42);
     }
 
     #[test]
     fn test_comparisons() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         assert_eq!(interpret(&[PUSH, 3, PUSH, 5, LT], 0), 1);
         assert_eq!(interpret(&[PUSH, 5, PUSH, 3, LT], 0), 0);
         assert_eq!(interpret(&[PUSH, 3, PUSH, 3, EQ], 0), 1);
@@ -263,6 +283,8 @@ mod tests {
 
     #[test]
     fn test_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let cases = [("3", 3, 6), ("10", 10, 55), ("100", 100, 5050)];
         for (name, n, want) in cases {
             assert_eq!(interpret(&sum_bytecode(), n), want, "case {name}");
@@ -271,6 +293,8 @@ mod tests {
 
     #[test]
     fn test_factorial() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let cases = [("5", 5, 120), ("7", 7, 5040)];
         for (name, n, want) in cases {
             assert_eq!(interpret(&factorial_bytecode(), n), want, "case {name}");
@@ -279,6 +303,8 @@ mod tests {
 
     #[test]
     fn test_call_return() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // CALL jumps to offset pc+1+offset, executes there, returns result
         // Code: CALL 1, RETURN, PUSH 42
         // CALL at offset 0: operand at 1 = 1, pc becomes 2.

@@ -836,9 +836,9 @@ pub struct TraceCtx {
     /// value matches `upd.currfieldbox.getint()/getref_base()/
     /// constbox()` before bumping `HEAPCACHED_OPS`.
     ///
-    /// Pyre's `MetaInterp.backend: Box<BackendImpl>` owns the cpu; TraceCtx
+    /// Pyre's `MetaInterp.backend: Arc<BackendImpl>` owns the cpu; TraceCtx
     /// lives alongside it on the same MetaInterp. The pointer captured
-    /// here is the heap `BackendImpl`; boxing keeps that address stable
+    /// here is the heap `BackendImpl`; the Arc keeps that address stable
     /// across `MetaInterp` moves (`JitDriver { meta }`). Tracing still
     /// does not move the metainterp while this pointer is live. `None`
     /// (the default for unit tests + standalone-trace entries) disables
@@ -2217,7 +2217,7 @@ impl TraceCtx {
         };
         let _ = unsafe {
             self.metainterp_sd
-                .virtualref_info
+                .virtualref_info()
                 .force_virtual(vref_ptr as majit_gc::header::GCREF, |_| {})
         };
     }
@@ -2260,7 +2260,7 @@ impl TraceCtx {
         // pyjitpl.py:1804 `vref = vrefinfo.virtual_ref_during_tracing(box)`.
         let vref_ptr = self
             .metainterp_sd
-            .virtualref_info
+            .virtualref_info()
             .virtual_ref_during_tracing(virtual_obj_ptr as GCREF);
         // pyjitpl.py:1805 `cindex = ConstInt(len(virtualref_boxes) // 2)`.
         let cindex = self.const_int((self.virtualref_boxes.len() / 2) as i64);
@@ -2332,7 +2332,7 @@ impl TraceCtx {
         let is_vref = vref_ptr != 0
             && unsafe {
                 self.metainterp_sd
-                    .virtualref_info
+                    .virtualref_info()
                     .is_virtual_ref(vref_ptr as GCREF)
             };
         if is_vref {
@@ -2424,7 +2424,7 @@ impl TraceCtx {
             // only writes the token field.
             unsafe {
                 self.metainterp_sd
-                    .virtualref_info
+                    .virtualref_info()
                     .tracing_before_residual_call(vref_ptr as GCREF);
             }
             i += 2;
@@ -2452,7 +2452,7 @@ impl TraceCtx {
             // only reads the token field.
             let forced = unsafe {
                 self.metainterp_sd
-                    .virtualref_info
+                    .virtualref_info()
                     .tracing_after_residual_call(vref_ptr as GCREF)
             };
             if forced {
@@ -3745,10 +3745,14 @@ impl TraceCtx {
     ///    (`green_key_values.types`). Steps 2-3 apply only to that
     ///    placeholder shell.
     pub(crate) fn merge_point_green_spec(&self, jdindex: usize) -> Vec<GreenType> {
-        if let Some(jd) = self.metainterp_sd.jitdrivers_sd.get(jdindex)
-            && (jd.index.is_some() || !jd.vars.is_empty())
+        if let Some((keep, spec)) = self.metainterp_sd.with_jitdriver_sd(jdindex, |jd| {
+            (
+                jd.index.is_some() || !jd.vars.is_empty(),
+                jd.green_args_spec(),
+            )
+        }) && keep
         {
-            return jd.green_args_spec();
+            return spec;
         }
         if let Some(descriptor) = self.driver_descriptor.as_deref() {
             return descriptor.green_args_spec();
@@ -5789,18 +5793,17 @@ impl TraceCtx {
     /// pyjitpl.py `_do_jit_force_virtual` reads
     /// `self.metainterp.jitdriver_sd.greenfield_info` — the current
     /// driver, not the first registered one.
-    pub fn greenfield_info(&self) -> Option<&crate::greenfield::GreenFieldInfo> {
+    pub fn greenfield_info(&self) -> Option<crate::greenfield::GreenFieldInfo> {
         let jd = self.driver_descriptor.as_ref()?;
         if let Some(i) = jd.index
             && let Some(info) = self
                 .metainterp_sd
-                .jitdrivers_sd
-                .get(i)
-                .and_then(|live| live.greenfield_info.as_ref())
+                .with_jitdriver_sd(i, |live| live.greenfield_info.clone())
+                .flatten()
         {
             return Some(info);
         }
-        jd.greenfield_info.as_ref()
+        jd.greenfield_info.clone()
     }
 
     /// Cached array lengths for the active standard virtualizable.
@@ -8626,10 +8629,11 @@ mod tests {
         builder.live(&mut asm, &[], &[], &[]);
         let jitcode = std::sync::Arc::new(builder.finish());
         jitcode.set_index(0);
-        let sd = std::sync::Arc::get_mut(&mut ctx.metainterp_sd)
-            .expect("dummy_framestack: unique MetaInterpStaticData");
-        sd.op_live = crate::jitcode::insns::BC_LIVE as i32;
-        sd.liveness_info.set(asm.all_liveness().to_vec());
+        ctx.metainterp_sd
+            .set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        ctx.metainterp_sd
+            .liveness_info()
+            .set(asm.all_liveness().to_vec());
         crate::pyjitpl::MIFrameStack::new(crate::pyjitpl::MIFrame::new(jitcode, 0))
     }
 
@@ -8676,7 +8680,7 @@ mod tests {
     }
     impl majit_backend::Backend for SanityTestCpu {
         fn compile_loop(
-            &mut self,
+            &self,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
             _token: &majit_backend::JitCellToken,
@@ -8684,7 +8688,7 @@ mod tests {
             unimplemented!("SanityTestCpu::compile_loop")
         }
         fn compile_bridge(
-            &mut self,
+            &self,
             _fail_descr: &dyn majit_ir::FailDescr,
             _inputargs: &[majit_ir::InputArgRc],
             _ops: &[majit_ir::OpRc],
@@ -8758,6 +8762,7 @@ mod tests {
     /// to Box::ResOp(`FrontendOp.get_position`).  No constant-pool lookup.
     #[test]
     fn test_opref_to_box_non_constant_m1() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(2);
         let i0 = OpRef::input_arg_int(0); // first inputarg
         let i1 = OpRef::input_arg_int(1); // second inputarg
@@ -8772,6 +8777,7 @@ mod tests {
 
     #[test]
     fn replace_box_does_not_install_a_framestack_hook() {
+        let _test_gil = crate::test_gil();
         // `pyjitpl.py replace_box` always walks frames, but
         // `TraceCtx::replace_box` is only the vref/vable/heapcache half.
         // The framestack hook is installed by the owner of the live frames.
@@ -8787,6 +8793,7 @@ mod tests {
 
     #[test]
     fn nonstandard_standard_alias_walks_framestack_immediately() {
+        let _test_gil = crate::test_gil();
         // `_nonstandard_virtualizable` Step 4: two boxes, same pointer,
         // matching vinfo → `replace_box` at the promote itself.
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
@@ -8850,6 +8857,7 @@ mod tests {
     /// after the null arm no branch can reach it as a non-constant again.
     #[test]
     fn a_known_null_box_answers_the_nullity_question_unless_it_is_constant() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(1);
         let box_ = OpRef::input_arg_ref(0);
         assert!(
@@ -8872,6 +8880,7 @@ mod tests {
     /// type-preserving Box::Const* construction.
     #[test]
     fn test_opref_to_box_constant_int_m1() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         let c = ctx.const_int(42);
         assert!(c.is_constant());
@@ -8880,6 +8889,7 @@ mod tests {
 
     #[test]
     fn test_opref_to_box_constant_float_m1() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         let c = ctx.const_float((3.25_f64).to_bits() as i64);
         assert!(c.is_constant());
@@ -8901,6 +8911,7 @@ mod tests {
     /// dereferences.
     #[test]
     fn recover_ref_value_rejects_the_no_concrete_sentinel() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         let unknown = ctx.record_op(OpCode::NewWithVtable, &[]);
         assert!(ctx.try_set_opref_concrete(unknown, Value::Ref(majit_ir::GcRef::NO_CONCRETE)));
@@ -8945,6 +8956,7 @@ mod tests {
     /// `box.getref_base()`; there is no unrooted captured copy to keep.
     #[test]
     fn reconstruct_recipe_with_current_refs_uses_box_and_marks_unreconstructable() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref, Type::Ref, Type::Ref]);
         let live_op = ctx.recorder.inputargs()[0].opref();
         let null_op = ctx.recorder.inputargs()[1].opref();
@@ -8981,6 +8993,7 @@ mod tests {
     /// `translate_support_code=True` analog (sanity check disabled).
     #[test]
     fn field_sanity_load_unwired_returns_none() {
+        let _test_gil = crate::test_gil();
         let ctx = TraceCtx::for_test(0);
         let descr = majit_ir::vtable_field_descr(&mut majit_ir::descr::gc_cache().lock());
         assert!(ctx.field_sanity_load(0x1000, &descr, Type::Int).is_none());
@@ -8993,6 +9006,7 @@ mod tests {
     /// configured value for each kind.
     #[test]
     fn field_sanity_load_wired_dispatches_to_executor() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0x1234,
             ref_value: majit_ir::GcRef(0x5678),
@@ -9031,6 +9045,7 @@ mod tests {
     /// descr's `item_type` does not refuse the load.
     #[test]
     fn array_sanity_load_dispatches_by_opnum() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0x1111,
             ref_value: majit_ir::GcRef(0x2222),
@@ -9075,6 +9090,7 @@ mod tests {
     /// has no offset to read from.
     #[test]
     fn arraylen_sanity_load_declines_a_headerless_array_descr() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0,
             ref_value: majit_ir::GcRef(0),
@@ -9095,6 +9111,7 @@ mod tests {
     /// wiring.
     #[test]
     fn arraylen_sanity_load_wired_reads_the_length_word() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0,
             ref_value: majit_ir::GcRef(0),
@@ -9123,6 +9140,7 @@ mod tests {
     /// `bh_arraylen_gc` then reads the length word this test owns.
     #[test]
     fn nonstandard_arraylen_vable_stamps_the_executed_length_on_a_cache_miss() {
+        let _test_gil = crate::test_gil();
         let header: [usize; 2] = [0xDEAD_BEEF, 4];
         let cpu = SanityTestCpu {
             int_value: 0,
@@ -9158,6 +9176,7 @@ mod tests {
     /// the frame pointer was not passed in.
     #[test]
     fn nonstandard_arraylen_vable_returns_the_cached_const_length() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
         let frame = OpRef::input_arg_ref(0);
         ctx.heap_cache_mut().new_object(frame);
@@ -9192,6 +9211,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "sanity")]
     fn vable_getfield_int_cache_hit_sanity_mismatch_panics() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 99,
             ref_value: majit_ir::GcRef(0),
@@ -9221,6 +9241,7 @@ mod tests {
 
     #[test]
     fn unnumbered_field_descriptors_do_not_share_a_heapcache_entry() {
+        let _test_gil = crate::test_gil();
         let mut recorder = Trace::new();
         let obj = recorder.record_input_arg(Type::Ref);
         let mut ctx = TraceCtx::new(
@@ -9254,6 +9275,7 @@ mod tests {
     /// `synth/frame_chain_survives_a_recursive_call_assembler`.
     #[test]
     fn call_assembler_invalidate_caches_varargs_drops_getfield_cache() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
         let obj = OpRef::input_arg_ref(0);
         let field = 1u32;
@@ -9270,6 +9292,7 @@ mod tests {
     /// results, recording one `SAME_AS` op per replacement.
     #[test]
     fn remove_consts_and_duplicates_matches_the_upstream_vector() {
+        let _test_gil = crate::test_gil();
         let mut recorder = Trace::new();
         let b1 = recorder.record_input_arg(Type::Int);
         let b2 = recorder.record_input_arg(Type::Int);
@@ -9317,6 +9340,7 @@ mod tests {
 
     #[test]
     fn live_arg_boxes_from_reds_appends_vable_fields_and_drops_identity() {
+        let _test_gil = crate::test_gil();
         // pyjitpl.py reached_loop_header:
         //   live_arg_boxes = greenboxes + redboxes
         //   live_arg_boxes += virtualizable_boxes; live_arg_boxes.pop()
@@ -9344,6 +9368,7 @@ mod tests {
 
     #[test]
     fn collect_virtualizable_typed_boxes_empty_pointer_slot_is_ref() {
+        let _test_gil = crate::test_gil();
         // virtualizable.py wrap() of a nullptr is ConstPtr, type 'r'.
         // An empty array item must not become InputArgInt (`q[i] =` then
         // sees an int).
@@ -9361,6 +9386,7 @@ mod tests {
 
     #[test]
     fn new_seeds_green_boxes_from_inputargs_without_a_type_vec() {
+        let _test_gil = crate::test_gil();
         // `TraceCtx::new` does not seed (`pyjitpl.py` starts empty;
         // bridges stay empty). Primary traces seed via
         // `seed_compile_and_run_once_merge_point` (`pyjitpl.py` `_compile_and_run_once`).
@@ -9385,6 +9411,7 @@ mod tests {
 
     #[test]
     fn find_merge_point_same_greenkey_typed_live_does_not_match_seed() {
+        let _test_gil = crate::test_gil();
         // Typed-only same_greenkey (`#2478`): a live close that is not
         // `same_constant` with the seed does not match it.
         let mut recorder = Trace::new();
@@ -9405,6 +9432,7 @@ mod tests {
 
     #[test]
     fn merge_point_green_key_does_not_double_prepend_pypyjit_portal_banks() {
+        let _test_gil = crate::test_gil();
         // pypyjit greens are `[next_instr, is_being_profiled, pycode]`
         // (`interp_jit.py`). `jit_merge_point` banks hold that full
         // tuple. `TraceCtx::with_green_key` stores the same tuple as
@@ -9426,6 +9454,7 @@ mod tests {
 
     #[test]
     fn merge_point_green_key_equals_declared_greens_for_a_non_pypyjit_driver() {
+        let _test_gil = crate::test_gil();
         // `compile.py` `compile_loop` / `warmstate.py` `JitCell.get_uhash`
         // hash `original_boxes[:num_green_args]` — the declared greens in
         // declared order. A driver that needs the loop-header pc includes
@@ -9452,10 +9481,10 @@ mod tests {
         // A registered `jitdrivers_sd[jdindex]` wins over a trace
         // descriptor with a different spec (`opimpl_jit_merge_point`
         // `jitdrivers_sd[jdindex]`).
-        let mut sd = crate::MetaInterpStaticData::new();
+        let sd = crate::MetaInterpStaticData::new();
         let mut registered = JitDriverStaticData::new(vec![("x", Type::Int)], vec![]);
         registered.index = Some(0);
-        sd.jitdrivers_sd.push(registered);
+        sd.with_jitdrivers_sd_mut(|jds| jds.push(registered));
         let mut ctx = TraceCtx::with_green_key(
             Trace::new(),
             key.get_uhash(),
@@ -9473,11 +9502,13 @@ mod tests {
         );
 
         // Unstamped table entry with vars is a real driver (`opimpl_jit_merge_point`).
-        let mut sd = crate::MetaInterpStaticData::new();
-        sd.jitdrivers_sd.push(JitDriverStaticData::new(
-            vec![("a", Type::Int), ("b", Type::Ref)],
-            vec![],
-        ));
+        let sd = crate::MetaInterpStaticData::new();
+        sd.with_jitdrivers_sd_mut(|jds| {
+            jds.push(JitDriverStaticData::new(
+                vec![("a", Type::Int), ("b", Type::Ref)],
+                vec![],
+            ))
+        });
         let ctx = TraceCtx::with_green_key(
             Trace::new(),
             key.get_uhash(),
@@ -9493,6 +9524,7 @@ mod tests {
 
     #[test]
     fn remove_consts_and_duplicates_untyped_rewrites_in_place() {
+        let _test_gil = crate::test_gil();
         let mut recorder = Trace::new();
         let b1 = recorder.record_input_arg(Type::Int);
         let b2 = recorder.record_input_arg(Type::Int);
@@ -9514,6 +9546,7 @@ mod tests {
     /// the freshly recorded `SAME_AS` result.
     #[test]
     fn remove_consts_and_duplicates_carries_the_source_box_value() {
+        let _test_gil = crate::test_gil();
         let mut recorder = Trace::new();
         let b1 = recorder.record_input_arg(Type::Int);
         let b2 = recorder.record_input_arg(Type::Int);
@@ -9549,6 +9582,7 @@ mod tests {
     /// value from the box itself (`InputArgInt.getint`).
     #[test]
     fn remove_consts_and_duplicates_carries_virtualizable_payload_value() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -9596,6 +9630,7 @@ mod tests {
     /// (`virtualizable.py read_boxes`).
     #[test]
     fn set_virtualizable_box_at_leaves_unstamped_new_box_heap_fallback() {
+        let _test_gil = crate::test_gil();
         let heap = TwoArrayVable::new(false);
         assert_eq!(heap.slots()[0], 1);
         let (mut ctx, _) = ctx_with_shadow(
@@ -9640,6 +9675,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "sanity check (ref)")]
     fn vable_getfield_ref_cache_hit_sanity_mismatch_panics() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0,
             ref_value: majit_ir::GcRef(0xCCCC_DDDD),
@@ -9672,6 +9708,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "sanity check (float)")]
     fn vable_getfield_float_cache_hit_sanity_mismatch_panics() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0,
             ref_value: majit_ir::GcRef(0),
@@ -9703,6 +9740,7 @@ mod tests {
     /// returns cached OpRefs.
     #[test]
     fn vable_getfield_ref_float_cache_hit_sanity_match_no_panic() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 0,
             ref_value: majit_ir::GcRef(0xAAAA_BBBB),
@@ -9749,6 +9787,7 @@ mod tests {
     /// Matched (loaded == cached) int cache-hit — no panic.
     #[test]
     fn vable_getfield_int_cache_hit_sanity_match_no_panic() {
+        let _test_gil = crate::test_gil();
         let cpu = SanityTestCpu {
             int_value: 7,
             ref_value: majit_ir::GcRef(0),
@@ -9779,6 +9818,7 @@ mod tests {
 
     #[test]
     fn test_opref_to_box_constant_ref_m1() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         let addr = 0xdead_beef_u64;
         let c = ctx.const_ref(addr as i64);
@@ -9788,6 +9828,7 @@ mod tests {
 
     #[test]
     fn const_ref_does_not_mint_wide_ids() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         let addr = 0x1000_i64;
         let before = ctx.recorder.arena.const_count();
@@ -9799,6 +9840,7 @@ mod tests {
 
     #[test]
     fn initial_inputarg_argbox_reads_type_from_sparse_live_box() {
+        let _test_gil = crate::test_gil();
         // [Int, dead, Float]: compact inputarg_types() is [Int, Float].
         // Indexing it with position 2 is OOB; the box at get_position() 2
         // is the live Float (ResumeDataBoxReader.load_box_from_cpu).
@@ -9903,6 +9945,7 @@ mod tests {
 
     #[test]
     fn standard_vable_getfield_reads_from_boxes() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info();
         let fd8 = info.static_field_descr(0);
         let fd16 = info.static_field_descr(1);
@@ -9956,6 +9999,7 @@ mod tests {
 
     #[test]
     fn standard_vable_setfield_writes_to_boxes() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info();
         let fd8 = info.static_field_descr(0);
         let fd16 = info.static_field_descr(1);
@@ -10014,6 +10058,7 @@ mod tests {
 
     #[test]
     fn nonstandard_vable_getfield_emits_heap_op() {
+        let _test_gil = crate::test_gil();
         // Without init_virtualizable_boxes, falls back to GETFIELD_GC_I
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -10042,6 +10087,7 @@ mod tests {
     /// is false for a different VirtualizableInfo object.
     #[test]
     fn foreign_vinfo_skips_standard_ptr_eq() {
+        let _test_gil = crate::test_gil();
         extern "C" fn clear_vable_noop(_vable: *mut u8) {}
         let mut info_a = make_test_vable_info();
         info_a.set_clear_vable(
@@ -10086,6 +10132,7 @@ mod tests {
 
     #[test]
     fn matching_vinfo_takes_the_standard_ptr_eq_arm() {
+        let _test_gil = crate::test_gil();
         extern "C" fn clear_vable_noop(_vable: *mut u8) {}
         let mut info = make_test_vable_info();
         info.set_clear_vable(
@@ -10137,6 +10184,7 @@ mod tests {
     /// is false when the descr has no vinfo. Do not PTR_EQ / replace_box.
     #[test]
     fn foreign_fielddescr_skips_standard_ptr_eq() {
+        let _test_gil = crate::test_gil();
         let mut recorder = Trace::new();
         let standard = recorder.record_input_arg(Type::Ref);
         let other = recorder.record_input_arg(Type::Ref);
@@ -10168,6 +10216,7 @@ mod tests {
 
     #[test]
     fn empty_boxes_still_emits_force_virtualizable() {
+        let _test_gil = crate::test_gil();
         extern "C" fn clear_vable_noop(_vable: *mut u8) {}
         let mut info = make_test_vable_info();
         info.set_clear_vable(
@@ -10212,6 +10261,7 @@ mod tests {
     /// the recorded boxes carry that value (`history.py _make_op`).
     #[test]
     fn emit_force_virtualizable_stamps_token_getfield_and_ptr_ne() {
+        let _test_gil = crate::test_gil();
         extern "C" fn clear_vable_noop(_vable: *mut u8) {}
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("pc", Type::Int, 8);
@@ -10260,6 +10310,7 @@ mod tests {
     /// the COND_CALL target (`clear_vable_ptr`) runs at trace time.
     #[test]
     fn emit_force_virtualizable_executes_cond_call_when_token_is_nonzero() {
+        let _test_gil = crate::test_gil();
         extern "C" fn clear_vable_probe(vable: i64) {
             // `make_clear_vable_descr` is `[Ref] -> Void`; mark the pc word.
             unsafe {
@@ -10309,6 +10360,7 @@ mod tests {
     /// `executor.py do_cond_call`: a null token skips the helper.
     #[test]
     fn emit_force_virtualizable_skips_cond_call_when_token_is_null() {
+        let _test_gil = crate::test_gil();
         extern "C" fn clear_vable_probe(vable: i64) {
             unsafe {
                 *(vable as *mut usize).add(1) = 0xF0CED;
@@ -10355,6 +10407,7 @@ mod tests {
 
     #[test]
     fn nonstandard_vable_setfield_emits_heap_op() {
+        let _test_gil = crate::test_gil();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
         let val = recorder.record_input_arg(Type::Int);
@@ -10375,6 +10428,7 @@ mod tests {
 
     #[test]
     fn virtualizable_heap_ptr_roundtrips_a_non_gc_address() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         ctx.set_virtualizable_heap_ptr(0x9000 as *const u8);
         assert_eq!(ctx.virtualizable_heap_ptr(), Some(0x9000 as *const u8));
@@ -10386,6 +10440,7 @@ mod tests {
     /// raw cell must not re-enter that lock (`mutator_is_registered`).
     #[test]
     fn walk_virtualizable_heap_ptr_forwards_without_planting_a_root() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
         ctx.set_virtualizable_heap_ptr(0x9000 as *const u8);
         ctx.walk_virtualizable_value_refs(|r| {
@@ -10402,6 +10457,7 @@ mod tests {
     /// the FBW walk-end flush copies the corpse into the frame.
     #[test]
     fn walk_virtualizable_value_refs_forwards_frontendop_resref() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
         let input = ctx.recorder.inputargs()[0].opref();
         let ident = ctx.recorder.record_op_with_value(
@@ -10436,6 +10492,7 @@ mod tests {
     /// (compile.py:458) fires on the arity that comes back.
     #[test]
     fn merge_point_records_the_vable_identity_not_the_sync_target() {
+        let _test_gil = crate::test_gil();
         const LIVE_FRAME: usize = 0x5000;
         const SNAPSHOT_COPY: usize = 0x9000;
 
@@ -10497,6 +10554,7 @@ mod tests {
     /// that only a small nursery exposes.
     #[test]
     fn a_collection_forwards_a_sync_target_that_is_not_the_identity() {
+        let _test_gil = crate::test_gil();
         const LIVE_FRAME: usize = 0x5000;
         const SNAPSHOT_COPY: usize = 0x9000;
         const MOVED_BY: usize = 0x100;
@@ -10547,6 +10605,7 @@ mod tests {
     /// two name one object, so forwarding one forwards the other.
     #[test]
     fn a_collection_forwards_a_sync_target_that_is_the_identity() {
+        let _test_gil = crate::test_gil();
         const LIVE_FRAME: usize = 0x5000;
         const MOVED_BY: usize = 0x100;
 
@@ -10583,6 +10642,7 @@ mod tests {
 
     #[test]
     fn standard_vable_getfield_unknown_offset_emits_heap_op() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -10621,6 +10681,7 @@ mod tests {
 
     #[test]
     fn standard_vable_getfield_ref_reads_from_boxes() {
+        let _test_gil = crate::test_gil();
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("obj", Type::Ref, 8);
         let parent = majit_ir::descr::make_size_descr(0);
@@ -10654,6 +10715,7 @@ mod tests {
 
     #[test]
     fn standard_vable_getfield_float_reads_from_boxes() {
+        let _test_gil = crate::test_gil();
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("val", Type::Float, 8);
         let parent = majit_ir::descr::make_size_descr(0);
@@ -10694,6 +10756,7 @@ mod tests {
 
     #[test]
     fn vable_getarrayitem_reads_from_boxes() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info_with_array();
         let fd24 = info.array_pointer_field_descr(0);
         let adesc = info.array_item_descr(0);
@@ -10738,6 +10801,7 @@ mod tests {
 
     #[test]
     fn vable_setarrayitem_writes_to_boxes() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info_with_array();
         let fd24 = info.array_pointer_field_descr(0);
         let adesc = info.array_item_descr(0);
@@ -10879,6 +10943,7 @@ mod tests {
     /// slots the store did not touch.
     #[test]
     fn synchronize_virtualizable_at_writes_only_that_slot() {
+        let _test_gil = crate::test_gil();
         let heap = TwoArrayVable::new(false);
         assert_eq!(heap.slots(), [1, 2, 10, 20, 30]);
         let (mut ctx, vable) = ctx_with_shadow(
@@ -10932,6 +10997,7 @@ mod tests {
     /// writes the one slot.
     #[test]
     fn synchronize_virtualizable_at_skips_when_outer_executor_owns_state() {
+        let _test_gil = crate::test_gil();
         let heap = TwoArrayVable::new(true);
         let (ctx, _) = ctx_with_shadow(
             &heap,
@@ -10951,6 +11017,7 @@ mod tests {
 
     #[test]
     fn vable_getarrayitem_unknown_array_emits_heap_op() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info_with_array();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -10983,6 +11050,7 @@ mod tests {
 
     #[test]
     fn nonstandard_getarrayitem_after_store_does_not_reread() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info_with_array();
         let fd = info.array_pointer_field_descr(0);
         let adesc = info.array_item_descr(0);
@@ -11030,6 +11098,7 @@ mod tests {
     /// nonstandard arm (`bhimpl_setarrayitem_vable_*`).
     #[test]
     fn nonstandard_setarrayitem_writes_live_array() {
+        let _test_gil = crate::test_gil();
         let heap = TwoArrayVable::new(false);
         assert_eq!(heap.slots(), [1, 2, 10, 20, 30]);
         let cpu = SanityTestCpu {
@@ -11070,6 +11139,7 @@ mod tests {
 
     #[test]
     fn collect_virtualizable_boxes_returns_current_state() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info();
         let fd8 = info.static_field_descr(0);
         let mut recorder = Trace::new();
@@ -11108,6 +11178,7 @@ mod tests {
 
     #[test]
     fn gen_store_back_in_vable_uses_field_and_array_descrs() {
+        let _test_gil = crate::test_gil();
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("pc", Type::Int, 8);
         info.add_array_field(
@@ -11172,6 +11243,7 @@ mod tests {
 
     #[test]
     fn gen_store_back_in_vable_ignores_nonstandard_virtualizable() {
+        let _test_gil = crate::test_gil();
         let info = make_test_vable_info_with_array();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -11203,6 +11275,7 @@ mod tests {
 
     #[test]
     fn emit_vable_field_reads_emits_compile_py_shape() {
+        let _test_gil = crate::test_gil();
         // compile.py patch_new_loop_to_load_virtualizable_fields shape:
         //   [GETFIELD_GC_I(vable, pc_descr),
         //    GETFIELD_GC_R(vable, locals_array_descr),
@@ -11260,6 +11333,7 @@ mod tests {
 
     #[test]
     fn gen_load_from_other_virtualizable_reloads_a_different_frame() {
+        let _test_gil = crate::test_gil();
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("pc", Type::Int, 8);
         info.add_array_field(
@@ -11317,6 +11391,7 @@ mod tests {
 
     #[test]
     fn gen_load_from_other_virtualizable_extends_same_object_array() {
+        let _test_gil = crate::test_gil();
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("pc", Type::Int, 8);
         info.add_array_field(
@@ -11383,6 +11458,7 @@ mod tests {
 
     #[test]
     fn gen_load_from_other_virtualizable_keeps_boxes_when_heap_array_is_shorter() {
+        let _test_gil = crate::test_gil();
         let mut info = crate::virtualizable::VirtualizableInfo::new(0);
         info.add_field("pc", Type::Int, 8);
         info.add_array_field(
@@ -11476,6 +11552,7 @@ mod tests {
     /// path required `array_fields.len() == 1`.
     #[test]
     fn fill_virtualizable_boxes_extends_two_arrays_to_the_declared_length() {
+        let _test_gil = crate::test_gil();
         let info = test_vable_info_one_static_two_arrays();
         let nstatic = info.num_static_extra_boxes;
         let len0 = 2usize;
@@ -11521,6 +11598,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "reached_loop_header")]
     fn virtualizable_data_boxes_panics_when_a_declared_slot_is_missing() {
+        let _test_gil = crate::test_gil();
         let info = test_vable_info_one_static_one_array();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -11545,6 +11623,7 @@ mod tests {
 
     #[test]
     fn fill_virtualizable_boxes_extends_a_short_array_to_the_declared_length() {
+        let _test_gil = crate::test_gil();
         let info = test_vable_info_one_static_one_array();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -11582,6 +11661,7 @@ mod tests {
     /// into the next iteration.
     #[test]
     fn fill_virtualizable_boxes_reads_a_live_hole_from_the_heap() {
+        let _test_gil = crate::test_gil();
         let info = test_vable_info_one_static_one_array();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -11634,6 +11714,7 @@ mod tests {
     /// `popvalue_maybe_none` stored null, so `read_boxes` wraps None.
     #[test]
     fn fill_virtualizable_boxes_nulls_dead_stack_tail_holes() {
+        let _test_gil = crate::test_gil();
         let info = test_vable_info_with_valuestackdepth();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -11670,6 +11751,7 @@ mod tests {
     /// index the caller could have marked dead.
     #[test]
     fn fill_virtualizable_boxes_none_reads_every_hole_from_the_heap() {
+        let _test_gil = crate::test_gil();
         let info = test_vable_info_with_valuestackdepth();
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
@@ -11711,6 +11793,7 @@ mod tests {
     /// (resoperation.rs), so an unseeded slot is what makes a box untyped.
     #[test]
     fn an_untyped_virtualizable_box_is_not_snapshot_buildable() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(0);
 
         // No virtualizable at all: vacuously buildable, so a walk that never
@@ -11773,6 +11856,7 @@ mod tests {
     /// length folds; every other combination records.
     #[test]
     fn arraylen_gc_folds_only_a_constant_array_with_a_concrete_length() {
+        let _test_gil = crate::test_gil();
         let cpu = crate::cpu::default_cpu();
         let (_storage, base) = boxed_int_array(&[10, 20, 30]);
 
@@ -11827,6 +11911,7 @@ mod tests {
     /// that pre-cut producer through `bridge_saved_exc_op`.
     #[test]
     fn reached_loop_header_consumes_prepared_bridge_exception_resume() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
         let saved = ctx.save_exception();
         ctx.seed_bridge_exception_resume(saved);

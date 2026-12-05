@@ -3526,9 +3526,8 @@ fn try_surface_inline_subloop_for_pycode<Sym: WalkSym>(
     let should_unroll = ctx
         .trace_ctx
         .metainterp_sd()
-        .jitdrivers_sd
-        .get(jdindex)
-        .and_then(|jd| jd.warmstate.as_ref())
+        .with_jitdriver_sd(jdindex, |jd| jd.warmstate.clone())
+        .flatten()
         .map(|ws| ws.borrow().should_unroll_one_iteration(&greens))
         .unwrap_or(false);
     surface_inline_subloop_after_back_edge(
@@ -4745,10 +4744,16 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
         return Ok(None);
     };
     let (green_spec, red_types) = {
-        let Some(jd) = driver.meta_interp().staticdata.jitdrivers_sd.get(jd_index) else {
+        let Some(copied) = driver
+            .meta_interp()
+            .staticdata
+            .with_jitdriver_sd(jd_index, |jd| {
+                (jd.green_args_spec(), jd.red_arg_types_as_ir_types())
+            })
+        else {
             return Ok(None);
         };
-        (jd.green_args_spec(), jd.red_arg_types_as_ir_types())
+        copied
     };
     let mut gi = 0usize;
     let mut gr = 0usize;
@@ -4800,7 +4805,11 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
         return Ok(None);
     }
     // `warmrunnerdesc.memory_manager.max_unroll_recursion`: the one manager.
-    let max_unroll = driver.meta_interp().memory_manager.max_unroll_recursion() as usize;
+    let max_unroll = driver
+        .meta_interp()
+        .staticdata
+        .memory_manager
+        .max_unroll_recursion() as usize;
     pin.reload(&mut live);
     let can_inline = driver
         .meta_interp_mut()
@@ -4962,9 +4971,12 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     // "verify that we have all green args, needed to make sure that
     // assembler that we call is still correct"
     {
-        let meta = driver.meta_interp();
-        let jd = &meta.staticdata.jitdrivers_sd[jd_index];
-        majit_metainterp::MIFrame::verify_green_args(jd, &green_ops);
+        let jd = driver
+            .meta_interp()
+            .staticdata
+            .jitdriver_sd(jd_index)
+            .expect("recursive-call jd_index");
+        majit_metainterp::MIFrame::verify_green_args(&jd, &green_ops);
     }
     pin.reload(&mut live);
     let hash = live.get_uhash();
@@ -5120,9 +5132,12 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     // box; `do_residual_call` records `KEEPALIVE` on it after
     // `GUARD_NOT_FORCED`.
     let vablebox = {
-        let meta = driver.meta_interp();
-        let jd = &meta.staticdata.jitdrivers_sd[jd_index];
-        usize::try_from(jd.index_of_virtualizable)
+        let index_of_virtualizable = driver
+            .meta_interp()
+            .staticdata
+            .with_jitdriver_sd(jd_index, |jd| jd.index_of_virtualizable)
+            .unwrap_or(-1);
+        usize::try_from(index_of_virtualizable)
             .ok()
             .and_then(|index| red_ops.get(index).copied())
     };
@@ -5610,25 +5625,31 @@ pub(super) fn recursive_call_from_green_red_boxes<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let (adr, descr) = {
         let (driver, _) = crate::driver::driver_pair();
-        let Some(jd) = driver.meta_interp().staticdata.jitdrivers_sd.get(jd_index) else {
+        let Some((portal_runner_adr, descr)) = driver
+            .meta_interp()
+            .staticdata
+            .with_jitdriver_sd(jd_index, |jd| {
+                (jd.portal_runner_adr, jd.portal_calldescr.clone())
+            })
+        else {
             return Err(DispatchError::UnsupportedOpname {
                 pc: op.pc,
                 key: op.key,
             });
         };
-        let Some(descr) = jd.portal_calldescr.clone() else {
+        let Some(descr) = descr else {
             return Err(DispatchError::UnsupportedOpname {
                 pc: op.pc,
                 key: op.key,
             });
         };
-        if jd.portal_runner_adr == 0 {
+        if portal_runner_adr == 0 {
             return Err(DispatchError::UnsupportedOpname {
                 pc: op.pc,
                 key: op.key,
             });
         }
-        (jd.portal_runner_adr, descr)
+        (portal_runner_adr, descr)
     };
     let descr_for_record = descr.clone();
     let Some(call_descr) = descr.as_call_descr() else {
@@ -15775,14 +15796,29 @@ fn trace_record_exact_value<Sym: WalkSym>(
         let loc = match ctx.trace_ctx.current_merge_points_first_greenkey() {
             None => "unknown language location".to_string(),
             Some(green_key) => {
-                let jd_sd = ctx
+                let idx = ctx
                     .trace_ctx
                     .driver_descriptor()
-                    .and_then(|jd_sd| jd_sd.index)
-                    .and_then(|idx| ctx.trace_ctx.metainterp_sd().jitdrivers_sd.get(idx))
-                    .or_else(|| ctx.trace_ctx.driver_descriptor())
-                    .or_else(|| ctx.trace_ctx.metainterp_sd().jitdrivers_sd.first());
-                match jd_sd.and_then(|jd_sd| jd_sd.warmstate.as_ref()) {
+                    .and_then(|jd_sd| jd_sd.index);
+                let ws = idx
+                    .and_then(|idx| {
+                        ctx.trace_ctx
+                            .metainterp_sd()
+                            .with_jitdriver_sd(idx, |jd| jd.warmstate.clone())
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        ctx.trace_ctx
+                            .driver_descriptor()
+                            .and_then(|jd| jd.warmstate.clone())
+                    })
+                    .or_else(|| {
+                        ctx.trace_ctx
+                            .metainterp_sd()
+                            .with_jitdriver_sd(0, |jd| jd.warmstate.clone())
+                            .flatten()
+                    });
+                match ws {
                     Some(ws) => ws.borrow().get_location(green_key),
                     None => format!("<jit key 0x{green_key:x}>"),
                 }
@@ -18353,51 +18389,39 @@ fn handle<Sym: WalkSym>(
             let payload_green_counts = (gi.len(), gr.len(), gf.len());
             let payload_red_counts = (ri.len(), rr.len(), rf.len());
             let (green_spec, red_types, green_kind_counts, red_kind_counts, no_loop_header) = {
-                if let Some(jitdriver_sd) = ctx
+                let schema_of = |jitdriver_sd: &majit_metainterp::JitDriverStaticData| {
+                    (!jitdriver_sd.vars.is_empty()
+                        && jitdriver_sd.green_kind_counts() == payload_green_counts
+                        && jitdriver_sd.red_kind_counts() == payload_red_counts)
+                        .then(|| {
+                            (
+                                jitdriver_sd.green_args_spec(),
+                                jitdriver_sd.red_arg_types_as_ir_types(),
+                                jitdriver_sd.green_kind_counts(),
+                                jitdriver_sd.red_kind_counts(),
+                                jitdriver_sd.no_loop_header,
+                            )
+                        })
+                };
+                if let Some(schema) = ctx
                     .trace_ctx
                     .metainterp_sd()
-                    .jitdrivers_sd
-                    .get(jdindex)
-                    .filter(|jd| {
-                        !jd.vars.is_empty()
-                            && jd.green_kind_counts() == payload_green_counts
-                            && jd.red_kind_counts() == payload_red_counts
-                    })
+                    .with_jitdriver_sd(jdindex, schema_of)
+                    .flatten()
                 {
-                    (
-                        jitdriver_sd.green_args_spec(),
-                        jitdriver_sd.red_arg_types_as_ir_types(),
-                        jitdriver_sd.green_kind_counts(),
-                        jitdriver_sd.red_kind_counts(),
-                        jitdriver_sd.no_loop_header,
-                    )
-                } else if let Some(jitdriver_sd) =
-                    crate::driver::try_driver_pair().and_then(|(d, _)| {
-                        d.meta_interp()
-                            .staticdata
-                            .jitdrivers_sd
-                            .get(jdindex)
-                            .filter(|jd| {
-                                !jd.vars.is_empty()
-                                    && jd.green_kind_counts() == payload_green_counts
-                                    && jd.red_kind_counts() == payload_red_counts
-                            })
-                            .cloned()
-                    })
-                {
-                    (
-                        jitdriver_sd.green_args_spec(),
-                        jitdriver_sd.red_arg_types_as_ir_types(),
-                        jitdriver_sd.green_kind_counts(),
-                        jitdriver_sd.red_kind_counts(),
-                        jitdriver_sd.no_loop_header,
-                    )
+                    schema
+                } else if let Some(schema) = crate::driver::try_driver_pair().and_then(|(d, _)| {
+                    d.meta_interp()
+                        .staticdata
+                        .with_jitdriver_sd(jdindex, schema_of)
+                        .flatten()
+                }) {
+                    schema
                 } else if ctx
                     .trace_ctx
                     .metainterp_sd()
-                    .jitdrivers_sd
-                    .get(jdindex)
-                    .is_some_and(|jd| !jd.vars.is_empty())
+                    .with_jitdriver_sd(jdindex, |jd| !jd.vars.is_empty())
+                    .unwrap_or(false)
                 {
                     return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
                 } else {

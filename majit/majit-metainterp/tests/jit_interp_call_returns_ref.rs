@@ -118,6 +118,7 @@ fn build_dispatch_jitcode() -> majit_metainterp::JitCode {
 /// is the one that used to degrade.
 #[test]
 fn a_declared_ref_return_types_its_result_through_a_wrapped_policy() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = build_dispatch_jitcode();
 
     let census = majit_metainterp::dispatch_arm_census();
@@ -165,6 +166,7 @@ fn all_jitcode_bodies(dispatch_jc: &majit_metainterp::JitCode) -> Vec<Vec<u8>> {
 /// read and still reported a whole arm would not pass.
 #[test]
 fn each_arm_reads_the_field_through_a_getfield_gc() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     let reads: usize = all_jitcode_bodies(&dispatch_jc)
         .iter()
@@ -181,6 +183,7 @@ fn each_arm_reads_the_field_through_a_getfield_gc() {
 /// 2 would be `head.value` — the same shape misread one edge short.
 #[test]
 fn both_policies_read_the_field_behind_the_returned_ref() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut tail = Cell {
         value: 7,
         next: std::ptr::null_mut(),

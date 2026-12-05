@@ -388,6 +388,7 @@ pub fn register_thread_parked() {
 /// no-op: TLS `Drop` still runs after an explicit die, and
 /// `thread_die` ignores a call on the surviving main thread after `fork()`.
 pub fn gc_thread_die() {
+    crate::threadlocal::invoke_current_trace_attempt_release();
     if !GC_THREAD.with(|t| t.registered.get()) {
         return;
     }

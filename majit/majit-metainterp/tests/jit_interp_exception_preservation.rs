@@ -14,6 +14,7 @@ use majit_metainterp::blackhole::ExceptionState;
 
 #[test]
 fn exception_state_clone_preserves_pending_state() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut exc = ExceptionState::default();
     exc.set(0xdead_beef_i64, 0xfeed_face_i64);
 

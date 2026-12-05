@@ -105,6 +105,7 @@ fn program() -> Vec<u8> {
 
 #[test]
 fn the_generated_green_key_names_the_cell_the_merge_point_filed() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let answer = dispatch_green_key(&program(), 3);
     assert_eq!(answer, 0, "the loop must have run to completion");
     assert!(
@@ -124,6 +125,7 @@ fn the_generated_green_key_names_the_cell_the_merge_point_filed() {
 /// about the KEY and not about the loop having run at all.
 #[test]
 fn the_untraced_tier_agrees() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let answer = dispatch_green_key(&program(), u32::MAX);
     assert_eq!(answer, 0);
     assert!(

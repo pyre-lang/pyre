@@ -1224,6 +1224,7 @@ mod tests {
 
     #[test]
     fn target_token_minor_scan_follows_minimark_old_objects_pointing_to_young_lifetime() {
+        let _test_gil = crate::test_gil();
         let token = TargetToken::new_loop(1);
         assert!(token.take_minor_scan_pending());
         assert!(!token.take_minor_scan_pending());
@@ -1235,6 +1236,7 @@ mod tests {
 
     #[test]
     fn target_token_clone_preserves_pending_or_clean_slots() {
+        let _test_gil = crate::test_gil();
         let pending = TargetToken::new_loop(1);
         let pending_clone = pending.clone();
         assert!(pending_clone.take_minor_scan_pending());
@@ -1247,6 +1249,7 @@ mod tests {
 
     #[test]
     fn test_empty_trace() {
+        let _test_gil = crate::test_gil();
         let trace = TreeLoop::new(vec![], vec![]);
         assert_eq!(trace.num_ops(), 0);
         assert_eq!(trace.num_inputargs(), 0);
@@ -1256,6 +1259,7 @@ mod tests {
 
     #[test]
     fn test_trace_with_jump() {
+        let _test_gil = crate::test_gil();
         let inputargs = vec![InputArg::new_int(0)];
         let ops = vec![
             Op::new(OpCode::IntAdd, &[iarg_box(0), iarg_box(0)]),
@@ -1273,6 +1277,7 @@ mod tests {
 
     #[test]
     fn test_trace_structure_inputargs_and_ops() {
+        let _test_gil = crate::test_gil();
         // TreeLoop has inputargs and operations as primary fields.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
         let ops = vec![
@@ -1289,6 +1294,7 @@ mod tests {
 
     #[test]
     fn test_trace_guards_can_have_fail_args() {
+        let _test_gil = crate::test_gil();
         // Guards in a trace carry fail_args.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
         let guard = Op::new(OpCode::GuardTrue, &[iarg_box(0)]);
@@ -1311,6 +1317,7 @@ mod tests {
 
     #[test]
     fn test_trace_iter_guards_filters_correctly() {
+        let _test_gil = crate::test_gil();
         // iter_guards returns only guard ops.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
         let ops = vec![
@@ -1330,6 +1337,7 @@ mod tests {
 
     #[test]
     fn test_trace_not_loop_not_finished() {
+        let _test_gil = crate::test_gil();
         // A trace without Jump or Finish is neither loop nor finished.
         let inputargs = vec![InputArg::new_int(0)];
         let ops = vec![Op::new(OpCode::IntAdd, &[iarg_box(0), iarg_box(0)])];
@@ -1340,6 +1348,7 @@ mod tests {
 
     #[test]
     fn test_trace_loop_vs_finish_exclusive() {
+        let _test_gil = crate::test_gil();
         // A trace cannot be both a loop and finished.
         let loop_trace = TreeLoop::new(
             vec![InputArg::new_int(0)],
@@ -1364,6 +1373,7 @@ mod tests {
 
     #[test]
     fn test_trace_mixed_type_inputargs() {
+        let _test_gil = crate::test_gil();
         // Traces support mixed-type input arguments (int, ref, float).
         let inputargs = vec![
             InputArg::new_int(0),
@@ -1389,6 +1399,7 @@ mod tests {
 
     #[test]
     fn test_trace_multiple_guards_with_different_fail_args() {
+        let _test_gil = crate::test_gil();
         // Multiple guards can have different fail_args.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
 
@@ -1414,6 +1425,7 @@ mod tests {
 
     #[test]
     fn test_trace_guard_without_fail_args() {
+        let _test_gil = crate::test_gil();
         // Guards without explicitly set fail_args have None.
         let inputargs = vec![InputArg::new_int(0)];
         let ops = vec![
@@ -1429,6 +1441,7 @@ mod tests {
 
     #[test]
     fn test_trace_ops_have_correct_opcodes() {
+        let _test_gil = crate::test_gil();
         // iter_ops preserves op order and opcodes.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
         let ops = vec![
@@ -1450,6 +1463,7 @@ mod tests {
 
     #[test]
     fn test_trace_ops_with_descrs() {
+        let _test_gil = crate::test_gil();
         // Ops can carry descriptors (field descrs, call descrs).
         use majit_ir::DescrRef;
         use std::sync::Arc;
@@ -1483,6 +1497,7 @@ mod tests {
 
     #[test]
     fn test_trace_iteration_order_matches_recording() {
+        let _test_gil = crate::test_gil();
         // Iteration order must match the order in which ops were recorded.
         let inputargs = vec![InputArg::new_int(0)];
         let expected_opcodes = vec![
@@ -1509,6 +1524,7 @@ mod tests {
 
     #[test]
     fn test_trace_is_immutable_snapshot() {
+        let _test_gil = crate::test_gil();
         // After creation, Trace fields are only accessible as immutable references.
         // Verify that cloning a trace produces an independent copy.
         let inputargs = vec![InputArg::new_int(0)];
@@ -1526,6 +1542,7 @@ mod tests {
 
     #[test]
     fn test_trace_stress_100_ops() {
+        let _test_gil = crate::test_gil();
         // Stress test: a trace with 100+ operations.
         let inputargs = vec![InputArg::new_int(0)];
         let mut ops = Vec::new();
@@ -1557,6 +1574,7 @@ mod tests {
 
     #[test]
     fn test_trace_guard_fail_args_reference_valid_refs() {
+        let _test_gil = crate::test_gil();
         // fail_args must reference valid input or op refs.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
 
@@ -1581,6 +1599,7 @@ mod tests {
 
     #[test]
     fn test_trace_many_guards_with_varying_fail_args() {
+        let _test_gil = crate::test_gil();
         // Multiple guards with varying fail_args sizes.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
 
@@ -1611,6 +1630,7 @@ mod tests {
 
     #[test]
     fn test_trace_clone_independence() {
+        let _test_gil = crate::test_gil();
         // Modifications to a cloned trace do not affect the original.
         let inputargs = vec![InputArg::new_int(0)];
         let ops = vec![
@@ -1630,6 +1650,7 @@ mod tests {
 
     #[test]
     fn test_trace_only_guards_in_iter_guards() {
+        let _test_gil = crate::test_gil();
         // iter_guards must skip all non-guard ops, even in a complex trace.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
         let ops = vec![
@@ -1666,6 +1687,7 @@ mod tests {
 
     #[test]
     fn test_check_consistency_valid() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let ia1 = InputArg::new_int_rc(1);
         let op0 = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia1)]));
@@ -1677,6 +1699,7 @@ mod tests {
 
     #[test]
     fn test_check_consistency_no_final() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let ia1 = InputArg::new_int_rc(1);
         let add = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia1)]));
@@ -1688,6 +1711,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "not in seen")]
     fn test_check_consistency_undefined_arg() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let add = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), iop_box(99)]));
         let finish = OpRc::new(Op::new(OpCode::Finish, &[]));
@@ -1698,6 +1722,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is none")]
     fn test_check_consistency_none_arg_invalid() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let ia0 = InputArg::new_int_rc(0);
         let add = OpRc::new(Op::new(
@@ -1711,6 +1736,7 @@ mod tests {
 
     #[test]
     fn test_check_consistency_const_arg_ok() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let ia0 = InputArg::new_int_rc(0);
         let op0 = OpRc::new(Op::new(
@@ -1729,6 +1755,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "overflow op not followed by guard_overflow")]
     fn test_check_consistency_ovf_not_followed_by_guard() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let ia1 = InputArg::new_int_rc(1);
         let op0 = OpRc::new(Op::new(OpCode::IntAddOvf, &[box_ia(&ia0), box_ia(&ia1)]));
@@ -1740,6 +1767,7 @@ mod tests {
 
     #[test]
     fn test_check_consistency_ovf_followed_by_guard() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let ia1 = InputArg::new_int_rc(1);
         let op0 = OpRc::new(Op::new(OpCode::IntAddOvf, &[box_ia(&ia0), box_ia(&ia1)]));
@@ -1755,6 +1783,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "guard missing descr")]
     fn test_check_consistency_guard_without_descr_invalid() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let ia1 = InputArg::new_int_rc(1);
         let op0 = OpRc::new(Op::new(OpCode::IntAddOvf, &[box_ia(&ia0), box_ia(&ia1)]));
@@ -1768,6 +1797,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "is constant")]
     fn test_check_consistency_fail_args_const_invalid() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let guard = Op::new(OpCode::GuardTrue, &[box_ia(&ia0)]);
         let arena = CompileArena::new();
@@ -1784,6 +1814,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "not in seen")]
     fn test_check_consistency_fail_args_undefined_invalid() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let guard = Op::new(OpCode::GuardTrue, &[box_ia(&ia0)]);
         guard.setfailargs(smallvec::smallvec![iop_box(99)]);
@@ -1796,6 +1827,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "not in seen")]
     fn test_check_consistency_label_resets_seen() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let op0 = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia0)]));
         op0.pos().set(iop(1));
@@ -1807,6 +1839,7 @@ mod tests {
 
     #[test]
     fn test_check_consistency_label_valid() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let op0 = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia0)]));
         op0.pos().set(iop(1));
@@ -1818,6 +1851,7 @@ mod tests {
 
     #[test]
     fn test_check_consistency_duplicate_op_position_invalid() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let op0 = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia0)]));
         op0.pos().set(iop(1));
@@ -1831,6 +1865,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "JUMP descr is not a loop target")]
     fn test_check_consistency_jump_descr_must_be_target_token() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let jump = Op::new(OpCode::Jump, &[box_ia(&ia0)]);
         jump.setdescr(std::sync::Arc::new(DummyGuardDescr));
@@ -1841,6 +1876,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "not in seen")]
     fn test_check_consistency_separately_minted_same_opref() {
+        let _test_gil = crate::test_gil();
         let ia0 = InputArg::new_int_rc(0);
         let op0 = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia0)]));
         op0.pos().set(iop(1));
@@ -1851,6 +1887,7 @@ mod tests {
 
     #[test]
     fn test_split_at_label() {
+        let _test_gil = crate::test_gil();
         let ops = vec![
             Op::new(OpCode::IntAdd, &[iop_box(0), iop_box(1)]),
             Op::new(OpCode::Label, &[iop_box(0)]),
@@ -1865,6 +1902,7 @@ mod tests {
 
     #[test]
     fn test_num_guards() {
+        let _test_gil = crate::test_gil();
         let ops = vec![
             Op::new(OpCode::GuardTrue, &[iop_box(0)]),
             Op::new(OpCode::IntAdd, &[iop_box(0), iop_box(1)]),
@@ -1878,6 +1916,7 @@ mod tests {
 
     #[test]
     fn test_get_final_op() {
+        let _test_gil = crate::test_gil();
         let ops = vec![
             Op::new(OpCode::IntAdd, &[iop_box(0), iop_box(1)]),
             Op::new(OpCode::Finish, &[iop_box(0)]),
@@ -1889,6 +1928,7 @@ mod tests {
 
     #[test]
     fn test_get_iter() {
+        let _test_gil = crate::test_gil();
         // opencoder.py Trace.get_iter() — produce a TraceIterator
         // that walks the trace producing fresh boxes per visited op.
         // The trace must reference its own inputargs at OpRef positions
@@ -1911,6 +1951,7 @@ mod tests {
 
     #[test]
     fn test_get_iter_seeds_sparse_inputarg_positions() {
+        let _test_gil = crate::test_gil();
         // `History.set_inputargs` drops a dead fail arg and keeps the
         // surviving boxes' original `get_position()`. `Trace.get_iter`
         // must seed `_cache` at those positions (`opencoder.py
@@ -1932,6 +1973,7 @@ mod tests {
 
     #[test]
     fn test_inputarg_types_all() {
+        let _test_gil = crate::test_gil();
         let inputargs = vec![
             InputArg::new_int(0),
             InputArg::new_ref(1),
@@ -1946,6 +1988,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_no_escaped_refs() {
+        let _test_gil = crate::test_gil();
         // Simple cut: all post-cut refs are either in original_boxes
         // or defined after the cut.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
@@ -1981,6 +2024,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_live_precut_box_becomes_an_inputarg() {
+        let _test_gil = crate::test_gil();
         // `CutTrace.get_iter` seeds `_cache[box.get_position()]` from
         // `original_boxes`. A suffix op that uses a pre-cut producer in
         // that list sees it as an inputarg; the producer is not replayed.
@@ -2013,6 +2057,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_constants_preserved() {
+        let _test_gil = crate::test_gil();
         // Tagged constant OpRefs should not be remapped.
         let inputargs = vec![InputArg::new_int(0)];
         let mut ops = Vec::new();
@@ -2042,6 +2087,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_suffix_sees_a_transitive_live_box_as_an_inputarg() {
+        let _test_gil = crate::test_gil();
         // v2 is live at the merge point, so it is an inputarg of the cut.
         // Its pre-cut producers stay in the discarded prefix.
         let inputargs = vec![InputArg::new_int(0)];
@@ -2103,6 +2149,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_snapshot_slot_remaps_to_the_live_box() {
+        let _test_gil = crate::test_gil();
         // A loop-invariant value sitting in a snapshot slot is a live box
         // at the merge point, so `original_boxes` names it and the slot
         // remaps to that inputarg. `CutTrace` does not replay the add.
@@ -2142,6 +2189,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_looks_up_snapshot_by_resume_position() {
+        let _test_gil = crate::test_gil();
         // `rd_resume_position` is the `_snapshot_data` byte offset
         // (`create_top_snapshot`). Decode stores snapshots densely with
         // `resume_position: offset`, so matching the Vec index misses
@@ -2191,6 +2239,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_numbers_post_cut_value_ops_by_index() {
+        let _test_gil = crate::test_gil();
         // A value op after a void guard keeps opencoder `_index` (the
         // void is `_count` only). Numbering by the ops vector would put
         // the sub at IntOp(2) while TraceIterator `_fresh` assigns IntOp(1),
@@ -2227,6 +2276,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_snapshot_getarrayitem_in_live_boxes() {
+        let _test_gil = crate::test_gil();
         // Nested-while inner cut: a pre-cut `Getarrayitem*` still live in
         // the frame at the merge point is an `original_boxes` inputarg.
         // The suffix snapshot keeps the slot; it is not dropped and the
@@ -2266,6 +2316,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_entry_contract_is_exactly_original_boxes() {
+        let _test_gil = crate::test_gil();
         // `patch_new_loop_to_load_virtualizable_fields` asserts the entry
         // list is the reds plus the virtualizable fields (`compile.py`).
         // A snapshot box that is already in `original_boxes` remaps to that
@@ -2295,6 +2346,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_inputarg_types_follow_original_boxes() {
+        let _test_gil = crate::test_gil();
         // opencoder.py TraceIterator `inputarg_from_tp(arg.type)`: the
         // LABEL types are the live boxes' types, not a declared-slot
         // fallback.
@@ -2316,6 +2368,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "cut-trace leak")]
     fn test_cut_trace_from_panics_when_a_suffix_op_names_a_precut_producer() {
+        let _test_gil = crate::test_gil();
         // `_get` asserts on a TAGBOX whose position is not in `_cache`.
         let inputargs = vec![InputArg::new_int(0), InputArg::new_int(1)];
         let op0 = Op::new(OpCode::IntAdd, &[iarg_box(0), iarg_box(1)]);
@@ -2332,6 +2385,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_empties_snapshots_no_suffix_guard_names() {
+        let _test_gil = crate::test_gil();
         // `CutTrace` never iterates a snapshot no suffix guard names.
         // A pre-cut snapshot box that is not in `original_boxes` must not
         // survive into Phase 2's `_get`.
@@ -2372,6 +2426,7 @@ mod tests {
 
     #[test]
     fn test_cut_trace_from_suffix_guard_nonnull_remaps_a_live_precut_callr() {
+        let _test_gil = crate::test_gil();
         // Nested-while inner cut: a suffix `GuardNonnull` names a pre-cut
         // `CallR` that is a live virtualizable field at the merge point, so
         // `original_boxes` includes it and `CutTrace` remaps the arg
@@ -2402,6 +2457,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "cut-trace leak")]
     fn test_cut_trace_from_panics_when_a_suffix_snapshot_names_a_precut_getarrayitem() {
+        let _test_gil = crate::test_gil();
         // The inner-while cut that used to decline: a snapshot-only
         // `Getarrayitem*` that is not in `original_boxes` is a leak, not a
         // refusal (`opencoder.py` `TraceIterator._get`).
@@ -2427,6 +2483,7 @@ mod tests {
 
     #[test]
     fn test_trace_has_inputargs_ops_structure() {
+        let _test_gil = crate::test_gil();
         use crate::recorder::Trace;
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
@@ -2450,6 +2507,7 @@ mod tests {
 
     #[test]
     fn test_trace_guards_have_fail_args() {
+        let _test_gil = crate::test_gil();
         use crate::recorder::Trace;
         use majit_ir::{DescrRef, FailDescr};
         use std::sync::Arc;
@@ -2500,6 +2558,7 @@ mod tests {
 
     #[test]
     fn test_trace_iter_ops() {
+        let _test_gil = crate::test_gil();
         use crate::recorder::Trace;
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
@@ -2514,6 +2573,7 @@ mod tests {
 
     #[test]
     fn test_trace_mixed_types() {
+        let _test_gil = crate::test_gil();
         use crate::recorder::Trace;
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
@@ -2532,6 +2592,7 @@ mod tests {
 
     #[test]
     fn test_trace_pos_matches_opref() {
+        let _test_gil = crate::test_gil();
         use crate::recorder::Trace;
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
@@ -2554,6 +2615,7 @@ mod tests {
 
     #[test]
     fn test_recorder_get_trace_for_tree_loop() {
+        let _test_gil = crate::test_gil();
         use crate::recorder::Trace;
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
@@ -2854,8 +2916,8 @@ impl TraceCtx {
         framestack: &mut [crate::pyjitpl::MIFrame],
         after_residual_call: bool,
     ) -> i32 {
-        let op_live = self.metainterp_sd.op_live as u8;
-        let liveness = self.metainterp_sd.liveness_info.snapshot_arc();
+        let op_live = self.metainterp_sd.op_live() as u8;
+        let liveness = self.metainterp_sd.liveness_info().snapshot_arc();
         let recorder = &mut self.recorder;
         let vable = self.virtualizable_boxes.as_deref().unwrap_or(&[]);
         let vref = self.virtualref_boxes.as_slice();
@@ -5819,6 +5881,7 @@ mod history_record_tests {
     /// back, with no `GUARD_VALUE` and so no resume snapshot behind one.
     #[test]
     fn promoting_an_already_constant_box_records_no_guard() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, _) = make_ctx_with_mixed_inputs();
         let before = ctx.num_guards();
 
@@ -5836,6 +5899,7 @@ mod history_record_tests {
     /// the promoted constant back.
     #[test]
     fn promoting_a_non_constant_box_records_the_guard() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         let before = ctx.num_guards();
         assert_eq!(ctx.promote_int(args[2], 7), OpRef::const_int(7));
@@ -5844,6 +5908,7 @@ mod history_record_tests {
 
     #[test]
     fn call_may_force_typed_preserves_mixed_arg_types() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         let _ = ctx.call_may_force_ref_typed(
             dummy_call_target as *const (),
@@ -5858,6 +5923,7 @@ mod history_record_tests {
 
     #[test]
     fn call_void_infers_mixed_arg_types_from_boxes() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         ctx.call_void(dummy_call_target as *const (), &args);
         let (arg_types, opcode) = take_single_call_descr(ctx, &args);
@@ -5867,6 +5933,7 @@ mod history_record_tests {
 
     #[test]
     fn call_ref_infers_mixed_arg_types_from_boxes() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         let _ = ctx.call_ref(dummy_call_target as *const (), &args);
         let (arg_types, opcode) = take_single_call_descr(ctx, &args);
@@ -5876,6 +5943,7 @@ mod history_record_tests {
 
     #[test]
     fn call_release_gil_typed_preserves_mixed_arg_types() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         let _ = ctx.call_release_gil_float_typed(
             dummy_call_target as *const (),
@@ -5889,6 +5957,7 @@ mod history_record_tests {
 
     #[test]
     fn call_loopinvariant_typed_preserves_mixed_arg_types() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         let _ = ctx.call_loopinvariant_int_typed(
             dummy_call_target as *const (),
@@ -5902,6 +5971,7 @@ mod history_record_tests {
 
     #[test]
     fn call_assembler_typed_preserves_mixed_arg_types_and_target_token() {
+        let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
         let mut token = JitCellToken::new(777);
         token.virtualizable_arg_index = std::cell::Cell::new(Some(1));
@@ -5931,6 +6001,7 @@ mod history_record_tests {
 
     #[test]
     fn call_assembler_red_only_ref_emits_red_args_descr() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
         let frame = OpRef::input_arg_ref(0);
         ctx.set_driver_descriptor(std::sync::Arc::new(
@@ -5968,6 +6039,7 @@ mod history_record_tests {
     /// `lookup_opref_concrete` empty.
     #[test]
     fn cond_call_value_int_result_box_carries_executed_value_for_later_op() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test_types(&[Type::Int]);
         let value_box = OpRef::input_arg_int(0);
         let executed = 41i64;
@@ -6002,6 +6074,7 @@ mod history_record_tests {
 
     #[test]
     fn snapshot_captured_after_a_decode_is_visible() {
+        let _test_gil = crate::test_gil();
         let mut ctx = TraceCtx::for_test(1);
         let sd = ctx.metainterp_sd.clone();
         ctx.recorder.attach_byte_buffer(sd);

@@ -195,6 +195,7 @@ fn census(ops: &[OpCode], want: OpCode) -> usize {
 /// census over wrong code grades the wrong thing.
 #[test]
 fn both_machines_agree_warm_and_cold() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cold = dispatch_declared(&PROGRAM, u32::MAX, declared_chain(), TICKS);
     let warm = dispatch_declared(&PROGRAM, 8, declared_chain(), TICKS);
     assert_eq!(cold, declared_expected(), "the cold arm states the answer");
@@ -211,6 +212,7 @@ fn both_machines_agree_warm_and_cold() {
 
 #[test]
 fn a_declared_ref_field_folds_where_an_undeclared_one_reloads() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = dispatch_plain(&PROGRAM, 8, plain_chain(), TICKS);
     assert!(
         PLAIN_COMPILES.load(Ordering::Relaxed) > 0,
@@ -250,6 +252,7 @@ fn a_declared_ref_field_folds_where_an_undeclared_one_reloads() {
 /// body away.
 #[test]
 fn the_undeclared_mutable_field_still_stores() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = dispatch_declared(&PROGRAM, 8, declared_chain(), TICKS);
     let declared = DECLARED_COMPILED.lock().clone();
     assert!(

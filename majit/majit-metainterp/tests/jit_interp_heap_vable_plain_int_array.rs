@@ -113,6 +113,7 @@ fn heap_vable_cells_sum(program: &Bytecode, threshold: u32, frame: usize, n: i64
 /// Int scalars, then ptr then len for `cells`, then the heap virtualizable.
 #[test]
 fn heap_vable_live_index_sits_past_the_plain_int_array() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut frame = Frame { token: 0, acc: 0 };
     let frame_ptr = &mut frame as *mut Frame as usize;
     let mut state = HeapVableAndCells {
@@ -166,6 +167,7 @@ fn heap_vable_live_index_sits_past_the_plain_int_array() {
 /// (`cpu.sizeof` → `get_size_descr`).
 #[test]
 fn generated_heap_vable_info_interns_parent_size_descr_in_gc_cache() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let first = <HeapVableAndCells as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("virtualizable_fields builds a vinfo");
     let second = <HeapVableAndCells as majit_metainterp::JitState>::__build_virtualizable_info()
@@ -190,6 +192,7 @@ fn generated_heap_vable_info_interns_parent_size_descr_in_gc_cache() {
 
 #[test]
 fn heap_vable_beside_plain_int_array_compiles_and_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut cold_frame = Frame { token: 0, acc: 0 };
     let cold = heap_vable_cells_sum(
         &PROGRAM,

@@ -384,6 +384,8 @@ mod tests {
 
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use std::sync::atomic::Ordering;
 
         const N: i64 = 1001;
@@ -459,6 +461,8 @@ mod tests {
 
     #[test]
     fn trip_count_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [1001i64, 1002] {
             let src = format!("0 {n} {{ #1 1 ADD ->#1 #2 1 SUB ->#2 #2 }} #1");
             let words: Vec<&str> = src.split_whitespace().collect();
@@ -476,6 +480,8 @@ mod tests {
 
     #[test]
     fn jit_fibonacci_single() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "#3 1 SUB ->#3 { #2 #1 #2 ADD ->#2 ->#1 #3 1 SUB ->#3 #3 } #1"
             .split_whitespace()
             .collect();
@@ -487,6 +493,8 @@ mod tests {
 
     #[test]
     fn jit_fibonacci_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog_str = "#3 1 SUB ->#3 { #2 #1 #2 ADD ->#2 ->#1 #3 1 SUB ->#3 #3 } #1";
         let prog: Vec<&str> = prog_str.split_whitespace().collect();
 
@@ -509,6 +517,8 @@ mod tests {
 
     #[test]
     fn jit_countdown() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "{ #1 #1 1 SUB ->#1 #1 }".split_whitespace().collect();
         let mut jit = JitTiny3Interp::new();
         let mut args = vec![5i64];
@@ -518,6 +528,8 @@ mod tests {
 
     #[test]
     fn jit_float_arithmetic() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "{ #1 0.5 MUL ->#1 #2 1 SUB ->#2 #2 }"
             .split_whitespace()
             .collect();
@@ -535,6 +547,8 @@ mod tests {
 
     #[test]
     fn jit_mixed_int_float() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog: Vec<&str> = "{ #1 #2 ADD ->#1 #3 1 SUB ->#3 #3 }"
             .split_whitespace()
             .collect();

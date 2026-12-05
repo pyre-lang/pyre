@@ -2629,6 +2629,7 @@ mod bridge_seed_tests {
 
     #[test]
     fn seed_bridge_shadow_concrete_skips_a_ref_with_no_box() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut shadow = CalleeLocalsShadow::default();
         let copied = Value::Ref(majit_ir::GcRef(pyre_object::w_none() as usize));
         seed_bridge_shadow_concrete(&mut shadow, 4, 0, OpRef::NONE, copied, 0).unwrap();
@@ -2673,6 +2674,7 @@ mod bridge_seed_tests {
 
     #[test]
     fn seed_bridge_shadow_concrete_declines_some_opref_with_void() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut shadow = CalleeLocalsShadow::default();
         let boxed = OpRef::input_arg_ref(0);
         assert_eq!(
@@ -2688,6 +2690,7 @@ mod bridge_seed_tests {
 
     #[test]
     fn seed_bridge_shadow_concrete_declines_some_opref_with_no_concrete() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut shadow = CalleeLocalsShadow::default();
         let boxed = OpRef::input_arg_ref(0);
         assert_eq!(
@@ -2710,6 +2713,7 @@ mod bridge_seed_tests {
 
     #[test]
     fn seed_bridge_shadow_concrete_none_void_stays_absent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut shadow = CalleeLocalsShadow::default();
         assert_eq!(
             seed_bridge_shadow_concrete(&mut shadow, 4, 0, OpRef::NONE, Value::Void, 0),
@@ -2724,6 +2728,7 @@ mod bridge_seed_tests {
     /// copy. `resume.py consume_boxes` never installs a box without a value.
     #[test]
     fn reconstruct_recipe_no_concrete_box_is_declined_by_bridge_seed() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
         let opref = OpRef::input_arg_ref(0);
         let captured = Value::Ref(majit_ir::GcRef(0x5c100));

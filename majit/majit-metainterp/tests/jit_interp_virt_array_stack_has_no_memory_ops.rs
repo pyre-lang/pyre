@@ -177,6 +177,7 @@ stack_machine!(
 /// The machine computes the same answer warm and cold.
 #[test]
 fn a_vable_stack_machine_interprets_its_program() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = balanced_program();
     assert_eq!(eight_slots::mainloop(&program, 5, u32::MAX), 15, "cold");
     assert_eq!(eight_slots::mainloop(&program, 200, 3), 600, "warm");
@@ -190,6 +191,7 @@ fn a_vable_stack_machine_interprets_its_program() {
 /// must be non-trivial in both arms.
 #[test]
 fn a_vable_stack_indexed_by_a_runtime_depth_lowers_to_no_memory_ops() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = balanced_program();
     assert_eq!(eight_slots::mainloop(&program, 400, 3), 1200);
     assert!(
@@ -223,6 +225,7 @@ fn a_vable_stack_indexed_by_a_runtime_depth_lowers_to_no_memory_ops() {
 /// The declared length drives the virtualizable's box count, not the loop.
 #[test]
 fn the_compiled_loop_does_not_grow_with_the_declared_array_length() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = balanced_program();
     assert_eq!(eight_slots::mainloop(&program, 400, 3), 1200);
     assert_eq!(five_hundred_slots::mainloop(&program, 400, 3), 1200);

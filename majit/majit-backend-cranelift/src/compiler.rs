@@ -1982,17 +1982,17 @@ fn write_barrier_if_managed(obj: GcRef) {
     });
 }
 
-thread_local! {
-    /// Per-thread caller->callee result-kind expectations, keyed by the
-    /// callee's `JitCellToken::identity_key`.
-    static CALL_ASSEMBLER_EXPECTATIONS: RefCell<IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>> =
-        RefCell::new(IndexMap::new());
-    /// Thread-local deadframe storage for call_assembler results.
-    /// Each test thread gets its own isolated registry, preventing
-    /// non-deterministic failures from shared global state.
-    static CALL_ASSEMBLER_DEADFRAMES: RefCell<IndexMap<u64, DeadFrame>> = RefCell::new(IndexMap::new());
-    static NEXT_CALL_ASSEMBLER_DEADFRAME_HANDLE: Cell<u64> = const { Cell::new(1) };
-}
+/// Caller->callee result-kind expectations, keyed by the callee's
+/// `JitCellToken::identity_key`.
+static CALL_ASSEMBLER_EXPECTATIONS: majit_gc::rgil::GilCell<
+    std::cell::LazyCell<RefCell<IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>>>,
+> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| RefCell::new(IndexMap::new())));
+/// Process-global deadframe storage for call_assembler results.
+static CALL_ASSEMBLER_DEADFRAMES: majit_gc::rgil::GilCell<
+    std::cell::LazyCell<RefCell<IndexMap<u64, DeadFrame>>>,
+> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| RefCell::new(IndexMap::new())));
+static NEXT_CALL_ASSEMBLER_DEADFRAME_HANDLE: majit_gc::rgil::GilCell<Cell<u64>> =
+    majit_gc::rgil::GilCell::new(Cell::new(1));
 
 const CALL_ASSEMBLER_OUTCOME_FINISH: i64 = 0;
 const CALL_ASSEMBLER_OUTCOME_DEADFRAME: i64 = 1;
@@ -2128,12 +2128,12 @@ pub type MaterializeStrCallFn = fn(
     args_r: &[i64],
 ) -> i64;
 
-thread_local! {
-    static MATERIALIZE_STR_PLAIN_FN: std::cell::Cell<Option<MaterializeStrPlainFn>> =
-        const { std::cell::Cell::new(None) };
-    static MATERIALIZE_STR_CALL_FN: std::cell::Cell<Option<MaterializeStrCallFn>> =
-        const { std::cell::Cell::new(None) };
-}
+static MATERIALIZE_STR_PLAIN_FN: majit_gc::rgil::GilCell<
+    std::cell::Cell<Option<MaterializeStrPlainFn>>,
+> = majit_gc::rgil::GilCell::new(std::cell::Cell::new(None));
+static MATERIALIZE_STR_CALL_FN: majit_gc::rgil::GilCell<
+    std::cell::Cell<Option<MaterializeStrCallFn>>,
+> = majit_gc::rgil::GilCell::new(std::cell::Cell::new(None));
 
 /// Register the VStrPlain/VUniPlain materialization callback.
 /// Called from pyre-jit init.
@@ -2242,19 +2242,14 @@ enum CallAssemblerCallerId {
 fn with_call_assembler_expectations<R>(
     f: impl FnOnce(&mut IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>) -> R,
 ) -> R {
-    CALL_ASSEMBLER_EXPECTATIONS
-        .try_with(|r| f(&mut r.borrow_mut()))
-        .expect("CALL_ASSEMBLER_EXPECTATIONS TLS not available")
+    CALL_ASSEMBLER_EXPECTATIONS.with(|r| f(&mut r.borrow_mut()))
 }
 
-/// Drop-path variant: `CompiledLoopToken::free_loop_and_bridges` can run
-/// during thread shutdown, after Rust has destroyed the `RefCell`
-/// thread_local (see `std::thread::LocalKey::try_with`). Since the drop
-/// path is discarding state anyway, silently no-op when TLS is gone.
+/// Drop-path variant used by `CompiledLoopToken::free_loop_and_bridges`.
 fn try_call_assembler_expectations_drop(
     f: impl FnOnce(&mut IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>),
 ) {
-    let _ = CALL_ASSEMBLER_EXPECTATIONS.try_with(|r| f(&mut r.borrow_mut()));
+    CALL_ASSEMBLER_EXPECTATIONS.with(|r| f(&mut r.borrow_mut()));
 }
 
 fn call_assembler_result_kind_name(kind: u64) -> &'static str {
@@ -3061,31 +3056,39 @@ fn execute_registered_loop_target(target: &RegisteredLoopTarget, inputs: &[i64])
     } // end loop
 }
 
-/// RPython assembler_call_helper parity: handle guard failure from
-/// direct call_assembler path. Checks for bridge first, falls back
-/// to force_fn. Called from codegen's direct non-finish block.
-///
-/// This avoids the full shim → execute_registered_loop_target overhead
-/// while still supporting bridge dispatch.
-/// RPython assembler_call_helper parity: handle guard failure from
-/// assembler.py:1122-1128 _call_header_shadowstack — inline Cranelift IR.
-///
-/// Emits 5 inline instructions matching RPython's x86 sequence:
-///   MOV ebx, [root_stack_top_addr]     // load top pointer
-///   MOV [ebx], 1                       // is_minor marker
-///   MOV [ebx + WORD], ebp              // jf_ptr
-///   ADD ebx, 2*WORD                    // advance
-///   MOV [root_stack_top_addr], ebx     // store new top
+/// Resolve the current invocation's root-stack field from the compiled-body
+/// `threadlocal_addr` argument, following the nursery cursor (design §3.3).
+fn emit_root_stack_top_addr(builder: &mut FunctionBuilder) -> CValue {
+    let entry = builder
+        .func
+        .layout
+        .entry_block()
+        .expect("compiled entry block");
+    // PreserveAll conditional-call stubs receive (callee, threadlocal_addr,
+    // args...), while compiled bodies receive (jitframe, dispatch_key,
+    // threadlocal_addr, ...). Neither ABI embeds the compiling thread's TLS.
+    let tl_arg =
+        if builder.func.signature.call_conv == cranelift_codegen::isa::CallConv::PreserveAll {
+            1
+        } else {
+            2
+        };
+    let base = builder.block_params(entry)[tl_arg];
+    builder.ins().iadd_imm_s(
+        base,
+        majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i64,
+    )
+}
+
+/// assembler.py `_call_header_shadowstack`: push the minor marker and frame,
+/// then advance the top word in this invocation's thread container.
 fn emit_call_header_shadowstack(
     builder: &mut FunctionBuilder,
     ptr_type: cranelift_codegen::ir::Type,
     jf_ptr: CValue,
 ) {
     let word = std::mem::size_of::<usize>() as i64;
-    let rst_addr_val = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr_val = emit_root_stack_top_addr(builder);
     // MOV ebx, [root_stack_top_addr]
     let rst = builder
         .ins()
@@ -3121,10 +3124,7 @@ fn emit_call_footer_shadowstack(
     ptr_type: cranelift_codegen::ir::Type,
 ) {
     let word = std::mem::size_of::<usize>() as i64;
-    let rst_addr_val = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr_val = emit_root_stack_top_addr(builder);
     let rst = builder
         .ins()
         .load(ptr_type, MemFlagsData::trusted(), rst_addr_val, 0);
@@ -3226,10 +3226,7 @@ fn emit_shadowstack_retarget(
     jf_ptr: CValue,
 ) {
     let word = std::mem::size_of::<usize>() as i32;
-    let rst_addr_val = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr_val = emit_root_stack_top_addr(builder);
     let rst = builder
         .ins()
         .load(ptr_type, MemFlagsData::trusted(), rst_addr_val, 0);
@@ -4942,6 +4939,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn last_usage_table_matches_arg_and_failarg_walk() {
+        let _test_gil = crate::test_gil();
         let (i0, b0) = ia(Type::Int, 0);
         let (i1, b1) = ia(Type::Int, 1);
         let cmp = mk_rc(OpCode::IntLt, &[b0.clone(), b1.clone()], 2);
@@ -4984,6 +4982,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn jump_args_count_in_last_usage_only() {
+        let _test_gil = crate::test_gil();
         let (i0, b0) = ia(Type::Int, 0);
         let add = mk_rc(OpCode::IntAdd, &[b0.clone(), b0.clone()], 1);
         let add_box = Operand::from_bound_op(&add);
@@ -5003,6 +5002,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn guard_not_forced_failargs_extend_last_usage_past_call() {
+        let _test_gil = crate::test_gil();
         let (i0, b0) = ia(Type::Ref, 0);
         let call = mk_rc(OpCode::CallAssemblerR, &[b0.clone()], 1);
         let gnf = mk_rc(OpCode::GuardNotForced, &[], 2);
@@ -5015,6 +5015,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn unused_inputarg_last_usage_is_none() {
+        let _test_gil = crate::test_gil();
         let (unused, unused_box) = ia(Type::Int, 0);
         let (used, used_box) = ia(Type::Int, 1);
         let finish = mk_rc(OpCode::Finish, &[used_box.clone()], 0);
@@ -5027,6 +5028,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn used_box_last_usage_matches_forward_scan_oracle() {
+        let _test_gil = crate::test_gil();
         let (i0, b0) = ia(Type::Int, 0);
         let (i1, b1) = ia(Type::Int, 1);
         let add = mk_rc(OpCode::IntAdd, &[b0.clone(), b1.clone()], 2);
@@ -5044,6 +5046,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn unused_pure_op_has_no_lifetime() {
+        let _test_gil = crate::test_gil();
         let (i0, b0) = ia(Type::Int, 0);
         let add = mk_rc(OpCode::IntAdd, &[b0.clone(), b0.clone()], 1);
         let add_box = Operand::from_bound_op(&add);
@@ -5082,6 +5085,7 @@ mod longevity_last_usage_tests {
 
     #[test]
     fn unused_pure_intadd_is_absent_from_clif() {
+        let _test_gil = crate::test_gil();
         use majit_backend::Backend;
         use majit_ir::Const;
 
@@ -5096,12 +5100,12 @@ mod longevity_last_usage_tests {
         let finish = mk_rc(OpCode::Finish, &[b0.clone()], 2);
         let unused_ops = [unused_add, finish];
         let unused_inputs = [i0];
-        let mut unused_backend = CraneliftBackend::new();
+        let unused_backend = CraneliftBackend::new();
         let unused_token = JitCellToken::new(1_500_801);
         unused_backend
             .compile_loop(&unused_inputs, &unused_ops, &unused_token)
             .expect("unused IntAdd compiles");
-        let unused_clif = unused_backend.last_body_clif.clone();
+        let unused_clif = unused_backend.last_body_clif();
         assert!(
             !clif_has_imm(&unused_clif, K0) && !clif_has_imm(&unused_clif, K1),
             "unused IntAdd immediates must not appear in CLIF:\n{unused_clif}"
@@ -5116,12 +5120,12 @@ mod longevity_last_usage_tests {
         let used_ops = [used_add, used_finish];
         let used_inputs = [i1];
         let _ = b1;
-        let mut used_backend = CraneliftBackend::new();
+        let used_backend = CraneliftBackend::new();
         let used_token = JitCellToken::new(1_500_802);
         used_backend
             .compile_loop(&used_inputs, &used_ops, &used_token)
             .expect("used IntAdd compiles");
-        let used_clif = used_backend.last_body_clif.clone();
+        let used_clif = used_backend.last_body_clif();
         assert!(
             clif_has_imm(&used_clif, K0) && clif_has_imm(&used_clif, K1),
             "used IntAdd immediates must appear in CLIF:\n{used_clif}"
@@ -7149,10 +7153,7 @@ fn emit_load_frame_from_shadow_stack(
 ) -> CValue {
     let word = std::mem::size_of::<usize>() as i32;
     // MOV ecx, [rootstacktop]
-    let rst_addr = builder.ins().iconst(
-        ptr_type,
-        majit_gc::shadow_stack::get_root_stack_top_addr() as i64,
-    );
+    let rst_addr = emit_root_stack_top_addr(builder);
     let rst = builder
         .ins()
         .load(ptr_type, MemFlagsData::trusted(), rst_addr, 0);
@@ -7757,7 +7758,7 @@ fn emit_cond_call_slowpath_call(
     per_call_gcmap: i64,
     stub_addr: usize,
 ) -> CValue {
-    let mut stub_args: Vec<CValue> = Vec::with_capacity(1 + arg_refs.len());
+    let mut stub_args: Vec<CValue> = Vec::with_capacity(2 + arg_refs.len());
     let func_ptr_raw = resolve_opref(builder, opref_vars, func_ref);
     let func_ptr = if ptr_type != cl_types::I64 {
         builder.ins().ireduce(ptr_type, func_ptr_raw)
@@ -7765,6 +7766,12 @@ fn emit_cond_call_slowpath_call(
         func_ptr_raw
     };
     stub_args.push(func_ptr);
+    let entry = builder
+        .func
+        .layout
+        .entry_block()
+        .expect("compiled entry block");
+    stub_args.push(builder.block_params(entry)[2]);
     for &arg_ref in arg_refs {
         let raw = resolve_opref(builder, opref_vars, arg_ref);
         stub_args.push(coerce_ty(builder, raw, cl_types::I64));
@@ -7783,6 +7790,7 @@ fn emit_cond_call_slowpath_call(
     emit_push_gcmap(builder, jf_ptr, per_call_gcmap);
 
     let mut stub_sig = Signature::new(cranelift_codegen::isa::CallConv::PreserveAll);
+    stub_sig.params.push(AbiParam::new(ptr_type));
     stub_sig.params.push(AbiParam::new(ptr_type));
     for _ in arg_refs {
         stub_sig.params.push(AbiParam::new(cl_types::I64));
@@ -10979,6 +10987,7 @@ fn run_compiled_code_inner(
     // llmodel.py:323: ll_frame = func(ll_frame, ll_threadlocal_addr)
     // The `trace_N_entry` wrapper also takes `dispatch_key` (the entry
     // `br_table` LABEL selector); 0 enters the preamble.
+    majit_gc::shadow_stack::get_root_stack_top_addr();
     let threadlocal_addr = majit_rlib::rthread::threadlocalref_addr() as usize;
     let func: unsafe extern "C" fn(*mut i64, i32, usize) -> *mut i64 =
         unsafe { std::mem::transmute(code_ptr) };
@@ -11244,6 +11253,11 @@ fn resolve_fail_arg_types(
 // CraneliftBackend
 
 pub struct CraneliftBackend {
+    cpu_tracker: Arc<majit_backend::CpuTotalTracker>,
+    inner: majit_gc::rgil::GilCell<CraneliftMut>,
+}
+
+struct CraneliftMut {
     /// `rpython/jit/backend/model.py __init__ self.tracker =
     /// CPUTotalTracker()` parity — per-instance `cpu.tracker`
     /// exposed via [`Backend::cpu_tracker`].  See the DynasmBackend
@@ -11329,6 +11343,140 @@ impl Default for CraneliftBackend {
 }
 
 impl CraneliftBackend {
+    pub fn new() -> Self {
+        let inner = CraneliftMut::new();
+        CraneliftBackend {
+            cpu_tracker: Arc::clone(&inner.cpu_tracker),
+            inner: majit_gc::rgil::GilCell::new(inner),
+        }
+    }
+
+    pub fn with_gc_allocator(gc: Box<dyn GcAllocator>) -> Self {
+        let backend = Self::new();
+        backend.set_gc_allocator(gc);
+        backend
+    }
+
+    pub fn set_callinfocollection(&self, cic: Option<Arc<majit_ir::CallInfoCollection>>) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &mut *self.inner.get() }.set_callinfocollection(cic);
+    }
+
+    pub fn set_vtable_offset(&self, offset: Option<usize>) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &mut *self.inner.get() }.set_vtable_offset(offset);
+    }
+
+    pub fn set_gc_allocator(&self, gc: Box<dyn GcAllocator>) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &mut *self.inner.get() }.set_gc_allocator(gc);
+    }
+
+    pub fn set_new_via_gc(&self, enabled: bool) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &mut *self.inner.get() }.set_new_via_gc(enabled);
+    }
+
+    #[cfg(test)]
+    pub fn set_skip_gc_rewrite(&self, value: bool) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.inner.get()).skip_gc_rewrite = value;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_after_pending_trampolines(&self, value: bool) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe {
+            (*self.inner.get()).fail_after_pending_trampolines = value;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn last_body_clif(&self) -> String {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { (*self.inner.get()).last_body_clif.clone() }
+    }
+
+    #[cfg(test)]
+    pub fn last_body_vcode(&self) -> String {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { (*self.inner.get()).last_body_vcode.clone() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_handle(&self) -> CpuDescrHandle {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &*self.inner.get() }.cpu_handle()
+    }
+
+    #[cfg(test)]
+    fn publish_merged_entry(
+        &self,
+        token: &JitCellToken,
+        code_ptr: usize,
+        body_ptr: usize,
+        frame_depth: usize,
+        keepalive: Arc<MergedGeneration>,
+        label_targets: &[(DescrRef, u32)],
+        members: &[Arc<JitCellToken>],
+        family_entry: &LoopTargetEntry,
+    ) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &*self.inner.get() }.publish_merged_entry(
+            token,
+            code_ptr,
+            body_ptr,
+            frame_depth,
+            keepalive,
+            label_targets,
+            members,
+            family_entry,
+        )
+    }
+
+    fn execute_bridge(
+        bridge: &BridgeData,
+        parent_outputs: &[i64],
+        attachments: &'static CpuDescrAttachments,
+    ) -> DeadFrame {
+        CraneliftMut::execute_bridge(bridge, parent_outputs, attachments)
+    }
+
+    /// Collector and diag entries keep the layered `execute_token` path.
+    #[cold]
+    #[inline(never)]
+    fn execute_token_done_ref_raw_general_host(
+        &self,
+        token: &JitCellToken,
+        args: &[i64],
+    ) -> Result<usize, DeadFrame> {
+        let kinds = token.inputarg_types();
+        let n = args.len();
+        let mut stack = [Value::Void; 8];
+        if n <= stack.len() {
+            for (i, slot) in stack[..n].iter_mut().enumerate() {
+                let kind = kinds.get(i).copied().unwrap_or(Type::Int);
+                *slot = majit_backend::value_from_unspecialized_word(args[i], kind);
+            }
+            return <Self as majit_backend::Backend>::execute_token_done_ref(
+                self,
+                token,
+                &stack[..n],
+            );
+        }
+        let values: Vec<Value> = (0..n)
+            .map(|i| {
+                let kind = kinds.get(i).copied().unwrap_or(Type::Int);
+                majit_backend::value_from_unspecialized_word(args[i], kind)
+            })
+            .collect();
+        <Self as majit_backend::Backend>::execute_token_done_ref(self, token, &values)
+    }
+}
+
+impl CraneliftMut {
     /// llmodel.py read_int_at_mem(gcref, ofs, size, sign).
     ///
     /// TODO: RPython's `llop.raw_load(STYPE, gcref, ofs)`
@@ -11508,7 +11656,7 @@ impl CraneliftBackend {
         let func_ctx = FunctionBuilderContext::new();
         let clif_ctx = Context::new();
 
-        CraneliftBackend {
+        CraneliftMut {
             cpu_tracker: Arc::new(majit_backend::CpuTotalTracker::default()),
             asm_memory_handle,
             failure_recovery: [None, None],
@@ -11625,12 +11773,6 @@ impl CraneliftBackend {
         Arc::clone(&self.descr_attachments)
     }
 
-    pub fn with_gc_allocator(gc: Box<dyn GcAllocator>) -> Self {
-        let mut backend = Self::new();
-        backend.set_gc_allocator(gc);
-        backend
-    }
-
     pub fn set_gc_allocator(&mut self, gc: Box<dyn GcAllocator>) {
         self.jitframe_facts = install_gc_box(gc);
     }
@@ -11642,7 +11784,7 @@ impl CraneliftBackend {
 
     // `set_next_trace_id`, `set_next_header_pc` are provided via the
     // `Backend` trait impl below so `compile_tmp_callback` and other
-    // backend-agnostic consumers can reach them through `&mut dyn Backend`.
+    // backend-agnostic consumers can reach them through `&dyn Backend`.
 
     /// Built unconditionally, for the reasons spelled out on the dynasm
     /// backend's `gc_rewriter`: `x86/regalloc.py:187` calls
@@ -12146,6 +12288,7 @@ impl CraneliftBackend {
         let call_conv = frontend_config.default_call_conv;
         let mut sig = Signature::new(cranelift_codegen::isa::CallConv::PreserveAll);
         sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(ptr_type));
         for _ in 0..nargs {
             sig.params.push(AbiParam::new(cl_types::I64));
         }
@@ -12167,7 +12310,7 @@ impl CraneliftBackend {
             builder.seal_block(block);
             let params = builder.block_params(block).to_vec();
             let func_ptr = params[0];
-            let call_args = &params[1..];
+            let call_args = &params[2..];
             let mut callee_sig = Signature::new(call_conv);
             for _ in 0..nargs {
                 callee_sig.params.push(AbiParam::new(cl_types::I64));
@@ -20280,7 +20423,7 @@ impl CraneliftBackend {
     }
 }
 
-impl Drop for CraneliftBackend {
+impl Drop for CraneliftMut {
     fn drop(&mut self) {
         // `model.py CompiledLoopToken.__del__` calls
         // `cpu.free_loop_and_bridges(self)` for that token. There is no
@@ -21486,7 +21629,7 @@ fn publish_family_loop_target(descr: &DescrRef, family: &LoopTargetEntry) {
     );
 }
 
-impl CraneliftBackend {
+impl CraneliftMut {
     /// Point `token` and every family member at an already-compiled function.
     ///
     /// `token` is the anchor. `members` are the other loops whose LABELs were
@@ -21718,8 +21861,7 @@ impl CraneliftBackend {
     /// `compile.py make_and_attach_done_descrs` attaches that singleton
     /// before any compiled code runs, so the exit is one compare.
     #[inline(always)]
-    fn finish_is_done_ref(&self, descr_raw: usize) -> bool {
-        let cached = self.done_ref_cell.load(Ordering::Acquire);
+    fn finish_is_done_ref_cell(cached: usize, descr_raw: usize) -> bool {
         descr_raw != 0 && descr_raw == cached
     }
 
@@ -21732,7 +21874,7 @@ impl CraneliftBackend {
     /// Key 0 is the peeled preamble.
     #[inline(always)]
     fn run_done_raw_entry(
-        &self,
+        facts: JitframeDescrFacts,
         token: &JitCellToken,
         compiled: &CompiledLoop,
         args: &[i64],
@@ -21747,13 +21889,13 @@ impl CraneliftBackend {
         let fi_depth = clt_frame_depth(token);
         let own = compiled.max_output_slots.max(args.len()).max(1) + compiled.num_ref_roots;
         let num_slots = fi_depth.max(own);
-        let facts = self.jitframe_facts;
         let jf_ptr = unsafe { prepare_done_raw_entry_frame(token, args, 0, num_slots, facts) };
         let code_ptr = compiled.entry_code_ptr.load(Ordering::Acquire) as *const u8;
         let func: unsafe extern "C" fn(*mut i64, i32, usize) -> *mut i64 =
             unsafe { std::mem::transmute(code_ptr) };
         // Raw entry does not set the runtime JIT flag; rlib/jit.py `_we_are_jitted` is 0 in residual helpers.
         // `llmodel.py` `make_execute_token`: `llop.threadlocalref_addr`.
+        majit_gc::shadow_stack::get_root_stack_top_addr();
         let threadlocal_addr = majit_rlib::rthread::threadlocalref_addr() as usize;
         let returned = unsafe { func(jf_ptr as *mut i64, 0, threadlocal_addr) as *mut JitFrame };
         // Host frames keep the descr load on the pointer the run returned
@@ -21778,8 +21920,8 @@ impl CraneliftBackend {
     /// still answers `Ok` for `DoneWithThisFrameDescrRef`.
     #[cold]
     #[inline(never)]
-    fn continue_raw_done_ref_exit(
-        &self,
+    fn continue_raw_done_ref_exit_with_facts(
+        facts: JitframeDescrFacts,
         compiled: &CompiledLoop,
         head: *mut JitFrame,
         tip: *mut JitFrame,
@@ -21790,7 +21932,7 @@ impl CraneliftBackend {
         // forwarding stub (`rooted_call_assembler_frame`), so its descr
         // is read from `JitFrame::resolve`.
         let resolved = jitframe_resolve(tip as *mut i64);
-        let gc_object = self.jitframe_facts.is_gc_object;
+        let gc_object = facts.is_gc_object;
         let descr_ptr = if gc_object { resolved } else { tip as *mut i64 };
         let descr_raw =
             unsafe { majit_backend::llmodel::get_latest_descr(descr_ptr as *const JitFrame) };
@@ -21830,52 +21972,27 @@ impl CraneliftBackend {
             }
         }
     }
-
-    /// Collector and diag entries keep the layered `execute_token` path.
-    #[cold]
-    #[inline(never)]
-    fn execute_token_done_ref_raw_general(
-        &self,
-        token: &JitCellToken,
-        args: &[i64],
-    ) -> Result<usize, DeadFrame> {
-        let kinds = token.inputarg_types();
-        let n = args.len();
-        let mut stack = [Value::Void; 8];
-        if n <= stack.len() {
-            for (i, slot) in stack[..n].iter_mut().enumerate() {
-                let kind = kinds.get(i).copied().unwrap_or(Type::Int);
-                *slot = majit_backend::value_from_unspecialized_word(args[i], kind);
-            }
-            return <Self as majit_backend::Backend>::execute_token_done_ref(
-                self,
-                token,
-                &stack[..n],
-            );
-        }
-        let values: Vec<Value> = (0..n)
-            .map(|i| {
-                let kind = kinds.get(i).copied().unwrap_or(Type::Int);
-                majit_backend::value_from_unspecialized_word(args[i], kind)
-            })
-            .collect();
-        <Self as majit_backend::Backend>::execute_token_done_ref(self, token, &values)
-    }
 }
 
 // Backend trait implementation
 
 impl majit_backend::Backend for CraneliftBackend {
     fn vtable_offset(&self) -> Option<usize> {
-        self.vtable_offset
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
+        inner.vtable_offset
     }
 
     fn w_class_offset(&self) -> Option<usize> {
-        self.w_class_offset
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
+        inner.w_class_offset
     }
 
-    fn set_w_class_offset(&mut self, offset: Option<usize>) {
-        self.w_class_offset = offset;
+    fn set_w_class_offset(&self, offset: Option<usize>) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.w_class_offset = offset;
     }
 
     fn backend_name(&self) -> &'static str {
@@ -21901,11 +22018,13 @@ impl majit_backend::Backend for CraneliftBackend {
     }
 
     fn compile_loop(
-        &mut self,
+        &self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         token: &JitCellToken,
     ) -> Result<AsmInfo, BackendError> {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
         // `gctypelayout.py encode_type_shapes_now` closes `type_info_group`
         // at translation. Close before GUARD_IS_OBJECT / GUARD_SUBCLASS
         // lowering reads it. Once frozen this is a query.
@@ -21931,7 +22050,7 @@ impl majit_backend::Backend for CraneliftBackend {
         let merge_source =
             merge_source_eligible(ops).then(|| retained_merge_source(inputargs, ops));
         let mut compiled =
-            self.do_compile(inputargs, ops, Some(flag_ptr), false, None, None, None)?;
+            inner.do_compile(inputargs, ops, Some(flag_ptr), false, None, None, None)?;
         compiled.merge_source = merge_source.and_then(|source| {
             finish_merge_source(source, compiled.trace_id, compiled.gc_table.as_deref())
         });
@@ -21951,9 +22070,9 @@ impl majit_backend::Backend for CraneliftBackend {
             );
             return Err(err);
         }
-        self.register_fail_descrs(token, &compiled.fail_descrs);
+        inner.register_fail_descrs(token, &compiled.fail_descrs);
         if let Some(table) = compiled.gc_table.clone() {
-            self.register_gc_table(token, table);
+            inner.register_gc_table(token, table);
         }
 
         // `compile.py record_loop_or_bridge`: for each ResumeDescr
@@ -22000,46 +22119,70 @@ impl majit_backend::Backend for CraneliftBackend {
         Ok(info)
     }
 
-    fn set_next_trace_id(&mut self, trace_id: u64) {
-        self.next_trace_id = Some(trace_id);
+    fn set_next_trace_id(&self, trace_id: u64) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.next_trace_id = Some(trace_id);
     }
 
-    fn set_next_header_pc(&mut self, header_pc: u64) {
-        self.next_header_pc = Some(header_pc);
+    fn set_next_header_pc(&self, header_pc: u64) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.next_header_pc = Some(header_pc);
     }
 
-    fn set_next_frame_value_count_fn(&mut self, fvc: Option<fn(i32, i32) -> usize>) {
-        self.next_frame_value_count_fn = fvc;
+    fn set_next_frame_value_count_fn(&self, fvc: Option<fn(i32, i32) -> usize>) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.next_frame_value_count_fn = fvc;
     }
 
-    fn set_done_with_this_frame_descr_void(&mut self, descr: majit_ir::DescrRef) {
-        self.descr_attachments
+    fn set_done_with_this_frame_descr_void(&self, descr: majit_ir::DescrRef) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner
+            .descr_attachments
             .update(|a| a.done_with_this_frame_descr_void = Some(descr));
     }
-    fn set_done_with_this_frame_descr_int(&mut self, descr: majit_ir::DescrRef) {
-        self.descr_attachments
+    fn set_done_with_this_frame_descr_int(&self, descr: majit_ir::DescrRef) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner
+            .descr_attachments
             .update(|a| a.done_with_this_frame_descr_int = Some(descr));
     }
-    fn set_done_with_this_frame_descr_ref(&mut self, descr: majit_ir::DescrRef) {
-        self.descr_attachments
+    fn set_done_with_this_frame_descr_ref(&self, descr: majit_ir::DescrRef) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner
+            .descr_attachments
             .update(|a| a.done_with_this_frame_descr_ref = Some(descr));
-        let ptr = self
+        let ptr = inner
             .descr_attachments
             .read()
             .descr_ptrs()
             .done_with_this_frame_descr_ref;
-        self.done_ref_cell.store(ptr, Ordering::Release);
+        inner.done_ref_cell.store(ptr, Ordering::Release);
     }
-    fn set_done_with_this_frame_descr_float(&mut self, descr: majit_ir::DescrRef) {
-        self.descr_attachments
+    fn set_done_with_this_frame_descr_float(&self, descr: majit_ir::DescrRef) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner
+            .descr_attachments
             .update(|a| a.done_with_this_frame_descr_float = Some(descr));
     }
-    fn set_exit_frame_with_exception_descr_ref(&mut self, descr: majit_ir::DescrRef) {
-        self.descr_attachments
+    fn set_exit_frame_with_exception_descr_ref(&self, descr: majit_ir::DescrRef) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner
+            .descr_attachments
             .update(|a| a.exit_frame_with_exception_descr_ref = Some(descr));
     }
-    fn set_propagate_exception_descr(&mut self, descr: majit_ir::DescrRef) {
-        self.descr_attachments
+    fn set_propagate_exception_descr(&self, descr: majit_ir::DescrRef) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner
+            .descr_attachments
             .update(|a| a.propagate_exception_descr = Some(descr));
     }
 
@@ -22050,12 +22193,14 @@ impl majit_backend::Backend for CraneliftBackend {
     /// `original_token.compiled.fail_descrs` (no source-descr predecessor
     /// scan).
     fn compile_bridge(
-        &mut self,
+        &self,
         fail_descr: &dyn FailDescr,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         original_token: &JitCellToken,
     ) -> Result<AsmInfo, BackendError> {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
         // Same close as `compile_loop`: bridge lowering reads `type_info_group`.
         majit_gc::ensure_type_registry_closed();
         let _writing = majit_backend::AssemblerWriting::enter();
@@ -22092,7 +22237,7 @@ impl majit_backend::Backend for CraneliftBackend {
         let merge_source =
             merge_source_eligible(ops).then(|| retained_merge_source(inputargs, ops));
         let bridge_source_slots = live_bridge_source_slots(fail_descr.rd_locs(), inputargs.len());
-        let compiled = self.do_compile(
+        let compiled = inner.do_compile(
             inputargs,
             ops,
             Some(flag_ptr),
@@ -22141,7 +22286,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // `compile.py record_loop_or_bridge`: bridge descrs
         // are scoped to the original loop's CLT, so the tracer batch
         // lands on `original_token`'s `asmmemmgr_gcreftracers`.
-        self.register_fail_descrs(original_token, &compiled.fail_descrs);
+        inner.register_fail_descrs(original_token, &compiled.fail_descrs);
         // Pin the bridge's `gc_table` on the original loop's CLT (same scope
         // as the bridge's fail descrs, `compile.py:183-186`). The bridge code
         // lives in the global `JITModule` and is also attached to fail descrs
@@ -22149,7 +22294,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // Arc clone — the table outlives every token that can dispatch to the
         // bridge, not only `original_token`.
         if let Some(table) = compiled.gc_table.clone() {
-            self.register_gc_table(original_token, table);
+            inner.register_gc_table(original_token, table);
         }
 
         // Attach the bridge to the original guard's fail descriptor so that
@@ -22216,7 +22361,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // spliced into it, also recompile the loop with every currently
         // attached bridge spliced in. Any refusal or compile error leaves
         // the cell dispatch in place.
-        self.publish_merged_recompile(original_token, fail_descr);
+        inner.publish_merged_recompile(original_token, fail_descr);
 
         Ok(info)
     }
@@ -22227,8 +22372,10 @@ impl majit_backend::Backend for CraneliftBackend {
     /// OS_STR_SLICE / OS_UNI_SLICE func pointers for VStr/VUni
     /// Concat/Slice materialization. Forwards to the inherent
     /// [`CraneliftBackend::set_callinfocollection`].
-    fn set_callinfocollection(&mut self, cic: Option<Arc<majit_ir::CallInfoCollection>>) {
-        CraneliftBackend::set_callinfocollection(self, cic);
+    fn set_callinfocollection(&self, cic: Option<Arc<majit_ir::CallInfoCollection>>) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.set_callinfocollection(cic);
     }
 
     /// The guard's dispatch cell holds the `BridgeData` once a bridge is
@@ -22246,7 +22393,11 @@ impl majit_backend::Backend for CraneliftBackend {
             .expect("compiled data is not CompiledLoop")
             .current();
 
-        Self::execute_with_inputs(compiled, clt_frame_depth(token), FrameInputs::Values(args))
+        CraneliftMut::execute_with_inputs(
+            compiled,
+            clt_frame_depth(token),
+            FrameInputs::Values(args),
+        )
     }
 
     /// `warmstate.py execute_assembler` ref exit. See
@@ -22263,7 +22414,7 @@ impl majit_backend::Backend for CraneliftBackend {
             .downcast_ref::<CompiledLoop>()
             .expect("compiled data is not CompiledLoop")
             .current();
-        Self::execute_with_inputs_at_dispatch_key(
+        CraneliftMut::execute_with_inputs_at_dispatch_key(
             compiled,
             clt_frame_depth(token),
             FrameInputs::Values(args),
@@ -22283,7 +22434,7 @@ impl majit_backend::Backend for CraneliftBackend {
         args: &[i64],
     ) -> Result<usize, DeadFrame> {
         if raw_done_entry_use_general(exec_diag_enabled()) {
-            return self.execute_token_done_ref_raw_general(token, args);
+            return self.execute_token_done_ref_raw_general_host(token, args);
         }
         let compiled = token
             .compiled
@@ -22292,20 +22443,31 @@ impl majit_backend::Backend for CraneliftBackend {
             .downcast_ref::<CompiledLoop>()
             .expect("compiled data is not CompiledLoop")
             .current();
-        let (jf_ptr, tip, _num_slots, descr_raw) = self.run_done_raw_entry(token, compiled, args);
-        if self.finish_is_done_ref(descr_raw) {
+        let facts = {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            unsafe { (*self.inner.get()).jitframe_facts }
+        };
+        let (jf_ptr, tip, _num_slots, descr_raw) =
+            CraneliftMut::run_done_raw_entry(facts, token, compiled, args);
+        if CraneliftMut::finish_is_done_ref_cell(
+            {
+                // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+                unsafe { (*self.inner.get()).done_ref_cell.load(Ordering::Acquire) }
+            },
+            descr_raw,
+        ) {
             // A GC frame was already resolved in `run_done_raw_entry`.
             // Host frames walk `jf_forward` (`jitframe.py` `jitframe_resolve`).
-            let live = if self.jitframe_facts.is_gc_object {
+            let live = if facts.is_gc_object {
                 tip
             } else {
                 unsafe { JitFrame::resolve_forward(tip) }
             };
             let value = done_ref_slot0(live);
-            park_or_free_done_entry_frame(token, jf_ptr, tip, self.jitframe_facts.is_gc_object);
+            park_or_free_done_entry_frame(token, jf_ptr, tip, facts.is_gc_object);
             return Ok(value);
         }
-        self.continue_raw_done_ref_exit(compiled, jf_ptr, tip)
+        CraneliftMut::continue_raw_done_ref_exit_with_facts(facts, compiled, jf_ptr, tip)
     }
 
     fn execute_token_with_dispatch_key(
@@ -22326,7 +22488,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // frame slot, so the values go from the caller's list to the frame in
         // one step. Handing them down as-is keeps that: the unwrapping now
         // happens in `FrameInputs::write_into`, against the frame.
-        expect_deadframe(Self::execute_with_inputs_at_dispatch_key(
+        expect_deadframe(CraneliftMut::execute_with_inputs_at_dispatch_key(
             compiled,
             clt_frame_depth(token),
             FrameInputs::Values(args),
@@ -22348,7 +22510,7 @@ impl majit_backend::Backend for CraneliftBackend {
             .expect("compiled data is not CompiledLoop")
             .current();
 
-        Self::execute_with_inputs(compiled, clt_frame_depth(token), FrameInputs::Ints(args))
+        CraneliftMut::execute_with_inputs(compiled, clt_frame_depth(token), FrameInputs::Ints(args))
     }
 
     fn execute_token_ints_raw(
@@ -22736,7 +22898,7 @@ impl majit_backend::Backend for CraneliftBackend {
         Ok(())
     }
 
-    fn free_loop(&mut self, token: &JitCellToken) {
+    fn free_loop(&self, token: &JitCellToken) {
         if let Some(clt) = token.compiled_loop_token() {
             unregister_call_assembler_target(&clt, token.identity_key());
         }
@@ -22797,6 +22959,8 @@ impl majit_backend::Backend for CraneliftBackend {
     /// llmodel.py bh_new_with_vtable(sizedescr).
     /// gc_malloc(sizedescr) + write vtable at vtable_offset.
     fn bh_new_with_vtable(&self, sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let size = sizedescr.as_size();
         let vtable = sizedescr.get_vtable();
         let type_id = sizedescr.resolve_gc_tid();
@@ -22820,8 +22984,8 @@ impl majit_backend::Backend for CraneliftBackend {
             majit_backend::write_new_with_vtable_header(
                 ptr,
                 vtable,
-                self.vtable_offset,
-                self.w_class_offset,
+                inner.vtable_offset,
+                inner.w_class_offset,
             );
         }
         ptr as i64
@@ -22980,12 +23144,14 @@ impl majit_backend::Backend for CraneliftBackend {
         offset: i64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
-        // llmodel.py: ofs, size, sign = self.unpack_arraydescr_size(descr)
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
+        // llmodel.py: ofs, size, sign = inner.unpack_arraydescr_size(descr)
         // ofs == 0 always for raw lengthless arrays (llmodel.py assert)
         let size = descr.as_itemsize();
         let sign = descr.is_item_signed();
-        // llmodel.py: return self.read_int_at_mem(addr, offset, size, sign)
-        self.read_int_at_mem(addr, offset, size, sign, descr.load_is_acquire())
+        // llmodel.py: return inner.read_int_at_mem(addr, offset, size, sign)
+        inner.read_int_at_mem(addr, offset, size, sign, descr.load_is_acquire())
     }
 
     /// llmodel.py bh_raw_store_i(addr, offset, newvalue, descr).
@@ -22996,11 +23162,13 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: i64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // llmodel.py: ofs, size, _ = self.unpack_arraydescr_size(descr)
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
+        // llmodel.py: ofs, size, _ = inner.unpack_arraydescr_size(descr)
         // ofs == 0 always for raw lengthless arrays (llmodel.py assert)
         let size = descr.as_itemsize();
-        // llmodel.py: self.write_int_at_mem(addr, offset, size, newvalue)
-        self.write_int_at_mem(addr, offset, size, newvalue, false);
+        // llmodel.py: inner.write_int_at_mem(addr, offset, size, newvalue)
+        inner.write_int_at_mem(addr, offset, size, newvalue, false);
     }
 
     /// llmodel.py bh_raw_load_f(addr, offset, descr).
@@ -23010,8 +23178,10 @@ impl majit_backend::Backend for CraneliftBackend {
         offset: i64,
         _descr: &majit_jitcode::jitcode::BhDescr,
     ) -> f64 {
-        // llmodel.py: return self.read_float_at_mem(addr, offset)
-        self.read_float_at_mem(addr, offset)
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
+        // llmodel.py: return inner.read_float_at_mem(addr, offset)
+        inner.read_float_at_mem(addr, offset)
     }
 
     /// llmodel.py bh_raw_store_f(addr, offset, newvalue, descr).
@@ -23022,8 +23192,10 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: f64,
         _descr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // llmodel.py: self.write_float_at_mem(addr, offset, newvalue)
-        self.write_float_at_mem(addr, offset, newvalue);
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
+        // llmodel.py: inner.write_float_at_mem(addr, offset, newvalue)
+        inner.write_float_at_mem(addr, offset, newvalue);
     }
 
     /// llmodel.py bh_getfield_gc_i / bh_getfield_gc_r /
@@ -23050,8 +23222,10 @@ impl majit_backend::Backend for CraneliftBackend {
         struct_ptr: i64,
         fielddescr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let (offset, size, sign) = fielddescr.unpack_fielddescr_size();
-        self.read_int_at_mem(
+        inner.read_int_at_mem(
             struct_ptr,
             offset as i64,
             size,
@@ -23084,8 +23258,10 @@ impl majit_backend::Backend for CraneliftBackend {
         value: i64,
         fielddescr: &majit_jitcode::jitcode::BhDescr,
     ) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let (offset, size, _sign) = fielddescr.unpack_fielddescr_size();
-        self.write_int_at_mem(
+        inner.write_int_at_mem(
             struct_ptr,
             offset as i64,
             size,
@@ -23127,18 +23303,22 @@ impl majit_backend::Backend for CraneliftBackend {
         index: i64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let (base_size, itemsize, sign) = arraydescr.unpack_arraydescr_size();
         let offset = (base_size as i64) + index * (itemsize as i64);
-        self.read_int_at_mem(array_ptr, offset, itemsize, sign, false)
+        inner.read_int_at_mem(array_ptr, offset, itemsize, sign, false)
     }
 
     /// model.py / llmodel.py bh_arraylen_gc.
     /// Read the length word from `arraydescr.lendescr.offset`.
     fn bh_arraylen_gc(&self, array_ptr: i64, arraydescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let ofs = arraydescr
             .array_len_offset()
             .expect("bh_arraylen_gc requires ArrayDescr.lendescr");
-        self.read_int_at_mem(
+        inner.read_int_at_mem(
             array_ptr,
             ofs as i64,
             std::mem::size_of::<usize>(),
@@ -23167,9 +23347,11 @@ impl majit_backend::Backend for CraneliftBackend {
         index: i64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) -> f64 {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let base_size = arraydescr.array_base_size();
         let offset = (base_size as i64) + index * 8;
-        self.read_float_at_mem(array_ptr, offset)
+        inner.read_float_at_mem(array_ptr, offset)
     }
 
     /// llmodel.py bh_setarrayitem_gc_i.
@@ -23180,9 +23362,11 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: i64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let (base_size, itemsize, _sign) = arraydescr.unpack_arraydescr_size();
         let offset = (base_size as i64) + index * (itemsize as i64);
-        self.write_int_at_mem(array_ptr, offset, itemsize, newvalue, false);
+        inner.write_int_at_mem(array_ptr, offset, itemsize, newvalue, false);
     }
 
     /// llmodel.py bh_setarrayitem_gc_r.
@@ -23214,9 +23398,11 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: f64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let base_size = arraydescr.array_base_size();
         let offset = (base_size as i64) + index * 8;
-        self.write_float_at_mem(array_ptr, offset, newvalue);
+        inner.write_float_at_mem(array_ptr, offset, newvalue);
     }
 
     /// llmodel.py bh_setinteriorfield_gc_i.  Interior address is
@@ -23229,13 +23415,15 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: i64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let majit_jitcode::jitcode::BhDescr::InteriorField { array, field } = descr else {
             panic!("bh_setinteriorfield_gc_i: descr is not an InteriorField: {descr:?}");
         };
         let (base_size, itemsize, _) = array.unpack_arraydescr_size();
         let (foff, fsize, _) = field.unpack_fielddescr_size();
         let offset = (base_size as i64) + (foff as i64) + index * (itemsize as i64);
-        self.write_int_at_mem(array_ptr, offset, fsize, newvalue, field.store_is_release());
+        inner.write_int_at_mem(array_ptr, offset, fsize, newvalue, field.store_is_release());
     }
 
     /// llmodel.py bh_setinteriorfield_gc_r.  Pointer-typed
@@ -23273,13 +23461,15 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: f64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        let inner = unsafe { &*self.inner.get() };
         let majit_jitcode::jitcode::BhDescr::InteriorField { array, field } = descr else {
             panic!("bh_setinteriorfield_gc_f: descr is not an InteriorField: {descr:?}");
         };
         let (base_size, itemsize, _) = array.unpack_arraydescr_size();
         let (foff, _, _) = field.unpack_fielddescr_size();
         let offset = (base_size as i64) + (foff as i64) + index * (itemsize as i64);
-        self.write_float_at_mem(array_ptr, offset, newvalue);
+        inner.write_float_at_mem(array_ptr, offset, newvalue);
     }
 
     /// llmodel.py bh_getfield_gc_f delegates to read_float_at_mem.
@@ -23339,6 +23529,7 @@ mod tests {
     use super::*;
     #[test]
     fn reference_value_read_does_not_become_a_substructure_address() {
+        let _test_gil = crate::test_gil();
         let referent = 123usize;
         let field_words = [0usize, &referent as *const usize as usize];
         let backend = CraneliftBackend::new();
@@ -23429,7 +23620,7 @@ mod tests {
         word_addr: usize,
     ) -> (CraneliftBackend, JitCellToken, std::rc::Rc<CompileArena>) {
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let word = mk_op_with_descr(
             OpCode::RawLoadI,
             &[OpRef::const_int(word_addr as i64), OpRef::const_int(0)],
@@ -23464,13 +23655,14 @@ mod tests {
     /// resolvable via `Backend::get_typeid_from_classptr_if_gcremovetypeptr`.
     #[test]
     fn test_backend_typeid_from_classptr_via_gc_ll_descr() {
+        let _test_gil = crate::test_gil();
         let mut gc = MiniMarkGC::new();
         let int_tid = gc.register_type(TypeInfo::simple(16));
         let int_vtable: usize = 0x1111_2200;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, int_vtable, int_tid);
         publish_jitframe_type(&mut gc);
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let resolved = backend.get_typeid_from_classptr_if_gcremovetypeptr(int_vtable);
@@ -23485,6 +23677,7 @@ mod tests {
     /// and do not re-enter the boxed collector.
     #[test]
     fn boxed_collector_next_dead_from_trigger_does_not_panic() {
+        let _test_gil = crate::test_gil();
         static FQ: u8 = 0;
         static POPPED: AtomicUsize = AtomicUsize::new(0);
 
@@ -23504,7 +23697,7 @@ mod tests {
         publish_jitframe_type(&mut gc);
         let tid = gc.register_type(TypeInfo::simple(16));
         let obj = majit_gc::GcAllocator::alloc_oldgen_typed(&mut gc, tid, 16);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         backend.set_gc_allocator(Box::new(gc));
 
         let tag = majit_gc::FinalizerQueueTag {
@@ -23592,6 +23785,7 @@ mod tests {
     /// then fails must leave the shared descr's previous offset in place.
     #[test]
     fn compile_failure_after_trampolines_keeps_adr_jump_offset() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         fn guard_finish_ops(descr: DescrRef, arena: &CompileArena) -> [OpRc; 2] {
             let guard =
@@ -23605,7 +23799,7 @@ mod tests {
         }
 
         let descr = mk_test_resume_guard_descr(vec![]);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let token = JitCellToken::new(1);
         backend
             .compile_loop(&[], &guard_finish_ops(descr.clone(), &arena), &token)
@@ -23614,7 +23808,7 @@ mod tests {
         let stamped = fd.adr_jump_offset();
         assert_ne!(stamped, 0, "successful compile stamps trampoline address");
 
-        backend.fail_after_pending_trampolines = true;
+        backend.set_fail_after_pending_trampolines(true);
         let token2 = JitCellToken::new(2);
         let err = backend
             .compile_loop(&[], &guard_finish_ops(descr.clone(), &arena), &token2)
@@ -23886,6 +24080,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "JITFRAME")]
     fn test_gc_install_without_published_jitframe_id_panics() {
+        let _test_gil = crate::test_gil();
         let _backend = CraneliftBackend::with_gc_allocator(Box::new(MiniMarkGC::new()));
     }
 
@@ -23899,6 +24094,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "does not name a JITFRAME")]
     fn test_gc_install_with_a_foreign_jitframe_id_panics() {
+        let _test_gil = crate::test_gil();
         let mut gc = MiniMarkGC::new();
         let plain = gc.register_type(TypeInfo::simple(16));
         gc.set_jitframe_type_id(plain);
@@ -23911,6 +24107,7 @@ mod tests {
     /// default `has_type_registry`, as every test double does.
     #[test]
     fn test_stub_gc_install_keeps_the_off_gc_frame() {
+        let _test_gil = crate::test_gil();
         let stub = TrackingGc::new(Arc::new(Mutex::new(TrackingGcState::default())));
         assert!(!majit_gc::GcAllocator::has_type_registry(&stub));
         let _backend = CraneliftBackend::with_gc_allocator(Box::new(stub));
@@ -23933,6 +24130,7 @@ mod tests {
     /// `HostHeapGc`; explicit runtime teardown owns that transition.
     #[test]
     fn dropping_a_backend_keeps_the_thread_gc_installed() {
+        let _test_gil = crate::test_gil();
         clear_gc_allocator();
         let owner = make_gc_backend();
         let jitframe_tid = cranelift_jitframe_type_id()
@@ -23956,6 +24154,7 @@ mod tests {
     /// reset the counter out from under a surviving backend.
     #[test]
     fn dropping_a_backend_keeps_call_assembler_deadframes() {
+        let _test_gil = crate::test_gil();
         let first = store_call_assembler_deadframe(DeadFrame::boxed(1u64));
         drop(CraneliftBackend::new());
         let second = store_call_assembler_deadframe(DeadFrame::boxed(2u64));
@@ -24036,6 +24235,7 @@ mod tests {
     /// remembered set.
     #[test]
     fn realloc_frame_write_barriers_both_frames() {
+        let _test_gil = crate::test_gil();
         let depth = 8usize;
         let header_words = JF_FRAME_ITEM0_OFS as usize / 8;
         let payload_bytes = (header_words + depth) * 8;
@@ -24094,6 +24294,7 @@ mod tests {
     /// on every closing-jump.
     #[test]
     fn realloc_frame_widens_frame_info_like_llmodel() {
+        let _test_gil = crate::test_gil();
         let depth = 8usize;
         let header_words = JF_FRAME_ITEM0_OFS as usize / 8;
         let payload_bytes = (header_words + depth) * 8;
@@ -24257,7 +24458,7 @@ mod tests {
         opcode: OpCode,
         expected_detail: &str,
     ) {
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let token = JitCellToken::new(token_number as i64);
         let err = backend.compile_loop(&inputargs, &ops, &token).unwrap_err();
         match err {
@@ -24276,9 +24477,10 @@ mod tests {
 
     #[test]
     fn test_count_to_million() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         // resoperation.py `InputArgInt.type = 'i'` parity: Label /
@@ -24310,7 +24512,7 @@ mod tests {
 
         let frame = backend.execute_token(&token, &[Value::Int(0)]);
         assert_eq!(backend.get_int_value(&frame, 0), 999_999);
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             guard_true_brif_fail_first_without_materialized_bool(&clif),
             "GuardTrue must brif the complemented icmp to the fail stub first, without materialising the bool:\n{clif}"
@@ -24398,9 +24600,10 @@ mod tests {
 
     #[test]
     fn test_int_is_zero_guard_false_accepts_cc() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
         let ops = [
@@ -24418,7 +24621,7 @@ mod tests {
 
         let token = JitCellToken::new(1_610_010);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             !icmp_cc_is_uextended(&clif, "eq"),
             "IntIsZero + GuardFalse must keep the CC, without materialising the bool:\n{clif}"
@@ -24435,6 +24638,7 @@ mod tests {
 
     #[test]
     fn test_int_is_true_cond_call_n_accepts_cc() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         static mut INT_IS_TRUE_COND_CALL_N_RESULT: i64 = 0;
 
@@ -24448,7 +24652,7 @@ mod tests {
             INT_IS_TRUE_COND_CALL_N_RESULT = 0;
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -24480,7 +24684,7 @@ mod tests {
 
         let token = JitCellToken::new(1_610_011);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             !icmp_cc_is_uextended(&clif, "ne"),
             "IntIsTrue + CondCallN must keep the CC, without materialising the bool:\n{clif}"
@@ -24610,6 +24814,7 @@ mod tests {
     /// against the host vcode.
     #[test]
     fn test_cond_call_n_never_taken_keeps_loop_values_in_regs() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         extern "C" fn sink(a: i64, b: i64) {
@@ -24623,7 +24828,7 @@ mod tests {
         // rbx, r12..r14 (4; rbp is the frame pointer, r15 pinned) and
         // allocates 13.
         const N: u32 = if cfg!(target_arch = "x86_64") { 8 } else { 12 };
-        let mut backend = make_gc_backend();
+        let backend = make_gc_backend();
         let descr = make_call_descr(vec![Type::Int, Type::Int], Type::Void);
         let ia: Vec<OpRef> = (0..N).map(OpRef::input_arg_int).collect();
         let inputargs: Vec<_> = (0..N).map(InputArg::new_int_rc).collect();
@@ -24664,13 +24869,17 @@ mod tests {
 
         let token = JitCellToken::new(1_610_020);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
-        assert_hot_loop_has_no_stack_reload(&backend.last_body_vcode, cfg!(target_arch = "x86_64"));
+        assert_hot_loop_has_no_stack_reload(
+            &backend.last_body_vcode(),
+            cfg!(target_arch = "x86_64"),
+        );
     }
 
     #[test]
     fn test_int_is_zero_later_use_materialises() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
         let ops = [
@@ -24686,7 +24895,7 @@ mod tests {
 
         let token = JitCellToken::new(1_610_012);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             icmp_cc_is_uextended(&clif, "eq"),
             "IntIsZero with a later use must materialise the bool:\n{clif}"
@@ -24707,12 +24916,13 @@ mod tests {
     /// grabbed value, or `memory_error` when `jf_guard_exc` is null.
     #[test]
     fn propagate_exception_exit_raises_through_the_reader() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // Leave the process-global provider alone. A stand-in address
         // is what a later test dereferences as an exception object.
         let memory_error = majit_backend::memory_error_singleton_ref();
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let propagate: majit_ir::DescrRef = Arc::new(majit_backend::PropagateExceptionDescr::new());
         backend.set_propagate_exception_descr(Arc::clone(&propagate));
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -24768,6 +24978,7 @@ mod tests {
 
     #[test]
     fn loop_phi_demotes_deopt_only_carried_reference() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let carried = OpRef::ref_op(1);
@@ -24798,6 +25009,7 @@ mod tests {
 
     #[test]
     fn loop_phi_demotes_reference_used_only_before_label() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let carried = OpRef::ref_op(1);
@@ -24829,6 +25041,7 @@ mod tests {
 
     #[test]
     fn loop_phi_demotes_earlier_label_target() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let carried = OpRef::ref_op(1);
@@ -24873,6 +25086,7 @@ mod tests {
 
     #[test]
     fn loop_invariant_deopt_ref_with_preamble_use_survives_nursery_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -24887,7 +25101,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xD30F_0001;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let carried = OpRef::ref_op(1);
         let guard = mk_op(
             OpCode::GuardFalse,
@@ -24933,6 +25147,7 @@ mod tests {
     /// address. A later LABEL's fall-through must therefore not re-store it.
     #[test]
     fn a_later_labels_fallthrough_keeps_an_already_demoted_refs_forwarded_home() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -24947,7 +25162,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xD30F_0005;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let carried = OpRef::ref_op(1);
         let guard = mk_op(
             OpCode::GuardFalse,
@@ -25030,6 +25245,7 @@ mod tests {
     /// reference from the second iteration on.
     #[test]
     fn a_loop_labels_first_call_does_not_trace_a_word_the_back_edge_left_an_int_in() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -25041,7 +25257,7 @@ mod tests {
         gc.register_type(TypeInfo::simple(16));
         let root = gc.alloc_with_type(0, 16);
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let carried = OpRef::input_arg_ref(0);
         let counter = OpRef::input_arg_int(1);
         let may_force = make_call_descr(vec![], Type::Void);
@@ -25146,6 +25362,7 @@ mod tests {
 
     #[test]
     fn loop_invariant_deopt_ref_survives_backedge_after_nursery_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -25160,7 +25377,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xD30F_0003;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let carried = OpRef::ref_op(2);
         let next_count = OpRef::int_op(3);
         let guard = mk_op(
@@ -25221,6 +25438,7 @@ mod tests {
 
     #[test]
     fn earlier_label_deopt_ref_survives_nursery_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -25235,7 +25453,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xD30F_0002;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let carried = OpRef::ref_op(1);
         let loop_descr = make_label_descr(1701);
         let guard = mk_op(
@@ -25294,6 +25512,7 @@ mod tests {
 
     #[test]
     fn demoted_ref_reloads_before_kept_local_jump_arg() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -25308,7 +25527,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xD30F_0004;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let carried = OpRef::ref_op(2);
         let start_descr = make_label_descr(1704);
         let body_descr = make_label_descr(1705);
@@ -25445,7 +25664,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut u64) = magic;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let i = OpRef::input_arg_int(0);
         let r = OpRef::input_arg_ref(1);
         let f = OpRef::input_arg_float(2);
@@ -25504,6 +25723,7 @@ mod tests {
 
     #[test]
     fn register_carried_bridge_entry_roots_ref_before_collection() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let (backend, token, root, _arena) =
             register_carried_bridge_fixture(0xD30F_00B1, 1_500_410);
@@ -25568,7 +25788,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut u64) = magic;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let args = [
             OpRef::input_arg_int(0),
             OpRef::input_arg_int(1),
@@ -25639,6 +25859,7 @@ mod tests {
 
     #[test]
     fn register_carried_overflow_failargs_stay_in_frame() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let (backend, token, root, _arena) =
             overflow_failarg_bridge_fixture(0xD30F_00C1, 1_500_420);
@@ -25694,6 +25915,7 @@ mod tests {
     /// entry; a collecting op after the LABEL must still see the Ref.
     #[test]
     fn jump_into_bridge_label_preserves_ref_failargs() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -25707,7 +25929,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut u64) = 0xD30F_00D1;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let i = OpRef::input_arg_int(0);
         let r = OpRef::input_arg_ref(1);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
@@ -25787,9 +26009,10 @@ mod tests {
     /// guard patches the same way — once, not on every subsequent hit.
     #[test]
     fn bridge_closing_onto_its_owner_is_patched_not_reemitted() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_290);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
 
@@ -25929,9 +26152,10 @@ mod tests {
     /// different guards of the same loop both stay attached.
     #[test]
     fn patch_jump_leaves_sibling_bridge_in_place() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_294);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let i = OpRef::input_arg_int(0);
@@ -26035,6 +26259,7 @@ mod tests {
     /// bridge call and is handed back to the loop at its forwarded address.
     #[test]
     fn merged_bridge_preserves_ref_input_across_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -26046,7 +26271,7 @@ mod tests {
         let type_id = gc.register_type(TypeInfo::simple(16));
         let root = gc.alloc_with_type(type_id, 16);
         unsafe { *(root.0 as *mut u64) = 0xB12D_6001 };
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let label = make_label_descr(1_500_292);
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         let reference = OpRef::input_arg_ref(0);
@@ -26126,6 +26351,7 @@ mod tests {
     /// forwarded reference constant, just as the already compiled owner does.
     #[test]
     fn owner_preserves_reference_constant_after_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -26136,7 +26362,7 @@ mod tests {
         let type_id = gc.register_type(TypeInfo::simple(16));
         let root = gc.alloc_with_type(type_id, 16);
         unsafe { *(root.0 as *mut u64) = 0xD30F_0004 };
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let label = make_label_descr(1_500_293);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let counter = OpRef::input_arg_int(0);
@@ -26226,6 +26452,7 @@ mod tests {
     /// not the nursery address the ops were retained with.
     #[test]
     fn merged_recompile_reads_forwarded_loop_constant() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -26236,7 +26463,7 @@ mod tests {
         let type_id = gc.register_type(TypeInfo::simple(16));
         let root = gc.alloc_with_type(type_id, 16);
         unsafe { *(root.0 as *mut u64) = 0xD30F_0005 };
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let label = make_label_descr(1_500_294);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Ref]);
         let enter_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -26333,9 +26560,10 @@ mod tests {
     /// baked immediate would keep entering the pre-merge code.
     #[test]
     fn closing_jump_into_merge_source_owner_uses_cells() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label_a = make_label_descr(1_500_296);
         let enter_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         enter_descr
@@ -26417,7 +26645,7 @@ mod tests {
         token_b.record_target_token(label_b);
         backend.compile_loop(&inputargs, &ops_b, &token_b).unwrap();
         assert!(
-            backend.last_body_clif.contains("atomic_load"),
+            backend.last_body_clif().contains("atomic_load"),
             "a JUMP into a merge-source owner must read its dispatch cells"
         );
 
@@ -26455,9 +26683,10 @@ mod tests {
     /// instead un-demotes the first LABEL through the escape pass.
     #[test]
     fn demoted_nonref_header_updates_frame_home_after_bridge_jump() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1706);
         let body_descr = make_label_descr(1707);
         let carried = OpRef::int_op(2);
@@ -26570,6 +26799,7 @@ mod tests {
 
     #[test]
     fn loop_phi_keeps_ref_escaping_via_kept_backedge_position() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // A deopt-only invariant ref that also flows through a *kept* back-edge
@@ -26627,9 +26857,10 @@ mod tests {
     /// and no gcmap covers it.
     #[test]
     fn guard_value_parks_its_operand_past_every_exits_fail_args() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
@@ -26716,12 +26947,13 @@ mod tests {
     /// to the bridge callback, including when it is not a fail argument.
     #[test]
     fn call_assembler_guard_failure_passes_guard_value_operand_to_bridge_fn() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         register_call_assembler_bridge(capture_ca_bridge_operand);
         CA_BRIDGE_OPERAND.with(|c| c.set(None));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
@@ -26793,13 +27025,14 @@ mod tests {
 
     #[test]
     fn test_guard_value_counter_sits_past_rd_locs_when_failargs_pack_small() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // Packed holes shrink the dense region below failarg-list length.
         // The spill slot is one past that dense region so it does not alias
         // the packed failarg; `get_value_direct` reads the physical word, so
         // the slot may sit inside `rd_locs.len()`.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
         let guard = Op::new(
@@ -26876,13 +27109,14 @@ mod tests {
 
     #[test]
     fn test_guard_value_counter_is_physical_packed_failarg_slot() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // The guarded value is failarg 7 with holes before it, so packing
         // maps logical index 7 to physical slot 0. `consider_guard_value`
         // stamps that physical slot; `get_value_direct` reads it without
         // going through `rd_locs`.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ia0 = OpRef::input_arg_int(0);
         let guard = Op::new(OpCode::GuardValue, &[rb(ia0), rb(OpRef::const_int(999i64))]);
@@ -26945,8 +27179,9 @@ mod tests {
 
     #[test]
     fn test_simple_add_finish() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -26979,6 +27214,7 @@ mod tests {
 
     #[test]
     fn retained_merge_source_owns_wide_args_and_failargs() {
+        let _test_gil = crate::test_gil();
         // history.py TreeLoop.operations keeps its Const boxes reachable;
         // a retained backend snapshot must survive the frontend arena too.
         let frontend = CompileArena::new();
@@ -27037,9 +27273,10 @@ mod tests {
 
     #[test]
     fn merge_source_is_retained_for_an_eligible_loop_and_bridge() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let guard = mk_op(
             OpCode::GuardTrue,
@@ -27118,8 +27355,9 @@ mod tests {
 
     #[test]
     fn merge_source_is_none_for_an_excluded_opcode() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let guard = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![]);
@@ -27151,8 +27389,9 @@ mod tests {
 
     #[test]
     fn publish_merged_entry_redirects_execute_token() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs_a = vec![InputArg::new_int_rc(0)];
         let label_a = make_label_descr(1);
         let ops_a = vec![
@@ -27256,17 +27495,18 @@ mod tests {
 
     #[test]
     fn publish_merged_entry_keeps_the_stable_door() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_call_assembler_backend();
+        let backend = make_call_assembler_backend();
         let label_a = make_label_descr(1_500_640);
         let label_b = make_label_descr(1_500_641);
         let label_c = make_label_descr(1_500_642);
         let token_a = JitCellToken::new(9110);
         let token_b = JitCellToken::new(9111);
         let token_c = JitCellToken::new(9112);
-        compile_int_add_loop(&mut backend, &token_a, &label_a, 1, &arena);
-        compile_int_add_loop(&mut backend, &token_b, &label_b, 100, &arena);
-        compile_int_add_loop(&mut backend, &token_c, &label_c, 7, &arena);
+        compile_int_add_loop(&backend, &token_a, &label_a, 1, &arena);
+        compile_int_add_loop(&backend, &token_b, &label_b, 100, &arena);
+        compile_int_add_loop(&backend, &token_c, &label_c, 7, &arena);
 
         let (b_code, b_body, depth, family_entry) = {
             let compiled_b = token_b
@@ -27342,8 +27582,9 @@ mod tests {
     /// A yields 40; staying inside C after the first hop yields 41.
     #[test]
     fn family_merge_makes_cross_token_jumps_local() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
 
@@ -27510,8 +27751,9 @@ mod tests {
     /// the result is 47, not the 40 of staying inside A.
     #[test]
     fn family_member_with_a_preamble_joins_at_its_label() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
 
@@ -27671,6 +27913,7 @@ mod tests {
     /// defines cannot be carried into the merged function.
     #[test]
     fn member_entry_args_refuse_a_read_of_a_preamble_value() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let n = OpRef::input_arg_int(0);
         let label = make_label_descr(1_500_440);
@@ -27724,9 +27967,10 @@ mod tests {
     /// path that reaches C, and leaves a path that stays in A alone.
     #[test]
     fn family_member_guard_not_invalidated_reads_member_flag() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
 
@@ -27833,8 +28077,9 @@ mod tests {
     /// IntAdd/Finish result is unchanged.
     #[test]
     fn jump_to_loop_without_merge_source_stays_external() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let n = OpRef::input_arg_int(0);
@@ -27935,9 +28180,10 @@ mod tests {
     /// arity as a LABEL of the loop being compiled. It still leaves the loop.
     #[test]
     fn jump_to_other_loops_label_with_same_index_is_external() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let label_a = make_label_descr(1);
         let ops_a = vec![
@@ -28021,9 +28267,10 @@ mod tests {
     /// `x86/assembler.py closing_jump` / `fixup_target_tokens`).
     #[test]
     fn jump_to_distinct_index_0_target_is_not_local_back_edge() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let label_a = make_label_descr(0);
         let ops_a = vec![
@@ -28124,8 +28371,9 @@ mod tests {
 
     #[test]
     fn merged_bridge_jump_keeps_the_loop_exit() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(11);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         exit_descr
@@ -28244,11 +28492,12 @@ mod tests {
 
     #[test]
     fn merged_bridge_survives_rewrite_inserted_before_the_bridge() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // An allocation after the source guard makes the GC rewrite insert
         // ops in the loop tail. The bridge's post-rewrite start must still
         // be the failure edge, and the loop must exit at 108.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(14);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         exit_descr
@@ -28356,8 +28605,9 @@ mod tests {
 
     #[test]
     fn merged_bridge_guard_returns_its_own_descr() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(12);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         exit_descr
@@ -28511,8 +28761,9 @@ mod tests {
     /// `adr_jump_offset` stays cleared.
     #[test]
     fn merged_recompile_keeps_attached_bridge_patched() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(14);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let odd_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -28649,9 +28900,10 @@ mod tests {
     /// in the status, even when a spliced bridge widens the value area.
     #[test]
     fn merged_guard_value_parks_its_operand_in_the_stamped_slot() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(15);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let odd_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -28801,6 +29053,7 @@ mod tests {
 
     #[test]
     fn merged_exit_honours_redirected_rd_locs() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -28818,7 +29071,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut u64) = 0xD30F_00C1;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let label = make_label_descr(15);
         // Raw 1 is the int input's index. A ref at that raw is treated as an
         // input and is not demoted, so the carried box sits above the inputs.
@@ -28949,13 +29202,14 @@ mod tests {
 
     #[test]
     fn merged_bridge_from_before_the_label_seeds_its_demoted_home() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // `i0` is loop-invariant and deopt-only, so the loop LABEL demotes it
         // to a frame home that its fall-through seeds. The merged bridge of
         // the guard ahead of that LABEL enters the loop without passing the
         // fall-through; the loop exit must still report `i0`.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(16);
         let pre_descr = mk_test_resume_guard_descr(vec![Type::Int, Type::Int]);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int, Type::Int]);
@@ -29080,8 +29334,9 @@ mod tests {
     /// `emit_guard_exit`. The separate bridge still runs.
     #[test]
     fn guard_no_exception_inside_bridge_stays_separate() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(16);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let odd_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -29197,9 +29452,10 @@ mod tests {
     /// Execution still reaches the exit through the separate bridge.
     #[test]
     fn guard_no_exception_source_bridge_stays_separate() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(17);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let exc_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -29331,9 +29587,10 @@ mod tests {
     /// guard so `last_ovf_flag` is set and the merge jump is emitted.
     #[test]
     fn guard_no_overflow_bridge_merges_on_a_no_exception_loop() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(18);
         let ovf_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let ovf = Op::with_descr(OpCode::GuardNoOverflow, &[], ovf_descr.clone());
@@ -29414,10 +29671,11 @@ mod tests {
     /// `IntAddOvf` sits immediately before the guard so `last_ovf_flag` is set.
     #[test]
     fn guard_no_overflow_bridge_merges_when_bridge_has_no_exception() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(19);
         let ovf_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let ovf = Op::with_descr(OpCode::GuardNoOverflow, &[], ovf_descr.clone());
@@ -29505,9 +29763,10 @@ mod tests {
     /// recompile.
     #[test]
     fn debug_merge_point_does_not_keep_bridge_separate() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label = make_label_descr(23);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let hot_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -29622,8 +29881,9 @@ mod tests {
     /// cold recovery section.
     #[test]
     fn merged_bridge_and_reentered_header_stay_hot() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let outer = make_label_descr(21);
         let inner = make_label_descr(22);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
@@ -29723,7 +29983,7 @@ mod tests {
             .entry_code_ptr
             .load(Ordering::Acquire);
         assert_ne!(entry_before, entry_after);
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             clif.contains("7071") && clif.contains("9091"),
             "merged function must contain the header add and the bridge add:\n{clif}"
@@ -29763,6 +30023,7 @@ mod tests {
 
     #[test]
     fn guard_exception_still_refuses_merge() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let noexc = mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena);
         assert!(!guard_shape_refuses_merge(&noexc));
@@ -29789,6 +30050,7 @@ mod tests {
     /// inline and bind nothing.
     #[test]
     fn retained_constptr_reads_its_gc_table_slot() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let ptr = majit_ir::GcRef(0x93_0000_A000);
         let arena = CompileArena::new();
@@ -29836,6 +30098,7 @@ mod tests {
 
     #[test]
     fn bind_matches_forwarded_gc_table_slot() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 65536,
@@ -29871,8 +30134,9 @@ mod tests {
 
     #[test]
     fn test_finish_preserves_float_and_ref_types() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_ref_rc(1)];
         let ops = vec![
@@ -29900,8 +30164,9 @@ mod tests {
 
     #[test]
     fn test_int_sub() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -29934,8 +30199,9 @@ mod tests {
 
     #[test]
     fn test_int_mul() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -29968,8 +30234,9 @@ mod tests {
 
     #[test]
     fn test_bitwise_ops() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -30016,8 +30283,9 @@ mod tests {
 
     #[test]
     fn test_shift_ops() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -30065,8 +30333,9 @@ mod tests {
 
     #[test]
     fn test_comparisons() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -30141,9 +30410,10 @@ mod tests {
 
     #[test]
     fn test_guard_false() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -30184,8 +30454,9 @@ mod tests {
 
     #[test]
     fn test_no_label_loop_uses_jump_arity_not_dead_extra_inputs() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // Legacy no-LABEL traces can still carry stale extra input slots from
         // optimizer-owned virtual state, while the visible loop contract is the
@@ -30222,8 +30493,9 @@ mod tests {
 
     #[test]
     fn test_fail_descr() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -30252,9 +30524,10 @@ mod tests {
 
     #[test]
     fn test_compiled_guard_fail_arg_types() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         let guard = mk_op(
@@ -30295,9 +30568,10 @@ mod tests {
 
     #[test]
     fn test_nested_bridge_compilation_uses_source_trace_fail_descr_tree() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let root_guard = mk_op(
@@ -30377,9 +30651,10 @@ mod tests {
 
     #[test]
     fn test_sum_loop() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -30435,8 +30710,9 @@ mod tests {
 
     #[test]
     fn test_multi_output_finish() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -30485,12 +30761,13 @@ mod tests {
 
     #[test]
     fn test_call_i_simple_add() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         extern "C" fn add_two(a: i64, b: i64) -> i64 {
             a + b
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int, Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -30529,12 +30806,13 @@ mod tests {
 
     #[test]
     fn test_call_pure_i() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         extern "C" fn multiply(a: i64, b: i64) -> i64 {
             a * b
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int, Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -30573,6 +30851,7 @@ mod tests {
 
     #[test]
     fn test_call_n_void_result() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         static mut CALL_COUNTER: i64 = 0;
 
@@ -30586,7 +30865,7 @@ mod tests {
             CALL_COUNTER = 0;
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -30625,12 +30904,13 @@ mod tests {
 
     #[test]
     fn test_call_f_double_result() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         extern "C" fn add_doubles(a: f64, b: f64) -> f64 {
             a + b
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Float, Type::Float], Type::Float);
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_float_rc(1)];
@@ -30670,13 +30950,14 @@ mod tests {
 
     #[test]
     fn test_call_in_loop() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         extern "C" fn add_one(a: i64) -> i64 {
             a + 1
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -30722,6 +31003,7 @@ mod tests {
 
     #[test]
     fn test_call_n_order_preserved_in_loop() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         use parking_lot::Mutex;
@@ -30742,7 +31024,7 @@ mod tests {
 
         EVENTS.get_or_init(|| Mutex::new(Vec::new())).lock().clear();
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let call_void = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -30808,6 +31090,7 @@ mod tests {
 
     #[test]
     fn test_guard_exception_exact_match_returns_value_and_clears_deadframe_exception() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -30815,7 +31098,7 @@ mod tests {
         clear_test_exception_call_log();
         set_test_exception_state(make_fake_exc(0x1111));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -30872,6 +31155,7 @@ mod tests {
 
     #[test]
     fn test_guard_exception_exact_mismatch_preserves_deadframe_exception() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -30879,7 +31163,7 @@ mod tests {
         clear_test_exception_call_log();
         set_test_exception_state(make_fake_exc(0x2222));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -30929,6 +31213,7 @@ mod tests {
 
     #[test]
     fn test_guard_no_exception_failure_preserves_deadframe_exception() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -30936,7 +31221,7 @@ mod tests {
         clear_test_exception_call_log();
         set_test_exception_state(make_fake_exc(0x1111));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -30988,6 +31273,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_guard_no_exception_checks_only_on_taken_path() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -30995,7 +31281,7 @@ mod tests {
         clear_test_exception_call_log();
         set_test_exception_state(make_fake_exc(0x1111));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -31048,6 +31334,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_i_guard_no_exception_failarg_is_call_result() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -31061,7 +31348,7 @@ mod tests {
             a * 10 + 7
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31113,6 +31400,7 @@ mod tests {
 
     #[test]
     fn test_execute_token_ints_raw_preserves_exception_and_layout_metadata() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -31120,7 +31408,7 @@ mod tests {
         clear_test_exception_call_log();
         set_test_exception_state(make_fake_exc(0x1111));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -31172,6 +31460,7 @@ mod tests {
 
     #[test]
     fn test_save_restore_exception_roundtrip_matches_rpython_order() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _exception_guard = exception_test_guard();
@@ -31179,7 +31468,7 @@ mod tests {
         clear_test_exception_call_log();
         set_test_exception_state(make_fake_exc(0x3333));
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -31248,6 +31537,7 @@ mod tests {
 
     #[test]
     fn test_deadframe_exception_ref_survives_collection_after_execute_token() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -31272,7 +31562,7 @@ mod tests {
         set_test_exception_state(exception_ref.0 as i64);
         clear_test_exception_call_log();
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -31323,8 +31613,9 @@ mod tests {
 
     #[test]
     fn test_same_as_r() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -31352,8 +31643,9 @@ mod tests {
 
     #[test]
     fn test_same_as_f() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0)];
         let ops = vec![
@@ -31382,12 +31674,13 @@ mod tests {
 
     #[test]
     fn test_float_mod_keeps_the_dividends_sign() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // `eval_binop_f` executes FLOAT_MOD as `a % b` — C `fmod`, whose
         // remainder carries the sign of the dividend.  A floored lowering
         // answers 2.0 here, so a compiled loop and the blackhole it deopts
         // into would disagree on the same operands.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_float_rc(1)];
         let ops = vec![
@@ -31425,6 +31718,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_calls_when_nonzero() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         static mut COND_CALL_RESULT: i64 = 0;
 
@@ -31438,7 +31732,7 @@ mod tests {
             COND_CALL_RESULT = 0;
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31478,6 +31772,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_skips_when_zero() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         static mut COND_CALL_RESULT2: i64 = 0;
 
@@ -31491,7 +31786,7 @@ mod tests {
             COND_CALL_RESULT2 = 0;
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Void);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31531,6 +31826,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_i_nonzero() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         static mut COND_CALL_VALUE_CALLS: i64 = 0;
 
@@ -31545,7 +31841,7 @@ mod tests {
             COND_CALL_VALUE_CALLS = 0;
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31589,12 +31885,13 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_i_zero() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         extern "C" fn compute2(a: i64) -> i64 {
             a * 10
         }
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Int], Type::Int);
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -31635,6 +31932,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_value_r_takes_both_arms() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // The Ref twin shares the arm but returns a GC ref, so the fast path
         // hands `cont_block` a live reference rather than a scalar.
@@ -31652,7 +31950,7 @@ mod tests {
                 FILL_CACHE_CALLS = 0;
             }
 
-            let mut backend = CraneliftBackend::new();
+            let backend = CraneliftBackend::new();
             let descr = make_call_descr(vec![Type::Ref], Type::Ref);
 
             let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
@@ -31698,9 +31996,10 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -31737,10 +32036,11 @@ mod tests {
 
     #[test]
     fn test_guard_isnull() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let cases = [("passes", 45u64, 0i64), ("fails", 46u64, 42i64)];
         for (name, token_id, input) in cases {
-            let mut backend = CraneliftBackend::new();
+            let backend = CraneliftBackend::new();
 
             let inputargs = vec![InputArg::new_int_rc(0)];
             let ops = vec![
@@ -31774,8 +32074,9 @@ mod tests {
 
     #[test]
     fn test_guard_value() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -32039,8 +32340,9 @@ mod tests {
 
     #[test]
     fn test_float_comparisons() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_float_rc(1)];
         let ops = vec![
@@ -32116,8 +32418,9 @@ mod tests {
 
     #[test]
     fn test_float_comparisons_equal() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_float_rc(0), InputArg::new_float_rc(1)];
         let ops = vec![
@@ -32178,8 +32481,9 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_i() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // Simulate a struct: [padding(8), i64_field(8)]
         // The field is at offset 8, size 8, type Int.
@@ -32221,8 +32525,9 @@ mod tests {
 
     #[test]
     fn test_setfield_gc() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let fd = make_field_descr(8, 8, Type::Int, true);
 
@@ -32261,8 +32566,9 @@ mod tests {
 
     #[test]
     fn test_getfield_small_signed() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // i32 field at offset 0, signed
         let fd = make_field_descr(0, 4, Type::Int, true);
@@ -32307,8 +32613,9 @@ mod tests {
 
     #[test]
     fn test_getarrayitem_gc_i() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // Array: base_size=16 (header), item_size=8, items are i64
         let ad = make_array_descr(16, 8, Type::Int, None);
@@ -32351,8 +32658,9 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_gc() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let ad = make_array_descr(16, 8, Type::Int, None);
 
@@ -32407,8 +32715,9 @@ mod tests {
 
     #[test]
     fn test_arraylen_gc() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // Array with length at offset 8 (second i64 in header)
         let ad = make_array_descr(16, 8, Type::Int, Some(8));
@@ -32451,8 +32760,9 @@ mod tests {
 
     #[test]
     fn test_jump_target_label_args_are_declared_even_without_local_producer() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(9001);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -32494,8 +32804,9 @@ mod tests {
 
     #[test]
     fn test_compile_loop_with_start_and_loop_labels_can_reuse_input_box_names() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = make_label_descr(76_100);
         let loop_descr = make_label_descr(76_101);
 
@@ -32538,8 +32849,9 @@ mod tests {
 
     #[test]
     fn test_guard_nonnull_class_checks_object_header_and_null() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         backend.set_vtable_offset(Some(0));
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -32589,8 +32901,9 @@ mod tests {
 
     #[test]
     fn test_int_add_ovf_no_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32627,8 +32940,9 @@ mod tests {
 
     #[test]
     fn test_int_add_ovf_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32663,8 +32977,9 @@ mod tests {
 
     #[test]
     fn test_int_sub_ovf_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32699,8 +33014,9 @@ mod tests {
 
     #[test]
     fn test_int_sub_ovf_no_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32736,8 +33052,9 @@ mod tests {
 
     #[test]
     fn test_int_mul_ovf_no_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32773,8 +33090,9 @@ mod tests {
 
     #[test]
     fn test_int_mul_ovf_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32809,8 +33127,9 @@ mod tests {
 
     #[test]
     fn test_guard_overflow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -32854,8 +33173,9 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_f() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // f64 field at offset 0
         let fd = make_field_descr(0, 8, Type::Float, false);
@@ -32900,8 +33220,9 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_pure_r() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // Ref field at offset 8
         let fd = make_field_descr(8, 8, Type::Ref, false);
@@ -32943,8 +33264,9 @@ mod tests {
 
     #[test]
     fn test_setfield_getfield_roundtrip() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let fd = make_field_descr(0, 8, Type::Int, true);
 
@@ -32992,8 +33314,9 @@ mod tests {
 
     #[test]
     fn test_setarrayitem_getarrayitem_roundtrip() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let ad = make_array_descr(0, 8, Type::Int, None);
 
@@ -33054,8 +33377,9 @@ mod tests {
 
     #[test]
     fn test_gc_load_i_signed_itemsize() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -33097,8 +33421,9 @@ mod tests {
 
     #[test]
     fn test_gc_load_indexed_r_uses_scale_and_base_offset() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -33140,8 +33465,9 @@ mod tests {
 
     #[test]
     fn test_gc_store_four_arg_form_stores_ref_value() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
         let ops = vec![
@@ -33183,8 +33509,9 @@ mod tests {
 
     #[test]
     fn test_gc_store_indexed_roundtrip_i32() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![
             InputArg::new_ref_rc(0),
@@ -33254,8 +33581,9 @@ mod tests {
 
     #[test]
     fn test_raw_load_i_unsigned_zero_extends() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let ad = make_array_descr_with_signedness(0, 1, Type::Int, false, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -33293,8 +33621,9 @@ mod tests {
 
     #[test]
     fn test_raw_store_and_load_f_roundtrip() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let ad = make_array_descr(0, 8, Type::Float, None);
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_float_rc(1)];
@@ -33352,8 +33681,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "GC_LOAD_INDEXED scale must be ConstInt")]
     fn test_gc_load_indexed_rejects_nonconstant_scale() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![
             InputArg::new_ref_rc(0),
@@ -33397,8 +33727,9 @@ mod tests {
 
     #[test]
     fn test_getinteriorfield_gc_i_signed() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let id = make_interior_field_descr(8, 16, Type::Int, 4, 4, Type::Int, true);
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
@@ -33439,8 +33770,9 @@ mod tests {
 
     #[test]
     fn test_setinteriorfield_roundtrip() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let id = make_interior_field_descr(8, 16, Type::Int, 8, 8, Type::Int, true);
         let inputargs = vec![
@@ -33509,13 +33841,14 @@ mod tests {
 
     #[test]
     fn test_bridge_attaches_to_guard() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // Compile a loop: input(x) -> guard_true(x > 0) -> finish(x * 2)
         // When guard fails (x <= 0), compile a bridge that returns x + 100.
         // After attaching the bridge, executing with x <= 0 should run the
         // bridge and return x + 100 instead of falling back.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -33625,11 +33958,12 @@ mod tests {
 
     #[test]
     fn test_bridge_with_explicit_fail_args() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // Test that when a guard has explicit fail_args, the bridge receives
         // those values as inputs.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(
@@ -33734,9 +34068,10 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_preserve_float_and_ref_types() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![
             InputArg::new_int_rc(0),
@@ -33787,9 +34122,10 @@ mod tests {
 
     #[test]
     fn test_guard_fail_args_leave_none_holes_unwritten() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(
             OpCode::GuardTrue,
@@ -33823,8 +34159,9 @@ mod tests {
 
     #[test]
     fn test_zero_array_clears_requested_range() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let ad = make_array_descr(16, 4, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -33873,8 +34210,9 @@ mod tests {
 
     #[test]
     fn test_zero_array_uses_scaled_start_and_size() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let ad = make_array_descr(8, 4, Type::Int, None);
         let inputargs = vec![
@@ -33938,8 +34276,9 @@ mod tests {
 
     #[test]
     fn test_zero_array_constant_zero_length_leaves_bytes() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let ad = make_array_descr(8, 8, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -33981,8 +34320,9 @@ mod tests {
 
     #[test]
     fn test_zero_array_inlines_constant_aligned_tail() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let ad = make_array_descr(8, 8, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -34028,8 +34368,9 @@ mod tests {
 
     #[test]
     fn test_zero_array_odd_constant_length_clears_exact_bytes() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let ad = make_array_descr(8, 8, Type::Int, None);
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -34073,8 +34414,9 @@ mod tests {
 
     #[test]
     fn test_unsupported_void_opcode_errors() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -34103,12 +34445,13 @@ mod tests {
 
     #[test]
     fn test_call_may_force_n_guard_not_forced_and_savedata() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_void_values().lock().clear();
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
@@ -34167,9 +34510,10 @@ mod tests {
 
     #[test]
     fn test_guard_not_forced_2_preserves_overlapping_failarg_sources() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![
@@ -34205,12 +34549,13 @@ mod tests {
 
     #[test]
     fn test_execute_token_ints_raw_preserves_savedata_and_layout_for_call_may_force() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_void_values().lock().clear();
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
@@ -34269,6 +34614,7 @@ mod tests {
 
     #[test]
     fn test_call_may_force_with_intervening_ops() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
@@ -34317,7 +34663,7 @@ mod tests {
             ),
         ];
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let token = JitCellToken::new(1_500_410);
         let err = backend.compile_loop(&inputargs, &ops, &token).unwrap_err();
         let msg = format!("{err:?}");
@@ -34329,12 +34675,13 @@ mod tests {
 
     #[test]
     fn test_call_may_force_i_guard_not_forced_uses_real_call_result() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_int_values().lock().clear();
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Int);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
@@ -34390,12 +34737,13 @@ mod tests {
 
     #[test]
     fn test_call_may_force_f_guard_not_forced_uses_real_call_result() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
         may_force_float_values().lock().clear();
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let descr = make_call_descr(vec![Type::Ref, Type::Int], Type::Float);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(OpCode::GuardNotForced, &[], OpRef::NONE.raw(), &arena);
@@ -34453,8 +34801,9 @@ mod tests {
 
     #[test]
     fn test_call_assembler_i_executes_finish_only_target() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_call_assembler_backend();
+        let backend = make_call_assembler_backend();
 
         let callee_inputargs = vec![InputArg::new_int_rc(0)];
         let callee_ops = vec![
@@ -34517,8 +34866,9 @@ mod tests {
 
     #[test]
     fn test_call_assembler_redirect_after_caller_compiled() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_call_assembler_backend();
+        let backend = make_call_assembler_backend();
 
         let callee_ops = |addend: i64| {
             vec![
@@ -34608,7 +34958,7 @@ mod tests {
     }
 
     fn compile_int_add_loop(
-        backend: &mut CraneliftBackend,
+        backend: &CraneliftBackend,
         token: &JitCellToken,
         label: &majit_ir::DescrRef,
         addend: i64,
@@ -34642,14 +34992,15 @@ mod tests {
 
     #[test]
     fn test_redirect_call_assembler_label_reentry_stays_on_old_body() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_call_assembler_backend();
+        let backend = make_call_assembler_backend();
         let old_label = make_label_descr(1_500_620);
         let new_label = make_label_descr(1_500_621);
         let old = JitCellToken::new(1_500_622);
         let new = JitCellToken::new(1_500_623);
-        compile_int_add_loop(&mut backend, &old, &old_label, 1, &arena);
-        compile_int_add_loop(&mut backend, &new, &new_label, 100, &arena);
+        compile_int_add_loop(&backend, &old, &old_label, 1, &arena);
+        compile_int_add_loop(&backend, &new, &new_label, 100, &arena);
 
         let ltd = old_label
             .as_loop_target_descr()
@@ -34713,17 +35064,18 @@ mod tests {
 
     #[test]
     fn test_redirect_call_assembler_chain_reaches_final_target() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_call_assembler_backend();
+        let backend = make_call_assembler_backend();
         let label_a = make_label_descr(1_500_630);
         let label_b = make_label_descr(1_500_631);
         let label_c = make_label_descr(1_500_632);
         let token_a = Arc::new(JitCellToken::new(1_500_633));
         let token_b = JitCellToken::new(1_500_634);
         let token_c = JitCellToken::new(1_500_635);
-        compile_int_add_loop(&mut backend, token_a.as_ref(), &label_a, 1, &arena);
-        compile_int_add_loop(&mut backend, &token_b, &label_b, 100, &arena);
-        compile_int_add_loop(&mut backend, &token_c, &label_c, 7, &arena);
+        compile_int_add_loop(&backend, token_a.as_ref(), &label_a, 1, &arena);
+        compile_int_add_loop(&backend, &token_b, &label_b, 100, &arena);
+        compile_int_add_loop(&backend, &token_c, &label_c, 7, &arena);
 
         let caller_ops = vec![
             mk_op(
@@ -34782,8 +35134,9 @@ mod tests {
 
     #[test]
     fn test_call_assembler_requires_gc_runtime_for_rewrite_parity() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let callee_token = Arc::new(JitCellToken::new(1_500_352));
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -34819,9 +35172,10 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_follows_external_jump_to_compiled_target() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_260);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -34900,9 +35254,10 @@ mod tests {
 
     #[test]
     fn test_baked_closing_jump_to_compiled_loop_has_no_atomic_load() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_360);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -34968,7 +35323,7 @@ mod tests {
         backend
             .compile_bridge(guard_descr, &inputargs, &bridge_ops, &token)
             .unwrap();
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             !clif.contains("atomic_load"),
             "baked closing JUMP must not reload ll_loop_code:\n{clif}"
@@ -34982,9 +35337,10 @@ mod tests {
 
     #[test]
     fn test_key0_fallthrough_seeds_label_slots_for_guard_and_loader() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let head = make_label_descr(1_500_380);
         let field = make_field_descr(8, 8, Type::Int, true);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -35059,12 +35415,13 @@ mod tests {
 
     #[test]
     fn test_second_fallthrough_label_sees_the_first_labels_seeds() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // LABEL A swaps the entry values, so its fall-through seeds slot 0
         // with i1 and slot 1 with i0. LABEL B names them in entry order again,
         // and its guard must still publish i0 to slot 0.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let label_a = make_label_descr(1_500_390);
         let label_b = make_label_descr(1_500_391);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -35112,9 +35469,10 @@ mod tests {
 
     #[test]
     fn test_bridge_closing_jump_keeps_resident_int_and_ref_failargs() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let head = make_label_descr(1_500_370);
         let tail = make_label_descr(1_500_371);
         let inputargs = vec![
@@ -35212,9 +35570,10 @@ mod tests {
 
     #[test]
     fn test_bridge_executes_ops_before_first_label_before_external_jump() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_259);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -35294,9 +35653,10 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_updates_later_ref_input_slots_for_external_jump() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let loop_descr = make_label_descr(1_500_262);
         let int_size = make_size_descr(16, 1_500_263);
         let int_field = make_field_descr(0, 8, Type::Int, true);
@@ -35411,9 +35771,10 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_external_jump_to_second_label_skips_preamble() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1_500_265);
         let body_descr = make_label_descr(1_500_266);
 
@@ -35508,9 +35869,10 @@ mod tests {
 
     #[test]
     fn test_execute_bridge_external_jump_to_middle_label_uses_label_selector() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1_500_268);
         let middle_descr = make_label_descr(1_500_269);
         let final_descr = make_label_descr(1_500_270);
@@ -35642,7 +36004,7 @@ mod tests {
         // the start LABEL and finish 35 instead of 25.
         unsafe { std::env::set_var("MAJIT_CL_NO_CLOSING_JUMP", "1") };
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1_500_280);
         let middle_descr = make_label_descr(1_500_281);
         let final_descr = make_label_descr(1_500_282);
@@ -35780,7 +36142,7 @@ mod tests {
         // would re-run the `+1000` and finish 1015 instead.
         unsafe { std::env::set_var("MAJIT_CL_NO_CLOSING_JUMP", "1") };
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = make_label_descr(1_500_290);
         let final_descr = make_label_descr(1_500_291);
 
@@ -35894,7 +36256,7 @@ mod tests {
         let arena = CompileArena::new();
         unsafe { std::env::set_var("MAJIT_CL_NO_CLOSING_JUMP", "1") };
 
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let target_descr = make_label_descr(1_500_410);
         let target_inputargs = vec![InputArg::new_ref_rc(0)];
         let target_ops = vec![
@@ -35959,8 +36321,9 @@ mod tests {
 
     #[test]
     fn test_jump_to_mismatched_local_label_lowers_as_external_jump() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let start_descr = majit_ir::make_loop_target_descr(1_500_360, true);
         let body_descr = make_label_descr(1_500_361);
 
@@ -36021,6 +36384,7 @@ mod tests {
 
     #[test]
     fn test_gc_runtime_opcodes_error() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let cases = vec![
             (
@@ -36086,8 +36450,9 @@ mod tests {
 
     #[test]
     fn test_gc_alloc_and_init_with_configured_runtime() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_gc_backend();
+        let backend = make_gc_backend();
 
         let inputargs = vec![];
         let ops = vec![
@@ -36135,7 +36500,7 @@ mod tests {
         assert!(!obj.is_null());
         assert_eq!(unsafe { (*header_of(obj.0)).type_id() }, 7);
         assert_eq!(unsafe { *(obj.0 as *const u64) }, 0xDEAD);
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             tid_store_address_op(&clif, 7, "load"),
             "fast path must store tid 7 at nursery free:\n{clif}"
@@ -36166,8 +36531,9 @@ mod tests {
     /// cleared before the 4-byte type-id store.
     #[test]
     fn varsize_frame_fast_path_clears_recycled_has_shadow() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_gc_backend();
+        let backend = make_gc_backend();
 
         let inputargs = vec![];
         let ops = vec![
@@ -36219,7 +36585,7 @@ mod tests {
             "varsize-frame fast path must clear HAS_SHADOW from a recycled slot, hdr={:#x}",
             hdr.tid_and_flags
         );
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             tid_store_address_op(&clif, 0, "load"),
             "fast path must zero the header word at nursery free:\n{clif}"
@@ -36239,9 +36605,10 @@ mod tests {
     /// `CallMallocNursery` does (`needs_jf_ptr` / `get_pinned_reg`).
     #[test]
     fn new_after_preamble_malloc_refreshes_jf_ptr() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_gc_backend();
-        backend.skip_gc_rewrite = true;
+        let backend = make_gc_backend();
+        backend.set_skip_gc_rewrite(true);
         let inputargs = vec![];
         let ops = vec![
             mk_op(
@@ -36282,6 +36649,7 @@ mod tests {
     /// the helper that runs `finish_nursery_object`.
     #[test]
     fn new_inline_bump_is_plain_types_only() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         NEW_BUMP_DESTRUCTOR_RUNS.store(0, Ordering::SeqCst);
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -36291,8 +36659,8 @@ mod tests {
         });
         let dtor_tid =
             gc.register_type(TypeInfo::with_destructor(16, new_bump_counting_destructor));
-        let mut backend = backend_with_gc(gc);
-        backend.skip_gc_rewrite = true;
+        let backend = backend_with_gc(gc);
+        backend.set_skip_gc_rewrite(true);
         let inputargs = vec![];
         let ops = vec![
             mk_op_with_descr(OpCode::New, &[], 0, make_size_descr(16, dtor_tid), &arena),
@@ -36306,7 +36674,7 @@ mod tests {
         ];
         let token = JitCellToken::new(1518);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             !tid_store_address_op(&clif, dtor_tid as i64, "load"),
             "non-plain New must not take the header-only bump:\n{clif}"
@@ -36323,8 +36691,9 @@ mod tests {
 
     #[test]
     fn test_gc_batched_allocation_layout_with_configured_runtime() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_gc_backend();
+        let backend = make_gc_backend();
         // Constants: 10000=56(total_size), 10001=-8(tid_ofs), 10002=1(tid1),
         // 10003=8(word), 10004=24(incr), 10005=2(tid2)
 
@@ -36384,7 +36753,7 @@ mod tests {
         assert_eq!(obj1.0, obj0.0 + 24);
         assert_eq!(unsafe { (*header_of(obj0.0)).type_id() }, 1);
         assert_eq!(unsafe { (*header_of(obj1.0)).type_id() }, 2);
-        let clif = backend.last_body_clif.clone();
+        let clif = backend.last_body_clif();
         assert!(
             tid_store_address_op(&clif, 1, "load"),
             "fast path must store tid 1 at nursery free:\n{clif}"
@@ -36401,6 +36770,7 @@ mod tests {
 
     #[test]
     fn following_nursery_tid_reads_pool_and_inline_consts() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let malloc = mk_op(
             OpCode::CallMallocNursery,
@@ -36538,8 +36908,9 @@ mod tests {
 
     #[test]
     fn test_gc_varsize_alloc_and_length_init_with_configured_runtime() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
-        let mut backend = make_gc_backend();
+        let backend = make_gc_backend();
         // Constants: 10000=0(len_ofs), 10001=8(size), 10002=0(kind), 10003=8(itemsize)
 
         let ad = make_array_descr(16, 8, Type::Int, Some(0));
@@ -36602,6 +36973,7 @@ mod tests {
 
     #[test]
     fn test_gc_call_malloc_array_helper_with_configured_runtime() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // The production helper receives a layout-registry type id.  Keep the
         // fixture subject to that same contract: a header carrying an
@@ -36617,7 +36989,7 @@ mod tests {
         }
         let array_tid = gc.register_type(TypeInfo::varsize(8, 8, 0, false, Vec::new()));
         assert_eq!(array_tid, 7);
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -36668,6 +37040,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_gc_wb_executes_with_configured_runtime() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -36676,7 +37049,7 @@ mod tests {
         });
         gc.register_type(TypeInfo::simple(16));
         let obj = majit_gc::GcAllocator::alloc_oldgen_typed(&mut gc, 0, 16);
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -36718,6 +37091,7 @@ mod tests {
     /// the nursery for jitframe + 2 user allocs (third overflows).
     #[test]
     fn test_gc_collecting_alloc_preserves_live_ref_inputs() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -36747,7 +37121,7 @@ mod tests {
         });
         let tid = gc.register_type(TypeInfo::simple(payload_size));
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         // test_gc_integration.py:808-817:
         //   []
@@ -36815,6 +37189,7 @@ mod tests {
 
     #[test]
     fn test_gc_collecting_alloc_preserves_live_ref_results() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -36824,7 +37199,7 @@ mod tests {
         });
         let tid = gc.register_type(TypeInfo::simple(16));
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let fd = make_field_descr(0, 8, Type::Int, true);
         let inputargs = vec![];
@@ -36890,6 +37265,7 @@ mod tests {
 
     #[test]
     fn test_setfield_gc_from_old_object_keeps_young_ref_alive_across_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -36917,7 +37293,7 @@ mod tests {
         let filler = gc.alloc_with_type(young_node_tid, 16);
         assert!(gc.is_in_nursery(filler.0));
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let ref_fd = make_field_descr(0, 8, Type::Ref, false);
         let int_fd = make_field_descr(0, 8, Type::Int, true);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -36981,9 +37357,10 @@ mod tests {
 
     #[test]
     fn test_newstr_without_descr_compiles_via_builtin_layout() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
+        let backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
             Mutex::new(TrackingGcState::default()),
         ))));
 
@@ -37024,9 +37401,10 @@ mod tests {
 
     #[test]
     fn test_copystrcontent_without_descr_compiles_via_builtin_layout() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
+        let backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
             Mutex::new(TrackingGcState::default()),
         ))));
 
@@ -37073,9 +37451,10 @@ mod tests {
 
     #[test]
     fn test_newunicode_without_descr_uses_wide_items() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
+        let backend = CraneliftBackend::with_gc_allocator(Box::new(TrackingGc::new(Arc::new(
             Mutex::new(TrackingGcState::default()),
         ))));
 
@@ -37108,9 +37487,10 @@ mod tests {
 
     #[test]
     fn test_strhash_without_descr_reads_cached_hash_layout() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let op = |oc, args: &[OpRef]| {
@@ -37152,9 +37532,10 @@ mod tests {
 
     #[test]
     fn test_unicodehash_without_descr_reads_cached_hash_layout() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let op = |oc, args: &[OpRef]| {
@@ -37194,6 +37575,7 @@ mod tests {
 
     #[test]
     fn test_call_i_preserves_live_ref_inputs_across_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37209,7 +37591,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xABCDEF01;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let descr = make_call_descr(vec![Type::Int], Type::Int);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -37260,6 +37642,7 @@ mod tests {
     /// which may still name the corpse. Slot 0 is the moved input ref.
     #[test]
     fn test_raw_done_ref_returns_moved_object_after_minor_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37275,7 +37658,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xABCDEF01;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         backend.set_done_with_this_frame_descr_ref(super::DONE_WITH_THIS_FRAME_DESCR_REF.clone());
 
         let descr = make_call_descr(vec![Type::Int], Type::Void);
@@ -37318,6 +37701,7 @@ mod tests {
 
     #[test]
     fn test_cond_call_n_preserves_live_ref_inputs_across_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37333,7 +37717,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xFACEB00C;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let descr = make_call_descr(vec![Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -37382,6 +37766,7 @@ mod tests {
     /// nursery refs unforwarded in JitFrame slots.
     #[test]
     fn test_cond_call_n_publishes_gcmap_when_effectinfo_cannot_collect() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37397,7 +37782,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xFACEB00C;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let descr = make_call_descr_cannot_collect(vec![Type::Int], Type::Void);
         let inputargs = vec![InputArg::new_ref_rc(0)];
@@ -37440,6 +37825,7 @@ mod tests {
 
     #[test]
     fn test_deadframe_ref_survives_collection_after_execute_token() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37455,7 +37841,7 @@ mod tests {
             *(root.0 as *mut u64) = 0x12345678;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -37507,6 +37893,7 @@ mod tests {
     /// nothing, which is exactly what the old-gen fixture next door does.
     #[test]
     fn test_deadframe_nursery_jitframe_moves_across_collection() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37522,7 +37909,7 @@ mod tests {
             *(root.0 as *mut u64) = 0x5EED_5EED;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -37593,6 +37980,7 @@ mod tests {
     /// makes the holder's address irrelevant.
     #[test]
     fn test_moved_deadframe_still_reads_the_moved_jitframe() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37608,7 +37996,7 @@ mod tests {
             *(root.0 as *mut u64) = 0xC0FF_EE00;
         }
 
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let ops = vec![
@@ -37668,6 +38056,7 @@ mod tests {
     /// wrapper has gone away.
     #[test]
     fn test_deadframe_drop_preserves_the_frames_gcmap() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
@@ -37681,7 +38070,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut u64) = 0x0F01_2CED;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
@@ -37716,10 +38105,11 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_passes() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // GUARD_NOT_INVALIDATED should pass (not side-exit) when the loop
         // has not been invalidated.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let ops = vec![
@@ -37755,11 +38145,12 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_fails_after_invalidation() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // After calling invalidate(), GUARD_NOT_INVALIDATED should fail and
         // the compiled code should side-exit through the guard's fail path.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
 
@@ -37814,11 +38205,12 @@ mod tests {
 
     #[test]
     fn test_guard_not_invalidated_in_loop() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // Verify GUARD_NOT_INVALIDATED works inside a loop that runs
         // multiple iterations before being invalidated.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         // Loop: i = i + 1; guard_not_invalidated; guard i < limit; jump
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -37876,10 +38268,11 @@ mod tests {
 
     #[test]
     fn test_invalidate_via_backend_trait() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // Verify that Backend::invalidate_loop() properly sets the flag.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
 
@@ -37930,12 +38323,13 @@ mod tests {
 
     #[test]
     fn test_guard_not_forced_2_keeps_failargs_after_finish() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // runner_test.py `test_guard_not_forced_2`: force a returned token,
         // not just a token inside a still-running CALL_MAY_FORCE. FINISH's
         // result slot must not overwrite the guard's frame locations.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![rb(OpRef::int_op(2))]);
@@ -37966,6 +38360,7 @@ mod tests {
 
     #[test]
     fn test_sort_slot_stores_orders_by_offset_and_keeps_last_writer() {
+        let _test_gil = crate::test_gil();
         let unsorted = vec![(80, "a"), (64, "b"), (80, "c"), (72, "d"), (96, "e")];
         assert_eq!(
             sort_slot_stores(unsorted),
@@ -37979,6 +38374,7 @@ mod tests {
 
     #[test]
     fn test_pack_fail_locs_holes_duplicates_and_homes() {
+        let _test_gil = crate::test_gil();
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let r0 = OpRef::input_arg_ref(0);
@@ -38044,6 +38440,7 @@ mod tests {
 
     #[test]
     fn demoted_home_index_map_one_slot_per_box_across_labels() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
@@ -38062,6 +38459,7 @@ mod tests {
 
     #[test]
     fn loop_ref_root_tail_reuses_nonoverlapping_homes() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // Two nursery mallocs whose last uses do not overlap: FrameManager
         // reuses the tail slot (`assign_bridge_homes_linear_scan`). Union
@@ -38113,6 +38511,7 @@ mod tests {
 
     #[test]
     fn test_bridge_bind_homes_skips_fixed_area() {
+        let _test_gil = crate::test_gil();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let no_fixed = bridge_bind_homes(&inputargs, &[0, 3], 0);
         assert_eq!(no_fixed.get(&0), Some(&0));
@@ -38124,6 +38523,7 @@ mod tests {
 
     #[test]
     fn test_assign_bridge_ref_root_slots_starts_at_fixed_area() {
+        let _test_gil = crate::test_gil();
         let mut slots = [(0u32, 99usize)];
         let bind = IndexMap::new();
         let mut occupied = IndexSet::new();
@@ -38142,6 +38542,7 @@ mod tests {
 
     #[test]
     fn test_compute_bridge_home_intervals_and_linear_scan_reuse() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // Four bind ints die at the two IntAdds; the new Ref reuses slot 0.
         let inputargs = vec![
@@ -38204,6 +38605,7 @@ mod tests {
 
     #[test]
     fn test_label_crossing_interval_extends_to_end() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         let ops = vec![
@@ -38245,6 +38647,7 @@ mod tests {
 
     #[test]
     fn test_label_bridge_identity_floor_skips_slot_zero() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         // LABEL arity 1 owns slot 0 (`_ll_initial_locs`). A later Ref must
         // not reuse a dead preamble bind home inside that span.
@@ -38304,9 +38707,10 @@ mod tests {
 
     #[test]
     fn test_gnf2_holes_and_homed_refs_add_no_dense_slots() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
         let guard = mk_op(OpCode::GuardNotForced2, &[], OpRef::NONE.raw(), &arena);
         guard.setfailargs(smallvec::smallvec![
@@ -38360,12 +38764,13 @@ mod tests {
 
     #[test]
     fn test_label_arity_floors_max_output_when_guards_pack_small() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         // Packed failargs can be narrower than a later LABEL. The loader
         // still reads `ITEM0 + i*8` for `0..arity`, so the dense region
         // has to cover those slots.
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let add1 = mk_op(
             OpCode::IntAdd,
@@ -38416,6 +38821,7 @@ mod tests {
 
     #[test]
     fn test_live_bridge_source_slots_stops_at_inputarg_limit() {
+        let _test_gil = crate::test_gil();
         let locs: [u16; 4] = [5, 0xFFFF, 5, 9];
         assert_eq!(live_bridge_source_slots(&locs, 1), vec![5]);
         assert_eq!(live_bridge_source_slots(&locs, 2), vec![5, 5]);
@@ -38427,6 +38833,7 @@ mod tests {
     /// and host `execute_bridge` must read the same physical image.
     #[test]
     fn test_bridge_bind_homes_hit_and_host() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -38440,7 +38847,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut u64) = 0xB1D0_0001;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let i0 = OpRef::input_arg_int(0);
         let r = OpRef::input_arg_ref(2);
         // Extra unused Int inputarg floors the parent `max_output` so the
@@ -38523,6 +38930,7 @@ mod tests {
     /// hole reuse must be strictly smaller on this 4-ref parent.
     #[test]
     fn test_bridge_frame_depth_reuses_bind_and_holes() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -38533,7 +38941,7 @@ mod tests {
         });
         gc.register_type(TypeInfo::simple(16));
         let roots: Vec<GcRef> = (0..4).map(|_| gc.alloc_with_type(0, 16)).collect();
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let args = [
             OpRef::input_arg_ref(0),
             OpRef::input_arg_ref(1),
@@ -38607,10 +39015,11 @@ mod tests {
 
     #[test]
     fn test_bridge_gnf2_force_preserves_int_inputarg_from_slot_0() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
         let loop_inputargs = vec![InputArg::new_int_rc(0)];
         let parent_guard = mk_op(
@@ -38688,6 +39097,7 @@ mod tests {
 
     #[test]
     fn test_bridge_gnf2_force_preserves_ref_inputarg_from_slot_0() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -38698,7 +39108,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
 
         let parent_guard = mk_op(
             OpCode::GuardFalse,
@@ -38786,9 +39196,10 @@ mod tests {
 
     #[test]
     fn test_bridge_without_gnf2_still_binds_slot_0() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let parent_guard = mk_op(
@@ -38834,6 +39245,7 @@ mod tests {
     /// so frame depth is the peak occupancy, not bind-count plus a fresh root.
     #[test]
     fn test_bridge_dead_bind_home_reused_by_new_ref() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -38843,7 +39255,7 @@ mod tests {
             ..GcConfig::default()
         });
         let tid = gc.register_type(TypeInfo::simple(16));
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let args = [
             OpRef::input_arg_int(0),
             OpRef::input_arg_int(1),
@@ -38959,9 +39371,10 @@ mod tests {
     /// hold the frame). The new int takes the next free slot.
     #[test]
     fn test_bridge_guard_dense_reuses_dead_inputarg_home() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
         let inputargs = vec![InputArg::new_int_rc(0)];
         let parent_guard = mk_op(
@@ -39023,10 +39436,11 @@ mod tests {
     /// A box live past GNF2 keeps its bind home; the call result packs around it.
     #[test]
     fn test_bridge_gnf2_live_past_box_keeps_home() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _guard = may_force_test_lock().lock();
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let i2 = OpRef::input_arg_int(2);
@@ -39109,6 +39523,7 @@ mod tests {
     /// A LABEL-bridge loop keeps a pre-label Ref alive across the back edge.
     #[test]
     fn test_label_bridge_keeps_pre_label_ref_across_back_edge() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -39122,7 +39537,7 @@ mod tests {
         unsafe {
             *(root.0 as *mut i64) = 99;
         }
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let i0 = OpRef::input_arg_int(0);
         let r0 = OpRef::input_arg_ref(1);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
@@ -39222,6 +39637,7 @@ mod tests {
     /// dead preamble inputarg takes a slot past `_ll_initial_locs`.
     #[test]
     fn test_label_bridge_new_ref_sits_past_identity_slots() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
@@ -39231,7 +39647,7 @@ mod tests {
             ..GcConfig::default()
         });
         let tid = gc.register_type(TypeInfo::simple(16));
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let i0 = OpRef::input_arg_int(0);
         let i1 = OpRef::input_arg_int(1);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
@@ -39318,6 +39734,7 @@ mod tests {
     /// at their bind homes (no compact 0..N map).
     #[test]
     fn test_bridge_homed_ref_rooted_across_collect() {
+        let _test_gil = crate::test_gil();
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let (backend, token, root, _arena) =
             register_carried_bridge_fixture(0xB1D0_00C1, 9_100_010);
@@ -39336,14 +39753,16 @@ mod tests {
     /// even when the HIT/host path binds inputargs to non-identity homes.
     #[test]
     fn test_label_bridge_reentry_reads_identity_slots() {
+        let _test_gil = crate::test_gil();
         jump_into_bridge_label_preserves_ref_failargs();
     }
 
     #[test]
     fn test_guard_duplicate_box_one_dense_slot() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0)];
         let guard = mk_op(
             OpCode::GuardTrue,
@@ -39393,9 +39812,10 @@ mod tests {
 
     #[test]
     fn test_guard_hole_rd_loc_is_ffff() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard_op = mk_op(
             OpCode::GuardTrue,
@@ -39440,9 +39860,10 @@ mod tests {
 
     #[test]
     fn test_bridge_from_guard_with_hole_reads_packed_values() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
         let tail = make_label_descr(1_500_380);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let guard = mk_op(
@@ -39505,9 +39926,10 @@ mod tests {
 
     #[test]
     fn test_compiled_guard_fail_arg_types_include_int_ref_float() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![
             InputArg::new_int_rc(0),
@@ -39563,9 +39985,10 @@ mod tests {
     /// is the primary guarantee (enforced by CI warning checks).
     #[test]
     fn test_all_opcodes_covered_in_backend() {
+        let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
-        let mut backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
@@ -39616,6 +40039,7 @@ mod tests {
 
     #[test]
     fn eval_breaker_poll_deopts_when_bitmask_set() {
+        let _test_gil = crate::test_gil();
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
@@ -39656,6 +40080,7 @@ mod tests {
 
     #[test]
     fn merged_bridge_entry_uses_logical_failargs_and_skips_holes() {
+        let _test_gil = crate::test_gil();
         let args = [
             OpRef::input_arg_int(0),
             OpRef::NONE,
@@ -39670,6 +40095,7 @@ mod tests {
 
     #[test]
     fn eval_breaker_poll_cross_trace_uses_same_word() {
+        let _test_gil = crate::test_gil();
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 

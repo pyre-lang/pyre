@@ -41,7 +41,7 @@ use crate::nursery::NurseryPtrs;
 pub const WORD: usize = 8;
 
 /// Words in the container.
-pub const THREADLOCAL_WORDS: usize = 33;
+pub const THREADLOCAL_WORDS: usize = 36;
 
 /// First word the fixed fields own; the words below it are
 /// `ThreadLocalReference` slots.
@@ -71,8 +71,22 @@ pub const TLFIELD_NURSERY_FREE_OFS: usize = 31 * WORD;
 /// `tlfield_nursery_top` — the live bump limit when this thread owns it.
 pub const TLFIELD_NURSERY_TOP_OFS: usize = 32 * WORD;
 
+/// JIT shadow-stack top. `shadowstack.py ShadowStackPool.thread_run` swaps
+/// upstream's global `root_stack_top`; pyre keeps the word in each thread's
+/// container, read via `threadlocal_addr`, like the nursery words (design §3.3).
+pub const TLFIELD_JF_ROOT_STACK_TOP_OFS: usize = 33 * WORD;
+/// JIT shadow-stack limit, updated with the top whenever its buffer grows.
+pub const TLFIELD_JF_ROOT_STACK_LIMIT_OFS: usize = 34 * WORD;
+/// Handle to this thread's current `TraceAttempt`.
+///
+/// Upstream's MetaInterp is a local on this thread's stack (`warmstate.py`
+/// `bound_reached`, `compile.py` `_trace_and_compile_from_bridge`); this word
+/// is the handle to it.
+pub const TLFIELD_CURRENT_TRACE_ATTEMPT_OFS: usize = 35 * WORD;
+
 const _: () = assert!(TLFIELD_NURSERY_TOP_OFS == TLFIELD_NURSERY_FREE_OFS + WORD);
-const _: () = assert!(TLFIELD_NURSERY_TOP_OFS + WORD == THREADLOCAL_WORDS * WORD);
+const _: () = assert!(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS == TLFIELD_JF_ROOT_STACK_LIMIT_OFS + WORD);
+const _: () = assert!(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS + WORD == THREADLOCAL_WORDS * WORD);
 const _: () = assert!(std::mem::size_of::<NurseryPtrs>() == 2 * WORD);
 
 #[repr(C, align(16))]
@@ -171,6 +185,87 @@ pub fn try_threadlocal_nursery_ptrs() -> Option<*mut NurseryPtrs> {
                 .cast()
         })
         .ok()
+}
+
+/// This thread's current `TraceAttempt`, as an erased `*mut TraceAttempt<S>`.
+///
+/// Upstream's MetaInterp is a local on this thread's stack; this word is the
+/// handle to it. Reads the word only; `threadlocalref_addr` also fills
+/// `p_errno` / `thread_ident` and is the compiled-code path.
+#[inline(always)]
+pub fn current_trace_attempt() -> usize {
+    THREADLOCALS.with(|t| unsafe {
+        *t.0.get()
+            .cast::<i64>()
+            .byte_add(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS)
+            .cast::<usize>()
+    })
+}
+
+/// Store this thread's current `TraceAttempt` word.
+#[inline]
+pub fn set_current_trace_attempt(ptr: usize) {
+    unsafe {
+        *threadlocalref_addr()
+            .byte_add(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS)
+            .cast::<usize>() = ptr;
+    }
+}
+
+/// Clear the attempt word without recreating the container during teardown.
+#[inline]
+pub fn clear_current_trace_attempt() {
+    let _ = THREADLOCALS.try_with(|t| unsafe {
+        *t.0.get()
+            .cast::<i64>()
+            .byte_add(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS)
+            .cast::<usize>() = 0;
+    });
+}
+
+/// [`current_trace_attempt`] when the container is still alive.
+#[inline]
+pub fn try_current_trace_attempt() -> Option<usize> {
+    THREADLOCALS
+        .try_with(|t| unsafe {
+            *t.0.get()
+                .cast::<i64>()
+                .byte_add(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS)
+                .cast::<usize>()
+        })
+        .ok()
+}
+
+/// First word of a live `TraceAttempt`: `unsafe fn(*mut u8)` that drops this
+/// thread's attempt chain and clears the word. Takes the GIL if initialized
+/// and not held, so live-list unlink is safe from `gc_thread_die`. A cleared
+/// word is a no-op and does not take the GIL, so the second `gc_thread_die`
+/// from `RuntimeThread` TLS drop is safe. `GilGuard::acquire` runs
+/// `gc_thread_run` / `note_cursor_owner`, which cannot mint or read
+/// `CURSOR_OWNER_EXIT` during thread teardown. When the GIL is needed but
+/// that TLS is already gone, the chain is left allocated: unlinking it
+/// without the GIL would race another thread's live-list update.
+pub(crate) fn invoke_current_trace_attempt_release() {
+    let Some(ptr) = try_current_trace_attempt() else {
+        return;
+    };
+    if ptr == 0 {
+        return;
+    }
+    let need_gil = crate::rgil::gil_is_initialized() && !crate::rgil::am_i_holding_the_gil();
+    if need_gil && CURSOR_OWNER_EXIT.try_with(|_| {}).is_err() {
+        return;
+    }
+    let _gil = need_gil.then(crate::rgil::GilGuard::acquire);
+    let Some(ptr) = try_current_trace_attempt() else {
+        return;
+    };
+    if ptr == 0 {
+        return;
+    }
+    let release = unsafe { *(ptr as *const unsafe fn(*mut u8)) };
+    unsafe { release(ptr as *mut u8) };
+    clear_current_trace_attempt();
 }
 
 /// `rthread.py` `gc_thread_die` for the nursery cursor. Registered by

@@ -8411,6 +8411,7 @@ mod tests {
 
     #[test]
     fn block_label_name_yields_distinct_per_block() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use super::super::flow::Block;
         let b1 = Block::shared(Vec::new());
         let b2 = Block::shared(Vec::new());
@@ -8426,6 +8427,7 @@ mod tests {
 
     #[test]
     fn call_flavor_round_trip_through_effect_info() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // call.py:282-303 maps each ExtraEffect to one CallFlavor; the
         // round-trip property is `dispatch_kind_for_effect_info(
         // effect_info_for_call_flavor(f)) == f` for every flavor whose
@@ -8495,6 +8497,7 @@ mod tests {
     /// other refuses to.
     #[test]
     fn plain_flavor_slot_and_effect_info_name_the_same_row() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let slot = slot_for_call_flavor(CallFlavor::Plain);
         assert_eq!(slot, majit_metainterp::EffectInfoSlot::Unanalyzed);
         assert_eq!(
@@ -8505,6 +8508,7 @@ mod tests {
 
     #[test]
     fn analyzer_absent_plain_and_may_force_both_resolve_to_most_general() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `call.py getcalldescr` reaches `EF_CAN_RAISE` and
         // `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE` only with write-analyzer
         // output in hand; both rows carry the callee's concrete write set.
@@ -8537,6 +8541,7 @@ mod tests {
 
     #[test]
     fn intern_call_descr_stub_dedupes_by_effect_and_arg_kinds_and_result_kind() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Two calls with the same (EffectInfo, Vec<Kind>, Option<Kind>)
         // must return the same `Arc` (shared identity for graph-side
         // recorders).
@@ -8576,6 +8581,7 @@ mod tests {
 
     #[test]
     fn flatten_descr_by_ptr_recognises_call_descr_stub() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Round-trip property: an interned `CallDescrStub` lowered via
         // `flatten_descr_by_ptr` must produce a structurally-equivalent
         // SSA-side `Operand::Descr(DescrOperand::CallDescrStub(_))`.
@@ -8597,6 +8603,7 @@ mod tests {
 
     #[test]
     fn flatten_field_descr_preserves_display_name_and_cache_key_owner() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescr};
 
         // descr.py keeps these two spellings separate: FIELDNAME keys
@@ -8630,6 +8637,7 @@ mod tests {
 
     #[test]
     fn flatten_w_f_trace_descr_keeps_frame_debug_data_owner() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let field = pyre_jit_trace::descr::frame_debug_data_w_f_trace_descr();
         let by_ptr = super::super::flow::DescrByPtr(field);
         match flatten_descr_by_ptr(&by_ptr) {
@@ -8657,6 +8665,7 @@ mod tests {
 
     #[test]
     fn plain_cannot_raise_no_heap_skips_check_can_raise() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // effectinfo.py `check_can_raise(self, ignore_memoryerror=False)`:
         //   `return self.extraeffect > self.EF_CANNOT_RAISE`
         // EF_CANNOT_RAISE == 2, so the analyzer-confirmed-clean cannot-raise
@@ -8691,6 +8700,7 @@ mod tests {
 
     #[test]
     fn register_repr_matches_rpython() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // RPython `flatten.py` `return "%%%s%d" % (self.kind[0], self.index)`.
         assert_eq!(Register::new(Kind::Int, 0).kind.first_char(), 'i');
         assert_eq!(Register::new(Kind::Ref, 3).kind.first_char(), 'r');
@@ -8699,6 +8709,7 @@ mod tests {
 
     #[test]
     fn kind_as_str_roundtrip() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // RPython `flatten.py` `KINDS = ['int', 'ref', 'float']`.
         assert_eq!(Kind::Int.as_str(), "int");
         assert_eq!(Kind::Ref.as_str(), "ref");
@@ -8707,6 +8718,7 @@ mod tests {
 
     #[test]
     fn label_equality_follows_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // RPython `flatten.py __eq__` eq compares `.name`.
         assert_eq!(Label::new("foo"), Label::new("foo"));
         assert_ne!(Label::new("foo"), Label::new("bar"));
@@ -8714,12 +8726,14 @@ mod tests {
 
     #[test]
     fn tlabel_equality_follows_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_eq!(TLabel::new("foo"), TLabel::new("foo"));
         assert_ne!(TLabel::new("foo"), TLabel::new("bar"));
     }
 
     #[test]
     fn descr_vable_array_field_helper_wraps_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `rpython/jit/metainterp/virtualizable.py:73 array_field_descrs[i]`
         // is carried at SSARepr level via `DescrOperand::VableArrayField(i)`.
         match Operand::descr_vable_array_field(0) {
@@ -8733,6 +8747,7 @@ mod tests {
 
     #[test]
     fn descr_vable_array_helper_wraps_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `rpython/jit/metainterp/virtualizable.py:58 array_descrs[i]` is
         // carried at SSARepr level via `DescrOperand::VableArray(i)`,
         // paired with `VableArrayField(i)` at the trailing operand
@@ -8748,6 +8763,7 @@ mod tests {
 
     #[test]
     fn descr_vable_static_field_helper_wraps_index() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `rpython/jit/metainterp/virtualizable.py:71 static_field_descrs[i]`
         // is carried at SSARepr level via `DescrOperand::VableStaticField(i)`,
         // emitted as the trailing descr operand of `getfield_vable_<kind>`
@@ -8766,6 +8782,7 @@ mod tests {
 
     #[test]
     fn graph_flattener_emits_loop_header_from_graph_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let op = SpaceOperation::new("loop_header", vec![Constant::signed(0).into()], None, 17);
         let mut ssarepr = SSARepr::new("test");
         let mut empty_regallocs = empty_regallocs();
@@ -8792,6 +8809,7 @@ mod tests {
 
     #[test]
     fn graph_flattener_preserves_jit_merge_point_graph_shape() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let frame = Variable::new(VariableId(10), Kind::Ref);
         let ec = Variable::new(VariableId(11), Kind::Ref);
         // Pre-resolve the `pycode` opaque pointer to a `Signed(99)`
@@ -8881,6 +8899,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_walks_all_blocks_and_emits_each_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Synthetic graph with two blocks; each contains a loop_header
         // op with a distinct offset tag.  flatten_graph must walk every
         // block and emit one Insn per SpaceOperation.
@@ -8929,6 +8948,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_inserts_renamings_for_fallthrough_links() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, FunctionGraph, Link};
         let src = Variable::new(VariableId(0), Kind::Ref);
         let dst = Variable::new(VariableId(1), Kind::Ref);
@@ -8969,6 +8989,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_emits_exception_dispatch_and_last_exc_loads() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, ExitSwitch, FunctionGraph, Link, c_last_exception};
         let normal = Variable::new(VariableId(0), Kind::Ref);
         let exc_type = Variable::new(VariableId(1), Kind::Int);
@@ -9073,6 +9094,7 @@ mod tests {
     /// the normal link.
     #[test]
     fn insert_exits_raise_op_still_lowers_every_canraise_link() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, ExitSwitch, FunctionGraph, Link, c_last_exception};
         let exc_type = Variable::new(VariableId(0), Kind::Int);
         let exc_value = Variable::new(VariableId(1), Kind::Ref);
@@ -9134,6 +9156,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_emits_boolean_branch_exits() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, Constant, ExitSwitch, FunctionGraph, Link};
 
         let cond = Variable::new(VariableId(0), Kind::Int);
@@ -9181,6 +9204,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_emits_integer_switch_exits() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, Constant, ExitSwitch, FunctionGraph, Link};
 
         let selector = Variable::new(VariableId(0), Kind::Int);
@@ -9251,6 +9275,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_emits_unreachable_op_and_marker_for_switch_without_default() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, Constant, ExitSwitch, FunctionGraph, Link};
 
         let selector = Variable::new(VariableId(0), Kind::Int);
@@ -9295,6 +9320,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_routes_str_default_link_to_default_branch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `flatten.py:280 if link.exitcase != 'default':` — the
         // catch-all switch link is identified by the string sentinel
         // `"default"`.  Pyre's strict `is_default_exitcase`
@@ -9355,6 +9381,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "flatten_graph: switch link requires Signed/Bool llexitcase")]
     fn flatten_graph_panics_on_none_exitcase_switch_link() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // RPython `flatten.py:280` recognises ONLY `Str("default")` as
         // the switch catch-all; `None` exitcase on a switch link is a
         // walker non-orthodoxy.  After the strict
@@ -9395,6 +9422,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_emits_tuple_goto_if_not_exitswitch() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{
             Block, Constant, ExitSwitch, ExitSwitchElement, FunctionGraph, Link,
         };
@@ -9443,6 +9471,7 @@ mod tests {
 
     #[test]
     fn graph_flattener_emits_generic_result_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let src = Variable::new(VariableId(0), Kind::Ref);
         let dst = Variable::new(VariableId(1), Kind::Ref);
         let op = SpaceOperation::new("type", vec![src.into()], Some(dst.into()), 23);
@@ -9498,6 +9527,7 @@ mod tests {
     /// without `lowering_ctx` it passes through as a raw `setattr` Insn.
     #[test]
     fn serialize_op_elides_setattr_under_lowering_ctx() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let obj = Variable::new(VariableId(0), Kind::Ref);
         let attr = Variable::new(VariableId(1), Kind::Ref);
         let val = Variable::new(VariableId(2), Kind::Ref);
@@ -9572,6 +9602,7 @@ mod tests {
     /// without disturbing an already-colored inputarg.
     #[test]
     fn color_leaked_arg_variables_colors_unproduced_ref_arg() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use crate::jit::flow::{Block, FunctionGraph};
         // `already` (Ref) is a pre-colored inputarg.  `leaked` (Ref) is
         // referenced by `bool(leaked)` but is never an inputarg nor any
@@ -9664,6 +9695,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_with_lowering_lowers_retired_family_hlops() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // a graph carrying one HLOp from each of the four
         // retired families must lower to the matching `residual_call_*`
         // Insn shape under `flatten_graph_with_lowering`.  Builds a
@@ -9784,6 +9816,7 @@ mod tests {
 
     #[test]
     fn lowering_emits_trailing_live_after_residual_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `jtransform.py handle_residual_call` pairs a
         // `residual_call_*` with a trailing `('-live-', [], None)` so the
         // metainterp can snapshot the post-call `guard_no_exception`
@@ -9839,6 +9872,7 @@ mod tests {
 
     #[test]
     fn walker_path_emits_trailing_live_after_inline_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `jtransform.py handle_regular_call` always appends `-live-`
         // after `inline_call`.  The walker flatten (no `lowering_ctx`)
         // must do the same so `_setup_return_value_*` can read
@@ -9878,6 +9912,7 @@ mod tests {
 
     #[test]
     fn insn_needs_trailing_live_gates_residual_call_on_calldescr_canraise() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `jtransform.py handle_residual_call` emits the trailing
         // `-live-` iff `may_call_jitcodes or calldescr_canraise(calldescr)`.
         // The canonical driver has no `may_call_jitcodes` site, so the gate
@@ -9900,6 +9935,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_with_lowering_byte_equivalent_across_blocks() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Pin that the per-family `(opname, fn_idx)` lowering survives the
         // GraphFlattener's `make_link` / `insert_exits` block boundary
         // emission (Labels, terminators, link renamings) without dropping
@@ -9991,6 +10027,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "flatten.py:282 insert_switch_exits invariant")]
     fn flatten_graph_with_lowering_2_exit_no_exitswitch_panics() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `flatten.py:282-309 insert_switch_exits` is only entered for
         // blocks that already carry a Variable exitswitch.  A 2-exit
         // block with `exitswitch = None` is a malformed graph shape
@@ -10038,6 +10075,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_without_lowering_ctx_preserves_passthrough() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // when `flatten_graph` (no ctx) sees a retired-
         // family HLOp like `add`, the legacy passthrough must still
         // emit `Insn::op("add", ...)` — no silent rewrite via the
@@ -10087,6 +10125,7 @@ mod tests {
 
     #[test]
     fn canonical_flatten_graph_resolves_ovf_via_pre_resolved_exception_pointers() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Combined Phase-4 pipeline: a graph with an `_ovf` rewrite
         // (canraise int_add_ovf with two exits → normal/overflow)
         // lowered through canonical `flatten_graph(graph, regallocs,
@@ -10165,6 +10204,7 @@ mod tests {
 
     #[test]
     fn canonical_flatten_graph_lowers_retired_family_via_cpu_lowering_ctx() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Production-shape pipeline: graph carries a BINARY_OP `add`
         // HLOp; canonical `flatten_graph(graph, regallocs, false,
         // Some(&cpu))` derives `LoweringContext` from
@@ -10224,6 +10264,7 @@ mod tests {
 
     #[test]
     fn canonical_flatten_graph_lowers_rtyped_signed_ref_link_arg() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // End-to-end pipeline: graph carrying an already-rtyped
         // `Signed(0xfeed)/Ref` link arg (the post-rtype shape the
         // canonical `flatten_graph(graph, regallocs, false, cpu=None)`
@@ -10329,6 +10370,7 @@ mod tests {
 
     #[test]
     fn binary_op_tag_for_opname_covers_runtime_ops_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Tag mapping must agree with
         // `pyre_interpreter::runtime_ops::binary_op_tag` for every
         // BinaryOperator the codewriter encodes.  Keep the two tables
@@ -10390,6 +10432,7 @@ mod tests {
 
     #[test]
     fn lower_binary_op_hlop_to_insn_emits_residual_call_ir_r() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Lowering an `add(lhs, rhs) → result`
         // HLOp must produce the same Insn shape that
         // `build_binary_op_residual_call_ir_r_insn` produces inline at the BINARY_OP
@@ -10486,6 +10529,7 @@ mod tests {
 
     #[test]
     fn lower_binary_op_hlop_returns_none_for_non_family_opname() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Out-of-family HLOp (`bool`, `lt`, ...): caller must fall
         // through to other lowering arms.  The helper returns None
         // without inspecting result/args so the caller can recover
@@ -10507,6 +10551,7 @@ mod tests {
 
     #[test]
     fn lower_binary_op_hlop_emits_inline_call_when_body_is_bound() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `binary_value_from_tag` is fully bound, so the HLOp lowers to
         // `jtransform.py handle_regular_call`'s `inline_call_ir_r`.
         let lhs = Variable::new(VariableId(0), Kind::Ref);
@@ -10554,6 +10599,7 @@ mod tests {
 
     #[test]
     fn compare_op_tag_for_opname_covers_runtime_ops_table() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Tag mapping must agree with
         // `pyre_interpreter::runtime_ops::compare_op_tag` for every
         // ComparisonOperator the codewriter encodes.  Six opnames
@@ -10589,6 +10635,7 @@ mod tests {
 
     #[test]
     fn lower_compare_op_hlop_to_insn_emits_residual_call_ir_r() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Lowering an `lt(lhs, rhs) → result` HLOp emits `inline_call_ir_r`
         // of `compare_value_from_tag` when that body is bound, and the residual
         // otherwise. The residual arm matches
@@ -10660,6 +10707,7 @@ mod tests {
 
     #[test]
     fn lower_compare_op_hlop_emits_inline_call_when_body_is_bound() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `compare_value_from_tag` is fully bound, so the HLOp lowers to
         // `jtransform.py handle_regular_call`'s `inline_call_ir_r`.
         let lhs = Variable::new(VariableId(0), Kind::Ref);
@@ -10716,6 +10764,7 @@ mod tests {
 
     #[test]
     fn lower_compare_op_hlop_to_insn_emits_is_op_tag() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // IS_OP routes through the same compare helper as COMPARE_OP;
         // `is` lowers to op_val tag 8 (`is_not` → 9). `compare_value_from_tag`
         // handles those tags via `is_w`, matching `compare_value_from_tag`.
@@ -10757,6 +10806,7 @@ mod tests {
 
     #[test]
     fn lower_compare_op_hlop_returns_none_for_non_family_opname() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v = Variable::new(VariableId(0), Kind::Ref);
         let r = Variable::new(VariableId(1), Kind::Ref);
         let op = SpaceOperation::new("add", vec![v.into(), v.into()], Some(r.into()), 0);
@@ -10775,6 +10825,7 @@ mod tests {
 
     #[test]
     fn build_compare_op_residual_call_ir_r_insn_matches_lower_helper() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte-equivalence cross-check: the production helper
         // `build_compare_op_residual_call_ir_r_insn` (reg-index API)
         // produces the same Insn as
@@ -10804,6 +10855,7 @@ mod tests {
 
     #[test]
     fn lower_bool_hlop_to_insn_emits_residual_call_r_i() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Lowering a `bool(operand) →
         // result` HLOp must produce the same Insn shape that
         // `build_truth_fn_residual_call_r_i_insn` produces inline at the
@@ -10871,6 +10923,7 @@ mod tests {
 
     #[test]
     fn lower_bool_hlop_returns_none_for_non_bool_opname() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cond = Variable::new(VariableId(0), Kind::Ref);
         let result = Variable::new(VariableId(1), Kind::Int);
         let op = SpaceOperation::new("neg", vec![cond.into()], Some(result.into()), 0);
@@ -10887,6 +10940,7 @@ mod tests {
 
     #[test]
     fn build_truth_fn_residual_call_r_i_insn_matches_lower_helper() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte-equivalence cross-check: the production helper
         // (reg-index API) produces the same Insn as the probe-side
         // helper (SpaceOperation API) when fed the corresponding
@@ -10908,6 +10962,7 @@ mod tests {
 
     #[test]
     fn lower_setitem_hlop_to_insn_emits_residual_call_r_v() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Lowering a `setitem(obj, key,
         // value)` HLOp (no result — `emit_frontend_setitem` records
         // the SpaceOperation with `result = None` per
@@ -10973,6 +11028,7 @@ mod tests {
 
     #[test]
     fn lower_store_slice_hlop_emits_residual_call_r_v() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Lowering a `store_slice(obj, start, stop, value)` HLOp (no result —
         // `emit_frontend_store_slice` records the SpaceOperation with `result
         // = None`) must produce a `residual_call_r_v` with args
@@ -11036,6 +11092,7 @@ mod tests {
 
     #[test]
     fn lower_setitem_hlop_returns_none_for_non_family() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let v = Variable::new(VariableId(0), Kind::Ref);
         // Wrong opname.
         let op = SpaceOperation::new("getitem", vec![v.into(), v.into(), v.into()], None, 0);
@@ -11070,6 +11127,7 @@ mod tests {
 
     #[test]
     fn build_store_subscr_fn_residual_call_r_v_insn_matches_lower_helper() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let obj = Variable::new(VariableId(0), Kind::Ref);
         let key = Variable::new(VariableId(1), Kind::Ref);
         let value = Variable::new(VariableId(2), Kind::Ref);
@@ -11114,6 +11172,7 @@ mod tests {
 
     #[test]
     fn flatten_op_to_insn_with_lowering_dispatches_binary_op_hlop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // the unified dispatcher must route a `add`
         // BINARY_OP HLOp through `lower_binary_op_hlop_to_insn` and
         // produce the same Insn shape the per-family helper produces
@@ -11143,6 +11202,7 @@ mod tests {
 
     #[test]
     fn flatten_op_to_insn_with_lowering_dispatches_compare_op_hlop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // dispatcher routes `lt` through
         // `lower_compare_op_hlop_to_insn` even when binary_op /
         // truth / store_subscr fn indices are also set on the ctx.
@@ -11171,6 +11231,7 @@ mod tests {
 
     #[test]
     fn flatten_op_to_insn_with_lowering_dispatches_bool_hlop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // dispatcher routes `bool(v) → r` through
         // `lower_bool_hlop_to_insn`.  Different residual_call shape
         // (`_r_i` vs `_ir_r`) and different result Kind (Int vs Ref)
@@ -11198,6 +11259,7 @@ mod tests {
 
     #[test]
     fn flatten_op_to_insn_with_lowering_dispatches_setitem_hlop() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // dispatcher routes void-result `setitem(obj,
         // key, value)` through `lower_setitem_hlop_to_insn`.  The
         // void-result arm exercises the dispatcher's no-result path,
@@ -11232,6 +11294,7 @@ mod tests {
 
     #[test]
     fn flatten_op_to_insn_with_lowering_falls_through_for_residual_call_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // for opnames outside the four retired families
         // (e.g. an already-lowered `residual_call_ir_r` SpaceOperation
         // as recorded by the factor-refactored families' graph
@@ -11282,6 +11345,7 @@ mod tests {
 
     #[test]
     fn build_load_const_fn_residual_call_ir_r_insn_emits_residual_call_ir_r() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // LoadConst factor refactor.  The
         // helper must produce the same `residual_call_ir_r` Insn shape
         // that `build_load_const_fn_residual_call_ir_r_insn` produced inline at
@@ -11355,6 +11419,7 @@ mod tests {
 
     #[test]
     fn build_load_const_fn_with_const_pycode_uses_const_ref_in_listr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `_with_const_pycode` variant: same shape as the register form, but
         // the single `ListR` element is `ConstRef(pycode_const)` instead of a
         // `Register`.  pyframe.py getcode promote-to-constant semantics —
@@ -11421,6 +11486,7 @@ mod tests {
 
     #[test]
     fn build_load_const_fn_residual_call_ir_r_insn_matches_flatten_of_residual_call_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte-equivalence cross-check: the Insn produced by the
         // production helper must match the Insn produced by feeding
         // the equivalent `residual_call_ir_r` SpaceOperation through
@@ -11471,6 +11537,7 @@ mod tests {
 
     #[test]
     fn build_load_global_fn_residual_call_ir_r_insn_emits_residual_call_ir_r() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // LoadGlobal factor refactor.  The
         // helper must produce the same `residual_call_ir_r` Insn shape
         // that `build_load_global_fn_residual_call_ir_r_insn` produced inline at
@@ -11563,6 +11630,7 @@ mod tests {
 
     #[test]
     fn build_load_global_fn_with_all_consts_uses_const_ref_for_all_three() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let ns_const: i64 = 0x0a0a_0a0au64 as i64;
         let pycode_const: i64 = 0x1234_5678_dead_beefu64 as i64;
         let frame_const: i64 = 0;
@@ -11609,6 +11677,7 @@ mod tests {
 
     #[test]
     fn build_load_global_fn_with_const_pycode_uses_const_ref_for_code_only() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `_with_const_pycode` variant: same shape as the register form, but
         // the middle `ListR` element is `ConstRef(pycode_const)` instead of a
         // `Register`.  ns_reg and frame_reg remain register operands —
@@ -11697,6 +11766,7 @@ mod tests {
 
     #[test]
     fn build_load_global_fn_residual_call_ir_r_insn_matches_flatten_of_residual_call_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte-equivalence cross-check: the Insn produced by the
         // production helper must match the Insn produced by feeding
         // the equivalent `residual_call_ir_r` SpaceOperation through
@@ -11747,6 +11817,7 @@ mod tests {
 
     #[test]
     fn build_load_global_helper_carries_distinct_effect_info_from_binary_op_helper() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // BINARY_OP records `MayForce`, LoadGlobal records `Plain`.
         // Neither callee was write-analyzed, so both resolve to
         // `EffectInfo::MOST_GENERAL` (`graphanalyze.py:109-112`
@@ -11801,6 +11872,7 @@ mod tests {
 
     #[test]
     fn build_call_fn_residual_call_r_r_insn_emits_residual_call_r_r_for_nargs_2() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // CALL family factor refactor.  The
         // helper must produce the same `residual_call_r_r` Insn shape
         // that `build_call_fn_residual_call_r_r_insn` produced inline at
@@ -11890,6 +11962,7 @@ mod tests {
 
     #[test]
     fn build_call_fn_residual_call_r_r_insn_handles_nargs_0_and_8_boundaries() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Boundary cases: nargs=0 (frame + callable, ListR len=2,
         // arg_kinds=[Ref;2]) and nargs=8 (frame + callable + 8 args,
         // ListR len=10, arg_kinds=[Ref;10]).  nargs > 8 falls through
@@ -11946,6 +12019,7 @@ mod tests {
 
     #[test]
     fn build_call_fn_residual_call_r_r_insn_matches_flatten_of_residual_call_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte-equivalence cross-check: the Insn produced by the
         // production helper must match the Insn produced by feeding
         // the equivalent `residual_call_r_r` SpaceOperation through
@@ -11999,6 +12073,7 @@ mod tests {
 
     #[test]
     fn build_box_int_fn_residual_call_ir_r_insn_emits_residual_call_ir_r() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // box_int_fn factor refactor.  The
         // helper must produce the same `residual_call_ir_r` Insn
         // shape that `build_box_int_fn_residual_call_ir_r_insn` produced inline at
@@ -12064,6 +12139,7 @@ mod tests {
 
     #[test]
     fn build_box_int_fn_residual_call_ir_r_insn_handles_zero_and_negative_vals() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The 3 production callsites pass different `val`s (literal
         // small int, 0 from UnaryNegative, lasti_py_pc which can be
         // negative-cast for sentinel values).  Verify the helper
@@ -12091,6 +12167,7 @@ mod tests {
 
     #[test]
     fn build_box_int_fn_residual_call_ir_r_insn_matches_flatten_of_residual_call_op() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Byte-equivalence cross-check: the Insn produced by the
         // production helper must match the Insn produced by feeding
         // the equivalent `residual_call_ir_r` SpaceOperation through
@@ -12132,17 +12209,20 @@ mod tests {
     #[test]
     #[should_panic(expected = "BUILD_SLICE expects argc=2 without step or argc=3 with step")]
     fn build_build_slice_fn_residual_call_ir_r_insn_rejects_two_arg_with_step() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = build_build_slice_fn_residual_call_ir_r_insn(19, 2, 1, 2, Some(3), 4);
     }
 
     #[test]
     #[should_panic(expected = "BUILD_SLICE expects argc=2 without step or argc=3 with step")]
     fn build_build_slice_fn_residual_call_ir_r_insn_rejects_three_arg_without_step() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = build_build_slice_fn_residual_call_ir_r_insn(19, 3, 1, 2, None, 4);
     }
 
     #[test]
     fn build_normalize_raise_varargs_fn_residual_call_r_r_insn_with_reg_cause() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `(frame:Ref, exc:Ref, cause:Ref) → Ref` MayForce.  Argc=2
         // callsite uses `Operand::Register(Ref, cause_reg)` for the
         // cause arg.
@@ -12212,6 +12292,7 @@ mod tests {
 
     #[test]
     fn build_normalize_raise_varargs_fn_residual_call_r_r_insn_with_const_ref_cause() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // argc=1 callsite passes `Operand::ConstRef(PY_NULL)` for the
         // cause arg.  ConstRef has Kind::Ref so the Insn shape stays
         // `residual_call_r_r` with arg_kinds=[Ref, Ref, Ref].
@@ -12245,6 +12326,7 @@ mod tests {
 
     #[test]
     fn build_get_current_exception_fn_residual_call_r_r_insn_emits_zero_arg_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // 0-arg `() → Ref` PlainCannotRaiseNoHeap.
         // Insn shape: `[ConstInt(fn_idx), ListR([]), Descr]
         // → Reg(Ref, dst)`.  arg_kinds is empty; flavor is PlainCannotRaiseNoHeap.
@@ -12291,6 +12373,7 @@ mod tests {
 
     #[test]
     fn build_set_current_exception_fn_residual_call_r_v_insn_emits_void_call() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // 1-arg `(exc:Ref) → Void` PlainCannotRaiseNoHeap.  Insn shape:
         // `[ConstInt(fn_idx), ListR([Reg(exc)]), Descr]` (no result).
         let insn = build_set_current_exception_fn_residual_call_r_v_insn(
@@ -12410,6 +12493,7 @@ mod tests {
 
     #[test]
     fn flatten_ovf_canraise_rewrites_to_jump_if_ovf_two_exits() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut cpu = super::super::cpu::Cpu::new();
         // ExceptionData fail-loud invariant: any caller of
         // get_standard_ll_exc_instance_by_class must pre-resolve.
@@ -12490,6 +12574,7 @@ mod tests {
 
     #[test]
     fn flatten_ovf_canraise_three_exits_emits_catch_all() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut cpu = super::super::cpu::Cpu::new();
         // ExceptionData fail-loud invariant: any caller of
         // get_standard_ll_exc_instance_by_class must pre-resolve.
@@ -12523,6 +12608,7 @@ mod tests {
 
     #[test]
     fn flatten_ovf_canraise_uses_seven_char_prefix() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // flatten.py `opname[:7] + '_jump_if_ovf'` — verify the
         // prefix transform for each of the standard upstream `_ovf` ops.
         let mut cpu = super::super::cpu::Cpu::new();
@@ -12554,6 +12640,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_canonical_four_arg_entry_works_without_lowering_ctx() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `flatten.py flatten_graph` orthodox 4-arg entry.  No
         // `lowering_ctx` parameter; `cpu=None` so dispatcher is
         // disabled and pre-rtype HLOp opnames passthrough.
@@ -12586,6 +12673,7 @@ mod tests {
 
     #[test]
     fn flatten_graph_with_regallocs_canonical_entry_returns_ssarepr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `flatten.py flatten_graph` orthodox entry.
         // Build a trivial portal-like graph with a single
         // `loop_header` op (passthrough family — no LoweringContext
@@ -12657,6 +12745,7 @@ mod tests {
 
     #[test]
     fn lower_simple_call_hlop_omits_frame_register() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `jtransform.py rewrite_call` simple_call lowering: the
         // residual_call's Ref ListR is `[callable, args...]` with no frame
         // operand — the parent frame is resolved at runtime from the
@@ -12749,6 +12838,7 @@ mod tests {
 
     #[test]
     fn lower_simple_call_hlop_nargs_boundary() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `nargs == call_fn_idx_by_nargs.len() - 1` (14) is the widest CALL
         // the residual table can dispatch; `nargs == len()` (15) has no
         // matching helper and must fall through to passthrough (`None`) so
@@ -12876,6 +12966,7 @@ mod tests {
 
     #[test]
     fn lower_getattr_hlop_emits_load_attr_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `getattr(obj, w_attributename, code, name_idx)` →
         // `residual_call_ir_r(ConstInt(load_attr_fn_idx),
         // ListI([name_idx]), ListR([obj, code]), Descr) → reg`, the
@@ -12964,6 +13055,7 @@ mod tests {
 
     #[test]
     fn lower_getattr_hlop_declines_two_arg_legacy_shape() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Upstream's bare 2-arg `op.getattr(w_obj, w_attributename)`
         // (legacy/test graphs without the rtyper-surrogate operands) must
         // pass through, not lower with garbage operands.
@@ -12989,6 +13081,7 @@ mod tests {
 
     #[test]
     fn lower_setattr_hlop_emits_store_attr_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `store_attr(obj, value, code, name_idx)` →
         // `residual_call_ir_v(ConstInt(store_attr_fn_idx),
         // ListI([name_idx]), ListR([obj, value, code]), Descr)` — void
@@ -13070,6 +13163,7 @@ mod tests {
 
     #[test]
     fn lower_delete_attr_hlop_emits_delete_attr_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `delete_attr(obj, code, name_idx)` →
         // `residual_call_ir_v(ConstInt(delete_attr_fn_idx),
         // ListI([name_idx]), ListR([obj, code]), Descr)` — void result,
@@ -13141,6 +13235,7 @@ mod tests {
 
     #[test]
     fn lower_build_map_from_array_emits_build_map_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `build_map_from_array(array)` →
         // `residual_call_r_r(ConstInt(build_map_from_array_fn_idx),
         // ListR([array]), Descr) → reg`, the BuildTuple-style array
@@ -13277,6 +13372,7 @@ mod tests {
 
     #[test]
     fn lower_call_function_ex_emits_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `call_function_ex(callable, self_or_null, starargs, kwargs_or_null)`
         // → `residual_call_r_r(ConstInt(call_function_ex_fn_idx), ListR([
         // callable, self_or_null, starargs, kwargs_or_null]), Descr) → reg`
@@ -13380,6 +13476,7 @@ mod tests {
 
     #[test]
     fn lower_call_kw_emits_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `call_kw(callable, null_or_self, kwnames, arg0, arg1)` (nargs=2)
         // → `residual_call_r_r(ConstInt(call_kw_idx_by_nargs[2]), ListR([
         // callable, null_or_self, kwnames, arg0, arg1]), Descr) → reg`
@@ -13490,6 +13587,7 @@ mod tests {
 
     #[test]
     fn lower_build_set_from_array_emits_build_set_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `build_set_from_array(array)` →
         // `residual_call_r_r(ConstInt(build_set_from_array_fn_idx),
         // ListR([array]), Descr) → reg`, the BuildMap-style array consumer
@@ -13559,6 +13657,7 @@ mod tests {
 
     #[test]
     fn lower_build_string_from_array_emits_build_string_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `build_string_from_array(array)` →
         // `residual_call_r_r(ConstInt(build_string_from_array_fn_idx),
         // ListR([array]), Descr) → reg`, the BuildSet-style array consumer
@@ -13628,6 +13727,7 @@ mod tests {
 
     #[test]
     fn lower_binary_slice_hlop_emits_binary_slice_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `binary_slice(obj, start, stop)` →
         // `residual_call_r_r(ConstInt(binary_slice_fn_idx),
         // ListR([obj, start, stop]), Descr) → reg` (MayForce — a user
@@ -13714,6 +13814,7 @@ mod tests {
 
     #[test]
     fn lower_newslice_hlop_emits_build_slice_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `newslice(start, stop, step)` →
         // `residual_call_ir_r(ConstInt(build_slice_fn_idx), ListI([3]),
         // ListR([start, stop, step]), Descr) → reg`.  Always the argc=3 shape
@@ -13807,6 +13908,7 @@ mod tests {
 
     #[test]
     fn lower_format_simple_hlop_emits_format_simple_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `format_simple(value)` →
         // `residual_call_r_r(ConstInt(format_simple_fn_idx), ListR([value]),
         // Descr) → reg` (MayForce — a user `__format__` may run Python).
@@ -13897,6 +13999,7 @@ mod tests {
 
     #[test]
     fn lower_store_deref_value_hlop_emits_store_deref_value_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `store_deref_value(cell, value)` →
         // `residual_call_r_r(ConstInt(store_deref_value_fn_idx),
         // ListR([cell, value]), Descr) → reg` (PlainCannotRaise — mutates the
@@ -13992,6 +14095,7 @@ mod tests {
 
     #[test]
     fn lower_make_cell_hlop_emits_make_cell_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `make_cell_value(current, code, slot)` →
         // `residual_call_ir_r(ConstInt(make_cell_fn_idx), ListI([slot]),
         // ListR([current, code]), Descr) → reg` (Plain — allocates a fresh cell
@@ -14071,6 +14175,7 @@ mod tests {
 
     #[test]
     fn lower_make_function_hlop_emits_make_function_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `make_function_value(globals, code)` →
         // `residual_call_r_r(ConstInt(make_function_fn_idx), ListR([globals,
         // code]), Descr) → reg` (Plain — allocates a function, runs no user
@@ -14144,6 +14249,7 @@ mod tests {
 
     #[test]
     fn lower_set_function_attribute_hlop_emits_set_function_attribute_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `set_function_attribute(func, attr, flag)` →
         // `residual_call_ir_r(ConstInt(set_function_attribute_fn_idx),
         // ListI([flag]), ListR([func, attr]), Descr) → reg` (Plain — stamps a
@@ -14240,6 +14346,7 @@ mod tests {
 
     #[test]
     fn lower_load_deref_value_hlop_emits_load_deref_value_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_deref_value(cell, code, deref_idx)` →
         // `residual_call_ir_r(ConstInt(load_deref_value_fn_idx),
         // ListI([deref_idx]), ListR([cell, code]), Descr) → reg` (Plain —
@@ -14481,6 +14588,7 @@ mod tests {
 
     #[test]
     fn lower_unary_negative_hlop_emits_inline_call_or_residual_fallback() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "neg",
             "pyre_interpreter::objspace::descroperation::neg",
@@ -14493,6 +14601,7 @@ mod tests {
 
     #[test]
     fn lower_unary_invert_hlop_emits_inline_call_or_residual_fallback() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "invert",
             "pyre_interpreter::objspace::descroperation::invert",
@@ -14505,6 +14614,7 @@ mod tests {
 
     #[test]
     fn lower_unary_positive_hlop_emits_inline_call_or_residual_fallback() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "pos",
             "pyre_interpreter::objspace::descroperation::pos",
@@ -14517,6 +14627,7 @@ mod tests {
 
     #[test]
     fn lower_load_import_globals_hlop_emits_inline_call_or_residual_fallback() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (opname, args, result) =
             lower_unary_hlop_fixture("load_import_globals", |op, ctx, gr, lc| {
                 super::lower_load_import_globals_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| {
@@ -14557,6 +14668,7 @@ mod tests {
 
     #[test]
     fn lower_list_to_tuple_hlop_emits_list_to_tuple_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // MayForce — allocates a fresh tuple / non-list raises TypeError.
         assert_unary_lowering_emits_residual("list_to_tuple", 125, |op, ctx, gr, lc| {
             super::lower_list_to_tuple_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
@@ -14565,6 +14677,7 @@ mod tests {
 
     #[test]
     fn lower_unary_not_hlop_emits_inline_call_or_residual_fallback() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "not_",
             "pyre_interpreter::baseobjspace::not_",
@@ -14577,6 +14690,7 @@ mod tests {
 
     #[test]
     fn lower_load_fast_check_hlop_emits_load_fast_check_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_fast_check(value, code, name_idx)` →
         // `residual_call_ir_r(ConstInt(load_fast_check_fn_idx),
         // ListI([name_idx]), ListR([value, code]), Descr) → reg`, the
@@ -14660,6 +14774,7 @@ mod tests {
 
     #[test]
     fn lower_convert_value_hlop_emits_convert_value_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `convert_value(value, conv)` →
         // `residual_call_ir_r(ConstInt(convert_value_fn_idx), ListI([conv]),
         // ListR([value]), Descr) → reg` (MayForce — a user `__str__` /
@@ -14769,6 +14884,7 @@ mod tests {
 
     #[test]
     fn lower_load_global_value_hlop_emits_inline_call_ir_r_when_bound() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_global_value(frame, name, nameindex)` →
         // `inline_call_ir_r(LOAD_GLOBAL_VALUE, ListI([nameindex]),
         // ListR([frame, name])) → reg` when the body is fully bound.
@@ -14856,6 +14972,7 @@ mod tests {
 
     #[test]
     fn lower_load_name_value_hlop_emits_inline_call_ir_r_when_bound() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_name_value(frame, name, nameindex)` →
         // `inline_call_ir_r(LOAD_NAME_VALUE, ListI([nameindex]),
         // ListR([frame, name])) → reg` when the body is fully bound.
@@ -14943,6 +15060,7 @@ mod tests {
 
     #[test]
     fn lower_load_common_constant_hlop_emits_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_common_constant(disc)` →
         // `residual_call_ir_r(ConstInt(load_common_constant_fn_idx),
         // ListI([disc]), ListR([]), Descr) → reg` (MayForce — the `all`/`any`
@@ -15014,6 +15132,7 @@ mod tests {
 
     #[test]
     fn lower_accumulator_hlops_emit_inline_call_r_v() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Both `set_add(set, value)` (2-Ref) and `map_add(dict, key, value)`
         // (3-Ref) lower to `inline_call_r_v(JitCode, ListR([...]))` of their
         // bound `opcode_ops::*_value` bodies.  Confirms opname dispatch, the
@@ -15112,6 +15231,7 @@ mod tests {
 
     #[test]
     fn lower_load_import_locals_hlop_keeps_the_unanalyzed_boundary() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pyopcode.py`'s `IMPORT_NAME` reads the frame's debug locals before the
         // call, and the helper that answers it dereferences
         // `PyFrame.debugdata` -- virtualizable field 3 -- and then
@@ -15199,6 +15319,7 @@ mod tests {
 
     #[test]
     fn lower_load_import_hlop_emits_builtin_lookup_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // PyPy IMPORT_NAME performs the builtin lookup separately from its
         // ordinary Python call.  The lookup therefore has the same one-frame
         // analyzed EF_CAN_RAISE residual shape, while the following
@@ -15266,6 +15387,7 @@ mod tests {
 
     #[test]
     fn lower_import_from_hlop_emits_import_from_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `import_from(module, code, name_idx)` →
         // `residual_call_ir_r(ConstInt(import_from_fn_idx), ListI([name_idx]),
         // ListR([module, code]), Descr) → reg` (MayForce — the `getattr` may
@@ -15364,6 +15486,7 @@ mod tests {
 
     #[test]
     fn lower_load_super_attr_hlop_emits_load_super_attr_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_super_attr(global_super, self, cls, frame, code, name_idx,
         // is_two_arg)` →
         // `residual_call_ir_r(ConstInt(load_super_attr_fn_idx),
@@ -15511,6 +15634,7 @@ mod tests {
 
     #[test]
     fn lower_load_from_dict_or_globals_hlop_emits_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_from_dict_or_globals(dict, code, frame, name_idx)` →
         // `residual_call_ir_r(ConstInt(load_from_dict_or_globals_fn_idx),
         // ListI([name_idx]), ListR([dict, code, frame]), Descr) → reg`
@@ -15611,6 +15735,7 @@ mod tests {
 
     #[test]
     fn lower_super_attr_unwrap_hlop_emits_super_attr_unwrap_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `super_attr_unwrap(raw, which)` →
         // `residual_call_ir_r(ConstInt(super_attr_unwrap_fn_idx),
         // ListI([which]), ListR([raw]), Descr) → reg`, the single-Ref
@@ -15715,6 +15840,7 @@ mod tests {
 
     #[test]
     fn lower_format_with_spec_hlop_emits_format_with_spec_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `format_with_spec(value, spec)` →
         // `residual_call_r_r(ConstInt(format_with_spec_fn_idx),
         // ListR([value, spec]), Descr) → reg` (MayForce — a user
@@ -15791,6 +15917,7 @@ mod tests {
 
     #[test]
     fn lower_delsubscr_hlop_emits_delete_subscr_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `delete_subscr(obj, index)` →
         // `residual_call_r_v(ConstInt(delete_subscr_fn_idx),
         // ListR([obj, index]), Descr)` (void — a user `__delitem__` may
@@ -15860,6 +15987,7 @@ mod tests {
 
     #[test]
     fn lower_load_method_self_hlop_emits_load_method_self_fn_residual() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `load_method_self(obj, attr, code, name_idx)` →
         // `residual_call_ir_r(ConstInt(load_method_self_fn_idx),
         // ListI([name_idx]), ListR([obj, attr, code]), Descr) → reg`, the

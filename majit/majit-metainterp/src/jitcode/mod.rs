@@ -1564,6 +1564,7 @@ mod tests {
 
     #[test]
     fn resolved_call_entry_reuses_its_descriptor_and_preserves_result_abi() {
+        let _test_gil = crate::test_gil();
         for result_class in ['i', 'r', 'f', 'S', 'L', 'v'] {
             let bh = CanonicalBhCallDescr::from_arg_classes(
                 "ir".to_owned(),
@@ -1599,6 +1600,7 @@ mod tests {
 
     #[test]
     fn singlefloat_argument_uses_the_integer_bank() {
+        let _test_gil = crate::test_gil();
         let bh = CanonicalBhCallDescr::from_arg_classes(
             "S".to_owned(),
             'v',
@@ -1617,6 +1619,7 @@ mod tests {
 
     #[test]
     fn resolved_void_call_keeps_the_ignored_word_return_abi() {
+        let _test_gil = crate::test_gil();
         let mut bh = CanonicalBhCallDescr::from_arg_classes(
             "i".to_owned(),
             'v',
@@ -1638,6 +1641,7 @@ mod tests {
     /// one that has no marker at all.
     #[test]
     fn as_jitcode_does_not_clone_the_arc() {
+        let _test_gil = crate::test_gil();
         let core = BuildJitCode::new("callee");
         core.set_body(BuildJitCodeBody::default());
         let jitcode = std::sync::Arc::new(JitCode::from_canonical(core));
@@ -1659,6 +1663,7 @@ mod tests {
 
     #[test]
     fn as_jitcode_exec_reads_a_live_back_edge_without_cloning() {
+        let _test_gil = crate::test_gil();
         let core = BuildJitCode::new("callee");
         core.set_body(BuildJitCodeBody::default());
         let jitcode = std::sync::Arc::new(JitCode::from_canonical(core));
@@ -1675,6 +1680,7 @@ mod tests {
 
     #[test]
     fn from_canonical_carries_the_bodys_merge_point_offset() {
+        let _test_gil = crate::test_gil();
         let core = BuildJitCode::new("portal");
         core.set_body(BuildJitCodeBody {
             jit_merge_point_offset: Some(3),
@@ -1690,6 +1696,7 @@ mod tests {
     /// constant moved into it; a constant funcptr is read directly.
     #[test]
     fn blackhole_unresolved_call_reads_register_and_constant_funcptrs() {
+        let _test_gil = crate::test_gil();
         use majit_jitcode::insns::{BC_MOVE_I, BC_RESIDUAL_CALL_R_V};
         let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
             "blackhole_unresolved_call_test_target",
@@ -1743,6 +1750,7 @@ mod tests {
     /// distinguishable from "has one at offset 0".
     #[test]
     fn from_canonical_leaves_a_markerless_body_without_an_offset() {
+        let _test_gil = crate::test_gil();
         let core = BuildJitCode::new("callee");
         core.set_body(BuildJitCodeBody::default());
         assert_eq!(
@@ -1753,6 +1761,7 @@ mod tests {
 
     #[test]
     fn wellknown_bh_insns_stays_canonical_and_avoids_false_call_family_keys() {
+        let _test_gil = crate::test_gil();
         use majit_jitcode::insns as ti;
         let insns = wellknown_bh_insns();
         assert!(
@@ -1910,6 +1919,7 @@ mod tests {
     /// `write_insn(...)` callers continue to resolve unchanged.
     #[test]
     fn extension_insns_quarantines_runtime_keys_out_of_wellknown() {
+        let _test_gil = crate::test_gil();
         let wellknown = wellknown_bh_insns();
         let extension = extension_insns();
 

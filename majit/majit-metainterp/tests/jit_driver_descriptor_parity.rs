@@ -9,6 +9,7 @@ struct SimpleDriver;
 
 #[test]
 fn jit_driver_generates_runtime_descriptor_with_virtualizable_metadata() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let descriptor =
         DriverWithVirtualizable::descriptor(&[Type::Int, Type::Ref], &[Type::Ref, Type::Int])
             .expect("descriptor should build");
@@ -35,6 +36,7 @@ fn jit_driver_generates_runtime_descriptor_with_virtualizable_metadata() {
 
 #[test]
 fn jit_driver_descriptor_rejects_wrong_type_counts() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let green_err =
         SimpleDriver::descriptor(&[], &[Type::Int]).expect_err("green count mismatch must fail");
     assert_eq!(green_err, "wrong number of green variable types");
@@ -46,6 +48,7 @@ fn jit_driver_descriptor_rejects_wrong_type_counts() {
 
 #[test]
 fn jit_driver_descriptor_rejects_nonref_virtualizable_red() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let err = DriverWithVirtualizable::descriptor(&[Type::Int, Type::Ref], &[Type::Int, Type::Int])
         .expect_err("virtualizable must be a ref");
     assert_eq!(err, "virtualizable red must have Ref type");
@@ -53,6 +56,7 @@ fn jit_driver_descriptor_rejects_nonref_virtualizable_red() {
 
 #[test]
 fn jit_driver_generates_checked_green_key_builder() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let key = DriverWithVirtualizable::green_key(&[10, 20]).expect("green key should build");
     assert_eq!(key, GreenKey::new(vec![10, 20]));
 

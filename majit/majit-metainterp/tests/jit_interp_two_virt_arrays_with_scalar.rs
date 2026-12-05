@@ -96,6 +96,8 @@ mod two_arrays_no_scalar {
 
     #[test]
     fn two_virt_arrays_without_a_scalar_compile_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);
@@ -192,6 +194,8 @@ mod one_array_with_scalar {
 
     #[test]
     fn one_virt_array_with_scalars_compiles_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);
@@ -289,6 +293,8 @@ mod two_arrays_with_scalar {
 
     #[test]
     fn two_virt_arrays_with_a_scalar_compile_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);
@@ -391,6 +397,8 @@ mod two_int_arrays_with_scalar {
 
     #[test]
     fn two_int_virt_arrays_with_a_scalar_compile_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);
@@ -484,6 +492,8 @@ mod one_array_dead_scalar {
 
     #[test]
     fn one_virt_array_with_one_loop_dead_scalar_compiles_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);
@@ -577,6 +587,8 @@ mod two_arrays_live_scalar {
 
     #[test]
     fn two_virt_arrays_with_a_loop_live_scalar_compile_the_hot_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = super::count_program();
         let limit = 50i64;
         COMPILES.store(0, Ordering::Relaxed);

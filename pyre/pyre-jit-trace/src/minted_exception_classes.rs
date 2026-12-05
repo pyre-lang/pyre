@@ -151,6 +151,7 @@ mod tests {
 
     #[test]
     fn renders_three_class_hierarchy_parent_before_child() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_translate::front::llbc_hints::{
             ExceptionClassHint, minted_exception_class_rows, render_minted_exception_classes_rs,
         };
@@ -210,6 +211,7 @@ mod tests {
 
     #[test]
     fn register_minted_hierarchy_matches_subclass_ranges() {
+        let _test_gil = crate::TestGilGuard::acquire();
         static TEST_BASE: pyre_object::PyType = pyre_object::pyobject::new_pytype("test::E");
         static TEST_A: pyre_object::PyType = pyre_object::pyobject::new_pytype("test::E::A");
         static TEST_B: pyre_object::PyType = pyre_object::pyobject::new_pytype("test::E::B");
@@ -283,6 +285,7 @@ mod tests {
 
     #[test]
     fn renders_raw_owned_destructor_and_leaves_a_class_without_one() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_translate::front::llbc_hints::{
             MintedExceptionClassEmit, MintedRawOwnedDrop, render_minted_exception_classes_rs,
         };
@@ -498,6 +501,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn minted_class_destructor_runs_once_on_collection() {
+        let _test_gil = crate::TestGilGuard::acquire();
         run_in_child(
             "minted_class_destructor_runs_once_on_collection",
             minted_class_destructor_runs_once_on_collection_body,
@@ -553,6 +557,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn alloc_with_del_registers_young_destructor_once() {
+        let _test_gil = crate::TestGilGuard::acquire();
         run_in_child(
             "alloc_with_del_registers_young_destructor_once",
             alloc_with_del_child_body,
@@ -586,7 +591,6 @@ mod tests {
         let vtable = row.pytype as *const pyre_object::PyType as usize;
         let class_word = &CLASS_WORD as *const pyre_object::PyObject as usize;
 
-        majit_gc::rgil::acquire_maybe_in_new_thread();
         if !majit_gc::gc_sync::is_initialized() {
             majit_gc::gc_sync::store_singleton(Box::new(MiniMarkGC::new()));
         }
@@ -649,6 +653,7 @@ mod tests {
     /// collector stamps at mint instead of replaying.
     #[test]
     fn register_unresolved_leaves_minted_size_descr_tid_unchanged() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::SizeDescr;
 
         let _guard = MINTED_RAW_DESTRUCTOR_LOCK
@@ -758,6 +763,7 @@ mod tests {
     /// to the merge, so a minted row does not repeat it.
     #[test]
     fn register_minted_class_records_size_and_gc_ptr_offsets() {
+        let _test_gil = crate::TestGilGuard::acquire();
         static SIZED: pyre_object::PyType = pyre_object::pyobject::new_pytype("test::Sized");
         let ptr_off = std::mem::size_of::<pyre_object::PyObject>();
         let inst_size = ptr_off + std::mem::size_of::<u64>() + std::mem::size_of::<u64>();
@@ -793,6 +799,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn minted_instance_young_pointer_and_scalar_survive_minor_collection() {
+        let _test_gil = crate::TestGilGuard::acquire();
         run_in_child(
             "minted_instance_young_pointer_and_scalar_survive_minor_collection",
             minted_instance_young_pointer_and_scalar_survive_minor_collection_body,
@@ -881,6 +888,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn minted_instance_clears_header_class_word_on_a_dirty_nursery() {
+        let _test_gil = crate::TestGilGuard::acquire();
         run_in_child(
             "minted_instance_clears_header_class_word_on_a_dirty_nursery",
             minted_instance_clears_header_class_word_on_a_dirty_nursery_body,
@@ -1033,6 +1041,7 @@ mod tests {
 
     #[test]
     fn drop_raw_owned_attr_drops_once_and_clears_the_slot() {
+        let _test_gil = crate::TestGilGuard::acquire();
         static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         HITS.store(0, std::sync::atomic::Ordering::SeqCst);
 

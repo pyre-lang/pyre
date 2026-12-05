@@ -99,6 +99,7 @@ fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn a_plain_float_read_emits_getarrayitem_raw_f() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("FloatCells");
     let readers: Vec<&JitCode> = dispatch_tree(&dispatch_jc)
@@ -113,6 +114,7 @@ fn a_plain_float_read_emits_getarrayitem_raw_f() {
 
 #[test]
 fn compiled_plain_float_array_sum_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = seed_cells();
     let expected = expected_sum(&cells, N).to_bits() as i64;
 

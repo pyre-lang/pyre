@@ -1396,6 +1396,7 @@ mod tests {
 
     #[test]
     fn patch_static_addr_constants_keeps_sentinels_and_runtime_statics() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let known = pyre_interpreter::jit_static_ref_addrs()
             .into_iter()
             .find(|(_, addr)| *addr != 0)
@@ -1417,6 +1418,7 @@ mod tests {
 
     #[test]
     fn materialize_str_consts_overwrites_sentinel_with_str_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::GcRef;
         use majit_metainterp::cpu::Cpu;
 
@@ -1451,6 +1453,7 @@ mod tests {
     /// its hash is `ll_strhash` over those chars.
     #[test]
     fn materialize_str_consts_str_kind_preserves_arbitrary_char_bytes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::GcRef;
         use majit_metainterp::cpu::Cpu;
 
@@ -1487,6 +1490,7 @@ mod tests {
 
     #[test]
     fn materialize_str_consts_interns_identical_bytes_across_jitcodes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let desc = || StrConstDescriptor {
             constants_r_index: 0,
             bytes: b"x".to_vec(),
@@ -1515,6 +1519,7 @@ mod tests {
     #[test]
     fn materialize_str_consts_interns_across_separate_calls() {
         std::thread::spawn(|| {
+            let _test_gil = crate::TestGilGuard::acquire();
             let desc = || StrConstDescriptor {
                 constants_r_index: 0,
                 bytes: b"y".to_vec(),
@@ -1578,6 +1583,7 @@ mod tests {
 
     #[test]
     fn materialize_unit_variant_consts_overwrites_sentinel_with_a_cell_holding_the_tag() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut jcs = vec![jitcode_with_unit_variant_consts(vec![unit_variant_desc(
             "StepResult::Continue",
             0,
@@ -1602,6 +1608,7 @@ mod tests {
 
     #[test]
     fn materialize_unit_variant_consts_interns_one_cell_per_qualname() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut jcs = vec![
             jitcode_with_unit_variant_consts(vec![unit_variant_desc("JitAction::Return", 1)]),
             jitcode_with_unit_variant_consts(vec![unit_variant_desc("JitAction::Return", 1)]),
@@ -1619,6 +1626,7 @@ mod tests {
     /// keeps a discriminant comparison between two jitcodes meaningful.
     #[test]
     fn materialize_unit_variant_consts_interns_across_separate_calls() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut first = vec![jitcode_with_unit_variant_consts(vec![unit_variant_desc(
             "LoopResult::Done",
             2,
@@ -1641,6 +1649,7 @@ mod tests {
     /// `constants_r` is left exactly as the assembler wrote it.
     #[test]
     fn materialize_unit_variant_consts_leaves_a_body_without_descriptors_alone() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut jcs = vec![jitcode_with_unit_variant_consts(Vec::new())];
         materialize_unit_variant_consts(&mut jcs);
         assert!(jcs[0].body().constants_r.is_empty());
@@ -1648,6 +1657,7 @@ mod tests {
 
     #[test]
     fn materialize_str_consts_empty_string() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::GcRef;
         use majit_metainterp::cpu::Cpu;
 
@@ -1683,6 +1693,7 @@ mod tests {
 
     #[test]
     fn materialize_str_consts_unicode_u0100_and_u1f600() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let cells = [0x0100u32, 0x1F600];
         let hash = 0x1111_2222_3333_i64;
         let descs = vec![StrConstDescriptor {
@@ -1704,6 +1715,7 @@ mod tests {
 
     #[test]
     fn materialize_str_consts_keys_by_container_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let bytes = b"same-bytes".to_vec();
         let desc = |constants_r_index, container_index| StrConstDescriptor {
             constants_r_index,
@@ -1732,6 +1744,7 @@ mod tests {
 
     #[test]
     fn materialize_str_consts_independent_assemblies_same_ordinal_stay_distinct() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let desc = |bytes: &[u8]| StrConstDescriptor {
             constants_r_index: 0,
             bytes: bytes.to_vec(),
@@ -1755,6 +1768,7 @@ mod tests {
 
     #[test]
     fn materialize_exc_instance_consts_overwrites_sentinel_with_assertion_error() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::codewriter::assembler::EXC_INSTANCE_CONST_SENTINEL_BASE;
         use majit_jitcode::jitcode::ExcInstanceConstDescriptor;
 
@@ -1790,6 +1804,7 @@ mod tests {
 
     #[test]
     fn materialize_empty_array_consts_overwrites_sentinel_with_zero_length_gcarray() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::codewriter::assembler::EMPTY_ARRAY_CONST_SENTINEL_BASE;
         use majit_jitcode::jitcode::EmptyArrayConstDescriptor;
 
@@ -1819,6 +1834,7 @@ mod tests {
 
     #[test]
     fn materialize_empty_u8_array_consts_overwrites_sentinel() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::codewriter::assembler::EMPTY_ARRAY_CONST_SENTINEL_BASE;
         use majit_jitcode::jitcode::EmptyArrayConstDescriptor;
 
@@ -1989,6 +2005,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_overwrites_sentinel_with_header_only_instance() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::HeaderOnlyEmpty");
         let desc = prebuilt_instance_desc(0, 0, type_id, false);
         publish_kind0_size_then_stamp(&desc);
@@ -2011,6 +2028,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_unstamped_header_tid_matches_new() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::UnstampedHeaderOnly");
         assert!(
             majit_ir::descr::gc_cache()
@@ -2035,6 +2053,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_interns_one_instance_per_identity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::InternByIdentity");
         let same = prebuilt_instance_desc(0, 0, type_id, false);
         publish_kind0_size_then_stamp(&same);
@@ -2066,6 +2085,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_two_identities_of_one_class_are_distinct() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::TwoRuntimeHosts");
         let a = prebuilt_instance_desc(0, 0, type_id, false);
         let b = prebuilt_instance_desc(1, 0, type_id, false);
@@ -2088,6 +2108,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_uses_registered_class_vtable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::RegisteredVtableEmpty");
         let real_vtable = Box::leak(Box::new(0xC1B2_0000_0001usize)) as *const usize as usize;
         let real_tid = 4242u32;
@@ -2114,6 +2135,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "no registered vtable")]
     fn materialize_prebuilt_instance_consts_panics_when_typeptr_header_has_no_vtable() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::MissingVtableEmpty");
         let desc = prebuilt_instance_desc(0, 8, type_id, true);
         let mut jcs = vec![jitcode_with_prebuilt("missing_vtable", desc)];
@@ -2123,6 +2145,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "foreign allocation layout")]
     fn materialize_prebuilt_instance_consts_panics_on_foreign_allocation_layout() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::ForeignLayoutEmpty");
         let _ = majit_ir::descr::gc_cache().lock().get_size_descr(
             majit_ir::descr::LLType::Struct(type_id),
@@ -2139,6 +2162,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_unpublished_struct_without_collector_matches_new() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::UnpublishedPrebuilt");
         let desc = prebuilt_instance_desc(0, 0, type_id, false);
         let mut jcs = vec![jitcode_with_prebuilt("unpublished", desc.clone())];
@@ -2149,6 +2173,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_vtable_class_first_keeps_vtable_on_new() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::VtableClassBeforeNew");
         let real_vtable = Box::leak(Box::new(0xC1B2_0000_0002usize)) as *const usize as usize;
         let real_tid = 4343u32;
@@ -2178,6 +2203,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_raw_flavor_zeroed_without_gc_header() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::codewriter::assembler::PREBUILT_INSTANCE_CONST_SENTINEL_BASE;
         use majit_jitcode::jitcode::BhDescr;
 
@@ -2212,6 +2238,7 @@ mod tests {
 
     #[test]
     fn materialize_prebuilt_instance_consts_truncated_path_hash_without_collector_is_raw() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let type_id = majit_ir::descr::path_hash("c1i::TruncatedPathHashPrebuilt");
         assert!(
             type_id > u32::MAX as u64,
@@ -2234,6 +2261,7 @@ mod tests {
     /// (and, without the raw-cast fallback, on native too).
     #[test]
     fn patch_constants_i_rewrites_only_provenance_tagged_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::{ConstIRelocDescriptor, ConstIRelocKind};
 
         let (path, build_fnaddr) = build_time_fnaddr_bindings()
@@ -2286,6 +2314,7 @@ mod tests {
 
     #[test]
     fn patch_static_addr_constants_rewrites_only_provenance_tagged_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::{ConstIRelocDescriptor, ConstIRelocKind};
 
         let (name, build_addr) = build_time_pytype_bindings()
@@ -2320,6 +2349,7 @@ mod tests {
 
     #[test]
     fn patch_static_addr_constants_rewrites_only_provenance_tagged_constants_r() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::{ConstIRelocKind, ConstRRelocDescriptor};
 
         let (name, build_addr) = build_time_ref_bindings()
@@ -2356,6 +2386,7 @@ mod tests {
 
     #[test]
     fn recorded_nonsymbolic_fnaddr_resolves_or_is_disarmed() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut jcs = unpatched_production_jitcodes();
         new_provenance_patch_pipeline(&mut jcs);
 
@@ -2389,6 +2420,7 @@ mod tests {
 
     #[test]
     fn runtime_fnaddr_by_path_resolves_walker_residual_fold_callees() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert!(
             runtime_fnaddr_by_path("pyre_interpreter::call::take_last_exec_ctx").is_some(),
             "pyre_interpreter::call::take_last_exec_ctx must be published in jit_trace_fnaddrs"
@@ -2397,6 +2429,7 @@ mod tests {
 
     #[test]
     fn patch_constants_i_resolves_vtable_reloc_module_dict_strategy() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::{ConstIRelocDescriptor, ConstIRelocKind};
 
         let tables = pyre_interpreter::dyn_impl_vtables();
@@ -2453,6 +2486,7 @@ mod tests {
     /// with a 64-bit ASLR address are not realistic).
     #[test]
     fn untagged_constants_i_do_not_equal_a_build_fnaddr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::ConstIRelocKind;
         use std::collections::HashSet;
 
@@ -2537,6 +2571,7 @@ mod tests {
     /// used to be zeroed by the value scan. Provenance disarm leaves it.
     #[test]
     fn untagged_constants_i_equal_to_unpaired_build_addr_survives_disarm() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Every build binding is paired today, so the set is normally
         // empty; a word no binding names is then as untagged as any.
         let unpaired_addr = UNPAIRED_BUILD_ADDRS
@@ -2563,6 +2598,7 @@ mod tests {
     /// `jit_trace_fnaddrs` key must not keep a build-process pointer.
     #[test]
     fn unresolved_tagged_fnaddr_slots_are_not_live_pointers() {
+        let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::ConstIRelocKind;
 
         let mut live = Vec::new();
@@ -2904,6 +2940,7 @@ mod tests {
     /// runtime address of the slot's own recorded path.
     #[test]
     fn tagged_reloc_path_matches_old_value_correspondence() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let orig = unpatched_production_jitcodes();
         assert_tagged_fnaddr_symbolic_flag_matches_bit_test(&orig);
         let mut old_jcs = unpatched_production_jitcodes();
@@ -2979,6 +3016,7 @@ mod tests {
     /// provenance pipeline uses the slot's own path.
     #[test]
     fn tagged_reloc_icf_collision_classifies_oracle_disagreement() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let build = 0x1000;
         let runtime_a = 0x2000;
         let runtime_b = 0x3000;
@@ -3040,6 +3078,7 @@ mod tests {
     /// only abort on.
     #[test]
     fn tagged_live_fnaddr_paths_resolve_exactly() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let orig = unpatched_production_jitcodes();
         let mut old_jcs = unpatched_production_jitcodes();
         old_value_based_patch_pipeline(&mut old_jcs);
@@ -3105,6 +3144,7 @@ mod tests {
     /// every descent through the body that names it is refused.
     #[test]
     fn no_jitcode_constant_is_an_unbound_type_static() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut unbound = Vec::new();
         for jc in crate::jitcode_runtime::all_jitcodes() {
             let Some(body) = jc.try_body() else {
