@@ -673,19 +673,16 @@ pub(crate) struct IteratorFindSite {
     pub payload_narrow_root: Option<String>,
 }
 
-/// Residual `Iterator::find` / `Iterator::position`. The capture site
-/// still proves the dest is `Option` and the predicate is a closure ADT;
-/// this only names the leaf.
+/// Residual `Iterator::find` / `Iterator::position`. Recognition is the
+/// FunDecl / trait-method identity (`call_target_iterator_method`); a
+/// user fn named `find` or `position` is not this.
 pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option<IteratorFindKind> {
-    let name = match target {
-        CallTarget::Method { name, .. } => name.as_str(),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str)?,
-        _ => return None,
-    };
-    match name {
-        "find" => Some(IteratorFindKind::Find),
-        "position" => Some(IteratorFindKind::Position),
-        _ => None,
+    if is_iterator_find_target(target) {
+        Some(IteratorFindKind::Find)
+    } else if is_iterator_position_target(target) {
+        Some(IteratorFindKind::Position)
+    } else {
+        None
     }
 }
 
@@ -751,6 +748,15 @@ pub(crate) fn is_map_collect_target(target: &CallTarget) -> bool {
 /// `["slice","iter","Iter","any"]`); a user fn named `any` is not this.
 pub(crate) fn is_iterator_any_target(target: &CallTarget) -> bool {
     call_target_iterator_method(target, "any")
+}
+
+/// Residual `Iterator::find` / `slice::iter::Iter::find`. Recognition is
+/// the FunDecl / trait-method identity (`trait_default_call_segments`
+/// spells a concrete `slice::iter::Iter` call as
+/// `["slice","iter","Iter","find"]`); a user fn named `find` is not this.
+/// Indirect calls are not accepted.
+pub(crate) fn is_iterator_find_target(target: &CallTarget) -> bool {
+    call_target_iterator_method(target, "find")
 }
 
 /// Residual `Iterator::position` / `slice::iter::Iter::position`.
@@ -5010,6 +5016,25 @@ mod tests {
         }
     }
 
+    fn iterator_find_identity_segments_target() -> CallTarget {
+        CallTarget::FunctionPath {
+            segments: ["slice", "iter", "Iter", "find"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            resolved_path: Some(crate::parse::CallPath::from_segments([
+                "core",
+                "slice",
+                "iter",
+                "<Impl>",
+                "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+                "find",
+            ])),
+            fun_decl_id: None,
+            specialization: crate::parse::GraphSpecialization::Regular,
+        }
+    }
+
     fn iterator_find_site(result_var: Variable) -> IteratorFindSite {
         IteratorFindSite {
             result_var,
@@ -5094,12 +5119,71 @@ mod tests {
             is_iterator_find_or_position_target(&iterator_find_production_target()),
             Some(IteratorFindKind::Find)
         );
-        assert_eq!(
-            is_iterator_find_or_position_target(&CallTarget::method("position", None)),
-            Some(IteratorFindKind::Position)
+        assert!(is_iterator_find_target(&iterator_find_target()));
+        assert!(is_iterator_find_target(&iterator_find_production_target()));
+        assert!(is_iterator_find_target(
+            &CallTarget::method("find", None).with_resolved_path(
+                crate::parse::CallPath::from_segments(["slice", "iter", "Iter", "find"])
+            )
+        ));
+        assert!(!is_iterator_find_target(&CallTarget::method("find", None)));
+        assert!(!is_iterator_find_target(&CallTarget::function_path([
+            "user", "find"
+        ])));
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::method("position", None)).is_none()
         );
         assert!(is_iterator_find_or_position_target(&iterator_any_target()).is_none());
         assert!(!is_iterator_any_target(&iterator_find_target()));
+        assert!(
+            is_iterator_find_target(&iterator_find_identity_segments_target()),
+            "FUN_DECL_IDENT slice::iter::<Impl>::<impl Iterator<Iter>>::find is Iterator::find"
+        );
+    }
+
+    /// A user function named `find` stays a residual Call.
+    #[test]
+    fn user_fn_named_find_stays_a_normal_call() {
+        let target = CallTarget::function_path(["user", "find"]);
+        assert!(
+            !is_iterator_find_target(&target),
+            "leaf name find is not Iterator::find"
+        );
+        let mut g = FunctionGraph::new("user_find");
+        let n = g.startblock;
+        let it = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(1), true).unwrap();
+        let found = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target,
+                    args: crate::model::call_args(vec![it, env]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(n, Some(found));
+        let nexts = rewire_iterator_find_sites(&mut g, &[]);
+        assert!(
+            nexts.is_empty(),
+            "capture does not fire for a user fn named find"
+        );
+        assert_eq!(
+            count_calls(&g, is_iterator_find_target),
+            0,
+            "user fn named find is not Iterator::find"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.as_slice() == ["user", "find"]
+            )),
+            1,
+            "user fn named find stays a normal call"
+        );
     }
 
     #[test]
