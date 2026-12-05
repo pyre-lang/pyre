@@ -4608,9 +4608,7 @@ pub fn funccall_valuestack(
         let result = match nargs {
             0 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(func);
+                let base = roots.pin_roots(&[code as PyObjectRef, func]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
                     crate::gateway::builtin_code_fastcall_0(roots.get(base), roots.get(base + 1))
@@ -4618,10 +4616,11 @@ pub fn funccall_valuestack(
             }
             1 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(func);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
                     crate::gateway::builtin_code_fastcall_1(
@@ -4633,11 +4632,12 @@ pub fn funccall_valuestack(
             }
             2 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(func);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(1));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(1),
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
                     crate::gateway::builtin_code_fastcall_2(
@@ -4650,12 +4650,13 @@ pub fn funccall_valuestack(
             }
             3 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(func);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(2));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(1));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(2),
+                    unsafe { &*caller.live() }.peekvalue(1),
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
                     crate::gateway::builtin_code_fastcall_3(
@@ -4669,13 +4670,14 @@ pub fn funccall_valuestack(
             }
             4 => {
                 let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(code as PyObjectRef);
-                let _ = roots.pin_root(func);
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(3));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(2));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(1));
-                let _ = roots.pin_root(unsafe { &*caller.live() }.peekvalue(0));
+                let base = roots.pin_roots(&[
+                    code as PyObjectRef,
+                    func,
+                    unsafe { &*caller.live() }.peekvalue(3),
+                    unsafe { &*caller.live() }.peekvalue(2),
+                    unsafe { &*caller.live() }.peekvalue(1),
+                    unsafe { &*caller.live() }.peekvalue(0),
+                ]);
                 unsafe { &mut *caller.live() }.dropvalues(dropvalues);
                 unsafe {
                     crate::gateway::builtin_code_fastcall_4(

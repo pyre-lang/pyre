@@ -517,13 +517,14 @@ fn call_builtin_with_args(callable: PyObjectRef, args: &[PyObjectRef]) -> i64 {
     // Replicates `function.py Function.funccall`: `code.fastcall_N(space, self, w1..wN)`
     // for a known builtin residual (`jit_call_known_builtin_N`). Arity 5..=8
     // stays on `builtin_code_call` (no `BuiltinCodeN`).
+    // One-shot `pin_roots`: each `pin_root` is a safepoint that may move
+    // objects while the not-yet-pinned host locals stay stale.
     let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = _roots.base();
-    let _ = _roots.pin_root(code);
-    let _ = _roots.pin_root(callable);
-    for &arg in args {
-        let _ = _roots.pin_root(arg);
-    }
+    let mut buf = [PY_NULL; MAX_KNOWN_BUILTIN_ARGS + 2];
+    buf[0] = code;
+    buf[1] = callable;
+    buf[2..2 + args.len()].copy_from_slice(args);
+    let root_base = _roots.pin_roots(&buf[..args.len() + 2]);
     let mut rooted = [PY_NULL; MAX_KNOWN_BUILTIN_ARGS];
     for (index, slot) in rooted[..args.len()].iter_mut().enumerate() {
         *slot = _roots.get(root_base + 2 + index);

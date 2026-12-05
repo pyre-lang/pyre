@@ -103,6 +103,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     let mut param_positional = Vec::<bool>::new();
     let mut has_varargs = false;
     let mut has_kw_markers = false;
+    let mut has_posonly = false;
     let mut kwonly_tail = false;
     let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
     let user_name_str = user_name.to_string();
@@ -130,11 +131,15 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         }
         let is_kwonly = pat_type.attrs.iter().any(|a| a.path().is_ident("kwonly"));
         let is_kwargs = pat_type.attrs.iter().any(|a| a.path().is_ident("kwargs"));
+        let is_posonly = pat_type.attrs.iter().any(|a| a.path().is_ident("posonly"));
         if is_kwonly {
             kwonly_tail = true;
         }
         if is_kwonly || is_kwargs {
             has_kw_markers = true;
+        }
+        if is_posonly {
+            has_posonly = true;
         }
         param_names.push(param_name(idx, pat_type));
         // Optional iff it has a `#[default(...)]` or is `Option<T>`.
@@ -236,8 +241,11 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         .iter()
         .filter(|&&positional| positional)
         .count();
+    // `UnwrapSpec_FastFunc_Unwrap.visit_posonly` raises `FastFuncNotSupported`
+    // (as `visit_kwonly` does).
     let qualifies_fastfunc = !has_varargs
         && !has_kw_markers
+        && !has_posonly
         && param_required.iter().all(|&required| required)
         && n_pos <= 4;
     let fastfunc_name = format_ident!("__fastfunc_{}", user_name);
@@ -3519,6 +3527,7 @@ fn expand_pyre_methods(
         let mut sig_stmts = Vec::<proc_macro2::TokenStream>::new();
         let mut has_varargs = false;
         let mut has_kw_markers = false;
+        let mut has_posonly = false;
         let mut kwonly_tail = false;
         let mut kwonly_marked = false;
         let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
@@ -3539,11 +3548,15 @@ fn expand_pyre_methods(
             }
             let is_kwonly = pt.attrs.iter().any(|a| a.path().is_ident("kwonly"));
             let is_kwargs = pt.attrs.iter().any(|a| a.path().is_ident("kwargs"));
+            let is_posonly = pt.attrs.iter().any(|a| a.path().is_ident("posonly"));
             if is_kwonly {
                 kwonly_tail = true;
             }
             if is_kwonly || is_kwargs {
                 has_kw_markers = true;
+            }
+            if is_posonly {
+                has_posonly = true;
             }
             let pname = param_name(offset, pt);
             // A bare `&[PyObjectRef]` (raw whole-args passthrough) suppresses
@@ -3818,9 +3831,12 @@ fn expand_pyre_methods(
             .filter(|&&positional| positional)
             .count();
         let method_n = first_arg_idx + n_pos_user;
+        // `UnwrapSpec_FastFunc_Unwrap.visit_posonly` raises `FastFuncNotSupported`
+        // (as `visit_kwonly` does).
         let qualifies_fastfunc = !is_property
             && !has_varargs
             && !has_kw_markers
+            && !has_posonly
             && param_required.iter().all(|&required| required)
             && method_n <= 4;
         let fastfunc_name = format_ident!("__fastfunc_{}", mname);
@@ -4425,4 +4441,44 @@ fn expand_pyre_methods(
 
         #type_object_fn
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand_fn(src: &str) -> String {
+        let func: ItemFn = syn::parse_str(src).unwrap_or_else(|err| panic!("{err} in {src}"));
+        expand_pyre_function(func)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .to_string()
+    }
+
+    fn expand_methods(src: &str) -> String {
+        let imp: ItemImpl = syn::parse_str(src).unwrap_or_else(|err| panic!("{err} in {src}"));
+        expand_pyre_methods(PyreMethodsAttrs::default(), imp)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .to_string()
+    }
+
+    #[test]
+    fn posonly_body_emits_no_fastfunc() {
+        let with_posonly = expand_fn("fn add(a: i64, #[posonly] b: i64) -> i64 { a + b }");
+        assert!(
+            !with_posonly.contains("__fastfunc_"),
+            "#[posonly] must not emit __fastfunc_: {with_posonly}"
+        );
+        let methods = expand_methods(
+            "impl Foo { #[staticmethod] fn add(a: i64, #[posonly] b: i64) -> i64 { a + b } }",
+        );
+        assert!(
+            !methods.contains("__fastfunc_"),
+            "#[posonly] method must not emit __fastfunc_: {methods}"
+        );
+        let without = expand_fn("fn add(a: i64, b: i64) -> i64 { a + b }");
+        assert!(
+            without.contains("__fastfunc_"),
+            "required positionals still emit __fastfunc_: {without}"
+        );
+    }
 }
