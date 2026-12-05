@@ -4093,20 +4093,26 @@ impl<'a> Transformer<'a> {
     /// A startblock / dual-gate live Void Option has no such link and is
     /// left alone.
     fn seed_inputargs_from_incoming_constants(&mut self, graph: &FunctionGraph, block_idx: usize) {
+        let target = graph.blocks[block_idx].id;
+        // `constant_diffuse` skips `graph.startblock`: its inputargs are
+        // the caller's arguments, which no incoming link carries.
+        if target == graph.startblock {
+            return;
+        }
         let inputargs = graph.blocks[block_idx].inputargs.clone();
         if inputargs.is_empty() {
             return;
         }
         let n = inputargs.len();
-        let target = graph.blocks[block_idx].id;
         let mut incoming: Vec<Option<crate::flowspace::model::Constant>> = vec![None; n];
         let mut agree = vec![true; n];
         let mut saw = vec![false; n];
-        // Incoming Constants from `iterblocks()` predecessors
+        // Incoming Constants from the predecessors `mkentrymap` sees:
+        // its `iterlinks()` walks from `startblock` only, so a block that
+        // `iterblocks()` does not reach is not a predecessor
         // (`_do_renaming_on_link`). After `transform_dead_code` the
         // unfollowed Some arm is gone; a Transformer unit test that
-        // skipped annotation still has that continue, so skip blocks
-        // that `iterblocks()` does not reach.
+        // skipped annotation still has that continue.
         let reachable: std::collections::HashSet<_> =
             graph.iterblocks_order().into_iter().collect();
         for pred in &graph.blocks {
@@ -35453,6 +35459,90 @@ mod tests {
         assert!(exitswitch.is_none());
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].target, none_arm);
+    }
+
+    /// `_do_renaming_on_link` over `constant_diffuse`'s `mkentrymap`,
+    /// whose `iterlinks()` walks from `startblock`: neither a
+    /// disconnected block nor a `secondary_entry_roots` block is a
+    /// predecessor, and `graph.startblock` itself is skipped.
+    #[test]
+    fn seed_incoming_constants_reads_startblock_reach_only() {
+        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::model::LinkArg;
+
+        fn graph_with_extra_pred(secondary_entry: bool) -> (FunctionGraph, crate::model::BlockId) {
+            let mut graph = FunctionGraph::new("seed_startblock_reach");
+            let start = graph.startblock;
+            let target = graph.create_block();
+            let arg = graph.alloc_value_var();
+            graph.push_inputarg_var(target, arg);
+            graph.set_return(target, None);
+            graph.set_goto_mixed(
+                start,
+                target,
+                vec![LinkArg::Const(Constant::new(ConstValue::Int(7)))],
+            );
+            let other = graph.create_block();
+            if secondary_entry {
+                let param = graph.alloc_value_var();
+                graph.push_inputarg_var(other, param.clone());
+                graph.push_op_with_result_var(
+                    other,
+                    OpKind::Input {
+                        name: "p".into(),
+                        ty: ValueType::Int,
+                        class_root: None,
+                        param: None,
+                    },
+                    param,
+                );
+            }
+            graph.set_goto_mixed(
+                other,
+                target,
+                vec![LinkArg::Const(Constant::new(ConstValue::Int(9)))],
+            );
+            (graph, target)
+        }
+
+        let config = GraphTransformConfig::default();
+        for secondary_entry in [false, true] {
+            let (graph, target) = graph_with_extra_pred(secondary_entry);
+            assert_eq!(
+                crate::model::secondary_entry_roots(&graph).len(),
+                usize::from(secondary_entry)
+            );
+            let mut transformer = Transformer::new(&config);
+            transformer.seed_inputargs_from_incoming_constants(&graph, target.0);
+            let arg = &graph.block(target).inputargs[0];
+            assert!(
+                transformer
+                    .constant_for_rename_target(arg)
+                    .is_some_and(|c| matches!(c.value, ConstValue::Int(7))),
+                "a block outside the startblock's reach must not block its constant \
+                 (secondary_entry={secondary_entry})"
+            );
+        }
+
+        // A constant backedge into the startblock does not rename the
+        // startblock's parameter: callers pass their own argument.
+        let mut graph = FunctionGraph::new("seed_startblock_backedge");
+        let start = graph.startblock;
+        let param = graph.alloc_value_var();
+        graph.push_inputarg_var(start, param.clone());
+        let body = graph.create_block();
+        graph.set_goto_mixed(start, body, vec![]);
+        graph.set_goto_mixed(
+            body,
+            start,
+            vec![LinkArg::Const(Constant::new(ConstValue::Int(3)))],
+        );
+        let mut transformer = Transformer::new(&config);
+        transformer.seed_inputargs_from_incoming_constants(&graph, start.0);
+        assert!(
+            transformer.constant_for_rename_target(&param).is_none(),
+            "the startblock's parameter must not take a backedge constant"
+        );
     }
 
     #[test]
