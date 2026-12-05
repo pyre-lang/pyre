@@ -4303,6 +4303,10 @@ fn frame_box_owner_root_guard_lowers_without_guard_calls() {
 /// drop the deadframe root after the last TAGBOX read, before `bh.run()`,
 /// so those graphs no longer escape either.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_mir_frontend`"
+)]
 fn owner_root_guard_pointer_does_not_reach_a_residual_callee() {
     use majit_translate::front::mir::{
         residual_frame_anchor_escapes, residual_owner_root_guard_escapes,

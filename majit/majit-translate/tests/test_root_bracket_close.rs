@@ -349,6 +349,10 @@ fn published_wrapper_on_jit_artefact_keeps_scalar_word_field() {
 /// fixtures: the shapes the erasure keeps are not the ones it keeps tomorrow,
 /// and a fixture list that goes empty asserts nothing while still passing.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_root_bracket_close`"
+)]
 fn bracket_closes_when_the_drop_is_not_adjacent_to_the_binding() {
     let llbc = object_llbc();
     with_shared_lowering(llbc, |context| {
@@ -422,6 +426,10 @@ fn opener_blocks(llbc: &Llbc, body: &Unstructured) -> std::collections::HashMap<
 /// fixtures: any other function that stops closing is the regression this
 /// guards against, whatever it is called.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_root_bracket_close`"
+)]
 fn only_a_moved_out_or_erased_guard_keeps_its_bracket_open() {
     let llbc = object_llbc();
     with_shared_lowering(llbc, |context| {
@@ -526,6 +534,10 @@ fn ty_is_root_scope(llbc: &Llbc, ty: &TyRef) -> bool {
 /// brackets, so that crate alone no longer carries a population large enough
 /// for this to prove anything.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_root_bracket_close`"
+)]
 fn nearly_every_dropped_bracket_closes() {
     let object = object_llbc();
     let interpreter = interpreter_llbc();

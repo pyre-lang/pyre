@@ -975,6 +975,20 @@ jobs:
         cargo test --release -p majit-translate \
           --test test_make_jitcodes_produces_graph_keyed_output
 
+    # Census tests that walk every body of a whole artefact. They are ignored
+    # under `debug_assertions`, where they cost the `cargo test` job about four
+    # minutes; here they share the release `majit-translate` the acceptance
+    # test above already built. The filters name exactly those tests, so the
+    # rest of both binaries stays in `cargo test` only.
+    - name: Run release-only whole-artefact census tests
+      run: |
+        cargo test --release -p majit-translate \
+          --test test_root_bracket_close --test test_mir_frontend -- --exact \
+          nearly_every_dropped_bracket_closes \
+          only_a_moved_out_or_erased_guard_keeps_its_bracket_open \
+          bracket_closes_when_the_drop_is_not_adjacent_to_the_binding \
+          owner_root_guard_pointer_does_not_reach_a_residual_callee
+
     # The hand-written GC root brackets, held to what the analysis can prove.
     # This job is where the gate is cheapest: all four artefacts are already on
     # disk and the scan is ~25 s. Hanging it off `prepare` instead would put it
